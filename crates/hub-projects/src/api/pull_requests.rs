@@ -392,10 +392,10 @@ async fn show(
     let api = state.github_api.as_ref();
     let detail_cache = observer.detail_cache();
 
-    // A reader that a rate limit turned away hears of the pull request again once the limit ends.
+    // A reader that a rate limit turned away is woken once the limit ends.
     let refused = |error: PrReadError| {
         if let PrReadError::RateLimited(retry_at) = error {
-            observer.resume_pr(project.id, number, retry_at);
+            observer.wake_readers(retry_at);
         }
         map_pr_error(error)
     };

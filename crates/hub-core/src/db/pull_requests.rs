@@ -466,6 +466,24 @@ pub async fn find_numbers_by_head_sha(repository_id: i64, head_sha: &str) -> Res
     rows.iter().map(|r| r.try_get(0)).collect()
 }
 
+/// Resolves the open pull requests that a push to `head_branch` moves away from `head_sha`. Another branch at the same
+/// commit stays where it is.
+pub async fn find_numbers_by_pushed_head(
+    repository_id: i64,
+    head_branch: &str,
+    head_sha: &str,
+) -> Result<Vec<i64>> {
+    let rows = sql("SELECT number FROM pull_requests
+         WHERE repository_id = ?1 AND head_sha = ?2 AND head_branch = ?3 AND state = 'open'
+         ORDER BY number")?
+    .bind(repository_id)
+    .bind(head_sha)
+    .bind(head_branch)
+    .select()
+    .await?;
+    rows.iter().map(|r| r.try_get(0)).collect()
+}
+
 /// The counts in columns `at` (passed) and `at + 1` (total).
 fn check_counts(r: &Row, at: usize) -> Result<Option<PullRequestCheckCounts>> {
     let passed: Option<i64> = r.try_get(at)?;

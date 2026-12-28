@@ -1,6 +1,9 @@
 //! Every pull request write, refresh and view option over its HTTP route, against the shared fake GitHub.
 
+use std::time::Duration;
+
 use axum::http::{Method, StatusCode};
+use chrono::TimeDelta;
 use laravel::Application;
 use orbit_hub_test_support::github::{
     BASE_SHA, COMMIT_SHA, FORK_PULL, GitHub, HEAD_SHA, INSTALLATION_TOKEN, PARENT_SHA,
@@ -10,6 +13,7 @@ use orbit_hub_test_support::github::{
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, operation_count, state};
+use crate::app::OBSERVER_NOW;
 use crate::db::pull_requests::Change;
 use crate::github::pull_requests::observe::{HINT_WINDOW, PrObserver};
 use crate::github::read_cache::ReadCache;
@@ -845,5 +849,45 @@ async fn a_rate_limit_reaches_the_reader_and_passes(app: Application) {
         api.clear_quotas();
         let (status, res) = show(&s, "shop", query).await;
         assert_eq!(status, StatusCode::OK, "{limited}: {res}");
+    }
+}
+
+/// GitHub reports a user's spent GraphQL points in a 200. The reader is woken when they reset, not before.
+#[laravel::test(app = crate::app::testing)]
+async fn a_spent_viewer_quota_wakes_the_reader_at_its_reset(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    // The shared client on the observer's date, moving with tokio's clock.
+    let started = tokio::time::Instant::now();
+    let clock = move || OBSERVER_NOW + TimeDelta::from_std(started.elapsed()).unwrap();
+    let api = orbit_github_api::GitHubApi::resolve_current().await;
+    api.set_clock(std::sync::Arc::new(clock));
+    let observer = app.resolve::<PrObserver>().await;
+    let cache = app.resolve::<ReadCache>().await;
+    let notices_after = async |seconds: u64| {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+        observer.drain_once(s.github_api.as_ref(), &cache).await
+    };
+
+    for (view, overlay) in [
+        ("view=detail", "OrbitUserPrViewerOverlay"),
+        ("view=activity", "OrbitUserPrActivityViewerOverlay"),
+    ] {
+        // The observer's own clock stands still, so the second reset is as far from it as the first.
+        let reset = clock() + TimeDelta::minutes(5);
+        let wait = u64::try_from((reset - OBSERVER_NOW).num_seconds()).unwrap();
+        github.exhaust_next(overlay, reset);
+        let (status, res) = show(&s, "shop", view).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{overlay}: {res}");
+        assert_eq!(res["error"]["code"], "github.rate_limited");
+        github.sent();
+        assert_eq!(notices_after(61).await, 0, "{overlay}");
+        assert_eq!(notices_after(wait - 63).await, 0, "{overlay}");
+        assert_eq!(notices_after(4).await, 1, "{overlay}");
+        assert_eq!(github.sent(), [], "the wake itself reads nothing");
+        let (status, res) = show(&s, "shop", view).await;
+        assert_eq!(status, StatusCode::OK, "{overlay}: {res}");
     }
 }

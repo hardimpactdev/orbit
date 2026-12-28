@@ -85,16 +85,20 @@ pub(crate) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                 observer.hint_pr(repo_id, repository, number, Change::Discussion);
             }
         }
-        // The head that a push moved away from still finds its pull requests. A deleted branch closes them, which has an
-        // event of its own.
+        // A push finds the pull requests of its own branch by the head it moves away from. A deleted branch closes them,
+        // which has an event of its own.
         "push" => {
             if payload.get("deleted") != Some(&Value::Bool(true))
+                && let Some(branch) = payload
+                    .get("ref")
+                    .and_then(Value::as_str)
+                    .and_then(|name| name.strip_prefix("refs/heads/"))
                 && let Some(before) = payload
                     .get("before")
                     .and_then(Value::as_str)
                     .filter(|sha| valid_sha(sha) && sha.bytes().any(|b| b != b'0'))
             {
-                observer.hint_head(repo_id, before, Change::Revision);
+                observer.hint_push(repo_id, branch, before);
             }
         }
         "check_run" | "check_suite" => {
@@ -134,7 +138,7 @@ pub(crate) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                     .and_then(Value::as_str)
                     .filter(|s| valid_sha(s))
             {
-                observer.hint_head(repo_id, sha, Change::Checks);
+                observer.hint_head(repo_id, sha);
             }
         }
         "status" => {
@@ -143,7 +147,7 @@ pub(crate) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                 .and_then(Value::as_str)
                 .filter(|s| valid_sha(s))
             {
-                observer.hint_head(repo_id, sha, Change::Checks);
+                observer.hint_head(repo_id, sha);
             }
         }
         _ => {}
@@ -156,19 +160,20 @@ mod tests {
 
     use super::hint;
     use crate::db::pull_requests::Change::{self, Checks, Discussion, Revision};
-    use crate::github::pull_requests::observe::PrObserver;
+    use crate::github::pull_requests::observe::{PrObserver, Subject};
 
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    type PullRequest = (i64, i64, Change);
-    type Head = (i64, String, Change);
-
-    /// The pull requests and head commits that one delivery from repository 5 hints.
-    fn hinted(event: &str, mut body: Value) -> (Vec<PullRequest>, Vec<Head>) {
+    /// What one delivery from repository 5 hints.
+    fn hinted(event: &str, mut body: Value) -> Option<(Subject, Change)> {
         let observer = PrObserver::default();
         body["repository"] = json!({"id": 5, "full_name": "acme/shop"});
         hint(&observer, event, body.to_string().as_bytes());
-        (observer.hinted_prs(), observer.hinted_heads())
+        let mut hints = observer.hinted();
+        assert!(hints.len() <= 1, "{hints:?}");
+        let (repository, subject, change) = hints.pop()?;
+        assert_eq!(repository, 5);
+        Some((subject, change))
     }
 
     #[test]
@@ -233,43 +238,38 @@ mod tests {
             ),
             ("release", json!({"action": "published"}), None),
         ] {
-            let expected: Vec<_> = expected.map(|change| (5, 7, change)).into_iter().collect();
-            assert_eq!(
-                hinted(event, body.clone()),
-                (expected, vec![]),
-                "{event} {body}"
-            );
+            let expected = expected.map(|change| (Subject::Pull(7), change));
+            assert_eq!(hinted(event, body.clone()), expected, "{event} {body}");
         }
     }
 
     #[test]
     fn a_delivery_without_a_pull_request_hints_the_head_it_names() {
         let zeros = "0".repeat(40);
+        let head = || Some((Subject::Head(SHA.into()), Checks));
+        let push = |name: &str, before: &str, deleted: bool| json!({"ref": name, "before": before, "deleted": deleted});
+        let pushed = Subject::Push {
+            branch: "feat/cart".into(),
+            before: SHA.into(),
+        };
         for (event, body, expected) in [
-            ("status", json!({"sha": SHA}), Some(Checks)),
+            ("status", json!({"sha": SHA}), head()),
             (
                 "check_run",
                 json!({"action": "created", "check_run": {"head_sha": SHA, "pull_requests": []}}),
-                Some(Checks),
+                head(),
             ),
             (
                 "push",
-                json!({"before": SHA, "deleted": false}),
-                Some(Revision),
+                push("refs/heads/feat/cart", SHA, false),
+                Some((pushed, Revision)),
             ),
+            ("push", push("refs/tags/v1", SHA, false), None),
             // A new branch had no head before, and a deleted one has none after.
-            ("push", json!({"before": zeros, "deleted": false}), None),
-            ("push", json!({"before": SHA, "deleted": true}), None),
+            ("push", push("refs/heads/feat/cart", &zeros, false), None),
+            ("push", push("refs/heads/feat/cart", SHA, true), None),
         ] {
-            let expected: Vec<_> = expected
-                .map(|change| (5, SHA.to_owned(), change))
-                .into_iter()
-                .collect();
-            assert_eq!(
-                hinted(event, body.clone()),
-                (vec![], expected),
-                "{event} {body}"
-            );
+            assert_eq!(hinted(event, body.clone()), expected, "{event} {body}");
         }
     }
 }

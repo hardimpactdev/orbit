@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use laravel::http::client::{self, FakeResponse, HttpFake, Request};
 use orbit_hub_core::{
     db::{self, github_auth, projects},
@@ -194,8 +194,8 @@ struct Remote {
     title: String,
     /// The next write answers with this status and message.
     refusal: Option<(u16, String)>,
-    /// The next such call answers with a rate limit of one minute.
-    limited: Option<String>,
+    /// The next such call answers with this rate limit.
+    limited: Option<(String, FakeResponse)>,
 }
 
 /// A fake GitHub behind the Hub's HTTP client, with the App installed on every repository, and a Project `shop` on
@@ -261,10 +261,27 @@ impl GitHub {
 
     /// Makes GitHub answer the next `call`, named as in [`Sent::call`], with a rate limit of one minute.
     pub fn limit_next(&self, call: impl Into<String>) {
+        let answer = refused(429, "API rate limit exceeded").header("retry-after", "60");
+        self.limit(call.into(), answer);
+    }
+
+    /// Makes GitHub answer the next GraphQL `call` as it does once a user's points are spent: 200 with an error, and the
+    /// time of the `reset` in a header.
+    pub fn exhaust_next(&self, call: impl Into<String>, reset: DateTime<Utc>) {
+        let answer = ok(json!({"errors": [
+            {"type": "RATE_LIMITED", "message": "API rate limit already exceeded for user ID 4002."},
+        ]}))
+        .header("x-ratelimit-limit", "5000")
+        .header("x-ratelimit-remaining", "0")
+        .header("x-ratelimit-reset", &reset.timestamp().to_string());
+        self.limit(call.into(), answer);
+    }
+
+    fn limit(&self, call: String, answer: FakeResponse) {
         self.remote
             .lock()
             .expect("no test panics while it holds the fake GitHub")
-            .limited = Some(call.into());
+            .limited = Some((call, answer));
     }
 }
 
@@ -393,8 +410,8 @@ impl Remote {
         if !accepted {
             return refused(401, "Bad credentials");
         }
-        if self.limited.take_if(|limited| *limited == call).is_some() {
-            return refused(429, "API rate limit exceeded").header("retry-after", "60");
+        if let Some((_, answer)) = self.limited.take_if(|(limited, _)| *limited == call) {
+            return answer;
         }
         let full: Value = request.json().unwrap_or(Value::Null);
         let query = full["query"].as_str().unwrap_or_default();

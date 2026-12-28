@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 use super::cache::{DetailCache, View, Viewer};
 use super::{
-    MAX_GRAPHQL_ERROR_SUMMARY_CHARS, PrReadError, graphql_rate_limited, rate_limited,
-    sanitize_diagnostic_text, unanswered,
+    MAX_GRAPHQL_ERROR_SUMMARY_CHARS, PrReadError, graphql_rate_limited, parse_rate_limit,
+    rate_limited, sanitize_diagnostic_text, unanswered,
 };
 use crate::github::{
     Answer, BODY_LIMIT, Repository, request, request_with_accept, send_bounded, send_checked,
@@ -182,7 +182,7 @@ impl ViewerRead<'_> {
             }
             let body: Value = answer.json().unwrap_or(Value::Null);
             if graphql_rate_limited(array(body.get("errors"))) {
-                return Err(PrReadError::RateLimited(None));
+                return Err(PrReadError::RateLimited(parse_rate_limit(answer.headers())));
             }
             user_graphql_data(&answer).map_err(|error| PrReadError::Unavailable(error.to_string()))
         };
