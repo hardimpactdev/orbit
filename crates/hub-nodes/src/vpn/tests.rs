@@ -8,6 +8,7 @@ use orbit_proto::action;
 use serde_json::{Value, json};
 
 use super::zone::{self, ClusterAnswer, DirectAnswer, DirectName};
+use crate::locks::{Key, ResourceKind};
 use crate::{
     api::tests::{call, finished, state},
     bus::{Bus, fake::Agent},
@@ -323,6 +324,8 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
         crate::presence::test_seen(name, "0.1.0", Utc::now())
             .await
             .unwrap();
+        agent.keep_firewall(name, Default::default());
+        crate::firewall::fake::announce(&s, name);
     }
 
     store::set_settings(
@@ -420,13 +423,13 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
         "Hub must not push config to agentless macOS members"
     );
 
-    // Verify firewall.cluster_lan rules sent to shark: UDP 51820 from beast + nick, TCP 8480 & 8443 from Router beast.
+    // Verify firewall.apply rules sent to shark: UDP 51820 from beast + nick, TCP 8480 & 8443 from Router beast.
     let shark_fw = runs
         .iter()
-        .rfind(|r| r.node == "shark" && r.kind == action::FIREWALL_CLUSTER_LAN)
-        .expect("shark received firewall.cluster_lan");
+        .rfind(|r| r.node == "shark" && r.kind == action::FIREWALL_APPLY)
+        .expect("shark received firewall.apply");
     assert_eq!(
-        shark_fw.params["allows"],
+        shark_fw.params["snapshot"]["cluster_lan"],
         json!([
             {"source": "192.168.6.20", "protocol": "tcp", "port": 8443},
             {"source": "192.168.6.20", "protocol": "tcp", "port": 8480},
@@ -437,10 +440,10 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
     // Router beast gets UDP 51820 from shark + nick, and no self Caddy TCP rule.
     let beast_fw = runs
         .iter()
-        .rfind(|r| r.node == "beast" && r.kind == action::FIREWALL_CLUSTER_LAN)
-        .expect("beast received firewall.cluster_lan");
+        .rfind(|r| r.node == "beast" && r.kind == action::FIREWALL_APPLY)
+        .expect("beast received firewall.apply");
     assert_eq!(
-        beast_fw.params["allows"],
+        beast_fw.params["snapshot"]["cluster_lan"],
         json!([
             {"source": "192.168.6.40", "protocol": "udp", "port": 51820},
             {"source": "192.168.6.50", "protocol": "udp", "port": 51820},
@@ -463,10 +466,10 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
     assert_eq!(shark_wg_after.params["lan_peers"][0]["name"], "beast");
     let shark_fw_after = after
         .iter()
-        .find(|r| r.node == "shark" && r.kind == action::FIREWALL_CLUSTER_LAN)
+        .find(|r| r.node == "shark" && r.kind == action::FIREWALL_APPLY)
         .expect("shark firewall updated after nick cleared lan_ip");
     assert!(
-        !shark_fw_after.params["allows"]
+        !shark_fw_after.params["snapshot"]["cluster_lan"]
             .as_array()
             .unwrap()
             .iter()
@@ -475,8 +478,6 @@ async fn cluster_members_receive_reciprocal_lan_peers_including_macos_and_cluste
 }
 
 static CLUSTER_LAN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static FAIL_CLUSTER_LAN_FIREWALL_ON: std::sync::Mutex<Option<&'static str>> =
-    std::sync::Mutex::new(None);
 
 fn cluster_lan_key(node: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -501,17 +502,6 @@ fn cluster_lan_agent() -> Application {
                 "public_key": cluster_lan_key(node),
                 "key_created": false
             })),
-            action::FIREWALL_CLUSTER_LAN => {
-                let mut fail = FAIL_CLUSTER_LAN_FIREWALL_ON.lock().unwrap();
-                if *fail == Some(node) {
-                    fail.take();
-                    return Err(orbit_proto::ActionError::coded(
-                        "action.unknown",
-                        "unknown action: firewall.cluster_lan",
-                    ));
-                }
-                Ok(json!({"changed": true}))
-            }
             _ => Ok(json!({})),
         });
         state.bus = std::sync::Arc::new(
@@ -540,6 +530,8 @@ async fn seed_two_member_lan_cluster(s: &crate::api::tests::TestState) -> i64 {
         crate::presence::test_seen(name, "0.1.0", Utc::now())
             .await
             .unwrap();
+        agent.keep_firewall(name, Default::default());
+        crate::firewall::fake::announce(s, name);
     }
     store::set_settings(
         &store::Settings {
@@ -590,10 +582,10 @@ async fn removing_cluster_member_sends_empty_cluster_lan_allows_to_remaining_mem
     let initial = agent
         .runs()
         .into_iter()
-        .rfind(|r| r.node == "a" && r.kind == action::FIREWALL_CLUSTER_LAN)
-        .expect("a received initial firewall.cluster_lan");
+        .rfind(|r| r.node == "a" && r.kind == action::FIREWALL_APPLY)
+        .expect("a received initial firewall.apply");
     assert_eq!(
-        initial.params["allows"],
+        initial.params["snapshot"]["cluster_lan"],
         json!([{"source": "192.168.6.11", "protocol": "udp", "port": 51820}])
     );
 
@@ -605,9 +597,9 @@ async fn removing_cluster_member_sends_empty_cluster_lan_allows_to_remaining_mem
     let after = &agent.runs()[before..];
     let a_fw = after
         .iter()
-        .find(|r| r.node == "a" && r.kind == action::FIREWALL_CLUSTER_LAN)
-        .expect("a received empty firewall.cluster_lan after b left");
-    assert_eq!(a_fw.params["allows"], json!([]));
+        .find(|r| r.node == "a" && r.kind == action::FIREWALL_APPLY)
+        .expect("a received empty firewall.apply after b left");
+    assert_eq!(a_fw.params["snapshot"]["cluster_lan"], json!([]));
 
     // Reconnecting member converging individually also receives the empty list to clear stale rules.
     let before = agent.runs().len();
@@ -617,9 +609,9 @@ async fn removing_cluster_member_sends_empty_cluster_lan_allows_to_remaining_mem
     let reconnect = &agent.runs()[before..];
     let a_reconnect_fw = reconnect
         .iter()
-        .find(|r| r.node == "a" && r.kind == action::FIREWALL_CLUSTER_LAN)
-        .expect("converge_node sends empty firewall.cluster_lan to clear stale rules");
-    assert_eq!(a_reconnect_fw.params["allows"], json!([]));
+        .find(|r| r.node == "a" && r.kind == action::FIREWALL_APPLY)
+        .expect("converge_node sends empty firewall.apply to clear stale rules");
+    assert_eq!(a_reconnect_fw.params["snapshot"]["cluster_lan"], json!([]));
 }
 
 #[laravel::test(app = cluster_lan_agent)]
@@ -635,14 +627,14 @@ async fn clearing_member_lan_ip_sends_empty_cluster_lan_allows_to_peer(app: Appl
     let after = &agent.runs()[before..];
     let a_fw = after
         .iter()
-        .find(|r| r.node == "a" && r.kind == action::FIREWALL_CLUSTER_LAN)
-        .expect("a received empty firewall.cluster_lan after b cleared lan_ip");
-    assert_eq!(a_fw.params["allows"], json!([]));
+        .find(|r| r.node == "a" && r.kind == action::FIREWALL_APPLY)
+        .expect("a received empty firewall.apply after b cleared lan_ip");
+    assert_eq!(a_fw.params["snapshot"]["cluster_lan"], json!([]));
     let b_fw = after
         .iter()
-        .find(|r| r.node == "b" && r.kind == action::FIREWALL_CLUSTER_LAN)
-        .expect("b received empty firewall.cluster_lan after clearing its own lan_ip");
-    assert_eq!(b_fw.params["allows"], json!([]));
+        .find(|r| r.node == "b" && r.kind == action::FIREWALL_APPLY)
+        .expect("b received empty firewall.apply after clearing its own lan_ip");
+    assert_eq!(b_fw.params["snapshot"]["cluster_lan"], json!([]));
 }
 
 #[laravel::test(app = cluster_lan_agent)]
@@ -654,18 +646,20 @@ async fn failed_cluster_lan_firewall_order_retries_on_unchanged_refresh(app: App
     let old_policy = store::settings().await.unwrap().unwrap().peer_policy;
     assert!(old_policy.is_some());
 
-    // Change b's LAN IP so a new policy digest is computed, while a's old agent rejects firewall.cluster_lan.
+    // Change b's LAN IP so a new policy digest is computed, while a cannot load its table.
     db::node_settings::set_lan_ip("b", Some("192.168.6.22".parse().unwrap()))
         .await
         .unwrap();
-    *FAIL_CLUSTER_LAN_FIREWALL_ON.lock().unwrap() = Some("a");
+    agent.firewall("a", |firewall| {
+        firewall.fails = Some("firewall.apply_failed");
+    });
 
     let before = agent.runs().len();
     let out = super::publish(&s, super::Push::Changed).await.unwrap();
     assert!(
         out["cluster_lan_firewall"]["a"]["error"]
             .as_str()
-            .is_some_and(|e| e.contains("firewall.cluster_lan")),
+            .is_some_and(|e| e.contains("firewall.apply_failed")),
         "{out}"
     );
     assert_eq!(
@@ -676,19 +670,20 @@ async fn failed_cluster_lan_firewall_order_retries_on_unchanged_refresh(app: App
     assert!(
         agent.runs()[before..]
             .iter()
-            .any(|r| r.node == "a" && r.kind == action::FIREWALL_CLUSTER_LAN)
+            .any(|r| r.node == "a" && r.kind == action::FIREWALL_APPLY)
     );
 
-    // Next unchanged refresh against a now-working agent must send firewall.cluster_lan again and store the digest.
+    agent.firewall("a", |firewall| firewall.fails = None);
+    // Next unchanged refresh against a now-working agent must send firewall.apply again and store the digest.
     let before = agent.runs().len();
     super::publish(&s, super::Push::Changed).await.unwrap();
     let runs = agent.runs();
     let retry_fw = runs[before..]
         .iter()
-        .find(|r| r.node == "a" && r.kind == action::FIREWALL_CLUSTER_LAN)
-        .expect("unchanged refresh must retry failed firewall.cluster_lan");
+        .find(|r| r.node == "a" && r.kind == action::FIREWALL_APPLY)
+        .expect("unchanged refresh must retry failed firewall.apply");
     assert_eq!(
-        retry_fw.params["allows"],
+        retry_fw.params["snapshot"]["cluster_lan"],
         json!([{"source": "192.168.6.22", "protocol": "udp", "port": 51820}])
     );
     let new_policy = store::settings().await.unwrap().unwrap().peer_policy;
@@ -700,7 +695,7 @@ async fn failed_cluster_lan_firewall_order_retries_on_unchanged_refresh(app: App
     assert!(
         !agent.runs()[before..]
             .iter()
-            .any(|r| r.kind == action::FIREWALL_CLUSTER_LAN)
+            .any(|r| r.kind == action::FIREWALL_APPLY)
     );
 }
 
@@ -740,7 +735,6 @@ fn macos_lan_agent() -> Application {
                     "public_key": replacement.unwrap_or_else(|| cluster_lan_key(node)),
                 }))
             }
-            action::FIREWALL_CLUSTER_LAN => Ok(json!({"changed": true})),
             action::NODE_WIREGUARD_LAN_PEERS => {
                 let mut fail = FAIL_MACOS_LAN_PEERS_ON.lock().unwrap();
                 if *fail == Some(node) {
@@ -811,6 +805,8 @@ async fn seed_linux_and_macos_lan_cluster(s: &crate::api::tests::TestState) -> i
         crate::presence::test_seen(name, "0.1.0", Utc::now())
             .await
             .unwrap();
+        agent.keep_firewall(name, Default::default());
+        crate::firewall::fake::announce(s, name);
     }
     store::set_settings(
         &store::Settings {
@@ -947,14 +943,20 @@ async fn reconnect_shark(
     );
 
     let before = agent.runs().len();
-    agent.hold_kind(action::FIREWALL_CLUSTER_LAN);
-    assert!(
-        crate::presence::test_come_online(s, "shark", Utc::now())
-            .await
-            .unwrap()
-    );
-    agent.wait_for_held_receipt().await;
-    s.bus.release_held();
+    crate::presence::test_seen("shark", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    // A returning agent has another connection than the one it left.
+    let conn = crate::presence::ConnId::new("test", 2);
+    crate::presence::test_connect(s, "shark", conn, Utc::now()).await;
+    super::sync_cluster_lan_for(s, "shark").await;
+    // The firewall follows the node's next report.
+    let report = crate::firewall::fake::report(s, "shark");
+    crate::presence::test_report(s, report, Utc::now())
+        .await
+        .unwrap();
+    let firewall = Key::new(ResourceKind::FirewallSend, "shark");
+    drop(s.locks.claim([firewall], None).await.unwrap());
     let runs = agent.runs();
     let orders = &runs[before..];
     assert!(orders.iter().all(|r| r.node == "shark" || r.node == "vpn"));
@@ -976,17 +978,14 @@ async fn reconnect_shark(
     let peer = orders
         .iter()
         .find(|r| r.kind == action::NODE_WIREGUARD_CONVERGE);
-    let firewall = orders
-        .iter()
-        .find(|r| r.kind == action::FIREWALL_CLUSTER_LAN)
-        .unwrap();
-    assert_eq!(firewall.node, "shark");
     (
         peer.map(|r| {
             assert_eq!(r.node, "shark");
             r.params.clone()
         }),
-        firewall.params.clone(),
+        agent.firewall("shark", |firewall| {
+            json!(firewall.held.as_ref().unwrap().cluster_lan)
+        }),
     )
 }
 
@@ -999,7 +998,7 @@ async fn linux_member_reconnect_gets_new_peers_and_cluster_lan_order(app: Applic
         .record(lan_state("nick", &["192.168.6.50"]), Utc::now());
     let (peer, firewall) = reconnect_shark(&s, None).await;
     assert_eq!(peer.unwrap()["lan_peers"][1]["name"], "nick");
-    assert!(!firewall["allows"].as_array().unwrap().is_empty());
+    assert!(!firewall.as_array().unwrap().is_empty());
 }
 
 #[laravel::test(app = macos_lan_agent)]
@@ -1013,7 +1012,7 @@ async fn linux_member_reconnect_authorizes_replacement_key_on_hub(app: Applicati
     *NEXT_SHARK_KEY.lock().unwrap() = Some(replacement.clone());
     let (peer, firewall) = reconnect_shark(&s, Some(&replacement)).await;
     assert_eq!(peer.unwrap()["lan_peers"][1]["name"], "nick");
-    assert!(!firewall["allows"].as_array().unwrap().is_empty());
+    assert!(!firewall.as_array().unwrap().is_empty());
 }
 
 #[laravel::test(app = macos_lan_agent)]
@@ -1023,7 +1022,7 @@ async fn linux_member_reconnect_without_changes_sends_no_peer_converge(app: Appl
     disconnect_shark(&s).await;
     let (peer, firewall) = reconnect_shark(&s, None).await;
     assert_eq!(peer, None);
-    assert!(!firewall["allows"].as_array().unwrap().is_empty());
+    assert!(!firewall.as_array().unwrap().is_empty());
 }
 
 #[laravel::test(app = macos_lan_agent)]
@@ -1038,7 +1037,7 @@ async fn linux_member_reconnect_after_cluster_removal_clears_allows_and_peers(ap
     let peer = peer.unwrap();
     assert!(peer.get("listen_port").is_none());
     assert!(peer.get("lan_peers").is_none());
-    assert_eq!(firewall["allows"], json!([]));
+    assert_eq!(firewall, json!([]));
 }
 
 #[laravel::test(app = macos_lan_agent)]

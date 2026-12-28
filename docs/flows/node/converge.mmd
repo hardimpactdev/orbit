@@ -110,6 +110,8 @@ sequenceDiagram
     %%> - every role is applied again when the node's role settings or certificates differ from what the node reports; only the app roles (`app-dev`, `app-prod`) are applied again when its PHP and Bun runtime set differs
     %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
     %%> - the host needs work when its firewall policy does not match the Hub's transport ports or needs a reconcile, or when unattended apt upgrades are still on
+    %%> - a node whose agent announces the capability `firewall.snapshot` needs firewall work until it reports the revision and digest of the firewall snapshot the Hub wants, even when its own table matches. An agent without the capability is compared by its table and ports, gets `transport_ports` alone, and converges and updates as before
+    %%> - when the node reports a revision this Hub never gave out, or the same one with other content (a Hub restored from a backup), its firewall drifts with `firewall.revision_conflict`. Only a converge started through this API numbers the Hub's own records above it; an automatic converge sends the other work without a snapshot, because an old backup must not reopen access by itself
     %%> - Hub compares the running standalone Conn Server and the app-dev runtime independently against one verified Linux Conn Server pin, the newest release Hub mirrored to `linux/conn-server`. An online Linux node with a running host service can receive a host-only order with no roles. Missing or unknown service state never requests installation.
     %%> - Hub retains the last confirmed host release through unreadable reports until a replacement or removal is observed. If a Hub restart leaves the running release unknown, suspend Linux Conn Server archive deletion until the host is identified or removed. Retention never authorizes a restart.
     %%> - When an online node first reports an actionable host or a change that needs attention, Hub stores the report and wakes Conn Server reconciliation. Each automatic admission schedules a follow-up even in webhook mode. Hub retries deferred or failed work with backoff. Identical healthy reports stay quiet.
@@ -244,9 +246,11 @@ sequenceDiagram
         %%> - the node reports the target in its state only after the last step, and stops reporting it when an Instance is made without a holder or a woken container could not be brought up to date, so a converge runs the switch again
         %%> - without a holder the order names none, and neither does the converge an Instance triggers for a missing PHP or Bun minor: the node keeps the Mailpit and the targets it has
       end
-      Note over N: Reconcile the firewall<br/>host policy · transport ports
+      Note over N: Reconcile the firewall<br/>host policy · Hub snapshot
       %%> What it does:
-      %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Hub's transport ports
+      %%> - the order carries the node's complete firewall snapshot (`firewall_snapshot`) beside `transport_ports`; the Hub holds the node's firewall queue until the order ends, so it waits for a running rule change and never carries an unsettled one
+      %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the snapshot's rules, transport ports and Cluster LAN peers
+      %%> - an order with a lower revision, or the applied one with other content, fails; a repeat only repairs the table
       %%> - installs the observation table of `firewall:audit` when it is missing or differs; a failure there is only logged
       Note over N: Reclaim Linux runtime downloads under the role lock
       %%> - After all roles and host providers succeed, remove regular SHA-256 files and abandoned downloads from `runtime-parts`, including on a warm host. Keep Conn Server archives awaiting installation and leave failed runs available for retry.

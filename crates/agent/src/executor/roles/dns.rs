@@ -306,7 +306,7 @@ pub fn converge(ctx: &crate::executor::Context, params: &Value) -> Result<Value,
         &ZoneFile::new(&s.state),
         published,
     )?;
-    crate::executor::firewall::sync(&ctx.roles, None)?;
+    crate::executor::firewall::sync(&ctx.roles, &crate::executor::firewall::Sent::Nothing)?;
     Ok(out)
 }
 

@@ -38,6 +38,12 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
         relocate::KIND => return relocate::resume(state, op),
+        kinds::firewall::ALLOW | kinds::firewall::DENY | kinds::firewall::REMOVE => {
+            op.input["rule_id"].as_i64()?;
+            Resumed::from(
+                Box::pin(orbit_hub_nodes::operations::firewall::resume(s, op.clone())) as Job,
+            )
+        }
         kinds::tools::UPDATE
             if op.status == db::Status::Queued
                 && op.input["manager"]
@@ -227,6 +233,9 @@ mod resume_tests {
                     "transfer": "0123456789abcdef", "previous": "active", "instance_ids": [4]
                 }),
             ),
+            (firewall::ALLOW, json!({"rule_id": 3})),
+            (firewall::DENY, json!({"rule_id": 3})),
+            (firewall::REMOVE, json!({"rule_id": 3})),
             (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
             (
                 kind::NODE_CONVERGE,
@@ -270,7 +279,6 @@ mod resume_tests {
             (kind::PROCESS_UPDATE, json!({"process": 2})),
             (kind::PROCESS_START, json!({"process": 2})),
             (kind::PROCESS_DESTROY, json!({"process": 2})),
-            (firewall::ALLOW, json!({"rule_id": 3})),
             (tools::INSTALL, json!({"tool_id": 1, "previous": null})),
             (tools::CONVERGE, json!({"tool_ids": [1, 2]})),
             (

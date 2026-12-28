@@ -2,10 +2,11 @@
 //! `orbit-firewall`).
 //!
 //! The table is `<prefix>_firewall` in the `inet` family, with `-` in the name prefix written as `_`: `orbit_firewall`,
-//! or `orbit_alt_firewall` on a node shared with another Orbit installation. The rules file is in
-//! `/var/lib/<prefix>/agent/firewall`. Beside it, `<prefix>_firewall_observe` only records who reached what over
-//! WireGuard ([`orbit_firewall::policy::observe`]), for the read-only `firewall.audit` ([`audit`]). The agent touches no
-//! other table.
+//! or `orbit_alt_firewall` on a node shared with another Orbit installation. `/var/lib/<prefix>/agent/firewall` keeps the
+//! mode and what the Hub decided: its last snapshot ([`orbit_proto::firewall::Snapshot`]). A second table,
+//! `<prefix>_firewall_observe`, only records who reached what over WireGuard
+//! ([`orbit_firewall::policy::observe`]), for the read-only `firewall.audit` ([`audit`]). The agent touches no other
+//! table.
 //!
 //! - On pure Orbit nodes (no external active `ufw`), the table enforces default-drop `input` and `forward` with
 //!   Orbit's lockout floor, role ports, Incus bridge host services, and Docker DNAT guardrails (keeping WAN locked out
@@ -28,10 +29,11 @@ use orbit_firewall::policy::observe::{self, Observer};
 use orbit_firewall::policy::{
     HostPolicy, LanDatabase, LanPeerPort, PolicyMode, Protocol, ServicePort,
 };
-use orbit_firewall::rules::{self, FirewallRule, Verdict};
-use orbit_firewall::store::{Firewall, RULES_FILE};
+use orbit_firewall::rules::{self, FirewallRule};
+use orbit_firewall::store::{Admission, Firewall};
+use orbit_proto::ActionError;
 use orbit_proto::firewall::{
-    ClusterLanAllow, ClusterLanRules, FirewallState, IdentityInput, Mutation, Report, RuleInput,
+    Applied, Apply, ClusterLanAllow, FirewallState, Report, SNAPSHOT_PARAM, Snapshot,
     TransportPorts,
 };
 use serde::{Deserialize, Serialize};
@@ -309,23 +311,175 @@ fn wireguard_listen_port(path: &Path) -> io::Result<Option<NonZeroU16>> {
         .transpose()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Configuration {
-    mode: PolicyMode,
+/// What the node keeps of its firewall: the mode the agent chose, and the content of the last snapshot it applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Stored {
+    /// None until the external firewall could be checked once.
+    mode: Option<PolicyMode>,
+    /// The applied snapshot's revision; 0 before the first one.
+    revision: u64,
+    rules: Vec<FirewallRule>,
+    /// None on a node that never received any.
     transport_ports: Option<TransportPorts>,
+    cluster_lan: Vec<ClusterLanAllow>,
 }
 
-#[derive(Deserialize)]
-struct LegacyRules {
-    ports: Option<LegacyPorts>,
+impl Stored {
+    /// The snapshot this content comes from, once there is one.
+    fn applied(&self) -> Option<Applied> {
+        let ports = self.transport_ports.filter(|_| self.revision > 0)?;
+        let (rules, lan) = (self.rules.clone(), self.cluster_lan.clone());
+        Some(Snapshot::new(self.revision, rules, ports, lan).applied())
+    }
+
+    /// Whether `snapshot` is newer than what the node holds; false for a repeat of it.
+    fn is_older_than(&self, snapshot: &Snapshot) -> Result<bool, ActionError> {
+        let sent = snapshot.applied();
+        if sent.revision == 0 {
+            return Err(input_invalid());
+        }
+        match self.applied() {
+            Some(held) if held == sent => Ok(false),
+            Some(held) if held.revision == sent.revision => Err(ActionError::coded(
+                "firewall.revision_conflict",
+                format_args!(
+                    "this node applied revision {} with other content",
+                    held.revision
+                ),
+            )),
+            Some(held) if held.revision > sent.revision => Err(ActionError::coded(
+                "firewall.revision_stale",
+                format_args!(
+                    "revision {} is older than the applied {}",
+                    sent.revision, held.revision
+                ),
+            )),
+            _ => Ok(true),
+        }
+    }
+
+    /// This node with the content of `snapshot`, once every rule and peer in it is one the table can hold.
+    fn with(&self, snapshot: &Snapshot) -> Result<Self, ActionError> {
+        rules::admit(&snapshot.rules).map_err(coded)?;
+        if !snapshot
+            .cluster_lan
+            .iter()
+            .all(|allow| allow.source.is_private())
+        {
+            return Err(coded("firewall.source_invalid"));
+        }
+        let Snapshot {
+            revision,
+            rules,
+            transport_ports,
+            cluster_lan,
+        } = Snapshot::new(
+            snapshot.revision,
+            snapshot.rules.clone(),
+            snapshot.transport_ports,
+            snapshot.cluster_lan.clone(),
+        );
+        Ok(Self {
+            mode: self.mode,
+            revision,
+            rules,
+            transport_ports: Some(transport_ports),
+            cluster_lan,
+        })
+    }
 }
 
-#[derive(Deserialize)]
-struct LegacyPorts {
-    nats: Option<NonZeroU16>,
-    agent_nats: NonZeroU16,
-    realtime: Option<NonZeroU16>,
-    wireguard: Option<NonZeroU16>,
+/// What an order that configures the node says about its firewall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// Nothing: the node keeps what it holds.
+    Nothing,
+    /// The Hub's transport ports alone, from a Hub that has no snapshot for this node. They count until the first
+    /// snapshot; a node that applied one takes its ports from there.
+    Ports(TransportPorts),
+    /// The complete snapshot.
+    Snapshot(Box<Snapshot>),
+}
+
+impl Sent {
+    /// Reads the firewall members of an order's params before anything on the node changes.
+    pub(crate) fn of(params: &Value) -> Result<Self, ActionError> {
+        if let Some(snapshot) = params.get(SNAPSHOT_PARAM) {
+            return Snapshot::deserialize(snapshot)
+                .map(|snapshot| Self::Snapshot(Box::new(snapshot)))
+                .map_err(|_| input_invalid());
+        }
+        Option::<TransportPorts>::deserialize(&params["transport_ports"])
+            .map(Self::from)
+            .map_err(|err| format!("invalid transport_ports: {err}").into())
+    }
+}
+
+impl From<Option<TransportPorts>> for Sent {
+    fn from(ports: Option<TransportPorts>) -> Self {
+        ports.map_or(Self::Nothing, Self::Ports)
+    }
+}
+
+fn coded(code: &'static str) -> ActionError {
+    ActionError::from(code).with_code(code)
+}
+
+fn input_invalid() -> ActionError {
+    coded("firewall.input_invalid")
+}
+
+/// The files an agent kept before snapshots. The first start with this build converts them into [`Stored`] and leaves
+/// them as they are, so an agent update that rolls back finds them.
+mod earlier {
+    use super::*;
+
+    #[derive(Deserialize)]
+    pub(super) struct Configuration {
+        pub mode: PolicyMode,
+        pub transport_ports: Option<TransportPorts>,
+    }
+
+    #[derive(Default, Deserialize)]
+    pub(super) struct Rules {
+        pub rules: Vec<FirewallRule>,
+        /// Older still: the ports the rules file held before `firewall.json`.
+        pub ports: Option<Ports>,
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct Ports {
+        nats: Option<NonZeroU16>,
+        agent_nats: NonZeroU16,
+        realtime: Option<NonZeroU16>,
+        wireguard: Option<NonZeroU16>,
+    }
+
+    impl From<Ports> for TransportPorts {
+        fn from(ports: Ports) -> Self {
+            Self {
+                nats: ports.nats.unwrap_or(Self::bootstrap(ports.agent_nats).nats),
+                agent_nats: ports.agent_nats,
+                realtime: ports.realtime,
+                wireguard: ports.wireguard,
+                broker_external: false,
+                bulk: None,
+            }
+        }
+    }
+}
+
+/// One JSON file, or `None` when it does not exist.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    let fail =
+        |err: &dyn std::fmt::Display| format!("firewall.store_failed: {}: {err}", path.display());
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|err| fail(&err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(fail(&err)),
+    }
 }
 
 /// Joins the node's persisted configuration with its rules and netlink table.
@@ -546,7 +700,7 @@ impl RenderReport {
         }
         let _ = writeln!(
             out,
-            "# note: a later Hub converge sending different transport_ports would override the persisted ones"
+            "# note: the Hub's next snapshot replaces the operator rules, transport ports and Cluster LAN peers"
         );
         out.push('\n');
         match &self.nft {
@@ -566,49 +720,46 @@ impl RenderReport {
 }
 
 impl<N: Copy> HostFirewall<'_, N> {
-    fn config_path(&self) -> PathBuf {
-        Path::new(&self.roles.state).join("firewall.json")
+    /// What the node holds. Its folder is root-only.
+    fn stored_path(&self) -> PathBuf {
+        Path::new(&self.roles.state).join("firewall/applied.json")
     }
 
-    fn load(&self) -> Result<Option<Configuration>, String> {
-        let path = self.config_path();
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display())),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(format!("firewall.store_failed: {}: {err}", path.display())),
+    /// What the node holds, converted from the earlier files while it has none of its own.
+    fn load(&self) -> Result<Stored, String> {
+        match read_json(&self.stored_path())? {
+            Some(stored) => Ok(stored),
+            None => self.convert(),
         }
     }
 
-    fn initial_transport_ports(&self) -> Result<Option<TransportPorts>, String> {
-        if let Some(ports) = self.roles.firewall_ports {
-            return Ok(Some(ports));
-        }
-        let path = self.rules_dir().join(RULES_FILE);
-        let fail = |err: &dyn std::fmt::Display| {
-            format!("firewall.store_failed: {}: {err}", path.display())
-        };
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(fail(&err)),
-        };
-        let legacy: LegacyRules = serde_json::from_slice(&bytes).map_err(|err| fail(&err))?;
-        Ok(legacy.ports.map(|ports| TransportPorts {
-            nats: ports
-                .nats
-                .unwrap_or(TransportPorts::bootstrap(ports.agent_nats).nats),
-            agent_nats: ports.agent_nats,
-            realtime: ports.realtime,
-            wireguard: ports.wireguard,
-            broker_external: false,
-            bulk: None,
-        }))
-    }
-
-    fn rules_dir(&self) -> PathBuf {
-        Path::new(&self.roles.state).join("firewall")
+    /// Reads the files of an agent from before snapshots, so that they render the same table.
+    fn convert(&self) -> Result<Stored, String> {
+        let state = Path::new(&self.roles.state);
+        let config: Option<earlier::Configuration> = read_json(&state.join("firewall.json"))?;
+        let earlier::Rules { rules, ports } =
+            read_json(&state.join("firewall/rules.json"))?.unwrap_or_default();
+        // An agent from before snapshots rendered its table without a list it could not read.
+        let mut cluster_lan: Vec<ClusterLanAllow> =
+            read_json(&state.join("cluster-lan-allows.json"))
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot read the Cluster LAN firewall policy");
+                    None
+                })
+                .unwrap_or_default();
+        cluster_lan.retain(|allow| allow.source.is_private());
+        cluster_lan.sort_unstable();
+        cluster_lan.dedup();
+        Ok(Stored {
+            mode: config.as_ref().map(|config| config.mode),
+            revision: 0,
+            rules,
+            transport_ports: config
+                .and_then(|config| config.transport_ports)
+                .or(self.roles.firewall_ports)
+                .or(ports.map(Into::into)),
+            cluster_lan,
+        })
     }
 
     fn lan_databases_path(&self) -> PathBuf {
@@ -635,27 +786,6 @@ impl<N: Copy> HostFirewall<'_, N> {
         }
     }
 
-    fn cluster_lan_allows_path(&self) -> PathBuf {
-        Path::new(&self.roles.state).join("cluster-lan-allows.json")
-    }
-
-    fn cluster_lan_allows(&self) -> Result<Vec<ClusterLanAllow>, String> {
-        match fs::read(self.cluster_lan_allows_path()) {
-            Ok(bytes) => {
-                let rules: Vec<ClusterLanAllow> =
-                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-                Ok(rules
-                    .into_iter()
-                    .filter(|rule| rule.source.is_private())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect())
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
     fn local_wireguard_port(&self) -> Option<NonZeroU16> {
         match wireguard_listen_port(&self.wg_config) {
             Ok(port) => port,
@@ -666,20 +796,22 @@ impl<N: Copy> HostFirewall<'_, N> {
         }
     }
 
-    fn firewall(&self, mode: PolicyMode, ports: Option<TransportPorts>) -> Firewall<N> {
+    fn firewall(&self, mode: PolicyMode, stored: &Stored) -> Firewall<N> {
         let local_wg = (mode == PolicyMode::Enforce)
             .then(|| self.local_wireguard_port())
             .flatten();
-        self.firewall_with_wireguard(mode, ports, local_wg)
+        self.firewall_with_wireguard(mode, stored, local_wg)
     }
 
     fn firewall_with_wireguard(
         &self,
         mode: PolicyMode,
-        ports: Option<TransportPorts>,
+        stored: &Stored,
         local_wg: Option<NonZeroU16>,
     ) -> Firewall<N> {
-        let ports = ports.unwrap_or_else(|| TransportPorts::bootstrap(self.roles.agent_nats_port));
+        let ports = stored
+            .transport_ports
+            .unwrap_or_else(|| TransportPorts::bootstrap(self.roles.agent_nats_port));
         let mut policy = host_policy_for(
             self.roles,
             mode,
@@ -702,14 +834,11 @@ impl<N: Copy> HostFirewall<'_, N> {
                 Err(error) => tracing::warn!(%error, "cannot read the LAN peer policy"),
             }
         }
-        match self.cluster_lan_allows() {
-            Ok(records) => policy.cluster_lan_allows = records,
-            Err(error) => tracing::warn!(%error, "cannot read the Cluster LAN firewall policy"),
-        }
+        policy.cluster_lan_allows.clone_from(&stored.cluster_lan);
         Firewall {
             netfilter: self.netfilter,
             table: table(&self.roles.prefix),
-            dir: self.rules_dir(),
+            rules: stored.rules.clone(),
             policy,
         }
     }
@@ -720,19 +849,19 @@ impl<N: Copy> HostFirewall<'_, N> {
         mode_override: Option<PolicyMode>,
         probe: impl FnOnce() -> io::Result<PolicyMode>,
     ) -> Result<(RenderReport, Option<Ruleset>), String> {
-        let current = self.load()?;
-        let (mode, mode_reason) = match (mode_override, current) {
+        let stored = self.load()?;
+        let (mode, mode_reason) = match (mode_override, stored.mode) {
             (Some(mode), persisted) => {
                 let mut reason = format!("override via --mode {}", mode.as_str());
-                if let Some(cfg) = persisted {
-                    let _ = write!(reason, "; persisted: {}", cfg.mode.as_str());
+                if let Some(persisted) = persisted {
+                    let _ = write!(reason, "; persisted: {}", persisted.as_str());
                 }
                 (mode, reason)
             }
-            (None, Some(cfg)) => {
-                let mut reason = format!("persisted in {}", self.config_path().display());
+            (None, Some(persisted)) => {
+                let mut reason = format!("persisted in {}", self.stored_path().display());
                 if let Ok(probed) = probe() {
-                    if probed == cfg.mode {
+                    if probed == persisted {
                         let _ = write!(
                             reason,
                             "; ufw probe: {}",
@@ -750,7 +879,7 @@ impl<N: Copy> HostFirewall<'_, N> {
                         );
                     }
                 }
-                (cfg.mode, reason)
+                (persisted, reason)
             }
             (None, None) => match probe() {
                 Ok(mode) => {
@@ -769,11 +898,6 @@ impl<N: Copy> HostFirewall<'_, N> {
             },
         };
 
-        let transport_ports = match current.and_then(|c| c.transport_ports) {
-            Some(ports) => Some(ports),
-            None => self.initial_transport_ports()?,
-        };
-
         // Validate optional inputs strictly before building through the shared `firewall()` path.
         let ssh_port_sources = collect_ssh_ports(&self.etc_ssh, self.ssh_port_env, |path, err| {
             Err(format!(
@@ -790,12 +914,6 @@ impl<N: Copy> HostFirewall<'_, N> {
         let before_peers = lan_peers.len();
         lan_peers.retain(|key, _| !key.starts_with(REPLICA_LAN_PEER_PREFIX));
         let replica_peers_dropped = before_peers - lan_peers.len();
-        self.cluster_lan_allows().map_err(|e| {
-            format!(
-                "{}: {e} (apply warns and continues without Cluster LAN rules)",
-                self.cluster_lan_allows_path().display()
-            )
-        })?;
         if mode == PolicyMode::Enforce {
             self.lan_databases().map_err(|e| {
                 format!(
@@ -819,7 +937,7 @@ impl<N: Copy> HostFirewall<'_, N> {
         }
 
         // Exact same builder path as `restore()` / `apply()` -> `Firewall::sync()`.
-        let mut fw = self.firewall(mode, transport_ports);
+        let mut fw = self.firewall(mode, &stored);
         if mode == PolicyMode::Enforce && replica_peers_dropped > 0 {
             fw.policy.lan_peers = lan_peers
                 .into_values()
@@ -829,7 +947,7 @@ impl<N: Copy> HostFirewall<'_, N> {
         }
         let (ruleset, operator_rules) = fw.plan().map_err(|e| e.to_string())?;
 
-        let rules_path = self.rules_dir().join(RULES_FILE);
+        let rules_path = self.stored_path();
         let table_comment = ruleset.as_ref().map(|r| r.comment.clone());
         let nft = ruleset.as_ref().map(orbit_firewall::format::ruleset);
         let report = RenderReport {
@@ -871,25 +989,20 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         }
     }
 
-    fn save(&self, config: Configuration) -> Result<(), String> {
-        fs::create_dir_all(&self.roles.state)
-            .map_err(|err| format!("firewall.store_failed: create {}: {err}", self.roles.state))?;
-        let path = self.config_path();
-        let data = serde_json::to_vec(&config).expect("firewall configuration serializes");
-        orbit_host::file_publish(
-            &path,
-            &data,
-            orbit_host::FileMode {
-                owner: None,
-                mode: 0o600,
-            },
-        )
-        .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))
+    fn save(&self, stored: &Stored) -> Result<(), String> {
+        let path = self.stored_path();
+        let data = serde_json::to_vec(stored).expect("the stored firewall serializes");
+        orbit_atomic_file::publish_file(&path, &data, 0o600)
+            .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))
     }
 
-    fn configured(&self) -> Result<Configuration, String> {
-        self.load()?
-            .ok_or_else(|| "firewall.store_failed: firewall was not restored".into())
+    /// The mode and what the node holds, once a start restored them.
+    fn configured(&self) -> Result<(PolicyMode, Stored), String> {
+        let stored = self.load()?;
+        let mode = stored
+            .mode
+            .ok_or("firewall.store_failed: firewall was not restored")?;
+        Ok((mode, stored))
     }
 
     #[cfg(test)]
@@ -924,7 +1037,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         install: impl FnOnce() -> Result<bool, String>,
     ) -> Result<bool, String> {
         let current = self.load()?;
-        let mode = if current.is_none() {
+        let mode = if current.mode.is_none() {
             check_mode(probe)
         } else {
             None
@@ -938,78 +1051,158 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: self.sync_ufw_cluster_lan,
         };
-        let changed = base.apply(current, mode, None)?;
+        let changed = base.apply(&current, mode, &Sent::Nothing)?;
         if install()? {
-            return Ok(self.apply(self.load()?, mode, None)? || changed);
+            return Ok(self.apply(&self.load()?, mode, &Sent::Nothing)? || changed);
         }
         Ok(changed)
     }
 
     fn configure(
         &self,
-        ports: Option<TransportPorts>,
+        sent: &Sent,
         probe: impl FnOnce() -> Option<PolicyMode>,
     ) -> Result<(), String> {
         let _guard = LOCK.lock().expect("firewall lock is poisoned");
         let applied = self
             .load()
-            .and_then(|current| self.apply(current, probe(), ports));
+            .and_then(|current| self.apply(&current, probe(), sent));
         self.install_observation();
         applied.map(drop)
     }
 
+    /// Projects the node's firewall as `sent` and `mode` change it, and keeps what it then holds.
     fn apply(
         &self,
-        current: Option<Configuration>,
+        current: &Stored,
         mode: Option<PolicyMode>,
-        ports: Option<TransportPorts>,
+        sent: &Sent,
     ) -> Result<bool, String> {
-        let Some(mode) = mode.or(current.map(|config| config.mode)) else {
-            if ports.is_some() {
+        let text = |error: ActionError| error.to_string();
+        let mut next = current.clone();
+        match sent {
+            Sent::Snapshot(snapshot) if current.is_older_than(snapshot).map_err(text)? => {
+                next = current.with(snapshot).map_err(text)?;
+            }
+            Sent::Ports(ports) if current.revision == 0 => next.transport_ports = Some(*ports),
+            Sent::Snapshot(_) | Sent::Ports(_) | Sent::Nothing => {}
+        }
+        next.transport_ports = next.transport_ports.or(self.roles.firewall_ports);
+        next.mode = mode.or(current.mode);
+        let Some(mode) = next.mode else {
+            if *sent != Sent::Nothing {
                 return Err("firewall.mode_unknown: cannot apply new transport ports".into());
             }
-            let firewall = self.firewall(PolicyMode::Coexist, None);
-            if self
+            let firewall = self.firewall(PolicyMode::Coexist, &next);
+            let present = self
                 .netfilter
                 .read(&firewall.table)
                 .map_err(|err| err.to_string())?
-                .present
-            {
-                return Ok(false);
-            }
-            return firewall.sync().map_err(|err| err.to_string());
+                .present;
+            let changed = !present && firewall.sync().map_err(|err| err.to_string())?;
+            self.keep(current, &next)?;
+            return Ok(changed);
         };
         // Docker can keep its LAN listeners across a firewall mode change.
         if mode == PolicyMode::Coexist
-            && current.is_none_or(|config| config.mode == PolicyMode::Enforce)
+            && current.mode != Some(PolicyMode::Coexist)
             && !self.lan_databases()?.is_empty()
         {
             return Err("firewall.lan_databases_active: remove managed database LAN binds before switching to coexistence".into());
         }
-        let transport_ports = match ports.or(current.and_then(|config| config.transport_ports)) {
-            Some(ports) => Some(ports),
-            None => self.initial_transport_ports()?,
-        };
-        let next = Configuration {
-            mode,
-            transport_ports,
-        };
-        let firewall = self.firewall(mode, transport_ports);
-        let mut changed = firewall.sync().map_err(|err| err.to_string())?;
-        if mode == PolicyMode::Coexist {
-            let ufw = (self.sync_ufw_cluster_lan)(
-                &self.roles.prefix,
-                &firewall.policy.cluster_lan_allows,
-            )?;
-            for diagnostic in &ufw.diagnostics {
-                tracing::warn!("{diagnostic}");
-            }
-            changed |= ufw.changed;
-        }
-        if Some(next) != current {
-            self.save(next)?;
-        }
+        let (changed, _) = self.commit(current, &next, mode)?;
         Ok(changed)
+    }
+
+    /// Saves `next` unless the node's own file already holds it.
+    fn keep(&self, current: &Stored, next: &Stored) -> Result<(), String> {
+        if next == current && self.stored_path().exists() {
+            return Ok(());
+        }
+        self.save(next)
+    }
+
+    /// Loads the table of `next` and saves it. Answers whether the table changed, and what the external firewall's
+    /// tool had to say. A new snapshot is applied whole or not at all: when a part fails, the table of `current` comes
+    /// back, so the revision the node reports is always the one its table comes from.
+    fn commit(
+        &self,
+        current: &Stored,
+        next: &Stored,
+        mode: PolicyMode,
+    ) -> Result<(bool, Vec<String>), String> {
+        let load = |stored: &Stored, mode: PolicyMode| {
+            let mut changed = self
+                .firewall(mode, stored)
+                .sync()
+                .map_err(|err| err.to_string())?;
+            let mut diagnostics = Vec::new();
+            if mode == PolicyMode::Coexist {
+                let ufw = (self.sync_ufw_cluster_lan)(&self.roles.prefix, &stored.cluster_lan)?;
+                for diagnostic in &ufw.diagnostics {
+                    tracing::warn!("{diagnostic}");
+                }
+                changed |= ufw.changed;
+                diagnostics = ufw.diagnostics;
+            }
+            Ok::<_, String>((changed, diagnostics))
+        };
+        let committed = load(next, mode).and_then(|loaded| {
+            self.keep(current, next)?;
+            Ok(loaded)
+        });
+        match (committed, current.mode) {
+            (Err(error), Some(before)) if next.revision != current.revision => {
+                match load(current, before) {
+                    Ok(_) => Err(error),
+                    Err(restore) => Err(format!("{error}; restore: {restore}")),
+                }
+            }
+            (committed, _) => committed,
+        }
+    }
+
+    /// `firewall.apply`: applies a newer snapshot. A repeat of the applied one touches nothing.
+    fn apply_snapshot(&self, input: &Apply) -> Result<Value, ActionError> {
+        let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let (mode, current) = self.configured().map_err(store_failure)?;
+        let answer = |held: &Stored, changed: bool| {
+            json!({
+                "table": table(&self.roles.prefix),
+                "changed": changed,
+                "rules": held.rules.len(),
+                "revision": held.revision,
+            })
+        };
+        if !current.is_older_than(&input.snapshot)? {
+            return Ok(answer(&current, false));
+        }
+        if let Some(id) = input.adds {
+            let rule = input
+                .snapshot
+                .rules
+                .iter()
+                .find(|rule| rule.id == id)
+                .ok_or_else(input_invalid)?;
+            rules::check(rule).map_err(coded)?;
+            if self
+                .firewall(mode, &current)
+                .admission(rule)
+                .map_err(failure)?
+                == Admission::Protected
+            {
+                let mut out = answer(&current, false);
+                out["protected"] = true.into();
+                return Ok(out);
+            }
+        }
+        let next = current.with(&input.snapshot)?;
+        let (changed, diagnostics) = self.commit(&current, &next, mode).map_err(store_failure)?;
+        let mut out = answer(&next, changed);
+        if !diagnostics.is_empty() {
+            out["diagnostics"] = json!(diagnostics);
+        }
+        Ok(out)
     }
 
     fn observe(
@@ -1017,14 +1210,15 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         probe: impl FnOnce() -> io::Result<PolicyMode>,
     ) -> Result<Option<FirewallState>, String> {
         let _guard = LOCK.lock().expect("firewall lock is poisoned");
-        let Some(config) = self.load()? else {
+        let stored = self.load()?;
+        let Some(mode) = stored.mode else {
             return Ok(None);
         };
         let observed = check_mode(probe);
         let wireguard_listen_port = self.local_wireguard_port();
         let in_sync = match self
-            .firewall_with_wireguard(config.mode, config.transport_ports, wireguard_listen_port)
-            .list()
+            .firewall_with_wireguard(mode, &stored, wireguard_listen_port)
+            .list(None)
         {
             Ok(report) => Some(report.in_sync),
             Err(error) => {
@@ -1033,12 +1227,22 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             }
         };
         Ok(Some(FirewallState {
-            mode: config.mode,
+            mode,
             detected_mode: observed,
-            transport_ports: config.transport_ports,
+            transport_ports: stored.transport_ports,
             in_sync,
             wireguard_listen_port,
+            applied: stored.applied(),
         }))
+    }
+
+    /// The node's rules, its table and its snapshot. It answers before the external firewall could be checked too, with
+    /// the coexistence table such a node runs: the Hub needs the rules to build the first snapshot.
+    fn list(&self) -> Result<Report, String> {
+        let stored = self.load()?;
+        self.firewall(stored.mode.unwrap_or_default(), &stored)
+            .list(stored.applied())
+            .map_err(|error| error.to_string())
     }
 
     fn set_lan_database(
@@ -1051,18 +1255,17 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if listener.is_none() && !records.contains_key(slug) {
             return Ok(None);
         }
-        let config = self.load()?;
-        if listener.is_some() && config.is_none_or(|config| config.mode != PolicyMode::Enforce) {
+        if listener.is_some() && self.load()?.mode != Some(PolicyMode::Enforce) {
             return Ok(None);
         }
-        let config = config.ok_or("firewall.store_failed: firewall was not restored")?;
+        let (mode, stored) = self.configured()?;
         match listener {
             Some(listener) => records.insert(slug.to_owned(), listener),
             None => records.remove(slug),
         };
-        let mut firewall = self.firewall(config.mode, config.transport_ports);
+        let mut firewall = self.firewall(mode, &stored);
         let previous = std::mem::take(&mut firewall.policy.lan_databases);
-        if config.mode == PolicyMode::Enforce {
+        if mode == PolicyMode::Enforce {
             firewall
                 .policy
                 .lan_databases
@@ -1098,18 +1301,17 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if peer.is_none() && !records.contains_key(key) {
             return Ok(None);
         }
-        let config = self.load()?;
-        if peer.is_some() && config.is_none_or(|config| config.mode != PolicyMode::Enforce) {
+        if peer.is_some() && self.load()?.mode != Some(PolicyMode::Enforce) {
             return Ok(None);
         }
-        let config = config.ok_or("firewall.store_failed: firewall was not restored")?;
+        let (mode, stored) = self.configured()?;
         match peer {
             Some(peer) => records.insert(key.to_owned(), peer),
             None => records.remove(key),
         };
-        let mut firewall = self.firewall(config.mode, config.transport_ports);
+        let mut firewall = self.firewall(mode, &stored);
         let previous = std::mem::take(&mut firewall.policy.lan_peers);
-        if config.mode == PolicyMode::Enforce {
+        if mode == PolicyMode::Enforce {
             firewall
                 .policy
                 .lan_peers
@@ -1144,11 +1346,11 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if removed == 0 {
             return Ok(0);
         }
-        let config = self.load()?;
-        if let Some(config) = config {
-            let mut firewall = self.firewall(config.mode, config.transport_ports);
+        let stored = self.load()?;
+        if let Some(mode) = stored.mode {
+            let mut firewall = self.firewall(mode, &stored);
             let previous = std::mem::take(&mut firewall.policy.lan_peers);
-            if config.mode == PolicyMode::Enforce {
+            if mode == PolicyMode::Enforce {
                 firewall
                     .policy
                     .lan_peers
@@ -1185,76 +1387,6 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         }
         Ok(removed)
     }
-
-    fn set_cluster_lan_allows(&self, allows: Vec<ClusterLanAllow>) -> Result<Value, String> {
-        let _guard = LOCK.lock().expect("firewall lock is poisoned");
-        let config = self.configured()?;
-        let normalized: Vec<ClusterLanAllow> = allows
-            .into_iter()
-            .filter(|rule| rule.source.is_private())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let mut firewall = self.firewall(config.mode, config.transport_ports);
-        let previous =
-            std::mem::replace(&mut firewall.policy.cluster_lan_allows, normalized.clone());
-        let mut changed = firewall.sync().map_err(|error| error.to_string())?;
-        let mut diagnostics = Vec::new();
-        if config.mode == PolicyMode::Coexist {
-            match (self.sync_ufw_cluster_lan)(&self.roles.prefix, &normalized) {
-                Ok(ufw) => {
-                    for diagnostic in &ufw.diagnostics {
-                        tracing::warn!("{diagnostic}");
-                    }
-                    changed |= ufw.changed;
-                    diagnostics = ufw.diagnostics;
-                }
-                Err(error) => {
-                    firewall.policy.cluster_lan_allows = previous;
-                    let _ = firewall.sync();
-                    return Err(error);
-                }
-            }
-        }
-        let data = serde_json::to_vec(&normalized).map_err(|error| error.to_string())?;
-        let saved = orbit_host::file_publish(
-            &self.cluster_lan_allows_path(),
-            &data,
-            orbit_host::FileMode {
-                owner: None,
-                mode: 0o600,
-            },
-        );
-        if let Err(error) = saved {
-            firewall.policy.cluster_lan_allows = previous.clone();
-            let rollback = firewall.sync();
-            let ufw_rollback = if config.mode == PolicyMode::Coexist {
-                (self.sync_ufw_cluster_lan)(&self.roles.prefix, &previous).map(drop)
-            } else {
-                Ok(())
-            };
-            if let Err(err) = rollback {
-                return Err(format!(
-                    "save Cluster LAN firewall policy: {error}; restore: {err}"
-                ));
-            }
-            if let Err(err) = ufw_rollback {
-                return Err(format!(
-                    "save Cluster LAN firewall policy: {error}; ufw restore: {err}"
-                ));
-            }
-            return Err(format!("save Cluster LAN firewall policy: {error}"));
-        }
-        let mut out = json!({
-            "table": firewall.table,
-            "changed": changed,
-            "rules": normalized.len(),
-        });
-        if !diagnostics.is_empty() {
-            out["diagnostics"] = json!(diagnostics);
-        }
-        Ok(out)
-    }
 }
 
 /// Installs the scoped LAN policy before returning a listener the database can publish.
@@ -1280,8 +1412,7 @@ pub(super) fn bulk_port(settings: &roles::Settings) -> NonZeroU16 {
     HostFirewall::system(settings)
         .load()
         .ok()
-        .flatten()
-        .and_then(|config| config.transport_ports)
+        .and_then(|stored| stored.transport_ports)
         .or(settings.firewall_ports)
         .and_then(|ports| ports.bulk)
         .unwrap_or(orbit_proto::firewall::BULK_PEER_PORT)
@@ -1302,72 +1433,40 @@ pub(super) fn remove_lan_peers_with_prefix(
     HostFirewall::system(settings).remove_lan_peers_with_prefix(prefix)
 }
 
-fn failure(error: orbit_firewall::Failure) -> orbit_proto::ActionError {
-    orbit_proto::ActionError::from(error.to_string()).with_code(error.code)
+fn failure(error: orbit_firewall::Failure) -> ActionError {
+    ActionError::from(error.to_string()).with_code(error.code)
 }
 
-fn with_firewall<T>(
-    roles: &roles::Settings,
-    run: impl FnOnce(Firewall<NodeNetfilter>) -> Result<T, orbit_firewall::Failure>,
-) -> Result<T, orbit_proto::ActionError> {
-    let _guard = LOCK.lock().expect("firewall lock is poisoned");
-    let host = HostFirewall::system(roles);
-    let config = host.configured()?;
-    run(host.firewall(config.mode, config.transport_ports)).map_err(failure)
+/// An error whose text starts with its `firewall.*` code. One without is a failed apply.
+fn store_failure(error: String) -> ActionError {
+    let code = error
+        .split(':')
+        .next()
+        .filter(|code| code.starts_with("firewall."))
+        .unwrap_or("firewall.apply_failed")
+        .to_owned();
+    ActionError::from(error).with_code(code)
 }
 
-/// Parses Hub transport configuration on role changes.
-pub(super) fn parse_ports(params: &Value) -> Result<Option<TransportPorts>, String> {
-    Option::<TransportPorts>::deserialize(&params["transport_ports"])
-        .map_err(|err| format!("invalid transport_ports: {err}"))
+/// `firewall.apply`.
+pub fn apply(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let input = Apply::deserialize(params).map_err(|_| input_invalid())?;
+    HostFirewall::system(&ctx.roles).apply_snapshot(&input)
 }
 
-fn ensure(
-    ctx: &Context,
-    action: Verdict,
-    params: &Value,
-) -> Result<Value, orbit_proto::ActionError> {
-    let input = Mutation::<RuleInput>::deserialize(params).map_err(|_| {
-        orbit_proto::ActionError::from("firewall.input_invalid").with_code("firewall.input_invalid")
-    })?;
-    let rule = rules::rule_input(action, input.rule)
-        .map_err(|code| orbit_proto::ActionError::from(code).with_code(code))?;
-    with_firewall(&ctx.roles, |fw| fw.ensure(rule))
-}
-
-/// `firewall.allow`.
-pub fn allow(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
-    ensure(ctx, Verdict::Allow, params)
-}
-
-/// `firewall.deny`.
-pub fn deny(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
-    ensure(ctx, Verdict::Deny, params)
-}
-
-/// `firewall.remove`.
-pub fn remove(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
-    let input = Mutation::<IdentityInput>::deserialize(params).map_err(|_| {
-        orbit_proto::ActionError::from("firewall.input_invalid").with_code("firewall.input_invalid")
-    })?;
-    let identity = rules::identity_input(input.rule)
-        .map_err(|code| orbit_proto::ActionError::from(code).with_code(code))?;
-    with_firewall(&ctx.roles, |fw| fw.remove(&identity))
-}
-
-/// `firewall.cluster_lan`: applies Orbit's Cluster LAN allow rules in every mode (`enforce` and `coexist`).
-pub fn cluster_lan(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
-    let input = ClusterLanRules::deserialize(params).map_err(|_| {
-        orbit_proto::ActionError::from("firewall.input_invalid").with_code("firewall.input_invalid")
-    })?;
-    HostFirewall::system(&ctx.roles)
-        .set_cluster_lan_allows(input.allows)
-        .map_err(|error| orbit_proto::ActionError::from(error).with_code("firewall.apply_failed"))
+/// An order from a Hub before snapshots, still queued when this agent started. It changed one part of the firewall, and
+/// only a whole snapshot does now: the Hub settles the change from what this node reports.
+pub fn retired(kind: &str) -> ActionError {
+    ActionError::coded(
+        "firewall.order_retired",
+        format_args!("{kind} is no longer carried out: this agent takes firewall.apply"),
+    )
 }
 
 /// `firewall.list`.
 pub fn list(ctx: &Context) -> Result<Report, String> {
-    with_firewall(&ctx.roles, |fw| fw.list()).map_err(|error| error.to_string())
+    let _guard = LOCK.lock().expect("firewall lock is poisoned");
+    HostFirewall::system(&ctx.roles).list()
 }
 
 /// `firewall.audit`: changes nothing, and reports what it cannot read section by section.
@@ -1397,7 +1496,7 @@ pub fn restore(roles: &roles::Settings) -> Result<(), String> {
 pub(super) fn prepare_process_ports(roles: &roles::Settings) -> Result<(), String> {
     let host = HostFirewall::system(roles);
     if (host.process_ports_ready)(roles) {
-        return host.configure(None, || None);
+        return host.configure(&Sent::Nothing, || None);
     }
     host.restore_with(probe_mode, || {
         NodeNetfilter::classify_process_ports().map_err(|e| e.to_string())?;
@@ -1406,22 +1505,19 @@ pub(super) fn prepare_process_ports(roles: &roles::Settings) -> Result<(), Strin
     .map(drop)
 }
 
-/// Persists Hub transport configuration and projects it with the current role marks and rules.
-pub(crate) fn sync(roles: &roles::Settings, ports: Option<TransportPorts>) -> Result<(), String> {
-    configure(roles, ports, || None)
+/// Keeps what an order sent and projects it with the current role marks.
+pub(crate) fn sync(roles: &roles::Settings, sent: &Sent) -> Result<(), String> {
+    configure(roles, sent, || None)
 }
 
-/// Rechecks the external firewall and projects the confirmed mode, transport configuration and rules.
-pub(crate) fn reconcile(
-    roles: &roles::Settings,
-    ports: Option<TransportPorts>,
-) -> Result<(), String> {
-    configure(roles, ports, || check_mode(probe_mode))
+/// [`sync`], after it checked the external firewall again.
+pub(crate) fn reconcile(roles: &roles::Settings, sent: &Sent) -> Result<(), String> {
+    configure(roles, sent, || check_mode(probe_mode))
 }
 
 fn configure(
     roles: &roles::Settings,
-    ports: Option<TransportPorts>,
+    sent: &Sent,
     probe: impl FnOnce() -> Option<PolicyMode>,
 ) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
@@ -1429,7 +1525,7 @@ fn configure(
         tracing::debug!("skipping firewall sync without root privileges");
         return Ok(());
     }
-    HostFirewall::system(roles).configure(ports, probe)
+    HostFirewall::system(roles).configure(sent, probe)
 }
 
 /// Checks for mode and table drift on the existing node-state observation cadence.
@@ -1568,7 +1664,7 @@ pub(crate) mod tests {
     use orbit_firewall::Failure;
     use orbit_firewall::nft::{Element, Expr, Ruleset, Set, Verdict as NftVerdict};
     use orbit_firewall::store::{Live, Netfilter};
-    use orbit_proto::firewall::ClusterLanProtocol;
+    use orbit_proto::firewall::{ClusterLanProtocol, Transport, Verdict};
 
     use super::*;
 
@@ -1706,7 +1802,16 @@ pub(crate) mod tests {
             roles: &roles::Settings,
             ports: Option<TransportPorts>,
         ) -> Result<(), String> {
-            self.host(roles).configure(ports, || None)
+            self.send(roles, &ports.into())
+        }
+
+        pub(crate) fn send(&self, roles: &roles::Settings, sent: &Sent) -> Result<(), String> {
+            self.host(roles).configure(sent, || None)
+        }
+
+        /// The snapshot the node reports.
+        pub(crate) fn applied(&self, roles: &roles::Settings) -> Option<Applied> {
+            self.host(roles).load().unwrap().applied()
         }
 
         pub(crate) fn set_lan_peer(
@@ -1729,20 +1834,12 @@ pub(crate) mod tests {
 
         pub(crate) fn save_deny(&self, roles: &roles::Settings) {
             let host = self.host(roles);
-            let config = host.configured().unwrap();
-            let rule = rules::rule_input(
-                Verdict::Deny,
-                RuleInput {
-                    id: 1,
-                    port: "5432".into(),
-                    protocol: "tcp".into(),
-                    source: "any".into(),
-                },
-            )
-            .unwrap();
-            host.firewall(config.mode, config.transport_ports)
-                .ensure(rule)
-                .unwrap();
+            let (mode, current) = host.configured().unwrap();
+            let next = Stored {
+                rules: vec![rule(1, Verdict::Deny, "5432")],
+                ..current.clone()
+            };
+            host.commit(&current, &next, mode).unwrap();
         }
 
         pub(crate) fn assert_deny(&self) {
@@ -1751,6 +1848,39 @@ pub(crate) mod tests {
                     && rule.comment == "orbit:rule-1"
                     && rule.exprs.last() == Some(&Expr::Verdict(NftVerdict::Drop))
             }));
+        }
+    }
+
+    fn rule(id: u64, action: Verdict, port: &str) -> FirewallRule {
+        FirewallRule {
+            id,
+            action,
+            port: port.into(),
+            protocol: Transport::Tcp,
+            source: "any".into(),
+        }
+    }
+
+    fn lan(last: u8, protocol: ClusterLanProtocol, port: u16) -> ClusterLanAllow {
+        ClusterLanAllow {
+            source: [192, 168, 6, last].into(),
+            protocol,
+            port: NonZeroU16::new(port).unwrap(),
+        }
+    }
+
+    fn snapshot(
+        revision: u64,
+        rules: Vec<FirewallRule>,
+        cluster_lan: Vec<ClusterLanAllow>,
+    ) -> Snapshot {
+        Snapshot::new(revision, rules, test_ports(), cluster_lan)
+    }
+
+    fn only(snapshot: Snapshot) -> Apply {
+        Apply {
+            snapshot,
+            adds: None,
         }
     }
 
@@ -1862,7 +1992,7 @@ pub(crate) mod tests {
                 host.restore_on_start(|| Ok(PolicyMode::Enforce), || Ok(true))
                     .unwrap();
                 replaces.push(kernel.replaces.get());
-                host.configure(None, || None).unwrap();
+                host.configure(&Sent::Nothing, || None).unwrap();
                 replaces.push(kernel.replaces.get());
             }
             assert_eq!(kernel.observation.borrow().is_none(), refused);
@@ -1914,7 +2044,7 @@ pub(crate) mod tests {
             Err("classifier failed".into())
         });
         assert!(failure.is_err());
-        host.configure(None, || None).unwrap();
+        host.configure(&Sent::Nothing, || None).unwrap();
         assert!(has("floor:docker-private"));
         assert!(!has("floor:process-private"));
     }
@@ -1942,17 +2072,22 @@ pub(crate) mod tests {
         assert_eq!(host.set_lan_database("pg", Some(listener)).unwrap(), None);
         assert!(!has_lan_rule());
 
-        host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
+        host.configure(&Sent::Nothing, || Some(PolicyMode::Enforce))
+            .unwrap();
         assert_eq!(
             host.set_lan_database("pg", Some(listener)).unwrap(),
             Some(listener)
         );
         assert!(has_lan_rule());
-        assert!(host.configure(None, || Some(PolicyMode::Coexist)).is_err());
+        assert!(
+            host.configure(&Sent::Nothing, || Some(PolicyMode::Coexist))
+                .is_err()
+        );
         assert!(has_lan_rule());
 
         host.set_lan_database("pg", None).unwrap();
-        host.configure(None, || Some(PolicyMode::Coexist)).unwrap();
+        host.configure(&Sent::Nothing, || Some(PolicyMode::Coexist))
+            .unwrap();
         assert!(!has_lan_rule());
     }
 
@@ -1985,7 +2120,8 @@ pub(crate) mod tests {
         assert!(!has_peer_rule());
 
         // Enforce mode installs the input rule and persists lan_peers.json.
-        host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
+        host.configure(&Sent::Nothing, || Some(PolicyMode::Enforce))
+            .unwrap();
         assert_eq!(
             host.set_lan_peer("incus-peer:worker-1", Some(peer))
                 .unwrap(),
@@ -2004,7 +2140,7 @@ pub(crate) mod tests {
         assert_eq!(remaining["incus-peer:worker-1"], peer);
 
         // A later firewall converge reloads lan_peers.json and retains the rule.
-        host.configure(None, || None).unwrap();
+        host.configure(&Sent::Nothing, || None).unwrap();
         assert!(has_peer_rule());
 
         // A failing netfilter replace must not write the new peer to disk.
@@ -2037,7 +2173,8 @@ pub(crate) mod tests {
         let settings = settings(&dir);
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
-        host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
+        host.configure(&Sent::Nothing, || Some(PolicyMode::Enforce))
+            .unwrap();
 
         let peer = |port| LanPeerPort {
             source: "192.168.6.12".parse().unwrap(),
@@ -2095,13 +2232,18 @@ pub(crate) mod tests {
         assert!(host.restore(failing_probe).unwrap());
         assert_default_drop(&kernel.ruleset(), false);
         kernel.assert_deny();
-        assert!(!host.config_path().exists());
+        assert_eq!(host.load().unwrap().mode, None);
         assert!(host.observe(failing_probe).unwrap().is_none());
+        let listed = host.list().unwrap();
+        assert!(listed.in_sync);
+        assert_eq!(listed.rules[0].id, 1);
 
-        host.configure(None, || check_mode(failing_probe)).unwrap();
-        assert!(!host.config_path().exists());
-        host.configure(None, || Some(PolicyMode::Coexist)).unwrap();
-        assert_eq!(host.configured().unwrap().mode, PolicyMode::Coexist);
+        host.configure(&Sent::Nothing, || check_mode(failing_probe))
+            .unwrap();
+        assert_eq!(host.load().unwrap().mode, None);
+        host.configure(&Sent::Nothing, || Some(PolicyMode::Coexist))
+            .unwrap();
+        assert_eq!(host.configured().unwrap().0, PolicyMode::Coexist);
         assert_default_drop(&kernel.ruleset(), false);
         kernel.assert_deny();
     }
@@ -2112,17 +2254,18 @@ pub(crate) mod tests {
         let settings = settings(&dir);
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
-        host.firewall(PolicyMode::Enforce, Some(test_ports()))
+        host.firewall(PolicyMode::Enforce, &with_ports(test_ports()))
             .sync()
             .unwrap();
         let previous = kernel.ruleset();
 
         assert!(!host.restore(failing_probe).unwrap());
         assert_eq!(kernel.ruleset(), previous);
-        assert!(!host.config_path().exists());
+        assert_eq!(host.load().unwrap().mode, None);
 
-        host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
-        assert_eq!(host.configured().unwrap().mode, PolicyMode::Enforce);
+        host.configure(&Sent::Nothing, || Some(PolicyMode::Enforce))
+            .unwrap();
+        assert_eq!(host.configured().unwrap().0, PolicyMode::Enforce);
     }
 
     #[test]
@@ -2158,7 +2301,7 @@ pub(crate) mod tests {
                 realtime: realtime.and_then(NonZeroU16::new),
                 ..test_ports()
             };
-            let stored = host.configured().unwrap();
+            let (_, stored) = host.configured().unwrap();
             assert_eq!(stored.transport_ports, Some(expected));
             let applied = kernel.ruleset();
             assert!(
@@ -2179,7 +2322,7 @@ pub(crate) mod tests {
             host.restore(|| panic!("boot must use the migrated configuration"))
                 .unwrap();
             assert_eq!(kernel.ruleset(), applied);
-            fs::remove_file(host.config_path()).unwrap();
+            fs::remove_file(host.stored_path()).unwrap();
         }
     }
 
@@ -2221,14 +2364,18 @@ pub(crate) mod tests {
         assert!(observed.needs_reconcile());
 
         kernel.fail_replace.set(true);
-        assert!(host.configure(None, || check_mode(probe)).is_err());
-        assert_eq!(host.configured().unwrap().mode, PolicyMode::Coexist);
+        assert!(
+            host.configure(&Sent::Nothing, || check_mode(probe))
+                .is_err()
+        );
+        assert_eq!(host.configured().unwrap().0, PolicyMode::Coexist);
         assert_default_drop(&kernel.ruleset(), false);
         kernel.assert_deny();
         assert!(host.observe(probe).unwrap().unwrap().needs_reconcile());
 
         kernel.fail_replace.set(false);
-        host.configure(None, || check_mode(probe)).unwrap();
+        host.configure(&Sent::Nothing, || check_mode(probe))
+            .unwrap();
         assert_default_drop(&kernel.ruleset(), true);
         kernel.assert_deny();
         assert!(!host.observe(probe).unwrap().unwrap().needs_reconcile());
@@ -2237,6 +2384,13 @@ pub(crate) mod tests {
         host.restore(failing_probe).unwrap();
         assert_default_drop(&kernel.ruleset(), true);
         kernel.assert_deny();
+    }
+
+    fn with_ports(ports: TransportPorts) -> Stored {
+        Stored {
+            transport_ports: Some(ports),
+            ..Stored::default()
+        }
     }
 
     fn test_ports() -> TransportPorts {
@@ -2295,13 +2449,9 @@ pub(crate) mod tests {
                 format!("[Interface]\nListenPort = {local}\n"),
             )
             .unwrap();
-            host.set_cluster_lan_allows(vec![ClusterLanAllow {
-                source: "192.168.6.40".parse().unwrap(),
-                protocol: ClusterLanProtocol::Udp,
-                port: NonZeroU16::new(local).unwrap(),
-            }])
-            .unwrap();
-            kernel.configure(&settings, Some(test_ports())).unwrap();
+            let peers = vec![lan(40, ClusterLanProtocol::Udp, local)];
+            host.apply_snapshot(&only(snapshot(u64::from(local), Vec::new(), peers)))
+                .unwrap();
             let table = kernel.ruleset();
             let text = orbit_firewall::format::ruleset(&table);
             assert!(!text.contains(r#"comment "floor:wireguard""#), "{text}");
@@ -2322,23 +2472,18 @@ pub(crate) mod tests {
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
         fs::write(&host.wg_config, "[Interface]\nListenPort = 51822\n").unwrap();
-        let firewall = host.firewall(PolicyMode::Enforce, Some(test_ports()));
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        kernel.configure(&settings, Some(test_ports())).unwrap();
+        let held = kernel.ruleset();
         for port in ["51821", "51822"] {
-            let rule = rules::rule_input(
-                Verdict::Deny,
-                RuleInput {
-                    id: 1,
-                    port: port.into(),
-                    protocol: "udp".into(),
-                    source: "any".into(),
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                firewall.ensure(rule).unwrap_err().code,
-                "firewall.protected_port"
-            );
+            let refused = host.apply_snapshot(&Apply {
+                snapshot: snapshot(1, vec![rule(1, Verdict::Deny, port)], Vec::new()),
+                adds: Some(1),
+            });
+            assert_eq!(refused.unwrap_err().code(), "firewall.protected_port");
         }
+        assert_eq!(kernel.ruleset(), held);
+        assert_eq!(kernel.applied(&settings), None);
     }
 
     #[test]
@@ -2354,7 +2499,7 @@ pub(crate) mod tests {
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
         assert!(
-            host.firewall(PolicyMode::Enforce, None)
+            host.firewall(PolicyMode::Enforce, &Stored::default())
                 .policy
                 .wireguard_ports
                 .is_empty()
@@ -2364,7 +2509,9 @@ pub(crate) mod tests {
             "[Interface]\nListenPort = 51821 # configured\n[Peer]\n",
         )
         .unwrap();
-        let policy = host.firewall(PolicyMode::Enforce, None).policy;
+        let policy = host
+            .firewall(PolicyMode::Enforce, &Stored::default())
+            .policy;
         assert!(policy.wireguard_ports.is_empty());
         assert_eq!(policy.protected_wireguard_ports, [51821]);
         assert!(
@@ -2388,7 +2535,7 @@ pub(crate) mod tests {
         let host = kernel.host(&settings);
         let labels = |ports: TransportPorts| {
             let mut labels: Vec<(String, u16)> = host
-                .firewall(PolicyMode::Enforce, Some(ports))
+                .firewall(PolicyMode::Enforce, &with_ports(ports))
                 .policy
                 .role_ports
                 .iter()
@@ -2432,7 +2579,7 @@ pub(crate) mod tests {
             let ports = || {
                 kernel
                     .host(&ctx.roles)
-                    .firewall(PolicyMode::Enforce, Some(test_ports()))
+                    .firewall(PolicyMode::Enforce, &with_ports(test_ports()))
                     .policy
                     .role_ports
                     .len()
@@ -2779,7 +2926,7 @@ Port invalid
         assert!(text.contains("4252/tcp [nats]"));
         assert!(text.contains("# operator_rules: 2 ("));
         assert!(text.contains(&format!("# table_comment: {}", rendered_ruleset.comment)));
-        assert!(text.contains("Hub converge sending different transport_ports"));
+        assert!(text.contains("the Hub's next snapshot replaces the operator rules"));
         assert!(text.contains("table inet orbit_firewall {"));
         assert!(text.contains(&format!("comment \"{}\"", rendered_ruleset.comment)));
 
@@ -3011,12 +3158,12 @@ Port invalid
         kernel.restore(&s, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(enforce_ruleset, kernel.ruleset());
 
-        // Even when firewall.json already persists coexist, --mode enforce previews enforce without writing.
-        fs::write(
-            dir.path().join("firewall.json"),
-            r#"{"mode":"coexist","transport_ports":null}"#,
-        )
-        .unwrap();
+        // Even when the node already runs in coexist, --mode enforce previews enforce without writing.
+        let coexist = Stored {
+            mode: Some(PolicyMode::Coexist),
+            ..with_ports(test_ports())
+        };
+        fs::write(ro_host.stored_path(), serde_json::to_vec(&coexist).unwrap()).unwrap();
         let before = dir_snapshot(dir.path());
         let (override_report, override_ruleset) = ro_host
             .render(Some(PolicyMode::Enforce), ufw_active)
@@ -3114,7 +3261,7 @@ Port invalid
         );
         fs::remove_file(state.join("orbit/agent/lan_peers.json")).unwrap();
 
-        // Failing ufw probe without firewall.json and without --mode fails clearly.
+        // Failing ufw probe without a persisted mode and without --mode fails clearly.
         let err = ro_host.render(None, failing_probe).unwrap_err();
         assert!(err.contains("cannot determine firewall mode"), "{err}");
     }
@@ -3143,7 +3290,6 @@ Port invalid
 
     #[test]
     fn cluster_lan_allows_apply_in_coexist_mode_sync_ufw_and_survive_restore() {
-        use std::net::Ipv4Addr;
         use std::sync::Mutex as StdMutex;
 
         static UFW_CALLS: StdMutex<Vec<(String, Vec<ClusterLanAllow>)>> = StdMutex::new(Vec::new());
@@ -3171,20 +3317,12 @@ Port invalid
         host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
         assert!(kernel.table.borrow().is_none(), "no rules -> no table yet");
 
-        let wg = ClusterLanAllow {
-            source: Ipv4Addr::new(192, 168, 6, 40),
-            protocol: ClusterLanProtocol::Udp,
-            port: NonZeroU16::new(51820).unwrap(),
-        };
-        let caddy_https = ClusterLanAllow {
-            source: Ipv4Addr::new(192, 168, 6, 20),
-            protocol: ClusterLanProtocol::Tcp,
-            port: NonZeroU16::new(8443).unwrap(),
-        };
+        let wg = lan(40, ClusterLanProtocol::Udp, 51820);
+        let caddy_https = lan(20, ClusterLanProtocol::Tcp, 8443);
 
-        let out = host.set_cluster_lan_allows(vec![wg, caddy_https]).unwrap();
+        let sent = snapshot(1, Vec::new(), vec![wg, caddy_https]);
+        let out = host.apply_snapshot(&only(sent)).unwrap();
         assert_eq!(out["changed"], true);
-        assert_eq!(out["rules"], 2);
         let ruleset = kernel.ruleset();
         assert_default_drop(&ruleset, false);
         assert_eq!(
@@ -3226,9 +3364,238 @@ Port invalid
         );
 
         // Clearing removes the coexist table and clears UFW.
-        host.set_cluster_lan_allows(Vec::new()).unwrap();
+        host.apply_snapshot(&only(snapshot(2, Vec::new(), Vec::new())))
+            .unwrap();
         assert!(kernel.table.borrow().is_none());
         let cleared = UFW_CALLS.lock().unwrap().last().unwrap().clone();
         assert!(cleared.1.is_empty());
+    }
+    #[test]
+    fn stale_or_conflicting_revision_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        let applied = snapshot(5, vec![rule(1, Verdict::Deny, "25")], Vec::new());
+        host.apply_snapshot(&only(applied.clone())).unwrap();
+        let held = (kernel.ruleset(), host.load().unwrap());
+
+        let other = |revision| snapshot(revision, vec![rule(2, Verdict::Allow, "25")], Vec::new());
+        for (sent, code) in [
+            (other(4), "firewall.revision_stale"),
+            (other(5), "firewall.revision_conflict"),
+            (other(0), "firewall.input_invalid"),
+            // An older number with the content the node holds is no repeat either.
+            (
+                Snapshot {
+                    revision: 4,
+                    ..applied.clone()
+                },
+                "firewall.revision_stale",
+            ),
+        ] {
+            let error = host.apply_snapshot(&only(sent.clone())).unwrap_err();
+            assert_eq!(error.code(), code);
+            // The same content inside a converge is refused as well.
+            let error = kernel
+                .send(&settings, &Sent::Snapshot(Box::new(sent)))
+                .unwrap_err();
+            assert!(error.starts_with(code), "{error}");
+        }
+        assert_eq!((kernel.ruleset(), host.load().unwrap()), held);
+        let state = host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
+        assert_eq!(state.applied, Some(applied.applied()));
+    }
+
+    #[test]
+    fn repeating_the_applied_revision_changes_nothing() {
+        for mode in [PolicyMode::Enforce, PolicyMode::Coexist] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(&dir);
+            let kernel = TestKernel::default();
+            let host = kernel.host(&settings);
+            host.restore(|| Ok(mode)).unwrap();
+            let sent = only(snapshot(
+                1,
+                vec![rule(1, Verdict::Deny, "25")],
+                vec![lan(40, ClusterLanProtocol::Udp, 51820)],
+            ));
+            assert_eq!(host.apply_snapshot(&sent).unwrap()["changed"], true);
+            let (replaces, files) = (kernel.replaces.get(), dir_snapshot(dir.path()));
+            // Not even the kernel is read: a table it could not read stays out of the answer.
+            kernel.fail_read.set(true);
+            let again = host.apply_snapshot(&sent).unwrap();
+            assert_eq!(
+                again,
+                json!({"table": "orbit_firewall", "changed": false, "rules": 1, "revision": 1})
+            );
+            assert_eq!(kernel.replaces.get(), replaces);
+            assert_eq!(dir_snapshot(dir.path()), files);
+        }
+    }
+
+    #[test]
+    fn a_refused_or_protected_addition_leaves_the_applied_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        fs::create_dir_all(settings.role_marks()).unwrap();
+        fs::write(Path::new(&settings.role_marks()).join("nats"), "installed").unwrap();
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        let first = snapshot(1, vec![rule(1, Verdict::Allow, "8080")], Vec::new());
+        host.apply_snapshot(&only(first.clone())).unwrap();
+        let add = |revision, added: FirewallRule| Apply {
+            adds: Some(added.id),
+            snapshot: snapshot(
+                revision,
+                vec![rule(1, Verdict::Allow, "8080"), added],
+                Vec::new(),
+            ),
+        };
+
+        // The node's floor already opens its broker port.
+        let protected = host
+            .apply_snapshot(&add(2, rule(2, Verdict::Allow, "4252")))
+            .unwrap();
+        assert_eq!(protected["protected"], true);
+        assert_eq!(protected["revision"], 1);
+        assert_eq!(kernel.applied(&settings), Some(first.applied()));
+
+        // On a shared host a new allow is refused, and the one the node held stays with any later snapshot.
+        host.configure(&Sent::Nothing, || Some(PolicyMode::Coexist))
+            .unwrap();
+        let error = host
+            .apply_snapshot(&add(3, rule(3, Verdict::Allow, "9000")))
+            .unwrap_err();
+        assert_eq!(error.code(), "firewall.allow_unavailable");
+        assert_eq!(kernel.applied(&settings), Some(first.applied()));
+        host.apply_snapshot(&add(4, rule(4, Verdict::Deny, "9001")))
+            .unwrap();
+        let comments: Vec<_> = kernel
+            .ruleset()
+            .rules
+            .iter()
+            .filter(|rule| rule.chain == "input" && rule.comment.starts_with("orbit:"))
+            .map(|rule| rule.comment.clone())
+            .collect();
+        assert_eq!(comments, ["orbit:rule-1", "orbit:rule-4"]);
+    }
+
+    #[test]
+    fn a_snapshot_that_fails_midway_brings_the_former_table_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let mut host = kernel.host(&settings);
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        let first = snapshot(1, vec![rule(1, Verdict::Deny, "25")], Vec::new());
+        host.apply_snapshot(&only(first.clone())).unwrap();
+        let held = kernel.ruleset();
+        // The external firewall refuses the new peer after the kernel took the table.
+        host.sync_ufw_cluster_lan = |_, allows| {
+            if allows.is_empty() {
+                Ok(Default::default())
+            } else {
+                Err("ufw refused".into())
+            }
+        };
+        let next = snapshot(2, Vec::new(), vec![lan(40, ClusterLanProtocol::Udp, 51820)]);
+        let error = host.apply_snapshot(&only(next)).unwrap_err();
+        assert_eq!(error.code(), "firewall.apply_failed");
+        assert_eq!(kernel.ruleset(), held);
+        assert_eq!(kernel.applied(&settings), Some(first.applied()));
+    }
+
+    #[test]
+    fn the_files_of_an_earlier_agent_convert_once_to_the_same_table() {
+        for mode in [PolicyMode::Enforce, PolicyMode::Coexist] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(&dir);
+            fs::create_dir_all(settings.role_marks()).unwrap();
+            fs::write(Path::new(&settings.role_marks()).join("nats"), "installed").unwrap();
+            let wg = lan(40, ClusterLanProtocol::Udp, 51820);
+            let rules = [
+                rule(7, Verdict::Allow, "8080"),
+                rule(3, Verdict::Deny, "5432"),
+            ];
+            let earlier = [
+                (
+                    "firewall.json",
+                    json!({"mode": mode, "transport_ports": test_ports()}),
+                ),
+                ("firewall/rules.json", json!({"rules": rules})),
+                ("cluster-lan-allows.json", json!([wg])),
+            ];
+            fs::create_dir_all(dir.path().join("firewall")).unwrap();
+            for (name, content) in &earlier {
+                fs::write(dir.path().join(name), content.to_string()).unwrap();
+            }
+            let kernel = TestKernel::default();
+            let host = kernel.host(&settings);
+            // The table the earlier agent loaded: its policy with the peers of its file, and the rules of its file.
+            let mut policy = host_policy_for(&settings, mode, vec![22], test_ports(), None);
+            policy.cluster_lan_allows = vec![wg];
+            let (input, forward) = rules::table_rules(&rules);
+            let before = orbit_firewall::policy::render_with_policy(
+                "orbit_firewall",
+                &input,
+                &forward,
+                &policy,
+            )
+            .unwrap();
+            (&kernel).replace(&before).unwrap();
+            let replaces = kernel.replaces.get();
+
+            host.restore(|| panic!("the mode is known")).unwrap();
+            assert_eq!(kernel.replaces.get(), replaces, "{mode:?}: the same table");
+            assert_eq!(kernel.applied(&settings), None, "no snapshot applied yet");
+            // An agent update that rolls back finds its files as they were.
+            for (name, content) in &earlier {
+                let left = fs::read_to_string(dir.path().join(name)).unwrap();
+                assert_eq!(left, content.to_string(), "{name}");
+            }
+
+            // They count once: what they say later is not read again.
+            fs::write(dir.path().join("firewall/rules.json"), r#"{"rules":[]}"#).unwrap();
+            fs::write(dir.path().join("cluster-lan-allows.json"), "damaged").unwrap();
+            kernel.reboot();
+            host.restore(|| panic!("the mode is known")).unwrap();
+            assert_eq!(kernel.ruleset(), before, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn ports_without_a_snapshot_count_only_until_the_first_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        let ports = |nats| TransportPorts {
+            nats: NonZeroU16::new(nats).unwrap(),
+            ..test_ports()
+        };
+        let held = || host.load().unwrap().transport_ports.unwrap().nats.get();
+        kernel.configure(&settings, Some(ports(4300))).unwrap();
+        assert_eq!(held(), 4300);
+
+        // The order of a new Hub carries both; the snapshot's ports count.
+        let sent = Sent::of(&json!({
+            "transport_ports": ports(4301),
+            SNAPSHOT_PARAM: snapshot(1, Vec::new(), Vec::new()),
+        }))
+        .unwrap();
+        kernel.send(&settings, &sent).unwrap();
+        assert_eq!(held(), 4252);
+        kernel.configure(&settings, Some(ports(4302))).unwrap();
+        assert_eq!(held(), 4252);
+
+        let later = json!({SNAPSHOT_PARAM: {"revision": 2, "added_later": true}});
+        assert_eq!(
+            Sent::of(&later).unwrap_err().code(),
+            "firewall.input_invalid"
+        );
     }
 }

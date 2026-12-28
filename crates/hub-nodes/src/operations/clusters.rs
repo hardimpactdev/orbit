@@ -1796,6 +1796,7 @@ mod tests {
             },
             offline_since: None,
             tags: Vec::new(),
+            firewall: Default::default(),
         }
     }
 

@@ -754,7 +754,11 @@ pub async fn run(
             && let Some(_hold) = running.hold()
         {
             let settings = settings.clone();
-            match tokio::task::spawn_blocking(move || firewall::reconcile(&settings, None)).await {
+            match tokio::task::spawn_blocking(move || {
+                firewall::reconcile(&settings, &firewall::Sent::Nothing)
+            })
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(%error, "firewall reconciliation failed"),
                 Err(error) => tracing::warn!(%error, "firewall reconciliation task failed"),

@@ -275,6 +275,7 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
         transport_ports: Some(s.firewall_ports.transport()),
         in_sync: Some(true),
         wireguard_listen_port: None,
+        applied: None,
     });
     s.node_states.record_receipt(settled, Utc::now());
     let sent = s.bus.agent().unwrap().runs().len();

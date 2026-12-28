@@ -497,6 +497,8 @@ pub struct AppState {
     pub events: realtime::Outbox,
     /// Configured ports used by the deny guard and managed list.
     pub firewall_ports: firewall::HubPorts,
+    /// Which firewall snapshots the catch-up already tried.
+    pub firewall_attempts: firewall::snapshot::Attempts,
     /// Explicit opt-in policy and private repository allowlist for `ci:scaleset:macos-native`.
     pub macos_scaleset_policy: scaleset_macos::MacosNativePolicy,
     /// Reactive wakeup channel bumped whenever a native macOS host slot is cleaned or quarantined.
@@ -625,6 +627,7 @@ impl AppState {
             release_alert_webhook: config.release_alert_webhook.clone(),
             events: realtime::Outbox::default(),
             firewall_ports: config.firewall_ports,
+            firewall_attempts: Default::default(),
             macos_scaleset_policy: config.macos_scaleset_policy.clone(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),
@@ -694,6 +697,7 @@ impl AppState {
             release_alert_webhook: None,
             events: realtime::Outbox::default(),
             firewall_ports: firewall::HubPorts::default(),
+            firewall_attempts: Default::default(),
             macos_scaleset_policy: scaleset_macos::MacosNativePolicy::disabled(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),

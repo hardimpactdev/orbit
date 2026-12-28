@@ -286,7 +286,7 @@ async fn fast_node_converge_skips_a_peer_with_matching_applied_input(app: Applic
     );
     let non_cluster_lan = |list: &[crate::bus::fake::Run]| {
         list.iter()
-            .filter(|r| r.kind != action::FIREWALL_CLUSTER_LAN)
+            .filter(|r| r.kind != action::FIREWALL_APPLY)
             .count()
     };
     assert_eq!(

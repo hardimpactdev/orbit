@@ -227,6 +227,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'name', n.name, 'host', n.host, 'version', n.version,
     'checked_in', n.seal_key IS NOT NULL OR n.version IS NOT NULL,
     'offline_since', n.offline_since,
+    'firewall_revision', n.firewall_revision, 'firewall_digest', n.firewall_digest,
     'created_at', n.created_at, 'platform', n.platform,
     'wireguard_ip', n.wireguard_ip, 'lan_ip', n.lan_ip, 'agent', n.agent,
     'approval', json((SELECT record FROM provider_approval WHERE id = 1)),
@@ -531,6 +532,10 @@ struct StoredNode {
     checked_in: i64,
     #[serde(default)]
     offline_since: Option<String>,
+    #[serde(default)]
+    firewall_revision: u64,
+    #[serde(default)]
+    firewall_digest: Option<orbit_proto::firewall::Digest>,
     created_at: String,
     platform: String,
     wireguard_ip: Option<String>,
@@ -734,6 +739,15 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 },
                 offline_since,
                 tags: Vec::new(),
+                firewall: db::firewall::Numbered {
+                    wanted: n
+                        .firewall_digest
+                        .map(|digest| orbit_proto::firewall::Applied {
+                            revision: n.firewall_revision,
+                            digest,
+                        }),
+                    change: None,
+                },
             };
             let newest = state.node_states.newest(&n.name);
             let items = converge::items(

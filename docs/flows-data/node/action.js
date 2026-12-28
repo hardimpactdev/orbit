@@ -18,7 +18,7 @@
       "  participant N as Target node<br/>orbit-agent",
       "  C->>GW: node:action<br/>POST /api/v1/nodes/{node}/actions",
       "  %%> Request:",
-      "  %%> - `POST /api/v1/nodes/{node}/actions` with `kind` (one of the 18 allow-listed debug actions) and optional `params`",
+      "  %%> - `POST /api/v1/nodes/{node}/actions` with `kind` (one of the 7 allow-listed debug actions) and optional `params`",
       "  Note over GW: Validate kind, secrets, node<br/>WireGuard peer · allow-list · redactor · SQLite",
       "  %%> Requirements:",
       "  %%> - checks WireGuard peer identity and node access (`403`)",

@@ -468,6 +468,7 @@ async fn report(state: &TestState, installed: &[&str]) {
                 transport_ports: Some(state.firewall_ports.transport()),
                 in_sync: Some(true),
                 wireguard_listen_port: None,
+                applied: None,
             }),
             reserved: Default::default(),
         },

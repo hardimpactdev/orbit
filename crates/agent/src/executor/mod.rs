@@ -272,10 +272,11 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_SYNC_ENVIRONMENT => {
             instance::sync_environment(ctx, &req.params).map_err(ActionError::from)
         }
-        action::FIREWALL_ALLOW => firewall::allow(ctx, &req.params),
-        action::FIREWALL_DENY => firewall::deny(ctx, &req.params),
-        action::FIREWALL_REMOVE => firewall::remove(ctx, &req.params),
-        action::FIREWALL_CLUSTER_LAN => firewall::cluster_lan(ctx, &req.params),
+        action::FIREWALL_APPLY => firewall::apply(ctx, &req.params),
+        kind
+        @ ("firewall.allow" | "firewall.deny" | "firewall.remove" | "firewall.cluster_lan") => {
+            Err(firewall::retired(kind))
+        }
         action::TOOL_INSTALL => tools::run(ctx, &req.params, orbit_agent_tools::install_action),
         action::TOOL_UPDATE => tools::run(ctx, &req.params, orbit_agent_tools::update_action),
         action::TOOL_REMOVE => tools::run(ctx, &req.params, orbit_agent_tools::remove_action),
@@ -603,44 +604,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn firewall_actions_check_their_input_before_the_kernel() {
+    fn firewall_apply_checks_its_input_before_the_kernel() {
         let ctx = ctx();
-        let rule = json!({"id": 1, "port": "25", "protocol": "tcp", "source": "any"});
-        for (kind, key, value, code) in [
-            (
-                "firewall.allow",
-                "port",
-                json!("smtp"),
-                "firewall.port_invalid",
-            ),
-            (
-                "firewall.deny",
-                "source",
-                json!("10.0.0.1/8"),
-                "firewall.source_invalid",
-            ),
-            (
-                "firewall.deny",
-                "protocol",
-                json!("icmp"),
-                "firewall.protocol_invalid",
-            ),
-            ("firewall.allow", "id", json!(0), "firewall.input_invalid"),
+        let params = json!({"snapshot": {
+            "revision": 1, "rules": [], "cluster_lan": [],
+            "transport_ports": {"nats": 4252, "agent_nats": 4253, "wireguard": 51821},
+            "added_later": true,
+        }});
+        let res = dispatch(&ctx, &req_with("firewall.apply", params));
+        assert_eq!(res.error_code.as_deref(), Some("firewall.input_invalid"));
+    }
+
+    /// Queued before the agent updated, from a Hub that changed one part of the firewall at a time.
+    #[test]
+    fn an_order_for_one_part_of_the_firewall_ends_with_a_code() {
+        let ctx = ctx();
+        for kind in [
+            "firewall.allow",
+            "firewall.deny",
+            "firewall.remove",
+            "firewall.cluster_lan",
         ] {
-            let mut params = rule.clone();
-            params[key] = value;
-            let params = json!({"rule": params, "ports": {"nats": 4252, "agent_nats": 4253, "wireguard": 51821}});
-            let res = dispatch(&ctx, &req_with(kind, params));
-            assert_eq!(res.error.as_deref(), Some(code), "{kind} {key}");
+            let res = dispatch(&ctx, &req(kind));
+            assert_eq!(
+                res.error_code.as_deref(),
+                Some("firewall.order_retired"),
+                "{kind}"
+            );
         }
-        let params =
-            json!({"rule": rule, "ports": {"nats": 4252, "agent_nats": 4253, "wireguard": 51821}});
-        let res = dispatch(&ctx, &req_with("firewall.remove", params));
-        assert_eq!(
-            res.error.as_deref(),
-            Some("firewall.input_invalid"),
-            "remove takes no id"
-        );
     }
 
     #[test]

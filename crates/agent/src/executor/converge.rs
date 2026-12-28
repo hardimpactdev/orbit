@@ -21,10 +21,11 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use orbit_agent_database::server as database_server;
-use orbit_proto::{ActionError, firewall::TransportPorts, is_role};
+use orbit_proto::{ActionError, is_role};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::firewall::Sent;
 use super::{
     Context,
     node_setup::{Files, SetupError, SystemHost, fleet_root_ca::FleetRootCa},
@@ -57,8 +58,6 @@ struct Params {
     full: bool,
     #[serde(default)]
     settings: Option<orbit_proto::RoleSettings>,
-    #[serde(default)]
-    transport_ports: Option<TransportPorts>,
     #[serde(default)]
     database_servers: Option<Vec<DatabaseServer>>,
     /// The node's development Instances with a recorded address. With them, the app-dev instance-host step pins each
@@ -115,7 +114,7 @@ pub(super) fn converge_with(
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
-    configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
+    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), String>,
 ) -> Result<Value, String> {
     converge_with_post_app_dev(
         ctx,
@@ -136,7 +135,7 @@ fn converge_with_post_app_dev(
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
-    configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
+    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), String>,
     reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, RuntimeChange, bool) -> PostRuntime,
 ) -> Result<Value, String> {
     converge_with_hooks(
@@ -159,7 +158,7 @@ pub(super) fn converge_with_hooks(
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
-    configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
+    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), String>,
     mut apply_role: impl FnMut(
         &roles::Settings,
         &str,
@@ -174,6 +173,7 @@ pub(super) fn converge_with_hooks(
     reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, RuntimeChange, bool) -> PostRuntime,
 ) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
+    let firewall = Sent::of(params).map_err(|error| error.to_string())?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
         return Err(format!("unknown role: {bad}"));
     }
@@ -418,7 +418,7 @@ pub(super) fn converge_with_hooks(
             orbit_agent::provider_cli::record_outcome(state, None)?;
         }
     }
-    configure_firewall(&after, p.transport_ports)?;
+    configure_firewall(&after, &firewall)?;
     if conn_server_problem.is_none()
         && problem.is_none()
         && run.provider_failure.is_none()
@@ -525,7 +525,7 @@ mod tests {
                 "transport_ports": {
                     "nats": nats, "agent_nats": agent, "realtime": realtime, "wireguard": wireguard,
                 },
-            }), || Ok(()), |_, _| unreachable!(), |roles, ports| kernel.configure(roles, ports)).unwrap()
+            }), || Ok(()), |_, _| unreachable!(), |roles, sent| kernel.send(roles, sent)).unwrap()
         };
         run(4252, 4253, 4254, 51821);
         let before = kernel.ruleset();
@@ -548,10 +548,11 @@ mod tests {
             };
             assert_ne!(exprs(&before), exprs(&after), "{label} did not change");
         }
-        let stored: TransportPorts =
-            serde_json::from_slice::<Value>(&fs::read(dir.path().join("firewall.json")).unwrap())
-                .and_then(|v| serde_json::from_value(v["transport_ports"].clone()))
-                .unwrap();
+        let stored: orbit_proto::firewall::TransportPorts = serde_json::from_slice::<Value>(
+            &fs::read(dir.path().join("firewall/applied.json")).unwrap(),
+        )
+        .and_then(|v| serde_json::from_value(v["transport_ports"].clone()))
+        .unwrap();
         assert_eq!(stored.nats.get(), 4352);
         assert_eq!(stored.agent_nats.get(), 4353);
         assert_eq!(stored.realtime.unwrap().get(), 4354);

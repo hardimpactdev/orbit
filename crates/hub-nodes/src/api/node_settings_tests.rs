@@ -576,6 +576,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         fleet_root_ca: None,
         hub_key: None,
         transport_ports: None,
+        firewall: None,
         agent_roles: Default::default(),
     };
     let mut observed = orbit_proto::state::NodeState {
@@ -1063,6 +1064,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         fleet_root_ca: None,
         hub_key: None,
         transport_ports: None,
+        firewall: None,
         agent_roles: Default::default(),
     };
     let observed = orbit_proto::state::NodeState {

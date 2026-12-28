@@ -1415,7 +1415,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         .filter(|run| {
             !matches!(
                 run.kind.as_str(),
-                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_CLUSTER_LAN
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_APPLY
             )
         })
         .collect();
@@ -1756,7 +1756,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
         .filter(|run| {
             !matches!(
                 run.kind.as_str(),
-                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_CLUSTER_LAN
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_APPLY
             )
         })
         .collect();

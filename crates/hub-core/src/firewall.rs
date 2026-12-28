@@ -11,10 +11,14 @@
 //! `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts` and `FirewallRuleOrder`, all on
 //! the Rust migration branch (`e3644ad`) of hardimpactdev/orbit.
 
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fake;
+pub mod snapshot;
+
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
-use orbit_proto::firewall::{BULK_PEER_PORT, Report, TransportPorts};
+use orbit_proto::firewall::{BULK_PEER_PORT, Report, SNAPSHOT_PARAM, Snapshot, TransportPorts};
 
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use serde::Serialize;
@@ -127,6 +131,16 @@ fn entry(name: &'static str, role: Option<&str>, port: u16, protocol: &'static s
 /// The default UDP listen port of the WireGuard tunnel and hub.
 pub const DEFAULT_WIREGUARD_PORT: u16 = 51820;
 
+/// Whether an order of `kind` configures the node, its firewall with it.
+fn configures(kind: &str) -> bool {
+    use orbit_proto::action;
+
+    matches!(
+        kind,
+        action::NODE_CONVERGE | action::ROLE_ADD | action::ROLE_REMOVE | action::VPN_CONVERGE
+    )
+}
+
 /// The listen ports of the configured Hub and its transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubPorts {
@@ -155,20 +169,16 @@ impl HubPorts {
         }
     }
 
-    /// Attaches transport configuration to orders that configure the node.
+    /// Attaches the transport ports to orders that configure the node, and beside them its `snapshot`, which an agent
+    /// that takes one uses instead ([`snapshot::beside`]).
     pub fn configure_order(
         self,
         kind: &str,
         params: &mut Value,
+        snapshot: Option<&Snapshot>,
     ) -> Result<(), orbit_proto::ActionError> {
-        use orbit_proto::action;
-
-        match kind {
-            action::NODE_CONVERGE
-            | action::ROLE_ADD
-            | action::ROLE_REMOVE
-            | action::VPN_CONVERGE => {}
-            _ => return Ok(()),
+        if !configures(kind) {
+            return Ok(());
         }
         let params = params
             .as_object_mut()
@@ -177,6 +187,9 @@ impl HubPorts {
             "transport_ports".into(),
             serde_json::json!(self.transport()),
         );
+        if let Some(snapshot) = snapshot {
+            params.insert(SNAPSHOT_PARAM.into(), json!(snapshot));
+        }
         Ok(())
     }
 
@@ -709,7 +722,7 @@ mod tests {
             action::VPN_CONVERGE,
         ] {
             let mut params = json!({"listen_port": 51822});
-            hub.configure_order(kind, &mut params).unwrap();
+            hub.configure_order(kind, &mut params, None).unwrap();
             let ports: TransportPorts =
                 TransportPorts::deserialize(&params["transport_ports"]).unwrap();
             assert_eq!(ports.nats.get(), 4252);
@@ -720,7 +733,7 @@ mod tests {
         }
 
         let mut params = json!({"rule": {}});
-        hub.configure_order(action::FIREWALL_DENY, &mut params)
+        hub.configure_order(action::FIREWALL_APPLY, &mut params, None)
             .unwrap();
         assert_eq!(params, json!({"rule": {}}));
     }
@@ -1002,6 +1015,7 @@ mod tests {
             drift_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            held: Some(true),
         }
     }
 

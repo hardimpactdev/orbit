@@ -1751,6 +1751,7 @@ archive_filename = "acme-cli.zip"
             settings: orbit_proto::RoleSettings::default(),
             offline_since: None,
             tags: vec!["workstation".into(), "canary-mac".into()],
+            firewall: Default::default(),
         };
         let known = KnownRoles {
             known_roles: None,

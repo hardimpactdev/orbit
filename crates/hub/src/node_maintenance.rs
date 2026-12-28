@@ -319,6 +319,11 @@ async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> Job
         .map_err(db_err)?;
     let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref(), approved.as_ref());
     desired.runtimes = converge::runtimes_digest(node).await.map_err(db_err)?;
+    // The node's firewall can have changed since the maintenance read its record.
+    desired.firewall = db::get_node(&node.name)
+        .await
+        .map_err(db_err)?
+        .and_then(|node| node.firewall.wanted);
     let items = converge::items(
         &desired,
         newest.as_ref().map(|(report, _)| report),

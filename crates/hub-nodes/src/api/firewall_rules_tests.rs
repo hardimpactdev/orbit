@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, finished, state};
 use crate::db::{self, firewall as fdb};
+use crate::firewall::fake::{self, Node, announce};
 use crate::operations;
 
 async fn node(name: &str, roles: &[&str]) {
@@ -78,23 +79,20 @@ fn firewall_agent() -> Application {
     crate::app::testing_with(|state| {
         state.firewall_ports = configured_ports();
         let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
-            action::FIREWALL_ALLOW
-                if params["rule"]["port"] == "443" && params["rule"]["protocol"] == "tcp" =>
-            {
-                Ok(json!({"protected": true}))
-            }
-            action::FIREWALL_ALLOW if params["rule"]["port"] == "5432" => {
-                Ok(json!({"changed": true, "table": "orbit_firewall", "rules": 1}))
-            }
-            action::FIREWALL_ALLOW => Err(orbit_proto::ActionError::coded(
-                "firewall.allow_unavailable",
-                "the external firewall controls inbound access",
-            )),
-            action::FIREWALL_DENY => {
-                Ok(json!({"changed": true, "table": "orbit_firewall", "rules": 1}))
-            }
-            action::FIREWALL_REMOVE => {
-                Ok(json!({"removed": false, "table": "orbit_firewall", "rules": 0}))
+            action::FIREWALL_APPLY => {
+                let applied = json!({"changed": true, "table": "orbit_firewall", "rules": 1});
+                let rules = params["snapshot"]["rules"].as_array().unwrap();
+                match rules.iter().find(|rule| rule["id"] == params["adds"]) {
+                    Some(rule) if rule["action"] == "allow" => match rule["port"].as_str() {
+                        Some("443") if rule["protocol"] == "tcp" => Ok(json!({"protected": true})),
+                        Some("5432") => Ok(applied),
+                        _ => Err(orbit_proto::ActionError::coded(
+                            "firewall.allow_unavailable",
+                            "the external firewall controls inbound access",
+                        )),
+                    },
+                    _ => Ok(applied),
+                }
             }
             rpc::kind::FIREWALL_LIST => Ok(
                 json!({"table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [
@@ -118,6 +116,7 @@ async fn online_firewall_node(state: &TestState, name: &str) {
     crate::presence::test_seen(name, "0.1.0", Utc::now())
         .await
         .unwrap();
+    announce(state, name);
 }
 
 #[laravel::test(app = firewall_agent)]
@@ -202,8 +201,8 @@ async fn live_drift_is_stored_and_survives_an_unverifiable_read(app: Application
         .collect();
     assert_eq!(
         reads.len(),
-        4,
-        "one read after each mutation and one live list"
+        5,
+        "the first contact, one read after each mutation and one live list"
     );
     assert!(reads.iter().all(|run| run.order.starts_with("rpc-")));
     let live = &res["data"][0];
@@ -221,7 +220,7 @@ async fn live_drift_is_stored_and_survives_an_unverifiable_read(app: Application
     assert_eq!(status, StatusCode::ACCEPTED, "{removed}");
     let done = finished(&state, removed["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    assert_eq!(done["result"]["outcome"], "rule_absent");
+    assert_eq!(done["result"]["outcome"], "removed");
     let (status, after) = list(&state, "?node=n1").await;
     assert_eq!(status, StatusCode::OK, "{after}");
     let remaining = &after["data"][0]["rules"];
@@ -575,7 +574,7 @@ async fn an_allow_inside_orbits_own_access_records_no_rule(app: Application) {
     let runs = state.bus.agent().unwrap().runs();
     let orders: Vec<_> = runs
         .iter()
-        .filter(|run| run.kind == action::FIREWALL_ALLOW)
+        .filter(|run| run.kind == action::FIREWALL_APPLY && !run.params["adds"].is_null())
         .collect();
     assert_eq!(orders.len(), 6);
     for order in orders {
@@ -905,6 +904,7 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
             transport_ports: Some(state.firewall_ports.transport()),
             in_sync: Some(true),
             wireguard_listen_port: NonZeroU16::new(port),
+            applied: None,
         }),
         instance_power: BTreeMap::new(),
         remote_control: None,
@@ -958,6 +958,7 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
     }
 
     // A non-overlapping port beside the local WireGuard ListenPort is still admitted.
+    announce(&state, "plain");
     let (status, res) = create(
         &state,
         "plain",
@@ -987,4 +988,193 @@ async fn the_debug_route_no_longer_sends_firewall_actions(app: Application) {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {res}");
     }
+}
+
+fn snapshot_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A connected node that keeps its firewall from snapshots.
+async fn snapshot_node(state: &TestState, name: &str) {
+    state
+        .bus
+        .agent()
+        .unwrap()
+        .keep_firewall(name, Node::default());
+    online_firewall_node(state, name).await;
+}
+
+async fn destroy(state: &TestState, node: &str, id: i64) -> Value {
+    let uri = format!("/api/v1/nodes/{node}/firewall-rules/{id}");
+    let (status, res) = call(state, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(state, res["data"]["id"].as_str().unwrap()).await
+}
+
+#[laravel::test(app = snapshot_agent)]
+async fn a_rule_change_travels_in_the_nodes_whole_snapshot(app: Application) {
+    let state = state(&app).await;
+    snapshot_node(&state, "n1").await;
+    let agent = state.bus.agent().unwrap();
+    let mut ids = Vec::new();
+    for port in ["9001", "9002"] {
+        let body = json!({"action": "deny", "port": port, "protocol": "tcp"});
+        let (_, res) = create(&state, "n1", body).await;
+        let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["outcome"], "applied");
+        assert_eq!(done["result"]["drift"], "in_sync");
+        assert_eq!(
+            done["result"]["revision"],
+            json!(
+                db::get_node("n1")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .firewall
+                    .wanted
+                    .unwrap()
+                    .revision
+            )
+        );
+        ids.push(done["result"]["rule_id"].as_i64().unwrap());
+    }
+    let held: Vec<u64> = ids.iter().map(|id| id.unsigned_abs()).collect();
+    assert_eq!(agent.firewall("n1", |f| f.rules()), held);
+
+    let repeat = json!({"action": "deny", "port": "9001", "protocol": "tcp"});
+    let (_, res) = create(&state, "n1", repeat).await;
+    let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["result"]["outcome"], "rule_exists");
+
+    assert_eq!(
+        destroy(&state, "n1", ids[0]).await["result"]["outcome"],
+        "removed"
+    );
+    assert_eq!(agent.firewall("n1", |f| f.rules()), held[1..]);
+    // A rule the node refused was never there to remove.
+    agent.firewall("n1", |f| f.refuses = Some("firewall.allow_unavailable"));
+    let (_, res) = create(&state, "n1", json!({"action": "allow", "port": "9003"})).await;
+    let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["error_code"], "firewall_rule.allow_unavailable");
+    let refused = res["data"]["input"]["rule_id"].as_i64().unwrap();
+    let gone = destroy(&state, "n1", refused).await;
+    assert_eq!(gone["result"]["outcome"], "rule_absent", "{gone}");
+}
+
+#[laravel::test(app = snapshot_agent)]
+async fn a_change_for_an_agent_without_snapshots_is_refused_before_it_is_recorded(
+    app: Application,
+) {
+    let state = state(&app).await;
+    snapshot_node(&state, "n1").await;
+    let body = json!({"action": "deny", "port": "9001", "protocol": "tcp"});
+    let (_, res) = create(&state, "n1", body.clone()).await;
+    let id = res["data"]["input"]["rule_id"].as_i64().unwrap();
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    state
+        .node_states
+        .record_known_roles("n1", Default::default());
+
+    let recorded = crate::api::tests::operation_count().await;
+    let rules = fdb::list(None).await.unwrap();
+    let other = json!({"action": "deny", "port": "9002"});
+    let uri = format!("/api/v1/nodes/n1/firewall-rules/{id}");
+    for (status, res) in [
+        create(&state, "n1", other).await,
+        call(&state, Method::DELETE, &uri, None).await,
+    ] {
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "firewall_rule.snapshot_unsupported");
+    }
+    assert_eq!(crate::api::tests::operation_count().await, recorded);
+    assert_eq!(fdb::list(None).await.unwrap(), rules);
+}
+
+/// The Hub's own resume, for the firewall Operations this crate runs.
+fn resumable(state: &crate::AppState, op: &db::Operation) -> Option<operations::Resumed> {
+    let job: operations::Job = Box::pin(operations::firewall::resume(state.clone(), op.clone()));
+    Some(job.into())
+}
+
+/// A `deny` whose answer the Hub is still waiting for when it stops. Answers the Hub as it starts again, the Operation
+/// and the rule.
+async fn interrupted(state: &TestState) -> (crate::AppState, String, i64) {
+    let agent = state.bus.agent().unwrap();
+    agent.hold_kind(action::FIREWALL_APPLY);
+    let body = json!({"action": "deny", "port": "9001", "protocol": "tcp"});
+    let (_, res) = create(state, "n1", body).await;
+    agent.wait_for_held_receipt().await;
+    agent.hold(false);
+    // Nothing the former process held in memory survives; its job never hears an answer.
+    let restarted = crate::AppState {
+        firewall_attempts: Default::default(),
+        locks: Default::default(),
+        operation_runs: Default::default(),
+        ..(**state).clone()
+    };
+    let id = res["data"]["id"].as_str().unwrap().to_owned();
+    (
+        restarted,
+        id,
+        res["data"]["input"]["rule_id"].as_i64().unwrap(),
+    )
+}
+
+#[laravel::test(app = snapshot_agent)]
+async fn hub_restart_after_the_node_applied_but_before_the_answer_marks_the_rule_active(
+    app: Application,
+) {
+    let state = state(&app).await;
+    snapshot_node(&state, "n1").await;
+    let (hub, op, rule) = interrupted(&state).await;
+    let sent = state.bus.agent().unwrap().runs().len();
+    orbit_hub_core::operations::resume(&hub, resumable)
+        .await
+        .unwrap();
+    let done = finished(&state, &op).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["outcome"], "applied");
+    let record = fdb::get("n1", rule).await.unwrap().unwrap();
+    assert_eq!(
+        (record.status.as_str(), record.held),
+        ("active", Some(true))
+    );
+    let runs = state.bus.agent().unwrap().runs();
+    assert!(
+        runs[sent..].iter().all(|run| run.params["adds"].is_null()),
+        "the change is not sent again"
+    );
+}
+
+#[laravel::test(app = snapshot_agent)]
+async fn hub_restart_before_the_node_applied_leaves_the_rule_out(app: Application) {
+    let state = state(&app).await;
+    snapshot_node(&state, "n1").await;
+    let agent = state.bus.agent().unwrap();
+    let (hub, op, rule) = interrupted(&state).await;
+    // The order never reached the node's table.
+    agent.keep_firewall("n1", Node::default());
+    orbit_hub_core::operations::resume(&hub, resumable)
+        .await
+        .unwrap();
+    let done = finished(&state, &op).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], "operation.interrupted");
+    let record = fdb::get("n1", rule).await.unwrap().unwrap();
+    assert_eq!(
+        (record.status.as_str(), record.held),
+        ("failed", Some(false))
+    );
+    assert!(agent.firewall("n1", |f| f.rules()).is_empty());
+    let report = fake::report(&hub, "n1");
+    assert_eq!(
+        report.firewall.unwrap().applied,
+        db::get_node("n1").await.unwrap().unwrap().firewall.wanted
+    );
 }
