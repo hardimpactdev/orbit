@@ -19,11 +19,15 @@ fn key(byte: u8) -> String {
 /// Runs `orbit-hub` in `dir` with a configuration that boots as far as the migrations, on a database that does not
 /// exist yet. Nothing listens at its NATS URL.
 fn orbit_hub(dir: &Path, args: &[OsString]) -> Output {
-    orbit_hub_with(dir, args, &[])
+    orbit_hub_with::<&str>(dir, args, &[])
 }
 
-/// [`orbit_hub`] with more settings.
-fn orbit_hub_with(dir: &Path, args: &[OsString], settings: &[(&str, &str)]) -> Output {
+/// [`orbit_hub`] with more settings. A value may be any bytes, as an environment holds them.
+fn orbit_hub_with<V: AsRef<std::ffi::OsStr>>(
+    dir: &Path,
+    args: &[OsString],
+    settings: &[(&str, V)],
+) -> Output {
     Command::new(env!("CARGO_BIN_EXE_orbit-hub"))
         .args(args)
         .current_dir(dir)
@@ -34,7 +38,7 @@ fn orbit_hub_with(dir: &Path, args: &[OsString], settings: &[(&str, &str)]) -> O
         .env("ORBIT_NATS_SEED", key(7))
         .env("ORBIT_NATS_URL", "nats://127.0.0.1:1")
         .env("ORBIT_WIREGUARD_CIDR", "10.44.0.0/24")
-        .envs(settings.iter().copied())
+        .envs(settings.iter().map(|(name, value)| (name, value.as_ref())))
         .output()
         .unwrap()
 }
@@ -78,6 +82,35 @@ fn serve_reads_the_release_origin_under_its_former_name() {
     ]));
     // Neither: a Hub without an origin still boots.
     assert!(!serve(&[]));
+}
+
+/// A release origin that is not UTF-8 is a setting `serve` cannot read, not one that is absent: taken for absent, the
+/// Hub would boot without an origin and refuse every Agent rollout. `serve` refuses it under either name, and never
+/// shows the value. The current name still wins: set and readable, it is used whatever the former one holds.
+#[test]
+fn serve_refuses_a_release_origin_that_is_not_utf8() {
+    const REFUSED: &str =
+        "orbit-hub: the release origin (ORBIT_HUB_RELEASE_URL, or its former name) must be UTF-8\n";
+    let serve = |settings: &[(&str, OsString)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let output = orbit_hub_with(dir.path(), &["serve".into()], settings);
+        assert!(!output.status.success(), "{output:?}");
+        let refused = output.stderr == REFUSED.as_bytes();
+        assert_eq!(dir.path().join("orbit.db").exists(), !refused, "{output:?}");
+        refused
+    };
+    let origin = || OsString::from("https://releases.example.com");
+    let bytes = || OsString::from_vec(b"https://releases.example.com/\xff".to_vec());
+    assert!(serve(&[("ORBIT_HUB_RELEASE_URL", bytes())]));
+    assert!(serve(&[(FORMER_RELEASE_URL, bytes())]));
+    assert!(serve(&[
+        ("ORBIT_HUB_RELEASE_URL", bytes()),
+        (FORMER_RELEASE_URL, origin()),
+    ]));
+    assert!(!serve(&[
+        ("ORBIT_HUB_RELEASE_URL", origin()),
+        (FORMER_RELEASE_URL, bytes()),
+    ]));
 }
 
 #[test]

@@ -250,11 +250,15 @@ fn main() -> ExitCode {
 fn serve() -> ExitCode {
     let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
         let source = hub_release::source_from_env()?;
-        // A host that has not moved its settings yet still names the origin under the Hub's former name.
-        let asset_origin = orbit_hub_core::state::hub_var("ORBIT_HUB_RELEASE_URL")
-            .ok()
-            .map(|origin| orbit_hub_core::release_assets::AssetOrigin::parse(&origin))
-            .transpose()?;
+        // A host that has not moved its settings yet still names the origin under the Hub's former name. Only a
+        // setting that is absent means no origin: one that cannot be read would silently disable the Agent assets.
+        let asset_origin = match orbit_hub_core::state::hub_var("ORBIT_HUB_RELEASE_URL") {
+            Ok(origin) => Some(orbit_hub_core::release_assets::AssetOrigin::parse(&origin)?),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
+                "the release origin (ORBIT_HUB_RELEASE_URL, or its former name) must be UTF-8"
+            ),
+        };
         c.validate()?;
         Ok((c, source, asset_origin))
     }) {
