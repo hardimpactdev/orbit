@@ -13,6 +13,7 @@ use super::{
 };
 use crate::operations::kinds::schedules::RUN;
 use crate::redact;
+use crate::validation::schedule::OnCalendar;
 
 /// A Schedule's lifecycle, as Orbit's `LifecycleStatus`: `provisioning` while its create runs, `active` once the timer
 /// is installed, `failed` after a failed create or destroy, `removing` while its destroy runs.
@@ -366,11 +367,24 @@ pub struct ProjectSchedule {
     pub target_kind: TargetKind,
     pub enabled: bool,
     pub concurrency: Concurrency,
-    /// `{command, calendar, timeout_seconds}`. The command is a secret.
     pub spec: ProjectScheduleSpec,
     /// When the Hub starts it next, never for a `command`, which systemd timers run, and how its last run ended.
-    /// [`save_project_schedule`] never writes them.
+    /// [`save_project_schedule`] writes only `next_run_at`.
     pub runs: ProjectScheduleRuns,
+}
+
+impl ProjectSchedule {
+    /// The first time after `after` that the Hub starts it by its calendar; `None` while it is disabled, and for a
+    /// target the Hub does not start itself.
+    pub fn next_run(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match &self.spec {
+            ProjectScheduleSpec::Operation { calendar, .. } if self.enabled => calendar
+                .parse::<OnCalendar>()
+                .ok()
+                .and_then(|calendar| calendar.next_after(after)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -380,36 +394,34 @@ pub struct ProjectScheduleRuns {
     pub last_run_status: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProjectScheduleSpec {
-    pub command: String,
-    pub calendar: String,
-    pub timeout_seconds: i64,
+/// What a Project schedule starts, and when. Stored encrypted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProjectScheduleSpec {
+    Command {
+        /// A secret.
+        command: String,
+        calendar: String,
+        timeout_seconds: i64,
+    },
+    Operation {
+        /// The kind, one of [`crate::operations::kinds::SCHEDULABLE`].
+        operation: String,
+        /// Evaluated by the Hub itself ([`OnCalendar`]).
+        calendar: String,
+    },
 }
 
 impl ProjectScheduleSpec {
-    fn to_value(&self) -> Value {
-        json!({"command": self.command, "calendar": self.calendar, "timeout_seconds": self.timeout_seconds})
+    pub fn calendar(&self) -> &str {
+        match self {
+            Self::Command { calendar, .. } | Self::Operation { calendar, .. } => calendar,
+        }
     }
 
-    fn from_map(m: &serde_json::Map<String, Value>) -> Result<Self> {
-        let bad = || laravel::Error::msg("a stored Project schedule spec is incomplete");
-        Ok(Self {
-            command: m
-                .get("command")
-                .and_then(Value::as_str)
-                .ok_or_else(bad)?
-                .to_owned(),
-            calendar: m
-                .get("calendar")
-                .and_then(Value::as_str)
-                .ok_or_else(bad)?
-                .to_owned(),
-            timeout_seconds: m
-                .get("timeout_seconds")
-                .and_then(Value::as_i64)
-                .ok_or_else(bad)?,
-        })
+    fn from_map(m: serde_json::Map<String, Value>) -> Result<Self> {
+        serde_json::from_value(Value::Object(m))
+            .map_err(|_| laravel::Error::msg("a stored Project schedule spec is incomplete"))
     }
 }
 
@@ -430,7 +442,7 @@ fn project_schedule_row(r: &Row) -> Result<ProjectSchedule> {
         project_id: r.try_get(1)?,
         name: r.try_get(2)?,
         environments: json(r, 3)?,
-        spec: ProjectScheduleSpec::from_map(&secret_map(r, 4)?)?,
+        spec: ProjectScheduleSpec::from_map(secret_map(r, 4)?)?,
         target_kind: word(r, 5)?,
         enabled: r.try_get(6)?,
         concurrency: word(r, 7)?,
@@ -476,37 +488,84 @@ pub async fn list_project_schedules(
 
 pub async fn save_project_schedule(d: &ProjectSchedule, now: DateTime<Utc>) -> Result<()> {
     sql("INSERT INTO project_schedules (id, project_id, name, environments, spec, target_kind, enabled, concurrency,
-             created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             next_run_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?10, ?9, ?9)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, environments = excluded.environments,
              spec = excluded.spec, target_kind = excluded.target_kind, enabled = excluded.enabled,
-             concurrency = excluded.concurrency, updated_at = excluded.updated_at")?
+             concurrency = excluded.concurrency, next_run_at = excluded.next_run_at,
+             updated_at = excluded.updated_at")?
     .bind(&d.id)
     .bind(d.project_id)
     .bind(&d.name)
     .bind(serde_json::to_string(&d.environments).expect("list of strings"))
-    .bind(&encrypt(d.spec.to_value()).await?)
+    .bind(&encrypt(json!(d.spec)).await?)
     .bind(stored_word(d.target_kind))
     .bind(d.enabled)
     .bind(stored_word(d.concurrency))
     .bind(ts(now))
+    .bind(d.runs.next_run_at.map(ts))
     .update()
     .await?;
     Ok(())
 }
 
+/// Stores the state, and with it when the Hub starts it next.
 pub async fn set_project_schedule_enabled(
     id: &str,
     enabled: bool,
+    next_run_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sql("UPDATE project_schedules SET enabled = ?2, updated_at = ?3 WHERE id = ?1")?
+    sql("UPDATE project_schedules SET enabled = ?2, next_run_at = ?3, updated_at = ?4 WHERE id = ?1")?
         .bind(id)
         .bind(enabled)
+        .bind(next_run_at.map(ts))
         .bind(ts(now))
         .update()
         .await?;
     Ok(())
+}
+
+pub async fn project_schedule_by_id(id: &str) -> Result<Option<ProjectSchedule>> {
+    sql(select_project_schedule!("WHERE id = ?1"))?
+        .bind(id)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(project_schedule_row)
+        .transpose()
+}
+
+/// The Project schedules the Hub has to start by `now`, longest due first. Never a `command`: its systemd timers are the
+/// only thing that starts it.
+pub async fn due_project_schedules(now: DateTime<Utc>) -> Result<Vec<String>> {
+    sql(
+        "SELECT id FROM project_schedules
+         WHERE enabled = 1 AND target_kind != 'command' AND next_run_at IS NOT NULL AND next_run_at <= ?1
+         ORDER BY next_run_at, id",
+    )?
+    .bind(ts(now))
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+/// Moves Project schedule `id` on from the calendar time `slot`. Answers `false` when it no longer waits for `slot`.
+pub async fn advance_project_schedule(
+    id: &str,
+    slot: DateTime<Utc>,
+    next: Option<DateTime<Utc>>,
+) -> Result<bool> {
+    let advanced = sql("UPDATE project_schedules SET next_run_at = ?3
+         WHERE id = ?1 AND next_run_at = ?2 AND enabled = 1 AND target_kind != 'command'")?
+    .bind(id)
+    .bind(ts(slot))
+    .bind(next.map(ts))
+    .update()
+    .await?;
+    Ok(advanced > 0)
 }
 
 /// Whether Project schedule `id` is enabled; `None` when it is gone.
@@ -537,9 +596,10 @@ pub enum RunTrigger {
     Manual,
 }
 
-/// How a run ended, or `skipped` when it never started. A run by hand has the status of its `schedule.run` Operation
+/// How a run ended, or `skipped` when it never started. A run that an Operation carries has the status of that Operation
 /// ([`super::Status`]), so it is `queued` or `running` first and may end `cancelled`.
 pub mod run_status {
+    pub const QUEUED: &str = "queued";
     pub const SUCCEEDED: &str = "succeeded";
     pub const FAILED: &str = "failed";
     pub const SKIPPED: &str = "skipped";
@@ -687,6 +747,158 @@ pub async fn open_manual_run(schedule_id: &str) -> Result<Option<ProjectSchedule
     .transpose()
 }
 
+/// The newest run the Hub itself started for Project schedule `id` that has not ended.
+pub async fn open_hub_run(id: &str) -> Result<Option<ProjectScheduleRun>> {
+    sql(select_run!(
+        "WHERE project_schedule_id = ?1 AND schedule_id IS NULL AND status IN ('queued', 'running')
+         ORDER BY created_at DESC, id DESC LIMIT 1"
+    ))?
+    .bind(id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(run_row)
+    .transpose()
+}
+
+/// Every run of an `operation` Project schedule that has not ended, oldest first.
+pub async fn open_operation_runs() -> Result<Vec<ProjectScheduleRun>> {
+    sql(select_run!(
+        "WHERE status IN ('queued', 'running')
+             AND project_schedule_id IN (SELECT id FROM project_schedules WHERE target_kind = 'operation')
+         ORDER BY created_at, id"
+    ))?
+    .select()
+    .await?
+    .iter()
+    .map(run_row)
+    .collect()
+}
+
+pub async fn get_project_schedule_run(id: &str) -> Result<Option<ProjectScheduleRun>> {
+    sql(select_run!("WHERE id = ?1"))?
+        .bind(id)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(run_row)
+        .transpose()
+}
+
+/// The Operation of `kind` that names run `id` in its input ([`RUN_INPUT`]).
+pub async fn operation_of_run(id: &str, kind: &str) -> Result<Option<Operation>> {
+    let operation: Option<String> = sql(
+        "SELECT id FROM operations WHERE kind = ?1 AND json_extract(params, '$.schedule_run_id') = ?2
+         ORDER BY rowid LIMIT 1",
+    )?
+    .bind(kind)
+    .bind(id)
+    .scalar()
+    .await?;
+    match operation.and_then(|id| id.parse().ok()) {
+        Some(id) => super::get_operation(id).await,
+        None => Ok(None),
+    }
+}
+
+/// The Operation input field that names the run the Operation carries.
+pub const RUN_INPUT: &str = "schedule_run_id";
+
+/// Links queued run `id` to the Operation that carries it, in the transaction that records `op`. Answers `false` when the
+/// run started or ended before, so its caller starts nothing twice.
+pub async fn link_operation_run(id: &str, op: &Operation) -> Result<bool> {
+    let queued = op.status == super::Status::Queued;
+    let linked = sql(
+        "UPDATE project_schedule_runs SET operation_id = ?2, status = ?3, started_at = ?4
+         WHERE id = ?1 AND status = 'queued' AND operation_id IS NULL",
+    )?
+    .bind(id)
+    .bind(op.id.to_string())
+    .bind(if queued { "queued" } else { "running" })
+    .bind((!queued).then(|| ts(op.created_at)))
+    .update()
+    .await?;
+    Ok(linked > 0)
+}
+
+/// Ends open `run`, as it was read, without an Operation's outcome: `skipped` beside the Operation `active`, or
+/// `failed`. Does nothing when the run moved on.
+pub async fn close_run(
+    run: &ProjectScheduleRun,
+    closing: Closing<'_>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let (status, active, code, summary, error) = match closing {
+        Closing::Skipped {
+            active,
+            code,
+            summary,
+        } => (run_status::SKIPPED, active, code, summary, None),
+        Closing::Failed { code, error } => (
+            run_status::FAILED,
+            None,
+            code,
+            "The Operation did not start.",
+            Some(run_text(None, error).await?),
+        ),
+    };
+    let closed = sql(
+        "UPDATE project_schedule_runs
+         SET status = ?3, operation_id = COALESCE(?4, operation_id), error_code = ?5, summary = ?6, error = ?7,
+             finished_at = ?8
+         WHERE id = ?1 AND status IN ('queued', 'running') AND operation_id IS ?2",
+    )?
+    .bind(&run.id)
+    .bind(&run.operation_id)
+    .bind(status)
+    .bind(active)
+    .bind(code)
+    .bind(summary)
+    .bind(error)
+    .bind(ts(now))
+    .update()
+    .await?;
+    if closed > 0 && status == run_status::FAILED {
+        finish_project_schedule(&run.project_schedule_id, status, now).await?;
+    }
+    Ok(())
+}
+
+/// Names the task that running Operation `operation` creates on the run it carries, in the transaction that creates the
+/// task. The run keeps it however the Operation ends, also when a restart loses the Operation's result.
+pub async fn link_run_task(operation: uuid::Uuid, task: i64) -> Result<()> {
+    sql("UPDATE project_schedule_runs SET task_id = ?2
+         WHERE operation_id = ?1 AND status IN ('queued', 'running')")?
+    .bind(operation.to_string())
+    .bind(task)
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// How [`close_run`] ends a run.
+#[derive(Debug, Clone, Copy)]
+pub enum Closing<'a> {
+    Skipped {
+        active: Option<&'a str>,
+        code: &'a str,
+        summary: &'a str,
+    },
+    Failed {
+        code: &'a str,
+        error: &'a str,
+    },
+}
+
+/// Forgets run `id`, whose request was refused before anything started, so its key can be used again.
+pub async fn withdraw_run(id: &str) -> Result<()> {
+    sql("DELETE FROM project_schedule_runs WHERE id = ?1 AND status = 'queued' AND operation_id IS NULL")?
+        .bind(id)
+        .delete()
+        .await?;
+    Ok(())
+}
+
 /// `text` as a run keeps it: without the Schedule's command, its Instance's environment values and anything that looks
 /// like a credential, then cut to [`RUN_TEXT_MAX`] characters.
 async fn run_text(schedule: Option<&Schedule>, text: &str) -> Result<String> {
@@ -775,10 +987,11 @@ pub async fn start_operation_run(id: uuid::Uuid, now: DateTime<Utc>) -> Result<(
     Ok(())
 }
 
-/// Ends the run by hand that `op` carries as `op` ended. Does nothing for an open or any other Operation, or when the run
-/// has ended.
+/// Ends the run that `op` carries as `op` ended. Does nothing for an open Operation or one that carries no run, or when
+/// the run has ended. A `skipped` run that only names `op` stays `skipped`.
 pub async fn finish_operation_run(op: &Operation) -> Result<()> {
-    if op.kind != RUN || op.status.is_open() {
+    let carries = op.kind == RUN || op.input[RUN_INPUT].is_string();
+    if !carries || op.status.is_open() {
         return Ok(());
     }
     let Some(run) = sql(select_run!(
@@ -801,10 +1014,20 @@ pub async fn finish_operation_run(op: &Operation) -> Result<()> {
         Some(error) => Some(run_text(schedule.as_ref(), error).await?),
         None => None,
     };
-    let summary = match op.status {
-        super::Status::Succeeded => "The node started the command.",
-        super::Status::Cancelled => "The run was cancelled.",
-        _ => "The schedule.run Operation failed.",
+    let task = run.task_id;
+    let summary = match (op.status, task) {
+        (super::Status::Succeeded, _) if op.kind == RUN => "The node started the command.".into(),
+        (super::Status::Succeeded, Some(task)) => format!("{} created task {task}.", op.kind),
+        (super::Status::Succeeded, None) => format!("{} ended and created no task.", op.kind),
+        (super::Status::Cancelled, None) => "The run was cancelled.".into(),
+        (super::Status::Cancelled, Some(task)) => {
+            format!("The run was cancelled after it created task {task}.")
+        }
+        (_, None) => format!("The {} Operation failed.", op.kind),
+        (_, Some(task)) => format!(
+            "The {} Operation failed after it created task {task}.",
+            op.kind
+        ),
     };
     let at = op.finished_at.unwrap_or_else(Utc::now);
     let status = op.status.as_str();
@@ -991,7 +1214,7 @@ pub mod tests {
             target_kind: TargetKind::Command,
             enabled: false,
             concurrency: Concurrency::Allow,
-            spec: ProjectScheduleSpec {
+            spec: ProjectScheduleSpec::Command {
                 command: "php artisan schedule:run --token=s3cret".into(),
                 calendar: "minutely".into(),
                 timeout_seconds: 60,
@@ -1044,7 +1267,7 @@ pub mod tests {
                 .unwrap(),
             2
         );
-        let spec = ProjectScheduleSpec {
+        let spec = ProjectScheduleSpec::Command {
             command: "php artisan schedule:run --no-interaction".into(),
             calendar: "minutely".into(),
             timeout_seconds: 60,
@@ -1053,7 +1276,7 @@ pub mod tests {
              VALUES ('old', ?1, 'laravel-scheduler', '[\"production\"]', ?2, ?3, ?3)")
         .unwrap()
         .bind(p)
-        .bind(encrypt(spec.to_value()).await.unwrap())
+        .bind(encrypt(json!(spec)).await.unwrap())
         .bind(ts(Utc::now()))
         .statement()
         .await
@@ -1095,7 +1318,7 @@ pub mod tests {
                 target_kind: TargetKind::Command,
                 enabled: true,
                 concurrency: Concurrency::Forbid,
-                spec: ProjectScheduleSpec {
+                spec: ProjectScheduleSpec::Command {
                     command: "true".into(),
                     calendar: "minutely".into(),
                     timeout_seconds: 60,

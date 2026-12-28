@@ -105,6 +105,33 @@ pub enum Probe {
     },
 }
 
+/// How long an order waited for its node's host-wide ZFS volume lock, and how long it held it, over all its volume
+/// operations.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ZfsLock {
+    #[serde(default)]
+    pub wait_ms: u64,
+    #[serde(default)]
+    pub hold_ms: u64,
+}
+
+impl ZfsLock {
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Both together; absent sides count as nothing.
+    #[must_use]
+    pub fn sum(a: Option<Self>, b: Option<Self>) -> Self {
+        let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+        Self {
+            wait_ms: a.wait_ms.saturating_add(b.wait_ms),
+            hold_ms: a.hold_ms.saturating_add(b.hold_ms),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Offer {
     pub operation: String,
@@ -113,6 +140,9 @@ pub struct Offer {
     pub inner_transfer: Option<InnerTransfer>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stage_inner: bool,
+    /// Telemetry for the Hub only; the receiving node gets the offer without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zfs_lock: Option<ZfsLock>,
 }
 
 /// A local preparation receipt. It grants no access to the source.
@@ -121,6 +151,9 @@ pub struct StagedInner {
     pub generation: Uuid,
     pub inner_transfer: Option<InnerTransfer>,
     pub snapshot_digest: String,
+    /// Telemetry for the Hub only, no part of what the receipt binds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zfs_lock: Option<ZfsLock>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -235,6 +268,51 @@ mod tests {
                 .unwrap()
                 .concurrent_parts
         );
+    }
+
+    #[test]
+    fn zfs_lock_stats_are_optional_in_both_upgrade_directions() {
+        #[derive(Deserialize, Serialize)]
+        struct PreviousOffer {
+            operation: String,
+            sealed: String,
+        }
+        #[derive(Deserialize, Serialize)]
+        struct PreviousStaged {
+            generation: Uuid,
+            inner_transfer: Option<InnerTransfer>,
+            snapshot_digest: String,
+        }
+
+        let offer = json!({"operation":"op","sealed":"ticket"});
+        let staged =
+            json!({"generation":Uuid::nil(),"inner_transfer":"zfs_refresh","snapshot_digest":"d"});
+        let old: Offer = serde_json::from_value(offer.clone()).unwrap();
+        assert_eq!(old.zfs_lock, None);
+        assert_eq!(json!(old), offer);
+        let old: StagedInner = serde_json::from_value(staged.clone()).unwrap();
+        assert_eq!(old.zfs_lock, None);
+        assert_eq!(json!(old), staged);
+
+        let lock = json!({"wait_ms":12,"hold_ms":340});
+        let stats = Some(ZfsLock {
+            wait_ms: 12,
+            hold_ms: 340,
+        });
+        let mut timed = offer.clone();
+        timed["zfs_lock"] = lock.clone();
+        let new: Offer = serde_json::from_value(timed.clone()).unwrap();
+        assert_eq!(new.zfs_lock, stats);
+        assert_eq!(json!(new), timed);
+        let previous: PreviousOffer = serde_json::from_value(timed).unwrap();
+        assert_eq!(json!(previous), offer);
+        let mut timed = staged.clone();
+        timed["zfs_lock"] = lock;
+        let new: StagedInner = serde_json::from_value(timed.clone()).unwrap();
+        assert_eq!(new.zfs_lock, stats);
+        assert_eq!(json!(new), timed);
+        let previous: PreviousStaged = serde_json::from_value(timed).unwrap();
+        assert_eq!(json!(previous), staged);
     }
 
     #[test]

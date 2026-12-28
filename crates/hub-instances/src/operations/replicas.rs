@@ -8,43 +8,61 @@ use crate::{
 };
 use orbit_proto::{
     action,
+    phases::{self as timings, Phases, State},
     replica::{
         Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, RootTransfer, StagedInner, Step,
-        Verified,
+        Verified, ZfsLock,
     },
 };
-use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
-use std::time::Instant;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-type Phases = Map<String, Value>;
-
-fn record(phases: &mut Phases, name: &str, since: Instant) {
-    phases.insert(name.into(), timing(secs(since)));
+fn done(phases: &Phases, name: &str, elapsed: Duration) {
+    phases.record(name, State::Done, elapsed);
 }
 
-fn timing(seconds: f64) -> Value {
-    json!({"state": "done", "seconds": seconds})
+/// A phase whose order may have used the node's ZFS volume lock: `zfs_lock` says what it waited and held, when either is
+/// known and not zero.
+fn done_locked(phases: &Phases, name: &str, elapsed: Duration, lock: ZfsLock) {
+    let mut entry = timings::entry(State::Done, elapsed);
+    if !lock.is_zero() {
+        entry["zfs_lock"] = json!(lock);
+    }
+    phases.insert(name, entry);
+}
+
+/// The lock stats of a pull's receipt; none from an older agent.
+fn pulled_lock(receipt: &Value) -> ZfsLock {
+    ZfsLock::deserialize(&receipt["zfs_lock"]).unwrap_or_default()
 }
 
 async fn timed<T: DeserializeOwned>(
     state: &AppState,
     p: &Plan,
     step: Step,
-) -> Result<(T, f64), JobError> {
+) -> Result<(T, Duration), JobError> {
     let start = Instant::now();
     let result = send(state, p, step).await?;
-    Ok((result, secs(start)))
+    Ok((result, start.elapsed()))
 }
 
+/// Finishes the Operation of a disabled replica. Its admission fenced the replica at once, which took `elapsed` (phase
+/// `disable`) and is all of its work; the result is its input with that.
+pub fn finish_disable(state: &AppState, op: db::Operation, elapsed: Duration) {
+    let mut result = op.input.clone();
+    let phases = Phases::default();
+    done(&phases, "disable", elapsed);
+    result["phases"] = phases.to_value();
+    result["seconds"] = json!(timings::seconds(timings::millis(elapsed)));
+    super::run(state, op, move |_| async move { Ok(result) });
+}
+
+/// Refreshes an enabled replica.
 pub fn start(state: &AppState, op: db::Operation) {
     let input = op.input.clone();
     let generation = op.id;
-    if input["enabled"] == false {
-        super::run(state, op, move |_| async move { Ok(input) });
-        return;
-    }
     let app_state = state.clone();
     super::run_committing(
         state,
@@ -56,8 +74,8 @@ pub fn start(state: &AppState, op: db::Operation) {
             let (plan, _) = load(&state, id, destination, generation).await?;
             require_online(&state, &plan.destination).await?;
             require_online(&state, &plan.source).await?;
-            let mut phases = Phases::new();
-            let (p, v) = refresh(&state, plan, &mut phases).await?;
+            let phases = Phases::default();
+            let (p, v) = refresh(&state, plan, &phases).await?;
             Ok((p, v, phases, started))
         },
         move |(p, v, phases, started)| publish(app_state, p, v, phases, started),
@@ -145,7 +163,7 @@ async fn send<T: DeserializeOwned>(
 async fn refresh(
     state: &AppState,
     mut p: Plan,
-    phases: &mut Phases,
+    phases: &Phases,
 ) -> Result<(Plan, Verified), JobError> {
     let t = Instant::now();
     let requested = p.nested.as_ref().map(|_| InnerTransfer::ZfsRefresh);
@@ -170,7 +188,7 @@ async fn refresh(
             requested.and(inner_transfer),
         ),
     };
-    record(phases, "probe", t);
+    done(phases, "probe", t.elapsed());
     if p.destination_ip.is_some_and(|expected| ip != expected)
         || !ip.is_private()
         || ip == p.source_ip
@@ -190,7 +208,7 @@ async fn publish(
     state: AppState,
     p: Plan,
     v: Verified,
-    mut phases: Phases,
+    phases: Phases,
     started: Instant,
 ) -> db::Result<Value> {
     let t = Instant::now();
@@ -199,11 +217,11 @@ async fn publish(
         return Err(laravel::Error::msg("replica superseded before publication"));
     }
     crate::extensions::linux_task_capacity_changed().await?;
-    record(&mut phases, "publish", t);
+    done(&phases, "publish", t.elapsed());
     Ok(json!({
         "source": p.source, "destination": p.destination,
         "generation": p.generation, "snapshot": p.snapshot,
-        "phases": phases, "seconds": secs(started),
+        "phases": phases.to_value(), "seconds": secs(started),
     }))
 }
 
@@ -226,7 +244,7 @@ async fn copy(
     p: &Plan,
     root: Option<RootTransfer>,
     mode: Option<InnerTransfer>,
-    phases: &mut Phases,
+    phases: &Phases,
 ) -> Result<Verified, JobError> {
     let recipient = db::node_seal_key(&p.destination)
         .await
@@ -235,7 +253,7 @@ async fn copy(
         .ok_or_else(stale)?;
     let t = Instant::now();
     let before: Identity = send(state, p, Step::Inspect).await?;
-    record(phases, "inspect_before", t);
+    done(phases, "inspect_before", t.elapsed());
     if !before.complete(p.nested.is_some()) {
         return Err(stale());
     }
@@ -247,7 +265,7 @@ async fn copy(
     };
     let nested_refresh = p.nested.is_some() && mode == Some(InnerTransfer::ZfsRefresh);
     let mut claim = None;
-    let mut prepared = None;
+    let mut prepared: Option<(StagedInner, Duration)> = None;
     for part in p.parts() {
         let (offer_phase, pull_phase, finish_phase) = match part {
             Part::Container => ("root_offer", "root_pull", "root_finish"),
@@ -257,13 +275,16 @@ async fn copy(
         let inner_refresh = part == Part::Inner && mode.is_some();
         let verified_version = check(state, p).await?;
         let t = Instant::now();
-        let (request, staged_secs) = if let Some((staged, elapsed)) = prepared.take() {
+        let (request, staging, staging_lock) = if let Some((mut staged, elapsed)) = prepared.take()
+        {
+            let lock = staged.zfs_lock.take();
             (
                 Step::OfferStagedInner {
                     recipient: recipient.clone(),
                     staged,
                 },
                 elapsed,
+                lock,
             )
         } else {
             if root_refresh || nested_refresh || inner_refresh {
@@ -281,11 +302,13 @@ async fn copy(
                     inner_transfer: mode,
                     inner_base_snapshot: base_snapshot(verified_version.filter(|_| inner_refresh)),
                 },
-                0.0,
+                Duration::ZERO,
+                None,
             )
         };
-        let offer: Offer = send(state, p, request).await?;
-        phases.insert(offer_phase.into(), timing(staged_secs + secs(t)));
+        let mut offer: Offer = send(state, p, request).await?;
+        let lock = ZfsLock::sum(staging_lock, offer.zfs_lock.take());
+        done_locked(phases, offer_phase, staging + t.elapsed(), lock);
         let overlap = part == Part::Container && nested_refresh && offer.stage_inner;
         let operation = offer.operation.clone();
         let verified_version = check(state, p).await?;
@@ -311,20 +334,20 @@ async fn copy(
                 timed::<Value>(state, p, pull),
                 timed::<StagedInner>(state, p, stage),
             );
-            let (_, elapsed) = root?;
-            phases.insert(pull_phase.into(), timing(elapsed));
+            let (receipt, elapsed) = root?;
+            done_locked(phases, pull_phase, elapsed, pulled_lock(&receipt));
             let (staged, elapsed) = inner?;
             if staged.generation != p.generation {
                 return Err(stale());
             }
             prepared = Some((staged, elapsed));
         } else {
-            let (_, elapsed) = timed::<Value>(state, p, pull).await?;
-            phases.insert(pull_phase.into(), timing(elapsed));
+            let (receipt, elapsed) = timed::<Value>(state, p, pull).await?;
+            done_locked(phases, pull_phase, elapsed, pulled_lock(&receipt));
         }
         let t = Instant::now();
         send::<Value>(state, p, Step::Finish { part, operation }).await?;
-        record(phases, finish_phase, t);
+        done(phases, finish_phase, t.elapsed());
         if !overlap {
             drop(claim.take());
         }
@@ -332,13 +355,13 @@ async fn copy(
     check(state, p).await?;
     let t = Instant::now();
     let after: Identity = send(state, p, Step::Inspect).await?;
-    record(phases, "inspect_after", t);
+    done(phases, "inspect_after", t.elapsed());
     if before != after {
         return Err(stale());
     }
     let t = Instant::now();
     let verified: Verified = send(state, p, Step::Verify).await?;
-    record(phases, "verify", t);
+    done(phases, "verify", t.elapsed());
     if verified.generation != p.generation || !verified.identity.complete(p.nested.is_some()) {
         return Err(stale());
     }

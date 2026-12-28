@@ -8,12 +8,15 @@
 //!
 //! The deploy action skips steps whose inputs match the record in `.git/orbit-deploy-steps/done`.
 
-use orbit_proto::ActionError;
+use orbit_proto::{
+    ActionError,
+    phases::{self as timings, State},
+};
 
 use std::{fmt, time::Instant};
 
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::phpactor::{Pending as PendingIndex, Policy as IndexPolicy};
@@ -222,12 +225,9 @@ fn fleet(
         .map(Some)
 }
 
-/// The seconds of each phase and its outcome, reported as progress while the action runs and returned in its answer.
+/// What each phase took and its outcome, reported as progress while the action runs and returned in its answer.
 #[derive(Debug, Default)]
-pub struct Phases {
-    creating: bool,
-    done: Map<String, Value>,
-}
+pub struct Phases(timings::Phases);
 
 /// What a phase did.
 pub(super) enum Outcome<T> {
@@ -245,45 +245,29 @@ impl Phases {
         progress::report(name, "running", None, None);
         let t = Instant::now();
         let res = f();
-        let secs = seconds(t);
-        if self.creating {
-            tracing::info!(phase = name, ms = t.elapsed().as_millis(), "create phase");
+        let elapsed = t.elapsed();
+        let (state, answer) = match res {
+            Ok(Outcome::Done(v)) => (State::Done, Ok(v)),
+            Ok(Outcome::Skipped(v)) => (State::Skipped, Ok(v)),
+            Ok(Outcome::Failed(v)) => (State::Failed, Ok(v)),
+            Err(e) => (State::Failed, Err(e)),
+        };
+        self.0.record(name, state, elapsed);
+        let cancelled = matches!(&answer, Err(e) if e.code() == orbit_proto::rpc::CANCELLED);
+        if !cancelled {
+            let seconds = timings::seconds(timings::millis(elapsed));
+            progress::report(name, state.as_str(), Some(seconds), None);
         }
-        match res {
-            Ok(Outcome::Done(v)) => {
-                progress::report(name, "done", Some(secs), None);
-                self.done
-                    .insert(name.into(), json!({"state": "done", "seconds": secs}));
-                Ok(v)
-            }
-            Ok(Outcome::Skipped(v)) => {
-                progress::report(name, "skipped", Some(secs), None);
-                self.done
-                    .insert(name.into(), json!({"state": "skipped", "seconds": secs}));
-                Ok(v)
-            }
-            Ok(Outcome::Failed(v)) => {
-                progress::report(name, "failed", Some(secs), None);
-                self.done
-                    .insert(name.into(), json!({"state": "failed", "seconds": secs}));
-                Ok(v)
-            }
-            Err(e) => {
-                if e.code() != orbit_proto::rpc::CANCELLED {
-                    progress::report(name, "failed", Some(secs), None);
-                }
-                Err(e.in_phase(name))
-            }
-        }
+        answer.map_err(|e| e.in_phase(name))
     }
 
-    pub fn into_value(self) -> Value {
-        Value::Object(self.done)
+    pub fn to_value(&self) -> Value {
+        self.0.to_value()
     }
 }
 
 fn seconds(since: Instant) -> f64 {
-    (since.elapsed().as_secs_f64() * 10.0).round() / 10.0
+    timings::seconds(timings::millis(since.elapsed()))
 }
 
 /// What the create phases need besides the machine.
@@ -303,10 +287,30 @@ pub struct CreatePlan<'a> {
 /// `instance.create`: container, checkout, `.env`, the attached databases, setup steps, Processes, start and, for a
 /// default, the seed, which holds none of the attachments.
 pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, ActionError> {
-    let mut phases = Phases {
-        creating: true,
-        ..Phases::default()
-    };
+    let mut phases = Phases::default();
+    match create_phases(m, plan, &mut phases) {
+        Ok(mut out) => {
+            out["phases"] = phases.to_value();
+            Ok(out)
+        }
+        // A failed create answers no phases.
+        Err(error) => {
+            tracing::info!(
+                instance_id = plan.instance_id,
+                code = error.code(),
+                phases = %phases.to_value(),
+                "instance create failed"
+            );
+            Err(error)
+        }
+    }
+}
+
+fn create_phases(
+    m: &mut impl Machine,
+    plan: &CreatePlan<'_>,
+    phases: &mut Phases,
+) -> Result<Value, ActionError> {
     let from = phases.run("container", || {
         if m.container_exists()? {
             m.start_container()?;
@@ -320,16 +324,8 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     // Before anything runs in it: a copy must not reach the servers its default attached.
     let access = phases.run("access", || m.own_access().map(Outcome::Done))?;
     // The Hub records this address as the site's upstream: the container keeps it on every boot.
-    let start = Instant::now();
-    let address = m.address()?;
-    let address_ms = start.elapsed().as_millis();
-    let pin = Instant::now();
-    m.pin_address(&address)?;
-    tracing::info!(
-        address_ms,
-        pin_ms = pin.elapsed().as_millis(),
-        "create network"
-    );
+    let address = phases.run("address", || m.address().map(Outcome::Done))?;
+    phases.run("pin", || m.pin_address(&address).map(Outcome::Done))?;
     let (branch, commit) = phases.run("checkout", || match m.checkout_mark()? {
         Some(commit) => Ok(Outcome::Skipped((None, commit))),
         None => {
@@ -371,7 +367,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
     let conn = phases.run("conn", || m.start_conn().map(Outcome::Done))?;
     // A copy boots its inner fleet as well: the create checks it, as the default's did before its seed.
-    let fleet = fleet(m, &mut phases, &commit).map_err(|error| {
+    let fleet = fleet(m, phases, &commit).map_err(|error| {
         if from.is_some()
             && error.code() == super::fleet::UNHEALTHY
             && let Err(cleanup) = m.rollback_fresh_task()
@@ -384,7 +380,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
         error
     })?;
     let seed = if plan.seed {
-        let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
+        let indexed = php_index(m, phases, plan.instance_id, plan.php_index)?;
         Some(phases.run("seed", || {
             seed(m, &commit, false, plan.attachments, indexed)
         })?)
@@ -407,7 +403,6 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
         "conn": conn,
         "fleet": fleet,
         "seed": seed,
-        "phases": phases.into_value(),
     }))
 }
 
@@ -521,8 +516,9 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
     let Some(cleaned) = cleaned else {
         let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
         let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
+        let mut proved = None;
         if let Some(indexed) = php_index(m, &mut phases, plan.instance_id, plan.php_index)? {
-            fleet(m, &mut phases, &commit)?;
+            proved = fleet(m, &mut phases, &commit)?;
             phases.run("seed", || {
                 seed(m, &commit, false, plan.attachments, Some(indexed))
             })?;
@@ -534,7 +530,8 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
             "processes": installed,
             "units": started["units"],
             "started": started["processes"],
-            "phases": phases.into_value(),
+            "fleet": proved,
+            "phases": phases.to_value(),
         }));
     };
     let steps = phases.run("steps", || {
@@ -566,7 +563,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
         "started": started["processes"],
         "fleet": fleet,
         "seed": seed,
-        "phases": phases.into_value(),
+        "phases": phases.to_value(),
     }))
 }
 
@@ -1446,7 +1443,11 @@ mod tests {
                 "resume_units",
             ]
         );
-        assert_eq!(out["phases"]["container"]["state"], "done");
+        for phase in ["container", "address", "pin"] {
+            let entry = &out["phases"][phase];
+            assert_eq!(entry["state"], "done", "{phase}");
+            assert!(entry["seconds"].is_f64() && entry["ms"].is_u64(), "{entry}");
+        }
         assert_eq!(out["conn"]["environment_id"], "env-3");
         assert_eq!(out["phases"]["conn"]["state"], "done");
     }
@@ -1630,12 +1631,27 @@ mod tests {
 
         let deployed = deploy(&mut m, &deploy_plan(&steps)).unwrap();
         assert_eq!(deployed["fleet"]["guests"], json!(["gateway"]));
+        // A retake that only follows a pending PHP index proves the fleet too, and answers it.
+        m.index_pending = true;
+        let retaken = deploy(
+            &mut m,
+            &DeployPlan {
+                php_index: IndexPolicy::Php,
+                ..deploy_plan(&steps)
+            },
+        )
+        .unwrap();
+        assert_eq!(retaken["deployed"], false);
+        assert_eq!(retaken["fleet"], deployed["fleet"]);
         assert_eq!(m.snapshots, ["seed-c1", "seed-c2"]);
 
         let mut plain = fresh();
         let out = create(&mut plain, &plan(&steps)).unwrap();
         assert!(!plain.calls.iter().any(|c| c == "check_fleet" || c == sync));
         assert!(out["phases"].get("fleet").is_none());
+        assert!(out["fleet"].is_null());
+        let out = deploy(&mut plain, &deploy_plan(&steps)).unwrap();
+        assert!(out["fleet"].is_null());
     }
 
     #[test]

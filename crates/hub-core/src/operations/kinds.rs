@@ -14,6 +14,8 @@ pub const INSTANCE_ENVIRONMENT: &str = "instance.sync_environment";
 pub const ROLE_RELOCATE: &str = "node.role_relocate";
 /// The Operation kind.
 pub const INSTANCE_SETUP: &str = "instance.setup";
+/// `instance:exec`: holds its Instance while the command runs. Its input holds the command's digest, never its text.
+pub const INSTANCE_EXEC: &str = orbit_proto::action::INSTANCE_EXEC;
 pub const NODE_SERVICE_ATTACH: &str = "instance.node_service_attach";
 pub const NODE_SERVICE_DETACH: &str = "instance.node_service_detach";
 pub const HUB_RELEASE: &str = "hub.release";
@@ -22,6 +24,8 @@ pub const HUB_RELEASE: &str = "hub.release";
 pub const PROVIDER_ROLLOUT: &str = "provider.rollout";
 /// The check for new models, provider CLIs and AI Router versions (`provider:check`). It holds no node and sends no order.
 pub const PROVIDER_CHECK: &str = "provider.check";
+/// The kinds a Project schedule with `target_kind` `operation` may start.
+pub const SCHEDULABLE: [&str; 1] = [PROVIDER_CHECK];
 /// Bounded opt-in GitHub Actions Organization Scale Set single-job proof (`ci:scaleset:proof`).
 pub const CI_SCALESET_PROOF: &str = "ci.scaleset_proof";
 /// Guarded cleanup-only reconciliation for a terminal failed, quarantined private Sabre pre-JIT
@@ -202,6 +206,7 @@ pub mod instances {
             super::INSTANCE_ENVIRONMENT,
             super::ROLE_RELOCATE,
             super::INSTANCE_SETUP,
+            super::INSTANCE_EXEC,
             action::INSTANCE_MAILPIT_SETUP,
             super::NODE_SERVICE_ATTACH,
             super::NODE_SERVICE_DETACH,

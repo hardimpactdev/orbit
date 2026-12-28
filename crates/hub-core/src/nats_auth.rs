@@ -1401,7 +1401,7 @@ mod unit_tests {
         let users = async || {
             let mut kept = Vec::new();
             let mut revoked = 0;
-            for (conn, user, _) in fetch_connz(&live.hub, PAGE).await.unwrap() {
+            for (conn, user, _, _) in fetch_connz(&live.hub, PAGE).await.unwrap() {
                 if user == "node-a" {
                     revoked += 1;
                 } else {

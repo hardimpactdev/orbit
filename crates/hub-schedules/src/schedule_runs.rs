@@ -253,7 +253,7 @@ mod tests {
             target_kind: Default::default(),
             enabled: true,
             concurrency: Default::default(),
-            spec: sdb::ProjectScheduleSpec {
+            spec: sdb::ProjectScheduleSpec::Command {
                 command: own.command.clone(),
                 calendar: own.calendar.clone(),
                 timeout_seconds: 60,

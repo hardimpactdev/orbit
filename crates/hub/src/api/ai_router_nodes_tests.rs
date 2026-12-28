@@ -1633,3 +1633,86 @@ async fn live_nats_a_client_key_whose_setup_failed_ends_at_the_router() {
         })
         .await;
 }
+
+/// Setting the same router up again changes nothing for a node. Every message to all nodes has each fetch its whole state,
+/// so only the Hub's start, another router and the switch send one.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_only_a_change_for_every_node_has_them_all_ask_again() {
+    use futures::StreamExt as _;
+    let node = Following::start().await;
+    let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    let (_next, next_url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    node.app
+        .scope(async || {
+            let app = &node.app;
+            // Announcements, updates and the nodes' own requests, in the order the broker had them.
+            let mut heard = node
+                .live
+                .hub
+                .subscribe(format!("{PREFIX}.>"))
+                .await
+                .unwrap();
+            let mut settled = async || {
+                let mut seen = [0_usize; 3];
+                // A background check of the node keys can still be on its way.
+                loop {
+                    let next = tokio::time::timeout(Duration::from_millis(700), heard.next());
+                    let Ok(message) = next.await else {
+                        return seen;
+                    };
+                    let subject = message.unwrap().subject;
+                    if subject.as_str() == access_changed(PREFIX) {
+                        seen[0] += 1;
+                    } else if subject.ends_with(".model_access_updates") {
+                        seen[1] += 1;
+                    } else if subject.ends_with(".model_access") {
+                        seen[2] += 1;
+                    }
+                }
+            };
+            crate::extensions::reconcile_runtime("ai-router").await;
+            assert_eq!(settled().await, [1, 0, 0], "the Hub starts");
+            node.enroll().await;
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            let (status, body) = post_setup(app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            until("the node's router key", || node.ready()).await;
+            let [announced, ..] = settled().await;
+            assert_eq!(announced, 1, "the Hub serves models now");
+
+            let keys = router.keys();
+            for _ in 0..2 {
+                let (status, body) = post_setup(app, &url).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            // Neither does another client key of the relay concern a node, nor a switch that is on already.
+            let (status, body) = post_setup_with(app, &url, "operator-next-key").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            assert_eq!(settled().await, [0, 0, 0]);
+            assert!(node.ready() && router.holds(&keys[1]));
+
+            crate::api::extensions::disable("ai-router").await.unwrap();
+            until("no router is loaded", || !node.ready()).await;
+            let [announced, _, asked] = settled().await;
+            assert_eq!((announced, asked), (1, 1), "the switch goes off");
+            crate::api::extensions::enable("ai-router").await.unwrap();
+            until("the router is back", || node.ready()).await;
+            assert_eq!(settled().await[0], 1, "the switch goes on");
+            let (status, body) = post_setup(app, &next_url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(settled().await[0], 1, "another router");
+            assert!(node.ready());
+
+            // A node that asks while the setup is another one gets that state. The announced one coming back is news to it.
+            let hub = Hub::of(app).await;
+            db::extensions::set("ai-router", false).await.unwrap();
+            let state = (hub.fixture.state)(&*hub.host, "first").await.unwrap();
+            assert!(state.router.is_none() && !state.router_pending);
+            db::extensions::set("ai-router", true).await.unwrap();
+            crate::extensions::reconcile_runtime("ai-router").await;
+            assert_eq!(settled().await[0], 1);
+        })
+        .await;
+}

@@ -344,13 +344,17 @@ fn next_window(now: DateTime<Utc>, time: NaiveTime) -> DateTime<Utc> {
     }
 }
 
-/// Starts the schedule once a UTC window has been configured for the cutover. The provider check shares the window.
+/// The configured UTC window, if any.
+pub(crate) fn window() -> Option<NaiveTime> {
+    let value = std::env::var(WINDOW).ok()?;
+    NaiveTime::parse_from_str(&value, "%H:%M")
+        .inspect_err(|_| tracing::error!("{WINDOW} must be a UTC time in HH:MM format"))
+        .ok()
+}
+
+/// Starts the schedule once a UTC window has been configured for the cutover.
 pub(crate) async fn schedule(state: AppState) {
-    let Ok(value) = std::env::var(WINDOW) else {
-        return;
-    };
-    let Ok(time) = NaiveTime::parse_from_str(&value, "%H:%M") else {
-        tracing::error!("{WINDOW} must be a UTC time in HH:MM format");
+    let Some(time) = window() else {
         return;
     };
     loop {
@@ -360,7 +364,6 @@ pub(crate) async fn schedule(state: AppState) {
         if let Err(error) = start_fleet(&state).await {
             tracing::error!(%error, "could not read the node maintenance fleet");
         }
-        crate::provider_check::nightly(&state).await;
     }
 }
 

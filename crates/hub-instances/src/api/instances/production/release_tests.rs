@@ -692,7 +692,7 @@ async fn a_clone_records_the_production_schedules(app: Application) {
                 target_kind: Default::default(),
                 enabled: true,
                 concurrency: Default::default(),
-                spec: sdb::ProjectScheduleSpec {
+                spec: sdb::ProjectScheduleSpec::Command {
                     command: "php artisan report".into(),
                     calendar: "daily".into(),
                     timeout_seconds: 600,

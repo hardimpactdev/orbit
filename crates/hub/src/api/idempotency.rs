@@ -351,6 +351,12 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("DELETE", "/api/v1/instances/{}", "instance.destroy"),
     endpoint("POST", "/api/v1/instances/{}/deploy", "instance.deploy"),
     endpoint("POST", "/api/v1/instances/{}/setup", "instance.setup"),
+    secret_endpoint(
+        "POST",
+        "/api/v1/instances/{}/exec",
+        orbit_proto::action::INSTANCE_EXEC,
+        &["command"],
+    ),
     endpoint(
         "POST",
         "/api/v1/instances/{}/mailpit/setup",

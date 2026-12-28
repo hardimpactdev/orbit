@@ -1,0 +1,62 @@
+---
+title: "instance:exec"
+sidebarTitle: "instance:exec"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/exec"
+description: "Run one bounded command inside a restricted Linux task Instance and read its exit status and output."
+---
+
+```sh
+curl -s -X POST "$HUB/api/v1/instances/42/exec" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: report-42-1' \
+  -d '{"command": "git status --short", "cwd": ".", "timeout_seconds": 60}'
+```
+
+## Behavior
+
+- **Authentication**: The caller needs access to the Hub itself: the serving host, or a grant to it. A grant to the Instance's node is not enough, and a call an Instance makes through its host is refused.
+- **Target**: Only an active, awake, restricted Linux task Instance. Production Instances, defaults (also staged and replaced ones), other development Instances and macOS VMs are refused. The command never runs on the host.
+- **Request**:
+  - `command`: a Bash script of at most 16 KiB. It runs with `bash -e`, so it stops at its first failing command. Its standard input is empty.
+  - `cwd`: a folder relative to the workspace, `.` by default. It cannot leave the workspace, also not through a link.
+  - `timeout_seconds`: 1 to 3600, 600 by default.
+- **Execution (`instance.exec`)**: The Hub sends the command in a sealed order. `orbit-agent` checks that Incus marks the container as restricted, then runs the command through Incus as `agent`, with the runtime's `PATH` and no model key or other Orbit secret. It runs in a systemd scope of its own: everything it started ends with it, also what it put in the background.
+- **Result**: Poll [`operation:show`](/api/operation/show). Its `result` holds `exit_code`, `timed_out`, `stdout`, `stderr`, `truncated` and `duration_ms`. Each output keeps its last 32 KiB, with recognized credentials redacted.
+  - A command that ends by itself, with nothing of it left, gives a `succeeded` Operation, whatever its `exit_code`.
+  - A command that runs out of time gets `SIGTERM`, then `SIGKILL` after 10 seconds. The Operation is `failed` with `instance.exec_timeout`, and `result` holds the output so far with `exit_code` `null`.
+  - If the node cannot confirm that everything the command started has stopped, the Operation is `failed` with `instance.exec_failed`, whatever the command's own end. Its message says that processes may still run, and `result` keeps how the command itself ended.
+- **Cancel**: [`operation:cancel`](/api/operation/cancel) ends the command the same way. The Operation stays `running`, and holds the Instance, until nothing of the command is left. Then it becomes `cancelled` and keeps no output. If the node cannot confirm that the command stopped, the Operation is `failed` with `instance.exec_failed` instead.
+- **Retry**: Send an `Idempotency-Key`. A repeated request returns the first Operation and never runs the command again. A new run needs a new key.
+- **Privacy**: The Operation and its activity never hold the command. The Operation keeps its SHA-256 digest (`command_sha256`) and length (`command_bytes`). Redaction finds known credential shapes only, so do not print secrets.
+
+This endpoint is HTTP only and has no MCP tool.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/exec"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to the Hub itself. |
+| `403` | `instance_caller.refused` | The call names an Instance as its caller. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `instance.restricted_required` | The Instance is not a restricted Linux task Instance. |
+| `409` | `instance.exec_unavailable` | The Instance is not active and awake. |
+| `409` | `operation.target_busy` | Another Operation holds the Instance. |
+| `409` | `node.offline` | The Instance's node is offline. |
+| `409` | `operation.idempotency_conflict` | `Idempotency-Key` was reused with a different target or input. |
+| `422` | `validation.failed` | A field is outside its bounds, or the `Idempotency-Key` header is invalid. |
+| `500` | `internal` | Internal Hub error. |
+
+A `failed` Operation has one of these codes in `error_code`:
+
+| Code | Meaning | Did the command run? |
+| --- | --- | --- |
+| `instance.exec_timeout` | The command ran out of time and was killed. | Yes |
+| `instance.exec_failed` | The command could not be started, or contact with it was lost and its outcome is unknown. The message says whether nothing ran, and whether it may still run. | Maybe |
+| `instance.exec_interrupted` | `orbit-agent` stopped while the command ran. | Yes, in part or whole |
+| `instance.restricted_required` | Incus does not mark the container as restricted. | No |
+| `operation.target_busy` | Another order held the Instance on its node. | No |
+| `operation.interrupted` | The Hub restarted while the Operation ran. | Maybe |

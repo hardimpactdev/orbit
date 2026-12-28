@@ -35,8 +35,8 @@ pub const DRAIN_REDELIVERY: Duration = Duration::from_secs(5);
 /// Delay between receipt or acknowledgement retries for actions that request multiple tries.
 pub const RETRY_WAIT: Duration = Duration::from_secs(1);
 
-/// Redacts `Err` output and the named command-output fields in `Ok` results
-/// ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) with [`orbit_redact::redact_credentials`] before they
+/// Redacts `Err` output and the named command-output fields in `Ok` results and failure details
+/// ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]; a failure's details travel as its receipt's `output`) with [`orbit_redact::redact_credentials`] before they
 /// enter the journal or receipts stream. Data results stay intact and keep their own redaction
 /// rules (for example, `database.read` redacts only its connection password plus `redact_text`).
 pub(crate) fn finalize(
@@ -50,10 +50,15 @@ pub(crate) fn finalize(
             ActionResult::success(id, output)
         }
         // One place for every action: a failed step's output can carry a secret, and the error reaches the Hub.
-        Err(error) => ActionResult::failure(
-            id,
-            error.map_message(|text| orbit_redact::redact_credentials(&text)),
-        ),
+        Err(error) => {
+            let mut details = error.details().cloned().unwrap_or_default();
+            orbit_redact::redact_command_output(kind, &mut details);
+            ActionResult::failure_with_output(
+                id,
+                error.map_message(|text| orbit_redact::redact_credentials(&text)),
+                details,
+            )
+        }
     }
 }
 
@@ -414,6 +419,43 @@ mod tests {
         assert_eq!(checked.objective_results[0].output, "lint TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[0].output, "tests TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[1].output, "format TOKEN=[REDACTED]");
+    }
+
+    #[test]
+    fn finalized_instance_exec_redacts_success_and_timeout_details() {
+        let executed = json!({
+            "exit_code": null, "timed_out": true, "truncated": false, "duration_ms": 1000,
+            "stdout": "API_SECRET=synthetic\n[DB_PASSWORD] => synthetic\n[KEY] => synthetic-value",
+            "stderr": "Authorization: Bearer synthetic-value\nsent Basic YTpi and Basic YTpiYw==",
+        });
+        let clean = json!({
+            "exit_code": null, "timed_out": true, "truncated": false, "duration_ms": 1000,
+            "stdout": "API_SECRET=[REDACTED]\n[DB_PASSWORD] => [REDACTED]\n[KEY] => [REDACTED]",
+            "stderr": "Authorization: [REDACTED]\nsent Basic [REDACTED] and Basic [REDACTED]",
+        });
+        let id = uuid::Uuid::new_v4();
+        let done = finalize(id, action::INSTANCE_EXEC, Ok(executed.clone()));
+        assert_eq!(done.output, clean);
+        let failed = finalize(
+            id,
+            action::INSTANCE_EXEC,
+            Err(
+                ActionError::coded("instance.exec_timeout", "TOKEN=synthetic")
+                    .with_details(executed),
+            ),
+        );
+        assert!(!failed.ok);
+        assert_eq!(failed.error_code.as_deref(), Some("instance.exec_timeout"));
+        assert_eq!(failed.output, clean);
+        // The journal answers a resent order with the same clean text.
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        journal.put("op.1", action::INSTANCE_EXEC, &failed).unwrap();
+        assert_eq!(
+            journal.recall("op.1", action::INSTANCE_EXEC).unwrap(),
+            Recall::Answer(failed.clone())
+        );
+        assert!(!failed.error.unwrap().contains("synthetic"));
     }
 
     struct FakeDelivery {

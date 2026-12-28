@@ -741,7 +741,7 @@ async fn linked_schedule(i: i64, name: &str, desired: &str) -> (sdb::ProjectSche
         target_kind: sdb::TargetKind::Command,
         enabled: false,
         concurrency: Default::default(),
-        spec: sdb::ProjectScheduleSpec {
+        spec: sdb::ProjectScheduleSpec::Command {
             command: format!("php artisan schedule:run --no-interaction --token={SECRET}"),
             calendar: "minutely".into(),
             timeout_seconds: 60,
@@ -758,8 +758,8 @@ async fn linked_schedule(i: i64, name: &str, desired: &str) -> (sdb::ProjectSche
         user: None,
         project_schedule_id: Some(definition.id.clone()),
         name: name.into(),
-        calendar: definition.spec.calendar.clone(),
-        command: definition.spec.command.clone(),
+        calendar: "minutely".into(),
+        command: format!("php artisan schedule:run --no-interaction --token={SECRET}"),
         timeout_seconds: 60,
         desired_timer_state: desired.into(),
         status: status::ACTIVE.into(),
@@ -776,7 +776,7 @@ async fn linked_schedule(i: i64, name: &str, desired: &str) -> (sdb::ProjectSche
 
 /// Enables or disables the Project schedule and its timers, and waits for them. Answers why each was skipped.
 async fn change(s: &TestState, id: &str, enable: bool) -> Vec<Option<&'static str>> {
-    sdb::set_project_schedule_enabled(id, enable, Utc::now())
+    sdb::set_project_schedule_enabled(id, enable, None, Utc::now())
         .await
         .unwrap();
     let timers = super::set_project_timers(s, id, enable).await.unwrap();
@@ -968,7 +968,7 @@ async fn a_schedule_left_out_of_a_release_is_enabled_by_itself(app: Application)
     leave_out_units(&s, i, &id).await;
 
     for restored in [&definition, &sibling_definition] {
-        sdb::set_project_schedule_enabled(&restored.id, true, Utc::now())
+        sdb::set_project_schedule_enabled(&restored.id, true, None, Utc::now())
             .await
             .unwrap();
     }

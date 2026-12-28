@@ -14,6 +14,7 @@
 //! - The fleet phase ([`super::fleet`]) brings the inner fleet onto the Instance's commit and proves it before any seed.
 
 use std::{
+    cell::Cell,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -24,6 +25,8 @@ use orbit_incus::{
 use orbit_proto::ActionError;
 use orbit_proto::create_failure::SNAPSHOT_MISSING;
 use orbit_proto::nested_fleet::{self, NestedFleet};
+use orbit_proto::phases::{Phases, millis};
+use orbit_proto::replica::ZfsLock;
 use serde_json::Value;
 
 use super::incus::incus_error;
@@ -49,6 +52,24 @@ pub(super) fn pool_driver(
     .driver)
 }
 
+thread_local! {
+    /// The [`zfs_lock_scope`] this thread runs in, with what its lock uses took so far.
+    static ZFS_LOCK_SCOPE: Cell<Option<(Duration, Duration)>> = const { Cell::new(None) };
+}
+
+/// Runs `work` and answers how long the [`zfs_volume_lock`] uses it made on this thread waited for the lock and held
+/// it, together.
+pub(super) fn zfs_lock_scope<T>(work: impl FnOnce() -> T) -> (T, ZfsLock) {
+    ZFS_LOCK_SCOPE.set(Some((Duration::ZERO, Duration::ZERO)));
+    let result = work();
+    let (wait, hold) = ZFS_LOCK_SCOPE.take().unwrap_or_default();
+    let lock = ZfsLock {
+        wait_ms: millis(wait),
+        hold_ms: millis(hold),
+    };
+    (result, lock)
+}
+
 // Linux assigns /dev/zdN numbers across all ZFS pools on the host.
 static ZFS_VOLUME: Mutex<()> = Mutex::new(());
 
@@ -68,10 +89,20 @@ pub(super) fn zfs_volume_lock<T>(
     let guard = ZFS_VOLUME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let zfs_lock_wait_ms = start.elapsed().as_millis();
+    let locked = Instant::now();
     let result = run();
     drop(guard);
-    tracing::info!(pool, operation, zfs_lock_wait_ms, "ZFS volume operation");
+    let (wait, hold) = (locked.duration_since(start), locked.elapsed());
+    if let Some((waited, held)) = ZFS_LOCK_SCOPE.get() {
+        ZFS_LOCK_SCOPE.set(Some((waited + wait, held + hold)));
+    }
+    tracing::info!(
+        pool,
+        operation,
+        zfs_lock_wait_ms = millis(wait),
+        zfs_lock_hold_ms = millis(hold),
+        "ZFS volume operation"
+    );
     result
 }
 
@@ -728,6 +759,7 @@ impl FreshTask {
         fleet: &NestedFleet,
         outer: &mut impl Outer,
         socket: Option<&str>,
+        phases: &Phases,
     ) -> Result<(), ActionError> {
         use orbit_incus::{InstanceQuery, InstanceRead, InstanceRequest, InstanceState, Origin};
 
@@ -783,7 +815,7 @@ impl FreshTask {
         inner.detach_at(&self.name, socket)?;
         let order = InstanceRequest::new(&self.project, &self.name, 300, InstanceState::Absent)
             .map_err(incus_error)?;
-        super::remove_development(settings, inner.id, Some(order), Some(inner), socket)?;
+        super::remove_development(settings, inner.id, Some(order), Some(inner), socket, phases)?;
         Ok(())
     }
 }
@@ -1193,6 +1225,39 @@ mod tests {
             assert_eq!(observed.recv().unwrap(), "pool-a");
             assert_eq!(observed.recv().unwrap(), "pool-b");
         });
+    }
+
+    #[test]
+    fn a_scope_adds_up_lock_waits_and_holds_and_other_drivers_record_none() {
+        let pause = Duration::from_millis(30);
+        let (events, observed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                zfs_volume_lock("zfs", "pool-a", "migrate", || {
+                    events.send(()).unwrap();
+                    std::thread::sleep(pause);
+                });
+            });
+            observed.recv().unwrap();
+            let (answer, lock) = zfs_lock_scope(|| {
+                for operation in ["remove", "restore"] {
+                    zfs_volume_lock("zfs", "pool-b", operation, || std::thread::sleep(pause));
+                }
+                7
+            });
+            assert_eq!(answer, 7);
+            assert!(lock.wait_ms > 0, "{lock:?}");
+            assert!(lock.hold_ms >= 60, "{lock:?}");
+        });
+        // btrfs neither takes the lock nor counts as a use of it, and no use leaks into the next scope.
+        let held = ZFS_VOLUME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ((), lock) = zfs_lock_scope(|| {
+            zfs_volume_lock("btrfs", "pool-b", "copy", || std::thread::sleep(pause))
+        });
+        drop(held);
+        assert_eq!(lock, ZfsLock::default());
     }
 
     #[test]

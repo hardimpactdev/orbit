@@ -23,8 +23,10 @@ use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
 use crate::{
+    collector::router_origin,
     credentials::InstanceCredentials,
     forwarding::{configured, linux_app_dev},
+    lifecycle::database_error,
     router_keys::{self, Settled},
 };
 
@@ -42,6 +44,47 @@ struct Sent {
     revision: u64,
     /// The node that last heard of each Instance's credential, or that the Instance never got one.
     told: BTreeMap<i64, String>,
+    /// What every node was last asked to fetch its state for. None before the first time, and once a node got a state for
+    /// something else: another change can bring the announced one back, and that node would keep what it got.
+    announced: Option<Fleet>,
+}
+
+/// What the states of all nodes have in common.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fleet {
+    /// The AI router, while the Hub serves models.
+    router: Option<String>,
+}
+
+impl Fleet {
+    async fn read(host: &dyn Host) -> HostResult<Self> {
+        if !serves_models(host).await? {
+            return Ok(Self { router: None });
+        }
+        // Without the keys beside it: a setup the Hub cannot decrypt leaves the nodes what they have.
+        let row = host
+            .database()?
+            .query("SELECT router_url FROM ai_router_setups WHERE id = 1")
+            .select_one()
+            .await
+            .map_err(database_error)?;
+        let url: Option<String> = row
+            .map(|row| row.try_get(0))
+            .transpose()
+            .map_err(database_error)?;
+        Ok(Self {
+            router: url.map(|url| router_origin(&url).to_owned()),
+        })
+    }
+}
+
+impl Sent {
+    /// What a node gets its state for now.
+    async fn fleet(&mut self, host: &dyn Host) -> HostResult<Fleet> {
+        let fleet = Fleet::read(host).await?;
+        self.announced.take_if(|announced| *announced != fleet);
+        Ok(fleet)
+    }
 }
 
 impl Default for NodeAccess {
@@ -117,7 +160,7 @@ impl NodeAccess {
         };
         if let Some(facts) = host.node(node).await? {
             InstanceCredentials::on_node(&facts, &mut state).await?;
-            if holds_key(&facts) && serves_models(host).await? {
+            if sent.fleet(host).await?.router.is_some() && holds_key(&facts) {
                 state.router = router(host, node).await?;
                 state.router_pending = state.router.is_none();
             }
@@ -133,7 +176,7 @@ impl NodeAccess {
     /// Hub gives up meanwhile never arrives after its successor, and none arrives after the state of a disabled extension.
     async fn push_router(&self, host: &dyn Host, node: &str) -> HostResult<()> {
         let mut sent = self.sent.lock().await;
-        if serves_models(host).await?
+        if sent.fleet(host).await?.router.is_some()
             && let Some(router) = router(host, node).await?
         {
             self.send(host, &mut sent, node, AccessChange::Router { router })
@@ -150,6 +193,23 @@ impl NodeAccess {
         for node in settled.accepted {
             self.push_router(host, &node).await?;
         }
+        Ok(())
+    }
+
+    /// Has every node fetch its complete state again, when the AI router or whether the Hub serves models changed since the
+    /// last time, and the first time in this Hub process. Anything else goes to the nodes it concerns.
+    async fn announce(&self, host: &dyn Host) -> HostResult<()> {
+        let mut sent = self.sent.lock().await;
+        let fleet = Fleet::read(host).await?;
+        if sent.announced.as_ref() == Some(&fleet) {
+            return Ok(());
+        }
+        sent.announced = None;
+        host.nats()?
+            .publish(access_changed(host.subject_prefix()), Bytes::new())
+            .await
+            .map_err(|_| unavailable())?;
+        sent.announced = Some(fleet);
         Ok(())
     }
 
@@ -212,22 +272,14 @@ pub(crate) async fn changed(host: &dyn Host, instance_id: i64, change: AccessCha
     }
 }
 
-/// Asks every node to fetch its complete state again.
-pub(crate) async fn announce(host: &dyn Host) -> HostResult<()> {
-    host.nats()?
-        .publish(access_changed(host.subject_prefix()), Bytes::new())
-        .await
-        .map_err(|_| unavailable())
-}
-
-/// Serves the nodes and has each fetch its state, then brings the router's node keys up to date in the background: the
+/// Serves the nodes and has each fetch its state when it changed for all of them ([`NodeAccess::announce`]), then brings the router's node keys up to date in the background: the
 /// router can take seconds to answer, or be away, and nothing waits for it.
 pub(crate) async fn reconcile(
     access: &Inject<NodeAccess>,
     host: &Inject<dyn Host>,
 ) -> HostResult<()> {
     NodeAccess::start(access, host).await?;
-    announce(&**host).await?;
+    access.announce(&**host).await?;
     refresh_keys(access.clone(), host.clone());
     Ok(())
 }

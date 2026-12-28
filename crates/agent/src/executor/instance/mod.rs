@@ -28,6 +28,7 @@ pub(super) mod dependencies;
 pub(super) mod dev_env;
 mod env;
 mod environment;
+pub(super) mod exec;
 mod fleet;
 pub(crate) mod github;
 pub(super) mod incus;
@@ -49,7 +50,10 @@ pub mod render;
 mod source;
 mod step_command;
 
-use orbit_proto::{ActionError, MailTarget, action};
+use orbit_proto::{
+    ActionError, MailTarget, action,
+    phases::{self as timings, Phases, State as PhaseState},
+};
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -1566,6 +1570,7 @@ fn teardown_error(step: &str, error: &phases::StepFailure) -> ActionError {
 /// Runs one teardown step through `run` and reports its phase `teardown:<name>`: `running`, then `done` or `failed`, so a
 /// failed step never stays `running`. Answers its seconds.
 fn teardown_step(
+    phases: &Phases,
     step: &TeardownStep,
     run: impl FnOnce() -> Result<(), phases::StepFailure>,
 ) -> Result<f64, ActionError> {
@@ -1573,9 +1578,15 @@ fn teardown_step(
     progress::report(&phase, "running", None, None);
     let t = Instant::now();
     let ran = run();
-    let seconds = (t.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-    let state = if ran.is_ok() { "done" } else { "failed" };
-    progress::report(&phase, state, Some(seconds), None);
+    let elapsed = t.elapsed();
+    let state = if ran.is_ok() {
+        PhaseState::Done
+    } else {
+        PhaseState::Failed
+    };
+    phases.record(&phase, state, elapsed);
+    let seconds = timings::seconds(timings::millis(elapsed));
+    progress::report(&phase, state.as_str(), Some(seconds), None);
     ran.map_err(|e| teardown_error(&step.name, &e))?;
     Ok(seconds)
 }
@@ -1597,24 +1608,6 @@ fn check_teardown(steps: &[TeardownStep]) -> Result<(), String> {
     Ok(())
 }
 
-// Also covers the cleanup shared with a failed task copy. Never log commands or their output.
-fn destroy_phase<T, E>(
-    instance_id: u64,
-    phase: &'static str,
-    work: impl FnOnce() -> Result<T, E>,
-) -> Result<T, E> {
-    let start = Instant::now();
-    let result = work();
-    tracing::info!(
-        instance_id,
-        phase,
-        elapsed_ms = start.elapsed().as_millis(),
-        ok = result.is_ok(),
-        "instance cleanup"
-    );
-    result
-}
-
 /// Runs the teardown steps in the application folder as `agent`, in order, after waking a sleeping or stopped
 /// container through the power path. A container whose workspace was never checked
 /// out for this Instance runs none. Answers each step's seconds.
@@ -1623,6 +1616,7 @@ fn teardown(
     project: &str,
     name: &str,
     p: &DestroyParams,
+    phases: &Phases,
 ) -> Result<Value, ActionError> {
     if p.teardown_steps.is_empty() {
         return Ok(json!([]));
@@ -1638,8 +1632,8 @@ fn teardown(
             )
         })?;
     let id = p.instance_id;
-    destroy_phase(id, "awake", || power::ensure_awake(ctx, id, None))?;
-    let mark = destroy_phase(id, "checkout", || {
+    phases.run("awake", || power::ensure_awake(ctx, id, None))?;
+    let mark = phases.run("checkout", || {
         pull_file(
             project,
             name,
@@ -1662,21 +1656,9 @@ fn teardown(
         log: None,
     };
     let mut report = Vec::new();
-    for (index, step) in p.teardown_steps.iter().enumerate() {
-        let seconds = teardown_step(step, || {
-            let start = Instant::now();
-            let result = command.run(project, name, step.timeout_seconds, &step.command);
-            if index < orbit_proto::step_limits::MAX_STEPS {
-                tracing::info!(
-                    instance_id = id,
-                    phase = "teardown",
-                    index,
-                    elapsed_ms = start.elapsed().as_millis(),
-                    ok = result.is_ok(),
-                    "instance cleanup"
-                );
-            }
-            result
+    for step in &p.teardown_steps {
+        let seconds = teardown_step(phases, step, || {
+            command.run(project, name, step.timeout_seconds, &step.command)
         })?;
         report.push(json!({"name": step.name, "seconds": seconds}));
     }
@@ -1684,12 +1666,44 @@ fn teardown(
 }
 
 /// Runs the teardown steps, then deletes the container with its snapshots and the node's mirror. Answers
-/// `{container, removed, teardown}`; a container that is already gone counts as removed. A failed teardown step stops
-/// the removal, so the Instance stays for a rerun.
+/// `{container, removed, teardown, phases}`; a container that is already gone counts as removed. A failed teardown step
+/// stops the removal, so the Instance stays for a rerun.
 pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    if production(params) {
-        return release::destroy(ctx, params);
+    let phases = Phases::default();
+    let result = if production(params) {
+        release::destroy(ctx, params, &phases)
+    } else {
+        destroy_development(ctx, params, &phases)
+    };
+    with_phases(result, &phases, params["instance_id"].as_u64(), "destroy")
+}
+
+/// Answers `result` with what its phases took. An error carries none, so they are logged with its code; never its
+/// text, which can hold a command's output.
+fn with_phases(
+    mut result: Result<Value, ActionError>,
+    phases: &Phases,
+    instance_id: Option<u64>,
+    action: &str,
+) -> Result<Value, ActionError> {
+    match &mut result {
+        Ok(answer) => answer["phases"] = phases.to_value(),
+        Err(error) => tracing::info!(
+            instance_id,
+            action,
+            code = error.code(),
+            phases = %phases.to_value(),
+            "instance action failed"
+        ),
     }
+    result
+}
+
+fn destroy_development(
+    ctx: &Context,
+    params: &Value,
+    phases: &Phases,
+) -> Result<Value, ActionError> {
     let p: DestroyParams = parse(params)?;
     check_teardown(&p.teardown_steps)?;
     // Before anything is removed, and without waiting for the Hub: whoever still holds the credential loses it now.
@@ -1702,9 +1716,9 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let project = development_project(s, p.nested);
     let id = p.instance_id;
     let name = container_name(id);
-    let existed = destroy_phase(id, "presence", || incus::exists(&project, &name))?;
+    let existed = phases.run("presence", || incus::exists(&project, &name))?;
     let torn_down = if existed {
-        teardown(ctx, &project, &name, &p)?
+        teardown(ctx, &project, &name, &p, phases)?
     } else {
         json!([])
     };
@@ -1716,7 +1730,7 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     // The inner volume comes off first: Incus refuses to delete a container whose devices attach a custom volume. It
     // comes off only a container confirmed stopped, its inner guests first; anything else fails closed, attached.
     if existed && let Some(inner) = &inner {
-        let there = destroy_phase(id, "quiesce", || {
+        let there = phases.run("quiesce", || {
             nested::quiesce(
                 &mut nested::Running {
                     project: &project,
@@ -1726,7 +1740,7 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
             )
         })?;
         if there {
-            destroy_phase(id, "detach", || inner.detach(&name))?;
+            phases.run("detach", || inner.detach(&name))?;
         }
     }
     let removal = if existed {
@@ -1738,8 +1752,9 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     } else {
         None
     };
-    let inner_removed = remove_development(s, p.instance_id, removal, inner.as_ref(), None)?;
-    forget_development(ctx, p.instance_id, &project, &name)?;
+    let inner_removed =
+        remove_development(s, p.instance_id, removal, inner.as_ref(), None, phases)?;
+    forget_development(ctx, p.instance_id, &project, &name, phases)?;
     Ok(json!({
         "container": name,
         "removed": existed,
@@ -1755,10 +1770,12 @@ fn remove_development(
     removal: Option<InstanceRequest>,
     inner: Option<&nested::Inner>,
     socket: Option<&str>,
+    phases: &Phases,
 ) -> Result<Option<bool>, ActionError> {
     if let Some(mut order) = removal {
         order.socket = socket.into();
-        destroy_phase(id, "container", || orbit_incus::instance_ensure(&order))
+        phases
+            .run("container", || orbit_incus::instance_ensure(&order))
             .map_err(incus::incus_error)?;
     }
     // The servers the Instance attached go with its container: its own ACL is no longer in use.
@@ -1770,9 +1787,11 @@ fn remove_development(
         timeout_ms: 60_000,
         ..orbit_incus::AclRequest::default()
     };
-    destroy_phase(id, "acl", || orbit_incus::acl_ensure(&acl)).map_err(incus::incus_error)?;
+    phases
+        .run("acl", || orbit_incus::acl_ensure(&acl))
+        .map_err(incus::incus_error)?;
     inner
-        .map(|i| destroy_phase(id, "volume", || i.remove_at(socket)))
+        .map(|i| phases.run("volume", || i.remove_at(socket)))
         .transpose()
 }
 
@@ -1781,10 +1800,11 @@ fn forget_development(
     id: u64,
     project: &str,
     name: &str,
+    phases: &Phases,
 ) -> Result<(), ActionError> {
     let s = &ctx.roles;
     let mirror = mirror(s, id);
-    destroy_phase(id, "mirror", || {
+    phases.run("mirror", || {
         match std::fs::remove_dir_all(&mirror) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1795,19 +1815,15 @@ fn forget_development(
     })?;
     // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail
     // record.
-    destroy_phase(id, "power", || power_forget(ctx, id))?;
-    destroy_phase(id, "mail", || mail::forget(&s.state, id))
+    phases.run("power", || power_forget(ctx, id))?;
+    phases
+        .run("mail", || mail::forget(&s.state, id))
         .map_err(|e| format!("remove mail state: {e}"))?;
-    let start = Instant::now();
-    transfer::forget_import_state(&s.state, id);
-    // The Instance no longer runs a Conn Server to report or sweep.
-    ctx.deferred_conn_servers.forget(project, name);
-    tracing::info!(
-        instance_id = id,
-        phase = "transfer_conn",
-        elapsed_ms = start.elapsed().as_millis(),
-        "instance cleanup"
-    );
+    phases.time("transfer_conn", || {
+        transfer::forget_import_state(&s.state, id);
+        // The Instance no longer runs a Conn Server to report or sweep.
+        ctx.deferred_conn_servers.forget(project, name);
+    });
     Ok(())
 }
 
@@ -2300,6 +2316,37 @@ mod tests {
         assert_ne!(UNBORN, "main");
     }
 
+    /// A failed action answers its own error and logs what its phases took, never the error's text.
+    #[test]
+    fn a_failed_action_logs_its_phases_and_keeps_its_error() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let phases = Phases::default();
+        phases
+            .run("power_sleep", || Err::<(), _>("broke"))
+            .unwrap_err();
+        let failed = Err(ActionError::coded(
+            "instance.sleep_failed",
+            "output with synthetic-secret",
+        ));
+        let result = tracing::subscriber::with_default(subscriber, || {
+            with_phases(failed, &phases, Some(7), "sleep")
+        });
+        assert_eq!(result.unwrap_err().code(), "instance.sleep_failed");
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        for part in [
+            "instance.sleep_failed",
+            "power_sleep",
+            "\"state\":\"failed\"",
+        ] {
+            assert!(logged.contains(part), "{part}: {logged}");
+        }
+        assert!(!logged.contains("synthetic-secret"), "{logged}");
+    }
+
     /// A teardown step that fails reports `failed` before the action ends, so its phase never stays `running`.
     #[test]
     fn a_failed_teardown_step_reports_failed() {
@@ -2309,6 +2356,7 @@ mod tests {
             command: "false".into(),
             timeout_seconds: 30,
         };
+        let phases = Phases::default();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let err = {
             let seen = Arc::clone(&seen);
@@ -2316,11 +2364,12 @@ mod tests {
                 "op.0",
                 Box::new(move |p| seen.lock().expect("seen").push((p.phase, p.state))),
             );
-            teardown_step(&step, || {
+            teardown_step(&phases, &step, || {
                 Err(phases::StepFailure::Exit { code: 1, log: None })
             })
             .unwrap_err()
         };
+        assert_eq!(phases.to_value()["teardown:drop"]["state"], "failed");
         assert_eq!(err.code(), "instance.teardown_step_failed");
         let seen = seen.lock().expect("seen");
         assert_eq!(

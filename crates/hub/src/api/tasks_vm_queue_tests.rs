@@ -87,6 +87,9 @@ fn recovering_app() -> Application {
             action::INSTANCE_DESTROY if !destroyed.swap(true, Ordering::SeqCst) => {
                 Err(ActionError::from_parts("VM still there".into(), None, None))
             }
+            action::INSTANCE_DESTROY => Ok(json!({"removed": true, "phases": {
+                "tasks": {"state": "done", "seconds": 0.0, "ms": 3},
+            }})),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -493,6 +496,23 @@ async fn tasks_a_standalone_destroy_of_a_leaked_vm_releases_its_slot_and_wakes_t
         done.status,
         orbit_extension::OperationStatus::Succeeded,
         "{done:?}"
+    );
+    // An extension's teardown never takes the name of an agent's phase.
+    let result = db::get_operation(done.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(result["removed"], true);
+    assert_eq!(result["phases"]["tasks"]["ms"], 3, "{result}");
+    assert_eq!(
+        result["phases"]["extension:tasks"]["state"], "done",
+        "{result}"
+    );
+    assert!(
+        result["phases"]["extension:tasks"]["ms"].is_u64(),
+        "{result}"
     );
 
     // The leaked slot went with the VM; the queued start took the free slot and asked for its clone.

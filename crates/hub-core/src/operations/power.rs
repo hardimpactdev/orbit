@@ -11,6 +11,7 @@ use chrono::Utc;
 use orbit_proto::{
     PowerState, action,
     instance::{AgentHomeFile, INSTANCE_AGENT_UPGRADE_REQUIRED},
+    phases::{Phases, millis, seconds},
 };
 use serde_json::{Map, Value, json};
 
@@ -314,58 +315,73 @@ pub fn frozen_input(id: i64) -> Value {
     json!({"instance_id": id, "freeze_only": true})
 }
 
-/// Keep the RPC boundary visible even when the agent or the follow-up work fails.
-struct PowerTiming<'a> {
+/// Finishes a power Operation. Its result keeps the phases around the agent's order (`prep`, `agent`, `post_agent`), with
+/// the agent's own, taken out of its answer `out[key]`, beside them: an older agent and a Mac answer none. A failed
+/// Operation has no result, so they are logged with the error's code; never its text.
+fn with_phases(
+    mut result: JobResult,
+    key: &str,
     instance_id: i64,
-    kind: &'a str,
+    kind: &str,
     started: Instant,
-    sent: Instant,
-    received: Instant,
-}
-
-impl Drop for PowerTiming<'_> {
-    fn drop(&mut self) {
-        let now = Instant::now();
-        tracing::info!(
-            instance_id = self.instance_id,
-            kind = self.kind,
-            prep_ms = (self.sent - self.started).as_millis(),
-            agent_rpc_ms = (self.received - self.sent).as_millis(),
-            post_agent_ms = (now - self.received).as_millis(),
-            total_ms = (now - self.started).as_millis(),
-            "instance power operation"
-        );
+    phases: &Phases,
+) -> JobResult {
+    let ms = millis(started.elapsed());
+    match &mut result {
+        Ok(out) => {
+            if let Some(inner) = out[key].as_object_mut().and_then(|o| o.remove("phases")) {
+                phases.merge(&inner);
+            }
+            out["phases"] = phases.to_value();
+            out["seconds"] = json!(seconds(ms));
+        }
+        Err(error) => tracing::info!(
+            instance_id,
+            kind,
+            code = error.code(),
+            total_ms = ms,
+            phases = %phases.to_value(),
+            "instance power operation failed"
+        ),
     }
+    result
 }
 
 async fn sleep_with(state: AppState, id: i64, kind: &str) -> JobResult {
-    let started = Instant::now();
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_sleep_rollback(&state, id, &rollback).await;
     }
-    let i = load(id).await?;
-    require_online(&state, &i.node).await?;
-    let params = sleep_params(&i);
-    let sent = Instant::now();
-    let res = send_step(&state, &i.node, kind, "sleep", params).await;
-    let _timing = PowerTiming {
-        instance_id: id,
-        kind,
-        started,
-        sent,
-        received: Instant::now(),
-    };
-    match res {
+    let started = Instant::now();
+    let phases = Phases::default();
+    let result = sleep_phases(&state, id, kind, &phases).await;
+    with_phases(result, "sleep", id, kind, started, &phases)
+}
+
+async fn sleep_phases(state: &AppState, id: i64, kind: &str, phases: &Phases) -> JobResult {
+    let i = phases
+        .run_async("prep", async {
+            let i = load(id).await?;
+            require_online(state, &i.node).await?;
+            Ok::<_, super::JobError>(i)
+        })
+        .await?;
+    let sent = send_step(state, &i.node, kind, "sleep", sleep_params(&i));
+    match phases.run_async("agent", sent).await {
         Ok(out) => {
-            idb::set_power(id, power::ASLEEP, Utc::now())
+            phases
+                .run_async("post_agent", idb::set_power(id, power::ASLEEP, Utc::now()))
                 .await
                 .map_err(db_err)?;
             Ok(json!({"instance_id": id, "power": power::ASLEEP, "sleep": out}))
         }
         Err(e) if e.code() == "instance.container_sleep_incomplete" => {
             let rollback = json!(e.map_message(|text| orbit_redact::redact_credentials(&text)));
-            record_step(STEP_ROLLBACK_START, &rollback).await?;
-            finish_sleep_rollback(&state, id, &rollback).await
+            phases
+                .run_async("post_agent", async {
+                    record_step(STEP_ROLLBACK_START, &rollback).await?;
+                    finish_sleep_rollback(state, id, &rollback).await
+                })
+                .await
         }
         Err(e) => Err(e),
     }
@@ -423,33 +439,41 @@ async fn sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResul
 /// asleep, so the next wake asks again. The Hub records it awake after pending Conn revocations have completed.
 pub async fn wake(state: AppState, id: i64, task: Option<Vec<AgentHomeFile>>) -> JobResult {
     let started = Instant::now();
-    let i = load(id).await?;
-    require_online(&state, &i.node).await?;
-    let mut params = wake_params(
-        &i,
-        &state.domain_suffix,
-        READY_SECONDS,
-        i.address.as_deref(),
-    )
-    .await?;
-    let mut kind = action::INSTANCE_WAKE;
-    if let Some(files) = task {
-        params["conn"] = json!(true);
-        if !files.is_empty() && idb::vm_template(id).await.map_err(db_err)?.is_some() {
-            kind = action::INSTANCE_WAKE_TASK;
-            params["agent_home_files"] = json!(files);
-        }
-    }
-    let sent = Instant::now();
-    let out = send_action(&state, &i.node, kind, params).await;
-    let _timing = PowerTiming {
-        instance_id: id,
-        kind,
-        started,
-        sent,
-        received: Instant::now(),
-    };
-    let out = out.map_err(|error| {
+    let phases = Phases::default();
+    let result = wake_phases(&state, id, task, &phases).await;
+    with_phases(result, "wake", id, WAKE, started, &phases)
+}
+
+async fn wake_phases(
+    state: &AppState,
+    id: i64,
+    task: Option<Vec<AgentHomeFile>>,
+    phases: &Phases,
+) -> JobResult {
+    let (i, kind, params) = phases
+        .run_async("prep", async {
+            let i = load(id).await?;
+            require_online(state, &i.node).await?;
+            let mut params = wake_params(
+                &i,
+                &state.domain_suffix,
+                READY_SECONDS,
+                i.address.as_deref(),
+            )
+            .await?;
+            let mut kind = action::INSTANCE_WAKE;
+            if let Some(files) = task {
+                params["conn"] = json!(true);
+                if !files.is_empty() && idb::vm_template(id).await.map_err(db_err)?.is_some() {
+                    kind = action::INSTANCE_WAKE_TASK;
+                    params["agent_home_files"] = json!(files);
+                }
+            }
+            Ok::<_, super::JobError>((i, kind, params))
+        })
+        .await?;
+    let sent = send_action(state, &i.node, kind, params);
+    let out = phases.run_async("agent", sent).await.map_err(|error| {
         let outdated = kind == action::INSTANCE_WAKE_TASK
             && matches!(error.code(), "action.unknown" | "node.unsupported_platform");
         if !outdated {
@@ -464,7 +488,9 @@ pub async fn wake(state: AppState, id: i64, task: Option<Vec<AgentHomeFile>>) ->
             ),
         )
     })?;
-    record_awake(&state, &i).await?;
+    phases
+        .run_async("post_agent", record_awake(state, &i))
+        .await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
 }
 
@@ -559,6 +585,37 @@ pub async fn follow_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed power Operation answers its own error and logs what its phases took, never the error's text.
+    #[test]
+    fn a_failed_power_operation_logs_its_phases_and_keeps_its_error() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let phases = Phases::default();
+        phases.run("prep", || Ok::<_, ()>(())).unwrap();
+        phases.run("agent", || Err::<(), _>(())).unwrap_err();
+        let failed = Err(super::super::JobError::coded(
+            "instance.sleep_failed",
+            "output with synthetic-secret",
+        ));
+        let result = tracing::subscriber::with_default(subscriber, || {
+            with_phases(failed, "sleep", 7, SLEEP, Instant::now(), &phases)
+        });
+        assert_eq!(result.unwrap_err().code(), "instance.sleep_failed");
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        for part in [
+            "instance.sleep_failed",
+            "prep",
+            "\"state\":\"failed\"",
+            "total_ms",
+        ] {
+            assert!(logged.contains(part), "{part}: {logged}");
+        }
+        assert!(!logged.contains("synthetic-secret"), "{logged}");
+    }
 
     /// A wake waits for FrankenPHP only where it runs: a monorepo Instance at the checkout root `.` has none.
     #[laravel::test(app = crate::testing::testing)]
