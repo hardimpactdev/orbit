@@ -129,8 +129,8 @@ fn failure(what: &str, error: &(dyn Error + 'static)) -> String {
                 .and_then(io::Error::get_ref)
                 .is_some_and(|inner| inner.is::<reqwest::Error>())
     };
-    std::iter::successors(Some(error), |cause| cause.source())
-        .filter(|cause| !holds_url(*cause))
+    std::iter::successors(Some(error), |&cause| cause.source())
+        .filter(|&cause| !holds_url(cause))
         .fold(what.to_owned(), |text, cause| format!("{text}: {cause}"))
 }
 

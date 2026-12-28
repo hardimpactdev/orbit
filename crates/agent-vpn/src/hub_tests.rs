@@ -131,7 +131,7 @@ fn the_hubs_own_host_gets_split_dns() {
 
     // The boot unit stops and starts: the marker brings the policy back.
     crate::boot::down(&f.host).unwrap();
-    assert_eq!(f.kernel.exists("orbit"), false);
+    assert!(!f.kernel.exists("orbit"));
     crate::boot::up(&f.host).unwrap();
     assert!(peer_dns::live_matches(
         &f.host,
