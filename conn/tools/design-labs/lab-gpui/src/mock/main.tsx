@@ -14,6 +14,7 @@ import { LabInspector } from "./LabInspector";
 import { observeResize } from "../../../lab-shared/observeResize";
 import { Settings } from "./Settings";
 import { ShellDivider } from "./ShellDivider";
+import "./ThreadTools.css";
 import { RowStatusBadge, goalBadge, rowStatus } from "./RowStatusBadge";
 import { GoalStrip, useGoalState } from "./GoalStrip";
 import { useAnnotations } from "./AnnotationTray";
@@ -403,6 +404,12 @@ function DesktopLab() {
     shellPanels === "separate",
   );
   const equalCorners = shellPanels === "separate" && rawBottomCorners === "24px";
+  // Lab: the thread list's search and tools on the outer shell above its card, or in the card's top.
+  const threadTools =
+    useLabChoice("Shell", "threadTools", "Thread tools", ["outside", "inside"], "outside", shellPanels === "separate") ===
+      "outside" && shellPanels === "separate"
+      ? "outside"
+      : "inside";
   // Lab: tune the sidebar thread hover card's corner radius (defaults to `14px` to match `ThreadDetails`; GPUI is `CARD_RADIUS_PX = 8`).
   const rawHoverCardRadius = useLabChoice("Shell", "hoverCard", "Hover card", HOVER_CARD_RADII, "14px");
   const hoverCardRadius: HoverCardRadius = HOVER_CARD_RADII.includes(
@@ -451,6 +458,7 @@ function DesktopLab() {
       data-panel={!!panel}
       data-max-panel={!!panel && maxPanel}
       data-panels={shellPanels}
+      data-thread-tools={threadTools}
       data-rail={sideRail}
       style={
         {

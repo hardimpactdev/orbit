@@ -1,0 +1,38 @@
+/* The thread list's search field and tools on the outer shell, and the list's card under them:
+   `state.shell.threadTools=outside`, the default. The Mac app draws them in the card's top. */
+.desktop[data-thread-tools="outside"] .search-row {
+  height: 32px;
+  /* As much as between the top bar's 28px buttons and the tools. */
+  margin-bottom: 8px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+/* What stands first under the tools is the top of the card. */
+.desktop[data-thread-tools="outside"] .search-row + * {
+  border-top: var(--shell-edge);
+  border-top-left-radius: var(--shell-bottom-radius);
+  border-top-right-radius: var(--shell-bottom-radius);
+}
+.desktop[data-thread-tools="outside"] .search-row > .menu {
+  top: calc(100% + 4px);
+  left: 0;
+}
+.desktop[data-thread-tools="outside"] .thread-list {
+  /* Keyboard focus scrolls a row clear of the fade. */
+  scroll-padding-top: 8px;
+}
+/* Rows that scroll out fade into the card, or a filled row would take the colour of its top edge
+   away. It is as high as the list's padding, so it covers nothing while the list is at its top. */
+.desktop[data-thread-tools="outside"] .thread-list::before {
+  content: "";
+  position: sticky;
+  z-index: 1;
+  top: -8px;
+  display: block;
+  height: 8px;
+  margin: -8px -8px 0;
+  background: linear-gradient(var(--side), transparent);
+  pointer-events: none;
+}

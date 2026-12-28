@@ -35,7 +35,8 @@ The thread list, the thread and the right panel are separate cards on the outer 
 | | |
 | --- | --- |
 | Window corner | 18px, the native macOS corner (`ShellGeometry` in `crates/conn-theme/src/lib.rs`) |
-| Card corners | 24px at the top, 14px at the bottom, concentric with the window |
+| Card corners | 24px at the top, 14px at the bottom, concentric with the window; the thread list 14px on all four |
+| Thread list's tools | on the outer shell above the list's card: the search field and the pill with the filter and new thread, 32px high, from the card's left edge to its right one. They start level with the cards beside them, 8px under the top bar's buttons, 8px apart and 8px above the card |
 | Gap | 4px between cards and 4px to the window's edge, without a line |
 | Divider in the 44px top bar | 1×16px between the headers of two panels, in the middle of the gap under it and of the bar: `#393c40` / `#d4d4d5` (`shell_divider_header`) |
 | Card edge | 0.5px, `#ffffff` at 8% / `#000000` at 8%, on every side |
@@ -45,8 +46,9 @@ The thread list, the thread and the right panel are separate cards on the outer 
 
 - **Divider** (`ShellDivider`): between the thread list and the thread, and between the thread and the right panel. None while the list is hidden, the right panel is closed or fills the window, and below 760px of window width. It is decoration: the window is dragged and the panels are resized through it.
 - **Resizing:** drag the gap or up to 4px of the card on either side. A stripe fills the gap on hover and keyboard focus.
+- **Thread list's tools** (`ThreadTools.css`): they stay in place, the list scrolls in its card. The first row stands 8px from the card's top and sides, and rows that scroll out fade over those 8px, so a filled row never touches the card's edge.
 - **Narrow window** (below 760px): the thread list and the right panel lie over the thread on their own piece of the outer shell, at a fixed width.
-- **To compare:** `state.shell.panels=current` is what the Mac app draws today, `state.shell.panelGap=2px` a closer gap, `state.shell.bottomCorners=24px` equal corners.
+- **To compare:** `state.shell.panels=current` is what the Mac app draws today, `state.shell.panelGap=2px` a closer gap, `state.shell.bottomCorners=24px` equal corners, `state.shell.threadTools=inside` the list's tools in the top of its card, as in the Mac app.
 
 ### Colours
 
