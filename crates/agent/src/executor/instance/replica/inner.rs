@@ -1,18 +1,24 @@
-//! Unmounted, pair-owned refresh volumes. Only a restored source can be offered,
-//! and only an explicit destination snapshot can become a generation.
+//! Unmounted refresh volumes: one per default on its source, one per pair on a destination. Only a restored
+//! source can be offered, and only an explicit destination snapshot can become a generation.
 use super::{
     ActionError, MARK, Part, Plan, Store, Ticket, deadline, digest, incus_error, invalid,
-    nested_fleet, replica, size_bytes, zfs_volume_lock,
+    lease::Lease, nested_fleet, replica, size_bytes, stale, zfs_volume_lock,
 };
+use chrono::{DateTime, FixedOffset};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, time::Instant};
 
 const OWNER: &str = "user.orbit.replica_stage";
 const INCOMPLETE: &str = "user.orbit.replica_incomplete";
+/// The identity of the default's snapshot a complete source stage was made from. A retake has another one.
+const SEED: &str = "user.orbit.replica_seed";
 
 pub(super) enum Side {
+    /// The one stage all destinations of a default receive from.
     Source,
+    /// The stage an older agent made for one destination. It is only ever removed.
+    LegacySource,
     Destination,
 }
 
@@ -36,19 +42,29 @@ impl<'a> Stage<'a> {
     pub(super) fn new(store: &'a Store, plan: &'a Plan, side: Side) -> Result<Self, ActionError> {
         let fleet = plan.nested.as_ref().ok_or_else(invalid)?;
         let id = plan.instance_id;
-        let (role, name) = match side {
-            Side::Source => {
+        let (name, owner) = match side {
+            Side::Source => (
+                format!("inner-stage-src-{id}"),
+                json!(["source", id, plan.source]),
+            ),
+            Side::LegacySource => {
                 let hash = format!("{:x}", Sha256::digest(&plan.destination));
-                ("source", format!("inner-stage-src-{id}-{}", &hash[..12]))
+                (
+                    format!("inner-stage-src-{id}-{}", &hash[..12]),
+                    json!(["source", id, plan.source, plan.destination]),
+                )
             }
-            Side::Destination => ("destination", format!("inner-stage-{id}")),
+            Side::Destination => (
+                format!("inner-stage-{id}"),
+                json!(["destination", id, plan.source, plan.destination]),
+            ),
         };
         Ok(Self {
             side,
             store,
             plan,
             name,
-            owner: json!([role, id, plan.source, plan.destination]).to_string(),
+            owner: owner.to_string(),
             geometry: super::super::nested::volume_config("zfs", fleet)?,
         })
     }
@@ -130,6 +146,31 @@ impl<'a> Stage<'a> {
             .map_err(Into::into)
     }
 
+    /// The seeds of `self.name`, oldest first.
+    fn seeds(&self) -> Result<Vec<(DateTime<FixedOffset>, String)>, ActionError> {
+        let mut seeds = self
+            .snapshots(&self.name)?
+            .into_iter()
+            .filter(|name| super::super::valid_seed(name))
+            .map(|name| {
+                let meta = self.store.read(Part::Inner, &self.name, &name)?;
+                Ok((created(&meta)?, name))
+            })
+            .collect::<Result<Vec<_>, ActionError>>()?;
+        seeds.sort_unstable();
+        Ok(seeds)
+    }
+
+    /// The requested seed's time, if no other seed of the stage is newer.
+    fn newest(&self) -> Result<Option<DateTime<FixedOffset>>, ActionError> {
+        let seeds = self.seeds()?;
+        let last = seeds.last().map(|(time, _)| *time);
+        Ok(seeds
+            .into_iter()
+            .find(|(time, name)| *name == self.plan.snapshot && Some(*time) == last)
+            .map(|(time, _)| time))
+    }
+
     fn prune(&self, snapshot: &str) -> Result<(), ActionError> {
         self.store
             .local
@@ -176,7 +217,9 @@ impl<'a> Stage<'a> {
             return Ok(Preparation::Cold);
         }
         if meta["config"][INCOMPLETE] != "true" {
-            meta["config"][INCOMPLETE] = json!("true");
+            let config = meta["config"].as_object_mut().ok_or_else(invalid)?;
+            config.insert(INCOMPLETE.into(), json!("true"));
+            config.remove(SEED);
             self.update(&self.name, &meta, &tag)?;
         }
         if let Err(error) = self.prune_retake() {
@@ -202,73 +245,90 @@ impl<'a> Stage<'a> {
         Ok(())
     }
 
-    fn receiver(&self, refresh: bool) -> Value {
+    pub(super) fn receiver(&self, refresh: bool) -> Value {
         let mut config = self.geometry.clone();
         config.insert(OWNER.into(), self.owner.clone());
         config.insert(INCOMPLETE.into(), "true".into());
+        // The stage can hold seeds older than the receiver's. A refresh cannot insert those, and without the
+        // exclusion Incus would record them without their data.
         json!({"name":self.name, "config":config, "type":"custom","content_type":"filesystem",
-            "source":{"type":"migration","mode":"push","live":false,"volume_only":false,"refresh":refresh}})
+            "source":{"type":"migration","mode":"push","live":false,"volume_only":false,
+                "refresh":refresh,"refresh_exclude_older":refresh}})
     }
 
-    fn checked_snapshots(&self, meta: &Value) -> Result<Vec<String>, ActionError> {
-        let snapshots = self.snapshots(&self.name)?;
-        if !self.compatible(meta)
-            || snapshots.len() > 2
-            || !snapshots.contains(&self.plan.snapshot)
-            || snapshots.iter().any(|name| !super::super::valid_seed(name))
+    /// Whether the complete stage can be offered: the requested seed is its newest.
+    pub(super) fn ready(&self) -> Result<(), ActionError> {
+        let (meta, _) = self.owned()?.ok_or_else(invalid)?;
+        if meta["config"].get(INCOMPLETE).is_some() || !self.compatible(&meta) {
+            return Err(invalid());
+        }
+        self.newest()?.map(drop).ok_or_else(stale)
+    }
+
+    /// Clears the marker of a checked stage. A source also records the `identity` of its seed.
+    fn finish(&self, identity: Option<&str>) -> Result<(), ActionError> {
+        let (mut meta, tag) = self.owned()?.ok_or_else(invalid)?;
+        if !self.compatible(&meta)
+            || self
+                .snapshots(&self.name)?
+                .iter()
+                .any(|name| !super::super::valid_seed(name))
+            || self.newest()?.is_none()
         {
             return Err(invalid());
         }
-        Ok(snapshots)
-    }
-
-    pub(super) fn ready_snapshots(&self) -> Result<Vec<String>, ActionError> {
-        let (meta, _) = self.owned()?.ok_or_else(invalid)?;
-        if meta["config"].get(INCOMPLETE).is_some() {
-            return Err(invalid());
+        let config = meta["config"].as_object_mut().ok_or_else(invalid)?;
+        config.remove(INCOMPLETE);
+        if let Some(identity) = identity {
+            config.insert(SEED.into(), json!(identity));
         }
-        self.checked_snapshots(&meta)
-    }
-
-    fn finish(&self) -> Result<(), ActionError> {
-        let (mut meta, tag) = self.owned()?.ok_or_else(invalid)?;
-        self.checked_snapshots(&meta)?;
-        meta["config"]
-            .as_object_mut()
-            .ok_or_else(invalid)?
-            .remove(INCOMPLETE);
         self.update(&self.name, &meta, &tag)
     }
 
-    fn sanitize(&self, base_snapshot: Option<&str>) -> Result<(), ActionError> {
+    /// The seeds older than the requested one, oldest first.
+    fn earlier(&self) -> Result<Vec<String>, ActionError> {
+        let seeds = self.seeds()?;
+        let cutoff = seeds
+            .iter()
+            .find(|(_, name)| *name == self.plan.snapshot)
+            .map(|(time, _)| *time)
+            .ok_or_else(invalid)?;
+        Ok(seeds
+            .into_iter()
+            .filter(|(time, _)| *time < cutoff)
+            .map(|(_, name)| name)
+            .collect())
+    }
+
+    fn prune_except(&self, keep: &[&str]) -> Result<(), ActionError> {
+        for name in self.snapshots(&self.name)? {
+            if name != self.plan.snapshot && !keep.contains(&name.as_str()) {
+                self.prune(&name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the requested seed, every ancestor a destination last verified and the newest earlier seed, which a
+    /// destination can hold from a transfer that was never published. Then restores the stage to the requested seed.
+    fn sanitize(&self, identity: &str, ancestors: &[String]) -> Result<(), ActionError> {
         self.owned()?.ok_or_else(invalid)?;
         let seed = &self.plan.snapshot;
-        let snapshots = self.snapshots(&self.name)?;
-        if !snapshots.contains(seed) {
-            return Err(invalid());
+        let earlier = self.earlier()?;
+        let gone = ancestors
+            .iter()
+            .filter(|name| *name != seed && !earlier.contains(name))
+            .count();
+        if gone > 0 {
+            tracing::info!(stage = %self.name, gone, "ancestors left the default, their destinations receive a full copy");
         }
-        let created = |name: &str| {
-            let meta = self.store.read(Part::Inner, &self.name, name)?;
-            chrono::DateTime::parse_from_rfc3339(meta["created_at"].as_str().ok_or_else(invalid)?)
-                .map_err(|_| invalid())
-        };
-        let cutoff = created(seed)?;
-        let mut previous = None;
-        for name in &snapshots {
-            if name != seed && super::super::valid_seed(name) {
-                let time = created(name)?;
-                // Rank only valid, earlier snapshots from this stage. A match outranks recency.
-                let rank = (base_snapshot == Some(name.as_str()), time);
-                if time < cutoff && previous.is_none_or(|(best, _)| rank > best) {
-                    previous = Some((rank, name));
-                }
-            }
-        }
-        for name in &snapshots {
-            if name != seed && !previous.is_some_and(|(_, prev)| prev == name) {
-                self.prune(name)?;
-            }
-        }
+        let last = earlier.last();
+        let keep: Vec<_> = earlier
+            .iter()
+            .filter(|name| Some(*name) == last || ancestors.contains(name))
+            .map(String::as_str)
+            .collect();
+        self.prune_except(&keep)?;
         let (_, tag) = self.owned()?.ok_or_else(invalid)?;
         zfs_volume_lock("zfs", &self.store.pool, "restore", || {
             self.store.local.volume_restore(
@@ -281,16 +341,47 @@ impl<'a> Stage<'a> {
             )
         })
         .map_err(incus_error)?;
-        self.finish()
+        self.finish(Some(identity))
     }
 
+    /// Whether the complete stage was made from exactly the default's snapshot `live`, whose identity is `identity`.
+    /// Refuses to take the stage back to an older seed while the default still has the newer one.
+    fn current(&self, volume: &str, live: &Value, identity: &str) -> Result<bool, ActionError> {
+        let Some((meta, _)) = self.owned()? else {
+            return Ok(false);
+        };
+        if meta["config"].get(INCOMPLETE).is_some() || !self.compatible(&meta) {
+            return Ok(false);
+        }
+        let time = created(live)?;
+        let seeds = self.seeds()?;
+        let newer = |(at, _): &&(DateTime<FixedOffset>, String)| at.timestamp() > time.timestamp();
+        for (at, name) in seeds.iter().filter(newer) {
+            let newer = self
+                .store
+                .local
+                .query_optional::<Value>(&self.store.path(Part::Inner, volume, name), deadline(30))
+                .map_err(incus_error)?;
+            if newer.is_some_and(|meta| created(&meta).is_ok_and(|live| same_time(live, *at))) {
+                return Err(stale());
+            }
+        }
+        Ok(
+            meta["config"][SEED] == identity
+                && self.newest()?.is_some_and(|at| same_time(at, time)),
+        )
+    }
+
+    /// Brings the shared stage to the seed with identity `expected`, unless it is there already. The lease keeps
+    /// every other generation off the stage.
     pub(super) fn source(
         &self,
+        _lease: &Lease,
         expected: &str,
-        base_snapshot: Option<&str>,
+        ancestors: &[String],
     ) -> Result<bool, ActionError> {
         let until = deadline(7000);
-        self.source_with(expected, base_snapshot, |live, body| {
+        self.source_with(expected, ancestors, |live, body| {
             self.store.local.migrate_volume(
                 &self.store.project,
                 &self.store.pool,
@@ -301,15 +392,18 @@ impl<'a> Stage<'a> {
         })
     }
 
-    fn source_with(
+    pub(super) fn source_with(
         &self,
         expected: &str,
-        base_snapshot: Option<&str>,
+        ancestors: &[String],
         mut migrate: impl FnMut(&str, &Value) -> Result<(), orbit_incus::Failure>,
     ) -> Result<bool, ActionError> {
         if self.store.driver()? != "zfs" {
             return Ok(false);
         }
+        // Never shrink: a seed can grow past the plan between its inspection and this lease.
+        let fleet = self.plan.nested.as_ref().ok_or_else(invalid)?;
+        self.store.seed_fits(self.plan, fleet)?;
         let live = nested_fleet::volume(self.plan.instance_id);
         let meta = self
             .store
@@ -331,14 +425,19 @@ impl<'a> Stage<'a> {
         if digest(&snapshot, &self.plan.snapshot)? != expected {
             return Err(invalid());
         }
+        if self.current(&live, &snapshot, expected)? {
+            tracing::info!(stage = %self.name, "inner stage already holds the seed");
+            return Ok(true);
+        }
         // Only ZFS reaches here. The host-wide lock also serializes freezes of the same live volume.
-        self.copy_local(base_snapshot, |body| migrate(&live, body))?;
+        self.copy_local(expected, ancestors, |body| migrate(&live, body))?;
         Ok(true)
     }
 
     pub(super) fn copy_local(
         &self,
-        base_snapshot: Option<&str>,
+        identity: &str,
+        ancestors: &[String],
         mut migrate: impl FnMut(&Value) -> Result<(), orbit_incus::Failure>,
     ) -> Result<(), ActionError> {
         let preparation = self.prepare()?;
@@ -362,20 +461,23 @@ impl<'a> Stage<'a> {
             Err(e) => return Err(incus_error(e).into()),
         };
         let start = Instant::now();
-        let result = self.sanitize(base_snapshot);
+        let result = self.sanitize(identity, ancestors);
         tracing::info!(stage = %self.name, stage_sanitize_ms = start.elapsed().as_millis(), incomplete_recovered = recovered && result.is_ok(), "sanitize inner stage");
         result
     }
 
-    pub(super) fn pull(&self, ticket: &Ticket) -> Result<(), ActionError> {
+    pub(super) fn pull(&self, ticket: &Ticket, base: Option<&str>) -> Result<(), ActionError> {
         if self.store.driver()? != "zfs" {
             return Err(invalid());
         }
-        self.receive(|path, body| self.store.receive(ticket, path, body, deadline(7000)))
+        self.receive(base, |path, body| {
+            self.store.receive(ticket, path, body, deadline(7000))
+        })
     }
 
     pub(super) fn receive(
         &self,
+        base: Option<&str>,
         receive: impl FnOnce(&str, &Value) -> Result<(), ActionError>,
     ) -> Result<(), ActionError> {
         let body = self.receiver(self.prepare()? != Preparation::Cold);
@@ -387,11 +489,27 @@ impl<'a> Stage<'a> {
         let result = receive(&path, &body);
         tracing::info!(stage = %self.name, stage_receive_ms = start.elapsed().as_millis(), "receive inner stage");
         result?;
-        self.finish()?;
+        self.finish(None)?;
         let start = Instant::now();
         let result = self.materialize(&path);
         tracing::info!(stage = %self.name, stage_materialize_ms = start.elapsed().as_millis(), "materialize inner stage");
-        result
+        result?;
+        // The generation is complete. Incus removes a seed the source no longer has at the next refresh anyway.
+        if let Err(error) = self.retain(base) {
+            tracing::warn!(stage = %self.name, code = error.code(), "cannot remove other destinations' seeds");
+        }
+        Ok(())
+    }
+
+    /// Drops the seeds this destination received for others. It keeps its last verified seed `base`, which the source
+    /// keeps until this generation is published, or else the newest earlier one.
+    fn retain(&self, base: Option<&str>) -> Result<(), ActionError> {
+        let earlier = self.earlier()?;
+        let keep = earlier
+            .iter()
+            .find(|name| Some(name.as_str()) == base)
+            .or(earlier.last());
+        self.prune_except(keep.map(String::as_str).as_slice())
     }
 
     fn materialize(&self, path: &str) -> Result<(), ActionError> {
@@ -430,6 +548,16 @@ impl<'a> Stage<'a> {
     }
 }
 
+/// A migration carries snapshot times by the second only. The recorded identity tells retakes within one apart.
+fn same_time(a: DateTime<FixedOffset>, b: DateTime<FixedOffset>) -> bool {
+    a.timestamp() == b.timestamp()
+}
+
+fn created(meta: &Value) -> Result<DateTime<FixedOffset>, ActionError> {
+    DateTime::parse_from_rfc3339(meta["created_at"].as_str().ok_or_else(invalid)?)
+        .map_err(|_| invalid())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{plan, put_receive, source_pair, stage_store};
@@ -453,7 +581,7 @@ mod tests {
             &[(previous, 1), (&p.snapshot, 2)],
         );
         stage
-            .copy_local(None, |body| {
+            .copy_local("identity", &[], |body| {
                 assert_eq!(body["source"]["refresh"], true);
                 assert_eq!(body["config"][INCOMPLETE], "true");
                 assert_eq!(fake.doc(&path).unwrap()["config"][INCOMPLETE], "true");
@@ -470,7 +598,7 @@ mod tests {
         assert_eq!(writes.len(), 2);
         assert_eq!(writes[0].body, json!({"restore": p.snapshot}));
         assert!(writes[1].body["config"].get(INCOMPLETE).is_none());
-        assert!(stage.ready_snapshots().is_ok());
+        assert!(stage.ready().is_ok());
     }
 
     #[test]
@@ -484,7 +612,7 @@ mod tests {
             put_receive(&fake, &stage.receiver(false), &[]);
             let mut attempts = Vec::new();
             stage
-                .copy_local(None, |body| {
+                .copy_local("identity", &[], |body| {
                     let refresh = body["source"]["refresh"].as_bool().unwrap();
                     attempts.push(refresh);
                     assert_eq!(fake.doc(&path).is_some(), refresh);
@@ -499,7 +627,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(attempts, [true, false]);
-            assert!(stage.ready_snapshots().is_ok());
+            assert!(stage.ready().is_ok());
         }
     }
 
@@ -513,7 +641,7 @@ mod tests {
         let list = stage.path(&format!("{}/snapshots", stage.name));
         fake.insert(&list, json!(["invalid-snapshot-url"]));
         stage
-            .copy_local(None, |body| {
+            .copy_local("identity", &[], |body| {
                 assert_eq!(body["source"]["refresh"], false);
                 assert!(fake.doc(&stage.path(&stage.name)).is_none());
                 // The fake keeps the malformed listing separately from the deleted volume.
@@ -536,7 +664,7 @@ mod tests {
         bad["config"]["size"] = json!("1MiB");
         put_receive(&fake, &bad, &[]);
         source
-            .copy_local(None, |body| {
+            .copy_local("identity", &[], |body| {
                 assert_eq!(body["source"]["refresh"], false);
                 assert!(fake.doc(&source.path(&source.name)).is_none());
                 put_receive(&fake, body, &[(&p.snapshot, 1)]);
@@ -547,7 +675,7 @@ mod tests {
         let destination = Stage::new(&store, &p, Side::Destination).unwrap();
         put_receive(&fake, &destination.receiver(false), &[]);
         destination
-            .receive(|_, body| {
+            .receive(None, |_, body| {
                 assert_eq!(body["source"]["refresh"], false);
                 assert!(fake.doc(&destination.path(&destination.name)).is_none());
                 put_receive(&fake, body, &[(&p.snapshot, 1)]);
@@ -601,7 +729,7 @@ mod tests {
         let identity = store.source(&p).unwrap();
         let refreshes = || {
             stage
-                .source_with(identity.inner.as_deref().unwrap(), None, |volume, body| {
+                .source_with(identity.inner.as_deref().unwrap(), &[], |volume, body| {
                     assert_eq!(volume, "inner-1");
                     put_receive(&fake, body, &[(&p.snapshot, 1)]);
                     Ok(())
@@ -630,11 +758,11 @@ mod tests {
         let (refreshed, log) = logged(refreshes);
         assert!(refreshed, "the grown volume is a ZFS refresh source");
         assert!(!log.contains("WARN"), "{log}");
-        assert!(stage.ready_snapshots().is_ok());
+        assert!(stage.ready().is_ok());
     }
 
     #[test]
-    fn source_serializes_concurrent_migrations_on_the_same_zfs_pool() {
+    fn overlapping_destinations_share_one_migration_and_other_defaults_wait_for_the_zfs_lock() {
         let fake = orbit_incus::fake::Fake::new();
         let p = plan();
         let (store, identity) = source_pair(&fake, &p);
@@ -649,28 +777,36 @@ mod tests {
         fake.insert(&store.path(Part::Inner, "inner-2", &p.snapshot), snapshot);
         let start = Barrier::new(3);
         let active = AtomicBool::new(false);
+        let migrations = std::sync::Mutex::new(Vec::new());
         let copy = |id, destination: &str| {
             let mut plan = p.clone();
             plan.instance_id = id;
             plan.destination = destination.into();
+            plan.generation = uuid::Uuid::new_v4();
             let stage = Stage::new(&store, &plan, Side::Source).unwrap();
             start.wait();
+            let _lease = Lease::take(&store, &plan, super::super::lease::WAIT).unwrap();
             assert!(
                 stage
-                    .source_with(identity.inner.as_deref().unwrap(), None, |live, body| {
+                    .source_with(identity.inner.as_deref().unwrap(), &[], |live, body| {
                         assert!(!active.swap(true, Ordering::SeqCst));
                         assert_eq!(live, nested_fleet::volume(id));
                         put_receive(&fake, body, &[(&p.snapshot, 1)]);
+                        migrations.lock().unwrap().push(live.to_owned());
                         active.store(false, Ordering::SeqCst);
                         Ok(())
                     })
                     .unwrap()
             );
+            stage.ready().unwrap();
         };
         std::thread::scope(|scope| {
-            scope.spawn(|| copy(1, "two"));
-            scope.spawn(|| copy(1, "three"));
-            copy(2, "two");
+            scope.spawn(|| copy(1, "shark"));
+            scope.spawn(|| copy(1, "sabre"));
+            copy(2, "shark");
         });
+        let mut migrations = migrations.into_inner().unwrap();
+        migrations.sort();
+        assert_eq!(migrations, ["inner-1", "inner-2"]);
     }
 }

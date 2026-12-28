@@ -4,14 +4,23 @@ use crate::{
         instances::replicas::refresh_enabled,
         tests::{finished, operation_count},
     },
-    db::clusters,
+    db::{clusters, replicas::Stage},
 };
-use orbit_proto::{action, replica::Part};
+use orbit_proto::action;
 
 /// A requested commit that makes the fake agent retake the seed of the unchanged commit `abc1234`.
 const RETAKE: &str = "1111111111111111111111111111111111111111";
 /// A requested commit that makes the fake agent report the seed phase as skipped.
 const SKIP_SEED: &str = "5555555555555555555555555555555555555555";
+
+/// A 40-digit commit for whose seed both fake agents know the source's shared stage.
+fn shared(n: u8) -> String {
+    format!("8{n:039}")
+}
+/// A commit for whose seed only the fake source agent does.
+fn older_destination(n: u8) -> String {
+    format!("9{n:039}")
+}
 
 fn replica_app() -> Application {
     crate::app::testing_with(|s| {
@@ -25,8 +34,35 @@ fn replica_app() -> Application {
             if p["plan"]["nested"].is_object() {
                 identity["inner"] = json!("a".repeat(64));
             }
+            let snapshot = p["plan"]["snapshot"].as_str().unwrap_or_default();
+            let (new, source_only) = (
+                snapshot.starts_with("seed-8"),
+                snapshot.starts_with("seed-9"),
+            );
             Ok(match kind {
                 action::INSTANCE_REPLICA => match p["action"]["step"].as_str().unwrap() {
+                    "probe" if new => {
+                        assert_eq!(p["action"]["inner_ancestors"], true);
+                        json!({"address":"192.168.42.11","root_transfer":"stage_refresh",
+                            "inner_transfer":"zfs_refresh","inner_ancestors":true})
+                    }
+                    "offer" if new || source_only => {
+                        assert_eq!(p["action"]["part"], "container");
+                        json!({"sealed":"fixture","operation":"root","stage_inner":true,"shared_stage":true})
+                    }
+                    "stage_inner" if new || source_only => {
+                        let refresh = p["action"]["inner_ancestors"].is_array();
+                        assert!(p["action"]["inner_base_snapshot"].is_null());
+                        json!({"generation":p["plan"]["generation"],"snapshot_digest":"a".repeat(64),
+                            "inner_transfer":refresh.then_some("zfs_refresh")})
+                    }
+                    "offer_staged_inner" if new || source_only => {
+                        json!({"sealed":"fixture","operation":"inner",
+                            "inner_transfer":p["action"]["staged"]["inner_transfer"]})
+                    }
+                    "cleanup_shared_source_stage" => {
+                        json!({"generation":p["plan"]["generation"],"shared_stage_removed":true})
+                    }
                     "cleanup"
                         if p["action"]["expected"].is_object()
                             && p["plan"]["snapshot"] == "seed-1111111"
@@ -964,9 +1000,7 @@ async fn replica_cleanup_drains_in_flight_stage_removal_after_a_database_error(a
     // One group has a generation followed by its root stage. Another has just a root stage.
     other.instance_id += 1;
     other.generation = uuid::Uuid::new_v4();
-    replicas::track_stages(&other, Part::Container)
-        .await
-        .unwrap();
+    replicas::track_stage(&other, Stage::Root).await.unwrap();
     db::sql(
         "CREATE TRIGGER refuse_generation_ack BEFORE DELETE ON instance_replica_resources
              WHEN OLD.generation = json_extract(OLD.plan, '$.generation')
@@ -2030,7 +2064,7 @@ async fn replication_negotiates_each_inner_offer_without_remembering_node_capabi
         "two inner obligations and one destination root across all generations"
     );
     assert!(stages.iter().all(|r| match r.stage {
-        Some(Part::Container) => !r.staging && r.plan.snapshot == "seed-0000005",
+        Some(Stage::Root) => !r.staging && r.plan.snapshot == "seed-0000005",
         _ => r.plan.snapshot == "seed-0000004",
     }));
     assert!(
@@ -2206,7 +2240,7 @@ async fn replication_missing_row_retires_stages_only_after_the_transfer_ends(app
     let pending = replicas::pending().await.unwrap();
     assert!(!pending.iter().any(|r| r.stage.is_some()));
     let plan = &pending.iter().find(|r| r.staging).unwrap().plan;
-    assert!(!replicas::stage_retired(plan, Part::Inner).await.unwrap());
+    assert!(!replicas::stage_retired(plan, Stage::Inner).await.unwrap());
 
     let mut op = crate::operations::record(
         "remote",
@@ -2222,7 +2256,7 @@ async fn replication_missing_row_retires_stages_only_after_the_transfer_ends(app
         .await
         .unwrap();
     assert!(idb::get(id).await.unwrap().is_some());
-    assert!(!replicas::stage_retired(plan, Part::Inner).await.unwrap());
+    assert!(!replicas::stage_retired(plan, Stage::Inner).await.unwrap());
     assert!(
         !replicas::pending()
             .await
@@ -2234,7 +2268,7 @@ async fn replication_missing_row_retires_stages_only_after_the_transfer_ends(app
     op.status = db::Status::Failed;
     op.finished_at = Some(Utc::now());
     db::finish_operation(&op).await.unwrap();
-    assert!(replicas::stage_retired(plan, Part::Inner).await.unwrap());
+    assert!(replicas::stage_retired(plan, Stage::Inner).await.unwrap());
     let pending = replicas::pending().await.unwrap();
     assert_eq!(pending.iter().filter(|r| r.stage.is_some()).count(), 2);
 }
@@ -2267,7 +2301,7 @@ async fn replication_replacing_the_default_retires_only_the_old_pair(app: Applic
     assert_eq!(stages.len(), 2);
     assert!(stages.iter().all(|r| r.plan.instance_id == old as u64));
     assert!(
-        replicas::stage_retired(&stages[0].plan, Part::Inner)
+        replicas::stage_retired(&stages[0].plan, Stage::Inner)
             .await
             .unwrap()
     );
@@ -2275,8 +2309,15 @@ async fn replication_replacing_the_default_retires_only_the_old_pair(app: Applic
         .iter()
         .find(|r| r.plan.instance_id == new as u64)
         .unwrap();
+    for (plan, retired) in [(&stages[0].plan, true), (&active.plan, false)] {
+        replicas::track_stage(plan, Stage::Source).await.unwrap();
+        assert_eq!(
+            replicas::stage_retired(plan, Stage::Source).await.unwrap(),
+            retired
+        );
+    }
     assert!(
-        !replicas::stage_retired(&active.plan, Part::Inner)
+        !replicas::stage_retired(&active.plan, Stage::Inner)
             .await
             .unwrap()
     );
@@ -2299,31 +2340,15 @@ async fn replica_root_cleanup_requires_a_terminal_transfer_and_root_receipt(app:
     let plan = serde_json::from_value(pull["plan"].clone()).unwrap();
     let count = db::sql("SELECT count(*) FROM instance_replica_resources WHERE generation GLOB 'root-stage:*' AND staging=0").unwrap().scalar::<i64>().await.unwrap();
     assert_eq!(count, Some(1));
-    assert!(
-        !replicas::stage_retired(&plan, Part::Container)
-            .await
-            .unwrap()
-    );
+    assert!(!replicas::stage_retired(&plan, Stage::Root).await.unwrap());
     let disable = set(&s, id, "broken", false).await;
     assert_eq!(done(&s, &disable).await["status"], "succeeded");
-    assert!(
-        !replicas::stage_retired(&plan, Part::Container)
-            .await
-            .unwrap()
-    );
+    assert!(!replicas::stage_retired(&plan, Stage::Root).await.unwrap());
     s.bus.release_held();
     assert_eq!(done(&s, &first).await["status"], "failed");
-    assert!(
-        replicas::stage_retired(&plan, Part::Container)
-            .await
-            .unwrap()
-    );
+    assert!(replicas::stage_retired(&plan, Stage::Root).await.unwrap());
     assert!(cleanup(&s).await.unwrap());
-    assert!(
-        replicas::stage_retired(&plan, Part::Container)
-            .await
-            .unwrap()
-    );
+    assert!(replicas::stage_retired(&plan, Stage::Root).await.unwrap());
     assert!(!cleanup(&s).await.unwrap());
     assert!(replicas::pending().await.unwrap().is_empty());
 }
@@ -2342,11 +2367,7 @@ async fn replica_root_stage_survives_enabled_intent_and_retires_on_node_cascade(
     assert_replica_timings(&result["result"], false);
     let pending = replicas::pending().await.unwrap();
     let plan = &pending.iter().find(|r| r.staging).unwrap().plan;
-    assert!(
-        !replicas::stage_retired(plan, Part::Container)
-            .await
-            .unwrap()
-    );
+    assert!(!replicas::stage_retired(plan, Stage::Root).await.unwrap());
     clusters::remove_member(cluster, "remote", Utc::now())
         .await
         .unwrap();
@@ -2356,11 +2377,7 @@ async fn replica_root_stage_survives_enabled_intent_and_retires_on_node_cascade(
         .await
         .unwrap();
     assert!(replicas::list(id, None).await.unwrap().is_empty());
-    assert!(
-        replicas::stage_retired(plan, Part::Container)
-            .await
-            .unwrap()
-    );
+    assert!(replicas::stage_retired(plan, Stage::Root).await.unwrap());
     let stages: Vec<_> = replicas::pending()
         .await
         .unwrap()
@@ -2368,7 +2385,7 @@ async fn replica_root_stage_survives_enabled_intent_and_retires_on_node_cascade(
         .filter(|r| r.stage.is_some())
         .collect();
     assert_eq!(stages.len(), 1);
-    assert_eq!(stages[0].stage, Some(Part::Container));
+    assert_eq!(stages[0].stage, Some(Stage::Root));
     assert!(!stages[0].staging);
 }
 
@@ -2420,23 +2437,18 @@ async fn replica_move_retires_only_the_old_source_after_the_new_transfer(app: Ap
     assert_eq!(pull["action"]["step"], "pull_root_refresh");
     assert_eq!(pull["plan"]["source"], "broken");
     let new = serde_json::from_value(pull["plan"].clone()).unwrap();
-    assert!(
-        !replicas::stage_retired(&old, Part::Container)
-            .await
-            .unwrap()
-    );
+    // Each source has its own shared stage. The old one waits for the transfer from the new one.
+    for plan in [&old, &new] {
+        replicas::track_stage(plan, Stage::Source).await.unwrap();
+        assert!(!replicas::stage_retired(plan, Stage::Source).await.unwrap());
+    }
+    assert!(!replicas::stage_retired(&old, Stage::Root).await.unwrap());
     s.bus.release_held();
     assert_eq!(done(&s, &second).await["status"], "succeeded");
-    assert!(
-        replicas::stage_retired(&old, Part::Container)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !replicas::stage_retired(&new, Part::Container)
-            .await
-            .unwrap()
-    );
+    for stage in [Stage::Root, Stage::Source] {
+        assert!(replicas::stage_retired(&old, stage).await.unwrap());
+        assert!(!replicas::stage_retired(&new, stage).await.unwrap());
+    }
     assert!(!cleanup(&s).await.unwrap());
     let removed: Vec<_> = agent
         .runs()
@@ -2445,18 +2457,338 @@ async fn replica_move_retires_only_the_old_source_after_the_new_transfer(app: Ap
         .map(|r| r.params["plan"]["source"].clone())
         .collect();
     assert_eq!(removed, [json!("dev")]);
-    assert!(
-        !replicas::stage_retired(&old, Part::Container)
-            .await
-            .unwrap()
-    );
+    assert!(!replicas::stage_retired(&old, Stage::Root).await.unwrap());
     let disable = set(&s, id, "remote", false).await;
     assert_eq!(done(&s, &disable).await["status"], "succeeded");
-    assert!(
-        replicas::stage_retired(&new, Part::Container)
-            .await
+    assert!(replicas::stage_retired(&new, Stage::Root).await.unwrap());
+}
+
+/// [`nested_fixture`] with a second working destination, `sabre`.
+async fn two_destinations(s: &TestState) -> i64 {
+    let (id, settings, _) = nested_fixture(s).await;
+    let cluster = clusters::membership("dev").await.unwrap().unwrap();
+    db::insert_node("sabre", "10.44.0.9", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("sabre", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    db::record_seal_key("sabre", &s.bus.agent().unwrap().seal_key("sabre"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("sabre", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    clusters::add_member(cluster.cluster_id.unwrap(), "sabre", Utc::now())
+        .await
+        .unwrap();
+    db::node_settings::set_settings("sabre", &settings)
+        .await
+        .unwrap();
+    s.node_states
+        .record(applied_report("sabre", &settings, true), Utc::now());
+    id
+}
+
+async fn seeded_at(id: i64, commit: &str) {
+    idb::set_seed(id, &format!("seed-{commit}"), commit, Utc::now())
+        .await
+        .unwrap();
+}
+
+/// The orders of Operation `op`, in the order the fake agents ran them.
+fn orders(s: &TestState, op: &Value) -> Vec<crate::bus::fake::Run> {
+    let mut runs = s.bus.agent().unwrap().runs();
+    runs.retain(|r| r.params["plan"]["generation"] == op["id"]);
+    runs
+}
+
+fn steps(s: &TestState, op: &Value) -> Vec<String> {
+    orders(s, op)
+        .iter()
+        .map(|r| r.params["action"]["step"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn order(s: &TestState, op: &Value, step: &str) -> Value {
+    orders(s, op)
+        .into_iter()
+        .find(|r| r.params["action"]["step"] == step)
+        .unwrap_or_else(|| panic!("no {step} in {:?}", steps(s, op)))
+        .params["action"]
+        .clone()
+}
+
+/// Delivers every held receipt except those `keep` names, until `done`.
+async fn drive(
+    s: &TestState,
+    keep: impl Fn(&crate::bus::fake::Run) -> bool,
+    done: impl Fn() -> bool,
+) {
+    let deliver = async {
+        while !done() {
+            for run in s.bus.agent().unwrap().runs() {
+                if !keep(&run) {
+                    s.bus.release_order(&run.order);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), deliver)
+        .await
+        .expect("the transfers reached the expected step");
+}
+
+fn source_stage_key(id: i64) -> crate::locks::Key {
+    crate::locks::Key::new(
+        crate::locks::ResourceKind::Extension("replica-source-stage"),
+        format!("{id}:dev"),
+    )
+}
+
+const ROOT_DONE: [&str; 5] = ["probe", "inspect", "offer", "pull_root_refresh", "finish"];
+
+#[laravel::test(app=replica_app)]
+async fn replica_destinations_share_one_source_stage_and_receive_one_after_the_other(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let id = two_destinations(&s).await;
+    let (one, two, three) = (shared(1), shared(2), shared(3));
+    seeded_at(id, &one).await;
+    let mut behind = Value::Null;
+    for node in ["remote", "sabre"] {
+        behind = set(&s, id, node, true).await;
+        assert_eq!(done(&s, &behind).await["status"], "succeeded");
+    }
+    // Away for the second seed, so its refresh fails and it stays at the first.
+    s.presence.forget("sabre");
+    seeded_at(id, &two).await;
+    let op = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    let failed = refreshed(&s, id, "sabre", &behind["id"]).await;
+    assert_eq!(failed["error_code"], "node.offline");
+    crate::presence::test_seen("sabre", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    seeded_at(id, &three).await;
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::INSTANCE_REPLICA);
+    let remote = set(&s, id, "remote", true).await;
+    let sending = |r: &crate::bus::fake::Run| {
+        r.params["plan"]["generation"] == remote["id"]
+            && r.params["action"]["step"] == "pull_inner_refresh"
+    };
+    drive(&s, sending, || agent.runs().iter().any(sending)).await;
+
+    // The container of the second destination does not wait. Its inner staging does.
+    let sabre = set(&s, id, "sabre", true).await;
+    drive(&s, sending, || steps(&s, &sabre).len() >= ROOT_DONE.len()).await;
+    let settled = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    drive(&s, sending, || std::time::Instant::now() > settled).await;
+    assert_eq!(steps(&s, &sabre), ROOT_DONE);
+    assert!(s.locks.has_claim(&source_stage_key(id)));
+    s.bus.release_held();
+    for op in [&remote, &sabre] {
+        let result = done(&s, op).await;
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_replica_timings(&result["result"], true);
+    }
+
+    let runs = agent.runs();
+    let position = |op: &Value, step: &str, part: Option<&str>| {
+        runs.iter()
+            .position(|r| {
+                r.params["plan"]["generation"] == op["id"]
+                    && r.params["action"]["step"] == step
+                    && part.is_none_or(|part| r.params["action"]["part"] == part)
+            })
             .unwrap()
+    };
+    assert!(position(&remote, "finish", Some("inner")) < position(&sabre, "stage_inner", None));
+    // Both orders keep what each destination verified last, and each pull names its own.
+    let seeds = json!([format!("seed-{one}"), format!("seed-{two}")]);
+    assert_eq!(
+        order(&s, &remote, "stage_inner")["inner_ancestors"],
+        seeds,
+        "one behind, one current"
     );
+    assert_eq!(
+        order(&s, &sabre, "stage_inner")["inner_ancestors"][0],
+        seeds[0]
+    );
+    let base = |op| order(&s, op, "pull_inner_refresh")["inner_base_snapshot"].clone();
+    assert_eq!(
+        (base(&remote), base(&sabre)),
+        (seeds[1].clone(), seeds[0].clone())
+    );
+    // Every offer is sealed to its own destination.
+    let recipient = |op| order(&s, op, "offer_staged_inner")["recipient"].clone();
+    assert_eq!(recipient(&remote), agent.seal_key("remote"));
+    assert_eq!(recipient(&sabre), agent.seal_key("sabre"));
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_checks_seed_and_ancestors_again_after_waiting_for_the_source_stage(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let id = two_destinations(&s).await;
+    seeded_at(id, &shared(1)).await;
+    let op = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    let wait = async |commit: u8| {
+        // A finished transfer refreshes the other destination, which may still use the stage.
+        let claim = s.locks.claim([source_stage_key(id)], None).await.unwrap();
+        seeded_at(id, &shared(commit)).await;
+        let op = set(&s, id, "sabre", true).await;
+        drive(&s, |_| false, || steps(&s, &op).len() >= ROOT_DONE.len()).await;
+        (claim, op)
+    };
+
+    let (claim, op) = wait(2).await;
+    db::sql("UPDATE instance_replicas SET verified_version=?1 WHERE destination='remote'")
+        .unwrap()
+        .bind(shared(7))
+        .update()
+        .await
+        .unwrap();
+    drop(claim);
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    assert_eq!(
+        order(&s, &op, "stage_inner")["inner_ancestors"],
+        json!([format!("seed-{}", shared(7))])
+    );
+
+    // A seed that arrived meanwhile ends the transfer before it touches the stage.
+    let (claim, op) = wait(3).await;
+    seeded_at(id, &shared(4)).await;
+    drop(claim);
+    assert_eq!(done(&s, &op).await["error_code"], "instance.replica_stale");
+    assert!(!steps(&s, &op).contains(&"stage_inner".to_owned()));
+
+    // A cancelled transfer stops waiting while another one still holds the stage.
+    refreshed(&s, id, "sabre", &op["id"]).await;
+    let (claim, op) = wait(5).await;
+    assert!(
+        s.operation_runs
+            .request(op["id"].as_str().unwrap().parse().unwrap())
+    );
+    assert_eq!(done(&s, &op).await["status"], "cancelled");
+    assert!(!steps(&s, &op).contains(&"stage_inner".to_owned()));
+    drop(claim);
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_destination_with_an_older_agent_gets_the_snapshot_alone_from_a_shared_source(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let (id, _, _) = nested_fixture(&s).await;
+    seeded_at(id, &older_destination(1)).await;
+    let op = set(&s, id, "remote", true).await;
+    let result = done(&s, &op).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    let stage = order(&s, &op, "stage_inner");
+    assert!(stage.get("inner_ancestors").is_none() && stage["inner_base_snapshot"].is_null());
+    let pulls: Vec<_> = steps(&s, &op)
+        .into_iter()
+        .filter(|step| step.starts_with("pull"))
+        .collect();
+    assert_eq!(pulls, ["pull", "pull"]);
+    let shared = db::sql(
+        "SELECT count(*) FROM instance_replica_resources WHERE generation GLOB 'inner-source-stage:*'",
+    )
+    .unwrap()
+    .scalar::<i64>()
+    .await
+    .unwrap();
+    assert_eq!(shared, Some(0));
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_shared_source_stage_outlives_legacy_stages_and_all_but_the_last_destination(
+    app: Application,
+) {
+    use crate::{db::replicas, operations::replicas::cleanup};
+    let s = state(&app).await;
+    let id = two_destinations(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let stage_orders = || {
+        agent
+            .runs()
+            .into_iter()
+            .filter(|r| {
+                r.params["action"]["step"]
+                    .as_str()
+                    .is_some_and(|step| step.contains("_stage"))
+            })
+            .filter(|r| {
+                r.params["action"]["step"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("cleanup")
+            })
+            .map(|r| {
+                (
+                    r.node,
+                    r.params["action"]["step"].as_str().unwrap().to_owned(),
+                    r.params["plan"]["destination"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let stages = async || {
+        let rows = replicas::pending().await.unwrap();
+        rows.into_iter().filter_map(|r| r.stage).collect::<Vec<_>>()
+    };
+    // The first transfer used an older source, whose stage stays while nothing replaces it.
+    assert_eq!(stages().await, []);
+    seeded_at(id, &shared(1)).await;
+    for node in ["remote", "sabre"] {
+        let op = set(&s, id, node, true).await;
+        assert_eq!(done(&s, &op).await["status"], "succeeded");
+    }
+    // Replaced, it goes although its pair is enabled. An unusable receipt keeps the obligation.
+    assert_eq!(stages().await, [Stage::LegacySource]);
+    assert!(cleanup(&s).await.unwrap());
+    assert_eq!(stages().await, [Stage::LegacySource]);
+    assert!(!cleanup(&s).await.unwrap());
+    let legacy = ("dev".into(), "cleanup_source_stage".into(), "remote".into());
+    assert_eq!(stage_orders(), [legacy.clone(), legacy]);
+
+    let disable = set(&s, id, "remote", false).await;
+    done(&s, &disable).await;
+    assert!(!cleanup(&s).await.unwrap());
+    let sent = stage_orders();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2].1, "cleanup_destination_stage");
+    assert_eq!(row(&s, id, "sabre").await["readiness"], "ready");
+
+    // The last destination is disabled during its transfer, which still reads the stage.
+    seeded_at(id, &shared(2)).await;
+    agent.hold_kind(action::INSTANCE_REPLICA);
+    let op = set(&s, id, "sabre", true).await;
+    let sending = |r: &crate::bus::fake::Run| {
+        r.params["plan"]["generation"] == op["id"]
+            && r.params["action"]["step"] == "pull_inner_refresh"
+    };
+    drive(&s, sending, || agent.runs().iter().any(sending)).await;
+    done(&s, &set(&s, id, "sabre", false).await).await;
+    assert_eq!(stages().await, []);
+    s.bus.release_held();
+    assert_eq!(done(&s, &op).await["status"], "failed");
+    assert!(stages().await.contains(&Stage::Source));
+    assert!(!cleanup(&s).await.unwrap());
+    let sent = stage_orders();
+    let shared: Vec<_> = sent
+        .iter()
+        .filter(|(_, step, _)| step == "cleanup_shared_source_stage")
+        .collect();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].0, "dev");
+    assert!(replicas::pending().await.unwrap().is_empty());
 }
 
 /// While an app-dev relocation empties `dev`, a new Instance there is refused and a task copy waits instead of landing

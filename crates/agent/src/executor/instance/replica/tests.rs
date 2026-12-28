@@ -206,8 +206,12 @@ fn a_different_certificate_for_the_same_address_is_rejected() {
 
 // Exercise Incus's volume file API on the disposable project without starting a guest.
 fn inner_file(project: &str, volume: &str, write: Option<&'static str>) -> Vec<u8> {
+    volume_file("inner", project, volume, write)
+}
+
+fn volume_file(pool: &str, project: &str, volume: &str, write: Option<&'static str>) -> Vec<u8> {
     let url = format!(
-        "http://incus/1.0/storage-pools/inner/volumes/custom/{volume}/files?project={project}&path=/marker"
+        "http://incus/1.0/storage-pools/{pool}/volumes/custom/{volume}/files?project={project}&path=/marker"
     );
     let limit = Duration::from_secs(10);
     tokio::runtime::Builder::new_current_thread()
@@ -712,6 +716,7 @@ fn sealed_ticket_and_pull_must_agree_on_the_inner_protocol() {
     let mut offer = Offer {
         zfs_lock: None,
         stage_inner: false,
+        shared_stage: false,
         inner_transfer: mode,
         operation: ticket.operation.clone(),
         sealed: seal::seal(&key.public(), &serde_json::to_vec(&ticket).unwrap()).unwrap(),
@@ -879,11 +884,14 @@ fn snapshot_only_root_stages_the_inner_seed_eagerly() {
             .is_some()
     );
     // An older Hub can still request refresh on the inner offer.
-    let refresh = Some((InnerTransfer::ZfsRefresh, None));
-    assert_eq!(
-        store.prepare_inner(&p, &before, refresh).unwrap(),
-        (name, None)
-    );
+    let refresh = Some(InnerTransfer::ZfsRefresh);
+    for ancestors in [None, Some(&[][..])] {
+        let (volume, mode, lease) = store
+            .prepare_inner(&p, &before, refresh, ancestors)
+            .unwrap();
+        assert_eq!((volume, mode), (name.clone(), None));
+        assert!(lease.is_none());
+    }
 }
 
 #[test]
@@ -893,7 +901,11 @@ fn inner_fallback_rechecks_both_halves_before_cloning_the_seed() {
     let (store, before) = source_pair(&fake, &p);
     let mode = InnerTransfer::ZfsRefresh;
     store.stage_root(&p, &before, Some(mode)).unwrap();
-    let offer = || store.prepare_inner(&p, &before, Some((mode, None)));
+    let offer = || {
+        store
+            .prepare_inner(&p, &before, Some(mode), Some(&[]))
+            .map(|(name, mode, lease)| (name, mode, lease.is_some()))
+    };
     let name = replica::volume(p.generation);
     for (part, source) in [(Part::Container, "instance-1"), (Part::Inner, "inner-1")] {
         let path = store.path(part, source, &p.snapshot);
@@ -917,7 +929,7 @@ fn inner_fallback_rechecks_both_halves_before_cloning_the_seed() {
     );
     assert!(fake.doc(&volume_path(&name)).is_none());
     fake.insert(&path, seed);
-    assert_eq!(offer().unwrap(), (name.clone(), None));
+    assert_eq!(offer().unwrap(), (name.clone(), None, false));
     let volume = fake.doc(&volume_path(&name)).unwrap();
     assert_eq!(volume["source"]["name"], format!("inner-1/{}", p.snapshot));
     assert_eq!(volume["config"][MARK], p.generation.to_string());
@@ -964,154 +976,323 @@ fn an_answer_carries_only_lock_stats_that_are_not_zero() {
     assert_eq!(with_zfs_lock(json!("192.0.2.1"), lock), "192.0.2.1");
 }
 
+/// Applies a refresh as Incus 7.8 does (`CompareSnapshots`, then the ZFS driver): it drops target snapshots the
+/// source does not have at the same second, then sends the source's snapshots newer than the newest common one.
+/// Answers what it sent and whether that was incremental.
+fn incus_refresh<'a>(
+    fake: &orbit_incus::fake::Fake,
+    store: &Store,
+    body: &Value,
+    source: &[(&'a str, u8)],
+) -> (Vec<&'a str>, bool) {
+    let name = body["name"].as_str().unwrap();
+    let time = |day: u8| format!("2026-01-{day:02}T00:00:00Z");
+    let mut base = 0;
+    if body["source"]["refresh"] == true {
+        assert_eq!(body["source"]["refresh_exclude_older"], true);
+        for held in volume_seeds(store, name) {
+            let at = store.read(Part::Inner, name, &held).unwrap()["created_at"].clone();
+            match source
+                .iter()
+                .find(|(s, day)| *s == held && at == time(*day))
+            {
+                Some((_, day)) => base = base.max(*day),
+                None => store
+                    .local
+                    .volume_snapshot_delete("nested", "pool", name, &held, deadline(5))
+                    .unwrap(),
+            }
+        }
+    }
+    let sent: Vec<_> = source.iter().filter(|(_, day)| *day > base).collect();
+    let snapshots: Vec<_> = sent.iter().map(|(s, day)| (*s, *day)).collect();
+    if base == 0 {
+        put_receive(fake, body, &snapshots);
+    } else {
+        // An existing volume keeps its own configuration.
+        let meta = fake.doc(&volume_path(name)).unwrap();
+        put_receive(fake, &meta, &snapshots);
+    }
+    (sent.iter().map(|(s, _)| *s).collect(), base != 0)
+}
+
+fn volume_seeds(store: &Store, volume: &str) -> Vec<String> {
+    let mut seeds = store
+        .local
+        .volume_snapshot_list("nested", "pool", volume, deadline(5))
+        .unwrap();
+    seeds.sort();
+    seeds
+}
+
+const A: &str = "seed-aaaaaaa";
+const B: &str = "seed-bbbbbbb";
+const C: &str = "seed-ccccccc";
+const D: &str = "seed-ddddddd";
+const E: &str = "seed-eeeeeee";
+const F: &str = "seed-fffffff";
+const STAGE: &str = "inner-stage-src-1";
+const REFRESH: Option<InnerTransfer> = Some(InnerTransfer::ZfsRefresh);
+
+/// The default `inner-1` on a ZFS pool with these seeds, each with its container snapshot.
+fn default_seeds(fake: &orbit_incus::fake::Fake, store: &Store, seeds: &[(&str, u8)]) {
+    let p = plan();
+    let live = Stage::new(store, &p, Side::Destination).unwrap();
+    let mut body = live.receiver(false);
+    body["name"] = json!("inner-1");
+    if fake.doc(&volume_path("inner-1")).is_some() {
+        for old in volume_seeds(store, "inner-1") {
+            let path = store.path(Part::Inner, "inner-1", &old);
+            store
+                .local
+                .change::<Value>("DELETE", &path, None, None, deadline(5))
+                .unwrap();
+        }
+    }
+    put_receive(fake, &body, seeds);
+    for (name, day) in seeds {
+        fake.insert(
+            &store.path(Part::Container, "instance-1", name),
+            json!({"name":name,"created_at":format!("2026-01-{day:02}T00:00:00Z"),"config":{},"stateful":false,
+                "devices":{(nested_fleet::DEVICE):{"pool":"pool","path":nested_fleet::MOUNT,"source":"inner-1"}}}),
+        );
+    }
+}
+
+fn order(destination: &str, snapshot: &str) -> Plan {
+    Plan {
+        generation: Uuid::new_v4(),
+        destination: destination.into(),
+        snapshot: snapshot.into(),
+        ..plan()
+    }
+}
+
+/// One staging of `p` from the default's `seeds`. Answers what the local refresh copied, or None when it was skipped.
+fn staged<'a>(
+    fake: &orbit_incus::fake::Fake,
+    store: &Store,
+    p: &Plan,
+    seeds: &[(&'a str, u8)],
+    ancestors: &[&str],
+) -> Result<Option<Vec<&'a str>>, ActionError> {
+    let identity = store.source(p).unwrap().inner.unwrap();
+    let ancestors: Vec<String> = ancestors.iter().map(|&s| s.into()).collect();
+    let mut copied = None;
+    let stage = Stage::new(store, p, Side::Source).unwrap();
+    assert!(stage.source_with(&identity, &ancestors, |live, body| {
+        assert_eq!(live, "inner-1");
+        assert!(copied.is_none(), "one refresh per seed");
+        copied = Some(incus_refresh(fake, store, body, seeds).0);
+        Ok(())
+    })?);
+    Ok(copied)
+}
+
 #[test]
-fn staged_inner_offer_rechecks_the_restored_stage_without_rebuilding_it() {
+fn staged_inner_offer_is_bound_to_the_selected_seed_and_not_to_the_other_ones() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let seeds = [(A, 1), (B, 2), (C, 3)];
+    default_seeds(&fake, &store, &seeds);
+    let p = order("shark", C);
+    staged(&fake, &store, &p, &seeds, &[A]).unwrap();
+    assert_eq!(volume_seeds(&store, STAGE), [A, B, C]);
+    let before = store.source(&p).unwrap();
+    let before_calls = fake.calls().len();
+    let receipt = store.stage(&p, &before, Some(&[A.into()])).unwrap();
+    assert_eq!(receipt.inner_transfer, REFRESH);
+    let reopen = |p: &Plan, receipt: &StagedInner| {
+        store
+            .reopen_inner(p, receipt)
+            .map(|(name, mode, lease)| (name, mode, lease.is_some()))
+    };
+    assert_eq!(reopen(&p, &receipt).unwrap(), (STAGE.into(), REFRESH, true));
+    assert!(
+        fake.calls()[before_calls..]
+            .iter()
+            .all(|c| c.method == "GET")
+    );
+
+    // Another destination's ancestor is no part of this generation.
+    store
+        .local
+        .volume_snapshot_delete("nested", "pool", STAGE, A, deadline(5))
+        .unwrap();
+    assert!(reopen(&p, &receipt).is_ok());
+    assert_eq!(
+        reopen(&order("shark", C), &receipt).unwrap_err().code(),
+        INVALID
+    );
+    let path = volume_path(STAGE);
+    let complete = fake.doc(&path).unwrap();
+    let mut meta = complete.clone();
+    meta["config"]["user.orbit.replica_incomplete"] = json!("true");
+    fake.insert(&path, meta);
+    assert_eq!(reopen(&p, &receipt).unwrap_err().code(), INVALID);
+    fake.insert(&path, complete);
+    // A retake of the seed, and a newer seed, each make the receipt stale.
+    let seed = store.path(Part::Inner, STAGE, C);
+    let taken = fake.doc(&seed).unwrap();
+    let mut retake = taken.clone();
+    retake["created_at"] = json!("2026-01-04T00:00:00Z");
+    fake.insert(&seed, retake);
+    assert_eq!(
+        reopen(&p, &receipt).unwrap_err().code(),
+        "instance.replica_stale"
+    );
+    fake.insert(&seed, taken);
+    assert!(reopen(&p, &receipt).is_ok());
+    let mut newer = fake.doc(&seed).unwrap();
+    newer["name"] = json!(D);
+    newer["created_at"] = json!("2026-01-05T00:00:00Z");
+    fake.insert(&store.path(Part::Inner, STAGE, D), newer);
+    assert_eq!(
+        reopen(&p, &receipt).unwrap_err().code(),
+        "instance.replica_stale"
+    );
+}
+
+#[test]
+fn one_source_stage_serves_every_destination_and_refreshes_once_per_seed_identity() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let mut seeds = vec![(A, 1), (B, 2), (C, 3)];
+    default_seeds(&fake, &store, &seeds);
+    let (shark, sabre) = (order("shark", C), order("sabre", C));
+    for p in [&shark, &sabre] {
+        assert_eq!(Stage::new(&store, p, Side::Source).unwrap().name, STAGE);
+    }
+    let all = Some(vec![A, B, C]);
+    assert_eq!(staged(&fake, &store, &shark, &seeds, &[]).unwrap(), all);
+    assert_eq!(staged(&fake, &store, &sabre, &seeds, &[]).unwrap(), None);
+    let meta = fake.doc(&volume_path(STAGE)).unwrap();
+    assert_eq!(
+        meta["config"]["user.orbit.replica_stage"],
+        json!(["source", 1, "one"]).to_string()
+    );
+
+    // The same commit retaken: the name stays and the snapshot is another one.
+    seeds[2].1 = 4;
+    default_seeds(&fake, &store, &seeds);
+    let retake = Some(vec![C]);
+    assert_eq!(staged(&fake, &store, &shark, &seeds, &[B]).unwrap(), retake);
+    assert_eq!(staged(&fake, &store, &sabre, &seeds, &[B]).unwrap(), None);
+    // The stage's copy has the time by the second.
+    let live = store.path(Part::Inner, "inner-1", C);
+    let mut precise = fake.doc(&live).unwrap();
+    precise["created_at"] = json!("2026-01-04T00:00:00.123456789Z");
+    fake.insert(&live, precise);
+    assert_eq!(staged(&fake, &store, &shark, &seeds, &[B]).unwrap(), retake);
+    assert_eq!(staged(&fake, &store, &sabre, &seeds, &[B]).unwrap(), None);
+    // The recorded identity decides, even when a retake falls into the same second.
+    let mut same_time = fake.doc(&live).unwrap();
+    same_time["config"]["volatile.uuid"] = json!("another");
+    fake.insert(&live, same_time);
+    assert_eq!(staged(&fake, &store, &sabre, &seeds, &[B]).unwrap(), retake);
+    assert_eq!(staged(&fake, &store, &shark, &seeds, &[B]).unwrap(), None);
+}
+
+#[test]
+fn source_stage_keeps_every_ancestor_still_there_and_the_newest_earlier_seed() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let seeds = [(A, 1), (B, 2), (C, 3), (D, 4), (E, 5)];
+    default_seeds(&fake, &store, &seeds);
+    let p = order("shark", E);
+    for (ancestors, kept) in [
+        (vec![A, B], vec![A, B, D, E]),
+        (vec![], vec![D, E]),
+        (vec![A, "seed-0000000", "other", E], vec![A, D, E]),
+    ] {
+        let stage = Stage::new(&store, &p, Side::Source).unwrap();
+        stage.remove().unwrap();
+        staged(&fake, &store, &p, &seeds, &ancestors).unwrap();
+        assert_eq!(volume_seeds(&store, STAGE), kept, "{ancestors:?}");
+    }
+
+    // A destination more than five seeds behind: its ancestor left the default and so the stage. The rest stays.
+    let seeds = [(B, 2), (C, 3), (D, 4), (E, 5), (F, 6)];
+    default_seeds(&fake, &store, &seeds);
+    let sent = staged(&fake, &store, &order("shark", F), &seeds, &[A, E]).unwrap();
+    assert_eq!(sent, Some(vec![F]));
+    assert_eq!(volume_seeds(&store, STAGE), [E, F]);
+}
+
+#[test]
+fn an_older_order_never_takes_the_stage_back_from_a_newer_seed() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let seeds = [(A, 1), (B, 2)];
+    default_seeds(&fake, &store, &seeds);
+    staged(&fake, &store, &order("shark", B), &seeds, &[]).unwrap();
+    let late = order("sabre", A);
+    let before = fake.calls().len();
+    let error = staged(&fake, &store, &late, &seeds, &[]).unwrap_err();
+    assert_eq!(error.code(), "instance.replica_stale");
+    assert!(fake.calls()[before..].iter().all(|c| c.method == "GET"));
+    // A seed the default no longer has does not block it.
+    default_seeds(&fake, &store, &seeds[..1]);
+    staged(&fake, &store, &late, &seeds[..1], &[]).unwrap();
+    assert_eq!(volume_seeds(&store, STAGE), [A]);
+}
+
+#[test]
+fn the_size_guard_runs_before_reuse_and_growth_rebuilds_the_shared_stage_once() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let seeds = [(A, 1), (B, 2)];
+    default_seeds(&fake, &store, &seeds);
+    let (mut shark, mut sabre) = (order("shark", B), order("sabre", B));
+    staged(&fake, &store, &shark, &seeds, &[]).unwrap();
+    let identity = store.source(&shark).unwrap().inner.unwrap();
+    let resize = |target: &str, size: &str| {
+        let mut meta = fake.doc(target).unwrap();
+        meta["config"]["size"] = json!(size);
+        fake.insert(target, meta);
+    };
+    // The complete, matching stage is not even considered for a seed the plan would shrink.
+    let seed = store.path(Part::Inner, "inner-1", B);
+    let original = fake.doc(&seed).unwrap();
+    resize(&seed, "70GiB");
+    let before = fake.calls().len();
+    let refused = Stage::new(&store, &shark, Side::Source)
+        .unwrap()
+        .source_with(&identity, &[], |_, _| panic!("no copy"))
+        .unwrap_err();
+    assert_eq!(refused.code(), "instance.replica_size");
+    assert!(fake.calls()[before..].iter().all(|c| c.method == "GET"));
+    fake.insert(&seed, original);
+
+    for p in [&mut shark, &mut sabre] {
+        p.nested.as_mut().unwrap().inner_size = Some("80GiB".into());
+    }
+    resize(&volume_path("inner-1"), "80GiB");
+    let all = Some(vec![A, B]);
+    assert_eq!(staged(&fake, &store, &shark, &seeds, &[]).unwrap(), all);
+    assert_eq!(staged(&fake, &store, &sabre, &seeds, &[]).unwrap(), None);
+}
+
+#[test]
+fn source_recovers_from_a_guid_mismatch_once_and_refuses_a_missing_seed() {
     let fake = orbit_incus::fake::Fake::new();
     let store = stage_store(&fake);
     let p = plan();
     let stage = Stage::new(&store, &p, Side::Source).unwrap();
-    let mode = Some(InnerTransfer::ZfsRefresh);
+    let path = volume_path(STAGE);
     stage
-        .copy_local(None, |body| {
-            put_receive(&fake, body, &[("seed-1111111", 1), (&p.snapshot, 2)]);
+        .copy_local("identity", &[], |body| {
+            let others = [("other", 1), ("next-3333333", 2), ("prev-4444444", 3)];
+            put_receive(&fake, body, &others);
+            // A newer seed than the requested one never stays.
+            put_receive(&fake, body, &[(&p.snapshot, 4), (F, 5)]);
             Ok(())
         })
         .unwrap();
-    let (_, staged) = store.staged_inner(&p, mode).unwrap();
-    assert!(fake.calls().iter().all(|c| c.body["migration"] != true));
-    let before = fake.calls().len();
-    assert_eq!(
-        store.reopen_inner(&p, &staged).unwrap(),
-        (stage.name.clone(), mode)
-    );
-    assert!(fake.calls()[before..].iter().all(|c| c.method == "GET"));
-
-    let mut other = p.clone();
-    other.generation = Uuid::new_v4();
-    assert!(store.reopen_inner(&other, &staged).is_err());
-    let path = volume_path(&stage.name);
-    let mut meta = fake.doc(&path).unwrap();
-    meta["config"]["user.orbit.replica_incomplete"] = json!("true");
-    fake.insert(&path, meta.clone());
-    assert!(store.reopen_inner(&p, &staged).is_err());
-    meta["config"]
-        .as_object_mut()
-        .unwrap()
-        .remove("user.orbit.replica_incomplete");
-    fake.insert(&path, meta);
-    let seed = store.path(Part::Inner, &stage.name, &p.snapshot);
-    let mut retake = fake.doc(&seed).unwrap();
-    retake["created_at"] = json!("2026-01-03T00:00:00Z");
-    fake.insert(&seed, retake);
-    assert!(store.reopen_inner(&p, &staged).is_err());
-}
-
-#[test]
-fn inner_stage_prefers_only_a_present_earlier_seed_over_the_newest_predecessor() {
-    let fake = orbit_incus::fake::Fake::new();
-    let store = stage_store(&fake);
-    let mut p = plan();
-    p.snapshot = "seed-eeeeeee".into();
-    let stage = Stage::new(&store, &p, Side::Source).unwrap();
-    let oldest = "seed-aaaaaaa";
-    let newest = "seed-ddddddd";
-    for (hint, expected) in [
-        (Some(oldest), oldest),
-        (None, newest),
-        (Some("seed-0000000"), newest),
-        (Some(p.snapshot.as_str()), newest),
-    ] {
-        stage
-            .copy_local(hint, |body| {
-                put_receive(
-                    &fake,
-                    body,
-                    &[
-                        (oldest, 1),
-                        ("seed-bbbbbbb", 2),
-                        ("seed-ccccccc", 3),
-                        (newest, 4),
-                        (&p.snapshot, 5),
-                    ],
-                );
-                Ok(())
-            })
-            .unwrap();
-        let snapshots = store
-            .local
-            .volume_snapshot_list("nested", "pool", &stage.name, deadline(5))
-            .unwrap();
-        assert_eq!(snapshots, [expected, &p.snapshot], "hint {hint:?}");
-    }
-}
-
-#[test]
-fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
-    let fake = orbit_incus::fake::Fake::new();
-    let store = stage_store(&fake);
-    let p = plan();
-    let stage = Stage::new(&store, &p, Side::Source).unwrap();
-    let mut other = p.clone();
-    other.destination = "other".into();
-    assert_ne!(
-        stage.name,
-        Stage::new(&store, &other, Side::Source).unwrap().name
-    );
-    let path = volume_path(&stage.name);
-    let snapshots = || {
-        store
-            .local
-            .volume_snapshot_list("nested", "pool", &stage.name, deadline(5))
-            .unwrap()
-    };
-    for (refresh, hint) in [(false, "seed-2222222"), (true, "seed-invalid")] {
-        stage
-            .copy_local(Some(hint), |body| {
-                assert_eq!(body["source"]["refresh"], refresh);
-                assert_eq!(body["source"]["volume_only"], false);
-                if refresh {
-                    assert_eq!(snapshots(), ["seed-fffffff"]);
-                    assert_eq!(
-                        fake.doc(&path).unwrap()["config"]["user.orbit.replica_incomplete"],
-                        "true"
-                    );
-                }
-                put_receive(
-                    &fake,
-                    body,
-                    &[
-                        ("seed-1111111", 1),
-                        ("seed-invalid", 1),
-                        ("seed-fffffff", 2),
-                        (&p.snapshot, 3),
-                        ("seed-2222222", 4),
-                        ("next-3333333", 5),
-                        ("prev-4444444", 6),
-                        ("other", 7),
-                    ],
-                );
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(snapshots(), ["seed-abc1234", "seed-fffffff"]);
-        assert!(
-            fake.doc(&path).unwrap()["config"]
-                .get("user.orbit.replica_incomplete")
-                .is_none()
-        );
-    }
-    assert_eq!(
-        fake.calls()
-            .iter()
-            .filter(|c| c.method == "PUT"
-                && c.target == path
-                && c.body == json!({"restore":p.snapshot}))
-            .count(),
-        2
-    );
+    assert_eq!(volume_seeds(&store, STAGE), [p.snapshot.as_str()]);
     let mut attempts = Vec::new();
     stage
-        .copy_local(None, |body| {
+        .copy_local("identity", &[], |body| {
             attempts.push(body["source"]["refresh"].clone());
             if attempts.len() == 1 {
                 return Err(orbit_incus::Failure {
@@ -1126,9 +1307,548 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
         .unwrap();
     assert_eq!(attempts, [true, false]);
     assert!(
-        stage.copy_local(None, |_| Ok(())).is_err(),
+        stage.copy_local("identity", &[], |_| Ok(())).is_err(),
         "missing requested seed must never be offered"
     );
+}
+
+#[test]
+fn divergent_destinations_receive_from_one_stage_and_drop_the_seeds_of_others() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let seeds = [(A, 1), (B, 2), (C, 3), (D, 4)];
+    // What the destination holds, its last verified seed, the stage's seeds, what Incus sends and what stays.
+    type Case<'a> = (
+        &'a [(&'a str, u8)],
+        Option<&'a str>,
+        &'a [(&'a str, u8)],
+        &'a [&'a str],
+        &'a [&'a str],
+    );
+    let cases: [Case; 6] = [
+        // Behind: every seed since its ancestor arrives, and those of other destinations go.
+        (&[(A, 1)], Some(A), &seeds, &[B, C, D], &[A, D]),
+        // Ahead of the oldest ancestor on the stage, which is excluded and not sent.
+        (&[(C, 3)], Some(C), &seeds, &[D], &[C, D]),
+        // Received C without publishing it: Incus continues from C, and A stays its verified seed.
+        (&[(A, 1), (C, 3)], Some(A), &seeds, &[D], &[A, D]),
+        // Its ancestor is gone from a rebuilt stage: a full copy instead of a failure.
+        (&[(A, 1)], Some(A), &seeds[2..], &[C, D], &[C, D]),
+        // The ancestor was retaken under the same name.
+        (&[(B, 9)], Some(B), &seeds, &[A, B, C, D], &[B, D]),
+        // An older Hub names no ancestor.
+        (&[(B, 2)], None, &seeds, &[C, D], &[C, D]),
+    ];
+    for (held, base, offered, sent, kept) in cases {
+        let p = order("sabre", D);
+        let stage = Stage::new(&store, &p, Side::Destination).unwrap();
+        stage.remove().unwrap();
+        // The fake keeps the snapshots of a deleted volume.
+        for (old, _) in seeds {
+            store
+                .local
+                .volume_snapshot_delete("nested", "pool", &stage.name, old, deadline(5))
+                .unwrap();
+        }
+        let mut body = stage.receiver(false);
+        body["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("user.orbit.replica_incomplete");
+        put_receive(&fake, &body, held);
+        stage
+            .receive(base, |_, body| {
+                assert_eq!(incus_refresh(&fake, &store, body, offered).0, sent);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(volume_seeds(&store, &stage.name), kept, "{held:?} {base:?}");
+        let clone = fake
+            .doc(&volume_path(&replica::volume(p.generation)))
+            .unwrap();
+        assert_eq!(clone["source"]["name"], format!("inner-stage-1/{D}"));
+    }
+}
+
+/// An Incus that holds every wait on an operation until [`Self::finish`].
+struct SlowIncus {
+    socket: String,
+    waiting: std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>,
+    _dir: tempfile::TempDir,
+}
+
+impl SlowIncus {
+    fn new() -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("incus");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (send, waiting) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let request = lines.next().unwrap_or_default();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                if request.contains("/wait") {
+                    if send.send(stream).is_err() {
+                        return;
+                    }
+                } else {
+                    let body = json!({"type":"sync","metadata":{}});
+                    let _ = write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}");
+                }
+            }
+        });
+        Self {
+            socket: path.to_str().unwrap().into(),
+            waiting,
+            _dir: dir,
+        }
+    }
+
+    fn finish(&self, status: u16) {
+        use std::io::Write;
+        let mut stream = self.waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let body = json!({"type":"sync","metadata":{"status_code":status,"err":"synthetic"}});
+        write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}").unwrap();
+    }
+
+    fn store(&self) -> Store {
+        let mut store = Store::storage(&crate::executor::tests::ctx(), true);
+        store.local = Local::at(&self.socket);
+        store.socket = Some(self.socket.clone());
+        store
+    }
+}
+
+fn free(store: &Store) -> bool {
+    match Lease::take(store, &order("probe", C), Duration::ZERO) {
+        Ok(_) => true,
+        Err(error) => {
+            assert_eq!(error.code(), "instance.replica_busy");
+            false
+        }
+    }
+}
+
+#[test]
+fn the_source_stage_stays_with_one_generation_from_staging_to_the_end_of_its_migration() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let seeds = [(A, 1), (B, 2), (C, 3)];
+    default_seeds(&fake, &store, &seeds);
+    let (shark, sabre) = (order("shark", C), order("sabre", C));
+    staged(&fake, &store, &shark, &seeds, &[]).unwrap();
+    let expected = store.source(&shark).unwrap();
+    let ancestors = Some(&[][..]);
+
+    // Between the staging and the offer, which are separate orders.
+    let receipt = store.stage(&shark, &expected, ancestors).unwrap();
+    assert!(!free(&store));
+    // A failed offer frees it, and so does a failed staging.
+    drop(store.reopen_inner(&shark, &receipt).unwrap());
+    assert!(free(&store));
+    let mut stale = expected.clone();
+    stale.inner = Some("0".repeat(64));
+    assert!(store.stage(&shark, &stale, ancestors).is_err());
+    assert!(free(&store));
+    // The combined offer holds it as well, also after an agent restart forgot the staging.
+    for direct in [true, false] {
+        let (_, mode, lease) = if direct {
+            store
+                .prepare_inner(&shark, &expected, REFRESH, ancestors)
+                .unwrap()
+        } else {
+            store.reopen_inner(&shark, &receipt).unwrap()
+        };
+        assert_eq!(mode, REFRESH);
+        let lease = lease.unwrap();
+        assert!(!free(&store));
+
+        let incus = SlowIncus::new();
+        let slow = incus.store();
+        let sending = Lease::take(&slow, &shark, Duration::ZERO).unwrap();
+        drop(lease);
+        let operation = source_op();
+        slow.watch(&shark, Part::Inner, &operation, Some(sending));
+        assert!(!free(&slow), "Incus still reads the stage");
+        let ctx = crate::executor::tests::ctx();
+        let wait = Duration::from_millis(10);
+        let early = slow.finish_within(&ctx, &shark, Part::Inner, &operation, wait);
+        assert_eq!(early.unwrap_err().code(), "incus.operation_timeout");
+        assert!(!free(&slow), "a Finish that gave up frees nothing");
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| Lease::take(&slow, &sabre, lease::WAIT).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!next.is_finished());
+            incus.finish(200);
+            next.join().unwrap().unwrap();
+        });
+        slow.finish(&ctx, &shark, Part::Inner, &operation).unwrap();
+        assert!(free(&slow));
+    }
+}
+
+#[test]
+fn cancelling_a_generation_frees_only_its_own_stage_once_incus_stopped() {
+    let incus = SlowIncus::new();
+    let store = incus.store();
+    let (shark, sabre) = (order("shark", C), order("sabre", C));
+    // Staged but never offered.
+    Lease::take(&store, &shark, Duration::ZERO).unwrap().keep();
+    store.cancel_send(&sabre).unwrap();
+    assert!(!free(&store));
+    store.cancel_send(&shark).unwrap();
+    assert!(free(&store));
+
+    let operation = source_op();
+    let lease = Lease::take(&store, &shark, Duration::ZERO).unwrap();
+    store.watch(&shark, Part::Inner, &operation, Some(lease));
+    std::thread::scope(|scope| {
+        let cancel = scope.spawn(|| store.cancel_send(&shark));
+        // The watch and the cancellation both wait. Neither frees the stage before Incus answers.
+        let first = incus.waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!free(&store));
+        incus.finish(401);
+        cancel.join().unwrap().unwrap();
+        drop(first);
+    });
+    assert!(free(&store));
+    relay::close(&crate::executor::tests::ctx().roles, shark.generation, None).unwrap();
+}
+
+fn legacy_stage<'a>(store: &'a Store, p: &'a Plan) -> Stage<'a> {
+    let stage = Stage::new(store, p, Side::LegacySource).unwrap();
+    assert_eq!(stage.name, legacy_stage_name(p.instance_id, &p.destination));
+    stage
+}
+
+fn legacy_stage_name(id: u64, destination: &str) -> String {
+    let hash = format!("{:x}", Sha256::digest(destination));
+    format!("inner-stage-src-{id}-{}", &hash[..12])
+}
+
+#[test]
+fn legacy_cleanup_removes_only_an_owned_per_destination_stage() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let seeds = [(A, 1), (B, 2)];
+    default_seeds(&fake, &store, &seeds);
+    let (shark, sabre) = (order("shark", B), order("sabre", B));
+    staged(&fake, &store, &shark, &seeds, &[]).unwrap();
+    let shared = fake.doc(&volume_path(STAGE)).unwrap();
+    for p in [&shark, &sabre] {
+        put_receive(
+            &fake,
+            &legacy_stage(&store, p).receiver(false),
+            &[(A, 1), (B, 2)],
+        );
+    }
+    let path = volume_path(&legacy_stage(&store, &shark).name);
+    let owned = fake.doc(&path).unwrap();
+    assert_eq!(
+        owned["config"]["user.orbit.replica_stage"],
+        json!(["source", 1, "one", "shark"]).to_string()
+    );
+    let mut foreign = owned.clone();
+    foreign["config"]["user.orbit.replica_stage"] = json!(["source", 1, "one"]).to_string().into();
+    fake.insert(&path, foreign);
+    assert!(legacy_stage(&store, &shark).remove().is_err());
+    assert!(fake.doc(&path).is_some());
+    fake.insert(&path, owned);
+    // Also with the stage in use by a transfer, and repeated after a lost receipt.
+    Lease::take(&store, &sabre, Duration::ZERO).unwrap().keep();
+    for _ in 0..2 {
+        legacy_stage(&store, &shark).remove().unwrap();
+        assert!(fake.doc(&path).is_none());
+    }
+    assert!(
+        fake.doc(&volume_path(&legacy_stage(&store, &sabre).name))
+            .is_some()
+    );
+    legacy_stage(&store, &sabre).remove().unwrap();
+    assert_eq!(fake.doc(&volume_path(STAGE)).unwrap(), shared);
+
+    // The shared stage goes only while no generation uses it.
+    let error = store.remove_source_stage(&shark).unwrap_err();
+    assert_eq!(error.code(), "instance.replica_busy");
+    assert!(fake.doc(&volume_path(STAGE)).is_some());
+    lease::end(&store, &sabre);
+    store.remove_source_stage(&shark).unwrap();
+    store.remove_source_stage(&shark).unwrap();
+    assert!(fake.doc(&volume_path(STAGE)).is_none());
+    assert!(free(&store));
+}
+
+/// Sends the source stage of `p` to `target` as an Offer, a Pull and a Finish do, over a relay on loopback.
+fn send_stage(source: &Store, target: &Store, p: &Plan, ancestors: &[String], base: Option<&str>) {
+    let live = source
+        .read(
+            Part::Inner,
+            &nested_fleet::volume(p.instance_id),
+            &p.snapshot,
+        )
+        .unwrap();
+    let expected = Identity {
+        container: String::new(),
+        inner: Some(digest(&live, &p.snapshot).unwrap()),
+    };
+    let start = Instant::now();
+    let (name, mode, lease) = source
+        .prepare_inner(p, &expected, REFRESH, Some(ancestors))
+        .unwrap();
+    assert_eq!(mode, REFRESH);
+    let staged = start.elapsed();
+    let (operation, secrets) = source
+        .local
+        .volume_offer(&source.project, &source.pool, &name, deadline(60))
+        .unwrap();
+    let mut plan = p.clone();
+    plan.source_ip = Ipv4Addr::LOCALHOST;
+    let listener = std::net::TcpListener::bind((plan.source_ip, 0)).unwrap();
+    let (certificate, port) = relay::open(
+        listener,
+        plan.source_ip,
+        (plan.generation, Part::Inner),
+        &operation,
+        &secrets,
+        None,
+        &crate::executor::bus::Running::default(),
+    )
+    .unwrap();
+    source.watch(p, Part::Inner, &operation, lease);
+    plan.port = port;
+    let ticket = Ticket {
+        inner_transfer: REFRESH,
+        plan: plan.clone(),
+        operation: operation.clone(),
+        part: Part::Inner,
+        certificate,
+        port,
+        secrets,
+        architecture: std::env::consts::ARCH.into(),
+        bridge: "10.23.1.1".parse().unwrap(),
+    };
+    Stage::new(target, &plan, Side::Destination)
+        .unwrap()
+        .pull(&ticket, base)
+        .unwrap();
+    source
+        .finish(&crate::executor::tests::ctx(), p, Part::Inner, &operation)
+        .unwrap();
+    eprintln!(
+        "{} {}: staged in {staged:?}, received after {:?}",
+        p.destination,
+        p.snapshot,
+        start.elapsed()
+    );
+}
+
+/// Two destinations of one default on real ZFS, each a project of its own on the same pool. Name a disposable Incus
+/// ZFS pool with at least 20 GiB free in `ORBIT_TEST_ZFS_POOL`. Only projects this test makes are changed.
+#[test]
+#[ignore = "needs an isolated Incus with a ZFS pool, named by ORBIT_TEST_ZFS_POOL"]
+fn two_destinations_receive_from_one_stage_on_real_zfs() {
+    let pool = std::env::var("ORBIT_TEST_ZFS_POOL").expect("ORBIT_TEST_ZFS_POOL names a ZFS pool");
+    let run = Uuid::new_v4().simple().to_string();
+    let id = u64::from(u32::from_str_radix(&run[..8], 16).unwrap()) + 1;
+    let store = |role: &str| Store {
+        local: Local::default(),
+        socket: None,
+        project: format!("proof-{role}-{}", &run[..8]),
+        pool: pool.clone(),
+    };
+    let (source, shark, sabre) = (store("source"), store("shark"), store("sabre"));
+    assert_eq!(source.driver().unwrap(), "zfs");
+    let order = |destination: &str, snapshot: &str| {
+        let mut p = order(destination, snapshot);
+        p.instance_id = id;
+        p.nested.as_mut().unwrap().inner_size = Some("2GiB".into());
+        p
+    };
+    let live = nested_fleet::volume(id);
+    let post = |path: &str, body: Value| {
+        source
+            .local
+            .change("POST", path, Some(&body), None, deadline(120))
+            .unwrap()
+    };
+    for store in [&source, &shark, &sabre] {
+        post(
+            "/1.0/projects",
+            json!({"name":store.project,"config":{"features.storage.volumes":"true"}}),
+        );
+    }
+    let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let p = order("shark", A);
+        let config =
+            super::super::nested::volume_config("zfs", p.nested.as_ref().unwrap()).unwrap();
+        post(
+            &format!(
+                "/1.0/storage-pools/{pool}/volumes/custom?project={}",
+                source.project
+            ),
+            json!({"name":live,"type":"custom","content_type":"filesystem","config":config}),
+        );
+        let take = |name: &str, content: &'static str| {
+            volume_file(&pool, &source.project, &live, Some(content));
+            // Incus compares snapshot times by the second.
+            std::thread::sleep(Duration::from_millis(1100));
+            source
+                .local
+                .volume_snapshot_create(&source.project, &pool, &live, name, deadline(60))
+                .unwrap();
+        };
+        let seeds = |store: &Store, volume: &str| {
+            let mut seeds = store
+                .local
+                .volume_snapshot_list(&store.project, &pool, volume, deadline(30))
+                .unwrap();
+            seeds.sort();
+            seeds
+        };
+        let stage = format!("inner-stage-src-{id}");
+        let received = |store: &Store, p: &Plan| {
+            volume_file(&pool, &store.project, &replica::volume(p.generation), None)
+        };
+        let names = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+
+        // Both destinations at once: one refresh, then one send after the other.
+        take(A, "one");
+        let (one, two) = (order("shark", A), order("sabre", A));
+        std::thread::scope(|scope| {
+            scope.spawn(|| send_stage(&source, &shark, &one, &[], None));
+            scope.spawn(|| send_stage(&source, &sabre, &two, &[], None));
+        });
+        assert_eq!(received(&shark, &one), b"one");
+        assert_eq!(received(&sabre, &two), b"one");
+        let mut volumes = source
+            .local
+            .volume_names(&source.project, &pool, deadline(30))
+            .unwrap();
+        volumes.sort();
+        assert_eq!(volumes, [live.clone(), stage.clone()]);
+
+        // Their histories diverge. The stage keeps both ancestors and each destination only its own.
+        take(B, "two");
+        let p = order("shark", B);
+        send_stage(&source, &shark, &p, &names(&[A]), Some(A));
+        take(C, "three");
+        let ancestors = names(&[A, B]);
+        for (store, base) in [(&shark, B), (&sabre, A)] {
+            let name = if base == B { "shark" } else { "sabre" };
+            let p = order(name, C);
+            send_stage(&source, store, &p, &ancestors, Some(base));
+            assert_eq!(received(store, &p), b"three");
+            assert_eq!(seeds(store, &format!("inner-stage-{id}")), [base, C]);
+        }
+        assert_eq!(seeds(&source, &stage), [A, B, C]);
+
+        // The same commit retaken under the same name reaches both.
+        source
+            .local
+            .volume_snapshot_delete(&source.project, &pool, &live, C, deadline(60))
+            .unwrap();
+        take(C, "again");
+        for (name, store) in [("shark", &shark), ("sabre", &sabre)] {
+            let p = order(name, C);
+            send_stage(&source, store, &p, &names(&[C]), None);
+            assert_eq!(received(store, &p), b"again");
+        }
+
+        // The seeds the destinations hold are gone, and a rebuilt stage still serves both.
+        take(D, "four");
+        for old in [A, B, C] {
+            source
+                .local
+                .volume_snapshot_delete(&source.project, &pool, &live, old, deadline(60))
+                .unwrap();
+        }
+        source.remove_source_stage(&order("shark", D)).unwrap();
+        for (name, store) in [("shark", &shark), ("sabre", &sabre)] {
+            let p = order(name, D);
+            send_stage(&source, store, &p, &names(&[C]), Some(C));
+            assert_eq!(received(store, &p), b"four");
+        }
+
+        // Legacy removal takes the per-destination volume alone.
+        let p = order("shark", D);
+        let legacy = legacy_stage_name(id, "shark");
+        let mut body = Stage::new(&source, &p, Side::LegacySource)
+            .unwrap()
+            .receiver(false);
+        body.as_object_mut().unwrap().remove("source");
+        post(
+            &format!(
+                "/1.0/storage-pools/{pool}/volumes/custom?project={}",
+                source.project
+            ),
+            body,
+        );
+        assert!(source.has_volume(&legacy).unwrap());
+        Stage::new(&source, &p, Side::LegacySource)
+            .unwrap()
+            .remove()
+            .unwrap();
+        assert!(!source.has_volume(&legacy).unwrap());
+        assert!(source.has_volume(&stage).unwrap());
+        source.remove_source_stage(&p).unwrap();
+        assert!(!source.has_volume(&stage).unwrap());
+    }));
+    for store in [&shark, &sabre, &source] {
+        for name in store
+            .local
+            .volume_names(&store.project, &pool, deadline(30))
+            .unwrap()
+        {
+            orbit_incus::volume_ensure(&VolumeRequest {
+                project: store.project.clone(),
+                pool: pool.clone(),
+                name,
+                state: State::Absent,
+                timeout_ms: 120_000,
+                with_snapshots: true,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        store
+            .local
+            .change::<Value>(
+                "DELETE",
+                &format!("/1.0/projects/{}", store.project),
+                None,
+                None,
+                deadline(60),
+            )
+            .unwrap();
+    }
+    if let Err(e) = proof {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn an_older_hubs_order_gets_the_selected_snapshot_and_no_untracked_stage() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    default_seeds(&fake, &store, &[(A, 1), (B, 2)]);
+    let p = order("shark", B);
+    let expected = store.source(&p).unwrap();
+    let (name, mode, lease) = store.prepare_inner(&p, &expected, REFRESH, None).unwrap();
+    assert_eq!(name, replica::volume(p.generation));
+    assert!(mode.is_none() && lease.is_none());
+    // The fake gives a new snapshot no time.
+    let snapshot = store.path(Part::Inner, &name, B);
+    let mut meta = fake.doc(&snapshot).unwrap();
+    meta["created_at"] = json!("2026-01-03T00:00:00Z");
+    fake.insert(&snapshot, meta);
+    let (_, receipt) = store.staged_inner(&p, mode).unwrap();
+    let (volume, mode, lease) = store.reopen_inner(&p, &receipt).unwrap();
+    assert_eq!((volume, mode), (name.clone(), None));
+    assert!(lease.is_none() && free(&store));
+    assert_eq!(volume_seeds(&store, &name), [B]);
+    assert!(fake.doc(&volume_path(STAGE)).is_none());
 }
 
 #[test]
@@ -1157,7 +1877,7 @@ fn destination_reuses_numeric_size_replaces_bad_bases_and_clones_only_the_seed()
             fake.insert(&path, meta);
         }
         stage
-            .receive(|_, body| {
+            .receive(None, |_, body| {
                 let refresh = scenario == "normalized";
                 assert_eq!(body["source"]["refresh"], refresh);
                 assert_eq!(body["config"]["user.orbit.replica_incomplete"], "true");
@@ -1194,7 +1914,7 @@ fn destination_reuses_numeric_size_replaces_bad_bases_and_clones_only_the_seed()
         );
     }
     let stage = Stage::new(&store, &p, Side::Destination).unwrap();
-    assert!(stage.receive(|_, _| Err(invalid())).is_err());
+    assert!(stage.receive(None, |_, _| Err(invalid())).is_err());
     assert_eq!(
         fake.doc(&path).unwrap()["config"]["user.orbit.replica_incomplete"],
         "true"
@@ -1213,7 +1933,7 @@ fn foreign_attached_or_uncertain_stages_are_never_changed_or_removed() {
     let path = volume_path(&stage.name);
     let mut base = Value::Null;
     stage
-        .receive(|_, body| {
+        .receive(None, |_, body| {
             base = body.clone();
             Err(invalid())
         })
@@ -1236,7 +1956,7 @@ fn foreign_attached_or_uncertain_stages_are_never_changed_or_removed() {
         fake.insert(&path, meta);
         assert!(
             stage
-                .receive(|_, _| panic!("must refuse before receive"))
+                .receive(None, |_, _| panic!("must refuse before receive"))
                 .is_err()
         );
         assert!(stage.remove().is_err());

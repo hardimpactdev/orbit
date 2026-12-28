@@ -1,6 +1,6 @@
 //! An operator selects one destination at a time. The Operation id fences every publication,
 //! including a retry of the same version and an enable following a disable.
-use orbit_proto::replica::{Identity, Part, Plan, Verified};
+use orbit_proto::replica::{Identity, Plan, Verified};
 use uuid::Uuid;
 
 use super::{Result, instances::Instance, sql};
@@ -161,47 +161,83 @@ pub async fn track(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-// Generation keys are UUIDs. A persistent stage instead has one namespaced key
-// per pair, with the same source/destination discriminator as a generation.
-// Keep the latest plan so a stale receipt cannot retire a re-enabled pair.
-fn stage_key(p: &Plan, part: Part) -> String {
-    format!(
-        "{}-stage:{}",
-        match part {
-            Part::Container => "root",
-            Part::Inner => "inner",
-        },
-        serde_json::json!([p.instance_id, p.source, p.destination])
-    )
+/// A volume or container that outlives the generations it serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The destination's container of one pair.
+    Root,
+    /// The destination's inner volume of one pair.
+    Inner,
+    /// The source's one inner volume for all destinations of a default.
+    Source,
+    /// The source's inner volume for one destination, which an agent without a shared stage makes.
+    LegacySource,
 }
 
-pub async fn track_stages(p: &Plan, part: Part) -> Result<()> {
+impl Stage {
+    const ALL: [Self; 4] = [Self::Root, Self::Inner, Self::Source, Self::LegacySource];
+
+    /// Whether the stage lives on the source.
+    fn staging(self) -> bool {
+        matches!(self, Self::Source | Self::LegacySource)
+    }
+
+    /// Generation keys are UUIDs. A persistent stage instead has one namespaced key: per default and source for the
+    /// shared source stage, per pair for the others. The legacy source stage keeps the key and side it was always
+    /// recorded under. The latest plan is kept, so a stale receipt cannot retire a re-enabled pair.
+    fn key(self, p: &Plan) -> String {
+        let pair = || serde_json::json!([p.instance_id, p.source, p.destination]);
+        match self {
+            Self::Root => format!("root-stage:{}", pair()),
+            Self::Inner | Self::LegacySource => format!("inner-stage:{}", pair()),
+            Self::Source => format!(
+                "inner-source-stage:{}",
+                serde_json::json!([p.instance_id, p.source])
+            ),
+        }
+    }
+}
+
+pub async fn track_stage(p: &Plan, stage: Stage) -> Result<()> {
     sql(
-        "INSERT INTO instance_replica_resources (generation,staging,plan)
-         SELECT ?1,0,?2 UNION ALL SELECT ?1,1,?2 WHERE ?3
+        "INSERT INTO instance_replica_resources (generation,staging,plan) VALUES (?1,?2,?3)
          ON CONFLICT(generation,staging) DO UPDATE SET plan=excluded.plan",
     )?
-    .bind(stage_key(p, part))
+    .bind(stage.key(p))
+    .bind(stage.staging())
     .bind(serde_json::to_string(p).map_err(|_| laravel::Error::msg("invalid stage plan"))?)
-    .bind(part == Part::Inner)
     .statement()
     .await?;
     Ok(())
 }
 
-/// Recheck the same obligation after acquiring the pair claim. A transfer may
-/// have started or replaced this plan since the worker selected its batch.
-pub async fn stage_retired(p: &Plan, part: Part) -> Result<bool> {
-    Ok(!pending_for(Some((p, part))).await?.is_empty())
+/// The last version each enabled destination of `source` verified. The source stage keeps their seeds.
+pub async fn ancestors(id: i64, source: &str) -> Result<Vec<String>> {
+    sql("SELECT DISTINCT verified_version FROM instance_replicas
+         WHERE source_id=?1 AND source=?2 AND enabled=1 AND verified_version IS NOT NULL
+         ORDER BY verified_version")?
+    .bind(id)
+    .bind(source)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
 }
 
-pub async fn stage_cleaned(p: &Plan, part: Part, staging: bool) -> Result<()> {
+/// Recheck the same obligation after acquiring the stage's claim. A transfer may
+/// have started or replaced this plan since the worker selected its batch.
+pub async fn stage_retired(p: &Plan, stage: Stage) -> Result<bool> {
+    Ok(!pending_for(Some((p, stage))).await?.is_empty())
+}
+
+pub async fn stage_cleaned(p: &Plan, stage: Stage) -> Result<()> {
     sql(
         "DELETE FROM instance_replica_resources WHERE generation=?1 AND staging=?2
          AND json_extract(plan,'$.generation')=?3",
     )?
-    .bind(stage_key(p, part))
-    .bind(staging)
+    .bind(stage.key(p))
+    .bind(stage.staging())
     .bind(p.generation.to_string())
     .delete()
     .await?;
@@ -225,7 +261,7 @@ pub async fn remember(verified: &Verified) -> Result<()> {
 }
 
 pub struct Resource {
-    pub stage: Option<Part>,
+    pub stage: Option<Stage>,
     pub plan: Plan,
     pub staging: bool,
     pub identity: Option<Identity>,
@@ -238,16 +274,29 @@ pub async fn pending() -> Result<Vec<Resource>> {
 }
 
 // Intent belongs to one source. Keep the open-transfer fence as broad as the
-// pair claim: a move can change the source while the destination is still busy.
-async fn pending_for(stage: Option<(&Plan, Part)>) -> Result<Vec<Resource>> {
+// claim: a move can change the source while the destination is still busy.
+// The shared source stage waits for every destination. A legacy source stage also retires
+// while its pair stays enabled, once the source has a shared stage in its place.
+async fn pending_for(stage: Option<(&Plan, Stage)>) -> Result<Vec<Resource>> {
     sql(
         "SELECT g.generation,g.plan,g.staging,g.identity FROM instance_replica_resources g
-         WHERE (?2 IS NULL OR (g.generation=?2 AND json_extract(g.plan,'$.generation')=?3))
-         AND CASE WHEN g.generation GLOB 'inner-stage:*' OR g.generation GLOB 'root-stage:*' THEN
+         WHERE (?2 IS NULL OR (g.generation=?2 AND g.staging=?4 AND json_extract(g.plan,'$.generation')=?3))
+         AND CASE WHEN g.generation GLOB 'inner-source-stage:*' THEN
            NOT EXISTS (SELECT 1 FROM instance_replicas r WHERE r.enabled=1
+             AND r.source_id=json_extract(g.plan,'$.instance_id')
+             AND r.source=json_extract(g.plan,'$.source'))
+           AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.kind=?1 AND o.status IN ('queued','running')
+             AND json_extract(o.params,'$.enabled')=1
+             AND json_extract(o.params,'$.source_instance_id')=json_extract(g.plan,'$.instance_id'))
+         WHEN g.generation GLOB 'inner-stage:*' OR g.generation GLOB 'root-stage:*' THEN
+           (NOT EXISTS (SELECT 1 FROM instance_replicas r WHERE r.enabled=1
              AND r.source_id=json_extract(g.plan,'$.instance_id')
              AND r.source=json_extract(g.plan,'$.source')
              AND r.destination=json_extract(g.plan,'$.destination'))
+            OR (g.staging=1 AND EXISTS (SELECT 1 FROM instance_replica_resources s
+             WHERE s.generation GLOB 'inner-source-stage:*'
+             AND json_extract(s.plan,'$.instance_id')=json_extract(g.plan,'$.instance_id')
+             AND json_extract(s.plan,'$.source')=json_extract(g.plan,'$.source'))))
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.kind=?1 AND o.status IN ('queued','running')
              AND o.node=json_extract(g.plan,'$.destination') AND json_extract(o.params,'$.enabled')=1
              AND json_extract(o.params,'$.source_instance_id')=json_extract(g.plan,'$.instance_id'))
@@ -259,15 +308,16 @@ async fn pending_for(stage: Option<(&Plan, Part)>) -> Result<Vec<Resource>> {
          END ORDER BY g.staging DESC,g.generation",
     )?
     .bind(orbit_proto::action::INSTANCE_REPLICA)
-    .bind(stage.map(|(p, part)| stage_key(p, part)))
+    .bind(stage.map(|(p, stage)| stage.key(p)))
     .bind(stage.map(|(p, _)| p.generation.to_string()))
+    .bind(stage.map(|(_, stage)| stage.staging()))
     .select().await?.iter().map(|r| {
         let bad = || laravel::Error::msg("invalid replica cleanup record");
         let plan: Plan = serde_json::from_str(&r.try_get::<String>(1)?).map_err(|_|bad())?;
         let key = r.try_get::<String>(0)?;
-        let stage = [Part::Inner, Part::Container].into_iter().find(|&part| key == stage_key(&plan, part));
         let staging = r.try_get(2)?;
-        if (stage.is_none() && plan.generation.to_string() != key) || (stage == Some(Part::Container) && staging) { return Err(bad()); }
+        let stage = Stage::ALL.into_iter().find(|s| s.staging() == staging && s.key(&plan) == key);
+        if stage.is_none() && plan.generation.to_string() != key { return Err(bad()); }
         Ok(Resource {
             stage, plan, staging,
             identity: r.try_get::<Option<String>>(3)?.map(|s| serde_json::from_str(&s).map_err(|_|bad())).transpose()?,
@@ -307,28 +357,60 @@ mod tests {
             ),
         };
         track(&p).await.unwrap();
-        for part in [Part::Container, Part::Inner] {
-            track_stages(&p, part).await.unwrap();
+        for stage in Stage::ALL {
+            track_stage(&p, stage).await.unwrap();
             let old = p.clone();
             p.generation = Uuid::new_v4();
-            track_stages(&p, part).await.unwrap();
-            assert!(!stage_retired(&old, part).await.unwrap());
-            assert!(stage_retired(&p, part).await.unwrap());
-            stage_cleaned(&old, part, false).await.unwrap();
+            track_stage(&p, stage).await.unwrap();
+            assert!(!stage_retired(&old, stage).await.unwrap());
+            assert!(stage_retired(&p, stage).await.unwrap());
+            stage_cleaned(&old, stage).await.unwrap();
             let pending = pending().await.unwrap();
-            assert_eq!(pending.len(), if part == Part::Inner { 4 } else { 3 });
+            assert_eq!(pending.len(), 3);
             assert!(
                 pending
                     .iter()
-                    .any(|r| r.stage == Some(part) && !r.staging && r.plan == p)
+                    .any(|r| r.stage == Some(stage) && r.plan == p)
             );
-            if part == Part::Inner {
-                stage_cleaned(&p, part, true).await.unwrap();
-            }
-            stage_cleaned(&p, part, false).await.unwrap();
+            stage_cleaned(&p, stage).await.unwrap();
         }
         let remaining = pending().await.unwrap();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().all(|r| r.stage.is_none()));
+    }
+
+    /// The rows an earlier Hub recorded per pair, as they are in its database.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn rows_of_an_earlier_hub_decode_as_legacy_and_their_receipts_never_name_the_shared_stage()
+     {
+        let plan = |destination: &str| {
+            serde_json::json!({
+                "generation": Uuid::new_v4(), "instance_id": 42, "source": "beast", "destination": destination,
+                "snapshot": "seed-abc1234", "source_ip": "192.168.10.1", "destination_ip": "192.168.10.2",
+                "port": 8444, "nested": {"api":"http://10.42.1.1:8080","nodes":["app-dev"]}
+            })
+        };
+        for destination in ["shark", "sabre"] {
+            sql("INSERT INTO instance_replica_resources (generation,staging,plan) VALUES (?1,0,?2),(?1,1,?2)")
+                .unwrap()
+                .bind(format!(r#"inner-stage:[42,"beast","{destination}"]"#))
+                .bind(plan(destination).to_string())
+                .statement()
+                .await
+                .unwrap();
+        }
+        let stages = |rows: &[Resource]| rows.iter().map(|r| r.stage.unwrap()).collect::<Vec<_>>();
+        let rows = pending().await.unwrap();
+        let (legacy, inner) = (Stage::LegacySource, Stage::Inner);
+        assert_eq!(stages(&rows), [legacy, legacy, inner, inner]);
+
+        let shark = rows.iter().find(|r| r.plan.destination == "shark").unwrap();
+        track_stage(&shark.plan, Stage::Source).await.unwrap();
+        stage_cleaned(&shark.plan, legacy).await.unwrap();
+        let rows = pending().await.unwrap();
+        assert_eq!(stages(&rows), [Stage::Source, legacy, inner, inner]);
+        assert_eq!(rows[1].plan.destination, "sabre");
+        stage_cleaned(&rows[0].plan, Stage::Source).await.unwrap();
+        assert_eq!(stages(&pending().await.unwrap()), [legacy, inner, inner]);
     }
 }

@@ -8,10 +8,12 @@ use super::{
     nested::{FeatureMemory, pool_driver, zfs_volume_lock},
 };
 mod inner;
+mod lease;
 mod relay;
 mod root;
 use crate::executor::instance_lock::{self, Guard};
 use inner::{Side, Stage};
+use lease::Lease;
 use orbit_incus::{Local, State, VolumeRequest};
 use orbit_proto::{
     ActionError,
@@ -40,6 +42,12 @@ fn invalid() -> ActionError {
     ActionError::coded(
         INVALID,
         "Incomplete, changed or foreign replica generation.",
+    )
+}
+fn stale() -> ActionError {
+    ActionError::coded(
+        "instance.replica_stale",
+        "The source stage holds another seed than the selected one.",
     )
 }
 fn lan_error() -> ActionError {
@@ -372,69 +380,132 @@ impl Store {
         &self,
         p: &Plan,
         expected: &Identity,
-        refresh: Option<(InnerTransfer, Option<&str>)>,
-    ) -> Result<(String, Option<InnerTransfer>), ActionError> {
-        let stage = Stage::new(self, p, Side::Source)?;
+        refresh: Option<InnerTransfer>,
+        ancestors: Option<&[String]>,
+    ) -> Result<Prepared, ActionError> {
         let name = replica::volume(p.generation);
-        if let Some((InnerTransfer::ZfsRefresh, base)) = refresh {
-            if stage.source(expected.inner.as_deref().ok_or_else(invalid)?, base)? {
-                return Ok((stage.name, Some(InnerTransfer::ZfsRefresh)));
+        if refresh.is_some() {
+            // Without ancestors the order comes from an older Hub, which neither tracks nor serializes the shared stage.
+            if let Some(ancestors) = ancestors {
+                let lease = Lease::take(self, p, lease::WAIT)?;
+                let stage = Stage::new(self, p, Side::Source)?;
+                let seed = expected.inner.as_deref().ok_or_else(invalid)?;
+                if stage.source(&lease, seed, ancestors)? {
+                    return Ok((stage.name, Some(InnerTransfer::ZfsRefresh), Some(lease)));
+                }
             }
             // An earlier source or Hub may already have staged the snapshot.
             if !self.has_volume(&name)? {
                 self.stage_inner(p, self.hold_source(p, expected)?, Part::Inner)?;
-                return Ok((name, None));
+                return Ok((name, None, None));
             }
         }
         self.volume_owned(p, &name)?;
-        Ok((name, None))
+        Ok((name, None, None))
     }
 
-    // Bind the receipt to every snapshot the offer will expose. A retake can
-    // replace a seed without changing its name while the root is in flight.
+    // Bind the receipt to the selected seed. A retake can replace it without changing its name while the root is in
+    // flight. The stage's other seeds serve other destinations and are no part of this generation.
     fn staged_inner(
         &self,
         p: &Plan,
         mode: Option<InnerTransfer>,
     ) -> Result<(String, StagedInner), ActionError> {
-        let (name, mut snapshots) = match mode {
+        let name = match mode {
             Some(InnerTransfer::ZfsRefresh) => {
                 let stage = Stage::new(self, p, Side::Source)?;
-                let snapshots = stage.ready_snapshots()?;
-                (stage.name, snapshots)
+                stage.ready()?;
+                stage.name
             }
             None => {
                 let name = replica::volume(p.generation);
                 self.volume_owned(p, &name)?;
-                (name, vec![p.snapshot.clone()])
+                name
             }
         };
-        snapshots.sort_unstable();
-        let mut hash = Sha256::new();
-        for seed in snapshots {
-            hash.update(digest(&self.read(Part::Inner, &name, &seed)?, &seed)?);
-        }
+        let snapshot_digest = digest(&self.read(Part::Inner, &name, &p.snapshot)?, &p.snapshot)?;
         Ok((
             name,
             StagedInner {
                 generation: p.generation,
                 inner_transfer: mode,
-                snapshot_digest: format!("{:x}", hash.finalize()),
+                snapshot_digest,
                 zfs_lock: None,
             },
         ))
     }
 
-    fn reopen_inner(
+    /// Prepares the inner volume apart from its offer. The generation keeps the source stage until that offer.
+    fn stage(
         &self,
         p: &Plan,
-        staged: &StagedInner,
-    ) -> Result<(String, Option<InnerTransfer>), ActionError> {
-        let (name, actual) = self.staged_inner(p, staged.inner_transfer)?;
-        if &actual != staged {
+        expected: &Identity,
+        ancestors: Option<&[String]>,
+    ) -> Result<StagedInner, ActionError> {
+        let refresh = Some(InnerTransfer::ZfsRefresh);
+        let (_, mode, lease) = self.prepare_inner(p, expected, refresh, ancestors)?;
+        let (_, staged) = self.staged_inner(p, mode)?;
+        if let Some(lease) = lease {
+            lease.keep();
+        }
+        Ok(staged)
+    }
+
+    fn reopen_inner(&self, p: &Plan, staged: &StagedInner) -> Result<Prepared, ActionError> {
+        if staged.generation != p.generation {
             return Err(invalid());
         }
-        Ok((name, staged.inner_transfer))
+        // The generation holds the stage since its staging. After an agent restart, take it again and check it anew.
+        let lease = staged
+            .inner_transfer
+            .map(|_| Lease::take(self, p, lease::WAIT))
+            .transpose()?;
+        let (name, actual) = self.staged_inner(p, staged.inner_transfer)?;
+        if &actual != staged {
+            return Err(stale());
+        }
+        Ok((name, staged.inner_transfer, lease))
+    }
+
+    /// Waits on the offered migration on a thread of its own, which frees the source stage when Incus is done with it.
+    fn watch(&self, p: &Plan, part: Part, operation: &str, lease: Option<Lease>) {
+        let (local, watched, until) = (
+            self.local.clone(),
+            operation.to_owned(),
+            Instant::now() + relay::TRANSFER,
+        );
+        let sending = lease.map(|lease| lease.send(operation));
+        relay::watch((p.generation, part), operation, move || {
+            let result = local.finish_migration(&watched, until);
+            if let Some(sending) = sending {
+                if result.as_ref().is_err_and(timed_out) {
+                    let _ = local.change::<Value>("DELETE", &watched, None, None, deadline(10));
+                }
+                sending.end();
+            }
+            result
+        });
+    }
+
+    /// Removes the shared stage, unless a generation uses it. The Hub asks once no destination is enabled.
+    fn remove_source_stage(&self, p: &Plan) -> Result<(), ActionError> {
+        let _lease = Lease::take(self, p, Duration::ZERO)?;
+        Stage::new(self, p, Side::Source)?.remove()
+    }
+
+    /// Frees the source stage of a cancelled generation, after Incus stopped reading it.
+    fn cancel_send(&self, p: &Plan) -> Result<(), ActionError> {
+        if let Some(operation) = lease::sending(self, p) {
+            let _ = self
+                .local
+                .change::<Value>("DELETE", &operation, None, None, deadline(10));
+            let ended = self.local.finish_migration(&operation, deadline(30));
+            if ended.is_err_and(|e| timed_out(&e)) {
+                return Err(lease::busy());
+            }
+        }
+        lease::end(self, p);
+        Ok(())
     }
 
     fn scrub_stage(&self, ctx: &Context, p: &Plan, name: &str) -> Result<(), ActionError> {
@@ -526,6 +597,10 @@ impl Store {
             ),
             relay::Source::Finished(result, receipt) => (result, Some(receipt)),
         };
+        // An operation that still runs keeps the source stage.
+        if part == Part::Inner && !result.as_ref().is_err_and(timed_out) {
+            lease::end(self, p);
+        }
         let relay_was_active = relay::close(&ctx.roles, p.generation, Some((part, operation)))?;
         if let Some(receipt) = receipt {
             receipt.consume();
@@ -711,6 +786,13 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// The prepared volume, how the peer receives it and, for the source stage, the lease on it.
+type Prepared = (String, Option<InnerTransfer>, Option<Lease>);
+
+fn timed_out(error: &orbit_incus::Failure) -> bool {
+    error.code == "incus.operation_timeout"
 }
 
 fn check_capacity(
@@ -1019,11 +1101,11 @@ fn offer(
     p: &Plan,
     part: Part,
     recipient: &str,
-    prepare: impl FnOnce() -> Result<(String, Option<InnerTransfer>), ActionError>,
+    prepare: impl FnOnce() -> Result<Prepared, ActionError>,
 ) -> Result<Value, ActionError> {
     let peer = p.destination_ip.ok_or_else(lan_error)?;
     route(peer, Some(p.source_ip))?;
-    let (name, inner_transfer) = prepare()?;
+    let (name, inner_transfer, lease) = prepare()?;
     let root = store.read(
         Part::Container,
         &replica::container(p.generation),
@@ -1064,14 +1146,7 @@ fn offer(
         Some(&ctx.roles),
         &ctx.running,
     )?;
-    let (local, watched, until) = (
-        store.local.clone(),
-        operation.clone(),
-        Instant::now() + relay::TRANSFER,
-    );
-    relay::watch((p.generation, part), &operation, move || {
-        local.finish_migration(&watched, until)
-    });
+    store.watch(p, part, &operation, lease);
     let ticket = Ticket {
         inner_transfer,
         port,
@@ -1090,6 +1165,7 @@ fn offer(
         sealed,
         inner_transfer,
         stage_inner: part == Part::Container && p.nested.is_some(),
+        shared_stage: part == Part::Container && p.nested.is_some(),
         zfs_lock: None,
     }))
 }
@@ -1128,7 +1204,8 @@ fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let cleanup = matches!(
         action,
         Step::Cleanup { .. }
-            | Step::CleanupSourceStage
+            | Step::CleanupLegacySourceStage
+            | Step::CleanupSharedSourceStage
             | Step::CleanupDestinationStage
             | Step::RemoveRootStage
     );
@@ -1142,6 +1219,7 @@ fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         Step::Probe {
             inner_transfer,
             root_transfer,
+            inner_ancestors,
         } => {
             let ip = route(p.source_ip, p.destination_ip)?;
             store.capacity(ctx, &p)?;
@@ -1154,6 +1232,7 @@ fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
                 address: Some(ip),
                 root_transfer: root_transfer.filter(|_| zfs),
                 inner_transfer: inner_transfer.filter(|_| zfs),
+                inner_ancestors: inner_ancestors && inner_transfer.is_some() && zfs,
             }));
         }
         Step::PullRootRefresh { offer } => {
@@ -1186,31 +1265,26 @@ fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
             recipient,
             expected,
             inner_transfer,
-            inner_base_snapshot,
+            inner_base_snapshot: _,
+            inner_ancestors,
         } => {
             return offer(ctx, &store, &p, part, &recipient, || match part {
                 Part::Container => {
                     let name = store.stage_root(&p, &expected, inner_transfer)?;
                     store.scrub_stage(ctx, &p, &name)?;
-                    Ok((name, None))
+                    Ok((name, None, None))
                 }
-                Part::Inner => store.prepare_inner(
-                    &p,
-                    &expected,
-                    inner_transfer.map(|mode| (mode, inner_base_snapshot.as_deref())),
-                ),
+                Part::Inner => {
+                    store.prepare_inner(&p, &expected, inner_transfer, inner_ancestors.as_deref())
+                }
             });
         }
         Step::StageInner {
             expected,
-            inner_base_snapshot,
+            inner_base_snapshot: _,
+            inner_ancestors,
         } => {
-            let (_, mode) = store.prepare_inner(
-                &p,
-                &expected,
-                Some((InnerTransfer::ZfsRefresh, inner_base_snapshot.as_deref())),
-            )?;
-            let (_, staged) = store.staged_inner(&p, mode)?;
+            let staged = store.stage(&p, &expected, inner_ancestors.as_deref())?;
             return Ok(json!(staged));
         }
         Step::OfferStagedInner {
@@ -1223,26 +1297,30 @@ fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
                 store.reopen_inner(&p, &staged)
             });
         }
-        Step::PullInnerRefresh { offer } => {
+        Step::PullInnerRefresh {
+            offer,
+            inner_base_snapshot,
+        } => {
             let offer = offer.ok_or_else(invalid)?;
             let ticket = Ticket::open_refresh(ctx, &offer)?;
             ticket.validate(&p, Part::Inner, &offer.operation)?;
             route(p.source_ip, p.destination_ip)?;
-            Stage::new(&store, &p, Side::Destination)?.pull(&ticket)?;
+            Stage::new(&store, &p, Side::Destination)?
+                .pull(&ticket, inner_base_snapshot.as_deref())?;
         }
-        Step::CleanupSourceStage | Step::CleanupDestinationStage => {
-            let source = matches!(action, Step::CleanupSourceStage);
-            Stage::new(
-                &store,
-                &p,
-                if source {
-                    Side::Source
-                } else {
-                    Side::Destination
-                },
-            )?
-            .remove()?;
+        Step::CleanupLegacySourceStage | Step::CleanupDestinationStage => {
+            let source = matches!(action, Step::CleanupLegacySourceStage);
+            let side = if source {
+                Side::LegacySource
+            } else {
+                Side::Destination
+            };
+            Stage::new(&store, &p, side)?.remove()?;
             return Ok(json!({"generation":p.generation,"stage_removed":true,"source":source}));
+        }
+        Step::CleanupSharedSourceStage => {
+            store.remove_source_stage(&p)?;
+            return Ok(json!({"generation":p.generation,"shared_stage_removed":true}));
         }
         Step::Pull { ref offer, .. } if offer.inner_transfer.is_some() => return Err(invalid()),
         Step::Pull { part, offer } => store.pull(ctx, &p, part, offer)?,
@@ -1256,6 +1334,7 @@ fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         Step::Cleanup { staging, expected } => {
             if staging {
                 relay::close(&ctx.roles, p.generation, None)?;
+                store.cancel_send(&p)?;
             }
             store.cleanup(&p, expected.as_ref())?;
         }

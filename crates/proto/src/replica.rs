@@ -102,6 +102,9 @@ pub enum Probe {
         root_transfer: Option<RootTransfer>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_transfer: Option<InnerTransfer>,
+        /// The destination accepts an inner stage that also holds other destinations' seeds.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inner_ancestors: bool,
     },
 }
 
@@ -140,6 +143,9 @@ pub struct Offer {
     pub inner_transfer: Option<InnerTransfer>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stage_inner: bool,
+    /// The source keeps one inner stage for all destinations. An older source makes one per destination.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_stage: bool,
     /// Telemetry for the Hub only; the receiving node gets the offer without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zfs_lock: Option<ZfsLock>,
@@ -164,6 +170,8 @@ pub enum Step {
         root_transfer: Option<RootTransfer>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_transfer: Option<InnerTransfer>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inner_ancestors: bool,
     },
     Inspect,
     Offer {
@@ -172,14 +180,22 @@ pub enum Step {
         expected: Identity,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_transfer: Option<InnerTransfer>,
-        /// Prefer this earlier seed on the source's inner ZFS stage, if present.
+        /// For an older source only: the earlier seed its per-destination stage prefers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_base_snapshot: Option<String>,
+        /// The last verified seed of every enabled destination, for the source's shared stage to keep.
+        /// Absence selects the single-snapshot protocol on a source with a shared stage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_ancestors: Option<Vec<String>>,
     },
     // Only sent when the container offer explicitly supports separate staging.
     StageInner {
         expected: Identity,
+        /// As in [`Step::Offer`].
         inner_base_snapshot: Option<String>,
+        /// As in [`Step::Offer`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_ancestors: Option<Vec<String>>,
     },
     OfferStagedInner {
         recipient: String,
@@ -197,6 +213,9 @@ pub enum Step {
     PullInnerRefresh {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offer: Option<Offer>,
+        /// The destination's last verified seed, which its stage keeps beside the received one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_base_snapshot: Option<String>,
     },
     Finish {
         part: Part,
@@ -204,7 +223,11 @@ pub enum Step {
     },
 
     Verify,
-    CleanupSourceStage,
+    /// Removes the per-destination source stage of an older agent. The wire name is what older Hubs send for
+    /// that stage, so no order of theirs can name the shared one.
+    #[serde(rename = "cleanup_source_stage")]
+    CleanupLegacySourceStage,
+    CleanupSharedSourceStage,
     CleanupDestinationStage,
     Cleanup {
         staging: bool,
@@ -238,7 +261,7 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn separate_staging_is_opt_in_in_both_upgrade_directions() {
@@ -342,6 +365,96 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_source_stage_is_opt_in_and_never_named_by_an_older_peer() {
+        #[derive(Debug, Deserialize, Serialize, PartialEq)]
+        #[serde(tag = "step", rename_all = "snake_case")]
+        enum PreviousStep {
+            Probe {
+                inner_transfer: Option<InnerTransfer>,
+            },
+            StageInner {
+                expected: Identity,
+                inner_base_snapshot: Option<String>,
+            },
+            PullInnerRefresh {
+                offer: Option<Value>,
+            },
+            CleanupSourceStage,
+        }
+
+        // An older Hub's orders decode without the shared protocol and encode unchanged.
+        let expected = json!({"container":"c","inner":"i"});
+        for (old, shared, value) in [
+            (
+                json!({"step":"probe","inner_transfer":"zfs_refresh"}),
+                "inner_ancestors",
+                json!(true),
+            ),
+            (
+                json!({"step":"stage_inner","expected":expected,"inner_base_snapshot":null}),
+                "inner_ancestors",
+                json!(["seed-aaaaaaa", "seed-bbbbbbb"]),
+            ),
+            (
+                json!({"step":"pull_inner_refresh","offer":{"operation":"op","sealed":"ticket"}}),
+                "inner_base_snapshot",
+                json!("seed-aaaaaaa"),
+            ),
+        ] {
+            let decoded: Step = serde_json::from_value(old.clone()).unwrap();
+            assert!(!matches!(
+                decoded,
+                Step::StageInner {
+                    inner_ancestors: Some(_),
+                    ..
+                } | Step::Probe {
+                    inner_ancestors: true,
+                    ..
+                }
+            ));
+            assert_eq!(json!(decoded), old);
+            // An older agent reads the extended order as its own.
+            let mut extended = old.clone();
+            extended[shared] = value;
+            let decoded: Step = serde_json::from_value(extended.clone()).unwrap();
+            assert_eq!(json!(decoded), extended);
+            let previous: PreviousStep = serde_json::from_value(extended).unwrap();
+            assert_eq!(previous, serde_json::from_value(old).unwrap());
+        }
+
+        // An older Hub's cleanup means its per-destination stage. An older agent refuses the shared one.
+        let old = json!(PreviousStep::CleanupSourceStage);
+        assert!(matches!(
+            serde_json::from_value(old.clone()).unwrap(),
+            Step::CleanupLegacySourceStage
+        ));
+        assert_eq!(json!(Step::CleanupLegacySourceStage), old);
+        assert!(
+            serde_json::from_value::<PreviousStep>(json!(Step::CleanupSharedSourceStage)).is_err()
+        );
+
+        let mut offer = json!({"operation":"op","sealed":"ticket","stage_inner":true});
+        assert!(
+            !serde_json::from_value::<Offer>(offer.clone())
+                .unwrap()
+                .shared_stage
+        );
+        offer["shared_stage"] = json!(true);
+        assert_eq!(
+            json!(serde_json::from_value::<Offer>(offer.clone()).unwrap()),
+            offer
+        );
+        let probe = json!({"address":"192.168.42.11","inner_transfer":"zfs_refresh"});
+        let Probe::Extended {
+            inner_ancestors, ..
+        } = serde_json::from_value(probe).unwrap()
+        else {
+            panic!()
+        };
+        assert!(!inner_ancestors);
+    }
+
+    #[test]
     fn old_peers_ignore_requests_but_cannot_accept_a_refresh_or_stage_removal() {
         #[derive(Deserialize)]
         #[serde(tag = "step", rename_all = "snake_case")]
@@ -358,7 +471,8 @@ mod tests {
             decoded,
             Step::Probe {
                 root_transfer: None,
-                inner_transfer: None
+                inner_transfer: None,
+                inner_ancestors: false,
             }
         ));
         assert_eq!(json!(decoded), old);
@@ -376,9 +490,13 @@ mod tests {
             Step::PullRootRefresh {
                 offer: serde_json::from_value(json!(offer)).unwrap(),
             },
-            Step::CleanupSourceStage,
+            Step::CleanupLegacySourceStage,
+            Step::CleanupSharedSourceStage,
             Step::CleanupDestinationStage,
-            Step::PullInnerRefresh { offer: Some(offer) },
+            Step::PullInnerRefresh {
+                offer: Some(offer),
+                inner_base_snapshot: None,
+            },
         ] {
             assert!(serde_json::from_value::<OldStep>(json!(step)).is_err());
         }
