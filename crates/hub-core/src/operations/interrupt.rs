@@ -277,7 +277,7 @@ pub async fn release(op: &Operation) -> db::Result<()> {
             }
         }
         // A database restore ends the Operation without `finish_operation`.
-        schedules::RUN => sdb::finish_operation_run(op).await?,
+        schedules::RUN | kinds::PROVIDER_CHECK => sdb::finish_operation_run(op).await?,
         firewall::ALLOW | firewall::DENY | firewall::REMOVE => {
             if let Some(id) = int("rule_id") {
                 fdb::set_status(id, fdb::status::FAILED, Some(CODE), now).await?;

@@ -737,6 +737,10 @@ pub struct Hooks {
     /// The destination-specific `orbit-dns` pin a `dns` role install carries (`role.add`), or `None` when the Hub has
     /// no verified build: the node keeps its in-process private DNS.
     pub dns_pin: Option<DnsPin>,
+    /// Refuses a native Operation that a Project may not schedule.
+    pub check_scheduled_operation: Option<CheckScheduledOperation>,
+    /// Starts the native Operation of a queued Project schedule run.
+    pub start_scheduled_operation: Option<StartScheduledOperation>,
 }
 
 use futures::future::BoxFuture;
@@ -746,6 +750,17 @@ pub type RefreshClusterRoutes = for<'a> fn(
     &'a AppState,
     &'a std::collections::BTreeMap<i64, Vec<&'a str>>,
 ) -> BoxFuture<'a, Result<(), JobError>>;
+/// Takes the Operation kind and the Project's id.
+pub type CheckScheduledOperation = for<'a> fn(&'a str, i64) -> BoxFuture<'a, api::ApiResult<()>>;
+/// Takes the Operation kind, the Project's id and the run. Links the run to the Operation in the transaction that records
+/// it ([`db::schedules::link_operation_run`]). A refusal whose details name an `operation_id` means that Operation is
+/// still running, so the run is skipped.
+pub type StartScheduledOperation = for<'a> fn(
+    &'a AppState,
+    &'a str,
+    i64,
+    &'a db::schedules::ProjectScheduleRun,
+) -> BoxFuture<'a, api::ApiResult<db::Operation>>;
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
 pub type SyncClusterLan = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
 pub type DnsPin = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Option<serde_json::Value>>;

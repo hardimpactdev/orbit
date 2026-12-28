@@ -4339,6 +4339,7 @@ dependencies = [
  "orbit-proto",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "uuid",
 ]

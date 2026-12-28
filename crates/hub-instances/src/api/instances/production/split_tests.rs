@@ -490,7 +490,7 @@ async fn split_clone_creates_both_nodes_keeps_route_on_web_and_schedules_on_work
             target_kind: Default::default(),
             enabled: true,
             concurrency: Default::default(),
-            spec: sdb::ProjectScheduleSpec {
+            spec: sdb::ProjectScheduleSpec::Command {
                 calendar: "daily".into(),
                 command: "php artisan schedule:run".into(),
                 timeout_seconds: 60,

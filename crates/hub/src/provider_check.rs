@@ -1,15 +1,16 @@
 //! Looks for new models, provider CLIs and AI Router versions, and hands everything new to one update task, in the order
 //! of `docs/flows/provider/check.mmd`.
 //!
-//! The nightly window and `provider:check` start the same Operation. It is Hub code only: it holds no node, sends no order
-//! and uses no agent. What each check finds is compared with this build's Core YAML and with `provider_updates`, the items
-//! earlier checks already handed to a task. The task and the items it takes are recorded in one transaction.
+//! A Project schedule, such as the nightly one [`seed_nightly`] records, and `provider:check` start the same Operation.
+//! It is Hub code only: it holds no node, sends no order and uses no agent. What each check finds is compared with this
+//! build's Core YAML and with `provider_updates`, the items earlier checks already handed to a task. The task and the
+//! items it takes are recorded in one transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use axum::{body::Bytes, response::Response};
-use chrono::Utc;
+use chrono::{DateTime, NaiveTime, Utc};
 use futures::future::join_all;
 use laravel::container::Inject;
 use orbit_extension::{
@@ -19,11 +20,18 @@ use orbit_extension::{
 use orbit_provider_releases::{Feeds, Update, Vendor};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::{
     AppState,
     api::{self, Api, ApiError, ApiResult, accepted},
-    db,
+    db::{
+        self,
+        schedules::{
+            self as sdb, Concurrency, ProjectSchedule, ProjectScheduleRun, ProjectScheduleSpec,
+            RUN_INPUT, RunTrigger, TargetKind,
+        },
+    },
     operations::{self, JobError, JobResult, cancel, kinds},
 };
 
@@ -46,25 +54,147 @@ struct Request {
 
 async fn check(state: Inject<AppState>, body: Bytes) -> ApiResult<Response> {
     let request: Request = api::optional_json(&body)?;
-    Ok(accepted(start(&state, "manual", request.include).await?))
+    Ok(accepted(
+        start(&state, "manual", request.include, None).await?,
+    ))
 }
 
-/// The nightly start, through the same admission as a request. A fleet that does not develop Orbit has no Project for
-/// the task, so a refusal is no fault.
-pub(crate) async fn nightly(state: &AppState) {
-    if let Err(error) = start(state, "nightly", BTreeSet::new()).await {
-        tracing::info!(code = %error.code, "the nightly provider check did not start");
+/// Starts the check of a Project schedule's run, through the same admission as a request. The task goes to that Project.
+pub(crate) async fn start_scheduled(
+    state: &AppState,
+    project: i64,
+    run: &ProjectScheduleRun,
+) -> ApiResult<db::Operation> {
+    let trigger = match run.trigger {
+        RunTrigger::Scheduled => "scheduled",
+        RunTrigger::Manual => "manual",
+    };
+    start(state, trigger, BTreeSet::new(), Some((project, run))).await
+}
+
+/// Only a Project that reads Orbit's release repository through the GitHub App can hold the update task.
+pub(crate) async fn check_project(project: i64) -> ApiResult<()> {
+    if release_projects().await?.contains(&project) {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "provider.check_project_ineligible",
+        "This Project does not read Orbit's release repository through the GitHub App, so it cannot schedule provider.check.",
+    ))
+}
+
+async fn release_projects() -> ApiResult<Vec<i64>> {
+    let release = laravel::resolve::<crate::hub_release::Service>().await?;
+    Ok(db::projects::github_app_projects(&release.source.identity()).await?)
+}
+
+/// The name of the Project schedule that checks every night.
+pub(crate) const NIGHTLY: &str = "provider-nightly-check";
+
+/// Keeps the nightly Project schedule on Orbit's own Project, also when that Project is made or starts to read the
+/// release repository through the GitHub App while the Hub runs. It only records the Project schedule: the Hub's
+/// scheduler alone starts it.
+pub(crate) struct Nightly {
+    /// UTC.
+    time: NaiveTime,
+    /// The Project it was last recorded or found on. Asked again only for another one, so a destroyed Project schedule
+    /// does not come back while the Hub runs. With its creation time, because a new Project can get the id of a deleted
+    /// one.
+    project: Option<(i64, DateTime<Utc>)>,
+}
+
+impl Nightly {
+    pub(crate) fn new(time: NaiveTime) -> Self {
+        Self {
+            time,
+            project: None,
+        }
+    }
+
+    /// [`Self::reconcile`] for as long as the Hub runs, as often as the scheduler looks for what is due.
+    pub(crate) async fn run(mut self) {
+        loop {
+            if let Err(error) = self.reconcile().await {
+                tracing::error!(
+                    code = error.code,
+                    "could not schedule the nightly provider check"
+                );
+            }
+            tokio::time::sleep(orbit_hub_schedules::scheduler::TICK).await;
+        }
+    }
+
+    pub(crate) async fn reconcile(&mut self) -> ApiResult<()> {
+        let project = match release_projects().await?.first() {
+            Some(id) => db::projects::get_project_by_id(*id)
+                .await?
+                .map(|project| (project.id, project.created_at)),
+            None => None,
+        };
+        if project != self.project {
+            if project.is_some() {
+                seed_nightly(self.time).await?;
+            }
+            self.project = project;
+        }
+        Ok(())
     }
 }
 
-/// Admits one check at a time. The look for a running one and the new record are one transaction.
+/// Records the nightly Project schedule at `time` (UTC) on Orbit's own Project, unless a Project that can hold the task
+/// has one for this check already. An operator's changes stay, also a disabled one. Answers whether it recorded it.
+async fn seed_nightly(time: NaiveTime) -> ApiResult<bool> {
+    api::transaction(async || {
+        let projects = release_projects().await?;
+        let Some(project) = projects.first().copied() else {
+            return Ok(false);
+        };
+        let mut schedules = Vec::new();
+        for project in projects {
+            schedules.extend(sdb::list_project_schedules(project, None, 10_000).await?);
+        }
+        if schedules.iter().any(|schedule| {
+            matches!(&schedule.spec, ProjectScheduleSpec::Operation { operation, .. } if operation == KIND)
+        }) {
+            return Ok(false);
+        }
+        if schedules
+            .iter()
+            .any(|schedule| schedule.project_id == project && schedule.name == NIGHTLY)
+        {
+            tracing::warn!("another Project schedule is named {NIGHTLY}, so no nightly provider check is scheduled");
+            return Ok(false);
+        }
+        let now = Utc::now();
+        let mut nightly = ProjectSchedule {
+            id: Uuid::new_v4().to_string(),
+            project_id: project,
+            name: NIGHTLY.to_owned(),
+            environments: Vec::new(),
+            target_kind: TargetKind::Operation,
+            enabled: true,
+            concurrency: Concurrency::Forbid,
+            spec: ProjectScheduleSpec::Operation {
+                operation: KIND.to_owned(),
+                calendar: time.format("*-*-* %H:%M:00 UTC").to_string(),
+            },
+            runs: Default::default(),
+        };
+        nightly.runs.next_run_at = nightly.next_run(now);
+        sdb::save_project_schedule(&nightly, now).await?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Admits one check at a time, for a request or for the run of a Project schedule. The look for a running one, the new
+/// record and the run's link to it are one transaction.
 async fn start(
     state: &AppState,
     trigger: &str,
     include: BTreeSet<String>,
+    scheduled: Option<(i64, &ProjectScheduleRun)>,
 ) -> ApiResult<db::Operation> {
-    let release = laravel::resolve::<crate::hub_release::Service>().await?;
-    let repository = release.source.identity();
     let (op, project) = api::transaction(async || {
         let remembered = remembered().await?;
         if include.len() > INCLUDE_MAX || !include.iter().all(|id| remembered.contains_key(id)) {
@@ -76,16 +206,17 @@ async fn start(
             ));
         }
         tasks_enabled().await?;
-        let project = db::projects::github_app_projects(&repository)
-            .await?
-            .first()
-            .copied()
-            .ok_or_else(|| {
+        let project = if let Some((project, _)) = scheduled {
+            check_project(project).await?;
+            project
+        } else {
+            release_projects().await?.first().copied().ok_or_else(|| {
                 ApiError::conflict(
                     "provider.check_project_missing",
                     "No Project reads Orbit's release repository through the GitHub App, so there is nowhere to create the update task.",
                 )
-            })?;
+            })?
+        };
         if let Some(running) = running().await? {
             return Err(ApiError::conflict(
                 "provider.check_running",
@@ -93,12 +224,23 @@ async fn start(
             )
             .with_details(json!({"operation_id": running})));
         }
-        let input = json!({"trigger": trigger, "include": include});
+        let mut input = json!({"trigger": trigger, "include": include});
+        if let Some((_, run)) = scheduled {
+            input[RUN_INPUT] = json!(run.id);
+        }
         let op = operations::record(kinds::CONVERGE_MANY, KIND, input).await?;
+        if let Some((_, run)) = scheduled
+            && !sdb::link_operation_run(&run.id, &op).await?
+        {
+            return Err(laravel::Error::msg("the Project schedule run already started").into());
+        }
         Ok((op, project))
     })
     .await?;
-    operations::run(state, op.clone(), move |_| Box::pin(run(project, include)));
+    let id = op.id;
+    operations::run(state, op.clone(), move |_| {
+        Box::pin(run(id, project, include))
+    });
     Ok(op)
 }
 
@@ -283,11 +425,12 @@ enum Outcome {
     Unknown,
 }
 
-async fn run(project: i64, include: BTreeSet<String>) -> JobResult {
+async fn run(operation: Uuid, project: i64, include: BTreeSet<String>) -> JobResult {
     let findings = cancel::wait(async { Ok(find().await) }).await?;
-    let report = api::transaction(async move || settle(project, include, findings).await)
-        .await
-        .map_err(|error| JobError::coded(error.code, error.message))?;
+    let report =
+        api::transaction(async move || settle(operation, project, include, findings).await)
+            .await
+            .map_err(|error| JobError::coded(error.code, error.message))?;
     serde_json::to_value(report).map_err(|error| error.to_string().into())
 }
 
@@ -351,9 +494,15 @@ async fn models() -> Result<Vec<NewModel>, String> {
     }
 }
 
-/// Decides what the findings lead to, in the caller's transaction: the open task, the remembered items, the new task
-/// and the items it takes are read and written as one.
-async fn settle(project: i64, include: BTreeSet<String>, findings: Findings) -> ApiResult<Report> {
+/// Decides what the findings lead to, in the caller's transaction: the open task, the remembered items, the new task,
+/// the items it takes and its link on the Project schedule run are read and written as one, so a Hub that stops before the
+/// Operation ends loses none of them.
+async fn settle(
+    operation: Uuid,
+    project: i64,
+    include: BTreeSet<String>,
+    findings: Findings,
+) -> ApiResult<Report> {
     let Findings { mut items, unknown } = findings;
     let mut handed = remembered().await?;
     let tasks: BTreeSet<i64> = handed.values().map(|item| item.task_id).collect();
@@ -398,6 +547,7 @@ async fn settle(project: i64, include: BTreeSet<String>, findings: Findings) -> 
     // Tasks can be switched off while the feeds answer.
     tasks_enabled().await?;
     let task = groups.create_ready(project, draft(&report.new)).await?;
+    sdb::link_run_task(operation, task).await?;
     let now = db::ts(Utc::now());
     for item in &report.new {
         db::sql(

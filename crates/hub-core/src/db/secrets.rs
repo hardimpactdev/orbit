@@ -583,7 +583,7 @@ mod tests {
             crate::db::instances::save_setup_steps(p, &[setup])
                 .await
                 .unwrap();
-            let spec = sdb::ProjectScheduleSpec {
+            let spec = sdb::ProjectScheduleSpec::Command {
                 command: "z".into(),
                 calendar: "daily".into(),
                 timeout_seconds: 1,

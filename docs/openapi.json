@@ -2114,7 +2114,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `provider.check` Operation on node `*`. It compares the vendors' newest Claude Code, Codex, Antigravity, Grok, Claude Agent SDK and AI Router releases, and the models the AI Router offers, with what this Hub's build approves. Everything new goes into one task, which starts at once. The Operation's `result` holds `outcome` (`task_created`, `task_open`, `nothing_new` or `unknown`), `new`, `remembered`, `unknown` and `task_id`. It contacts no machine. The Hub also starts it nightly at `ORBIT_NODE_MAINTENANCE_UTC`.",
+        "description": "Starts a `provider.check` Operation on node `*`. It compares the vendors' newest Claude Code, Codex, Antigravity, Grok, Claude Agent SDK and AI Router releases, and the models the AI Router offers, with what this Hub's build approves. Everything new goes into one task, which starts at once. The Operation's `result` holds `outcome` (`task_created`, `task_open`, `nothing_new` or `unknown`), `new`, `remembered`, `unknown` and `task_id`. It contacts no machine. The Project schedule `provider-nightly-check` on Orbit's own Project starts it every night.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -15495,7 +15495,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Creates a Project schedule template. While it is enabled, each new Instance in a matching environment receives its own Schedule with the timer disabled. MCP results omit `spec.command`.",
+        "description": "Creates a Project schedule. While a `command` is enabled, each new Instance in a matching environment receives its own Schedule with the timer disabled. The Hub starts an enabled `operation` itself, at the times its calendar names. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -15510,7 +15510,6 @@
                 "additionalProperties": false,
                 "required": [
                   "name",
-                  "environments",
                   "spec"
                 ],
                 "properties": {
@@ -15536,7 +15535,8 @@
                     },
                     "example": [
                       "development"
-                    ]
+                    ],
+                    "description": "Required for a `command`. Leave it out for an `operation`, which runs in no Instance."
                   },
                   "target_kind": {
                     "type": "string",
@@ -15546,13 +15546,13 @@
                       "task",
                       "workflow"
                     ],
-                    "description": "What the Project schedule starts. Only `command` is accepted; the reserved values answer `422`.",
+                    "description": "What the Project schedule starts. `command` and `operation` are accepted; the reserved values answer `422`.",
                     "example": "command",
                     "default": "command"
                   },
                   "enabled": {
                     "type": "boolean",
-                    "description": "Whether new Instances and production releases receive the Schedule.",
+                    "description": "For a `command`, whether new Instances and production releases receive the Schedule. For an `operation`, whether the Hub starts it by its calendar.",
                     "default": true
                   },
                   "concurrency": {
@@ -15561,7 +15561,7 @@
                       "forbid",
                       "allow"
                     ],
-                    "description": "Whether `project:schedule:run` may start a run on an Instance whose earlier manual run is still open. Timers never overlap the runs of a `command`.",
+                    "description": "With `forbid`, a run is `skipped` while an earlier one is open: for a `command`, a manual run on the same Instance (its timers never overlap runs); for an `operation`, any run. `provider.check` runs one at a time also with `allow`.",
                     "example": "forbid",
                     "default": "forbid"
                   },
@@ -15599,7 +15599,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Project schedule on this Project already uses this name (`project_schedule.name_taken`).",
+            "description": "Another Project schedule on this Project already uses this name (`project_schedule.name_taken`), or the Project may not schedule `provider.check`, because it does not read Orbit's release repository through the GitHub App (`provider.check_project_ineligible`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -15663,7 +15663,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Replaces a Project schedule's name, environments, and spec. An omitted `target_kind`, `enabled` or `concurrency` keeps its stored value. Existing Instance Schedules keep their values and timers. MCP results omit `spec.command`.",
+        "description": "Replaces a Project schedule's name, environments, and spec. An omitted `target_kind`, `enabled` or `concurrency` keeps its stored value. Existing Instance Schedules keep their values and timers. For an `operation`, another calendar or `enabled` sets `next_run_at` again. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -15681,7 +15681,6 @@
                 "additionalProperties": false,
                 "required": [
                   "name",
-                  "environments",
                   "spec"
                 ],
                 "properties": {
@@ -15707,7 +15706,8 @@
                     },
                     "example": [
                       "development"
-                    ]
+                    ],
+                    "description": "Required for a `command`. Leave it out for an `operation`, which runs in no Instance."
                   },
                   "target_kind": {
                     "type": "string",
@@ -15717,12 +15717,12 @@
                       "task",
                       "workflow"
                     ],
-                    "description": "What the Project schedule starts. Only `command` is accepted; the reserved values answer `422`. It cannot change. Omit it to keep it.",
+                    "description": "What the Project schedule starts. `command` and `operation` are accepted; the reserved values answer `422`. It cannot change. Omit it to keep it.",
                     "example": "command"
                   },
                   "enabled": {
                     "type": "boolean",
-                    "description": "Whether new Instances and production releases receive the Schedule. It sets no timer: use `project:schedule:enable` or `project:schedule:disable` for that. Omit it to keep the stored value."
+                    "description": "For a `command`, whether new Instances and production releases receive the Schedule. For an `operation`, whether the Hub starts it by its calendar. It sets no timer: use `project:schedule:enable` or `project:schedule:disable` for that. Omit it to keep the stored value."
                   },
                   "concurrency": {
                     "type": "string",
@@ -15730,7 +15730,7 @@
                       "forbid",
                       "allow"
                     ],
-                    "description": "Whether a run may start while an earlier one goes on. A `command` runs from systemd timers, which never overlap its runs. Omit it to keep the stored value.",
+                    "description": "With `forbid`, a run is `skipped` while an earlier one is open: for a `command`, a manual run on the same Instance (its timers never overlap runs); for an `operation`, any run. `provider.check` runs one at a time also with `allow`. Omit it to keep the stored value.",
                     "example": "forbid"
                   },
                   "spec": {
@@ -15767,7 +15767,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Project schedule on this Project already uses the new name (`project_schedule.name_taken`).",
+            "description": "Another Project schedule on this Project already uses the new name (`project_schedule.name_taken`), or the Project may not schedule `provider.check`, because it does not read Orbit's release repository through the GitHub App (`provider.check_project_ineligible`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -15831,7 +15831,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Records the Project schedule as enabled and starts a `schedule.enable` Operation for each `active` Schedule recorded from it. New Instances and production releases receive it again. An Instance that is asleep, busy, without a live release, or in an environment it does not name is skipped. Repeat the request to reach a skipped timer. MCP results omit `spec.command`.",
+        "description": "Records the Project schedule as enabled and starts a `schedule.enable` Operation for each `active` Schedule recorded from it. New Instances and production releases receive it again. An Instance that is asleep, busy, without a live release, or in an environment it does not name is skipped. Repeat the request to reach a skipped timer. An `operation` has no timers: the Hub starts it at its next calendar time. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -15875,7 +15875,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Records the Project schedule as disabled and starts a `schedule.disable` Operation for each `active` Schedule recorded from it. New Instances and production releases no longer receive it. An Instance that is asleep or busy is skipped. Repeat the request to reach a skipped timer. MCP results omit `spec.command`.",
+        "description": "Records the Project schedule as disabled and starts a `schedule.disable` Operation for each `active` Schedule recorded from it. New Instances and production releases no longer receive it. An Instance that is asleep or busy is skipped. Repeat the request to reach a skipped timer. An `operation` has no timers: the Hub starts it no more. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -15919,7 +15919,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Starts one `schedule.run` Operation on each Instance with a Schedule recorded from the Project schedule, and records a `manual` run for each. It does not wait for the Operations and works while the Project schedule is disabled. An Instance that cannot run it now is named in `unavailable` and gets no run. With `concurrency` `forbid`, an Instance whose earlier manual run is still `queued` or `running` gets a `skipped` run. Send the same `idempotency_key` again to read the runs it recorded and to reach the Instances it did not.",
+        "description": "Starts one `schedule.run` Operation on each Instance with a Schedule recorded from the Project schedule, and records a `manual` run for each. It does not wait for the Operations and works while the Project schedule is disabled. An Instance that cannot run it now is named in `unavailable` and gets no run. With `concurrency` `forbid`, an Instance whose earlier manual run is still `queued` or `running` gets a `skipped` run. Send the same `idempotency_key` again to read the runs it recorded and to reach the Instances it did not. An `operation` gets one run, which starts its Operation, or is `skipped` while that Operation already runs. A refused request records nothing.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -15941,7 +15941,7 @@
                     "minLength": 1,
                     "maxLength": 128,
                     "pattern": "^[A-Za-z0-9._:-]+$",
-                    "description": "Records at most one run per Instance for this key.",
+                    "description": "Records at most one run per Instance, or one run of an `operation`, for this key.",
                     "example": "nightly-2026-12-27"
                   }
                 }
@@ -15975,7 +15975,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "No Instance can run it now: none has a Schedule recorded from it, or each is asleep, busy, not `active`, on an offline node or without a live release (`schedule.target_unavailable`).",
+            "description": "No Instance can run it now: none has a Schedule recorded from it, or each is asleep, busy, not `active`, on an offline node or without a live release (`schedule.target_unavailable`). For `provider.check`: Tasks is off (`extension.disabled`), or the Project does not read Orbit's release repository through the GitHub App (`provider.check_project_ineligible`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -15997,7 +15997,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Lists the runs of a Project schedule, newest first: `manual` runs that `project:schedule:run` recorded and `scheduled` runs that the timers of its Schedules started.",
+        "description": "Lists the runs of a Project schedule, newest first: `manual` runs that `project:schedule:run` recorded, and `scheduled` runs that the timers of its Schedules or, for an `operation`, the Hub started.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -37853,7 +37853,7 @@
           }
         }
       },
-      "ProjectScheduleListSpec": {
+      "ProjectScheduleCommandListSpec": {
         "type": "object",
         "required": [
           "calendar",
@@ -37874,9 +37874,21 @@
             "description": "Execution timeout in seconds.",
             "example": 60
           }
-        }
+        },
+        "additionalProperties": false
       },
-      "ProjectScheduleSpec": {
+      "ProjectScheduleListSpec": {
+        "description": "What it starts, by `target_kind`, without the `command`.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ProjectScheduleCommandListSpec"
+          },
+          {
+            "$ref": "#/components/schemas/ProjectScheduleOperationSpec"
+          }
+        ]
+      },
+      "ProjectScheduleCommandSpec": {
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -37907,6 +37919,42 @@
             "example": 60
           }
         }
+      },
+      "ProjectScheduleOperationSpec": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "calendar"
+        ],
+        "properties": {
+          "operation": {
+            "type": "string",
+            "enum": [
+              "provider.check"
+            ],
+            "description": "The native Orbit Operation the Hub starts. The Project must read Orbit's release repository through the GitHub App.",
+            "example": "provider.check"
+          },
+          "calendar": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Evaluated by the Hub, in UTC: `minutely`, `hourly`, `daily`, `weekly`, or `[weekdays] [*-*-*] HH:MM[:SS] [UTC]`, where HH and MM may be `*`.",
+            "example": "*-*-* 03:00:00 UTC"
+          }
+        }
+      },
+      "ProjectScheduleSpec": {
+        "description": "What it starts, by `target_kind`: a shell command, or a native Orbit Operation.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ProjectScheduleCommandSpec"
+          },
+          {
+            "$ref": "#/components/schemas/ProjectScheduleOperationSpec"
+          }
+        ]
       },
       "ProjectScheduleListItem": {
         "type": "object",
@@ -37943,7 +37991,7 @@
           },
           "environments": {
             "type": "array",
-            "minItems": 1,
+            "minItems": 0,
             "maxItems": 2,
             "uniqueItems": true,
             "items": {
@@ -37955,7 +38003,8 @@
             },
             "example": [
               "development"
-            ]
+            ],
+            "description": "The environments whose Instances receive a `command`. Empty for an `operation`."
           },
           "target_kind": {
             "type": "string",
@@ -37965,12 +38014,12 @@
               "task",
               "workflow"
             ],
-            "description": "What the Project schedule starts: a shell `command` in each matching Instance. `operation`, `task` and `workflow` are reserved.",
+            "description": "What the Project schedule starts: a shell `command` in each matching Instance, or a native Orbit `operation` that the Hub starts itself. `task` and `workflow` are reserved.",
             "example": "command"
           },
           "enabled": {
             "type": "boolean",
-            "description": "Whether new Instances and production releases receive the Schedule."
+            "description": "For a `command`, whether new Instances and production releases receive the Schedule. For an `operation`, whether the Hub starts it by its calendar."
           },
           "concurrency": {
             "type": "string",
@@ -37978,7 +38027,7 @@
               "forbid",
               "allow"
             ],
-            "description": "Whether `project:schedule:run` may start a run on an Instance whose earlier manual run is still open. Timers never overlap the runs of a `command`.",
+            "description": "With `forbid`, a run is `skipped` while an earlier one is open: for a `command`, a manual run on the same Instance (its timers never overlap runs); for an `operation`, any run. `provider.check` runs one at a time also with `allow`.",
             "example": "forbid"
           },
           "next_run_at": {
@@ -37987,7 +38036,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the Hub starts it next. `null` for a `command`, which systemd timers run."
+            "description": "When the Hub starts an `operation` next. `null` while it is disabled, and for a `command`, which systemd timers run."
           },
           "last_run_at": {
             "type": [
@@ -38044,7 +38093,7 @@
           },
           "environments": {
             "type": "array",
-            "minItems": 1,
+            "minItems": 0,
             "maxItems": 2,
             "uniqueItems": true,
             "items": {
@@ -38056,7 +38105,8 @@
             },
             "example": [
               "development"
-            ]
+            ],
+            "description": "The environments whose Instances receive a `command`. Empty for an `operation`."
           },
           "target_kind": {
             "type": "string",
@@ -38066,12 +38116,12 @@
               "task",
               "workflow"
             ],
-            "description": "What the Project schedule starts: a shell `command` in each matching Instance. `operation`, `task` and `workflow` are reserved.",
+            "description": "What the Project schedule starts: a shell `command` in each matching Instance, or a native Orbit `operation` that the Hub starts itself. `task` and `workflow` are reserved.",
             "example": "command"
           },
           "enabled": {
             "type": "boolean",
-            "description": "Whether new Instances and production releases receive the Schedule."
+            "description": "For a `command`, whether new Instances and production releases receive the Schedule. For an `operation`, whether the Hub starts it by its calendar."
           },
           "concurrency": {
             "type": "string",
@@ -38079,7 +38129,7 @@
               "forbid",
               "allow"
             ],
-            "description": "Whether `project:schedule:run` may start a run on an Instance whose earlier manual run is still open. Timers never overlap the runs of a `command`.",
+            "description": "With `forbid`, a run is `skipped` while an earlier one is open: for a `command`, a manual run on the same Instance (its timers never overlap runs); for an `operation`, any run. `provider.check` runs one at a time also with `allow`.",
             "example": "forbid"
           },
           "next_run_at": {
@@ -38088,7 +38138,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the Hub starts it next. `null` for a `command`, which systemd timers run."
+            "description": "When the Hub starts an `operation` next. `null` while it is disabled, and for a `command`, which systemd timers run."
           },
           "last_run_at": {
             "type": [
@@ -38209,7 +38259,7 @@
               "scheduled",
               "manual"
             ],
-            "description": "`manual` for a run that `project:schedule:run` recorded, `scheduled` for a run that a Schedule's timer started and its node reported."
+            "description": "`manual` for a run that `project:schedule:run` recorded, `scheduled` for a run that a Schedule's timer started and its node reported, or that the Hub started by the calendar of an `operation`."
           },
           "scheduled_for": {
             "type": [
@@ -38236,7 +38286,7 @@
               "cancelled",
               "skipped"
             ],
-            "description": "A `manual` run has the status of its `schedule.run` Operation, which ends when the node has started the command. How that command ended is the Schedule's `last_run_status`. A `scheduled` run is `succeeded` or `failed`, as the command ended. `skipped` runs started nothing.",
+            "description": "A run with an Operation has the status of that Operation. For a `command`, a `manual` run ends when the node has started the command, and how that command ended is the Schedule's `last_run_status`; a `scheduled` run is `succeeded` or `failed`, as the command ended. `skipped` runs started nothing.",
             "example": "succeeded"
           },
           "summary": {
@@ -38260,7 +38310,7 @@
               "string",
               "null"
             ],
-            "description": "The error code of the Operation, or `schedule.run_active` for a `skipped` run."
+            "description": "The error code of the Operation or of the refusal to start it, `schedule.run_active` or `provider.check_running` for a `skipped` run, or `schedule.interrupted` when a Hub restart ended it."
           },
           "schedule_id": {
             "type": [
@@ -38268,7 +38318,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "The Instance's Schedule that ran."
+            "description": "The Instance's Schedule that ran. `null` for an `operation`."
           },
           "operation_id": {
             "type": [
@@ -38276,14 +38326,14 @@
               "null"
             ],
             "format": "uuid",
-            "description": "The `schedule.run` Operation. A `skipped` run names the one of the run that is still open. `null` for a run a node reported."
+            "description": "The Operation of the run: `schedule.run`, or the one an `operation` started. A `skipped` run names the one that still runs, once it has one. `null` for a run a node reported."
           },
           "task_id": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "Reserved for `task` targets."
+            "description": "The task that the Operation created, or `null`."
           },
           "workflow_run_id": {
             "type": [
@@ -38295,7 +38345,7 @@
           "created_at": {
             "type": "string",
             "format": "date-time",
-            "description": "When a `manual` run was requested, or when a `scheduled` run started. The history is ordered by it."
+            "description": "When a `manual` run was requested, when the timer started a `command`, or when the Hub claimed the run of an `operation`. The history is ordered by it."
           },
           "started_at": {
             "type": [
@@ -38303,7 +38353,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the timer started the command, or when the Operation of a `manual` run started. `null` for a run that has not started."
+            "description": "When the timer started the command, or when the Operation started. `null` for a run that has not started."
           },
           "finished_at": {
             "type": [
@@ -38311,7 +38361,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "When the command of a `scheduled` run ended, or when the Operation of a `manual` run ended."
+            "description": "When the command of a timer's run ended, or when the run's Operation ended."
           }
         }
       },
@@ -38352,7 +38402,7 @@
           "runs": {
             "type": "array",
             "minItems": 1,
-            "description": "One run per Instance it reached.",
+            "description": "One run per Instance it reached, or the one run of an `operation`.",
             "items": {
               "$ref": "#/components/schemas/ProjectScheduleRun"
             }

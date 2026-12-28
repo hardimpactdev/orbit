@@ -510,6 +510,13 @@ pub fn serve(
                     crate::extensions::reconcile_runtime(extension.slug()).await;
                 }
                 crate::extensions::schedule::start()?;
+                // Only after resume ended the interrupted Operations, and with the extensions ready: a recovered run may
+                // start its Operation again.
+                if let Some(time) = crate::node_maintenance::window() {
+                    laravel::task::spawn(crate::provider_check::Nightly::new(time).run());
+                }
+                orbit_hub_schedules::scheduler::recover(&state).await?;
+                laravel::task::spawn(orbit_hub_schedules::scheduler::run((*state).clone()));
                 recovered
                     .start()
                     .await
@@ -531,6 +538,10 @@ pub fn serve(
             crate::hub_release::candidate::start(provisional, Box::pin(start)).await
         });
     with_mcp(builder)
+}
+
+fn not_schedulable() -> api::ApiError {
+    api::ApiError::validation("spec", "Orbit does not schedule this Operation")
 }
 
 fn with_access_hooks(mut state: AppState) -> AppState {
@@ -574,6 +585,26 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         rebind_bridge: Some(|state, node| Box::pin(operations::rebind_bridge(state, node))),
         converge_runtimes: Some(operations::converge::converge_runtimes),
         dns_pin: Some(|state, node| Box::pin(operations::converge::dns_pin_params(state, node))),
+        check_scheduled_operation: Some(|kind, project| {
+            Box::pin(async move {
+                match kind {
+                    crate::provider_check::KIND => {
+                        crate::provider_check::check_project(project).await
+                    }
+                    _ => Err(not_schedulable()),
+                }
+            })
+        }),
+        start_scheduled_operation: Some(|state, kind, project, run| {
+            Box::pin(async move {
+                match kind {
+                    crate::provider_check::KIND => {
+                        crate::provider_check::start_scheduled(state, project, run).await
+                    }
+                    _ => Err(not_schedulable()),
+                }
+            })
+        }),
         publish_mailpit: Some(|state, node| {
             Box::pin(async move {
                 crate::api::routes::mailpit::Desired::new(state, node)?

@@ -91,7 +91,9 @@ If the Hub stops while a maintenance Operation is running, startup recovery clos
 
 ## Provider check
 
-The Hub looks for new models, provider CLIs and AI Router versions every night, so nobody has to watch the vendors. The check runs at `ORBIT_NODE_MAINTENANCE_UTC`, the window of Track B, as one `provider.check` Operation on node `*`. Start it yourself with [`provider:check`](/api/provider/check).
+The Hub looks for new models, provider CLIs and AI Router versions every night, so nobody has to watch the vendors. The [Project schedule](/concepts/schedules#operations-the-hub-starts-itself) `provider-nightly-check` on Orbit's own Project starts it as one `provider.check` Operation on node `*`. Start it yourself with [`provider:check`](/api/provider/check).
+
+If there is no Project schedule for `provider.check`, the Hub records this one at the time in `ORBIT_NODE_MAINTENANCE_UTC`. It does so when it starts, and within 15 seconds after you create that Project or switch it to the GitHub App. After that the Project schedule alone decides: change its time with [`project:schedule:update`](/api/project-schedule/update), and stop it with [`project:schedule:disable`](/api/project-schedule/disable). A later change of the variable does not move it, and a destroyed one comes back when the Hub starts again.
 
 - **Something new:** the Hub creates one task in Orbit's own Project and starts it. The task lists everything the check found in its objective and follows the `audit-ai-cli-providers` skill in the repository. After its pull request merges, the [provider rollout](#provider-rollout) brings the approved versions to the fleet.
 - **Nothing new:** the Operation ends and creates nothing.
@@ -99,7 +101,7 @@ The Hub looks for new models, provider CLIs and AI Router versions every night, 
 
 Only one update task is open at a time. What a vendor releases meanwhile waits for the next check after that task ends. The Hub remembers each item it gave to a task and never gives it to another one, unless you [ask for it](/api/provider/check#include-an-item-again).
 
-The check holds no node, sends no order and downloads no release. It starts only when Tasks is on and a Project reads Orbit's release repository through the GitHub App. Otherwise the nightly window skips it.
+The check holds no node, sends no order and downloads no release. It starts only when Tasks is on and a Project reads Orbit's release repository through the GitHub App. Otherwise the nightly run is `failed` with the reason.
 
 Set `ORBIT_PROVIDER_FEEDS_URL` only in a test fleet. The Hub then reads every vendor feed from that server, at `<URL>/<vendor host>/<path>`.
 
