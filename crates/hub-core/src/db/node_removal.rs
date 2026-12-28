@@ -28,13 +28,13 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
     let owns = async |query: &'static str| -> Result<bool> {
         Ok(sql(query)?.bind(node).scalar::<i64>().await?.unwrap_or(0) > 0)
     };
-    if owns("SELECT EXISTS (SELECT 1 FROM instances WHERE node = ?1 OR worker_node = ?1)").await? {
+    if owns("SELECT EXISTS (SELECT 1 FROM instances WHERE node = (SELECT id FROM nodes WHERE name = ?1) OR worker_node = (SELECT id FROM nodes WHERE name = ?1))").await? {
         return Ok(Some(refusal(
             "node.has_instances",
             "The Node still owns Instances.",
         )));
     }
-    if owns("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = ?1)").await? {
+    if owns("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1))").await? {
         return Ok(Some(refusal(
             "node.has_database_servers",
             "Remove the Node Database servers first.",
@@ -44,8 +44,8 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
     // ever checked in (`Node::has_checked_in`). A failed enrollment on a node that never checked in
     // can still be cleaned up with `offline` and `force`.
     let holds_the_hub_role = sql("SELECT EXISTS (
-             SELECT 1 FROM node_roles r JOIN nodes n ON n.name = r.node
-             WHERE r.node = ?1 AND r.role IN (?2, ?3)
+             SELECT 1 FROM node_roles r JOIN nodes n ON n.id = r.node
+             WHERE r.node = (SELECT id FROM nodes WHERE name = ?1) AND r.role IN (?2, ?3)
                AND (
                  r.status = 'active'
                  OR n.seal_key IS NOT NULL
@@ -65,8 +65,8 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
     }
     if owns(
         "SELECT EXISTS (
-             SELECT 1 FROM node_roles r JOIN nodes n ON n.name = r.node
-             WHERE r.node = ?1 AND r.role IN ('vpn', 'dns')
+             SELECT 1 FROM node_roles r JOIN nodes n ON n.id = r.node
+             WHERE r.node = (SELECT id FROM nodes WHERE name = ?1) AND r.role IN ('vpn', 'dns')
                AND (
                  r.status = 'active'
                  OR n.seal_key IS NOT NULL
@@ -81,31 +81,31 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
             "The vpn Node cannot be removed.",
         )));
     }
-    if owns("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND mailpit = 0)").await? {
+    if owns("SELECT EXISTS (SELECT 1 FROM routes WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND mailpit = 0)").await? {
         return Ok(Some(refusal(
             "node.has_routes",
             "The Node is still referenced by Routes.",
         )));
     }
-    if owns("SELECT EXISTS (SELECT 1 FROM firewall_rules WHERE node = ?1)").await? {
+    if owns("SELECT EXISTS (SELECT 1 FROM firewall_rules WHERE node = (SELECT id FROM nodes WHERE name = ?1))").await? {
         return Ok(Some(refusal(
             "node.has_firewall_rules",
             "The Node still owns firewall rules.",
         )));
     }
-    if owns("SELECT EXISTS (SELECT 1 FROM schedules WHERE node = ?1)").await? {
+    if owns("SELECT EXISTS (SELECT 1 FROM schedules WHERE node = (SELECT id FROM nodes WHERE name = ?1))").await? {
         return Ok(Some(refusal(
             "node.has_schedules",
             "Remove the Node's Schedules first.",
         )));
     }
-    if owns("SELECT EXISTS (SELECT 1 FROM instance_node_service_targets WHERE node = ?1)").await? {
+    if owns("SELECT EXISTS (SELECT 1 FROM instance_node_service_targets WHERE node = (SELECT id FROM nodes WHERE name = ?1))").await? {
         return Ok(Some(refusal(
             "node.has_attached_services",
             "Detach the Node's services from their Instances first.",
         )));
     }
-    if !offline && owns("SELECT EXISTS (SELECT 1 FROM processes WHERE node = ?1)").await? {
+    if !offline && owns("SELECT EXISTS (SELECT 1 FROM processes WHERE node = (SELECT id FROM nodes WHERE name = ?1))").await? {
         return Ok(Some(refusal(
             "node.has_processes",
             "The Node still owns Processes.",
@@ -130,7 +130,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
         _ => None,
     };
     if let Some(kind) = kind
-        && sql("SELECT EXISTS (SELECT 1 FROM instances WHERE (node = ?1 OR worker_node = ?1) AND kind = ?2)")?
+        && sql("SELECT EXISTS (SELECT 1 FROM instances WHERE (node = (SELECT id FROM nodes WHERE name = ?1) OR worker_node = (SELECT id FROM nodes WHERE name = ?1)) AND kind = ?2)")?
             .bind(node)
             .bind(kind)
             .scalar::<i64>()
@@ -144,7 +144,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
         )));
     }
     if role == "database"
-        && sql("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = ?1)")?
+        && sql("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1))")?
             .bind(node)
             .scalar::<i64>()
             .await?
@@ -166,7 +166,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
             })
         };
         let others = stays(&CADDY_ROLES);
-        let routes = sql("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND mailpit = 0)")?
+        let routes = sql("SELECT EXISTS (SELECT 1 FROM routes WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND mailpit = 0)")?
             .bind(node)
             .scalar::<i64>()
             .await?
@@ -200,7 +200,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
         if PUBLIC_ROLES.contains(&role)
             && !stays(&PUBLIC_ROLES)
             && sql(
-                "SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND publication = 'public')",
+                "SELECT EXISTS (SELECT 1 FROM routes WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND publication = 'public')",
             )?
             .bind(node)
             .scalar::<i64>()
@@ -218,7 +218,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
         && sql("SELECT EXISTS (
                 SELECT 1 FROM routes r
                 JOIN route_edge_caches ec ON ec.route_id = r.id
-                WHERE r.node = ?1
+                WHERE r.node = (SELECT id FROM nodes WHERE name = ?1)
             )")?
         .bind(node)
         .scalar::<i64>()
@@ -242,7 +242,7 @@ pub async fn claim(node: &str, offline: bool, now: DateTime<Utc>) -> Result<Opti
         if let Some(refused) = refusal_for(node, offline).await? {
             return Ok(Some(refused));
         }
-        sql("INSERT INTO node_removals (node, created_at) VALUES (?1, ?2) ON CONFLICT (node) DO NOTHING")?
+        sql("INSERT INTO node_removals (node, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2) ON CONFLICT (node) DO NOTHING")?
             .bind(node)
             .bind(ts(now))
             .statement()
@@ -255,7 +255,7 @@ pub async fn claim(node: &str, offline: bool, now: DateTime<Utc>) -> Result<Opti
 
 /// Frees `node` from its removal claim, when the removal fails before the node is deleted.
 pub async fn release(node: &str) -> Result<()> {
-    sql("DELETE FROM node_removals WHERE node = ?1")?
+    sql("DELETE FROM node_removals WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .statement()
         .await?;
@@ -265,7 +265,7 @@ pub async fn release(node: &str) -> Result<()> {
 /// Whether `node` is claimed by a removal.
 pub async fn claimed(node: &str) -> Result<bool> {
     Ok(
-        sql("SELECT EXISTS (SELECT 1 FROM node_removals WHERE node = ?1)")?
+        sql("SELECT EXISTS (SELECT 1 FROM node_removals WHERE node = (SELECT id FROM nodes WHERE name = ?1))")?
             .bind(node)
             .scalar::<i64>()
             .await?
@@ -280,7 +280,7 @@ pub async fn delete(node: &str, offline: bool) -> Result<bool> {
     crate::db::transaction(async |_| {
         if offline {
             let gone = sql(concat!(
-                "DELETE FROM processes WHERE node = ?1",
+                "DELETE FROM processes WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
                 realtime::process_deleted_returning!()
             ))?
             .bind(node)
@@ -313,7 +313,7 @@ mod tests {
     }
 
     const RULE: &str = "INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
-         VALUES ('n', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')";
+         VALUES ((SELECT id FROM nodes WHERE name = 'n'), 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')";
 
     /// The schema refuses a node's delete while it owns a record, so nothing goes by cascade.
     #[laravel::test(app = crate::testing::testing)]
@@ -345,10 +345,11 @@ mod tests {
         let refused = exec(RULE).await;
         assert!(refused.unwrap_err().to_string().contains("node.removing"));
         exec("INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
-              VALUES ('m', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
+              VALUES ((SELECT id FROM nodes WHERE name = 'm'), 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
             .await
             .unwrap();
-        let moved = exec("UPDATE firewall_rules SET node = 'n'").await;
+        let moved =
+            exec("UPDATE firewall_rules SET node = (SELECT id FROM nodes WHERE name = 'n')").await;
         assert!(moved.unwrap_err().to_string().contains("node.removing"));
         // A second claim, as a resumed removal makes, holds on.
         assert_eq!(claim("n", false, Utc::now()).await.unwrap(), None);
@@ -430,11 +431,14 @@ mod tests {
         );
 
         // Orphaned reservation for a non-existent node is swept on startup recovery.
-        assert!(
-            crate::db::conn::hold_port(inst.id, "vanished", 3802, now)
-                .await
-                .unwrap()
-        );
+        sql("INSERT INTO conn_port_reservations (node, port, instance_id, created_at) VALUES (?1, 3802, ?2, ?3)")
+            .unwrap()
+            .bind(crate::node_id::NodeId::new().to_string())
+            .bind(inst.id)
+            .bind(ts(now))
+            .statement()
+            .await
+            .unwrap();
         crate::db::conn::release_orphaned_node_ports()
             .await
             .unwrap();

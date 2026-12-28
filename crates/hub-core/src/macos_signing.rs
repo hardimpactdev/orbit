@@ -5394,10 +5394,21 @@ async fn load_retained_bounded(
     transfer_timeout: Duration,
 ) -> Result<(Vec<u8>, RetainedArtifactPaths), SignError> {
     let root_owned = root.to_path_buf();
+    let former_scope = match expected_binding.caller_scope.parse() {
+        Ok(node) => db::node_ids::former_scope(node)
+            .await
+            .map_err(|err| SignError::Internal(format!("read the caller's node: {err}")))?,
+        Err(_) => None,
+    };
     match tokio::time::timeout(
         transfer_timeout,
         tokio::task::spawn_blocking(move || {
-            retention::load_and_verify_retained(&root_owned, &expected_binding, format)
+            retention::load_and_verify_retained(
+                &root_owned,
+                &expected_binding,
+                format,
+                former_scope.as_deref(),
+            )
         }),
     )
     .await

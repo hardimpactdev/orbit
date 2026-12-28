@@ -76,7 +76,7 @@ macro_rules! select {
         concat!(
             "SELECT id, instance_id, project_schedule_id, name, calendar, command, timeout_seconds, ",
             "desired_timer_state, status, failed_step, error_code, created_at, updated_at, ",
-            "last_run_at, last_run_status, last_run_exit_code, timer_state, node, working_directory, user FROM schedules ",
+            "last_run_at, last_run_status, last_run_exit_code, timer_state, (SELECT name FROM nodes WHERE id = node), working_directory, user FROM schedules ",
             $rest
         )
     };
@@ -132,14 +132,16 @@ pub async fn by_name(instance_id: i64, name: &str) -> Result<Option<Schedule>> {
 
 /// Looks up the name within the Node's own schedules.
 pub async fn by_node_name(node: &str, name: &str) -> Result<Option<Schedule>> {
-    sql(select!("WHERE node = ?1 AND name = ?2"))?
-        .bind(node)
-        .bind(name)
-        .select_one()
-        .await?
-        .as_ref()
-        .map(row)
-        .transpose()
+    sql(select!(
+        "WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND name = ?2"
+    ))?
+    .bind(node)
+    .bind(name)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(row)
+    .transpose()
 }
 
 /// The Instance's Schedules by name.
@@ -198,7 +200,7 @@ pub async fn list(f: &Filter, limit: usize) -> Result<Vec<Schedule>> {
     let (name, id) = f.after.clone().unzip();
     sql(select!(
         "WHERE (?1 IS NULL OR instance_id = ?1) AND (?2 IS NULL OR name > ?2 OR (name = ?2 AND id > ?3))
-            AND (?5 IS NULL OR node = ?5)
+            AND (?5 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?5))
             AND (?6 IS NULL OR (?6 = 'node' AND node IS NOT NULL) OR (?6 = 'instance' AND instance_id IS NOT NULL))
          ORDER BY name, id LIMIT ?4"
     ))?
@@ -225,7 +227,7 @@ pub async fn save(s: &Schedule) -> Result<()> {
     sql(
         "INSERT INTO schedules (id, instance_id, project_schedule_id, name, calendar, command, timeout_seconds,
              desired_timer_state, status, failed_step, error_code, created_at, updated_at, node, working_directory, user)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, (SELECT id FROM nodes WHERE name = ?14), ?15, ?16)
          ON CONFLICT (id) DO UPDATE SET project_schedule_id = excluded.project_schedule_id, calendar = excluded.calendar,
              command = excluded.command, timeout_seconds = excluded.timeout_seconds,
              working_directory = excluded.working_directory, user = excluded.user,

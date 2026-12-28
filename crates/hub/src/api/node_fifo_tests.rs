@@ -877,13 +877,17 @@ async fn cancel_queued_exclusive_and_tx_rollback_release_slot_without_mutating_p
         )
         .await
         .unwrap();
-        assert!(s.locks.has_exclusive_node("shark", None));
+        assert!(
+            s.locks
+                .has_exclusive_node(crate::db::node_ids::require("shark").await.unwrap(), None)
+        );
         Err(laravel::Error::msg("simulated admission failure"))
     })
     .await;
     assert!(rollback_err.is_err());
     assert!(
-        !s.locks.has_exclusive_node("shark", None),
+        !s.locks
+            .has_exclusive_node(crate::db::node_ids::require("shark").await.unwrap(), None),
         "rolled-back admission must release its FIFO entry"
     );
     let (st, shark_conv) = call(&s, Method::POST, "/api/v1/nodes/shark/converge", None).await;
@@ -977,7 +981,7 @@ async fn restart_recovery_preserves_rowid_fifo_order_and_deferred_fleet_pin(app:
     };
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'beast', 'node.converge', ?2, 'running', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'beast'), 'node.converge', ?2, 'running', ?3)",
     )
     .unwrap()
     .bind(w1_id.to_string())
@@ -1235,7 +1239,7 @@ async fn node_remove_under_concurrent_claim_leaves_no_partial_state(app: Applica
     // 1. Concurrent Claim (PKI/maintenance) holds `beast`: DELETE refuses cleanly with ZERO partial state.
     let pki_claim = s
         .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, &["beast".into()])
+        .try_claim([orbit_hub_core::testing::node_lock("beast").await])
         .unwrap();
     let (st, refused) = call(
         &s,
@@ -1299,7 +1303,7 @@ async fn node_remove_under_concurrent_claim_leaves_no_partial_state(app: Applica
     assert!(!db::node_removal::claimed("temp").await.unwrap());
     assert!(
         s.locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &["temp".into()])
+            .try_claim([orbit_hub_core::testing::node_lock("temp").await])
             .is_err(),
         "concurrent PKI/maintenance Claim must be refused while node.remove is queued"
     );
@@ -1330,7 +1334,7 @@ async fn queued_relocate_continuation_survives_restart_and_only_retires(app: App
     let cont_id = uuid::Uuid::new_v4();
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'dst', 'node.role_relocate', ?2, 'queued', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'dst'), 'node.role_relocate', ?2, 'queued', ?3)",
     )
     .unwrap()
     .bind(cont_id.to_string())
@@ -1608,7 +1612,7 @@ async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running
     // rowid 1: W1 (`node.converge` on beast, Running)
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'beast', 'node.converge', ?2, 'running', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'beast'), 'node.converge', ?2, 'running', ?3)",
     )
     .unwrap()
     .bind(w1_id.to_string())
@@ -1634,7 +1638,7 @@ async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running
     };
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'beast', 'tool.update', ?2, 'queued', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'beast'), 'tool.update', ?2, 'queued', ?3)",
     )
     .unwrap()
     .bind(w2_id.to_string())
@@ -1671,7 +1675,7 @@ async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running
     // Negative control: an already-Running `tool.update` on `shark` MUST NOT replay!
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'shark', 'tool.update', ?2, 'running', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'shark'), 'tool.update', ?2, 'running', ?3)",
     )
     .unwrap()
     .bind(running_update_id.to_string())

@@ -90,14 +90,14 @@ pub async fn instance_node(instance_id: i64) -> Result<Option<String>> {
 }
 
 pub async fn get_process(id: i64) -> Result<Option<Process>> {
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
+    sql("SELECT id, (SELECT name FROM nodes WHERE id = node), instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
 }
 
 /// The owner's Process named `name`.
 pub async fn find_by_name(owner: &Owner, name: &str) -> Result<Option<Process>> {
     let (node, instance) = owner_params(owner);
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
-             WHERE name = ?3 AND ((?2 IS NULL AND instance_id IS NULL AND node = ?1)
+    sql("SELECT id, (SELECT name FROM nodes WHERE id = node), instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
+             WHERE name = ?3 AND ((?2 IS NULL AND instance_id IS NULL AND node = (SELECT id FROM nodes WHERE name = ?1))
                 OR (?2 IS NOT NULL AND instance_id = ?2))")?.bind(node).bind(instance).bind(name).select_one().await?.as_ref().map(row).transpose()
 }
 
@@ -116,8 +116,8 @@ pub async fn list_processes(
 ) -> Result<Vec<Process>> {
     let (node, instance) = owner_params(owner);
 
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
-         WHERE ((?2 IS NULL AND instance_id IS NULL AND node = ?1)
+    sql("SELECT id, (SELECT name FROM nodes WHERE id = node), instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
+         WHERE ((?2 IS NULL AND instance_id IS NULL AND node = (SELECT id FROM nodes WHERE name = ?1))
                 OR (?2 IS NOT NULL AND instance_id = ?2))
            AND (?3 IS NULL OR id > ?3)
          ORDER BY id LIMIT ?4")?.bind(node).bind(instance).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
@@ -129,8 +129,8 @@ pub async fn list_all(
     after: Option<i64>,
     limit: usize,
 ) -> Result<Vec<Process>> {
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
-         WHERE (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR id > ?2)
+    sql("SELECT id, (SELECT name FROM nodes WHERE id = node), instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
+         WHERE (?1 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?1)) AND (?2 IS NULL OR id > ?2)
          ORDER BY id LIMIT ?3")?.bind(node).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
 
@@ -139,7 +139,7 @@ pub async fn insert_process(p: &NewProcess, now: DateTime<Utc>) -> Result<Proces
     let id = sql(
         "INSERT INTO processes (node, instance_id, project_process_id, project_copy, name, runtime, spec,
              desired_state, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?3 IS NOT NULL, ?4, ?5, ?6, ?7, 'creating', ?8, ?8) RETURNING id",
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?3 IS NOT NULL, ?4, ?5, ?6, ?7, 'creating', ?8, ?8) RETURNING id",
     )?
     .bind(&p.node)
     .bind(p.instance_id)
@@ -351,7 +351,7 @@ mod tests {
         sql("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
              INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (4, 1, 'n1', 'default', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');")
+             VALUES (4, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');")
         .unwrap()
         .unprepared()
         .await
@@ -413,7 +413,7 @@ mod tests {
     async fn a_restart_keeps_the_creating_processes_of_a_resumed_deploy() {
         with_instance().await;
         sql("INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (5, 1, 'n1', 'feature', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');")
+             VALUES (5, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'feature', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');")
         .unwrap()
         .unprepared()
         .await
@@ -500,7 +500,7 @@ mod tests {
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
              INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (7, 1, 'n1', 'default', 'failed', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');
+             VALUES (7, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'failed', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');
              INSERT INTO project_processes (id, project_id, name, environments, spec, created_at, updated_at) VALUES
                ('uuid-1', 1, 'worker-legacy', '[\"development\"]', '{}', 't', 't'),
                ('uuid-2', 1, 'worker', '[\"development\"]', '{}', 't', 't'),

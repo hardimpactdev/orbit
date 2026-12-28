@@ -116,7 +116,7 @@ pub(super) async fn settings() -> laravel::Result<Value> {
         None => (false, "not_configured".into()),
     };
     let mut nodes = Vec::new();
-    for r in sql("SELECT node,uuid,status,last_error,checked_at,submitted_at,pending FROM upcloud_firewalls ORDER BY node")?
+    for r in sql("SELECT (SELECT name FROM nodes WHERE id = node),uuid,status,last_error,checked_at,submitted_at,pending FROM upcloud_firewalls ORDER BY (SELECT name FROM nodes WHERE id = node)")?
         .select()
         .await?
     {
@@ -132,7 +132,7 @@ pub(super) async fn settings() -> laravel::Result<Value> {
 
 pub(super) async fn history(node: &str) -> laravel::Result<Value> {
     let mut changes = vec![];
-    for row in sql("SELECT uuid,recorded_at,snapshot,outcome,attempts FROM upcloud_changes WHERE node=?1 ORDER BY id DESC LIMIT 10")?
+    for row in sql("SELECT uuid,recorded_at,snapshot,outcome,attempts FROM upcloud_changes WHERE node=(SELECT id FROM nodes WHERE name = ?1) ORDER BY id DESC LIMIT 10")?
         .bind(node)
         .select()
         .await?
@@ -151,13 +151,13 @@ pub(super) async fn history(node: &str) -> laravel::Result<Value> {
 
 pub(super) async fn forget(node: &str) -> HostResult<()> {
     orbit_extension::transaction(storage, async {
-        sql("DELETE FROM upcloud_previews WHERE node=?1")
+        sql("DELETE FROM upcloud_previews WHERE node=(SELECT id FROM nodes WHERE name = ?1)")
             .map_err(storage)?
             .bind(node)
             .delete()
             .await
             .map_err(storage)?;
-        sql("DELETE FROM upcloud_firewalls WHERE node=?1")
+        sql("DELETE FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = ?1)")
             .map_err(storage)?
             .bind(node)
             .delete()
@@ -175,7 +175,7 @@ pub(super) async fn preview(
 ) -> HostResult<i64> {
     let expires = Utc::now().timestamp() + 600;
     let saved = sql("INSERT INTO upcloud_previews(node,nonce,expires,profile,fingerprint)
-        SELECT ?1,?2,?3,?4,?5 FROM upcloud_settings WHERE generation=?6
+        SELECT (SELECT id FROM nodes WHERE name = ?1),?2,?3,?4,?5 FROM upcloud_settings WHERE generation=?6
         ON CONFLICT(node) DO UPDATE SET nonce=excluded.nonce,expires=excluded.expires,profile=excluded.profile,fingerprint=excluded.fingerprint")
     .map_err(storage)?
     .bind(&selection.node)
@@ -194,7 +194,7 @@ pub(super) async fn preview(
 }
 
 pub(super) async fn pending(node: String, id: String) -> HostResult<(Selection, String)> {
-    let row = sql("SELECT profile,fingerprint FROM upcloud_previews WHERE node=?1 AND nonce=?2 AND expires>unixepoch()")
+    let row = sql("SELECT profile,fingerprint FROM upcloud_previews WHERE node=(SELECT id FROM nodes WHERE name = ?1) AND nonce=?2 AND expires>unixepoch()")
         .map_err(storage)?
         .bind(&node)
         .bind(&id)
@@ -231,7 +231,7 @@ pub(super) async fn own(
         StoredWebApproval::Legacy | StoredWebApproval::LegacyEnforceDirect => return Err(stale()),
     };
     orbit_extension::transaction(storage, async {
-        let consumed = sql("DELETE FROM upcloud_previews WHERE node=?1 AND nonce=?2 AND expires>unixepoch()
+        let consumed = sql("DELETE FROM upcloud_previews WHERE node=(SELECT id FROM nodes WHERE name = ?1) AND nonce=?2 AND expires>unixepoch()
             AND EXISTS (SELECT 1 FROM upcloud_settings WHERE manage AND generation=?3)")
         .map_err(storage)?
         .bind(&s.node)
@@ -243,7 +243,7 @@ pub(super) async fn own(
         if consumed != 1 {
             return Err(stale());
         }
-        let conflict = sql("SELECT 1 FROM upcloud_firewalls WHERE (node=?1 AND uuid!=?2) OR (node!=?1 AND uuid=?2)")
+        let conflict = sql("SELECT 1 FROM upcloud_firewalls WHERE (node=(SELECT id FROM nodes WHERE name = ?1) AND uuid!=?2) OR (node IS NOT (SELECT id FROM nodes WHERE name = ?1) AND uuid=?2)")
             .map_err(storage)?
             .bind(&s.node)
             .bind(&s.profile.uuid)
@@ -254,7 +254,7 @@ pub(super) async fn own(
             return Err(Refusal::conflict("upcloud.bound", "Deselect the existing Node binding first."));
         }
         sql(
-            "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,public_web,status) VALUES (?1,?2,?3,?4,?5,?6,'pending')
+            "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,public_web,status) VALUES ((SELECT id FROM nodes WHERE name = ?1),?2,?3,?4,?5,?6,'pending')
             ON CONFLICT(node) DO UPDATE SET selection=excluded.selection,profile=excluded.profile,approvals=excluded.approvals,public_web=excluded.public_web,status='pending',
             last_error=NULL,checked_at=NULL,submitted_at=NULL,staged_hub=NULL,staged_at=NULL",
         )
@@ -274,7 +274,7 @@ pub(super) async fn own(
 }
 
 pub(super) async fn selected(node: Option<&str>) -> laravel::Result<Vec<Selection>> {
-    sql("SELECT node,selection,profile,approvals,public_web FROM upcloud_firewalls WHERE (?1 IS NULL OR node=?1)
+    sql("SELECT (SELECT name FROM nodes WHERE id = node),selection,profile,approvals,public_web FROM upcloud_firewalls WHERE (?1 IS NULL OR node=(SELECT id FROM nodes WHERE name = ?1))
         AND EXISTS(SELECT 1 FROM upcloud_settings WHERE manage)")?
     .bind(node)
     .select()
@@ -328,7 +328,7 @@ pub(super) async fn persist_web_approval(
 
 pub(super) async fn guard(s: &Selection, generation: &str) -> HostResult<()> {
     if sql("SELECT 1 FROM upcloud_firewalls f, upcloud_settings c, extension_switches e
-        WHERE f.node=?1 AND f.uuid=?2 AND f.selection=?3 AND c.manage AND c.generation=?4 AND e.slug=?5")
+        WHERE f.node=(SELECT id FROM nodes WHERE name = ?1) AND f.uuid=?2 AND f.selection=?3 AND c.manage AND c.generation=?4 AND e.slug=?5")
     .map_err(storage)?
     .bind(&s.node)
     .bind(&s.profile.uuid)
@@ -347,7 +347,7 @@ pub(super) async fn guard(s: &Selection, generation: &str) -> HostResult<()> {
 
 pub(super) async fn snapshot(s: &Selection, before: &Policy, after: &Policy) -> HostResult<i64> {
     let pair = json!([before, after]);
-    if let Some(row) = sql("SELECT id,snapshot,outcome FROM upcloud_changes WHERE node=?1 AND uuid=?2 ORDER BY id DESC LIMIT 1")
+    if let Some(row) = sql("SELECT id,snapshot,outcome FROM upcloud_changes WHERE node=(SELECT id FROM nodes WHERE name = ?1) AND uuid=?2 ORDER BY id DESC LIMIT 1")
         .map_err(storage)?.bind(&s.node).bind(&s.profile.uuid).select_one().await.map_err(storage)?
         && row.try_get::<String>(2).map_err(storage)?.starts_with("upcloud.")
         && row.try_get::<Encrypted<Value>>(1).map_err(storage)?.into_inner() == pair
@@ -362,7 +362,7 @@ pub(super) async fn snapshot(s: &Selection, before: &Policy, after: &Policy) -> 
         .map_err(storage)?;
     sql(
         "INSERT INTO upcloud_changes(node,uuid,recorded_at,snapshot,outcome)
-        VALUES(?1,?2,unixepoch(),?3,'uncertain') RETURNING id",
+        VALUES((SELECT id FROM nodes WHERE name = ?1),?2,unixepoch(),?3,'uncertain') RETURNING id",
     )
     .map_err(storage)?
     .bind(&s.node)

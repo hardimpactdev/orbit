@@ -317,7 +317,7 @@ async fn a_running_operation_or_the_next_step_of_a_merged_round_is_no_problem(_a
     workflow(id, checking).await;
     assert_ne!(problem(&host, id).await, Value::Null);
     store::sql(
-        "INSERT INTO operations (id, node, kind, params, status, created_at) VALUES (?1, 'n', 'tasks.check', '{}', 'running', 't')",
+        "INSERT INTO operations (id, node, kind, params, status, created_at) VALUES (?1, (SELECT id FROM nodes WHERE name = 'n'), 'tasks.check', '{}', 'running', 't')",
     )
     .unwrap()
     .bind(OPERATION)

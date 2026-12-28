@@ -472,7 +472,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
     .await
     .unwrap();
     db::sql("INSERT INTO instances (id, project_id, node, name, status, address, created_at, updated_at)
-             VALUES (57, 42, ?1, 'default', 'active', '10.253.0.8', ?2, ?2)")
+             VALUES (57, 42, (SELECT id FROM nodes WHERE name = ?1), 'default', 'active', '10.253.0.8', ?2, ?2)")
         .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
     let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
     let before = discover().await.json();
@@ -954,7 +954,7 @@ async fn metrics_grafana_authorization_requires_a_registered_peer_with_hub_acces
         .await
         .unwrap();
     db::access::add_grant("operator", NODE, now).await.unwrap();
-    db::sql("INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, ?1, 'metrics.orbit', 'fixture')")
+    db::sql("INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'fixture')")
         .unwrap().bind(NODE).statement().await.unwrap();
 
     let forward = |peer: Ipv4Addr| {
@@ -1125,9 +1125,9 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     .await
     .unwrap();
     db::sql("INSERT INTO instances (id, project_id, node, name, status, address, power, created_at, updated_at)
-        VALUES (57, 42, ?1, 'routed', 'active', '10.253.0.8', 'awake', ?2, ?2),
-               (58, 42, ?1, 'sleeping', 'active', '10.253.0.9', 'asleep', ?2, ?2),
-               (59, 42, ?1, 'unrouted', 'active', '10.253.0.10', 'awake', ?2, ?2)")
+        VALUES (57, 42, (SELECT id FROM nodes WHERE name = ?1), 'routed', 'active', '10.253.0.8', 'awake', ?2, ?2),
+               (58, 42, (SELECT id FROM nodes WHERE name = ?1), 'sleeping', 'active', '10.253.0.9', 'asleep', ?2, ?2),
+               (59, 42, (SELECT id FROM nodes WHERE name = ?1), 'unrouted', 'active', '10.253.0.10', 'awake', ?2, ?2)")
         .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
 
     let deploy = || app.post(METRICS).json(json!({"node": NODE}));
@@ -1282,7 +1282,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
         .assert_json_path("data.exporters.0.node_exporter", "missing")
         .assert_json_path("data.exporters.0.cadvisor", "missing");
     assert!(
-        db::sql("SELECT 1 FROM metrics_exporters WHERE node = ?1 AND enabled = 0 AND docker_available = 0 AND caddy_metrics_port IS NULL")
+        db::sql("SELECT 1 FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND enabled = 0 AND docker_available = 0 AND caddy_metrics_port IS NULL")
             .unwrap()
             .bind(EXPORTER)
             .select_one()
@@ -1356,7 +1356,7 @@ async fn metrics_stack_changes_skip_offline_host_exporters(app: Application) {
             && run.params["caddy_metrics"].is_null()
     }));
     assert!(
-        db::sql("SELECT 1 FROM metrics_exporters WHERE node = ?1 AND enabled = 1 AND caddy_metrics_port IS NULL")
+        db::sql("SELECT 1 FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND enabled = 1 AND caddy_metrics_port IS NULL")
             .unwrap()
             .bind(EXPORTER)
             .select_one()

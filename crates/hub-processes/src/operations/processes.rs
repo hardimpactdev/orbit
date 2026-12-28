@@ -1354,7 +1354,7 @@ mod tests {
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
              INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
+             VALUES (9, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', 't', 't');",
         )
         .unwrap()
         .unprepared()
@@ -1543,7 +1543,7 @@ mod tests {
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
              INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
+             VALUES (9, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', 't', 't');",
         )
         .unwrap()
         .unprepared()
@@ -1663,7 +1663,7 @@ mod tests {
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
              INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
+             VALUES (9, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', 't', 't');",
         )
         .unwrap()
         .unprepared()
@@ -1723,7 +1723,7 @@ mod tests {
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
              INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (9, 1, 'n1', 'default', 'failed', 't', 't');",
+             VALUES (9, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'failed', 't', 't');",
         )
         .unwrap()
         .unprepared()
@@ -1889,7 +1889,7 @@ mod tests {
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
              INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
+             VALUES (9, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', 't', 't');",
         )
         .unwrap()
         .unprepared()

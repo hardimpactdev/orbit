@@ -1132,7 +1132,7 @@ async fn has_open_macos_app_install(
 ) -> db::Result<bool> {
     let found = db::sql(
         "SELECT 1 FROM operations
-         WHERE node = ?1
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1)
            AND kind = ?2
            AND status IN ('queued', 'running')
            AND (json_extract(params, '$.app') = ?3 OR json_extract(params, '$.package') = ?4)
@@ -1420,7 +1420,15 @@ async fn reconcile_node(
     }
 
     // Claim both `Node:<node_name>` and the per-`(node, app)` delivery lock atomically.
-    let node_lock = Key::new(ResourceKind::Node, node_name);
+    let node_lock = match db::node_ids::require(node_name).await {
+        Ok(id) => Key::node(id),
+        Err(err) => {
+            report
+                .errors
+                .push(format!("lock {node_name}/{app_id}: {err}"));
+            return false;
+        }
+    };
     let Ok(claim) = app_state
         .locks
         .try_claim([node_lock, delivery_lock.clone()])

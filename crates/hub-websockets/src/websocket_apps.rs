@@ -47,7 +47,7 @@ async fn bucket(state: &AppState) -> Result<jetstream::kv::Store> {
 
 async fn recipients() -> db::Result<BTreeMap<String, String>> {
     db::sql(
-        "SELECT n.name, n.seal_key FROM nodes n JOIN node_roles r ON r.node = n.name
+        "SELECT n.name, n.seal_key FROM nodes n JOIN node_roles r ON r.node = n.id
              WHERE r.role = 'websocket' AND r.status <> 'removing' AND n.seal_key IS NOT NULL",
     )?
     .select()

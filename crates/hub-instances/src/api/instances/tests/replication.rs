@@ -2249,7 +2249,7 @@ async fn replication_missing_row_retires_stages_only_after_the_transfer_ends(app
     )
     .await
     .unwrap();
-    db::sql("DELETE FROM instance_replicas WHERE source_id=?1 AND destination='remote'")
+    db::sql("DELETE FROM instance_replicas WHERE source_id=?1 AND destination=(SELECT id FROM nodes WHERE name = 'remote')")
         .unwrap()
         .bind(id)
         .delete()
@@ -2648,7 +2648,7 @@ async fn replica_checks_seed_and_ancestors_again_after_waiting_for_the_source_st
     };
 
     let (claim, op) = wait(2).await;
-    db::sql("UPDATE instance_replicas SET verified_version=?1 WHERE destination='remote'")
+    db::sql("UPDATE instance_replicas SET verified_version=?1 WHERE destination=(SELECT id FROM nodes WHERE name = 'remote')")
         .unwrap()
         .bind(shared(7))
         .update()
@@ -2802,6 +2802,9 @@ async fn an_app_dev_relocation_freezes_new_placements_on_its_nodes(app: Applicat
     let project = idb::get(default_id).await.unwrap().unwrap().project_id;
     set_task_settings("dev", Some(true), Some(2)).await;
     set_task_settings("remote", Some(false), None).await;
+    db::insert_node("elsewhere", "h", &[], Utc::now())
+        .await
+        .unwrap();
     let relocation = crate::operations::record(
         "elsewhere",
         "node.role_relocate",

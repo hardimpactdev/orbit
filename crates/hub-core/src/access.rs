@@ -20,13 +20,18 @@ use ipnet::IpNet;
 
 use crate::AppState;
 use crate::db::{self, access as adb};
+use crate::node_id::NodeId;
 
 pub mod instance_caller;
 
 /// The node a request acts as, set by the admission middleware for every `/api/v1` handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
+    /// Who the node is. Its requests stay its own when it is renamed or moves to another address.
+    pub node_id: NodeId,
+    /// What the node is called now.
     pub node: String,
+    /// `<node_id>`, or `<node_id> instance <id>` for an Instance its node vouches for.
     pub idempotency_scope: String,
     /// Which machine asked, as the message bus counts it: a ticket is only for the one that had the address then.
     pub generation: orbit_bus_proto::directory::Generation,
@@ -323,8 +328,9 @@ pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
             &peer.created_at,
         ),
         node: peer.name,
-        // A rename keeps the same scope. A new node at this address starts a new scope.
-        idempotency_scope: format!("{address} {}", peer.created_at),
+        // A new node at this address, or with this name, starts a new scope.
+        idempotency_scope: peer.id.to_string(),
+        node_id: peer.id,
     }))
 }
 
@@ -735,8 +741,8 @@ pub async fn allows_project(state: &AppState, consumer: &str, project_id: i64) -
                 SELECT node FROM instances WHERE project_id = ?1
                 UNION SELECT node FROM projects WHERE id = ?1 AND node IS NOT NULL
             ) n
-            WHERE n.node = ?2
-               OR EXISTS (SELECT 1 FROM node_access a WHERE a.consumer = ?2 AND a.serving = n.node)
+            WHERE n.node = (SELECT id FROM nodes WHERE name = ?2)
+               OR EXISTS (SELECT 1 FROM node_access a WHERE a.consumer = (SELECT id FROM nodes WHERE name = ?2) AND a.serving = n.node)
         )",
     )?
     .bind(project_id)
@@ -753,8 +759,8 @@ pub struct Refused {
     pub serving: Option<String>,
 }
 
-/// Admits `consumer` to `scope`. An Instance or node that does not exist needs Hub authority, so the handler's
-/// 404 reaches only callers who could see it.
+/// Admits `caller` to `scope` by who it is, not by what it is called. An Instance or node that does not exist needs Hub
+/// authority, so the handler's 404 reaches only callers who could see it.
 pub async fn admit(
     state: &AppState,
     caller: &Caller,
@@ -763,12 +769,11 @@ pub async fn admit(
     if *scope == Scope::Peer {
         return Ok(Ok(()));
     }
-    let consumer = caller.node.as_str();
     // Conn sessions outlive the request, so admission and revocation use the same direct access edge.
     if let Scope::Conn(environment) = scope
         && let Some(serving) = db::conn::serving_node(environment).await?
     {
-        return Ok(if allows(consumer, &serving).await? {
+        return Ok(if reaches(caller, &serving).await? {
             Ok(())
         } else {
             Err(Refused {
@@ -776,13 +781,16 @@ pub async fn admit(
             })
         });
     }
-    if has_hub_authority(state, consumer).await? {
+    let hub = hub_node(state).await?;
+    if let Some(hub) = &hub
+        && reaches(caller, hub).await?
+    {
         return Ok(Ok(()));
     }
     let serving = match scope {
-        Scope::Nodes(nodes) => return require_grants(consumer, nodes).await,
+        Scope::Nodes(nodes) => return require_grants(caller, nodes).await,
         Scope::Collection => {
-            return Ok(if adb::has_any_grant(consumer).await? {
+            return Ok(if adb::holds_any_grant(caller.node_id).await? {
                 Ok(())
             } else {
                 Err(Refused { serving: None })
@@ -790,12 +798,13 @@ pub async fn admit(
         }
         Scope::Project(slug) => {
             let node = db::sql(
-                "SELECT i.node, EXISTS (SELECT 1 FROM node_access a WHERE a.consumer = ?2 AND a.serving = i.node) AS allowed
+                "SELECT (SELECT name FROM nodes WHERE id = i.node),
+                    EXISTS (SELECT 1 FROM node_access a WHERE a.consumer = ?2 AND a.serving = i.node) AS allowed
                  FROM instances i JOIN projects p ON p.id = i.project_id WHERE p.slug = ?1
-                 ORDER BY allowed DESC, i.node LIMIT 1",
+                 ORDER BY allowed DESC, (SELECT name FROM nodes WHERE id = i.node) LIMIT 1",
             )?
             .bind(slug)
-            .bind(consumer)
+            .bind(caller.node_id.to_string())
             .select_one()
             .await?;
             if let Some(node) = node {
@@ -810,11 +819,11 @@ pub async fn admit(
             None
         }
         Scope::Operation(id) => {
+            // A hold holds its consumer's identity, as its scope is.
             if let Some(op) = db::get_operation(*id).await?
                 && op.kind == crate::operations::conn::HOLD
-                && op.input["consumer"].as_str() == Some(consumer)
                 && op.input["consumer_identity"].as_str() == Some(&caller.idempotency_scope)
-                && allows(consumer, &op.node).await?
+                && reaches(caller, &op.node).await?
             {
                 return Ok(Ok(()));
             }
@@ -828,22 +837,32 @@ pub async fn admit(
                 if let Some(worker) = i.worker_node.as_deref() {
                     nodes.push(worker);
                 }
-                return require_grants(consumer, &nodes).await;
+                return require_grants(caller, &nodes).await;
             }
             None
         }
     };
     match serving {
-        Some(serving) => require_grants(consumer, &[&serving]).await,
-        None => Ok(Err(Refused {
-            serving: hub_node(state).await?,
-        })),
+        Some(serving) => require_grants(caller, &[&serving]).await,
+        None => Ok(Err(Refused { serving: hub })),
     }
 }
 
-async fn require_grants(consumer: &str, nodes: &[&str]) -> db::Result<Result<(), Refused>> {
+/// Whether `caller` is the node `serving` or holds a grant to it.
+async fn reaches(caller: &Caller, serving: &str) -> db::Result<bool> {
+    let Some(serving) = db::node_ids::find(serving).await? else {
+        return Ok(false);
+    };
+    Ok(serving == caller.node_id || adb::holds_grant(caller.node_id, serving).await?)
+}
+
+async fn require_grants(caller: &Caller, nodes: &[&str]) -> db::Result<Result<(), Refused>> {
     for &serving in nodes {
-        if !adb::has_grant(consumer, serving).await? {
+        let granted = match db::node_ids::find(serving).await? {
+            Some(serving) => adb::holds_grant(caller.node_id, serving).await?,
+            None => false,
+        };
+        if !granted {
             return Ok(Err(Refused {
                 serving: Some(serving.to_owned()),
             }));

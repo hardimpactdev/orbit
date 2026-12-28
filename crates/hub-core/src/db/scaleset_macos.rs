@@ -229,7 +229,7 @@ pub struct HostSlotOccupancy {
 
 macro_rules! set_columns {
     () => {
-        "id, node, organization, organization_id, installation_id, repository, repository_id, \
+        "id, COALESCE((SELECT name FROM node_names WHERE id = node), node), organization, organization_id, installation_id, repository, repository_id, \
          scale_set_name, runner_group_id, owner_name, scale_set_id, session_id, phase, \
          quarantine_reason, created_at, updated_at"
     };
@@ -237,7 +237,7 @@ macro_rules! set_columns {
 
 macro_rules! assignment_columns {
     () => {
-        "operation_id, run_id, node, host_slot, set_record_id, organization, organization_id, \
+        "operation_id, run_id, COALESCE((SELECT name FROM node_names WHERE id = node), node), host_slot, set_record_id, organization, organization_id, \
          installation_id, repository, repository_id, scale_set_name, runner_group_id, \
          workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, \
          scale_set_id, runner_request_id, queue_job_id, runner_name, runner_id, order_id, \
@@ -348,7 +348,7 @@ fn decode_assignment(r: &Row) -> Result<AssignmentRecord> {
 /// Inspects current host-wide slot occupancy (`0..MACOS_NATIVE_HOST_SLOT_COUNT`) on `node`.
 pub async fn host_slot_occupancy(node: &str) -> Result<HostSlotOccupancy> {
     let rows = sql("SELECT host_slot, phase FROM ci_scaleset_macos_assignments
-         WHERE node = ?1 AND host_slot IS NOT NULL AND phase != 'cleaned'")?
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND host_slot IS NOT NULL AND phase != 'cleaned'")?
     .bind(node)
     .select()
     .await?;
@@ -419,7 +419,7 @@ pub async fn list_quarantined_sets(node: &str) -> Result<Vec<SetRecord>> {
         "SELECT ",
         set_columns!(),
         " FROM ci_scaleset_macos_sets
-          WHERE node = ?1 AND phase = 'quarantined'
+          WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND phase = 'quarantined'
           ORDER BY created_at ASC, rowid ASC"
     ))?
     .bind(node)
@@ -434,7 +434,7 @@ pub async fn insert_set(rec: &NewSetRecord<'_>, now: DateTime<Utc>) -> Result<()
     sql("INSERT INTO ci_scaleset_macos_sets (
             id, node, organization, organization_id, installation_id, repository, repository_id,
             scale_set_name, runner_group_id, owner_name, phase, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)")?
+        ) VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)")?
     .bind(rec.id.to_string())
     .bind(rec.node)
     .bind(rec.organization)
@@ -580,7 +580,7 @@ pub async fn list_quarantined_assignments(node: &str) -> Result<Vec<AssignmentRe
         "SELECT ",
         assignment_columns!(),
         " FROM ci_scaleset_macos_assignments
-          WHERE node = ?1 AND phase = 'quarantined'
+          WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND phase = 'quarantined'
           ORDER BY created_at ASC, rowid ASC"
     ))?
     .bind(node)
@@ -618,7 +618,7 @@ pub async fn insert_assignment(rec: &NewAssignmentRecord<'_>, now: DateTime<Utc>
             head_sha, workflow_run_id, run_attempt, job_name, job_id, phase,
             hub_cleanup_verified, agent_cleanup_verified, created_at, updated_at
         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12, ?13,
             ?14, ?15, ?16, ?17, ?18, ?19,
             0, 0, ?20, ?20
@@ -662,7 +662,7 @@ pub enum SlotClaimOutcome {
 /// Returns whether any assignment on `node` is currently waiting for a verified free host slot.
 pub async fn has_waiting_assignments(node: &str) -> Result<bool> {
     let found = sql("SELECT 1 FROM ci_scaleset_macos_assignments
-         WHERE node = ?1 AND host_slot IS NULL AND phase = 'waiting_slot'
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND host_slot IS NULL AND phase = 'waiting_slot'
          LIMIT 1")?
     .bind(node)
     .select_one()
@@ -686,7 +686,7 @@ pub async fn try_claim_host_slot(
     };
     // Preserve strict host-wide FIFO fairness across waiting assignments.
     let next_waiter: Option<String> = sql("SELECT operation_id FROM ci_scaleset_macos_assignments
-         WHERE node = ?1 AND host_slot IS NULL AND phase = 'waiting_slot'
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND host_slot IS NULL AND phase = 'waiting_slot'
          ORDER BY created_at ASC, rowid ASC
          LIMIT 1")?
     .bind(node)
@@ -1008,7 +1008,7 @@ pub struct AssignmentSummary {
 /// Every native macOS Scale Set that is not `cleaned`, most recently updated first.
 pub async fn list_uncleaned_sets() -> Result<Vec<SetSummary>> {
     sql(
-        "SELECT id, node, organization, repository, repository_id, scale_set_name, scale_set_id,
+        "SELECT id, COALESCE((SELECT name FROM node_names WHERE id = node), node), organization, repository, repository_id, scale_set_name, scale_set_id,
             phase, quarantine_reason, created_at, updated_at
          FROM ci_scaleset_macos_sets
          WHERE phase != 'cleaned'
@@ -1044,7 +1044,7 @@ pub async fn list_uncleaned_sets() -> Result<Vec<SetSummary>> {
 /// Every native macOS assignment that is not `cleaned`, most recently updated first.
 pub async fn list_uncleaned_assignments() -> Result<Vec<AssignmentSummary>> {
     sql(
-        "SELECT operation_id, node, host_slot, organization, repository, repository_id,
+        "SELECT operation_id, COALESCE((SELECT name FROM node_names WHERE id = node), node), host_slot, organization, repository, repository_id,
             scale_set_name, runner_name, job_name, job_id, phase, quarantine_reason, created_at,
             updated_at
          FROM ci_scaleset_macos_assignments

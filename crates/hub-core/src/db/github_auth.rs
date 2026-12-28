@@ -368,7 +368,7 @@ pub async fn insert_oauth_state(
             .await?;
         sql(
             "INSERT INTO github_oauth_states (state_hash, profile_id, caller_node, pkce_verifier, expires_at, redirect_uri)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6)",
         )?
         .bind(state_hash)
         .bind(profile_id)
@@ -390,7 +390,7 @@ pub async fn take_oauth_state(
 ) -> Result<Option<OAuthStateRecord>> {
     crate::db::transaction(async |_| {
         let row = sql(
-            "SELECT profile_id, caller_node, pkce_verifier, expires_at, redirect_uri
+            "SELECT profile_id, COALESCE((SELECT name FROM node_names WHERE id = caller_node), caller_node), pkce_verifier, expires_at, redirect_uri
              FROM github_oauth_states
              WHERE state_hash = ?1",
         )?
@@ -428,7 +428,7 @@ pub async fn take_oauth_state(
 
 pub async fn node_can_write_github(node: &str) -> Result<bool> {
     let granted: Option<i64> =
-        sql("SELECT can_write_github FROM github_node_grants WHERE node = ?1")?
+        sql("SELECT can_write_github FROM github_node_grants WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
             .bind(node)
             .scalar()
             .await?;
@@ -442,7 +442,7 @@ pub async fn set_node_write_github(
 ) -> Result<NodeGrant> {
     sql(
         "INSERT INTO github_node_grants (node, can_write_github, updated_at)
-         VALUES (?1, ?2, ?3)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3)
          ON CONFLICT (node) DO UPDATE SET
             can_write_github = excluded.can_write_github,
             updated_at = excluded.updated_at",
@@ -460,9 +460,11 @@ pub async fn set_node_write_github(
 }
 
 pub async fn list_node_grants() -> Result<Vec<NodeGrant>> {
-    let rows = sql("SELECT node, can_write_github, updated_at
+    let rows = sql(
+        "SELECT (SELECT name FROM nodes WHERE id = node), can_write_github, updated_at
          FROM github_node_grants
-         ORDER BY node ASC")?
+         ORDER BY (SELECT name FROM nodes WHERE id = node) ASC",
+    )?
     .select()
     .await?;
     let mut out = Vec::with_capacity(rows.len());

@@ -272,7 +272,7 @@ async fn setup_delivery_mac(
         db::sql(
             "UPDATE tools
              SET desired_version = ?1, installed_version = ?2, release = ?3, status = 'installed'
-             WHERE node = ?4 AND manager = ?5 AND package = ?6",
+             WHERE node = (SELECT id FROM nodes WHERE name = ?4) AND manager = ?5 AND package = ?6",
         )
         .expect("sql")
         .bind(desired)
@@ -478,7 +478,11 @@ async fn end_to_end_prepare_and_deliver_happy_path_and_watermark(app: Applicatio
     );
     // Locks released after completion.
     assert!(!app_state.locks.held(&delivery_lock_key(DELIVERY_MAC)));
-    assert!(!app_state.locks.held(&delivery_node_lock_key(DELIVERY_MAC)));
+    assert!(
+        !app_state
+            .locks
+            .held(&delivery_node_lock_key(DELIVERY_MAC).await.unwrap())
+    );
 
     let wm = settled_watermark("acme-ios")
         .await
@@ -665,6 +669,7 @@ async fn offline_recovery_backfills_node_releases_locks_and_catches_up_on_reconn
     // Bring delivery Mac back online after a brief delay while verifying locks are NOT held during wait.
     let gw_wake = app_state.clone();
     let seal_key = agent.seal_key(DELIVERY_MAC);
+    let node_lock = delivery_node_lock_key(DELIVERY_MAC).await.unwrap();
     let reconnect = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
@@ -672,7 +677,7 @@ async fn offline_recovery_backfills_node_releases_locks_and_catches_up_on_reconn
             "delivery lock must not be held while waiting for offline host"
         );
         assert!(
-            !gw_wake.locks.held(&delivery_node_lock_key(DELIVERY_MAC)),
+            !gw_wake.locks.held(&node_lock),
             "node lock must not be held while waiting for offline host"
         );
         set_delivery_capabilities(

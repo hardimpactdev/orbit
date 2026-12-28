@@ -55,7 +55,7 @@ pub async fn record(node: &str, p: &Progress) -> Result<bool> {
     db::transaction(async |_| {
         let changed = sql("INSERT INTO operation_progress (operation_id, position, phase, state, seconds, updated_at)
          SELECT ?1, (SELECT COUNT(*) FROM operation_progress WHERE operation_id = ?1), ?2, ?3, ?4, ?5
-         WHERE EXISTS (SELECT 1 FROM operations WHERE id = ?1 AND node = ?6 AND status = 'running')
+         WHERE EXISTS (SELECT 1 FROM operations WHERE id = ?1 AND node IN ((SELECT id FROM nodes WHERE name = ?6), ?6) AND status = 'running')
          ON CONFLICT (operation_id, phase) DO UPDATE SET state = excluded.state, seconds = excluded.seconds,
              updated_at = excluded.updated_at")?
         .bind(id.to_string())

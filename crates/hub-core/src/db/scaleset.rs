@@ -148,7 +148,7 @@ pub struct NewProofRecord<'a> {
 
 macro_rules! proof_columns {
     () => {
-        "operation_id, run_id, node, organization, installation_id, repository, \
+        "operation_id, run_id, COALESCE((SELECT name FROM node_names WHERE id = node), node), organization, installation_id, repository, \
          repository_id, scale_set_name, runner_group_id, owner_name, scale_set_id, session_id, \
          runner_request_id, runner_name, container_name, image_alias, image_fingerprint, runner_id, \
          order_id, phase, hub_cleanup_verified, agent_cleanup_verified, quarantine_reason, \
@@ -231,7 +231,7 @@ pub async fn insert(rec: &NewProofRecord<'_>, now: DateTime<Utc>) -> Result<()> 
             repository_id, scale_set_name, runner_group_id, owner_name, image_alias,
             image_fingerprint, phase, hub_cleanup_verified, agent_cleanup_verified,
             created_at, updated_at
-        ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?14)")?
+        ) VALUES (?1, ?2, 1, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, ?14, ?14)")?
     .bind(rec.operation_id.to_string())
     .bind(rec.run_id)
     .bind(rec.node)
@@ -434,7 +434,7 @@ pub async fn release_quarantined_pre_jit(
              updated_at = ?3
          WHERE operation_id = ?1
            AND run_id = ?4
-           AND node = ?5
+           AND node = (SELECT id FROM nodes WHERE name = ?5)
            AND organization = ?6
            AND installation_id = ?7
            AND repository = ?8
@@ -526,7 +526,7 @@ pub struct ProofSummary {
 /// updated first.
 pub async fn list_uncleaned() -> Result<Vec<ProofSummary>> {
     sql(
-        "SELECT p.operation_id, p.node, p.organization, p.repository, p.repository_id,
+        "SELECT p.operation_id, COALESCE((SELECT name FROM node_names WHERE id = p.node), p.node), p.organization, p.repository, p.repository_id,
             p.scale_set_name, p.runner_name,
             CASE WHEN json_valid(o.params) AND json_type(o.params, '$.job_name') = 'text'
                  THEN json_extract(o.params, '$.job_name') END,

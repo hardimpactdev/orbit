@@ -623,6 +623,7 @@ async fn an_operation_and_its_key_commit_in_one_transaction(app: Application) {
         finished_at: None,
     };
 
+    orbit_hub_core::testing::ensure_node("db").await;
     // The handler's future ends at the admission: nothing after it runs, as in a crash.
     let op = operation();
     let (stored, admitted) = idb::admitting(pending("crash-key"), db::insert_operation(&op)).await;
@@ -1046,6 +1047,88 @@ async fn idempotency_keys_are_scoped_by_node_even_with_the_same_bearer_header(ap
     );
     let reply: Value = serde_json::from_str(&response.text()).unwrap();
     assert_ne!(reply["data"]["id"], json!(ids[0]));
+}
+
+/// A node that moves to another address is the same caller: it keeps its grant, its role and its receipts. Whoever has the
+/// address next is another one and gets none of them.
+#[laravel::test(app = crate::app::testing)]
+async fn a_new_address_keeps_the_caller_and_gives_the_next_node_there_nothing(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    db::access::insert_operator_node("laptop", "10.44.0.40", "macos", now)
+        .await
+        .unwrap();
+    db::access::add_grant("laptop", super::tests::SERVING_NODE, now)
+        .await
+        .unwrap();
+    db::set_role("laptop", "app-dev", "active", now)
+        .await
+        .unwrap();
+    let caller = async |ip: [u8; 4]| {
+        crate::access::wireguard_caller(std::net::Ipv4Addr::from(ip).into())
+            .await
+            .unwrap()
+    };
+    let add = async |ip: [u8; 4], node: &str, address: &str| {
+        let response = s
+            .app
+            .post("/api/v1/nodes")
+            .with_ip(ip)
+            .header("Idempotency-Key", "one-key")
+            .json(json!({"name": node, "host": "host", "wireguard_ip": address, "ssh_host_fingerprint": super::tests::FP}))
+            .await;
+        let reply: Value = serde_json::from_str(&response.text()).unwrap();
+        (response.status(), reply)
+    };
+    let (old, new) = ([10, 44, 0, 40], [10, 44, 0, 50]);
+    let before = caller(old).await.unwrap();
+    assert_eq!(before.idempotency_scope, before.node_id.to_string());
+    let (status, started) = add(old, "a", "10.44.0.42").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+
+    let (status, moved) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/laptop",
+        Some(json!({"wireguard_ip": "10.44.0.50"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["data"]["wireguard_ip"], "10.44.0.50");
+    assert!(
+        moved["data"].get("id").is_none(),
+        "no answer shows the identity yet"
+    );
+    assert_eq!(caller(old).await, None, "nobody is at the address it left");
+    let after = caller(new).await.unwrap();
+    assert_eq!(
+        (after.node_id, &after.idempotency_scope, &after.node),
+        (before.node_id, &before.idempotency_scope, &before.node)
+    );
+    assert_ne!(
+        after.generation, before.generation,
+        "a ticket for the old address counts no more"
+    );
+    assert_eq!(db::list_roles("laptop").await.unwrap().len(), 1);
+    let (status, replayed) = add(new, "a", "10.44.0.42").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replayed}");
+    assert_eq!(replayed["data"]["id"], started["data"]["id"]);
+
+    // Another node gets the old address, and then even the old name.
+    db::access::insert_operator_node("stranger", "10.44.0.40", "macos", now)
+        .await
+        .unwrap();
+    let stranger = caller(old).await.unwrap();
+    assert_ne!(stranger.node_id, before.node_id);
+    let (status, refused) = add(old, "a", "10.44.0.42").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert!(!db::access::holds_any_grant(stranger.node_id).await.unwrap());
+    assert!(
+        idb::find(&stranger.idempotency_scope, "node.add", "one-key")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

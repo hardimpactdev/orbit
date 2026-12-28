@@ -1133,7 +1133,7 @@ async fn private_app_prod_worker_and_web_keep_backend_ports_out_of_public_policy
         );
         db::sql(
             "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,public_web,status)
-             VALUES ('prod-web',?1,'legacy-sel',?2,'{}',NULL,'configuration_matches')",
+             VALUES ((SELECT id FROM nodes WHERE name = 'prod-web'),?1,'legacy-sel',?2,'{}',NULL,'configuration_matches')",
         )
         .unwrap()
         .bind(web_uuid)
@@ -1148,7 +1148,7 @@ async fn private_app_prod_worker_and_web_keep_backend_ports_out_of_public_policy
             web_remote.lock().unwrap().rules
         );
         let locked: Option<i64> =
-            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='prod-web'")
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'prod-web')")
                 .unwrap()
                 .scalar()
                 .await
@@ -1617,14 +1617,14 @@ async fn mixed_roles_direct_public_routes_and_exposure_transitions(app: Applicat
             );
         }
         let locked: Option<i64> =
-            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='direct-prod'")
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'direct-prod')")
                 .unwrap()
                 .scalar()
                 .await
                 .unwrap();
         assert_eq!(locked, Some(0));
         let stored_profile: String =
-            db::sql("SELECT profile FROM upcloud_firewalls WHERE node='direct-prod'")
+            db::sql("SELECT profile FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'direct-prod')")
                 .unwrap()
                 .scalar()
                 .await
@@ -1815,7 +1815,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
         });
         db::sql(
             "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,public_web,status)
-             VALUES ('legacy-coexist',?1,'legacy-coexist-sel',?2,'{}',NULL,'configuration_matches')",
+             VALUES ((SELECT id FROM nodes WHERE name = 'legacy-coexist'),?1,'legacy-coexist-sel',?2,'{}',NULL,'configuration_matches')",
         )
         .unwrap()
         .bind(legacy_coexist_uuid)
@@ -1853,14 +1853,14 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
             );
         }
         let locked: Option<i64> =
-            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='legacy-coexist'")
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'legacy-coexist')")
                 .unwrap()
                 .scalar()
                 .await
                 .unwrap();
         assert_eq!(locked, Some(0));
         let stored_coexist_profile: String =
-            db::sql("SELECT profile FROM upcloud_firewalls WHERE node='legacy-coexist'")
+            db::sql("SELECT profile FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'legacy-coexist')")
                 .unwrap()
                 .scalar()
                 .await
@@ -2023,7 +2023,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
             "previous coexist ingress retaining app-prod must tighten web ports on no exposure"
         );
         let prev_locked: Option<i64> =
-            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='prev-ingress'")
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'prev-ingress')")
                 .unwrap()
                 .scalar()
                 .await
@@ -2209,7 +2209,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
             );
         }
         let spoke_locked: Option<i64> =
-            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='vpn-spoke'")
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'vpn-spoke')")
                 .unwrap()
                 .scalar()
                 .await
@@ -2219,7 +2219,7 @@ async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: A
         tick().await;
         db::sql(
             "UPDATE upcloud_firewalls SET staged_at=unixepoch()-130, submitted_at=unixepoch()-125
-             WHERE node='vpn-spoke'",
+             WHERE node=(SELECT id FROM nodes WHERE name = 'vpn-spoke')",
         )
         .unwrap()
         .statement()
@@ -2310,7 +2310,7 @@ async fn pre_migration_enforce_direct_routes_and_live_coexist_ingress(app: Appli
         assert_transport(&edge_review);
         select(&s, &edge_review, false).await;
         tick().await;
-        db::sql("UPDATE upcloud_firewalls SET public_web=NULL WHERE node='edge'")
+        db::sql("UPDATE upcloud_firewalls SET public_web=NULL WHERE node=(SELECT id FROM nodes WHERE name = 'edge')")
             .unwrap()
             .statement()
             .await
@@ -2319,7 +2319,7 @@ async fn pre_migration_enforce_direct_routes_and_live_coexist_ingress(app: Appli
         tick().await;
         assert_eq!(edge_remote.lock().unwrap().writes.len(), edge_writes_before);
         let edge_flag: Option<i64> =
-            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='edge'")
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'edge')")
                 .unwrap()
                 .scalar()
                 .await
@@ -2374,7 +2374,7 @@ async fn pre_migration_enforce_direct_routes_and_live_coexist_ingress(app: Appli
         //    and refuses silent re-opening if a direct public route is added back later.
         db::sql(
             "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,public_web,status)
-             VALUES ('legacy-direct',?1,'legacy-direct-sel',?2,'{}',NULL,'configuration_matches')",
+             VALUES ((SELECT id FROM nodes WHERE name = 'legacy-direct'),?1,'legacy-direct-sel',?2,'{}',NULL,'configuration_matches')",
         )
         .unwrap()
         .bind(legacy_direct_uuid)
@@ -2402,7 +2402,7 @@ async fn pre_migration_enforce_direct_routes_and_live_coexist_ingress(app: Appli
             );
         }
         let flag_after_migration: Option<i64> =
-            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='legacy-direct'")
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'legacy-direct')")
                 .unwrap()
                 .scalar()
                 .await
@@ -2452,7 +2452,7 @@ async fn pre_migration_enforce_direct_routes_and_live_coexist_ingress(app: Appli
             "removing last direct public route must tighten migrated enforce selection"
         );
         let flag_after_private: Option<i64> =
-            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='legacy-direct'")
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node=(SELECT id FROM nodes WHERE name = 'legacy-direct')")
                 .unwrap()
                 .scalar()
                 .await

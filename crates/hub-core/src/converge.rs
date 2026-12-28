@@ -3631,6 +3631,7 @@ mod tests {
 
     fn managed_node() -> db::Node {
         db::Node {
+            id: crate::node_id::NodeId::new(),
             name: "n1".into(),
             host: "n1".into(),
             version: None,

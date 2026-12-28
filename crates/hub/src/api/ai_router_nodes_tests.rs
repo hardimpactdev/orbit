@@ -415,9 +415,11 @@ async fn each_node_has_its_own_encrypted_key_and_a_removal_ends_only_that_one(ap
     }
 
     // A renamed node is the same node.
-    db::transaction(async |_| db::node_settings::rename("second", "renamed").await)
-        .await
-        .unwrap();
+    db::transaction(async |_| {
+        db::node_settings::rename(db::node_ids::require("second").await?, "renamed").await
+    })
+    .await
+    .unwrap();
     tick().await;
     assert_eq!(hub.key("renamed", &second).await, second_key);
 
@@ -1517,7 +1519,7 @@ async fn live_nats_only_a_real_change_is_sent_and_only_to_the_node_it_concerns()
             assert_eq!(heard().await, []);
 
             // The Instance moves. The node it left stops honoring its credential.
-            sql("UPDATE instances SET node = 'second'").await;
+            sql("UPDATE instances SET node = (SELECT id FROM nodes WHERE name = 'second')").await;
             fetch("second").await;
             let changes = heard().await;
             assert_eq!(changes[0], ("first".to_owned(), gone.clone()));

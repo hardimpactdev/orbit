@@ -142,7 +142,7 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
         load_details(&ids, &mut page).await?;
     }
     let rows = sql(
-        "SELECT p.id, p.slug, p.name, p.code, p.source_access, c.command, e.execution, r.node, r.vm_template
+        "SELECT p.id, p.slug, p.name, p.code, p.source_access, c.command, e.execution, COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node), r.vm_template
          FROM projects p
          LEFT JOIN task_project_checks c ON c.project_id = p.id
          LEFT JOIN task_project_execution e ON e.project_id = p.id
@@ -208,7 +208,7 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
                AND s.instance_id IS NULL AND s.waiting_code IN (?2, ?3)
          )
          SELECT s.name, s.instance_id, s.waiting_code, s.waiting_message, s.waiting_since,
-                s.start_requested_at IS NOT NULL, s.host, s.slot_taken_at IS NOT NULL, s.start_requested_at,
+                s.start_requested_at IS NOT NULL, COALESCE((SELECT name FROM node_names WHERE id = s.host), s.host), s.slot_taken_at IS NOT NULL, s.start_requested_at,
                 s.reserved, s.task_id, p.position, i.wake_requested_at IS NOT NULL, i.wake_operation_id
          FROM task_starts s LEFT JOIN positions p ON p.task_id = s.task_id
          LEFT JOIN task_instances i ON i.task_id = s.task_id
@@ -265,10 +265,12 @@ async fn load_details(ids: &str, page: &mut Page) -> Result<()> {
     for (id, review) in brief_review::states(ids).await? {
         details.entry(id).or_default().review = review;
     }
-    let rows = sql("SELECT t.task_id, i.node, v.template
+    let rows = sql(
+        "SELECT t.task_id, (SELECT name FROM nodes WHERE id = i.node), v.template
          FROM task_instances t JOIN instances i ON i.id = t.instance_id
          LEFT JOIN instance_vm_templates v ON v.instance_id = i.id
-         WHERE t.task_id IN (SELECT value FROM json_each(?1))")?
+         WHERE t.task_id IN (SELECT value FROM json_each(?1))",
+    )?
     .bind(ids)
     .select()
     .await?;

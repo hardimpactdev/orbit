@@ -11,7 +11,7 @@ pub const ROLE: &str = "mail-dev";
 /// address: the role turns `active` only after its install saw Mailpit answer.
 pub async fn target() -> Result<Option<MailTarget>> {
     let address: Option<String> = sql(
-        "SELECT nodes.wireguard_ip FROM node_roles JOIN nodes ON nodes.name = node_roles.node
+        "SELECT nodes.wireguard_ip FROM node_roles JOIN nodes ON nodes.id = node_roles.node
          WHERE node_roles.role = ?1 AND node_roles.status = 'active' AND nodes.wireguard_ip IS NOT NULL
          ORDER BY nodes.name LIMIT 1",
     )?

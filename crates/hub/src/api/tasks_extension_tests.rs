@@ -4462,7 +4462,7 @@ async fn mac_binding(s: &TestState, project: i64, node: &str, power: &str) -> (V
     db::instances::set_vm_template(instance, "base")
         .await
         .unwrap();
-    db::sql("UPDATE task_instances SET host = ?2, slot_taken_at = ?3 WHERE task_id = ?1")
+    db::sql("UPDATE task_instances SET host = (SELECT id FROM nodes WHERE name = ?2), slot_taken_at = ?3 WHERE task_id = ?1")
         .unwrap()
         .bind(task.as_i64().unwrap())
         .bind(node)

@@ -76,7 +76,7 @@ pub struct Intermediate {
 }
 
 pub async fn intermediate(node: &str) -> Result<Option<Intermediate>> {
-    sql("SELECT node, certificate, private_key, root_sha256, domain, not_after FROM node_pki WHERE node = ?1")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node), certificate, private_key, root_sha256, domain, not_after FROM node_pki WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .select_one()
         .await?
@@ -103,7 +103,7 @@ pub fn writes() -> watch::Receiver<u64> {
 
 /// Every stored intermediate's node and end.
 pub async fn ends() -> Result<Vec<(String, DateTime<Utc>)>> {
-    sql("SELECT node, not_after FROM node_pki ORDER BY node")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node), not_after FROM node_pki ORDER BY (SELECT name FROM nodes WHERE id = node)")?
         .select()
         .await?
         .iter()
@@ -113,7 +113,7 @@ pub async fn ends() -> Result<Vec<(String, DateTime<Utc>)>> {
 
 pub async fn put_intermediate(i: &Intermediate) -> Result<()> {
     sql("INSERT INTO node_pki (node, certificate, private_key, root_sha256, domain, not_after, issued_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (node) DO UPDATE SET certificate = excluded.certificate, private_key = excluded.private_key,
             root_sha256 = excluded.root_sha256, domain = excluded.domain, not_after = excluded.not_after,
             issued_at = excluded.issued_at")?

@@ -76,7 +76,7 @@ async fn inventory(node: &str) -> db::Result<conn::Inventory> {
 
     let rows = db::sql("SELECT i.id FROM instances i
                         JOIN conn_environments e ON e.instance_id = i.id AND e.node = i.node
-                        WHERE i.node = ?1 AND i.status = 'active' AND i.power = 'awake' ORDER BY i.id")?
+                        WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND i.status = 'active' AND i.power = 'awake' ORDER BY i.id")?
         .bind(node)
         .select()
         .await?;
@@ -114,7 +114,7 @@ pub(crate) async fn annotation_deliver(
             &seal,
             call,
             PROMPT_TIMEOUT,
-            crate::operations::call_retry_window(state, &node),
+            crate::operations::call_retry_window(state, &node).await?,
         )
         .await)
 }
@@ -144,7 +144,9 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
     if starts_agent(&call.target) {
         require_approved_clis(state, &target.node).await?;
     }
-    let retry = crate::operations::call_retry_window(state, &target.node);
+    let retry = crate::operations::call_retry_window(state, &target.node)
+        .await
+        .map_err(api::ApiError::from)?;
     if matches!(call.target, rpc::TaskTurnTarget::Review { .. }) {
         review_support(
             state
@@ -260,7 +262,9 @@ pub async fn metrics(
             &target.seal,
             call,
             METRICS_TIMEOUT,
-            crate::operations::call_retry_window(state, &target.node),
+            crate::operations::call_retry_window(state, &target.node)
+                .await
+                .map_err(api::ApiError::from)?,
         )
         .await
         .map_err(|message| Refusal::new(502, "conn.metrics_failed", message))
@@ -352,15 +356,15 @@ pub(crate) async fn task_environments(
     consumer: &str,
 ) -> db::Result<std::collections::HashMap<i64, String>> {
     let rows = db::sql(
-        "SELECT i.id, i.node, c.environment_id
+        "SELECT i.id, (SELECT name FROM nodes WHERE id = i.node), c.environment_id
          FROM instances i
          JOIN instance_restricted_guests g ON g.instance_id = i.id
          JOIN conn_environments c ON c.instance_id = i.id AND c.node = i.node
-         JOIN nodes n ON n.name = i.node AND n.seal_key IS NOT NULL
+         JOIN nodes n ON n.id = i.node AND n.seal_key IS NOT NULL
          WHERE i.id IN (SELECT value FROM json_each(?1)) AND i.kind <> ?3 AND i.status = ?4 AND i.power = ?5
            AND trim(coalesce(c.environment_id, '')) <> ''
-           AND (i.node = ?2 OR EXISTS (
-               SELECT 1 FROM node_access a WHERE a.consumer = ?2 AND a.serving = i.node))",
+           AND (i.node = (SELECT id FROM nodes WHERE name = ?2) OR EXISTS (
+               SELECT 1 FROM node_access a WHERE a.consumer = (SELECT id FROM nodes WHERE name = ?2) AND a.serving = i.node))",
     )?
     .bind(db::json_list(ids)?)
     .bind(consumer)

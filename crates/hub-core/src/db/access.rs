@@ -2,12 +2,14 @@
 
 use chrono::{DateTime, Utc};
 
-use super::{Result, sql, ts};
+use super::{Result, node_ids, sql, ts};
+use crate::node_id::NodeId;
 use crate::realtime::{self, Record};
 
 /// The node record bound to a WireGuard address.
 #[derive(Debug)]
 pub struct Peer {
+    pub id: NodeId,
     pub name: String,
     pub created_at: String,
     pub wireguard_public_key: Option<String>,
@@ -15,16 +17,18 @@ pub struct Peer {
 
 /// The node whose WireGuard address is `address`, if any.
 pub async fn node_at(address: &str) -> Result<Option<Peer>> {
-    let row =
-        sql("SELECT name, created_at, wireguard_public_key FROM nodes WHERE wireguard_ip = ?1")?
-            .bind(address)
-            .select_one()
-            .await?;
+    let row = sql(
+        "SELECT name, created_at, wireguard_public_key, id FROM nodes WHERE wireguard_ip = ?1",
+    )?
+    .bind(address)
+    .select_one()
+    .await?;
     row.map(|row| {
         Ok(Peer {
             name: row.try_get(0)?,
             created_at: row.try_get(1)?,
             wireguard_public_key: row.try_get(2)?,
+            id: NodeId::read(&row, 3)?,
         })
     })
     .transpose()
@@ -40,13 +44,14 @@ pub async fn insert_operator_node(
     now: DateTime<Utc>,
 ) -> Result<bool> {
     let added = sql(
-        "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, created_at) VALUES (?1, ?2, ?2, ?3, 0, ?4)
-         ON CONFLICT (name) DO NOTHING",
+        "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, created_at) VALUES (?5, ?1, ?2, ?2, ?3, 0, ?4)
+         ON CONFLICT (name) DO NOTHING ON CONFLICT (lower(name)) DO NOTHING",
     )?
     .bind(name)
     .bind(wireguard_ip)
     .bind(platform)
     .bind(ts(now))
+    .bind(NodeId::new().to_string())
     .update()
     .await?;
     if added > 0 {
@@ -70,7 +75,7 @@ pub async fn set_address(node: &str, address: Option<&str>) -> Result<()> {
 pub async fn has_active_role(node: &str, role: &str) -> Result<bool> {
     Ok(
         sql(
-            "SELECT 1 FROM node_roles WHERE node = ?1 AND role = ?2 AND status = 'active' LIMIT 1",
+            "SELECT 1 FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND role = ?2 AND status = 'active' LIMIT 1",
         )?
         .bind(node)
         .bind(role)
@@ -80,33 +85,44 @@ pub async fn has_active_role(node: &str, role: &str) -> Result<bool> {
     )
 }
 
-/// Whether `consumer` holds a grant to `serving`.
-pub async fn has_grant(consumer: &str, serving: &str) -> Result<bool> {
+/// Whether node `consumer` holds a grant to node `serving`.
+pub async fn holds_grant(consumer: NodeId, serving: NodeId) -> Result<bool> {
     Ok(
         sql("SELECT 1 FROM node_access WHERE consumer = ?1 AND serving = ?2 LIMIT 1")?
-            .bind(consumer)
-            .bind(serving)
+            .bind(consumer.to_string())
+            .bind(serving.to_string())
             .scalar::<i64>()
             .await?
             .is_some(),
     )
 }
 
-/// Whether `consumer` holds any grant.
-pub async fn has_any_grant(consumer: &str) -> Result<bool> {
+/// Whether node `consumer` holds any grant.
+pub async fn holds_any_grant(consumer: NodeId) -> Result<bool> {
     Ok(
         sql("SELECT 1 FROM node_access WHERE consumer = ?1 LIMIT 1")?
-            .bind(consumer)
+            .bind(consumer.to_string())
             .scalar::<i64>()
             .await?
             .is_some(),
     )
+}
+
+/// [`holds_grant`] for the nodes called `consumer` and `serving` now.
+pub async fn has_grant(consumer: &str, serving: &str) -> Result<bool> {
+    match (
+        node_ids::find(consumer).await?,
+        node_ids::find(serving).await?,
+    ) {
+        (Some(consumer), Some(serving)) => holds_grant(consumer, serving).await,
+        _ => Ok(false),
+    }
 }
 
 /// Records a grant. Returns false when it exists already.
 pub async fn add_grant(consumer: &str, serving: &str, now: DateTime<Utc>) -> Result<bool> {
     let added = sql(
-        "INSERT INTO node_access (consumer, serving, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+        "INSERT INTO node_access (consumer, serving, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), (SELECT id FROM nodes WHERE name = ?2), ?3) ON CONFLICT DO NOTHING",
     )?
     .bind(consumer)
     .bind(serving)
@@ -119,7 +135,7 @@ pub async fn add_grant(consumer: &str, serving: &str, now: DateTime<Utc>) -> Res
 
 /// Deletes a grant. Returns false when there was none.
 pub async fn remove_grant(consumer: &str, serving: &str) -> Result<bool> {
-    let removed = sql("DELETE FROM node_access WHERE consumer = ?1 AND serving = ?2")?
+    let removed = sql("DELETE FROM node_access WHERE consumer = (SELECT id FROM nodes WHERE name = ?1) AND serving = (SELECT id FROM nodes WHERE name = ?2)")?
         .bind(consumer)
         .bind(serving)
         .delete()
@@ -130,7 +146,7 @@ pub async fn remove_grant(consumer: &str, serving: &str) -> Result<bool> {
 
 /// Deletes every grant to or from a node claimed for removal.
 pub async fn remove_node_grants(node: &str) -> Result<()> {
-    sql("DELETE FROM node_access WHERE consumer = ?1 OR serving = ?1")?
+    sql("DELETE FROM node_access WHERE consumer = (SELECT id FROM nodes WHERE name = ?1) OR serving = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .statement()
         .await?;
@@ -142,11 +158,11 @@ pub async fn grants_of(node: &str) -> Result<(Vec<String>, Vec<String>)> {
     let names = |rows: Vec<laravel::db::Row>| -> Result<Vec<String>> {
         rows.iter().map(|r| r.try_get(0)).collect()
     };
-    let can = sql("SELECT serving FROM node_access WHERE consumer = ?1 ORDER BY serving")?
+    let can = sql("SELECT (SELECT name FROM nodes WHERE id = serving) FROM node_access WHERE consumer = (SELECT id FROM nodes WHERE name = ?1) ORDER BY (SELECT name FROM nodes WHERE id = serving)")?
         .bind(node)
         .select()
         .await?;
-    let by = sql("SELECT consumer FROM node_access WHERE serving = ?1 ORDER BY consumer")?
+    let by = sql("SELECT (SELECT name FROM nodes WHERE id = consumer) FROM node_access WHERE serving = (SELECT id FROM nodes WHERE name = ?1) ORDER BY (SELECT name FROM nodes WHERE id = consumer)")?
         .bind(node)
         .select()
         .await?;

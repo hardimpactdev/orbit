@@ -180,7 +180,7 @@ async fn cluster_membership_uses_node_and_cluster_claims_and_checks_both_records
     create(&s, json!({"name": "Lab"})).await;
     create(&s, json!({"name": "Edge"})).await;
     let cluster_key = Key::new(ResourceKind::Cluster, "1");
-    let node_key = Key::new(ResourceKind::Node, "a");
+    let node_key = orbit_hub_core::testing::node_lock("a").await;
     for (key, code) in [
         (cluster_key, "cluster.router_busy"),
         (node_key, "node.busy"),
@@ -264,7 +264,7 @@ async fn cluster_membership_uses_node_and_cluster_claims_and_checks_both_records
     ] {
         refuse(&s, method, path, body, status, code).await;
     }
-    db::sql("UPDATE clusters SET router = 'a', router_status = 'active' WHERE id = 1")
+    db::sql("UPDATE clusters SET router = (SELECT id FROM nodes WHERE name = 'a'), router_status = 'active' WHERE id = 1")
         .unwrap()
         .statement()
         .await
@@ -330,7 +330,7 @@ async fn cluster_activation_guards_tlds_and_pending_or_active_private_routes(app
     ] {
         db::sql(
             "INSERT INTO routes (node, domain, publication, status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                 VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?5)",
         )
         .unwrap()
         .bind(node_name)
@@ -351,7 +351,7 @@ async fn cluster_activation_guards_tlds_and_pending_or_active_private_routes(app
         "route.router_required",
     )
     .await;
-    db::sql("UPDATE routes SET status = 'failed' WHERE node = 'a' AND publication = 'private'")
+    db::sql("UPDATE routes SET status = 'failed' WHERE node = (SELECT id FROM nodes WHERE name = 'a') AND publication = 'private'")
         .unwrap()
         .statement()
         .await

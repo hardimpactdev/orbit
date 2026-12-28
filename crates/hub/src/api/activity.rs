@@ -548,9 +548,9 @@ mod tests {
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
                  VALUES (1, 'app', 'app', 'app', 'internal', 'none', ?1, ?1)",
             "INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-                 VALUES (1, 1, 'n1', 'dev', 'running', ?1, ?1)",
+                 VALUES (1, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'dev', 'running', ?1, ?1)",
             "INSERT INTO tools (id, node, manager, package, status, created_at, updated_at)
-                 VALUES (101, 'n1', 'apt', 'jq', 'installed', ?1, ?1)",
+                 VALUES (101, (SELECT id FROM nodes WHERE name = 'n1'), 'apt', 'jq', 'installed', ?1, ?1)",
         ] {
             db::sql(insert).unwrap().bind(db::ts(now)).update().await.unwrap();
         }

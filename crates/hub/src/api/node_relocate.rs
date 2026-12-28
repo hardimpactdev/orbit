@@ -135,9 +135,9 @@ async fn relocate(
             ),
         ));
     }
-    ensure_no_node_claim(&state, &[source.clone(), node.clone()])?;
+    ensure_no_node_claim(&state, &[source.clone(), node.clone()]).await?;
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, &[source.clone(), node.clone()])?;
+        ensure_no_node_claim(&state, &[source.clone(), node.clone()]).await?;
         ensure_no_running_node_operation(&source).await?;
         ensure_no_running_node_operation(&node).await?;
         let current_source = find_node(&source).await?;

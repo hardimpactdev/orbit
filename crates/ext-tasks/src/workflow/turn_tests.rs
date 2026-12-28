@@ -848,7 +848,7 @@ async fn delivery_task(base: Option<&str>) -> i64 {
     let group = task_with_instance().await;
     tasks_store::sql(
         "INSERT INTO instances (id, project_id, node, branch, starting_commit)
-         VALUES (?1, 1, 'dev', ?2, ?3)",
+         VALUES (?1, 1, (SELECT id FROM nodes WHERE name = 'dev'), ?2, ?3)",
     )
     .unwrap()
     .bind(INSTANCE)

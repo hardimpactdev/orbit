@@ -1446,9 +1446,6 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
         .input
         .get("deferred_agent_pin")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    if names.iter().any(|n| state.locks.has_node_claim(n)) {
-        return None;
-    }
     let state = state.clone();
     let job: Job = Box::pin(async move {
         let mut targets = Vec::new();

@@ -775,7 +775,7 @@ async fn offline_node_remove_deletes_without_contact(app: Application) {
         .unwrap();
     // A node-level Process goes with an offline removal.
     db::sql("INSERT INTO processes (node, name, runtime, spec, desired_state, status, created_at, updated_at)
-             VALUES ('gone', 'p', 'systemd', '{}', 'running', 'active', 't', 't')")
+             VALUES ((SELECT id FROM nodes WHERE name = 'gone'), 'p', 'systemd', '{}', 'running', 'active', 't', 't')")
         .unwrap()
         .statement()
         .await
@@ -840,46 +840,46 @@ async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
         (
             "node.has_instances",
             "INSERT INTO instances (project_id, node, name, status, created_at, updated_at)
-             VALUES (1, 'n', 'i', 'active', 't', 't')",
+             VALUES (1, (SELECT id FROM nodes WHERE name = 'n'), 'i', 'active', 't', 't')",
             "DELETE FROM instances",
         ),
         (
             "node.has_database_servers",
             "INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
-             VALUES ('pg', 'pgsql', 'n', '18', 5432, 'active', 't', 't')",
+             VALUES ('pg', 'pgsql', (SELECT id FROM nodes WHERE name = 'n'), '18', 5432, 'active', 't', 't')",
             "DELETE FROM database_servers",
         ),
         (
             "node.hub_removal_forbidden",
-            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'hub', 'active', '2026-12-07 00:00:00+00:00')",
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'n'), 'hub', 'active', '2026-12-07 00:00:00+00:00')",
             "DELETE FROM node_roles",
         ),
         (
             "node.vpn_removal_forbidden",
-            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'vpn', 'active', '2026-12-07 00:00:00+00:00')",
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'n'), 'vpn', 'active', '2026-12-07 00:00:00+00:00')",
             "DELETE FROM node_roles",
         ),
         (
             "node.vpn_removal_forbidden",
-            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'dns', 'active', '2026-12-07 00:00:00+00:00')",
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'n'), 'dns', 'active', '2026-12-07 00:00:00+00:00')",
             "DELETE FROM node_roles",
         ),
         (
             "node.has_routes",
             "INSERT INTO routes (domain, publication, node, status, created_at, updated_at)
-             VALUES ('a.test', 'public', 'n', 'active', 't', 't')",
+             VALUES ('a.test', 'public', (SELECT id FROM nodes WHERE name = 'n'), 'active', 't', 't')",
             "DELETE FROM routes",
         ),
         (
             "node.has_firewall_rules",
             "INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
-             VALUES ('n', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')",
+             VALUES ((SELECT id FROM nodes WHERE name = 'n'), 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')",
             "DELETE FROM firewall_rules",
         ),
         (
             "node.has_processes",
             "INSERT INTO processes (node, name, runtime, spec, desired_state, status, created_at, updated_at)
-             VALUES ('n', 'p', 'systemd', '{}', 'running', 'active', 't', 't')",
+             VALUES ((SELECT id FROM nodes WHERE name = 'n'), 'p', 'systemd', '{}', 'running', 'active', 't', 't')",
             "DELETE FROM processes",
         ),
     ];
@@ -969,7 +969,7 @@ async fn node_remove_operation_checks_the_guards_before_contact(app: Application
     let state = state(&app).await;
     online_node(&state).await;
     exec("INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
-          VALUES ('n', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
+          VALUES ((SELECT id FROM nodes WHERE name = 'n'), 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
     .await;
     for offline in [false, true] {
         let err = crate::operations::node_remove((*state).clone(), "n".into(), offline)
@@ -1018,7 +1018,7 @@ async fn failed_node_remove_contact_leaves_the_node_whole(app: Application) {
     assert!(db::get_node("n").await.unwrap().is_some());
     assert!(!db::node_removal::claimed("n").await.unwrap());
     exec("INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
-          VALUES ('n', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
+          VALUES ((SELECT id FROM nodes WHERE name = 'n'), 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
     .await;
 }
 
@@ -1310,6 +1310,7 @@ async fn a_rolled_back_admission_leaves_no_instance_hold(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn resume_takes_back_the_instances_running_operations_hold(app: Application) {
     let state = state(&app).await;
+    orbit_hub_core::testing::ensure_node("n").await;
     let held = crate::operations::instances::instance_key(42);
     let deploy = db::Operation {
         id: uuid::Uuid::new_v4(),
@@ -1336,7 +1337,7 @@ async fn resume_takes_back_the_instances_running_operations_hold(app: Applicatio
     assert!(!restarted.locks.held(&held));
     // A claim on the node parks the rebuilt deploy before it starts, so its failure on the missing Instance cannot
     // release the hold before the check.
-    let node = crate::locks::Key::new(crate::locks::ResourceKind::Node, "n");
+    let node = orbit_hub_core::testing::node_lock("n").await;
     let parked = restarted.locks.try_claim([node.clone()]).unwrap();
     crate::operations::resume(&restarted).await.unwrap();
     assert!(
@@ -1396,7 +1397,7 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
     assert!(
         restarted
             .locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &["n".into()])
+            .try_claim([orbit_hub_core::testing::node_lock("n").await])
             .is_err()
     );
 }
@@ -1677,15 +1678,8 @@ async fn role_add_refuses_conflict_with_installing_removing_or_failed_role(app: 
             .await
             .unwrap();
         // While pending, hold the node lock as an active install does: role conflict still wins over node.busy.
-        let _claim = (role_status == "pending").then(|| {
-            state
-                .locks
-                .try_claim_all(
-                    crate::locks::ResourceKind::Node,
-                    std::slice::from_ref(&name),
-                )
-                .unwrap()
-        });
+        let lock = orbit_hub_core::testing::node_lock(&name).await;
+        let _claim = (role_status == "pending").then(|| state.locks.try_claim([lock]).unwrap());
 
         let (status, res) = call(
             &state,
@@ -1980,15 +1974,15 @@ async fn role_remove_refuses_while_the_role_serves_records(app: Application) {
     .await;
     exec(
         "INSERT INTO instances (project_id, node, name, status, kind, created_at, updated_at)
-          VALUES (1, 'n', 'i', 'active', 'development', 't', 't')",
+          VALUES (1, (SELECT id FROM nodes WHERE name = 'n'), 'i', 'active', 'development', 't', 't')",
     )
     .await;
     exec("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
-          VALUES ('pg', 'pgsql', 'n', '18', 5432, 'active', 't', 't')")
+          VALUES ('pg', 'pgsql', (SELECT id FROM nodes WHERE name = 'n'), '18', 5432, 'active', 't', 't')")
     .await;
     exec(
         "INSERT INTO routes (domain, publication, node, status, created_at, updated_at)
-          VALUES ('a.test', 'public', 'n', 'active', 't', 't')",
+          VALUES ('a.test', 'public', (SELECT id FROM nodes WHERE name = 'n'), 'active', 't', 't')",
     )
     .await;
     let remove = async |role: &str| {
@@ -2038,7 +2032,7 @@ async fn role_remove_operation_checks_the_guards_before_contact(app: Application
         .await
         .unwrap();
     exec("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
-          VALUES ('pg', 'pgsql', 'n', '18', 5432, 'active', 't', 't')")
+          VALUES ('pg', 'pgsql', (SELECT id FROM nodes WHERE name = 'n'), '18', 5432, 'active', 't', 't')")
     .await;
     let err = crate::operations::role_remove(
         (*state).clone(),
@@ -2074,11 +2068,11 @@ async fn node_remove_refuses_a_node_with_a_clone_source(app: Application) {
     .await;
     exec(
         "INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-          VALUES (1, 1, 'n', 'source', 'active', 't', 't')",
+          VALUES (1, 1, (SELECT id FROM nodes WHERE name = 'n'), 'source', 'active', 't', 't')",
     )
     .await;
     exec("INSERT INTO instances (project_id, node, name, status, source_instance_id, created_at, updated_at)
-          VALUES (1, 'm', 'clone', 'active', 1, 't', 't')")
+          VALUES (1, (SELECT id FROM nodes WHERE name = 'm'), 'clone', 'active', 1, 't', 't')")
     .await;
     for body in [
         json!({"force": true}),
@@ -2491,6 +2485,7 @@ async fn role_add_and_remove_refuse_immutable_roles_after_enrollment(app: Applic
 #[laravel::test(app = crate::app::testing)]
 async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: Application) {
     let state = state(&app).await;
+    orbit_hub_core::testing::ensure_node("other").await;
     db::insert_node("busy", "10.0.0.36", &[], Utc::now())
         .await
         .unwrap();
@@ -2501,7 +2496,7 @@ async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: A
     // 1. In-memory node lock refuses both role:add and role:remove with 409 operation.target_busy.
     let held = state
         .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, &["busy".into()])
+        .try_claim([orbit_hub_core::testing::node_lock("busy").await])
         .unwrap();
     let (status, res) = call(
         &state,
@@ -2739,7 +2734,7 @@ async fn the_last_public_web_role_stays_while_mail_dev_would_be_left_with_public
     }
     exec(
         "INSERT INTO routes (domain, publication, node, status, upstream, created_at, updated_at)
-          VALUES ('site.test', 'public', 'n', 'active', 'http://10.0.0.9:80', 't', 't')",
+          VALUES ('site.test', 'public', (SELECT id FROM nodes WHERE name = 'n'), 'active', 'http://10.0.0.9:80', 't', 't')",
     )
     .await;
     let refused = async |role: &str| {
@@ -2789,7 +2784,7 @@ async fn role_remove_non_active_caddy_sibling_does_not_bypass_has_routes(app: Ap
         .unwrap();
     exec(
         "INSERT INTO routes (domain, publication, node, status, created_at, updated_at)
-          VALUES ('site.test', 'public', 'n', 'active', 't', 't')",
+          VALUES ('site.test', 'public', (SELECT id FROM nodes WHERE name = 'n'), 'active', 't', 't')",
     )
     .await;
 
@@ -3019,6 +3014,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
         db::set_role("y", "database", "active", Utc::now()).await.unwrap();
         db::record_seal_key("y", &agent.seal_key("y")).await.unwrap();
         crate::presence::test_seen("y", "0.1.0", Utc::now()).await.unwrap();
+        orbit_hub_core::testing::ensure_node("other").await;
         for (op_node, op_kind, op_input) in [
             ("y", crate::operations::kind::NODE_ADD, json!({"name": "y", "roles": []})),
             ("y", crate::operations::kind::NODE_REMOVE, json!({"offline": false, "force": true})),
@@ -3981,7 +3977,7 @@ fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
             role.status, "failed",
             "partial role removal failure must mark role failed, not restore active"
         );
-        let raw_ws_rows: i64 = db::sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = 'ws1'")
+        let raw_ws_rows: i64 = db::sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = (SELECT id FROM nodes WHERE name = 'ws1')")
             .unwrap()
             .scalar()
             .await
@@ -4660,6 +4656,7 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
         );
 
         // Durable running Operations across all holding node kinds refuse credentials with 409.
+        orbit_hub_core::testing::ensure_node("other").await;
         for (op_node, op_kind, op_input) in [
             ("app-1", crate::operations::kind::NODE_ADD, json!({})),
             ("app-1", crate::operations::kind::NODE_REMOVE, json!({})),

@@ -791,7 +791,7 @@ fn migrated_database() -> Vec<u8> {
 const PRESENT_NAMES: [&str; 3] = [
     "2026_12_26_120000_hub_release_names",
     "2026_12_26_950000_fold_factory_tables",
-    orbit_hub_core::db::hub_names::MIGRATION,
+    orbit_hub_core::db::hub_names::AGENT_SLOT,
 ];
 
 /// Migrates as the release before [`PRESENT_NAMES`] did, through the same migrations. Until [`to_present_names`], another
@@ -801,7 +801,7 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
     migrate_without(&PRESENT_NAMES).await
 }
 
-/// Migrates as a release without the migrations `names` did. Until [`to_present_names`], another [`migrate`] still leaves
+/// Migrates as a release without the migrations `names` did, which had not given nodes their identities either. Until [`to_present_names`], another [`migrate`] still leaves
 /// them out.
 #[cfg(test)]
 pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<()> {
@@ -812,9 +812,11 @@ pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<(
     }
     .migrate(|_| {})
     .await?;
+    let identities = orbit_hub_core::db::node_ids::upgrade::MIGRATION;
+    let names: std::collections::BTreeSet<_> = names.iter().copied().chain([identities]).collect();
     for name in names {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?
-            .bind(*name)
+            .bind(name)
             .statement()
             .await?;
     }
@@ -1465,15 +1467,16 @@ mod tests {
         let (dir, app) = scratch("agent-tool-backfill");
         laravel::testing::__run(app.scope(async || {
             migrate().await.unwrap();
+            crate::db::insert_node("linux", "10.0.0.1", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            orbit_hub_core::testing::before_node_ids().await;
             for statement in [
                 "INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('mac', '10.44.0.6', 'macos', 1, '2026-12-01T00:00:00Z')",
                 "INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('ipad', '10.44.0.7', 'ipados', 0, '2026-12-01T00:00:00Z')",
             ] {
                 crate::db::sql(statement).unwrap().statement().await.unwrap();
             }
-            crate::db::insert_node("linux", "10.0.0.1", &[], chrono::Utc::now())
-                .await
-                .unwrap();
             let agent_tools = async || -> Vec<String> {
                 crate::db::sql(
                     "SELECT node || ' ' || status || ' ' || owned FROM tools
@@ -1496,11 +1499,14 @@ mod tests {
                     .await
                     .unwrap();
                 migrate().await.unwrap();
+                // The backfill names nodes, as the database did when it came.
+                orbit_hub_core::testing::before_node_ids().await;
                 assert_eq!(
                     agent_tools().await,
                     ["linux installed 1", "mac installed 1"]
                 );
             }
+            migrate().await.unwrap();
             let mac = crate::db::tools::find("mac", "agent", "orbit-agent")
                 .await
                 .unwrap()
@@ -1524,6 +1530,7 @@ mod tests {
             crate::db::insert_node("both-node", "10.0.0.11", &[], chrono::Utc::now())
                 .await
                 .unwrap();
+            orbit_hub_core::testing::before_node_ids().await;
             // Simulate legacy-node having only an old `agent` row and both-node having both rows.
             crate::db::sql(
                 "UPDATE tools SET manager = 'agent', desired_version = 'v1'
@@ -1558,7 +1565,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
-            for _ in 0..2 {
+            for again in [false, true] {
+                if again {
+                    orbit_hub_core::testing::before_node_ids().await;
+                }
                 crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
                     .unwrap()
                     .bind(MIGRATION)
@@ -1612,6 +1622,7 @@ mod tests {
         };
         laravel::testing::__run(app.scope(async || {
             migrate().await.unwrap();
+            orbit_hub_core::testing::before_node_ids().await;
             run("ALTER TABLE github_oauth_states DROP COLUMN redirect_uri").await;
             crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
                 .unwrap()
@@ -1741,7 +1752,7 @@ mod tests {
             .unwrap();
             crate::db::sql(
                 "INSERT INTO instances (id, project_id, node, worker_node, name, status, kind, created_at, updated_at)
-                 VALUES (10, 1, 'n1', 'n2', 'production', 'active', 'production', 't', 't')",
+                 VALUES (10, 1, (SELECT id FROM nodes WHERE name = 'n1'), (SELECT id FROM nodes WHERE name = 'n2'), 'production', 'active', 'production', 't', 't')",
             )
             .unwrap()
             .statement()
@@ -1757,14 +1768,15 @@ mod tests {
                     .to_string()
                     .contains("node.has_instances")
             );
-            crate::db::sql("INSERT INTO node_removals (node, created_at) VALUES ('n3', 't')")
+            crate::db::sql("INSERT INTO node_removals (node, created_at)
+                 VALUES ((SELECT id FROM nodes WHERE name = 'n3'), 't')")
                 .unwrap()
                 .statement()
                 .await
                 .unwrap();
             let insert_removing_worker = crate::db::sql(
                 "INSERT INTO instances (id, project_id, node, worker_node, name, status, kind, created_at, updated_at)
-                 VALUES (11, 1, 'n1', 'n3', 'staging', 'active', 'production', 't', 't')",
+                 VALUES (11, 1, (SELECT id FROM nodes WHERE name = 'n1'), (SELECT id FROM nodes WHERE name = 'n3'), 'staging', 'active', 'production', 't', 't')",
             )
             .unwrap()
             .statement()
@@ -1776,7 +1788,7 @@ mod tests {
                     .contains("node.removing")
             );
             let update_removing_worker =
-                crate::db::sql("UPDATE instances SET worker_node = 'n3' WHERE id = 10")
+                crate::db::sql("UPDATE instances SET worker_node = (SELECT id FROM nodes WHERE name = 'n3') WHERE id = 10")
                     .unwrap()
                     .statement()
                     .await;
@@ -1920,7 +1932,7 @@ mod tests {
                     .collect()
             };
             migrate_to_former_names().await.unwrap();
-            crate::db::insert_node("build", "10.0.0.1", &[], chrono::Utc::now()).await.unwrap();
+            run("INSERT INTO nodes (name, host, created_at) VALUES ('build', '10.0.0.1', 't')").await;
             run("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
                     (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't'),
                     (2, 'Blog', 'blog', 'BLG', 'laravel-app', 'none', 't', 't')")
@@ -2220,16 +2232,13 @@ mod tests {
             ),
         ];
         laravel::testing::__run(app.scope(async || {
-            migrate_without(&[hub_names::MIGRATION]).await.unwrap();
+            migrate_without(&[hub_names::AGENT_SLOT]).await.unwrap();
             to_present_names().await.unwrap();
             for (id, (manager, package, url, _)) in (1_i64..).zip(&tools) {
-                crate::db::insert_node(&format!("n{id}"), "10.0.0.1", &[], chrono::Utc::now())
-                    .await
-                    .unwrap();
-                crate::db::sql("DELETE FROM tools WHERE node = ?1")
+                crate::db::sql("INSERT INTO nodes (name, host, created_at) VALUES (?1, '10.0.0.1', 't')")
                     .unwrap()
                     .bind(format!("n{id}"))
-                    .delete()
+                    .statement()
                     .await
                     .unwrap();
                 crate::db::sql(
@@ -2279,9 +2288,8 @@ mod tests {
 
             migrate_to_former_names().await.unwrap();
             to_present_names().await.unwrap();
-            db::insert_node("existing", "10.0.0.8", &[], chrono::Utc::now())
-                .await
-                .unwrap();
+            db::sql("INSERT INTO nodes (name, host, created_at) VALUES ('existing', '10.0.0.8', '2026-12-18 00:00:00+00:00')")
+                .unwrap().statement().await.unwrap();
             db::sql("INSERT INTO projects (name, slug, code, type, source_access, created_at, updated_at)
                      VALUES ('Existing', 'existing', 'EXI', 'generic', 'github_app', 't', 't')")
                 .unwrap().statement().await.unwrap();
@@ -2425,6 +2433,7 @@ mod tests {
             use crate::db;
             migrate().await.unwrap();
             let fresh = schema().await;
+            orbit_hub_core::testing::before_node_ids().await;
             remove_access_schema().await;
             // An extension can add a pending migration while the core record is already present.
             db::sql("DROP TABLE probe_project_settings")
@@ -2537,10 +2546,11 @@ mod tests {
             let now = Utc::now();
             let first = Uuid::new_v4();
             let second = Uuid::new_v4();
+            db::insert_node("sabre", "10.0.0.1", &[], now).await.unwrap();
             for op in [first, second] {
                 db::sql(
                     "INSERT INTO operations (id, node, kind, params, status, created_at)
-                     VALUES (?1, 'sabre', 'ci.scaleset_proof', '{}', 'running', '2026-12-15T12:00:00Z')",
+                     VALUES (?1, (SELECT id FROM nodes WHERE name = 'sabre'), 'ci.scaleset_proof', '{}', 'running', '2026-12-15T12:00:00Z')",
                 )
                 .unwrap()
                 .bind(op.to_string())
@@ -2642,10 +2652,11 @@ mod tests {
             let op1 = Uuid::new_v4();
             let op_dup_slot = Uuid::new_v4();
             let op_dup_label = Uuid::new_v4();
+            db::insert_node("nick", "10.0.0.1", &[], now).await.unwrap();
             for op in [op0, op1, op_dup_slot, op_dup_label] {
                 db::sql(
                     "INSERT INTO operations (id, node, kind, params, status, created_at)
-                     VALUES (?1, 'nick', 'ci.scaleset_macos_native', '{}', 'running', '2026-12-15T18:00:00Z')",
+                     VALUES (?1, (SELECT id FROM nodes WHERE name = 'nick'), 'ci.scaleset_macos_native', '{}', 'running', '2026-12-15T18:00:00Z')",
                 )
                 .unwrap()
                 .bind(op.to_string())

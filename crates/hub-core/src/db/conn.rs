@@ -85,7 +85,7 @@ pub async fn reserve(
     let now = ts(now);
     sql(
         "INSERT INTO conn_environments (instance_id, node, port, url, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?5)",
     )?
     .bind(instance_id)
     .bind(node)
@@ -139,12 +139,12 @@ pub async fn port_reserved(node: &str, port: u16) -> Result<bool> {
 /// there. An Instance's Remote Control port follows its server's.
 async fn used_ports(node: &str) -> Result<Vec<u16>> {
     sql(
-        "SELECT port, created_at, instance_id, 0 FROM conn_environments WHERE node = ?1
+        "SELECT port, created_at, instance_id, 0 FROM conn_environments WHERE node = (SELECT id FROM nodes WHERE name = ?1)
          UNION ALL
          SELECT remote_control_port, created_at, instance_id, 1 FROM conn_environments
-             WHERE node = ?1 AND remote_control_port IS NOT NULL
+             WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND remote_control_port IS NOT NULL
          UNION ALL
-         SELECT port, created_at, instance_id, 0 FROM conn_port_reservations WHERE node = ?1
+         SELECT port, created_at, instance_id, 0 FROM conn_port_reservations WHERE node = (SELECT id FROM nodes WHERE name = ?1)
          ORDER BY 2, 3, 4",
     )?
     .bind(node)
@@ -164,7 +164,7 @@ pub async fn hold_port(
     now: DateTime<Utc>,
 ) -> Result<bool> {
     let taken = sql("SELECT 1 FROM conn_environments
-             WHERE node = ?1 AND (port = ?2 OR remote_control_port = ?2) AND instance_id != ?3")?
+             WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND (port = ?2 OR remote_control_port = ?2) AND instance_id != ?3")?
     .bind(node)
     .bind(i64::from(port))
     .bind(instance_id)
@@ -176,7 +176,7 @@ pub async fn hold_port(
     }
     sql(
         "INSERT INTO conn_port_reservations (node, port, instance_id, created_at)
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (node, port) DO NOTHING",
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4) ON CONFLICT (node, port) DO NOTHING",
     )?
     .bind(node)
     .bind(i64::from(port))
@@ -185,7 +185,7 @@ pub async fn hold_port(
     .statement()
     .await?;
     let holder: Option<i64> =
-        sql("SELECT instance_id FROM conn_port_reservations WHERE node = ?1 AND port = ?2")?
+        sql("SELECT instance_id FROM conn_port_reservations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND port = ?2")?
             .bind(node)
             .bind(i64::from(port))
             .select_one()
@@ -197,7 +197,7 @@ pub async fn hold_port(
 
 /// Lets go of the port the Instance's transfer held on `node`.
 pub async fn release_port(instance_id: i64, node: &str, port: u16) -> Result<()> {
-    sql("DELETE FROM conn_port_reservations WHERE node = ?1 AND port = ?2 AND instance_id = ?3")?
+    sql("DELETE FROM conn_port_reservations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND port = ?2 AND instance_id = ?3")?
         .bind(node)
         .bind(i64::from(port))
         .bind(instance_id)
@@ -217,7 +217,7 @@ pub async fn release_ports(instance_id: i64) -> Result<()> {
 
 /// Lets go of every port any transfer held on `node`.
 pub async fn release_node_ports(node: &str) -> Result<()> {
-    sql("DELETE FROM conn_port_reservations WHERE node = ?1")?
+    sql("DELETE FROM conn_port_reservations WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .statement()
         .await?;
@@ -226,7 +226,7 @@ pub async fn release_node_ports(node: &str) -> Result<()> {
 
 /// Releases any transfer port reservations targeting a node that no longer exists.
 pub async fn release_orphaned_node_ports() -> Result<()> {
-    sql("DELETE FROM conn_port_reservations WHERE node NOT IN (SELECT name FROM nodes)")?
+    sql("DELETE FROM conn_port_reservations WHERE node NOT IN (SELECT id FROM nodes)")?
         .statement()
         .await?;
     Ok(())
@@ -234,7 +234,7 @@ pub async fn release_orphaned_node_ports() -> Result<()> {
 
 /// The ports the Instance's transfers hold, as `(node, port)`.
 pub async fn held_ports(instance_id: i64) -> Result<Vec<(String, u16)>> {
-    sql("SELECT node, port FROM conn_port_reservations WHERE instance_id = ?1 ORDER BY node, port")?
+    sql("SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node), port FROM conn_port_reservations WHERE instance_id = ?1 ORDER BY COALESCE((SELECT name FROM node_names WHERE id = node), node), port")?
         .bind(instance_id)
         .select()
         .await?
@@ -259,7 +259,7 @@ pub async fn relocate(
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql(
-        "UPDATE conn_environments SET node = ?2, port = ?3, url = ?4, remote_control_port = NULL, updated_at = ?5
+        "UPDATE conn_environments SET node = (SELECT id FROM nodes WHERE name = ?2), port = ?3, url = ?4, remote_control_port = NULL, updated_at = ?5
          WHERE instance_id = ?1",
     )?
         .bind(instance_id)
@@ -273,7 +273,7 @@ pub async fn relocate(
 }
 
 pub async fn get(instance_id: i64) -> Result<Option<Environment>> {
-    sql("SELECT instance_id, node, port, url, environment_id, remote_control_port FROM conn_environments WHERE instance_id = ?1")?
+    sql("SELECT instance_id, COALESCE((SELECT name FROM node_names WHERE id = node), node), port, url, environment_id, remote_control_port FROM conn_environments WHERE instance_id = ?1")?
         .bind(instance_id)
         .select_one()
         .await?
@@ -284,7 +284,7 @@ pub async fn get(instance_id: i64) -> Result<Option<Environment>> {
 
 /// The server whose environment id is `id`.
 pub async fn by_environment(id: &str) -> Result<Option<Environment>> {
-    sql("SELECT instance_id, node, port, url, environment_id, remote_control_port FROM conn_environments WHERE environment_id = ?1")?
+    sql("SELECT instance_id, COALESCE((SELECT name FROM node_names WHERE id = node), node), port, url, environment_id, remote_control_port FROM conn_environments WHERE environment_id = ?1")?
         .bind(id)
         .select_one()
         .await?
@@ -345,8 +345,8 @@ fn held(r: &Row) -> Result<Held> {
 
 /// The consumer's open session on the Instance: `issuing` or `held`.
 pub async fn open(instance_id: i64, consumer: &str) -> Result<Option<Held>> {
-    sql("SELECT id, instance_id, consumer, subject, status, session_id, token FROM conn_held_sessions
-         WHERE instance_id = ?1 AND consumer = ?2 AND status IN ('issuing', 'held')")?
+    sql("SELECT id, instance_id, (SELECT name FROM nodes WHERE id = consumer), subject, status, session_id, token FROM conn_held_sessions
+         WHERE instance_id = ?1 AND consumer = (SELECT id FROM nodes WHERE name = ?2) AND status IN ('issuing', 'held')")?
     .bind(instance_id)
     .bind(consumer)
     .select_one()
@@ -357,7 +357,7 @@ pub async fn open(instance_id: i64, consumer: &str) -> Result<Option<Held>> {
 }
 
 pub async fn get_held(id: i64) -> Result<Option<Held>> {
-    sql("SELECT id, instance_id, consumer, subject, status, session_id, token FROM conn_held_sessions WHERE id = ?1")?
+    sql("SELECT id, instance_id, (SELECT name FROM nodes WHERE id = consumer), subject, status, session_id, token FROM conn_held_sessions WHERE id = ?1")?
         .bind(id)
         .select_one()
         .await?
@@ -375,7 +375,7 @@ pub async fn insert_issuing(
 ) -> Result<i64> {
     let now = ts(now);
     sql("INSERT INTO conn_held_sessions (instance_id, consumer, subject, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id")?
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?5) RETURNING id")?
     .bind(instance_id)
     .bind(consumer)
     .bind(subject)
@@ -453,8 +453,8 @@ pub async fn mark_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) ->
     let ts_now = ts(now);
     sql(
         "UPDATE conn_held_sessions SET status = ?3, token = NULL, updated_at = ?4
-         WHERE consumer = ?1 AND status IN ('issuing', 'held')
-           AND instance_id IN (SELECT id FROM instances WHERE node = ?2)",
+         WHERE consumer = (SELECT id FROM nodes WHERE name = ?1) AND status IN ('issuing', 'held')
+           AND instance_id IN (SELECT id FROM instances WHERE node = (SELECT id FROM nodes WHERE name = ?2))",
     )?
     .bind(consumer)
     .bind(serving)
@@ -475,8 +475,10 @@ pub struct Revocation {
 
 /// Open sessions to check against the receiving node's grants before a transfer publishes the server.
 pub async fn open_consumers(instance_id: i64) -> Result<Vec<(i64, String)>> {
-    sql("SELECT id, consumer FROM conn_held_sessions
-         WHERE instance_id = ?1 AND status IN ('issuing', 'held') ORDER BY id")?
+    sql(
+        "SELECT id, (SELECT name FROM nodes WHERE id = consumer) FROM conn_held_sessions
+         WHERE instance_id = ?1 AND status IN ('issuing', 'held') ORDER BY id",
+    )?
     .bind(instance_id)
     .select()
     .await?
@@ -504,14 +506,14 @@ pub async fn transfer_revocations(instance_id: i64) -> Result<Vec<Revocation>> {
 
 /// Every Conn access edge using a node as either consumer or serving host (Instances and host Conn Servers).
 pub async fn identity_session_edges(node: &str) -> Result<Vec<(String, String)>> {
-    sql("SELECT consumer, serving FROM (
+    sql("SELECT (SELECT name FROM nodes WHERE id = consumer), (SELECT name FROM nodes WHERE id = serving) FROM (
              SELECT s.consumer AS consumer, i.node AS serving
              FROM conn_held_sessions s JOIN instances i ON i.id = s.instance_id
-             WHERE s.consumer = ?1 OR i.node = ?1
+             WHERE s.consumer = (SELECT id FROM nodes WHERE name = ?1) OR i.node = (SELECT id FROM nodes WHERE name = ?1)
              UNION
              SELECT s.consumer AS consumer, s.node AS serving
              FROM conn_node_held_sessions s
-             WHERE s.consumer = ?1 OR s.node = ?1
+             WHERE s.consumer = (SELECT id FROM nodes WHERE name = ?1) OR s.node = (SELECT id FROM nodes WHERE name = ?1)
          ) ORDER BY 1, 2")?
     .bind(node)
     .select()
@@ -524,7 +526,7 @@ pub async fn identity_session_edges(node: &str) -> Result<Vec<(String, String)>>
 /// The Instances of `serving` on whose server `consumer` still has sessions to revoke.
 pub async fn revoking_instances(consumer: &str, serving: &str) -> Result<Vec<i64>> {
     sql("SELECT DISTINCT s.instance_id FROM conn_held_sessions s JOIN instances i ON i.id = s.instance_id
-         WHERE s.consumer = ?1 AND i.node = ?2 AND s.status = 'revoking' ORDER BY s.instance_id")?
+         WHERE s.consumer = (SELECT id FROM nodes WHERE name = ?1) AND i.node = (SELECT id FROM nodes WHERE name = ?2) AND s.status = 'revoking' ORDER BY s.instance_id")?
     .bind(consumer)
     .bind(serving)
     .select()
@@ -536,8 +538,8 @@ pub async fn revoking_instances(consumer: &str, serving: &str) -> Result<Vec<i64
 
 /// The sessions of `consumer` to revoke on the Instance's server.
 pub async fn revoking(instance_id: i64, consumer: &str) -> Result<Vec<Held>> {
-    sql("SELECT id, instance_id, consumer, subject, status, session_id, token FROM conn_held_sessions
-         WHERE instance_id = ?1 AND consumer = ?2 AND status = 'revoking' ORDER BY id")?
+    sql("SELECT id, instance_id, (SELECT name FROM nodes WHERE id = consumer), subject, status, session_id, token FROM conn_held_sessions
+         WHERE instance_id = ?1 AND consumer = (SELECT id FROM nodes WHERE name = ?2) AND status = 'revoking' ORDER BY id")?
     .bind(instance_id)
     .bind(consumer)
     .select()
@@ -599,7 +601,7 @@ pub async fn serving_node(environment_id: &str) -> Result<Option<String>> {
     if let Some(env) = by_environment(environment_id).await? {
         return Ok(Some(env.node));
     }
-    sql("SELECT node FROM conn_node_environments WHERE environment_id = ?1")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node) FROM conn_node_environments WHERE environment_id = ?1")?
         .bind(environment_id)
         .scalar()
         .await
@@ -607,8 +609,8 @@ pub async fn serving_node(environment_id: &str) -> Result<Option<String>> {
 
 pub async fn node_env(node: &str) -> Result<Option<NodeEnvironment>> {
     sql(
-        "SELECT node, environment_id, label, url, admin_session, admin_session_expires_at, is_primary_agent
-         FROM conn_node_environments WHERE node = ?1",
+        "SELECT (SELECT name FROM nodes WHERE id = node), environment_id, label, url, admin_session, admin_session_expires_at, is_primary_agent
+         FROM conn_node_environments WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )?
     .bind(node)
     .select_one()
@@ -620,7 +622,7 @@ pub async fn node_env(node: &str) -> Result<Option<NodeEnvironment>> {
 
 pub async fn node_env_by_environment(id: &str) -> Result<Option<NodeEnvironment>> {
     sql(
-        "SELECT node, environment_id, label, url, admin_session, admin_session_expires_at, is_primary_agent
+        "SELECT (SELECT name FROM nodes WHERE id = node), environment_id, label, url, admin_session, admin_session_expires_at, is_primary_agent
          FROM conn_node_environments WHERE environment_id = ?1",
     )?
     .bind(id)
@@ -632,8 +634,8 @@ pub async fn node_env_by_environment(id: &str) -> Result<Option<NodeEnvironment>
 }
 
 pub async fn node_env_summary(node: &str) -> Result<Option<NodeEnvironmentSummary>> {
-    sql("SELECT node, environment_id, label, url, is_primary_agent
-         FROM conn_node_environments WHERE node = ?1")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node), environment_id, label, url, is_primary_agent
+         FROM conn_node_environments WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
     .bind(node)
     .select_one()
     .await?
@@ -643,8 +645,8 @@ pub async fn node_env_summary(node: &str) -> Result<Option<NodeEnvironmentSummar
 }
 
 pub async fn list_node_env_summaries() -> Result<Vec<NodeEnvironmentSummary>> {
-    sql("SELECT node, environment_id, label, url, is_primary_agent
-         FROM conn_node_environments ORDER BY node")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node), environment_id, label, url, is_primary_agent
+         FROM conn_node_environments ORDER BY (SELECT name FROM nodes WHERE id = node)")?
     .select()
     .await?
     .iter()
@@ -673,7 +675,7 @@ pub async fn upsert_node_env(
     if primary {
         sql(
             "UPDATE conn_node_environments SET is_primary_agent = 0, updated_at = ?2
-             WHERE node <> ?1 AND is_primary_agent = 1",
+             WHERE node IS NOT (SELECT id FROM nodes WHERE name = ?1) AND is_primary_agent = 1",
         )?
         .bind(node)
         .bind(&ts_now)
@@ -686,7 +688,7 @@ pub async fn upsert_node_env(
         // A new environment_id is a new server. The caller revoked the old server's sessions first; a row left is one
         // the old server never confirmed gone, so the replacement refuses rather than forget it.
         if current.environment_id != environment_id
-            && sql("SELECT EXISTS (SELECT 1 FROM conn_node_held_sessions WHERE node = ?1)")?
+            && sql("SELECT EXISTS (SELECT 1 FROM conn_node_held_sessions WHERE node = (SELECT id FROM nodes WHERE name = ?1))")?
                 .bind(node)
                 .scalar::<i64>()
                 .await?
@@ -700,7 +702,7 @@ pub async fn upsert_node_env(
         sql("UPDATE conn_node_environments
              SET environment_id = ?2, label = ?3, url = ?4, admin_session = ?5,
                  admin_session_expires_at = ?6, is_primary_agent = ?7, updated_at = ?8
-             WHERE node = ?1")?
+             WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .bind(environment_id)
         .bind(label)
@@ -715,7 +717,7 @@ pub async fn upsert_node_env(
         sql("INSERT INTO conn_node_environments
                  (node, environment_id, label, url, admin_session, admin_session_expires_at,
                   is_primary_agent, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)")?
+             VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)")?
         .bind(node)
         .bind(environment_id)
         .bind(label)
@@ -736,7 +738,7 @@ pub async fn upsert_node_env(
 /// registration never deletes a newer one.
 pub async fn delete_node_env(node: &str, environment_id: &str) -> Result<bool> {
     let deleted =
-        sql("DELETE FROM conn_node_environments WHERE node = ?1 AND environment_id = ?2")?
+        sql("DELETE FROM conn_node_environments WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND environment_id = ?2")?
             .bind(node)
             .bind(environment_id)
             .delete()
@@ -776,9 +778,9 @@ fn node_held(r: &Row) -> Result<NodeHeld> {
 
 pub async fn open_node_held(node: &str, consumer: &str) -> Result<Option<NodeHeld>> {
     sql(
-        "SELECT id, node, consumer, label, status, session_id, token, subject
+        "SELECT id, (SELECT name FROM nodes WHERE id = node), (SELECT name FROM nodes WHERE id = consumer), label, status, session_id, token, subject
          FROM conn_node_held_sessions
-         WHERE node = ?1 AND consumer = ?2 AND status IN ('issuing', 'held')",
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND consumer = (SELECT id FROM nodes WHERE name = ?2) AND status IN ('issuing', 'held')",
     )?
     .bind(node)
     .bind(consumer)
@@ -800,7 +802,7 @@ pub async fn insert_node_issuing(
     let ts_now = ts(now);
     sql(
         "INSERT INTO conn_node_held_sessions (node, consumer, label, subject, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING id",
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6, ?6) RETURNING id",
     )?
     .bind(node)
     .bind(consumer)
@@ -858,7 +860,7 @@ pub async fn mark_node_held_revoking(id: i64, now: DateTime<Utc>) -> Result<()> 
 pub async fn mark_node_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE conn_node_held_sessions SET status = ?3, token = NULL, updated_at = ?4
-         WHERE consumer = ?1 AND node = ?2 AND status IN ('issuing', 'held')",
+         WHERE consumer = (SELECT id FROM nodes WHERE name = ?1) AND node = (SELECT id FROM nodes WHERE name = ?2) AND status IN ('issuing', 'held')",
     )?
     .bind(consumer)
     .bind(serving)
@@ -872,7 +874,7 @@ pub async fn mark_node_revoking(consumer: &str, serving: &str, now: DateTime<Utc
 pub async fn mark_all_node_sessions_revoking(serving: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE conn_node_held_sessions SET status = ?2, token = NULL, updated_at = ?3
-         WHERE node = ?1 AND status IN ('issuing', 'held')",
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status IN ('issuing', 'held')",
     )?
     .bind(serving)
     .bind(status::REVOKING)
@@ -884,9 +886,9 @@ pub async fn mark_all_node_sessions_revoking(serving: &str, now: DateTime<Utc>) 
 
 pub async fn revoking_node_sessions(consumer: &str, serving: &str) -> Result<Vec<NodeHeld>> {
     sql(
-        "SELECT id, node, consumer, label, status, session_id, token, subject
+        "SELECT id, (SELECT name FROM nodes WHERE id = node), (SELECT name FROM nodes WHERE id = consumer), label, status, session_id, token, subject
          FROM conn_node_held_sessions
-         WHERE consumer = ?1 AND node = ?2 AND status = 'revoking' ORDER BY id",
+         WHERE consumer = (SELECT id FROM nodes WHERE name = ?1) AND node = (SELECT id FROM nodes WHERE name = ?2) AND status = 'revoking' ORDER BY id",
     )?
     .bind(consumer)
     .bind(serving)
@@ -898,7 +900,7 @@ pub async fn revoking_node_sessions(consumer: &str, serving: &str) -> Result<Vec
 }
 
 pub async fn revoking_node_edges() -> Result<Vec<(String, String)>> {
-    sql("SELECT DISTINCT consumer, node FROM conn_node_held_sessions
+    sql("SELECT DISTINCT (SELECT name FROM nodes WHERE id = consumer), (SELECT name FROM nodes WHERE id = node) FROM conn_node_held_sessions
          WHERE status = 'revoking' ORDER BY 1, 2")?
     .select()
     .await?
@@ -909,9 +911,9 @@ pub async fn revoking_node_edges() -> Result<Vec<(String, String)>> {
 
 pub async fn all_node_sessions_for_serving(serving: &str) -> Result<Vec<NodeHeld>> {
     sql(
-        "SELECT id, node, consumer, label, status, session_id, token, subject
+        "SELECT id, (SELECT name FROM nodes WHERE id = node), (SELECT name FROM nodes WHERE id = consumer), label, status, session_id, token, subject
          FROM conn_node_held_sessions
-         WHERE node = ?1 ORDER BY id",
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY id",
     )?
     .bind(serving)
     .select()
@@ -1054,7 +1056,7 @@ mod tests {
             crate::testing::instance_on("mac", "shop", "laravel-app", idb::status::ACTIVE).await;
         // A record written before the column existed: only its Conn port.
         sql("INSERT INTO conn_environments (instance_id, node, port, url, environment_id, created_at, updated_at)
-             VALUES (?1, 'mac', 4800, 'http://10.9.0.7:4800', 'env-old', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')")
+             VALUES (?1, (SELECT id FROM nodes WHERE name = 'mac'), 4800, 'http://10.9.0.7:4800', 'env-old', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')")
         .unwrap()
         .bind(vm)
         .statement()

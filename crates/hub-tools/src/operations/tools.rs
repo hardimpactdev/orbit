@@ -438,7 +438,8 @@ pub async fn write_held(
     verb: &'static str,
     held: &[Key],
 ) -> JobResult {
-    if !held.contains(&Key::new(crate::locks::ResourceKind::Node, &tool.node)) {
+    let node = db::node_ids::require(&tool.node).await.map_err(db_err)?;
+    if !held.contains(&Key::node(node)) {
         return Err("tool write requires its node lock".into());
     }
     let kind = if verb == "install" {

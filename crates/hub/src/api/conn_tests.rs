@@ -589,6 +589,7 @@ fn upgrading_held_sessions_preserves_only_existing_node_identities() {
         let now = Utc::now();
 
         // Recreate the held-session table an already-migrated installation had before the consumer foreign key.
+        orbit_hub_core::testing::before_node_ids().await;
         db::sql("DROP TABLE conn_held_sessions")
             .unwrap()
             .statement()
@@ -611,23 +612,32 @@ fn upgrading_held_sessions_preserves_only_existing_node_identities() {
         .statement()
         .await
         .unwrap();
-        let valid = cdb::insert_issuing(id, "phone", "orbit-held-valid", now)
+        let held = async |consumer: &'static str, subject: &'static str, at| {
+            db::sql(
+                "INSERT INTO conn_held_sessions (instance_id, consumer, subject, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'issuing', ?4, ?4) RETURNING id",
+            )
+            .unwrap()
+            .bind(id)
+            .bind(consumer)
+            .bind(subject)
+            .bind(db::ts(at))
+            .insert_returning_id()
             .await
-            .unwrap();
+            .unwrap()
+            .unwrap()
+        };
+        let valid = held("phone", "orbit-held-valid", now).await;
         cdb::set_held(valid, "session", "fixture-token", now)
             .await
             .unwrap();
-        let orphan = cdb::insert_issuing(id, "lost", "orbit-held-orphan", now)
-            .await
-            .unwrap();
-        let stale = cdb::insert_issuing(
-            id,
+        let orphan = held("lost", "orbit-held-orphan", now).await;
+        let stale = held(
             "desktop",
             "orbit-held-stale",
             now - chrono::Duration::days(1),
         )
-        .await
-        .unwrap();
+        .await;
 
         crate::app::migrate().await.unwrap();
         crate::app::migrate().await.unwrap();

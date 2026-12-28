@@ -183,13 +183,13 @@ impl Tool {
 macro_rules! tool_select {
     ($rest:literal) => {
         concat!(
-            "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
+            "SELECT t.id, (SELECT name FROM nodes WHERE id = t.node), t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
                 t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
                 t.version_constraint, t.confirmed_intent, t.pinned, t.display_name,
                 t.available_version, t.needs_quit, t.updates_checked_at,
                 t.previous_version, t.installed_at, t.delivery_attempts,
                 t.for_devices = 1 AND NOT EXISTS (SELECT 1 FROM nodes d
-                    WHERE d.name = t.node AND json_extract(d.settings, '$.devices') = 1),
+                    WHERE d.id = t.node AND json_extract(d.settings, '$.devices') = 1),
                 t.for_devices
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
@@ -249,7 +249,7 @@ pub async fn get(id: i64) -> Result<Option<Tool>> {
 
 pub async fn find(node: &str, manager: &str, package: &str) -> Result<Option<Tool>> {
     sql(tool_select!(
-        "WHERE t.node = ?1 AND t.manager = ?2 AND t.package = ?3"
+        "WHERE t.node = (SELECT id FROM nodes WHERE name = ?1) AND t.manager = ?2 AND t.package = ?3"
     ))?
     .bind(node)
     .bind(manager)
@@ -263,13 +263,15 @@ pub async fn find(node: &str, manager: &str, package: &str) -> Result<Option<Too
 
 /// The node's Tools ordered by id.
 pub async fn list(node: &str) -> Result<Vec<Tool>> {
-    sql(tool_select!("WHERE t.node = ?1 ORDER BY t.id"))?
-        .bind(node)
-        .select()
-        .await?
-        .iter()
-        .map(tool_row)
-        .collect()
+    sql(tool_select!(
+        "WHERE t.node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY t.id"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(tool_row)
+    .collect()
 }
 
 // ---- Orbit-delivered macOS app helpers ----
@@ -277,7 +279,7 @@ pub async fn list(node: &str) -> Result<Vec<Tool>> {
 /// Lists all non-core `manager = 'orbit'` app rows across all nodes, ordered by `(node, package)`.
 pub async fn list_orbit_apps() -> Result<Vec<Tool>> {
     sql(tool_select!(
-        "WHERE t.manager = ?1 AND t.package != ?2 ORDER BY t.node ASC, t.package ASC"
+        "WHERE t.manager = ?1 AND t.package != ?2 ORDER BY (SELECT name FROM nodes WHERE id = t.node) ASC, t.package ASC"
     ))?
     .bind(ORBIT_MANAGER)
     .bind(AGENT_PACKAGE)
@@ -302,8 +304,8 @@ pub async fn list_orbit_ios_apps_for_packages(packages: &[&str]) -> Result<Vec<T
     }
     let rows = sql(tool_select!(
         "WHERE t.manager = ?1 AND t.package != ?2
-           AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = t.node AND n.platform IN ('ios', 'ipados'))
-         ORDER BY t.node ASC, t.id ASC"
+           AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = t.node AND n.platform IN ('ios', 'ipados'))
+         ORDER BY (SELECT name FROM nodes WHERE id = t.node) ASC, t.id ASC"
     ))?
     .bind(ORBIT_MANAGER)
     .bind(AGENT_PACKAGE)
@@ -336,7 +338,7 @@ pub async fn ensure_orbit_app_enrolled(
     let now_ts = ts(now);
     let inserted = sql("INSERT OR IGNORE INTO tools
             (node, manager, package, display_name, status, owned, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'pending', 1, ?5, ?5)")?
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, 'pending', 1, ?5, ?5)")?
     .bind(node)
     .bind(ORBIT_MANAGER)
     .bind(package)
@@ -720,7 +722,7 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     let id = sql(
         "INSERT INTO tools (node, manager, package, desired_version, apt_repository_id, release, status,
              installed_version, owned, created_at, updated_at, version_constraint, confirmed_intent)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12) RETURNING id",
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12) RETURNING id",
     )?
     .bind(t.node)
     .bind(t.manager)
@@ -1085,7 +1087,7 @@ pub(super) async fn record_agent_version(
     now: DateTime<Utc>,
 ) -> Result<bool> {
     let updated = sql("UPDATE tools SET installed_version = ?4, updated_at = ?5
-         WHERE node = ?1 AND manager = ?2 AND package = ?3 AND installed_version IS NOT ?4
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND manager = ?2 AND package = ?3 AND installed_version IS NOT ?4
          RETURNING id")?
     .bind(node)
     .bind(ORBIT_MANAGER)
@@ -1329,7 +1331,7 @@ impl AptRepository {
 macro_rules! repository_select {
     ($rest:literal) => {
         concat!(
-            "SELECT r.id, r.node, r.name, r.definition, r.auth, r.status, r.error_code,
+            "SELECT r.id, (SELECT name FROM nodes WHERE id = r.node), r.name, r.definition, r.auth, r.status, r.error_code,
                 (SELECT COUNT(*) FROM tools t WHERE t.node = r.node AND
                     (t.apt_repository_id = r.id OR (t.owned = 1 AND
                      json_extract(t.confirmed_intent, '$.apt_repository_id') = r.id))),
@@ -1366,24 +1368,28 @@ pub async fn get_repository(id: i64) -> Result<Option<AptRepository>> {
 }
 
 pub async fn find_repository(node: &str, name: &str) -> Result<Option<AptRepository>> {
-    sql(repository_select!("WHERE r.node = ?1 AND r.name = ?2"))?
-        .bind(node)
-        .bind(name)
-        .select_one()
-        .await?
-        .as_ref()
-        .map(repository_row)
-        .transpose()
+    sql(repository_select!(
+        "WHERE r.node = (SELECT id FROM nodes WHERE name = ?1) AND r.name = ?2"
+    ))?
+    .bind(node)
+    .bind(name)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(repository_row)
+    .transpose()
 }
 
 pub async fn list_repositories(node: &str) -> Result<Vec<AptRepository>> {
-    sql(repository_select!("WHERE r.node = ?1 ORDER BY r.id"))?
-        .bind(node)
-        .select()
-        .await?
-        .iter()
-        .map(repository_row)
-        .collect()
+    sql(repository_select!(
+        "WHERE r.node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY r.id"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(repository_row)
+    .collect()
 }
 
 /// Records a repository as `adding`, or puts an existing one with this name back to `adding`.
@@ -1399,7 +1405,7 @@ pub async fn upsert_repository(
         None => None,
     };
     sql("INSERT INTO apt_repositories (node, name, definition, auth, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'adding', ?5, ?5)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, 'adding', ?5, ?5)
          ON CONFLICT (node, name) DO UPDATE SET definition = ?3, auth = ?4, status = 'adding', error_code = NULL, updated_at = ?5")?
     .bind(node)
     .bind(name)
@@ -1592,6 +1598,7 @@ mod orbit_app_tests {
         }
 
         for _ in 0..2 {
+            crate::testing::before_node_ids().await;
             db::sql("DELETE FROM migrations WHERE migration = ?1")
                 .unwrap()
                 .bind(BACKFILL)
@@ -1783,6 +1790,7 @@ mod orbit_app_tests {
             row("present-newer", "conn_server", server_name, &c3, None, true),
         ];
         for _ in 0..2 {
+            crate::testing::before_node_ids().await;
             db::sql("DELETE FROM migrations WHERE migration = ?1")
                 .unwrap()
                 .bind(RENAME)

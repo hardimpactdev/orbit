@@ -124,10 +124,10 @@ pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
         "WITH lan (node, cluster_id) AS (
              SELECT node, cluster_id FROM cluster_nodes UNION SELECT node, cluster_id FROM cluster_departures
          )
-         UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND name IN (
+         UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND id IN (
              SELECT node FROM lan WHERE cluster_id = ?1
-                 OR cluster_id IN (SELECT cluster_id FROM lan WHERE node = ?2)
-                 OR node = ?3
+                 OR cluster_id IN (SELECT cluster_id FROM lan WHERE node = (SELECT id FROM nodes WHERE name = ?2))
+                 OR node = (SELECT id FROM nodes WHERE name = ?3)
                  OR (?1 IS NULL AND ?2 IS NULL AND ?3 IS NULL)
          ) RETURNING name",
     )?
@@ -182,7 +182,7 @@ pub struct Rule {
 macro_rules! select {
     ($tail:literal) => {
         concat!(
-            "SELECT id, node, label, action, source, protocol, port, status, error_code, drift, drift_at, created_at, \
+            "SELECT id, (SELECT name FROM nodes WHERE id = node), label, action, source, protocol, port, status, error_code, drift, drift_at, created_at, \
              updated_at, held FROM firewall_rules ",
             $tail
         )
@@ -210,20 +210,22 @@ fn row(r: &Row) -> Result<Rule> {
 
 /// The rule `id` of `node`.
 pub async fn get(node: &str, id: i64) -> Result<Option<Rule>> {
-    sql(select!("WHERE node = ?1 AND id = ?2"))?
-        .bind(node)
-        .bind(id)
-        .select_one()
-        .await?
-        .as_ref()
-        .map(row)
-        .transpose()
+    sql(select!(
+        "WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND id = ?2"
+    ))?
+    .bind(node)
+    .bind(id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(row)
+    .transpose()
 }
 
 /// The node's rules on this port and source, any protocol: the rules a new rule's identity meets.
 pub async fn on_port(node: &str, port: &str, source: &str) -> Result<Vec<Rule>> {
     sql(select!(
-        "WHERE node = ?1 AND port = ?2 AND source = ?3 ORDER BY id"
+        "WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND port = ?2 AND source = ?3 ORDER BY id"
     ))?
     .bind(node)
     .bind(port)
@@ -237,7 +239,7 @@ pub async fn on_port(node: &str, port: &str, source: &str) -> Result<Vec<Rule>> 
 
 /// Every rule of `node`, or of every node, by node then id.
 pub async fn list(node: Option<&str>) -> Result<Vec<Rule>> {
-    sql(select!("WHERE ?1 IS NULL OR node = ?1 ORDER BY node, id"))?
+    sql(select!("WHERE ?1 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY (SELECT name FROM nodes WHERE id = node), id"))?
         .bind(node)
         .select()
         .await?
@@ -259,7 +261,7 @@ pub struct NewRule<'a> {
 pub async fn insert(r: &NewRule<'_>, now: DateTime<Utc>) -> Result<i64> {
     let now = ts(now);
     sql("INSERT INTO firewall_rules (node, action, port, protocol, source, label, status, drift, created_at, updated_at, held)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 0) RETURNING id")?
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 0) RETURNING id")?
     .bind(r.node)
     .bind(r.action)
     .bind(r.port)
@@ -347,7 +349,7 @@ pub async fn set_conflict(node: &str) -> Result<()> {
 /// The running rule changes of `node`: each Operation and the rule it names.
 async fn running(node: &str) -> Result<Vec<(String, Option<i64>)>> {
     sql(
-        "SELECT id, json_extract(params, '$.rule_id') FROM operations WHERE node = ?1 AND status = 'running'
+        "SELECT id, json_extract(params, '$.rule_id') FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'running'
          AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove')",
     )?
     .bind(node)
@@ -454,7 +456,7 @@ pub async fn delete(id: i64) -> Result<()> {
 
 /// The published ports of the database servers on `node`.
 pub async fn database_ports(node: &str) -> Result<Vec<u16>> {
-    sql("SELECT port FROM database_servers WHERE node = ?1 ORDER BY port")?
+    sql("SELECT port FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY port")?
         .bind(node)
         .select()
         .await?
@@ -470,7 +472,7 @@ pub async fn database_ports(node: &str) -> Result<Vec<u16>> {
 /// Whether a firewall Operation (`firewall.allow`, `firewall.deny`, `firewall.remove`) still runs on `node`.
 pub async fn change_running(node: &str) -> Result<bool> {
     Ok(sql(
-        "SELECT 1 FROM operations WHERE node = ?1 AND status = 'running'
+        "SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'running'
          AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove') LIMIT 1",
     )?
     .bind(node)
@@ -482,7 +484,7 @@ pub async fn change_running(node: &str) -> Result<bool> {
 /// The input of the node's newest `node.add` Operation, where node add recorded its SSH port.
 pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
     let params = sql(
-        "SELECT params FROM operations WHERE node = ?1 AND kind = 'node.add' ORDER BY created_at DESC LIMIT 1",
+        "SELECT params FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.add' ORDER BY created_at DESC LIMIT 1",
     )?
     .bind(node)
     .scalar::<String>()

@@ -362,7 +362,7 @@ async fn a_lost_holder_is_removed_and_replaced(app: Application) {
     let refused: Value = waits.json();
     assert_eq!(refused["error"]["code"], "node_access.revoke_failed");
     assert!(db::get_node("holder").await.unwrap().is_some());
-    db::sql("UPDATE bus_tickets SET until = 0 WHERE node = 'holder'")
+    db::sql("UPDATE bus_tickets SET until = 0 WHERE node = (SELECT id FROM nodes WHERE name = 'holder')")
         .unwrap()
         .statement()
         .await

@@ -2693,7 +2693,7 @@ mod start_failover_respects_placement {
             .await
             .unwrap();
         assert_eq!(starts, Some(0));
-        let kept = "SELECT COUNT(*) FROM task_start_failovers WHERE node = 'beast'";
+        let kept = "SELECT COUNT(*) FROM task_start_failovers WHERE node = (SELECT id FROM nodes WHERE name = 'beast')";
         assert_eq!(mac::count(kept).await, 1);
         let path = format!("{T}/{}", full.task);
         let edit = Some(json!({"title": "Edited"}));

@@ -306,7 +306,7 @@ pub(crate) fn view(runner: Option<&Runner>) -> Value {
 
 pub(crate) async fn project(project: i64) -> HostResult<Project> {
     let row = store::sql(
-        "SELECT e.execution, r.node, r.vm_template FROM (SELECT ?1 AS project_id) p
+        "SELECT e.execution, COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node), r.vm_template FROM (SELECT ?1 AS project_id) p
          LEFT JOIN task_project_execution e USING (project_id)
          LEFT JOIN task_project_runners r USING (project_id)",
     )?
@@ -380,7 +380,7 @@ pub(crate) async fn set_project(id: i64, changes: &Map<String, Value>) -> HostRe
     match next.runner {
         Some(runner) => {
             store::sql(
-                "INSERT INTO task_project_runners (project_id, node, vm_template) VALUES (?1, ?2, ?3)
+                "INSERT INTO task_project_runners (project_id, node, vm_template) VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3)
                     ON CONFLICT (project_id) DO UPDATE SET node = excluded.node, vm_template = excluded.vm_template",
             )?
             .bind(id)

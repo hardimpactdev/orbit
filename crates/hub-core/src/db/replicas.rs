@@ -29,9 +29,9 @@ pub async fn revision(id: i64) -> Result<i64> {
 
 pub async fn list(id: i64, destination: Option<&str>) -> Result<Vec<Replica>> {
     sql(
-        "SELECT destination, source, cluster_id, enabled, intended_version, revision, operation_id,
+        "SELECT (SELECT name FROM nodes WHERE id = destination), (SELECT name FROM nodes WHERE id = source), cluster_id, enabled, intended_version, revision, operation_id,
                 verified_version, verified, invalid FROM instance_replicas
-         WHERE source_id = ?1 AND (?2 IS NULL OR destination = ?2) ORDER BY destination",
+         WHERE source_id = ?1 AND (?2 IS NULL OR destination = (SELECT id FROM nodes WHERE name = ?2)) ORDER BY (SELECT name FROM nodes WHERE id = destination)",
     )?
     .bind(id)
     .bind(destination)
@@ -68,9 +68,9 @@ pub async fn list(id: i64, destination: Option<&str>) -> Result<Vec<Replica>> {
 
 /// The source Instance and destination of every enabled replica, or of those with `node` as source or destination.
 pub async fn enabled(node: Option<&str>) -> Result<Vec<(i64, String)>> {
-    sql("SELECT source_id, destination FROM instance_replicas
-         WHERE enabled = 1 AND (?1 IS NULL OR source = ?1 OR destination = ?1)
-         ORDER BY source_id, destination")?
+    sql("SELECT source_id, (SELECT name FROM nodes WHERE id = destination) FROM instance_replicas
+         WHERE enabled = 1 AND (?1 IS NULL OR source = (SELECT id FROM nodes WHERE name = ?1) OR destination = (SELECT id FROM nodes WHERE name = ?1))
+         ORDER BY source_id, (SELECT name FROM nodes WHERE id = destination)")?
     .bind(node)
     .select()
     .await?
@@ -82,7 +82,7 @@ pub async fn enabled(node: Option<&str>) -> Result<Vec<(i64, String)>> {
 pub async fn enable(i: &Instance, destination: &str, cluster: i64, operation: Uuid) -> Result<()> {
     sql("INSERT INTO instance_replicas
             (project_id,destination,source_id,source,cluster_id,enabled,intended_version,revision,operation_id)
-         SELECT project_id, ?2, id, node, ?3, 1, seed_commit, seed_revision, ?4 FROM instances WHERE id=?1
+         SELECT project_id, (SELECT id FROM nodes WHERE name = ?2), id, node, ?3, 1, seed_commit, seed_revision, ?4 FROM instances WHERE id=?1
          ON CONFLICT(project_id,destination) DO UPDATE SET
             verified=CASE WHEN source_id=excluded.source_id AND source=excluded.source AND cluster_id=excluded.cluster_id THEN verified END,
             previous=CASE WHEN source_id=excluded.source_id AND source=excluded.source AND cluster_id=excluded.cluster_id THEN previous END,
@@ -95,23 +95,21 @@ pub async fn enable(i: &Instance, destination: &str, cluster: i64, operation: Uu
 
 /// A disable replaces the selected id, but its fenced transfer may still be running.
 pub async fn open_transfer(id: i64, destination: &str) -> Result<Option<super::Operation>> {
-    sql("SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
-         FROM operations WHERE status IN ('queued','running') AND kind=?1 AND node=?2
+    let row = sql("SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
+         FROM operations WHERE status IN ('queued','running') AND kind=?1 AND node=(SELECT id FROM nodes WHERE name = ?2)
          AND json_extract(params,'$.source_instance_id')=?3 AND json_extract(params,'$.enabled')=1
          LIMIT 1")?
         .bind(orbit_proto::action::INSTANCE_REPLICA)
         .bind(destination)
         .bind(id)
         .select_one()
-        .await?
-        .as_ref()
-        .map(|r| super::operation_row(r).map(|(_, op)| op))
-        .transpose()
+        .await?;
+    super::named_operation(row).await
 }
 
 /// Restore intent without lifting the disable's publication fence or advancing the revision.
 pub async fn reenable(id: i64, destination: &str) -> Result<()> {
-    sql("UPDATE instance_replicas SET enabled=1 WHERE source_id=?1 AND destination=?2")?
+    sql("UPDATE instance_replicas SET enabled=1 WHERE source_id=?1 AND destination=(SELECT id FROM nodes WHERE name = ?2)")?
         .bind(id)
         .bind(destination)
         .update()
@@ -120,7 +118,7 @@ pub async fn reenable(id: i64, destination: &str) -> Result<()> {
 }
 
 pub async fn disable(id: i64, destination: &str, operation: Uuid) -> Result<()> {
-    sql("UPDATE instance_replicas SET enabled=0, verified=NULL, previous=NULL, operation_id=?3 WHERE source_id=?1 AND destination=?2")?
+    sql("UPDATE instance_replicas SET enabled=0, verified=NULL, previous=NULL, operation_id=?3 WHERE source_id=?1 AND destination=(SELECT id FROM nodes WHERE name = ?2)")?
         .bind(id).bind(destination).bind(operation.to_string()).update().await?;
     Ok(())
 }
@@ -128,7 +126,7 @@ pub async fn disable(id: i64, destination: &str, operation: Uuid) -> Result<()> 
 /// Only the still-selected Operation can replace the verified pointer. No old snapshot is overwritten.
 pub async fn publish(id: i64, destination: &str, verified: &Verified) -> Result<bool> {
     let count=sql("UPDATE instance_replicas SET previous=verified, verified=?4, verified_version=intended_version
-         WHERE source_id=?1 AND destination=?2 AND operation_id=?3 AND enabled=1
+         WHERE source_id=?1 AND destination=(SELECT id FROM nodes WHERE name = ?2) AND operation_id=?3 AND enabled=1
            AND EXISTS (SELECT 1 FROM operations o WHERE o.id=?3 AND o.status='running')
            AND EXISTS (SELECT 1 FROM instances i WHERE i.id=?1 AND i.name='default' AND i.status='active'
              AND i.node=instance_replicas.source AND i.seed_revision=instance_replicas.revision
@@ -142,7 +140,7 @@ pub async fn publish(id: i64, destination: &str, verified: &Verified) -> Result<
 
 /// A failed recheck on a copy invalidates only the generation actually used by that order.
 pub async fn invalidate(destination: &str, generation: &str) -> Result<()> {
-    sql("UPDATE instance_replicas SET invalid=1 WHERE destination=?1 AND operation_id=?2 AND enabled=1")?
+    sql("UPDATE instance_replicas SET invalid=1 WHERE destination=(SELECT id FROM nodes WHERE name = ?1) AND operation_id=?2 AND enabled=1")?
         .bind(destination).bind(generation).update().await?;
     Ok(())
 }
@@ -249,7 +247,7 @@ pub async fn track_stage(p: &Plan, stage: Stage) -> Result<()> {
 /// The last version each enabled destination of `source` verified. The source stage keeps their seeds.
 pub async fn ancestors(id: i64, source: &str) -> Result<Vec<String>> {
     sql("SELECT DISTINCT verified_version FROM instance_replicas
-         WHERE source_id=?1 AND source=?2 AND enabled=1 AND verified_version IS NOT NULL
+         WHERE source_id=?1 AND source=(SELECT id FROM nodes WHERE name = ?2) AND enabled=1 AND verified_version IS NOT NULL
          ORDER BY verified_version")?
     .bind(id)
     .bind(source)
@@ -320,21 +318,21 @@ async fn pending_for(stage: Option<(&Plan, Stage)>) -> Result<Vec<Resource>> {
          AND CASE WHEN json_extract(g.plan,'$.shared_source_stage') IS NOT NULL THEN
            NOT EXISTS (SELECT 1 FROM instance_replicas r WHERE r.enabled=1
              AND r.source_id=json_extract(g.plan,'$.instance_id')
-             AND r.source=json_extract(g.plan,'$.source'))
+             AND r.source=(SELECT id FROM nodes WHERE name = json_extract(g.plan,'$.source')))
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.kind=?1 AND o.status IN ('queued','running')
              AND json_extract(o.params,'$.enabled')=1
              AND json_extract(o.params,'$.source_instance_id')=json_extract(g.plan,'$.instance_id'))
          WHEN g.generation GLOB 'inner-stage:*' OR g.generation GLOB 'root-stage:*' THEN
            (NOT EXISTS (SELECT 1 FROM instance_replicas r WHERE r.enabled=1
              AND r.source_id=json_extract(g.plan,'$.instance_id')
-             AND r.source=json_extract(g.plan,'$.source')
-             AND r.destination=json_extract(g.plan,'$.destination'))
+             AND r.source=(SELECT id FROM nodes WHERE name = json_extract(g.plan,'$.source'))
+             AND r.destination=(SELECT id FROM nodes WHERE name = json_extract(g.plan,'$.destination')))
             OR (g.staging=1 AND EXISTS (SELECT 1 FROM instance_replica_resources s
              WHERE json_extract(s.plan,'$.shared_source_stage') IS NOT NULL
              AND json_extract(s.plan,'$.instance_id')=json_extract(g.plan,'$.instance_id')
              AND json_extract(s.plan,'$.source')=json_extract(g.plan,'$.source'))))
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.kind=?1 AND o.status IN ('queued','running')
-             AND o.node=json_extract(g.plan,'$.destination') AND json_extract(o.params,'$.enabled')=1
+             AND o.node=(SELECT id FROM nodes WHERE name = json_extract(g.plan,'$.destination')) AND json_extract(o.params,'$.enabled')=1
              AND json_extract(o.params,'$.source_instance_id')=json_extract(g.plan,'$.instance_id'))
          ELSE NOT EXISTS (SELECT 1 FROM operations o WHERE o.id=g.generation AND o.status IN ('queued','running'))
          AND (g.staging=1 OR NOT EXISTS (
@@ -468,10 +466,10 @@ mod tests {
              WHERE CASE WHEN g.generation GLOB 'inner-stage:*' OR g.generation GLOB 'root-stage:*' THEN
                NOT EXISTS (SELECT 1 FROM instance_replicas r WHERE r.enabled=1
                  AND r.source_id=json_extract(g.plan,'$.instance_id')
-                 AND r.source=json_extract(g.plan,'$.source')
-                 AND r.destination=json_extract(g.plan,'$.destination'))
+                 AND r.source=(SELECT id FROM nodes WHERE name = json_extract(g.plan,'$.source'))
+                 AND r.destination=(SELECT id FROM nodes WHERE name = json_extract(g.plan,'$.destination')))
                AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.kind=?1 AND o.status IN ('queued','running')
-                 AND o.node=json_extract(g.plan,'$.destination') AND json_extract(o.params,'$.enabled')=1
+                 AND o.node=(SELECT id FROM nodes WHERE name = json_extract(g.plan,'$.destination')) AND json_extract(o.params,'$.enabled')=1
                  AND json_extract(o.params,'$.source_instance_id')=json_extract(g.plan,'$.instance_id'))
              ELSE NOT EXISTS (SELECT 1 FROM operations o WHERE o.id=g.generation AND o.status IN ('queued','running'))
              AND (g.staging=1 OR NOT EXISTS (

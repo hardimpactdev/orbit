@@ -1,7 +1,8 @@
 //! A Hub that a release has just started on a database the previous Hub still knows, before it is certain to stay.
 //!
-//! `2026_12_27_130000_scaleset_macos_agent_slot` renames what an earlier release reads, and that release's own helper
-//! switches back to it when this Hub does not become healthy. So this Hub leaves the database alone while the helper
+//! `2026_12_28_980000_node_ids` changes how what an earlier release reads is recorded, as
+//! `2026_12_27_130000_scaleset_macos_agent_slot` did before, and that release's own helper switches back to it when this
+//! Hub does not become healthy. So this Hub leaves the database alone while the helper
 //! decides: it rehearses the upgrade on a copy, reaches the broker and answers `/health`.
 //!
 //! That verdict is provisional. This Hub then upgrades the database and starts in full, and only a start that ends and
@@ -17,8 +18,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{Json, Router, http::StatusCode, routing::get};
-use orbit_hub_core::{app::agent_slot_migration::RENAMES, db::hub_names};
-use rusqlite::TransactionBehavior;
+use orbit_hub_core::{
+    app::agent_slot_migration::RENAMES,
+    db::{hub_names, node_ids},
+};
 use uuid::Uuid;
 
 use super::install::{LAYOUTS, Layout};
@@ -109,8 +112,8 @@ async fn has_table(table: &'static str) -> Result<bool> {
     Ok(found.await.map_err(laravel_error)? == Some(true))
 }
 
-/// Whether this database has the names this Hub reads.
-async fn has_present_names() -> Result<bool> {
+/// Whether this database records what this Hub reads as this Hub does.
+async fn is_upgraded() -> Result<bool> {
     let found = async {
         db::sql("SELECT EXISTS (SELECT 1 FROM migrations WHERE migration = ?1)")?
             .bind(hub_names::MIGRATION)
@@ -143,7 +146,7 @@ impl Provisional {
     /// The installed binary says who this Hub is, not its build stamp: the helper switches back from a target with the
     /// wrong stamp, so that one must stop before it changes anything.
     async fn waits(&self, exe: &Path, version: &str) -> Result<bool> {
-        if self.plan.restore_from.is_some() || has_present_names().await? {
+        if self.plan.restore_from.is_some() || is_upgraded().await? {
             return Ok(false);
         }
         ensure!(
@@ -200,9 +203,8 @@ impl Provisional {
     ) -> anyhow::Error {
         tracing::error!(operation = %self.plan.operation, "{reason}; switching back");
         let given = async {
-            let database = self.database.clone();
-            tokio::task::spawn_blocking(move || undo_upgrade(&database))
-                .await?
+            undo_upgrade(&self.database)
+                .await
                 .context("undo the database upgrade")?;
             self.plan.withdraw(reason.clone())?;
             recover(&self.plan)
@@ -216,21 +218,54 @@ impl Provisional {
     }
 }
 
-/// Puts back what the previous Hub reads and keeps every row. The next upgrade runs the migration again.
-fn undo_upgrade(database: &Path) -> Result<()> {
-    let mut conn = backup::open_database(database)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.execute(
-        "DELETE FROM migrations WHERE migration = ?1",
-        [hub_names::MIGRATION],
-    )? > 0
-    {
+/// Puts back what the previous Hub reads and keeps every row. The next upgrade runs the migrations again.
+async fn undo_upgrade(database: &Path) -> Result<()> {
+    const UNDO: &str = "undo";
+    laravel::db::manager().add_connection(
+        UNDO,
+        app::sqlite(database.to_str().context("invalid database path")?),
+    );
+    laravel::db::using_connection(UNDO, async {
+        let connection = laravel::db::default_connection()?;
+        let undone = connection
+            .schema()
+            .without_foreign_key_constraints(undo_migrations)
+            .await;
+        connection.close().await;
+        undone
+    })
+    .await
+    .map_err(laravel_error)
+}
+
+async fn undo_migrations(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    let batch = async |tx: &mut laravel::db::Transaction<'_>, migration: &'static str| {
+        tx.query("SELECT batch FROM migrations WHERE migration = ?1")
+            .bind(migration)
+            .scalar::<i64>()
+            .await
+    };
+    let Some(upgrade) = batch(tx, hub_names::MIGRATION).await? else {
+        return Ok(());
+    };
+    // A previous Hub that ran the earlier migration itself reads the names that one gave.
+    let renamed = batch(tx, hub_names::AGENT_SLOT).await? == Some(upgrade);
+    node_ids::upgrade::undo(tx).await?;
+    if renamed {
         for (_, undo) in RENAMES.iter().rev() {
-            tx.execute_batch(undo)
-                .with_context(|| format!("undo {}", hub_names::MIGRATION))?;
+            tx.query(*undo).statement().await?;
         }
     }
-    tx.commit()?;
+    let undone = [
+        Some(hub_names::MIGRATION),
+        renamed.then_some(hub_names::AGENT_SLOT),
+    ];
+    for migration in undone.into_iter().flatten() {
+        tx.query("DELETE FROM migrations WHERE migration = ?1")
+            .bind(migration)
+            .statement()
+            .await?;
+    }
     Ok(())
 }
 
@@ -330,10 +365,10 @@ async fn rehearse(database: &Path, serving: Option<&orbit_hub_core::Serving>) ->
     })
     .await;
     upgraded.map_err(laravel_error)?;
-    undo_upgrade(&copy)
+    undo_upgrade(&copy).await
 }
 
-/// Whether the Hub `binary` knows the present names. A release from before them reads neither the database this Hub serves
+/// Whether the Hub `binary` knows the present records. A release from before them reads neither the database this Hub serves
 /// from nor a backup, into which a restore copies the live fleet rollout. A binary holds the names of its migrations.
 pub(super) fn reads_database(binary: &Path) -> Result<bool> {
     contains(binary, hub_names::MIGRATION.as_bytes())
@@ -450,7 +485,7 @@ mod tests {
         database: &Path,
         operation: Uuid,
     ) -> laravel::Result<()> {
-        app::migrate_without(&[hub_names::MIGRATION]).await?;
+        app::migrate_without(&[hub_names::AGENT_SLOT]).await?;
         app::to_present_names().await?;
         write(
             database,
@@ -609,7 +644,8 @@ mod tests {
                                 database,
                                 "UPDATE ci_scaleset_macos_assignments SET agent_slot = 'slot-1';
                                  UPDATE hub_fleet_rollout SET latest = json_set(latest, '$.status', 'busy');
-                                 INSERT INTO nodes (name, host, created_at) VALUES ('n2', '10.0.0.2', 't');",
+                                 INSERT INTO nodes (id, name, host, created_at)
+                                    VALUES ('00000000-0000-4000-8000-000000000002', 'n2', '10.0.0.2', 't');",
                             );
                             crate::presence::start(&state)
                                 .await
@@ -699,7 +735,7 @@ mod tests {
                             let plan = open_release(layouts).await.unwrap().unwrap();
                             assert_eq!(plan.upgrade().unwrap(), Some(Upgrade::Confirmed));
                             assert!(waiting(layouts, database, TARGET).await.unwrap().is_none());
-                            assert!(has_present_names().await.unwrap());
+                            assert!(is_upgraded().await.unwrap());
                             return Ok(());
                         }
                     }

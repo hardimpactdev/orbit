@@ -205,14 +205,14 @@ fn read_fleet_reads_holders_and_leaves_the_database_untouched() {
         conn.pragma_update(None, "journal_mode", "wal").unwrap();
         // The Hub's node still records its role under the former name.
         conn.execute_batch(&format!(
-            "CREATE TABLE nodes (name TEXT PRIMARY KEY, seal_key TEXT, version TEXT);
+            "CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT, seal_key TEXT, version TEXT);
              CREATE TABLE node_roles (node TEXT, role TEXT, status TEXT, created_at TEXT);
-             INSERT INTO nodes VALUES ('hub', 'seal-hub', '1'), ('broker-1', 'seal-b', '1'),
-                                      ('ghost', NULL, NULL);
-             INSERT INTO node_roles VALUES ('hub', '{}', 'active', ''),
-                                           ('broker-1', 'nats', 'active', ''),
-                                           ('ghost', 'nats', 'failed', ''),
-                                           ('hub', 'vpn', 'active', '');",
+             INSERT INTO nodes VALUES ('id-hub', 'hub', 'seal-hub', '1'), ('id-1', 'broker-1', 'seal-b', '1'),
+                                      ('id-ghost', 'ghost', NULL, NULL);
+             INSERT INTO node_roles VALUES ('id-hub', '{}', 'active', ''),
+                                           ('id-1', 'nats', 'active', ''),
+                                           ('id-ghost', 'nats', 'failed', ''),
+                                           ('id-hub', 'vpn', 'active', '');",
             orbit_proto::LEGACY_HUB_ROLE
         ))
         .unwrap();
@@ -570,14 +570,15 @@ fn adoption_database(dir: &tempfile::TempDir, nats: &[&str]) -> std::path::PathB
     let path = dir.path().join("orbit.db");
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "CREATE TABLE nodes (name TEXT PRIMARY KEY, seal_key TEXT, version TEXT);
+        "CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT, seal_key TEXT, version TEXT);
          CREATE TABLE node_roles (node TEXT, role TEXT, status TEXT, created_at TEXT);
-         INSERT INTO nodes VALUES ('hub', NULL, NULL), ('broker-1', 'seal-b', '1'), ('broker-2', NULL, NULL);",
+         INSERT INTO nodes VALUES ('id-hub', 'hub', NULL, NULL), ('id-1', 'broker-1', 'seal-b', '1'),
+             ('id-2', 'broker-2', NULL, NULL);",
     )
     .unwrap();
     for node in nats {
         conn.execute(
-            "INSERT INTO node_roles VALUES (?1, 'nats', 'failed', '')",
+            "INSERT INTO node_roles VALUES ((SELECT id FROM nodes WHERE name = ?1), 'nats', 'failed', '')",
             [node],
         )
         .unwrap();

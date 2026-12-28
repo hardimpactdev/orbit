@@ -275,6 +275,7 @@ async fn dev_default_auto_deploy_webhooks_wait_for_checks_and_node_convergence(a
     assert!(wake.run_notified(&s).await);
     assert_eq!(default_state(id).await["result"], "up_to_date");
 
+    orbit_hub_core::testing::ensure_node("other").await;
     let mut op = crate::operations::record(
         "*",
         crate::operations::kind::NODE_CONVERGE,

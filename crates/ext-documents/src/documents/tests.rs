@@ -37,10 +37,12 @@ async fn fixture(test: impl AsyncFnOnce(Connection, MockS3)) {
         let db = db::default_connection().unwrap();
         for statement in [
             "CREATE TABLE projects (id INTEGER PRIMARY KEY)",
-            "CREATE TABLE nodes (name TEXT PRIMARY KEY)",
             "INSERT INTO projects VALUES (1), (2)",
-            "INSERT INTO nodes VALUES ('operator')",
-        ] {
+        ]
+        .into_iter()
+        .chain(orbit_extension::testing::NODES)
+        .chain(["INSERT INTO nodes VALUES ('00000000-0000-4000-8000-000000000001', 'operator')"])
+        {
             db.query(statement).statement().await.unwrap();
         }
         Migrator {
@@ -50,6 +52,10 @@ async fn fixture(test: impl AsyncFnOnce(Connection, MockS3)) {
         .migrate(|_| ())
         .await
         .unwrap();
+        db.schema()
+            .without_foreign_key_constraints(orbit_extension::testing::reference_node_ids)
+            .await
+            .unwrap();
         let config = storage::Update::parse(
             json!({
                 "endpoint": mock.endpoint.as_str(), "region": REGION, "bucket": "documents",

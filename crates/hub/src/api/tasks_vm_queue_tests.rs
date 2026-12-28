@@ -131,7 +131,7 @@ async fn running(s: &TestState, task: &Value, instance: i64) {
     let id = task["id"].as_i64().unwrap();
     db::sql(
         "INSERT INTO task_instances (task_id, name, instance_id, host, queued_at, slot_taken_at)
-         VALUES (?1, 'task-seeded-' || ?1, ?2, 'nick', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+         VALUES (?1, 'task-seeded-' || ?1, ?2, (SELECT id FROM nodes WHERE name = 'nick'), '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
     .unwrap()
     .bind(id)
@@ -580,7 +580,7 @@ async fn mac_wakes_precede_starts_without_blocking_a_free_mac(app: Application) 
     let (second, _) = super::mac_binding(&s, project, "studio", "asleep").await;
     let queued = todo(&s, project, json!({})).await;
     crate::extensions::settle_background().await;
-    db::sql("UPDATE task_instances SET wake_requested_at = '2026-01-01T00:00:00Z' WHERE host = 'studio'")
+    db::sql("UPDATE task_instances SET wake_requested_at = '2026-01-01T00:00:00Z' WHERE host = (SELECT id FROM nodes WHERE name = 'studio')")
         .unwrap().statement().await.unwrap();
     db::sql(
         "INSERT INTO task_instances (task_id,name,queued_at,start_requested_at,waiting_code)
@@ -656,7 +656,7 @@ async fn spillover_binds_the_accepting_mac_even_with_a_legacy_hint(app: Applicat
     );
     assert_eq!(
         count(
-            "SELECT COUNT(*) FROM task_instances WHERE host = 'nick' AND slot_taken_at IS NOT NULL"
+            "SELECT COUNT(*) FROM task_instances WHERE host = (SELECT id FROM nodes WHERE name = 'nick') AND slot_taken_at IS NOT NULL"
         )
         .await,
         1
@@ -798,7 +798,7 @@ async fn restart_revalidates_spillover_while_the_refused_copy_still_exists(app: 
     // Restore the exact point after spillover claimed nick but before its create.
     // Neither Mac advertises the template at restart. Studio retains the failed copy.
     db::sql(
-        "UPDATE task_instances SET host = 'nick', slot_taken_at = queued_at,
+        "UPDATE task_instances SET host = (SELECT id FROM nodes WHERE name = 'nick'), slot_taken_at = queued_at,
              waiting_code = NULL, waiting_message = NULL, waiting_since = NULL WHERE task_id = ?1",
     )
     .unwrap()
@@ -822,7 +822,7 @@ async fn restart_moves_an_unmaterialized_claim_to_a_matching_mac(app: Applicatio
     report(&s, "studio", &["other"]).await;
     let task = todo(&s, project, json!({})).await;
     db::sql("INSERT INTO task_instances (task_id,name,host,queued_at,start_requested_at,slot_taken_at,waiting_code)
-        VALUES (?1,'task-preclaimed','studio',?2,?2,?2,?3)").unwrap()
+        VALUES (?1,'task-preclaimed',(SELECT id FROM nodes WHERE name = 'studio'),?2,?2,?2,?3)").unwrap()
         .bind(task["id"].as_i64().unwrap()).bind("2026-01-01T00:00:00Z").bind(INSTANCE_VM_LIMIT_REACHED)
         .statement().await.unwrap();
     crate::extensions::reconcile_runtime("tasks").await;

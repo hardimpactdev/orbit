@@ -241,7 +241,7 @@ async fn seed_task_instance(host: &str, project: i64, task_id: i64, name: &str) 
         .unwrap();
     db::sql(
         "INSERT INTO task_instances (task_id, name, instance_id, host, queued_at, slot_taken_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+         VALUES (?1, ?2, ?3, (SELECT id FROM nodes WHERE name = ?4), ?5, ?5)",
     )
     .unwrap()
     .bind(task_id)

@@ -604,17 +604,16 @@ async fn discovery_node(name: &str) -> ApiResult<db::Node> {
     Ok(node)
 }
 
-fn hold(state: &AppState, node: &str) -> ApiResult<Claim> {
-    state
-        .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, &[node.to_owned()])
-        .map_err(|busy| {
-            ApiError::conflict("node.busy", format!("another Operation holds node {busy}"))
-        })
+async fn hold(state: &AppState, node: &str) -> ApiResult<Claim> {
+    let id = db::node_ids::require(node).await?;
+    state.locks.try_claim_nodes([id]).map_err(|_| {
+        ApiError::conflict("node.busy", format!("another Operation holds node {node}"))
+    })
 }
 
 async fn ensure_tool_node_available(state: &AppState, node: &str) -> ApiResult<()> {
-    if state.locks.has_node_claim(node) || db::has_open_node_lifecycle_operation(node).await? {
+    let id = db::node_ids::require(node).await?;
+    if state.locks.has_node_claim(id) || db::has_open_node_lifecycle_operation(node).await? {
         return Err(ApiError::conflict(
             "node.busy",
             format!("another Operation holds node {node}"),
@@ -655,7 +654,7 @@ async fn pin(state: Inject<AppState>, Path(raw): Path<String>, bytes: Bytes) -> 
     let PinBody { pinned } = body(&bytes)?;
     let tool = find_tool(&raw).await?;
     let (tool, wake_platform) = {
-        let _claim = hold(&state, &tool.node)?;
+        let _claim = hold(&state, &tool.node).await?;
         let mut tool = find_tool(&raw).await?;
         let was_pinned = tool.pinned;
         tdb::set_pinned(tool.id, pinned).await?;
@@ -1211,9 +1210,8 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         }
     })
     .await?;
-    let held = vec![crate::locks::Key::new(
-        crate::locks::ResourceKind::Node,
-        &b.node,
+    let held = vec![crate::locks::Key::node(
+        db::node_ids::require(&b.node).await?,
     )];
     if deferred_existing {
         let desired_version = b.desired_version;
@@ -1391,9 +1389,8 @@ async fn start_update(
         .await?)
     })
     .await?;
-    let held = vec![crate::locks::Key::new(
-        crate::locks::ResourceKind::Node,
-        &node_name,
+    let held = vec![crate::locks::Key::node(
+        db::node_ids::require(&node_name).await?,
     )];
     if op.status == db::Status::Queued {
         let deferred = jobs::DeferredUpdate {
@@ -1671,7 +1668,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         Some(_) => check_reserved(&state, &b.node, &b.manager, &b.package)?,
         None => {}
     }
-    let _claim = hold(&state, &b.node)?;
+    let _claim = hold(&state, &b.node).await?;
     let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
     if let Some(t) = &existing {
         check_retryable(t, "adopt")?;

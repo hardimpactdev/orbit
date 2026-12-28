@@ -52,9 +52,10 @@ fn analytics_credentials_and_runtime_secrets_rotate_while_the_extension_is_disab
             .statement()
             .await
             .unwrap();
+        orbit_hub_core::testing::ensure_node("services").await;
         sql("INSERT INTO analytics_runtime
              (node, version, image, secret_key_base, postgres_password, clickhouse_password)
-             VALUES ('services', '3.2.1', 'fixture-image', ?1, ?2, ?3)")
+             VALUES ((SELECT id FROM nodes WHERE name = 'services'), '3.2.1', 'fixture-image', ?1, ?2, ?3)")
         .unwrap()
         .bind(encrypt(values[1].to_owned()).await.unwrap())
         .bind(encrypt(values[2].to_owned()).await.unwrap())

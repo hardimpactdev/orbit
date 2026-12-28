@@ -1639,7 +1639,7 @@ mod tests {
         let other_runner =
             crate::runner::Runner::from_columns(Some("studio".into()), Some("other".into()))
                 .unwrap();
-        store::sql("INSERT INTO task_project_runners VALUES (1, 'nick', 'base')")
+        store::sql("INSERT INTO task_project_runners VALUES (1, (SELECT id FROM nodes WHERE name = 'nick'), 'base')")
             .unwrap()
             .statement()
             .await

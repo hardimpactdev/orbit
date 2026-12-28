@@ -72,7 +72,7 @@ fn exporter_row(row: &Row) -> HostResult<Exporters> {
 }
 
 pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
-    db.query("SELECT node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters ORDER BY node")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters ORDER BY (SELECT name FROM nodes WHERE id = node)")
         .select()
         .await
         .map_err(|_| storage_error())?
@@ -82,7 +82,7 @@ pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
 }
 
 pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Option<Exporters>> {
-    db.query("SELECT node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters WHERE node = ?1")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .select_one()
         .await
@@ -96,7 +96,7 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
     db.query(
         "INSERT INTO metrics_exporters
             (node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = excluded.enabled,
              mode = excluded.mode, port = excluded.port, docker_available = excluded.docker_available,
              caddy_metrics_port = excluded.caddy_metrics_port",
@@ -120,7 +120,7 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
 }
 
 pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<()> {
-    db.query("UPDATE metrics_exporters SET enabled = 0 WHERE node = ?1")
+    db.query("UPDATE metrics_exporters SET enabled = 0 WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .statement()
         .await
@@ -130,7 +130,7 @@ pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<
 
 pub(super) async fn clear_exporter_runtime(db: &Connection, node: &str) -> HostResult<()> {
     db.query(
-        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL WHERE node = ?1",
+        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )
         .bind(node)
         .statement()
@@ -145,7 +145,7 @@ pub(super) struct Credentials {
 }
 
 pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
-    db.query("SELECT node, domain, deployment, route_id, readiness FROM metrics_stack")
+    db.query("SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node), domain, deployment, route_id, readiness FROM metrics_stack")
         .select_one()
         .await
         .map_err(|_| storage_error())?
@@ -171,7 +171,7 @@ pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
 }
 
 pub(super) async fn place(db: &Connection, stack: &Stack) -> HostResult<()> {
-    db.query("INSERT INTO metrics_stack (id, node, domain, deployment, readiness) VALUES (1, ?1, ?2, ?3, 'initializing')")
+    db.query("INSERT INTO metrics_stack (id, node, domain, deployment, readiness) VALUES (1, (SELECT id FROM nodes WHERE name = ?1), ?2, ?3, 'initializing')")
         .bind(&stack.node)
         .bind(&stack.domain)
         .bind(&stack.deployment)

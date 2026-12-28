@@ -54,8 +54,8 @@ struct Row {
 async fn rows(host: &dyn Host) -> HostResult<Vec<Row>> {
     host.database()?
         .query(
-            "SELECT k.id, k.node, k.router_key, n.nats_key IS k.nats_key
-             FROM ai_router_node_keys k LEFT JOIN nodes n ON n.name = k.node
+            "SELECT k.id, (SELECT name FROM nodes WHERE id = k.node), k.router_key, n.nats_key IS k.nats_key
+             FROM ai_router_node_keys k LEFT JOIN nodes n ON n.id = k.node
              WHERE k.router_url IS NULL ORDER BY k.id",
         )
         .select()
@@ -81,9 +81,9 @@ pub(crate) async fn registered(host: &dyn Host, node: &str) -> HostResult<Option
         .database()?
         .query(
             "SELECT s.router_url, k.router_key, n.seal_key
-             FROM ai_router_node_keys k JOIN nodes n ON n.name = k.node AND n.nats_key = k.nats_key,
+             FROM ai_router_node_keys k JOIN nodes n ON n.id = k.node AND n.nats_key = k.nats_key,
                   ai_router_setups s
-             WHERE k.node = ?1 AND k.registered = 1 AND n.seal_key IS NOT NULL AND s.id = 1",
+             WHERE k.node = (SELECT id FROM nodes WHERE name = ?1) AND k.registered = 1 AND n.seal_key IS NOT NULL AND s.id = 1",
         )
         .bind(node)
         .select_one()
@@ -116,7 +116,7 @@ pub(crate) async fn ensure(host: &dyn Host, node: &str) -> HostResult<Settled> {
     host.database()?
         .query(
             "INSERT OR IGNORE INTO ai_router_node_keys (node, nats_key, router_key, created_at)
-             SELECT name, nats_key, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM nodes
+             SELECT id, nats_key, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM nodes
              WHERE name = ?1 AND nats_key IS NOT NULL AND EXISTS (SELECT 1 FROM ai_router_setups)",
         )
         .bind(node)

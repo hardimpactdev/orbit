@@ -429,7 +429,7 @@ async fn copy(project: i64, task: i64) -> u64 {
         .await
         .unwrap();
     db::sql(
-        "INSERT INTO task_instances (task_id, name, instance_id, host) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO task_instances (task_id, name, instance_id, host) VALUES (?1, ?2, ?3, (SELECT id FROM nodes WHERE name = ?4))",
     )
     .unwrap()
     .bind(task)
