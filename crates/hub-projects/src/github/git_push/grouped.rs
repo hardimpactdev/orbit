@@ -22,20 +22,28 @@ pub enum Step {
 pub fn conflict() -> Refusal {
     Refusal::conflict(
         BRANCH_CONFLICT,
-        "The publish branch or its pull request has changes that Orbit did not publish. Nothing was overwritten.",
+        "The publish branch is not at the commit Orbit last published with its pull request open. Nothing was overwritten.",
     )
 }
 
-/// Decides from the commit `remote` that the branch has now. `published` are the commits the Hub can have left on it.
+/// Decides from the commit `remote` that the branch has now. `published` is the commit the last successful publication
+/// left on it, and `open` says that the Hub's own pull request is open on it. Only both together let a push replace a
+/// commit: a branch that outlived its pull request, or has the commit of another run that is not done, is not replaced.
 ///
 /// # Errors
 ///
-/// Refuses every other commit with [`BRANCH_CONFLICT`].
-pub fn step(remote: Option<Commit>, commit: &Commit, published: &[Commit]) -> HostResult<Step> {
+/// Refuses every other branch with [`BRANCH_CONFLICT`].
+pub fn step(
+    remote: Option<Commit>,
+    commit: &Commit,
+    published: Option<&Commit>,
+    open: bool,
+) -> HostResult<Step> {
     match remote {
+        None => Ok(Step::Push(None)),
         Some(head) if head == *commit => Ok(Step::Adopt),
-        Some(head) if !published.contains(&head) => Err(conflict()),
-        replaced => Ok(Step::Push(replaced)),
+        Some(head) if open && published == Some(&head) => Ok(Step::Push(Some(head))),
+        Some(_) => Err(conflict()),
     }
 }
 
@@ -150,25 +158,27 @@ mod tests {
     #[test]
     fn only_a_commit_the_hub_left_is_replaced() {
         let (ours, last, foreign) = (parse("a"), parse("b"), parse("c"));
-        let published = [last.clone()];
-        assert_eq!(step(None, &ours, &[]).unwrap(), Step::Push(None));
         assert_eq!(
-            step(Some(last.clone()), &ours, &published).unwrap(),
+            step(Some(last.clone()), &ours, Some(&last), true).unwrap(),
             Step::Push(Some(last.clone()))
         );
-        for published in [&published[..], &[]] {
-            assert_eq!(
-                step(Some(ours.clone()), &ours, published).unwrap(),
-                Step::Adopt
-            );
-            let refused = step(Some(foreign.clone()), &ours, published).unwrap_err();
+        for (published, open) in [
+            (Some(&last), true),
+            (Some(&last), false),
+            (None, true),
+            (None, false),
+        ] {
+            let step = |remote| step(remote, &ours, published, open);
+            assert_eq!(step(None).unwrap(), Step::Push(None));
+            assert_eq!(step(Some(ours.clone())).unwrap(), Step::Adopt);
+            let refused = step(Some(foreign.clone())).unwrap_err();
             assert_eq!(refused.code, BRANCH_CONFLICT);
         }
-        // The Hub published nothing here before.
-        assert_eq!(
-            step(Some(last), &ours, &[]).unwrap_err().code,
-            BRANCH_CONFLICT
-        );
+        // The branch outlived its pull request, or the Hub published nothing here before.
+        for (published, open) in [(Some(&last), false), (None, true)] {
+            let refused = step(Some(last.clone()), &ours, published, open).unwrap_err();
+            assert_eq!(refused.code, BRANCH_CONFLICT);
+        }
     }
 
     /// The second run starts from an advanced default branch, so its commit replaces the first one's. A commit pushed in

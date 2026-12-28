@@ -16175,7 +16175,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Publishes the commit that the run's Instance has checked out as the one pull request of the run's `publish_branch`. The Hub pushes it and opens the pull request, or updates the one an earlier run opened, with its GitHub App. Then it destroys the Instance and ends the run `succeeded`. While it publishes, the run is `publishing` and keeps its Instance. When GitHub or the node cannot be reached the answer is `503` with `details.retryable: true`, and the Hub tries again by itself, at most 8 times, whether the request is repeated or not. A branch or a pull request that Orbit did not leave there is never overwritten. The same `head_commit` again answers a published run as it is; its texts are not replaced. Needs access to the Hub itself. HTTP only: MCP has no tool for it.",
+        "description": "Publishes the commit that the run's Instance has checked out as the one pull request of the run's `publish_branch`. The Hub pushes it and opens the pull request, or updates the one an earlier run opened, with its GitHub App. Then it destroys the Instance and ends the run `succeeded`. While it publishes, the run is `publishing` and keeps its Instance. When GitHub or the node cannot be reached the answer is `503` with `details.retryable: true`, and the Hub tries again by itself, at most 8 times, whether the request is repeated or not. A draft is marked ready for review. A branch is replaced only while Orbit's own pull request is open on it and it has the commit of the last run that succeeded. Every other one stays as it is. The same `head_commit` again answers a published run as it is; its texts are not replaced. Needs access to the Hub itself. HTTP only: MCP has no tool for it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleRunId"
@@ -16197,7 +16197,7 @@
                   "head_commit": {
                     "type": "string",
                     "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$",
-                    "description": "The full SHA of the commit that the Instance has checked out on its own branch. It is not the run's `base_commit`."
+                    "description": "The full SHA of the commit that the Instance has checked out on its own branch, without other changes. It is not the run's `base_commit`."
                   },
                   "pr_title": {
                     "type": "string",
@@ -16242,7 +16242,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The run cannot be published: it is not one of a `workflow` (`workflow.run_required`), nobody claimed it (`workflow.run_unclaimed`), it publishes another commit or a task has it (`workflow.run_owned`), or it has ended or its deadline has passed (`workflow.run_ended`). Or the request does not fit it, and the run stays `running`: `workflow.publish_branch_required`, `workflow.publish_branch_default`, `workflow.instance_unavailable`, `workflow.nothing_to_publish` or `tasks.head_drift`. Or the publication failed for good, and the run ends `failed` with the same code: `workflow.publish_branch_conflict` when someone else changed the branch or its pull request, `workflow.stale_base` when the default branch no longer has the `base_commit`, `workflow.publish_failed` after the last try, `workflow.publish_branch_default`, `tasks.head_drift` or `tasks.github_app_required`.",
+            "description": "The run cannot be published: it is not one of a `workflow` (`workflow.run_required`), nobody claimed it (`workflow.run_unclaimed`), it publishes another commit or a task has it (`workflow.run_owned`), or it has ended or its deadline has passed (`workflow.run_ended`). Or the request does not fit it, and the run stays `running`: `workflow.publish_branch_required`, `workflow.publish_branch_default`, `workflow.instance_unavailable`, `workflow.nothing_to_publish`, `tasks.head_drift`, or `tasks.checkout_dirty` for staged, unstaged or untracked changes. Or the publication failed for good, and the run ends `failed` with the same code: `workflow.publish_branch_conflict` when the branch is not at the commit Orbit last published with its pull request open, `workflow.stale_base` when the default branch no longer has the `base_commit`, `workflow.publish_failed` after the last try, `workflow.publish_branch_default`, `tasks.head_drift` or `tasks.github_app_required`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -16262,7 +16262,7 @@
             }
           },
           "503": {
-            "description": "Repeat the request. `workflow.publish_pending`: the run is being published. The Hub tries again at `details.publish_next_retry_at` by itself. `workflow.checkout_unavailable`: the node did not answer, and the run is still `running`. `details.retryable` is `true`.",
+            "description": "Repeat the request. `workflow.publish_pending`: the run is being published. The Hub tries again at `details.publish_next_retry_at` by itself. `workflow.checkout_unavailable`: the node did not answer or its agent is too old to check for changes, and the run is still `running`. `details.retryable` is `true`.",
             "content": {
               "application/json": {
                 "schema": {

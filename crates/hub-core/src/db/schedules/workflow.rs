@@ -272,9 +272,9 @@ pub struct Publication {
     pub body: String,
     /// Which try this is, from 1.
     pub attempt: i64,
-    /// The commits the Hub can have left on `branch` for this Project schedule before: the last one it published, and those
-    /// of later publications, which can have failed between their push and their pull request.
-    pub published: Vec<String>,
+    /// The commit of the last publication to `branch` that succeeded for this Project schedule. One that is not done or
+    /// failed never counts: its run may still take its own commit over.
+    pub published: Option<String>,
 }
 
 /// Gives running run `id` to the publication of `head`, with all that it publishes recorded, so that nothing is pushed
@@ -316,25 +316,13 @@ pub async fn start_publish_attempt(id: &str, now: DateTime<Utc>) -> Result<Optio
         return Ok(None);
     };
     let (branch, schedule): (String, String) = (run.try_get(3)?, run.try_get(7)?);
-    let mut published = Vec::new();
-    // The newest first. One that has not ended is newer than all that have.
-    for earlier in &sql(
-        "SELECT head_commit, publish_state FROM project_schedule_runs
-         WHERE project_schedule_id = ?1 AND publish_branch = ?2 AND id != ?3
-             AND head_commit IS NOT NULL AND publish_state IS NOT NULL
-         ORDER BY publish_ended_at IS NOT NULL, publish_ended_at DESC, created_at DESC",
-    )?
+    let published = sql("SELECT head_commit FROM project_schedule_runs
+         WHERE project_schedule_id = ?1 AND publish_branch = ?2 AND publish_state = 'succeeded'
+         ORDER BY publish_ended_at DESC, created_at DESC LIMIT 1")?
     .bind(schedule)
     .bind(&branch)
-    .bind(id)
-    .select()
-    .await?
-    {
-        published.push(earlier.try_get(0)?);
-        if word::<PublishState>(earlier, 1)? == PublishState::Succeeded {
-            break;
-        }
-    }
+    .scalar()
+    .await?;
     Ok(Some(Publication {
         run: id.to_owned(),
         instance_id: run.try_get(0)?,

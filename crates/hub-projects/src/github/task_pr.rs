@@ -76,6 +76,9 @@ async fn send<T: DeserializeOwned>(spec: RequestSpec) -> HostResult<T> {
 #[derive(Deserialize)]
 struct Pull {
     draft: bool,
+    /// Its name in GraphQL.
+    #[serde(default)]
+    node_id: String,
     number: u64,
     html_url: String,
     state: String,
@@ -153,10 +156,7 @@ impl Branch<'_> {
             ));
         }
         if pull.head.sha != commit {
-            return Err(Refusal::conflict(
-                HEAD_MISMATCH,
-                "The pull request does not point to the reviewed commit.",
-            ));
+            return Err(head_mismatch());
         }
         Ok(())
     }
@@ -185,6 +185,13 @@ impl Branch<'_> {
             }
         }
     }
+}
+
+fn head_mismatch() -> Refusal {
+    Refusal::conflict(
+        HEAD_MISMATCH,
+        "The pull request does not point to the reviewed commit.",
+    )
 }
 
 fn ambiguous() -> Refusal {
@@ -236,15 +243,18 @@ async fn list(api: &str, token: &str, branch: &Branch<'_>) -> HostResult<Vec<Pul
     .await
 }
 
-/// Refuses a branch whose open pull request the Hub's GitHub App did not open, or that has several. Its commit is not
-/// judged: GitHub can answer with an earlier one for a moment.
-pub async fn check_owned(api: &str, token: &str, branch: &Branch<'_>) -> HostResult<()> {
-    let open = list(api, token, branch).await?;
+/// The number of the branch's open pull request, if any. Refuses one that the Hub's GitHub App did not open, and several.
+/// Its commit is not judged: GitHub can answer with an earlier one for a moment.
+pub async fn owned(api: &str, token: &str, branch: &Branch<'_>) -> HostResult<Option<u64>> {
+    let mut open = list(api, token, branch).await?;
     if open.len() > 1 {
         return Err(ambiguous());
     }
-    open.iter()
-        .try_for_each(|pull| branch.verify(pull, &pull.head.sha))
+    let Some(pull) = open.pop() else {
+        return Ok(None);
+    };
+    branch.verify(&pull, &pull.head.sha)?;
+    Ok(Some(pull.number))
 }
 
 pub async fn ready(
@@ -253,6 +263,86 @@ pub async fn ready(
     branch: Branch<'_>,
     review: ReviewedPullRequest,
 ) -> HostResult<PublishedPullRequest> {
+    let commit = review.commit.clone();
+    let pull = publish(api, token, &branch, review).await?;
+    Ok(published(pull, commit))
+}
+
+/// [`ready`] for a pull request that is nobody's draft: one that somebody made a draft is marked ready for review, and
+/// only GitHub's word that it is ready at the reviewed commit counts.
+pub async fn ready_for_review(
+    api: &str,
+    token: &str,
+    branch: Branch<'_>,
+    review: ReviewedPullRequest,
+) -> HostResult<PublishedPullRequest> {
+    let commit = review.commit.clone();
+    let pull = publish(api, token, &branch, review).await?;
+    if pull.draft {
+        mark_ready(api, token, &pull.node_id, commit.as_str()).await?;
+    }
+    Ok(published(pull, commit))
+}
+
+/// Marks the pull request with GraphQL ID `id` ready for review. REST cannot.
+async fn mark_ready(api: &str, token: &str, id: &str, commit: &str) -> HostResult<()> {
+    #[derive(Deserialize)]
+    struct Reply {
+        data: Option<Data>,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        change: Option<Change>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Change {
+        pull_request: State,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct State {
+        head_ref_oid: String,
+        is_draft: bool,
+    }
+    let query = "mutation Ready($id: ID!) { change: markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }";
+    let body = serde_json::json!({"query": query, "variables": {"id": id}});
+    let request = request(api, token, Method::POST, "/graphql")
+        .json_body(&body)
+        .map_err(|_| failed())?;
+    let state = send::<Reply>(request)
+        .await?
+        .data
+        .and_then(|data| data.change)
+        .ok_or_else(failed)?
+        .pull_request;
+    if state.is_draft {
+        return Err(failed());
+    }
+    if state.head_ref_oid != commit {
+        return Err(head_mismatch());
+    }
+    Ok(())
+}
+
+fn published(pull: Pull, commit: orbit_proto::instance_check::Commit) -> PublishedPullRequest {
+    PublishedPullRequest {
+        repository_id: pull.base.repo.as_ref().and_then(|repo| repo.id),
+        pull_request: TaskPullRequest {
+            number: pull.number,
+            url: pull.html_url,
+            commit,
+        },
+    }
+}
+
+/// Opens or updates the pull request of `branch`, and answers it as GitHub then has it.
+async fn publish(
+    api: &str,
+    token: &str,
+    branch: &Branch<'_>,
+    review: ReviewedPullRequest,
+) -> HostResult<Pull> {
     let path = format!("{}/pulls", branch.repository.path());
     let call = |method, path: &str| request(api, token, method, path);
     let text = Text {
@@ -261,7 +351,7 @@ pub async fn ready(
     };
     let commit = review.commit.as_str();
     let open = branch
-        .open_pull(commit, &HEAD_LAG, || list(api, token, &branch))
+        .open_pull(commit, &HEAD_LAG, || list(api, token, branch))
         .await?;
     let pull: Pull = match target(open, review.pull_request)? {
         Target::Open => {
@@ -297,15 +387,7 @@ pub async fn ready(
     {
         return Err(not_open());
     }
-    let repository_id = pull.base.repo.as_ref().and_then(|repo| repo.id);
-    Ok(PublishedPullRequest {
-        pull_request: TaskPullRequest {
-            number: pull.number,
-            url: pull.html_url,
-            commit: review.commit,
-        },
-        repository_id,
-    })
+    Ok(pull)
 }
 
 #[cfg(test)]

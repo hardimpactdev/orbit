@@ -30,7 +30,7 @@ use orbit_hub_schedules::scheduler::{TICK, check_workflow};
 use orbit_proto::{
     action,
     instance_check::Commit,
-    instance_publish::{HEAD_DRIFT, TaskCheckout},
+    instance_publish::{CHECKOUT_DIRTY, CleanCheckout, HEAD_DRIFT, TaskCheckout, VerifyCheckout},
     rpc::{CancelOrder, CancelOrderReply},
 };
 use serde::Deserialize;
@@ -493,12 +493,36 @@ async fn claim_publication(
     Err(ended())
 }
 
-/// Refuses unless `i` has `head` checked out on its own branch.
+/// Refuses unless `checkout` has its commit on its branch and no other change, staged, unstaged or untracked: the
+/// Instance is destroyed after the publication, so what is not committed would be lost.
+pub async fn verify_clean(
+    state: &AppState,
+    node: &str,
+    checkout: TaskCheckout,
+) -> Result<(), operations::JobError> {
+    operations::require_online(state, node).await?;
+    let order = VerifyCheckout {
+        checkout,
+        clean: true,
+    };
+    let answer =
+        operations::send_action(state, node, action::INSTANCE_TASK_VERIFY, json!(order)).await?;
+    if serde_json::from_value::<CleanCheckout>(answer).is_ok_and(|answer| answer.clean) {
+        return Ok(());
+    }
+    Err(operations::JobError::from(format!(
+        "Orbit Agent on {node} does not say whether the checkout is clean. Update its orbit-agent Tool."
+    )))
+}
+
+/// Refuses unless `i` has `head` checked out on its own branch, and nothing beside it.
 async fn verify_head(state: &AppState, i: &Instance, head: &Commit) -> ApiResult<()> {
     let unavailable = |error: operations::JobError| {
         let message = orbit_redact::redact_credentials(error.message());
-        if error.code() == HEAD_DRIFT {
-            return ApiError::conflict(HEAD_DRIFT, message);
+        for refused in [HEAD_DRIFT, CHECKOUT_DIRTY] {
+            if error.code() == refused {
+                return ApiError::conflict(refused, message);
+            }
         }
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -512,18 +536,9 @@ async fn verify_head(state: &AppState, i: &Instance, head: &Commit) -> ApiResult
         branch: i.name.clone(),
         commit: head.clone(),
     };
-    operations::require_online(state, &i.node)
+    verify_clean(state, &i.node, checkout)
         .await
-        .map_err(unavailable)?;
-    operations::send_action(
-        state,
-        &i.node,
-        action::INSTANCE_TASK_VERIFY,
-        json!(checkout),
-    )
-    .await
-    .map_err(unavailable)?;
-    Ok(())
+        .map_err(unavailable)
 }
 
 /// The answer while the publication goes on. The Hub needs no other request to finish it.

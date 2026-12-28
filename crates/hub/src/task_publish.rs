@@ -8,7 +8,8 @@ use orbit_proto::{
     action,
     instance_check::{Commit, MergeRound},
     instance_publish::{
-        Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout, UPLOAD_TIMEOUT,
+        CHECKOUT_DIRTY, Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout,
+        UPLOAD_TIMEOUT,
     },
 };
 use uuid::Uuid;
@@ -16,6 +17,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     api::ApiError,
+    api::instances::schedule_runs::verify_clean,
     bulk::{self, Carrier, Kind},
     db::{github as gdb, instances, schedules::workflow::Publication},
     github::{
@@ -113,6 +115,7 @@ async fn located(id: i64, commit: Commit) -> HostResult<(bool, Target)> {
 fn node_failure(error: operations::JobError) -> Refusal {
     let code = match error.code() {
         HEAD_DRIFT => HEAD_DRIFT,
+        CHECKOUT_DIRTY => CHECKOUT_DIRTY,
         orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
         "node.offline" => "node.offline",
         // The node refused the Hub's ticket for its upload.
@@ -354,19 +357,16 @@ pub(crate) async fn ready(
 /// Tries once to publish the commit of a `workflow` run as the one pull request of its branch.
 ///
 /// Whatever an earlier try left counts, so a try after a crash never opens a second pull request: a branch that has the
-/// run's commit is not pushed again, and the pull request that is open on it is updated in place. A branch or a pull
-/// request that the Hub did not leave there is refused and stays as it is.
+/// run's commit is not pushed again, and the pull request that is open on it is updated in place. Another commit is
+/// replaced only while the Hub's own pull request is open on it and it is the last one published ([`grouped::step`]).
+/// Every other branch or pull request is refused and stays as it is.
 pub(crate) async fn publish_run(
     state: &AppState,
     run: &Publication,
 ) -> HostResult<PublishedPullRequest> {
     let commit = |text: &str| Commit::parse(text).ok_or_else(unavailable);
     let head = commit(&run.head_commit)?;
-    let published: Vec<Commit> = run
-        .published
-        .iter()
-        .filter_map(|text| Commit::parse(text))
-        .collect();
+    let published = run.published.as_deref().and_then(Commit::parse);
     // An adoption changes GitHub alone. Only a push needs the Instance awake.
     let (_, target) = located(run.instance_id, head.clone()).await?;
     if run.branch == target.base_branch {
@@ -392,11 +392,9 @@ pub(crate) async fn publish_run(
             .task_git_remote
             .as_deref()
             .map_or(remote, git_push::Remote::Local);
-        task_pr::check_owned(api, token, &branch)
-            .await
-            .map_err(foreign)?;
+        let open = task_pr::owned(api, token, &branch).await.map_err(foreign)?;
         let found = grouped::head(&run.branch, remote).await?;
-        let step = grouped::step(found, &head, &published)?;
+        let step = grouped::step(found, &head, published.as_ref(), open.is_some())?;
         grouped::check_base(&base, &target.base_branch, remote).await?;
         if let grouped::Step::Push(replaced) = step {
             let bundle = export(state, run.instance_id, head.clone()).await?;
@@ -407,7 +405,16 @@ pub(crate) async fn publish_run(
                 &run.branch,
                 replaced.as_ref(),
                 remote,
-                async || verify(state, &target).await,
+                async || {
+                    let checkout = TaskCheckout {
+                        instance_id: target.checkout.instance_id,
+                        branch: target.checkout.branch.clone(),
+                        commit: head.clone(),
+                    };
+                    verify_clean(state, &target.node, checkout)
+                        .await
+                        .map_err(node_failure)
+                },
             )
             .await?;
         }
@@ -416,9 +423,10 @@ pub(crate) async fn publish_run(
             commit: head.clone(),
             title: run.title.clone(),
             body: run.body.clone(),
-            pull_request: None,
+            // The one just seen, so that none replaces it when it closes in between.
+            pull_request: open,
         };
-        task_pr::ready(api, token, branch, review)
+        task_pr::ready_for_review(api, token, branch, review)
             .await
             .map_err(foreign)
     })

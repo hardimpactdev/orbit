@@ -13,6 +13,8 @@ use db::{
     },
 };
 
+use orbit_proto::instance_publish::CHECKOUT_DIRTY;
+
 use super::super::linux_placement::linux_answer;
 use super::super::workflow_runs::{
     NODE, SCHEDULES, SECRET, complete, ended, exists, fleet, outcome, post, run, run_now, sql,
@@ -27,6 +29,12 @@ struct Repo {
     _scratch: tempfile::TempDir,
     guest: PathBuf,
     remote: PathBuf,
+    /// The checkouts have changes that are not committed.
+    dirty: AtomicBool,
+    /// They get some while a bundle is exported.
+    dirty_on_export: AtomicBool,
+    /// The agent does not know that it is asked about them.
+    outdated: AtomicBool,
 }
 
 impl Repo {
@@ -45,6 +53,9 @@ impl Repo {
             _scratch: scratch,
             guest,
             remote,
+            dirty: false.into(),
+            dirty_on_export: false.into(),
+            outdated: false.into(),
         };
         repo.advance("base");
         Arc::new(repo)
@@ -104,11 +115,22 @@ impl Repo {
                 Ok(answer)
             }
             action::INSTANCE_TASK_VERIFY => {
-                self.verify(&serde_json::from_value(params.clone()).unwrap())
+                self.verify(&serde_json::from_value(params.clone()).unwrap())?;
+                assert_eq!(params["clean"], true);
+                if self.outdated.load(Ordering::SeqCst) {
+                    return Ok(Value::Null);
+                }
+                if self.dirty.load(Ordering::SeqCst) {
+                    return Err(ActionError::coded(CHECKOUT_DIRTY, "Not committed."));
+                }
+                Ok(json!({"clean": true}))
             }
             action::INSTANCE_TASK_EXPORT => {
                 let export: Export = serde_json::from_value(params.clone()).unwrap();
                 self.verify(&export.checkout)?;
+                if self.dirty_on_export.swap(false, Ordering::SeqCst) {
+                    self.dirty.store(true, Ordering::SeqCst);
+                }
                 let bundle = self.guest.join("guest.bundle");
                 let source = format!("refs/heads/{}", export.checkout.branch);
                 let base = format!("^{}", export.base.as_str());
@@ -148,6 +170,8 @@ struct Pulls {
     down: AtomicBool,
     /// The next write is made, and its answer lost.
     lose_answer: AtomicBool,
+    /// A draft stays one, whatever GitHub is asked.
+    stays_draft: AtomicBool,
     revoked: AtomicUsize,
 }
 
@@ -161,6 +185,7 @@ impl Pulls {
             writes: Mutex::default(),
             down: false.into(),
             lose_answer: false.into(),
+            stays_draft: false.into(),
             revoked: 0.into(),
         });
         let router = Router::new()
@@ -172,6 +197,7 @@ impl Pulls {
             .route("/installation/token", delete(revoke_token))
             .route("/repos/acme/shop/pulls", get(list_pulls).post(open_pull))
             .route("/repos/acme/shop/pulls/{number}", patch(edit_pull))
+            .route("/graphql", axum::routing::post(ready_pull))
             .with_state(Arc::clone(&pulls));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
@@ -181,7 +207,7 @@ impl Pulls {
 
     fn add(&self, number: u64, branch: &str, login: &str) {
         self.open.lock().unwrap().push(json!({
-            "number": number, "html_url": format!("https://github.com/acme/shop/pull/{number}"),
+            "number": number, "node_id": format!("PR_{number}"), "html_url": format!("https://github.com/acme/shop/pull/{number}"),
             "state": "open", "draft": false, "title": "Old", "body": "Old",
             "user": {"login": login, "type": if login == BOT { "Bot" } else { "User" }},
             "head": {"ref": branch, "repo": {"full_name": "acme/shop"}},
@@ -271,6 +297,28 @@ async fn edit_pull(
     };
     pulls.writes.lock().unwrap().push(("edit", body));
     pulls.answer(&pull)
+}
+
+async fn ready_pull(
+    State(pulls): State<Arc<Pulls>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Answer {
+    token(&headers);
+    let query = body["query"].as_str().unwrap();
+    assert!(query.contains("markPullRequestReadyForReview"), "{query}");
+    let pull = {
+        let mut open = pulls.open.lock().unwrap();
+        let mut found = open.iter_mut();
+        let pull = found.find(|pull| pull["node_id"] == body["variables"]["id"]);
+        let pull = pull.unwrap();
+        pull["draft"] = json!(pulls.stays_draft.load(Ordering::SeqCst));
+        pulls.view(pull)
+    };
+    pulls.writes.lock().unwrap().push(("ready", body));
+    Ok(Json(json!({"data": {"change": {"pullRequest": {
+        "isDraft": pull["draft"], "headRefOid": pull["head"]["sha"],
+    }}}})))
 }
 
 struct Fixture {
@@ -695,6 +743,95 @@ async fn a_crash_in_the_middle_never_opens_a_second_pull_request() {
         .await;
 }
 
+/// What is not committed would go with the Instance. So a checkout with other changes is refused before the run is given
+/// away, and so is an agent that does not say.
+#[tokio::test]
+async fn a_checkout_with_other_changes_stays_with_its_workflow() {
+    let fixture = hub(None).await;
+    fixture
+        .app
+        .scope(async || {
+            let s = fixture.fleet().await;
+            let (id, instance, head) = fixture.worked(&s, "upgrade").await;
+            for (flag, status, refused) in [
+                (&fixture.repo.dirty, StatusCode::CONFLICT, CHECKOUT_DIRTY),
+                (
+                    &fixture.repo.outdated,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "workflow.checkout_unavailable",
+                ),
+            ] {
+                flag.store(true, Ordering::SeqCst);
+                let (answered, reply) = publish(&s, &id, wanted(&head)).await;
+                assert_eq!(answered, status, "{reply}");
+                assert_eq!(code(&reply), refused);
+                let (_, workflow) = run(&id).await;
+                assert_eq!(workflow.lifecycle_phase, Phase::Running);
+                assert_eq!(workflow.head_commit, None);
+                assert!(exists(instance).await);
+                flag.store(false, Ordering::SeqCst);
+            }
+            assert_eq!(fixture.pulls.revoked.load(Ordering::SeqCst), 0);
+
+            fixture.repo.push(&head, "orbit/upgrade");
+            let (status, reply) = publish(&s, &id, wanted(&head)).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_published(&ended(&id).await, &head, 41).await;
+        })
+        .await;
+}
+
+/// Somebody made the grouped pull request a draft. It is ready for review again before the run succeeds.
+#[tokio::test]
+async fn a_draft_is_never_a_published_run() {
+    let fixture = hub(None).await;
+    fixture
+        .app
+        .scope(async || {
+            let s = fixture.fleet().await;
+            let (id, instance, head) = fixture.worked(&s, "upgrade").await;
+            fixture.pulls.add(7, "orbit/upgrade", BOT);
+            fixture.pulls.open.lock().unwrap()[0]["draft"] = json!(true);
+            fixture.repo.push(&head, "orbit/upgrade");
+            fixture.pulls.stays_draft.store(true, Ordering::SeqCst);
+            let next = owed(&id, publish(&s, &id, wanted(&head)).await).await;
+            assert_eq!(fixture.pulls.written(), ["edit", "ready"]);
+            assert_eq!(run(&id).await.1.pr_number, None);
+            assert!(exists(instance).await);
+
+            fixture.pulls.stays_draft.store(false, Ordering::SeqCst);
+            tick(&s, next).await;
+            assert_published(&ended(&id).await, &head, 7).await;
+            assert_eq!(fixture.pulls.written(), ["edit", "ready", "edit", "ready"]);
+            assert_eq!(fixture.pulls.open.lock().unwrap()[0]["draft"], false);
+        })
+        .await;
+}
+
+/// The pull request was merged or closed and its branch kept: the next run does not take the branch back.
+#[tokio::test]
+async fn a_branch_that_outlived_its_pull_request_is_not_replaced() {
+    let fixture = hub(None).await;
+    fixture
+        .app
+        .scope(async || {
+            let s = fixture.fleet().await;
+            let (id, _, first) = fixture.worked(&s, "upgrade").await;
+            fixture.repo.push(&first, "orbit/upgrade");
+            let (status, reply) = publish(&s, &id, wanted(&first)).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_published(&ended(&id).await, &first, 41).await;
+
+            fixture.pulls.open.lock().unwrap().clear();
+            let (id, _, second) = fixture.worked(&s, "upgrade").await;
+            let reply = publish(&s, &id, wanted(&second)).await;
+            assert_refused(&id, reply, "workflow.publish_branch_conflict").await;
+            assert_eq!(fixture.repo.head("orbit/upgrade"), Some(first));
+            assert_eq!(fixture.pulls.written(), ["open"]);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn a_branch_that_is_not_the_hubs_is_never_overwritten() {
     let fixture = hub(None).await;
@@ -730,6 +867,67 @@ async fn a_branch_that_is_not_the_hubs_is_never_overwritten() {
             assert_refused(&id, reply, "workflow.stale_base").await;
             assert_eq!(fixture.repo.head("orbit/stale"), None);
             assert_eq!(fixture.pulls.written(), [""; 0]);
+        })
+        .await;
+}
+
+/// Two runs at once: what one of them pushed is its own until it is published, so the other cannot replace it while the
+/// first waits for its next try. A checkout that changes during the export is not pushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_run_never_replaces_the_commit_of_another_that_is_not_done() {
+    let live = crate::nats_auth::tests::Live::start(&[]).await;
+    let fixture = hub(Some(live.hub.clone())).await;
+    fixture
+        .app
+        .scope(async || {
+            let s = fixture.fleet().await;
+            s.bus.setup().await.unwrap();
+            let bucket = object::out_bucket(&s.subject_prefix, NODE);
+            crate::objects::bucket(&s.nats, bucket).await.unwrap();
+            const BRANCH: &str = "orbit/upgrade";
+            let schedule = json!({"name": "upgrade", "target_kind": "workflow", "concurrency": "allow", "spec": {
+                "calendar": "daily", "workflow": "upgrade", "timeout_seconds": 1800, "publish_branch": BRANCH,
+            }});
+            let (status, reply) = post(&s, SCHEDULES, schedule).await;
+            assert_eq!(status, StatusCode::CREATED, "{reply}");
+
+            // The checkout changes after the claim. Nothing is pushed, and the Instance stays to correct it.
+            let (id, instance, first) = fixture.worked(&s, "upgrade").await;
+            fixture.repo.dirty_on_export.store(true, Ordering::SeqCst);
+            let reply = publish(&s, &id, wanted(&first)).await;
+            assert_eq!(reply.1["error"]["details"]["cause"], CHECKOUT_DIRTY);
+            let next = owed(&id, reply).await;
+            assert_eq!(fixture.repo.head(BRANCH), None);
+            assert!(exists(instance).await);
+            fixture.repo.dirty.store(false, Ordering::SeqCst);
+            tick(&s, next).await;
+            assert_published(&ended(&id).await, &first, 41).await;
+
+            // A pushed, and GitHub's answer to its update was lost.
+            let (a, _, pushed) = fixture.worked(&s, "upgrade").await;
+            let (b, _, other) = fixture.worked(&s, "upgrade").await;
+            fixture.pulls.lose_answer.store(true, Ordering::SeqCst);
+            let next = owed(&a, publish(&s, &a, wanted(&pushed)).await).await;
+            assert_eq!(fixture.repo.head(BRANCH), Some(pushed.clone()));
+            let written = fixture.pulls.written();
+            let reply = publish(&s, &b, wanted(&other)).await;
+            assert_refused(&b, reply, "workflow.publish_branch_conflict").await;
+            assert_eq!(fixture.repo.head(BRANCH), Some(pushed.clone()));
+            assert_eq!(fixture.pulls.written(), written);
+
+            tick(&s, next).await;
+            assert_published(&ended(&a).await, &pushed, 41).await;
+
+            // The failed run in between does not hide the last commit that was published. A draft is made ready again.
+            fixture.pulls.open.lock().unwrap()[0]["draft"] = json!(true);
+            let (id, _, last) = fixture.worked(&s, "upgrade").await;
+            let (status, reply) = publish(&s, &id, wanted(&last)).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_published(&ended(&id).await, &last, 41).await;
+            assert_eq!(fixture.repo.head(BRANCH), Some(last));
+            let open = fixture.pulls.open.lock().unwrap().clone();
+            assert_eq!((open.len(), &open[0]["draft"]), (1, &json!(false)));
         })
         .await;
 }
