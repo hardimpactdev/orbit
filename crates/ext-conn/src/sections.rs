@@ -1,14 +1,15 @@
 //! The sections of a profile's settings document and the rules of each.
 //!
 //! Each section has its own version, so two devices that change different sections never conflict. A section is
-//! `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, or `devices.<type>`, where `<type>`
-//! names a kind of device such as `desktop` or `iphone`. The keys inside the document follow Conn's own stores, so they
+//! `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, `threadTabs`, or `devices.<type>`,
+//! where `<type>` names a kind of device such as `desktop` or `iphone`. The keys inside the document follow Conn's own stores, so they
 //! stay camelCase.
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use orbit_extension::{ProjectFacts, RegisteredPanel};
+use orbit_hub_shared_operations::thread_tabs::{self, ThreadTabsSection};
 use serde_json::{Map, Value, json};
 
 use crate::validation::{Lookup, Reference, Validator};
@@ -22,14 +23,18 @@ pub(crate) const ATTACHED_THREADS: &str = "attachedThreads";
 pub(crate) const SIDEBAR_HIDDEN_THREADS: &str = "sidebarHiddenThreads";
 /// The ordered panel list shared by the devices bound to the profile.
 pub(crate) const PANELS: &str = "panels";
+/// Each thread's right-panel tabs. A display choice like `sidebarHiddenThreads`: it opens no thread. The shared contract
+/// holds its form, limits and safety rules, which Conn applies too.
+pub(crate) const THREAD_TABS: &str = thread_tabs::SECTION;
 
 /// The sections that are one name each; the device sections are `devices.<type>`.
-const NAMED: [&str; 5] = [
+const NAMED: [&str; 6] = [
     WORKSPACES,
     APPEARANCE,
     ATTACHED_THREADS,
     SIDEBAR_HIDDEN_THREADS,
     PANELS,
+    THREAD_TABS,
 ];
 
 const DEVICES: &str = "devices";
@@ -105,6 +110,7 @@ pub(crate) fn check(v: &mut Validator, section: &str, path: &str, value: &Value)
         APPEARANCE => appearance(v, path, value),
         ATTACHED_THREADS | SIDEBAR_HIDDEN_THREADS => thread_set(v, path, value),
         PANELS => panels(v, path, value),
+        THREAD_TABS => thread_tabs(v, path, value),
         _ => device(v, path, value),
     }
     if v.error_count() == before {
@@ -513,6 +519,16 @@ fn is_environment_id(id: &str) -> bool {
 
 fn is_thread_id(id: &str) -> bool {
     (1..=255).contains(&id.chars().count()) && !id.chars().any(char::is_whitespace)
+}
+
+// ---- thread tabs ----
+
+/// Names the first rule the section breaks, never the value that breaks it.
+fn thread_tabs(v: &mut Validator, path: &str, value: &Value) {
+    if let Err(broken) = ThreadTabsSection::decode(value) {
+        let at = format!("{path}{}", broken.path);
+        v.fail(&at, format!("The {at} field {}.", broken.rule));
+    }
 }
 
 // ---- panels ----

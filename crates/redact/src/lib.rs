@@ -179,6 +179,8 @@ struct Patterns {
     authorization: Regex,
     authorization_value: Regex,
     bearer: Regex,
+    basic: Regex,
+    arrow: Regex,
     env: Regex,
     json: Regex,
     colon: Regex,
@@ -209,6 +211,12 @@ fn patterns() -> &'static Patterns {
             bearer: compile(
                 r#"(?i-u)\bBearer\s+(?:"[^"]*"|'[^']*'|[A-Za-z0-9][A-Za-z0-9._\-+/=]{7,})"#,
             ),
+            basic: compile(r"(?i-u)\b(Basic\s+)([A-Za-z0-9+/_-]{2,})={0,2}"),
+            // PHP's `print_r`, `var_dump` and array source: a quoted or bracketed key, `=>`, then the rest of the line
+            // or, for `var_dump`, the typed value on the next one.
+            arrow: compile(&format!(
+                r#"(?i-u)((?:\[\s*["']?|["'])(?:{PREFIX}*AUTHORIZATION|PHP_AUTH_PW|KEYS?|{keys})(?:["']?\s*\]|["'])[ \t]*=>[ \t]*)(?:\r?\n[ \t]*(?:string|int|float)\([^)\r\n]*\)[ \t]*)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s][^\r\n]*|)"#
+            )),
             env: compile(&format!(
                 r#"(?i-u)\b({keys})\s*=\s*(?:"[^"]*"|'[^']*'|[^\s&#]+)"#
             )),
@@ -349,6 +357,8 @@ pub fn redact_tail_bytes(text: &str, max_bytes: usize) -> String {
 /// [`redact_credentials`]. Every other `Ok` result field is structured data and keeps its own rules
 /// (for example, database reads redact only the connection password plus [`redact_text`]).
 pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
+    ("instance.exec", &["stdout"]),
+    ("instance.exec", &["stderr"]),
     ("instance.check", &["output"]),
     ("instance.check", &["objective_results", "*", "output"]),
     ("instance.check", &["deliverables", "*", "output"]),
@@ -432,8 +442,18 @@ fn redact_after_pem(text: &[u8]) -> Vec<u8> {
 
 fn redact_marked(p: &Patterns, text: &[u8]) -> Vec<u8> {
     let text = p.url.replace_all(text, b"${1}[REDACTED]@".as_slice());
+    let text = p.arrow.replace_all(&text, b"${1}[REDACTED]".as_slice());
     let text = replace_authorization(p, &text);
     let text = p.bearer.replace_all(&text, b"Bearer [REDACTED]".as_slice());
+    let text = p
+        .basic
+        .replace_all(&text, |found: &regex::bytes::Captures<'_>| {
+            if is_basic_login(&found[2]) {
+                [&found[1], REDACTED.as_bytes()].concat()
+            } else {
+                found[0].to_vec()
+            }
+        });
     let text = replace_github(p, &text);
     let text = p.jwt.replace_all(&text, b"${1}[REDACTED]".as_slice());
     let text = p.env.replace_all(&text, b"${1}=[REDACTED]".as_slice());
@@ -441,6 +461,34 @@ fn redact_marked(p: &Patterns, text: &[u8]) -> Vec<u8> {
     p.colon
         .replace_all(&text, b"${1}: [REDACTED]".as_slice())
         .into_owned()
+}
+
+/// Whether `encoded` is the base64 of a `user:password` text, which tells a Basic login from prose such as
+/// "basic authentication".
+fn is_basic_login(encoded: &[u8]) -> bool {
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let (mut bits, mut held) = (0_u32, 0_u32);
+    for &byte in encoded {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            _ => 63,
+        };
+        bits = (bits << 6) | u32::from(value);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            let [.., byte] = (bits >> held).to_be_bytes();
+            decoded.push(byte);
+        }
+    }
+    // Bits left over from the last byte are zero in valid base64, which few words are.
+    let whole = held < 6 && bits & ((1 << held) - 1) == 0;
+    whole
+        && decoded.contains(&b':')
+        && std::str::from_utf8(&decoded).is_ok_and(|text| !text.chars().any(char::is_control))
 }
 
 /// Each bare GitHub token, with up to six pieces a console error box wrapped onto further padded lines, becomes one marker.
@@ -668,6 +716,86 @@ mod credential_tests {
         let utf8 = format!("{}étail", "x".repeat(50));
         let cut = redact_tail_bytes(&utf8, 5);
         assert_eq!(cut, "tail");
+    }
+
+    #[test]
+    fn php_array_dumps_hide_the_value_of_a_secret_key() {
+        for (input, expected) in [
+            (
+                "Array\n(\n    [DB_HOST] => db.test\n    [DB_PASSWORD] => two words\n    [APP_ENV] => local\n)",
+                "Array\n(\n    [DB_HOST] => db.test\n    [DB_PASSWORD] => [REDACTED]\n    [APP_ENV] => local\n)",
+            ),
+            (
+                "[HTTP_AUTHORIZATION] => Custom abc def\n[PHP_AUTH_PW] => pw",
+                "[HTTP_AUTHORIZATION] => [REDACTED]\n[PHP_AUTH_PW] => [REDACTED]",
+            ),
+            (
+                "'api_key' => 'abc', 'name' => 'web'",
+                "'api_key' => [REDACTED], 'name' => 'web'",
+            ),
+            (
+                "[\"DB_PASSWORD\"]=>\n  string(6) \"s3cr3t\"\n  [\"name\"]=>",
+                "[\"DB_PASSWORD\"]=>[REDACTED]\n  [\"name\"]=>",
+            ),
+            (
+                "[KEY] => synthetic-value\n['key'] => synthetic\n[name] => web",
+                "[KEY] => [REDACTED]\n['key'] => [REDACTED]\n[name] => web",
+            ),
+            // An empty value never takes the next line with it.
+            (
+                "[API_TOKEN] => \n[APP_ENV] => local",
+                "[API_TOKEN] => [REDACTED]\n[APP_ENV] => local",
+            ),
+            ("match { key => value }", "match { key => value }"),
+        ] {
+            assert_eq!(redact_credentials(input), expected, "{input:?}");
+            assert_eq!(redact_credentials(expected), expected, "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_basic_login_goes_and_prose_stays() {
+        // `user:synthetic-pass`
+        assert_eq!(
+            redact_credentials("sent Basic dXNlcjpzeW50aGV0aWMtcGFzcw== ok"),
+            "sent Basic [REDACTED] ok"
+        );
+        // `a:b`, `a:bc` and `a:`
+        for login in ["YTpi", "YTpiYw==", "YTpiYw", "YTo="] {
+            assert_eq!(
+                redact_credentials(&format!("Basic {login}, next")),
+                "Basic [REDACTED], next",
+                "{login}"
+            );
+        }
+        for prose in [
+            "Basic authentication required",
+            "basic instructions follow",
+            "Basic auth, basic plan: free, Basic usage of the tool",
+            "key=value [name] => web",
+        ] {
+            assert_eq!(redact_credentials(prose), prose);
+        }
+    }
+
+    #[test]
+    fn instance_exec_output_is_redacted_and_its_other_fields_stay() {
+        use serde_json::json;
+
+        let mut executed = json!({
+            "exit_code": 0, "timed_out": false, "truncated": false, "duration_ms": 9,
+            "stdout": "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 API_SECRET=synthetic\n[DB_PASSWORD] => synthetic",
+            "stderr": "Authorization: Bearer synthetic-value https://user:synthetic@host.test/x",
+        });
+        redact_command_output("instance.exec", &mut executed);
+        assert_eq!(
+            executed,
+            json!({
+                "exit_code": 0, "timed_out": false, "truncated": false, "duration_ms": 9,
+                "stdout": "[REDACTED] API_SECRET=[REDACTED]\n[DB_PASSWORD] => [REDACTED]",
+                "stderr": "Authorization: [REDACTED] https://[REDACTED]@host.test/x",
+            })
+        );
     }
 
     #[test]

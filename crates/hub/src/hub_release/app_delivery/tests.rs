@@ -856,6 +856,97 @@ async fn delivery_reads_only_the_products_own_key(app: Application) {
     assert_eq!(report.target_revision, None);
 }
 
+/// A file owns the pipeline an operator configured under a product's former id. The upgrade and every later import of the
+/// file leave that one row, which alone decides about delivery, and the product is signed once.
+#[laravel::test(app = crate::app::testing)]
+async fn a_file_managed_pipeline_stays_the_one_configuration_across_the_upgrade(_app: Application) {
+    use crate::hub_release::automation::{FORMER_PRODUCT_IDS, stands_for_a_product};
+    use orbit_hub_core::release_pipelines::{import_file_from_path, list_release_pipelines};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("release-pipelines.toml");
+    let id = FORMER_PRODUCT_IDS[2];
+    let configure = |delivers: bool| {
+        let toml = format!(
+            r#"
+schema = 1
+[[pipelines]]
+id = "{id}"
+kind = "macos_app"
+[pipelines.source]
+repository = "hardimpactdev/orbit"
+workflow_path = ".github/workflows/ci.yml"
+gate_jobs = ["Required checks"]
+build_job = "Build"
+attest_job = "Attest"
+verify_job = "Verify"
+verify_steps = ["Verify"]
+verified_artifact_prefix = "verified"
+[pipelines.signing]
+target_id = "conn_gpui"
+[pipelines.storage]
+artifact_key = "macos/conn"
+archive_filename = "conn-macos-arm64.zip"
+[pipelines.delivery]
+enabled = {delivers}
+target_id = "conn"
+"#
+        );
+        std::fs::write(&file, toml).unwrap();
+    };
+    let source =
+        crate::github::release::Settings::new("hardimpactdev/orbit", "Required checks".into())
+            .unwrap();
+    // What a start of the Hub does with the file, then how often Conn for Mac is configured for delivery.
+    let start = async || {
+        crate::app::migrate().await.unwrap();
+        import_file_from_path(&file).await.expect("import");
+        let records = list_release_pipelines().await.unwrap();
+        let ids: Vec<_> = records.iter().map(|r| r.pipeline.id.as_str()).collect();
+        assert_eq!(ids, [id]);
+        assert!(stands_for_a_product(&source, &records[0].pipeline));
+        let mut errors = Vec::new();
+        let apps = load_managed_apps(&mut errors).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        apps.iter()
+            .filter(|app| app.builtin == Some(ApprovedMacApp::ConnMac))
+            .count()
+    };
+
+    configure(true);
+    assert_eq!(start().await, 1);
+    crate::app::upgrade_signing_product_names().await;
+    for _ in 0..2 {
+        assert_eq!(start().await, 1);
+    }
+    configure(false);
+    for _ in 0..2 {
+        assert_eq!(start().await, 0, "the operator disabled it");
+    }
+
+    // Only a macOS pipeline of the Hub's own repository stands for a product.
+    let mut pipeline = list_release_pipelines().await.unwrap().remove(0).pipeline;
+    for id in FORMER_PRODUCT_IDS
+        .into_iter()
+        .chain(["conn", "conn-server", "darwin-agent"])
+    {
+        pipeline.id = orbit_proto::macos_signing::TargetId::parse(id).unwrap();
+        assert!(stands_for_a_product(&source, &pipeline), "{id}");
+    }
+    for kind in [
+        release_pipelines::PipelineKind::IosDevice,
+        release_pipelines::PipelineKind::MacosChromium,
+    ] {
+        let other = release_pipelines::ReleasePipeline {
+            kind,
+            ..pipeline.clone()
+        };
+        assert!(!stands_for_a_product(&source, &other), "{kind:?}");
+    }
+    pipeline.source.repository = "acme/desktop-app".into();
+    assert!(!stands_for_a_product(&source, &pipeline));
+}
+
 async fn publish_conn_server_release(
     commit: &str,
     release_version: &str,

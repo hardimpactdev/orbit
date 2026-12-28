@@ -24,16 +24,18 @@ use crate::{
         instances::{self as idb, status as instance_status},
         schedules::{
             self as sdb, Concurrency, ProjectSchedule, ProjectScheduleRun, RunTrigger, Schedule,
-            desired, run_status, status,
+            TargetKind, desired, run_status, status,
         },
     },
     operations::{self, schedules as ops},
-    redact,
+    redact, scheduler,
 };
 
 pub const DEFAULT_TIMEOUT: i64 = 3600;
 pub const DEFAULT_LOG_LINES: u32 = 100;
 pub const MAX_LOG_LINES: u32 = 1000;
+/// The code of a run that `concurrency` `forbid` skipped.
+pub(crate) const RUN_ACTIVE: &str = "schedule.run_active";
 const INSTANCE: &str = "instance";
 const NODE: &str = "node";
 
@@ -615,7 +617,8 @@ async fn admit_project_timer(
 /// What a run of a Project schedule by hand did.
 #[derive(Debug, Serialize)]
 pub struct ProjectRuns {
-    /// One run per Instance's Schedule it reached: started now, `skipped`, or recorded before under the same key.
+    /// One run per Instance's Schedule it reached, or the one run of an `operation`: started now, `skipped`, or recorded
+    /// before under the same key.
     pub runs: Vec<ProjectScheduleRun>,
     pub unavailable: Vec<UnavailableTarget>,
 }
@@ -632,11 +635,19 @@ pub struct UnavailableTarget {
 /// Starts one run on each Schedule recorded from `definition`, also while it is disabled: that stops its timers only. An
 /// Instance that cannot run it now holds up no other. With `concurrency` `forbid`, a Schedule whose earlier run by hand
 /// is still open gets a `skipped` run that links it. A Schedule with a run under `key` starts nothing.
+///
+/// An `operation` has no Schedules: the Hub starts it itself, once ([`scheduler::run_now`]).
 pub async fn run_project_schedule(
     state: &AppState,
     definition: &ProjectSchedule,
     key: Option<&str>,
 ) -> ApiResult<ProjectRuns> {
+    if definition.target_kind == TargetKind::Operation {
+        return Ok(ProjectRuns {
+            runs: vec![scheduler::run_now(state, definition, key).await?],
+            unavailable: Vec::new(),
+        });
+    }
     let mut runs = match key {
         Some(key) => sdb::project_schedule_runs_for_key(&definition.id, key).await?,
         None => Vec::new(),
@@ -746,7 +757,7 @@ async fn admit_project_run(
     let op = if let Some(open) = open_run(definition, id).await? {
         run.operation_id = open.operation_id;
         run.summary = Some("An earlier run by hand has not ended.".into());
-        run.error_code = Some("schedule.run_active".into());
+        run.error_code = Some(RUN_ACTIVE.into());
         run.finished_at = Some(now);
         None
     } else {

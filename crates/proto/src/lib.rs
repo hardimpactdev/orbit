@@ -20,6 +20,7 @@ pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
 pub mod apt_repository;
+pub mod bulk;
 pub mod cluster;
 pub mod conn;
 pub mod create_failure;
@@ -38,6 +39,7 @@ pub mod host_link;
 pub mod hub_switch;
 pub mod instance;
 pub mod instance_check;
+pub mod instance_exec;
 pub mod instance_inventory;
 pub mod instance_publish;
 pub mod ios_delivery;
@@ -52,6 +54,7 @@ pub mod metrics;
 pub mod nats;
 pub mod nested_fleet;
 pub mod object;
+pub mod phases;
 pub mod pki;
 pub mod production;
 pub mod provider_cli;
@@ -226,9 +229,19 @@ pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
 /// the present ones.
 pub const PRESENT_NAMES_CAPABILITY: &str = "names.present";
 
+/// The agent pins the Hub's public key an order carries ([`bulk::HUB_KEY_PARAM`]) and reports the pinned one
+/// ([`state::AgentState::hub_public_key`]). It tells an agent that has pinned none yet from one that cannot.
+pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
-pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY, PRESENT_NAMES_CAPABILITY];
+pub const CAPABILITIES: &[&str] = &[
+    DNS_CONVERGE_CAPABILITY,
+    PRESENT_NAMES_CAPABILITY,
+    // The macOS agent pins no key yet, so it does not say it does.
+    #[cfg(not(target_os = "macos"))]
+    HUB_KEY_PIN_CAPABILITY,
+];
 
 /// The role of the Hub's own node.
 pub const HUB_ROLE: &str = "hub";
@@ -582,6 +595,9 @@ pub mod action {
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
     /// Verify a candidate and run a Project check in a restricted Instance.
     pub const INSTANCE_CHECK: &str = "instance.check";
+    /// Params [`crate::instance_exec::Exec`]. Runs one bounded command as `agent` inside a restricted task Instance's
+    /// container, at most once, and answers [`crate::instance_exec::Executed`].
+    pub const INSTANCE_EXEC: &str = "instance.exec";
     pub const INSTANCE_TASK_EXPORT: &str = "instance.task_export";
     pub const INSTANCE_TASK_VERIFY: &str = "instance.task_verify";
     pub const INSTANCE_TASK_MERGE_BASE: &str = "instance.task_merge_base";
@@ -908,6 +924,7 @@ pub mod action {
         INSTANCE_DEPLOY,
         INSTANCE_DESTROY,
         INSTANCE_CHECK,
+        INSTANCE_EXEC,
         INSTANCE_TASK_EXPORT,
         INSTANCE_TASK_VERIFY,
         INSTANCE_TASK_MERGE_BASE,
@@ -1473,6 +1490,10 @@ pub struct Heartbeat {
     /// The public half of the node's seal key (base64 X25519). The Hub records the first one it
     /// gets and seals every order's params to it.
     pub seal_key: String,
+    /// The Hub's ed25519 public key the agent pinned ([`bulk::HUB_KEY_VAR`]), unpadded base64url. `None` when it has
+    /// pinned none yet, or is from before it could ([`HUB_KEY_PIN_CAPABILITY`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_public_key: Option<String>,
 }
 
 /// How the last swap of the agent Tool went. The swap writes it; every heartbeat carries it.
@@ -1794,6 +1815,12 @@ mod tests {
     }
 
     #[test]
+    fn instance_exec_kind() {
+        assert_eq!(action::INSTANCE_EXEC, "instance.exec");
+        assert!(action::ALL.contains(&action::INSTANCE_EXEC));
+    }
+
+    #[test]
     fn instance_mailpit_setup_kind() {
         assert_eq!(action::INSTANCE_MAILPIT_SETUP, "instance.mailpit_setup");
     }
@@ -1936,6 +1963,7 @@ mod tests {
                 at: Utc::now(),
             }),
             seal_key: seal::SealKey::generate().public(),
+            hub_public_key: Some("A".repeat(43)),
         };
         let back: Heartbeat = serde_json::from_slice(&serde_json::to_vec(&hb).unwrap()).unwrap();
         assert_eq!(hb, back);
@@ -1956,6 +1984,7 @@ mod tests {
         let hb: Heartbeat = serde_json::from_value(with_key).unwrap();
         assert_eq!(hb.runtime_version, None);
         assert_eq!(hb.install, None);
+        assert_eq!(hb.hub_public_key, None);
     }
 
     #[test]

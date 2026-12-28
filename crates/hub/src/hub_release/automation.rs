@@ -608,6 +608,26 @@ async fn matches_enabled_pipeline_webhook(
     })
 }
 
+/// The ids the built-in products had before. A configured pipeline keeps the id its operator gave it.
+pub(crate) const FORMER_PRODUCT_IDS: [&str; 3] =
+    ["agent-station", "darwin-technician", "commander"];
+
+/// Whether a configured macOS `pipeline` of the Hub's own repository describes a built-in product. Automatic signing signs
+/// that product itself, so the pipeline must not have it signed again.
+pub(crate) fn stands_for_a_product(
+    source: &ReleaseSettings,
+    pipeline: &orbit_hub_core::release_pipelines::ReleasePipeline,
+) -> bool {
+    use orbit_hub_core::release_pipelines::PipelineKind;
+
+    let id = pipeline.id.as_str();
+    matches!(
+        pipeline.kind,
+        PipelineKind::MacosApp | PipelineKind::MacosBinary
+    ) && source.matches_repository(&pipeline.source.repository)
+        && (SigningProduct::from_id(id).is_some() || FORMER_PRODUCT_IDS.contains(&id))
+}
+
 async fn reconcile_configured_external_pipelines(
     app_state: &AppState,
     release: &super::Service,
@@ -635,13 +655,7 @@ async fn reconcile_configured_external_pipelines(
         ) {
             continue;
         }
-        let is_builtin_orbit = release
-            .source
-            .matches_repository(&pipeline.source.repository)
-            && SigningProduct::ALL
-                .iter()
-                .any(|product| product.id() == pipeline.id.as_str());
-        if is_builtin_orbit {
+        if stands_for_a_product(&release.source, &pipeline) {
             continue;
         }
         let key = (

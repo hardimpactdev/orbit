@@ -362,6 +362,17 @@ impl Draft {
     pub(crate) fn return_findings(&self) -> bool {
         self.rejection.is_some() && self.ci != Some(CiOutcome::Red)
     }
+
+    /// Whether the verdict on this head requests changes.
+    pub(crate) fn rejected(&self) -> bool {
+        self.rejection.is_some()
+    }
+
+    /// Whether the head has its verdict, no change request and no CI result yet. Red CI starts a repair, also when it was
+    /// recorded before every check ended.
+    fn awaits_ci(&self) -> bool {
+        self.reviewed && !self.ready && !self.rejected() && self.ci.is_none()
+    }
 }
 
 impl ReviewRounds {
@@ -4523,6 +4534,40 @@ pub(crate) async fn waits_on_hosted_ci(task: i64) -> HostResult<bool> {
         (Step::Approved(_), _) => !feedback::pending(task).await?,
         _ => false,
     })
+}
+
+/// Whether task `task` only waits for hosted CI on its approved draft (`task/park-and-wake`): the published head has its
+/// approval and no CI result, the reviewer's turn ended or was never needed, and no publication step is in flight. Called
+/// with the task lock.
+pub(crate) async fn approved_draft_awaits_ci(task: i64) -> HostResult<bool> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let Some(draft) = workflow.review.draft.as_ref().filter(|d| d.awaits_ci()) else {
+        return Ok(false);
+    };
+    let idle = match &workflow.step {
+        Step::Agent(active) if active.candidate.as_ref() == Some(&draft.head) => {
+            match active.turn {
+                Turn::Accepted { terminal, .. } => terminal,
+                // Only a carried approval leaves its reviewer unsent.
+                Turn::Pending { .. } => true,
+            }
+        }
+        _ => false,
+    };
+    if !idle
+        || workflow.review.held
+        || workflow.publish_operation.is_some()
+        || workflow.interactive.is_some()
+    {
+        return Ok(false);
+    }
+    // An earlier Hub saved a change request without marking the draft.
+    Ok(
+        publish::already_published(task, &draft.head).await?
+            && !rejected(task, &draft.head).await?,
+    )
 }
 
 /// The published head whose hosted CI failure `group`'s attention asks a person about, when a start can still give it to

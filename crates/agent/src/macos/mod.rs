@@ -191,6 +191,7 @@ impl AgentFacts {
             sha256: self.sha256.clone(),
             install: install_record(state),
             seal_key: seal_key.to_owned(),
+            hub_public_key: None,
         }
     }
 
@@ -211,6 +212,7 @@ impl AgentFacts {
             sha256: agent.sha256,
             install: agent.install,
             seal_key: agent.seal_key,
+            hub_public_key: agent.hub_public_key,
         }
     }
 }

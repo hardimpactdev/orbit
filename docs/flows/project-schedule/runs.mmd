@@ -10,6 +10,27 @@ sequenceDiagram
   participant A as Node agents<br/>orbit-agent
   participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Hub records
+  loop every 15 seconds, for each enabled operation that is due
+    G->>D: Claim the calendar time<br/>project_schedules · project_schedule_runs
+    %%> What it does:
+    %%> - one transaction records a `queued` run with `trigger: scheduled` and `scheduled_for`, and moves `next_run_at` to the first calendar time from now. A calendar time has one run, so a second look at it starts nothing
+    %%> - times that passed while the Hub was away give one run, for the oldest of them
+    %%> - with `concurrency: forbid` and a run still open, the run is `skipped` with `schedule.run_active`
+    %%> Not included:
+    %%> - a `command`: only its systemd timers start it
+    G->>D: Start the Operation and link the run<br/>operations · project_schedule_runs
+    %%> What it does:
+    %%> - as `project:schedule:run`: one transaction records the Operation with `schedule_run_id` and gives the run its `operation_id`
+    %%> - the run is `skipped` with `provider.check_running` when a check already runs, and `failed` with the code of any other refusal, such as `extension.disabled`
+    %%> - the Operation's end ends the run
+  end
+  opt the Hub starts, before its first look
+    G->>D: Bring open operation runs in line<br/>project_schedule_runs · operations
+    %%> What it does:
+    %%> - a run whose Operation ended takes that outcome. A `provider.check` the restart interrupted is `failed` with `operation.interrupted`, and keeps the `task_id` of a task it had created
+    %%> - a run without a link takes the Operation that names it. Without one it starts once, or is `failed` with `schedule.interrupted` when the Project schedule is disabled
+    %%> - so no run stays open and blocks `forbid`
+  end
   A->>G: Report an ended command<br/>orbit.agent.{node}.schedule_runs
   %%> What it does:
   %%> - every command that ends is reported until the Hub answers `ok`, with its start, its end, and whether the timer or a hand started it. The service notes the start and its origin as it starts, so a timer that fires during a run by hand does not claim that run

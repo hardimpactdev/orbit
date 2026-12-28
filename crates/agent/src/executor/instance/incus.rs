@@ -73,9 +73,18 @@ pub struct Present {
     pub snapshots: Vec<String>,
 }
 
-/// Whether the container is there.
+/// Whether the container is there. Reads the container alone, never its snapshots.
 pub fn exists(project: &str, name: &str) -> Result<bool, String> {
-    instance(project, name).map(|found| found.is_some())
+    exists_at(None, project, name)
+}
+
+fn exists_at(socket: Option<&str>, project: &str, name: &str) -> Result<bool, String> {
+    InstanceQuery {
+        socket: Socket::from(socket),
+        ..InstanceQuery::new(project, name, 30).map_err(incus_error)?
+    }
+    .exists()
+    .map_err(incus_error)
 }
 
 /// Root disk usage in bytes reported by Incus instance state (`disk.root.usage`), or `None` when absent or unsupported.
@@ -891,6 +900,40 @@ mod tests {
     fn errors_carry_the_code_and_detail() {
         let failure = InstanceQuery::new("p", "../x", 1).expect_err("a bad name");
         assert!(incus_error(failure).starts_with("incus.input_invalid: "));
+    }
+
+    #[test]
+    fn presence_reads_the_container_without_its_snapshots() {
+        let fake = orbit_incus::fake::Fake::new();
+        let socket = fake.socket();
+        let at = |name| exists_at(Some(&socket), "orbit-dev", name);
+        // The fake holds no snapshot list, so a read of the history would fail.
+        fake.insert(
+            "/1.0/instances/instance-7?project=orbit-dev",
+            json!({"name": "instance-7", "status": "Running", "config": {}}),
+        );
+        assert_eq!(at("instance-7"), Ok(true));
+        assert_eq!(at("instance-8"), Ok(false));
+        let targets: Vec<_> = fake.calls().into_iter().map(|call| call.target).collect();
+        assert_eq!(
+            targets,
+            [
+                "/1.0/instances/instance-7?project=orbit-dev",
+                "/1.0/instances/instance-8?project=orbit-dev",
+            ]
+        );
+    }
+
+    #[test]
+    fn presence_reports_a_bad_target_or_an_unreachable_incus() {
+        for (project, name) in [("orbit-dev", "../x"), ("../x", "instance-7")] {
+            let error = exists(project, name).expect_err("a bad target");
+            assert!(error.starts_with("incus.input_invalid: "), "{error}");
+        }
+        let folder = tempfile::tempdir().expect("folder");
+        let socket = folder.path().join("none.sock");
+        let error = exists_at(socket.to_str(), "orbit-dev", "instance-7").expect_err("no Incus");
+        assert!(error.starts_with("incus.api_failed: "), "{error}");
     }
 
     const OK: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";

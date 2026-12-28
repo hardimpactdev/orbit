@@ -189,6 +189,7 @@ async fn put_heartbeat(state: &TestState, heartbeat: &Heartbeat) {
         sha256: heartbeat.sha256.clone(),
         install: heartbeat.install.clone(),
         seal_key: heartbeat.seal_key.clone(),
+        hub_public_key: heartbeat.hub_public_key.clone(),
     });
     assert!(crate::presence::test_node_state_put(state, observed, now, true).await);
 }
@@ -203,6 +204,8 @@ async fn release_node(state: &TestState, name: &str, version: &str) -> Heartbeat
     hb.seal_key = state.bus.agent().unwrap().seal_key(name);
     hb.runtime_version = Some(version.into());
     hb.sha256 = Some(BINARY_SHA.into());
+    // Its reports announce `hub_key.pin`: without the Hub's key it would have node work beside its Tools.
+    hb.hub_public_key = Some(db::hub_key::public_key().await.unwrap());
     put_heartbeat(state, &hb).await;
     hb
 }

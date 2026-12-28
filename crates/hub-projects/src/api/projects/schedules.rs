@@ -3,11 +3,14 @@
 //!
 //! Rules follow Orbit's `ScheduleDefinitionRequest` and its actions: a name, one or two environments, and a spec
 //! `{command, calendar, timeout_seconds}` that passes the Schedule rules. An update replaces all three and keeps the
-//! optional `enabled` and `concurrency` it leaves out. `target_kind` is `command`, the only target there is yet, and
-//! never changes. `enable` and `disable` also set the timers of the Schedules already recorded from it, `run` starts each
-//! of them once, and `runs` lists the history. Orbit allows only
-//! `production`; Orbit's Instances are development ones, so `development` is allowed too, as for Project processes. The
-//! command is a secret: the spec is stored encrypted and a list leaves the command out.
+//! optional `enabled` and `concurrency` it leaves out. `target_kind` is `command` or `operation` and never changes.
+//! `enable` and `disable` also set the timers of the Schedules already recorded from it, `run` starts each of them once,
+//! and `runs` lists the history. Orbit allows only `production`; Orbit's Instances are development ones, so
+//! `development` is allowed too, as for Project processes. The command is a secret: the spec is stored encrypted and a
+//! list leaves the command out.
+//!
+//! An `operation` reaches no Instance and names no environment. Its spec is `{operation, calendar}`: the Hub starts that
+//! native Operation itself ([`orbit_hub_schedules::scheduler`]), for a Project that may schedule it.
 
 use axum::{
     Json,
@@ -22,7 +25,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::find_project;
-use crate::validation::schedule::check_spec;
+use crate::validation::schedule::{OnCalendar, check_spec};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit},
@@ -34,6 +37,7 @@ use crate::{
     },
     validation::ToolCall,
 };
+use orbit_hub_core::operations::kinds::SCHEDULABLE;
 use orbit_hub_schedules::api::schedules::{run_project_schedule, set_project_timers};
 
 const ENVIRONMENTS: [&str; 2] = ["production", "development"];
@@ -89,15 +93,17 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
-    command: String,
     calendar: String,
-    timeout_seconds: i64,
+    command: Option<String>,
+    timeout_seconds: Option<i64>,
+    operation: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
     name: String,
+    #[serde(default)]
     environments: Vec<String>,
     target_kind: Option<TargetKind>,
     enabled: Option<bool>,
@@ -107,9 +113,9 @@ struct Body {
 
 /// The Project schedule as the API shows it; `with_command: false` leaves the command out (lists).
 fn view(d: &ProjectSchedule, with_command: bool) -> Value {
-    let mut spec = json!({"calendar": d.spec.calendar, "timeout_seconds": d.spec.timeout_seconds});
-    if with_command {
-        spec["command"] = json!(d.spec.command);
+    let mut spec = json!(d.spec);
+    if !with_command && let Some(spec) = spec.as_object_mut() {
+        spec.remove("command");
     }
     json!({
         "id": d.id,
@@ -133,7 +139,76 @@ fn validate(
     project_id: i64,
     stored: Option<ProjectSchedule>,
 ) -> ApiResult<ProjectSchedule> {
-    let envs = &b.environments;
+    let kept = stored.as_ref().map(|d| d.target_kind);
+    let target_kind = b.target_kind.or(kept).unwrap_or_default();
+    if kept.is_some_and(|kept| kept != target_kind) {
+        return Err(ApiError::validation(
+            "target_kind",
+            "cannot change; create another Project schedule",
+        ));
+    }
+    if !crate::validation::schedule::valid_name(&b.name) {
+        return Err(ApiError::validation(
+            "name",
+            "must be 1 to 63 lowercase letters or digits in hyphen-joined parts",
+        ));
+    }
+    let spec = match target_kind {
+        TargetKind::Command => {
+            check_environments(&b.environments)?;
+            command_spec(&b.name, b.spec)?
+        }
+        TargetKind::Operation if b.environments.is_empty() => operation_spec(b.spec)?,
+        TargetKind::Operation => {
+            return Err(ApiError::validation(
+                "environments",
+                "must be left out: an operation runs in no Instance",
+            ));
+        }
+        TargetKind::Task | TargetKind::Workflow => {
+            return Err(ApiError::validation(
+                "target_kind",
+                "must be command or operation; Orbit does not run the other targets yet",
+            ));
+        }
+    };
+    Ok(match stored {
+        Some(stored) => {
+            let mut changed = ProjectSchedule {
+                name: b.name,
+                environments: b.environments,
+                enabled: b.enabled.unwrap_or(stored.enabled),
+                concurrency: b.concurrency.unwrap_or(stored.concurrency),
+                spec,
+                ..stored.clone()
+            };
+            // An edit that leaves the times alone does not skip one that is due now.
+            if changed.enabled != stored.enabled
+                || changed.spec.calendar() != stored.spec.calendar()
+            {
+                changed.runs.next_run_at = changed.next_run(Utc::now());
+            }
+            changed
+        }
+        None => {
+            let mut created = ProjectSchedule {
+                id: Uuid::new_v4().to_string(),
+                project_id,
+                name: b.name,
+                environments: b.environments,
+                target_kind,
+                enabled: b.enabled.unwrap_or(true),
+                concurrency: b.concurrency.unwrap_or_default(),
+                spec,
+                runs: Default::default(),
+            };
+            created.runs.next_run_at = created.next_run(Utc::now());
+            created
+        }
+    })
+}
+
+fn check_environments(envs: &[String]) -> ApiResult<()> {
     if envs.is_empty() || envs.len() > 2 {
         return Err(ApiError::validation(
             "environments",
@@ -152,59 +227,59 @@ fn validate(
             "must not repeat an environment",
         ));
     }
-    let kept = stored.as_ref().map(|d| d.target_kind);
-    let target_kind = b.target_kind.or(kept).unwrap_or_default();
-    if kept.is_some_and(|kept| kept != target_kind) {
+    Ok(())
+}
+
+fn command_spec(name: &str, spec: Spec) -> ApiResult<ProjectScheduleSpec> {
+    let (Some(command), Some(timeout_seconds), None) =
+        (spec.command, spec.timeout_seconds, spec.operation)
+    else {
         return Err(ApiError::validation(
-            "target_kind",
-            "cannot change; create another Project schedule",
+            "spec",
+            "must hold command, calendar and timeout_seconds",
         ));
-    }
-    if target_kind != TargetKind::Command {
-        return Err(ApiError::validation(
-            "target_kind",
-            "must be command; Orbit does not run the other targets yet",
-        ));
-    }
-    if !crate::validation::schedule::valid_name(&b.name) {
-        return Err(ApiError::validation(
-            "name",
-            "must be 1 to 63 lowercase letters or digits in hyphen-joined parts",
-        ));
-    }
-    check_spec(
-        &b.name,
-        &b.spec.calendar,
-        &b.spec.command,
-        b.spec.timeout_seconds,
-    )
-    .map_err(|(_, m)| ApiError::validation("spec", m))?;
-    let spec = ProjectScheduleSpec {
-        command: b.spec.command,
-        calendar: b.spec.calendar,
-        timeout_seconds: b.spec.timeout_seconds,
     };
-    Ok(match stored {
-        Some(stored) => ProjectSchedule {
-            name: b.name,
-            environments: b.environments,
-            enabled: b.enabled.unwrap_or(stored.enabled),
-            concurrency: b.concurrency.unwrap_or(stored.concurrency),
-            spec,
-            ..stored
-        },
-        None => ProjectSchedule {
-            id: Uuid::new_v4().to_string(),
-            project_id,
-            name: b.name,
-            environments: b.environments,
-            target_kind,
-            enabled: b.enabled.unwrap_or(true),
-            concurrency: b.concurrency.unwrap_or_default(),
-            spec,
-            runs: Default::default(),
-        },
+    check_spec(name, &spec.calendar, &command, timeout_seconds)
+        .map_err(|(_, m)| ApiError::validation("spec", m))?;
+    Ok(ProjectScheduleSpec::Command {
+        command,
+        calendar: spec.calendar,
+        timeout_seconds,
     })
+}
+
+/// The messages never repeat what was sent: a caller that mixed up the targets may have sent a command.
+fn operation_spec(spec: Spec) -> ApiResult<ProjectScheduleSpec> {
+    let (Some(operation), None, None) = (spec.operation, spec.command, spec.timeout_seconds) else {
+        return Err(ApiError::validation(
+            "spec",
+            "must hold operation and calendar",
+        ));
+    };
+    if !SCHEDULABLE.contains(&operation.as_str()) {
+        return Err(ApiError::validation(
+            "spec",
+            format!("operation must be one of: {}", SCHEDULABLE.join(", ")),
+        ));
+    }
+    spec.calendar
+        .parse::<OnCalendar>()
+        .map_err(|(_, m)| ApiError::validation("spec", m))?;
+    Ok(ProjectScheduleSpec::Operation {
+        operation,
+        calendar: spec.calendar,
+    })
+}
+
+/// Refuses an Operation that this Project may not schedule.
+async fn check_target(state: &AppState, d: &ProjectSchedule) -> ApiResult<()> {
+    let ProjectScheduleSpec::Operation { operation, .. } = &d.spec else {
+        return Ok(());
+    };
+    match state.hooks.check_scheduled_operation {
+        Some(check) => check(operation, d.project_id).await,
+        None => Err(laravel::Error::msg("no Operation can be scheduled").into()),
+    }
 }
 
 fn name_taken() -> ApiError {
@@ -258,6 +333,7 @@ async fn show(
 }
 
 async fn create(
+    state: Inject<AppState>,
     Path(project): Path<String>,
     tool: Option<Extension<ToolCall>>,
     body: Result<Json<Body>, JsonRejection>,
@@ -269,6 +345,7 @@ async fn create(
         if sdb::get_project_schedule(p.id, &d.name).await?.is_some() {
             return Err(name_taken());
         }
+        check_target(&state, &d).await?;
         sdb::save_project_schedule(&d, Utc::now()).await?;
         Ok((StatusCode::CREATED, data(view(&d, tool.is_none()))).into_response())
     })
@@ -278,6 +355,7 @@ async fn create(
 /// Replaces the name, environments and spec, and the optional fields it names. Schedules already recorded from it keep
 /// their values and their timers.
 async fn update(
+    state: Inject<AppState>,
     Path((project, name)): Path<(String, String)>,
     tool: Option<Extension<ToolCall>>,
     body: Result<Json<Body>, JsonRejection>,
@@ -290,6 +368,7 @@ async fn update(
         if d.name != name && sdb::get_project_schedule(p.id, &d.name).await?.is_some() {
             return Err(name_taken());
         }
+        check_target(&state, &d).await?;
         sdb::save_project_schedule(&d, Utc::now()).await?;
         Ok(data(view(&d, tool.is_none())))
     })
@@ -337,8 +416,14 @@ async fn set_enabled(
     let d = crate::api::transaction(async || {
         let p = find_project(project).await?;
         let d = find(p.id, name).await?;
-        sdb::set_project_schedule_enabled(&d.id, enabled, Utc::now()).await?;
-        Ok(ProjectSchedule { enabled, ..d })
+        let changed = d.enabled != enabled;
+        let mut d = ProjectSchedule { enabled, ..d };
+        let now = Utc::now();
+        if changed {
+            d.runs.next_run_at = d.next_run(now);
+        }
+        sdb::set_project_schedule_enabled(&d.id, enabled, d.runs.next_run_at, now).await?;
+        Ok(d)
     })
     .await?;
     let mut answer = view(&d, with_command);
@@ -352,7 +437,8 @@ struct RunBody {
     idempotency_key: Option<String>,
 }
 
-/// Starts one run on each linked Instance that can take it, and names the others. Refuses when it reaches none.
+/// Starts one run on each linked Instance that can take it, and names the others. Refuses when it reaches none. An
+/// `operation` has one run.
 async fn run(
     state: Inject<AppState>,
     Path((project, name)): Path<(String, String)>,

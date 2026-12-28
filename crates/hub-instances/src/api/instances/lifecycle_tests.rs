@@ -93,6 +93,73 @@ fn sleeping_agent() -> Application {
     })
 }
 
+/// Exactly the phases `names`, each a full entry.
+fn assert_entries(phases: &Value, names: &[&str]) {
+    let mut found: Vec<_> = phases.as_object().unwrap().keys().collect();
+    let mut names = names.to_vec();
+    found.sort_unstable();
+    names.sort_unstable();
+    assert_eq!(found, names);
+    for (name, entry) in phases.as_object().unwrap() {
+        assert!(entry["state"].is_string(), "{name}: {entry}");
+        assert!(entry["seconds"].is_number(), "{name}: {entry}");
+        assert!(entry["ms"].is_u64(), "{name}: {entry}");
+    }
+}
+
+fn phased_power_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new_with_node(|node, kind, _| {
+            let (key, phase) = match kind {
+                action::INSTANCE_SLEEP => ("sleep", "power_sleep"),
+                action::INSTANCE_WAKE => ("wake", "power_lock"),
+                _ => return Ok(json!({})),
+            };
+            let mut answer = json!({(key): "frozen"});
+            if node == "new" {
+                answer["phases"] = json!({(phase): {"state": "done", "seconds": 0.2, "ms": 210}});
+            }
+            Ok(answer)
+        });
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// The Hub's phases stand around the agent's own, whether the agent answers any (an older agent and a Mac do not).
+#[laravel::test(app = phased_power_agent)]
+async fn power_results_carry_phases_with_and_without_the_agents(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    for (node, slug, vm) in [
+        ("new", "shop", false),
+        ("old", "blog", false),
+        ("mac", "app", true),
+    ] {
+        online_node(&agent, node, &["app-dev"]).await;
+        let id = instance_on(node, slug, "laravel-app", "active").await;
+        if vm {
+            idb::set_vm_template(id, "mac-base").await.unwrap();
+        }
+        for (verb, own) in [("sleep", "power_sleep"), ("wake", "power_lock")] {
+            let (status, res) = post(&s, &format!("/api/v1/instances/{id}/{verb}"), None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            let result = &done["result"];
+            let mut names = vec!["prep", "agent", "post_agent"];
+            if node == "new" {
+                names.push(own);
+                assert_eq!(result["phases"][own]["ms"], 210);
+            }
+            assert_entries(&result["phases"], &names);
+            assert!(result["seconds"].is_number(), "{result}");
+            assert_eq!(result[verb], json!({(verb): "frozen"}));
+        }
+    }
+}
+
 /// The agent's receipt decides the power: asleep once it slept, still awake when it could not.
 #[laravel::test(app = sleeping_agent)]
 async fn sleep_records_the_power_the_agent_confirms(app: Application) {
@@ -107,8 +174,15 @@ async fn sleep_records_the_power_the_agent_confirms(app: Application) {
         let i = idb::get(id).await.unwrap().unwrap();
         if node == "dev" {
             assert_eq!(done["status"], "succeeded", "{done}");
+            let mut result = done["result"].clone();
+            let result = result.as_object_mut().unwrap();
+            assert_entries(
+                &result.remove("phases").unwrap(),
+                &["prep", "agent", "post_agent"],
+            );
+            assert!(result.remove("seconds").unwrap().is_number());
             assert_eq!(
-                done["result"],
+                json!(result),
                 json!({"instance_id": id, "power": "asleep", "sleep": {"state": "frozen"}})
             );
             assert_eq!(i.power, "asleep");
@@ -1753,6 +1827,23 @@ async fn a_nested_destroy_carries_the_fleet_for_a_cold_detach(app: Application) 
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
+        // This agent answers no phases.
+        let result = &done["result"];
+        assert_eq!(result["removed"], true);
+        assert!(result["seconds"].is_number(), "{result}");
+        let mut names = vec![
+            "load",
+            "online",
+            "routes",
+            "steps",
+            "membership",
+            "agent",
+            "records",
+        ];
+        if nested {
+            names.push("fleet");
+        }
+        assert_entries(&result["phases"], &names);
         let runs = agent.runs();
         let sent = runs[before..]
             .iter()
@@ -1895,6 +1986,9 @@ async fn default_create_sleeps_routed_and_headless_and_copy_does_not_wake_defaul
     let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(done["result"]["power"], "asleep", "{done}");
+    assert_entries(&done["result"]["phases"], &["prep", "schedules", "sleep"]);
+    assert_eq!(done["result"]["phases"]["sleep"]["state"], "done");
+    assert!(done["result"].get("fleet").is_none(), "{done}");
     let default_id = done["result"]["instance_id"].as_i64().unwrap();
     let default_inst = idb::get(default_id).await.unwrap().unwrap();
     assert_eq!(default_inst.power, idb::power::ASLEEP);
@@ -1912,6 +2006,7 @@ async fn default_create_sleeps_routed_and_headless_and_copy_does_not_wake_defaul
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
+    assert_entries(&done["result"]["phases"], &["prep", "schedules"]);
     let copy_id = done["result"]["instance_id"].as_i64().unwrap();
     assert_eq!(
         idb::get(copy_id).await.unwrap().unwrap().power,
@@ -1970,6 +2065,8 @@ async fn default_deploy_auto_sleep_covers_succeeded_unchanged_failed_exempt_and_
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(done["result"]["deployed"], false);
     assert_eq!(done["result"]["power"], "asleep");
+    assert_entries(&done["result"]["phases"], &["wake", "sleep"]);
+    assert!(done["result"].get("fleet").is_none(), "{done}");
     assert_eq!(
         idb::get(id).await.unwrap().unwrap().power,
         idb::power::ASLEEP
@@ -2087,6 +2184,8 @@ async fn default_deploy_auto_sleep_covers_succeeded_unchanged_failed_exempt_and_
     assert_eq!(done["result"]["power"], "awake");
     assert_eq!(done["result"]["sleep"]["skipped"], true);
     assert_eq!(done["result"]["sleep"]["reason"], "active_use");
+    assert_entries(&done["result"]["phases"], &["sleep"]);
+    assert_eq!(done["result"]["phases"]["sleep"]["state"], "skipped");
     assert_eq!(
         idb::get(id).await.unwrap().unwrap().power,
         idb::power::AWAKE
@@ -2118,6 +2217,7 @@ async fn default_deploy_auto_sleep_covers_succeeded_unchanged_failed_exempt_and_
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(done["result"]["power"], "awake");
     assert_eq!(done["result"]["sleep"]["rolled_back"], true);
+    assert_eq!(done["result"]["phases"]["sleep"]["state"], "failed");
     assert_eq!(
         idb::get(id).await.unwrap().unwrap().power,
         idb::power::AWAKE
@@ -2156,6 +2256,183 @@ async fn default_deploy_auto_sleep_covers_succeeded_unchanged_failed_exempt_and_
                 .all(|r| r.kind != action::INSTANCE_SLEEP),
             "never_sleep default must not receive INSTANCE_SLEEP"
         );
+    }
+}
+
+fn resumable(
+    state: &crate::AppState,
+    op: &db::Operation,
+) -> Option<orbit_hub_core::operations::Resumed> {
+    operations::resumable(state, op).map(Into::into)
+}
+
+/// The result of an Operation of `kind` that a restarted Hub finds running with `steps` recorded.
+async fn resumed_from(s: &TestState, kind: &str, input: Value, steps: &[(&str, Value)]) -> Value {
+    let op = operations::record("dev", kind, input).await.unwrap();
+    for (step, row) in steps {
+        db::put_operation_step(op.id, step, row, Utc::now())
+            .await
+            .unwrap();
+    }
+    s.locks.release(op.id);
+    orbit_hub_core::operations::resume(s, resumable)
+        .await
+        .unwrap();
+    let ended = operations::wait_settled(s, op.id, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(ended.status, db::Status::Succeeded, "{:?}", ended.error);
+    finished(s, &op.id.to_string()).await["result"].clone()
+}
+
+/// A deploy resumed after a checkpoint reports the work before it too, not only what this Hub ran. Rows from before
+/// the checkpoints kept their time still resume.
+#[laravel::test(app = default_auto_sleep_app)]
+async fn a_resumed_deploy_reports_the_work_before_its_checkpoints(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    let input = json!({"instance_id": id, "commit": null, "origin": "manual"});
+    let entry = |ms: u64| json!({"state": "done", "seconds": ms as f64 / 1000.0, "ms": ms});
+    let slept = json!({"power": "asleep", "sleep": {"sleep": "frozen"}});
+    let mut slept_timed = slept.clone();
+    slept_timed["phase"] = entry(5_000);
+    let committed = |phases: Value, elapsed: Option<u64>| {
+        let mut row = json!({"was_asleep": true, "automatic_sleep": true,
+            "result": {"instance_id": id, "deployed": true, "commit": "c", "seed": "s", "phases": phases}});
+        if let Some(ms) = elapsed {
+            row["elapsed_ms"] = json!(ms);
+        }
+        ("deploy.committed", row)
+    };
+    let woke = json!({"woke": true, "automatic_sleep": true});
+    let mut woke_timed = woke.clone();
+    woke_timed["phase"] = entry(3_000);
+    woke_timed["elapsed_ms"] = json!(4_000);
+    let measured = json!({"state": "done", "seconds": 60.0, "ms": 60_013});
+    let timed = json!({"wake": entry(3_000), "fleet": measured});
+    let old = json!({"fleet": {"state": "done", "seconds": 60.5}});
+    for (steps, least, phases) in [
+        (
+            vec![committed(timed.clone(), Some(90_000))],
+            90.0,
+            vec!["wake", "fleet", "sleep"],
+        ),
+        // The Hub restarted while the agent worked, so it measured less than the agent.
+        (
+            vec![committed(timed.clone(), Some(1_000))],
+            63.0,
+            vec!["wake", "fleet", "sleep"],
+        ),
+        (
+            vec![
+                committed(timed, Some(90_000)),
+                ("deploy.sleep", slept_timed),
+            ],
+            95.0,
+            vec!["wake", "fleet", "sleep"],
+        ),
+        (
+            vec![("deploy.woke", woke_timed)],
+            4.0,
+            vec!["wake", "sleep"],
+        ),
+        // Legacy rows.
+        (
+            vec![committed(old.clone(), None)],
+            60.5,
+            vec!["fleet", "sleep"],
+        ),
+        (vec![committed(Value::Null, None)], 0.0, vec!["sleep"]),
+        (
+            vec![committed(old, None), ("deploy.sleep", slept)],
+            60.5,
+            vec!["fleet"],
+        ),
+        (vec![("deploy.woke", woke)], 0.0, vec!["sleep"]),
+    ] {
+        let result = resumed_from(&s, operations::instances::DEPLOY, input.clone(), &steps).await;
+        let seconds = result["seconds"].as_f64().unwrap();
+        assert!(
+            (least..least + 20.0).contains(&seconds),
+            "{least}: {result}"
+        );
+        assert_eq!(result["power"], "asleep", "{result}");
+        assert_entries(&result["phases"], &phases);
+        if let Some(fleet) = result["phases"].get("fleet") {
+            // A current agent's measured time stays; an older one's seconds give it.
+            let old = json!({"state": "done", "seconds": 60.5, "ms": 60_500});
+            assert!(*fleet == measured || *fleet == old, "{result}");
+            assert_eq!(*fleet == old, least < 61.0, "{result}");
+        }
+    }
+}
+
+/// As the deploy's: a resumed create keeps the time of the container, Schedules and sleep it finds done.
+#[laravel::test(app = default_auto_sleep_app)]
+async fn a_resumed_create_reports_the_work_before_its_checkpoints(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", "provisioning").await;
+    let entry = |ms: u64| json!({"state": "done", "seconds": ms as f64 / 1000.0, "ms": ms});
+    let container = json!({
+        "container": "instance-1", "address": "10.253.0.21", "branch": "main", "commit": "c",
+        "automatic_sleep": true, "phases": {"container": {"state": "done", "seconds": 40.0}},
+    });
+    let slept = json!({"power": "asleep", "sleep": {"sleep": "frozen"}});
+    let mut container_timed = container.clone();
+    container_timed["elapsed_ms"] = json!(50_000);
+    let mut slept_timed = slept.clone();
+    slept_timed["phase"] = entry(5_000);
+    let installed = ("create.schedules", json!({"installed": []}));
+    for (steps, least, sleeps) in [
+        (
+            vec![
+                ("create.container", container_timed),
+                ("create.route", Value::Null),
+                installed.clone(),
+                ("create.schedules.phase", entry(2_000)),
+                ("create.sleep", slept_timed),
+            ],
+            57.0,
+            true,
+        ),
+        // Legacy rows.
+        (
+            vec![
+                ("create.container", container),
+                ("create.route", Value::Null),
+                installed,
+                ("create.sleep", slept),
+            ],
+            40.0,
+            false,
+        ),
+    ] {
+        idb::set_status(id, "provisioning", Utc::now())
+            .await
+            .unwrap();
+        let input = json!({"instance_id": id});
+        let result = resumed_from(&s, operations::instances::CREATE, input, &steps).await;
+        let seconds = result["seconds"].as_f64().unwrap();
+        assert!(
+            (least..least + 20.0).contains(&seconds),
+            "{least}: {result}"
+        );
+        assert_eq!(result["power"], "asleep", "{result}");
+        assert_eq!(result["phases"].get("sleep").is_some(), sleeps, "{result}");
+        assert_eq!(result["phases"]["container"], entry(40_000));
+        if sleeps {
+            assert_eq!(result["phases"]["schedules"], entry(2_000));
+        }
     }
 }
 
@@ -2553,12 +2830,6 @@ async fn a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held(ap
     s.locks.release(plain.id);
     agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
 
-    fn resumable(
-        state: &crate::AppState,
-        op: &db::Operation,
-    ) -> Option<orbit_hub_core::operations::Resumed> {
-        crate::operations::resumable(state, op).map(Into::into)
-    }
     orbit_hub_core::operations::resume(&s, resumable)
         .await
         .unwrap();

@@ -574,6 +574,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         host_conn_server: None,
         provider_clis: None,
         fleet_root_ca: None,
+        hub_key: None,
         transport_ports: None,
         agent_roles: Default::default(),
     };
@@ -1060,6 +1061,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         host_conn_server: None,
         provider_clis: None,
         fleet_root_ca: None,
+        hub_key: None,
         transport_ports: None,
         agent_roles: Default::default(),
     };

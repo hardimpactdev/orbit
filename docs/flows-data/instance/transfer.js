@@ -72,6 +72,7 @@
       "      S-->>GW: Receipt",
       "      opt Conn attached",
       "        GW->>D: conn.session_revoke · instance.transfer_publish_conn orders",
+      "        %%> - after the publication, also on failure, the destination agent refreshes every egress owner on the node before its receipt",
       "        D-->>GW: Receipts",
       "      end",
       "      GW->>S: instance.destroy order<br/><op>.instance.destroy.0 · retire old container",

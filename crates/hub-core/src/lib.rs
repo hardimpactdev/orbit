@@ -41,6 +41,7 @@ pub use state::{AppState, Config, EffectiveBroker, Serving};
 pub mod access;
 pub mod bootstrap;
 pub mod broker_probe;
+pub mod bulk;
 pub mod bus;
 pub mod conn_relay;
 pub mod converge;

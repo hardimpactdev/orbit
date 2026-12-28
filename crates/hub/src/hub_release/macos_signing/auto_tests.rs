@@ -692,13 +692,7 @@ async fn upgrade_from_the_earlier_hub() {
         .await
         .unwrap();
     }
-    for undo in [
-        "DROP TABLE macos_signing_replay_names",
-        "DELETE FROM migrations WHERE migration = '2026_12_28_100000_signing_product_names'",
-    ] {
-        db::sql(undo).unwrap().statement().await.unwrap();
-    }
-    crate::app::migrate().await.unwrap();
+    crate::app::upgrade_signing_product_names().await;
 }
 
 #[tokio::test]
@@ -6964,30 +6958,39 @@ async fn the_upgrade_renames_only_the_products_own_history(app: Application) {
         .await
         .unwrap();
     }
-    for (id, repository, config) in [
-        (
-            FORMER_IDS[2].1,
-            APPROVED_REPOSITORY,
-            json!({"id": FORMER_IDS[2].1}),
-        ),
-        (
-            FORMER_IDS[0].1,
-            "acme/desktop-app",
-            json!({"id": FORMER_IDS[0].1}),
-        ),
-    ] {
+    // Whatever its kind, a configured pipeline is its operator's, also one of Orbit's own repository.
+    for ((_, id), kind) in FORMER_IDS
+        .into_iter()
+        .zip(["macos_app", "macos_chromium", "ios_device"])
+    {
         db::sql(
             "INSERT INTO release_pipelines (id, kind, enabled, repository, config_json, updated_at)
-             VALUES (?1, 'macos_app', 1, ?2, ?3, 't')",
+             VALUES (?1, ?2, 1, ?3, ?4, 't')",
         )
         .unwrap()
         .bind(id)
-        .bind(repository)
-        .bind(config.to_string())
+        .bind(kind)
+        .bind(APPROVED_REPOSITORY)
+        .bind(json!({"id": id, "kind": kind}).to_string())
         .statement()
         .await
         .unwrap();
     }
+    let pipelines = async || -> Vec<String> {
+        db::sql(
+            "SELECT json_array(id, kind, enabled, repository, config_json, updated_at)
+             FROM release_pipelines ORDER BY id",
+        )
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get(0).unwrap())
+        .collect()
+    };
+    let configured = pipelines().await;
+    assert_eq!(configured.len(), 3);
 
     upgrade_from_the_earlier_hub().await;
 
@@ -7050,36 +7053,7 @@ async fn the_upgrade_renames_only_the_products_own_history(app: Application) {
         .unwrap();
     assert_eq!(named, Some(3), "only the products' own commits");
 
-    // A pipeline of Orbit's own with a product's id still stands for that product; another repository's keeps its id.
-    let pipelines = db::sql(
-        "SELECT id, json_extract(config_json, '$.id'), json_extract(config_json, '$.package')
-         FROM release_pipelines ORDER BY updated_at, repository",
-    )
-    .unwrap()
-    .select()
-    .await
-    .unwrap();
-    let pipelines: Vec<(String, String, Option<String>)> = pipelines
-        .iter()
-        .map(|r| {
-            (
-                r.try_get(0).unwrap(),
-                r.try_get(1).unwrap(),
-                r.try_get(2).unwrap(),
-            )
-        })
-        .collect();
-    let (external, conn) = (
-        FORMER_IDS[0].1.to_owned(),
-        SigningProduct::ConnMac.id().to_owned(),
-    );
-    assert_eq!(
-        pipelines,
-        [
-            (external.clone(), external, None),
-            (conn.clone(), conn, Some(FORMER_IDS[2].1.to_owned())),
-        ]
-    );
+    assert_eq!(pipelines().await, configured);
 }
 
 #[test]

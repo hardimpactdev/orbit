@@ -142,6 +142,7 @@ impl ReplicaCopy {
                 &fleet,
                 self,
                 Some(&socket),
+                &orbit_proto::phases::Phases::default(),
             )
     }
 }

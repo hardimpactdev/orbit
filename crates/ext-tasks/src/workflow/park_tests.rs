@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::park;
+use crate::workflow::review_guard_tests::{approval_of, changes_on, sha};
 
 /// Looks at parking `task` now, as each step that can leave a task only waiting does.
 async fn consider(fake: &Arc<Fake>, task: i64) -> bool {
@@ -114,6 +115,158 @@ async fn a_task_waiting_on_its_open_pull_request_parks(_app: Application) {
     // Asleep already: nothing more to do.
     assert!(!consider(&fake, group.id).await);
     assert_eq!(sleeps(&fake), 1);
+}
+
+/// `group`'s published `HEAD` as a managed draft: its reviewer handed in `verdict` and ended its turn, and hosted CI has
+/// no result yet.
+async fn drafted(group: &Row, verdict: Value) {
+    published(group).await;
+    let mut workflow = queue(group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected the reviewer")
+    };
+    let review: Review = serde_json::from_value(verdict).unwrap();
+    let handoff = store::handoff(
+        group.id,
+        group.id,
+        active.id,
+        "run-1",
+        Receipt::Review(&review),
+    )
+    .await
+    .unwrap();
+    active.turn = Turn::Accepted {
+        run_id: "run-1".into(),
+        requests: vec![],
+        terminal: true,
+        ended: true,
+        later: vec![],
+        accepted_at: None,
+        last_progress_at: None,
+        baseline_progress: None,
+        progress: None,
+        ended_at: None,
+    };
+    workflow.review.draft = Some(Draft {
+        head: commit(HEAD),
+        needs_evidence: false,
+        ci: None,
+        reviewed: true,
+        rejection: matches!(review, Review::ChangesRequested { .. }).then_some(handoff),
+        ready: false,
+    });
+    workflow.only_work = Some(commit(HEAD));
+    store::save(group.id, &workflow).await.unwrap();
+    store::progress(group.id, TaskStatus::Reviewing)
+        .await
+        .unwrap();
+}
+
+/// CI of the parked or awake draft ends with `red`, or green without one, and the round that follows is sent.
+async fn ci_ends(fake: &Arc<Fake>, task: i64, red: Option<&str>) {
+    let outcome = if red.is_some() {
+        CiOutcome::Red
+    } else {
+        CiOutcome::Green
+    };
+    observe_ci(task, &commit(HEAD), outcome, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &commit(HEAD), red))
+            .await
+            .unwrap()
+    );
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+}
+
+/// An approved draft holds no slot while hosted CI runs, and green CI needs no wake.
+#[laravel::test(app = app)]
+async fn an_approved_draft_parks_while_hosted_ci_runs_and_turns_ready_asleep(_app: Application) {
+    let group = task_with_instance().await;
+    drafted(&group, approval_of(&commit(HEAD))).await;
+    let fake = fake("awake").await;
+    let busy: [fn(&mut Workflow); 7] = [
+        |w| w.review.draft.as_mut().unwrap().reviewed = false,
+        // Red CI recorded before every check ended is about to start a repair.
+        |w| w.review.draft.as_mut().unwrap().ci = Some(CiOutcome::Red),
+        |w| w.review.draft.as_mut().unwrap().ci = Some(CiOutcome::Green),
+        |w| w.review.draft.as_mut().unwrap().head = sha(9),
+        |w| w.publish_operation = Some(Uuid::new_v4()),
+        |w| w.review.held = true,
+        |w| {
+            let Step::Agent(active) = &mut w.step else {
+                panic!("expected the reviewer")
+            };
+            let Turn::Accepted { terminal, .. } = &mut active.turn else {
+                panic!("expected an accepted turn")
+            };
+            *terminal = false;
+        },
+    ];
+    for change in busy {
+        let saved = store::workflow(group.id).await.unwrap().unwrap();
+        edit(group.id, change).await;
+        stays_awake(&fake, group.id).await;
+        store::save(group.id, &saved).await.unwrap();
+    }
+
+    assert!(consider(&fake, group.id).await);
+    assert_eq!((fake.power().as_str(), sleeps(&fake)), ("asleep", 1));
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Reviewing);
+    assert_eq!(attention(&task), None);
+    assert!(!consider(&fake, group.id).await, "asleep already");
+
+    ci_ends(&fake, group.id, None).await;
+    ready(group.id, &commit(HEAD)).await.unwrap();
+    crate::wake::settled().await;
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(
+        tasks::status_of(&task).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+    assert_eq!(fake.power(), "asleep");
+    assert!(!fake.calls().contains(&"instance_wake"));
+}
+
+#[laravel::test(app = app)]
+async fn a_parked_draft_wakes_for_the_repair_of_red_ci(_app: Application) {
+    let group = task_with_instance().await;
+    drafted(&group, approval_of(&commit(HEAD))).await;
+    let fake = fake("awake").await;
+    assert!(consider(&fake, group.id).await);
+    assert_eq!(fake.power(), "asleep");
+
+    ci_ends(&fake, group.id, Some("lint failed on this head")).await;
+    woken(&fake).await;
+    crate::wake::settled().await;
+    let turn = fake
+        .calls()
+        .iter()
+        .filter(|call| **call == "task_turn")
+        .count();
+    assert_eq!(turn, 1, "{:?}", fake.calls());
+    assert!(draft(group.id).await.unwrap().is_none());
+    // The repair runs now: nothing parks it.
+    assert!(!consider(&fake, group.id).await);
+    assert_eq!((fake.power().as_str(), sleeps(&fake)), ("awake", 1));
+}
+
+/// A change request starts a repair, so its draft never parks, also one an earlier Hub saved without marking it.
+#[laravel::test(app = app)]
+async fn a_rejected_draft_stays_awake(_app: Application) {
+    let group = task_with_instance().await;
+    drafted(&group, changes_on(&commit(HEAD), "Validate the cart")).await;
+    let fake = fake("awake").await;
+    stays_awake(&fake, group.id).await;
+    edit(group.id, |workflow| {
+        workflow.review.draft.as_mut().unwrap().rejection = None;
+    })
+    .await;
+    stays_awake(&fake, group.id).await;
 }
 
 #[laravel::test(app = app)]
