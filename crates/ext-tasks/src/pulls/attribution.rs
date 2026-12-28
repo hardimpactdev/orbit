@@ -63,6 +63,9 @@ pub(super) struct Finding {
     pub scope: String,
     /// What other work showed.
     pub history: String,
+    /// Bounded, redacted stderr tail when no concrete test or error was identified. Strictly
+    /// diagnostic context; never used for attribution, matching, or retry deduplication.
+    pub excerpt: Option<String>,
     /// The jobs of the base branch's recent pushes that failed the same way.
     pub base: BTreeSet<u64>,
     /// Whether every recent run of the base branch and other work was listed and read.
@@ -79,6 +82,7 @@ impl Finding {
             whose: Whose::Uncertain,
             scope: why.to_owned(),
             history: "not compared".to_owned(),
+            excerpt: None,
             base: BTreeSet::new(),
             compared: false,
         }
@@ -179,9 +183,14 @@ impl Attribution {
             && findings.all(|finding| finding.whose == Whose::Related)
     }
 
-    /// The failures as evidence for a person: what failed, its job, and why it is whose. The logs were redacted before
-    /// anything was read from them.
+    /// The failures as stable structured evidence for a person: what failed, its job, and why it is
+    /// whose. Diagnostic log tails are rendered separately by [`Self::diagnostic_tails`] so they
+    /// never participate in attention deduplication or crowd out structured findings.
     pub(super) fn evidence(&self, repository: &Repository, whose: &[Whose]) -> String {
+        self.evidence_for(&repository.name, whose)
+    }
+
+    fn evidence_for(&self, repository_name: &str, whose: &[Whose]) -> String {
         let mut text = String::new();
         for finding in self
             .findings
@@ -194,20 +203,47 @@ impl Attribution {
                     .attempts
                     .get(&run)
                     .map_or_else(String::new, |read| format!(" (attempt {})", read.attempt));
-                let _ = writeln!(text, "  Job: {}{attempt}", job_url(repository, run, job));
+                let _ = writeln!(
+                    text,
+                    "  Job: {}{attempt}",
+                    job_url_for(repository_name, run, job)
+                );
             }
             let _ = writeln!(text, "  Change: {}", finding.scope);
             let _ = writeln!(text, "  Other work: {}", finding.history);
         }
         text
     }
+
+    /// Display-only redacted log tails for unidentified failures (`signature.is_none()`). Appended
+    /// after stable structured evidence within the remaining message budget; never used for
+    /// deduplication, attribution, or retry matching.
+    pub(super) fn diagnostic_tails(&self, whose: &[Whose]) -> String {
+        let mut text = String::new();
+        for finding in self
+            .findings
+            .iter()
+            .filter(|finding| whose.contains(&finding.whose))
+        {
+            if finding.signature.is_none()
+                && let Some(excerpt) = finding.excerpt.as_deref().filter(|tail| !tail.is_empty())
+            {
+                let _ = writeln!(text, "- {}:", finding.check);
+                for line in excerpt.lines() {
+                    let _ = writeln!(text, "  | {}", line.replace('<', "&lt;"));
+                }
+            }
+        }
+        text
+    }
 }
 
 fn job_url(repository: &Repository, run: u64, job: u64) -> String {
-    format!(
-        "https://github.com/{}/actions/runs/{run}/job/{job}",
-        repository.name
-    )
+    job_url_for(&repository.name, run, job)
+}
+
+fn job_url_for(repository_name: &str, run: u64, job: u64) -> String {
+    format!("https://github.com/{repository_name}/actions/runs/{run}/job/{job}")
 }
 
 /// What the pull request changes, as GitHub lists it now, and the scope that covers it.
@@ -298,8 +334,15 @@ async fn compare(
     // The jobs whose own output says what failed.
     let mut judged = Vec::new();
     for job in &attempt.jobs {
-        let mut unknown = |why: String| {
-            let finding = Finding::unknown(&job.name, Some(attempt.run), Some(job.id), &why);
+        let excerpt = || {
+            job.failures
+                .is_empty()
+                .then(|| job.excerpt.clone())
+                .flatten()
+        };
+        let mut unknown = |why: String, excerpt: Option<String>| {
+            let mut finding = Finding::unknown(&job.name, Some(attempt.run), Some(job.id), &why);
+            finding.excerpt = excerpt;
             result.findings.push(finding);
         };
         let check = (job.name.clone(), Some(job.id));
@@ -308,7 +351,10 @@ async fn compare(
                 Some(true) => _ = result.required.insert(check),
                 Some(false) => continue,
                 None => {
-                    unknown("nothing shows that a required check needs this job".to_owned());
+                    unknown(
+                        "nothing shows that a required check needs this job".to_owned(),
+                        None,
+                    );
                     continue;
                 }
             }
@@ -319,6 +365,7 @@ async fn compare(
         if job.before_checkout {
             result.findings.push(Finding {
                 whose: Whose::Infrastructure,
+                excerpt: excerpt(),
                 ..Finding::unknown(
                     &job.name,
                     Some(attempt.run),
@@ -329,10 +376,11 @@ async fn compare(
         } else if cut_off {
             unknown(
                 "the job was cut off, and nothing shows that no repository code ran".to_owned(),
+                excerpt(),
             );
         } else if !job.complete {
             // What it shows is for a person only: the failures it leaves out decide as much.
-            unknown(short(job));
+            unknown(short(job), excerpt());
         } else {
             judged.push(job);
         }
@@ -410,6 +458,7 @@ async fn compare(
                 whose,
                 scope: format!("{}{note}", relation.reason()),
                 history,
+                excerpt: None,
                 base,
                 compared: listed == Compared::InFull,
             });
@@ -705,4 +754,86 @@ async fn shared(
         }
     }
     (None, compared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excerpt_renders_only_for_unidentified_findings_and_never_affects_attribution() {
+        let sig = FailureSignature {
+            workflow: 7,
+            job: "lint".into(),
+            platform: "linux".into(),
+            suite: "orbit-hub".into(),
+            identity: "api::health".into(),
+        };
+        let identified_a = Finding {
+            check: "lint".into(),
+            job: Some(10),
+            run: Some(42),
+            signature: Some(sig),
+            whose: Whose::Shared,
+            scope: "this pull request can affect orbit-hub".into(),
+            history: "the base branch failed the same way".into(),
+            excerpt: None,
+            base: BTreeSet::from([99]),
+            compared: true,
+        };
+        let identified_b = Finding {
+            excerpt: Some("diagnostic tail should be ignored".into()),
+            ..identified_a.clone()
+        };
+        let attr_a = Attribution {
+            findings: vec![identified_a],
+            base_jobs: BTreeSet::from([99]),
+            ..Attribution::default()
+        };
+        let attr_b = Attribution {
+            findings: vec![identified_b],
+            base_jobs: BTreeSet::from([99]),
+            ..Attribution::default()
+        };
+        let base_jobs = BTreeSet::from([99]);
+        assert_eq!(attr_a.signatures("lint"), attr_b.signatures("lint"));
+        assert_eq!(
+            attr_a.fails_in("lint", &base_jobs),
+            attr_b.fails_in("lint", &base_jobs)
+        );
+        assert_eq!(attr_a.elsewhere(), attr_b.elsewhere());
+        // Identified findings never render a diagnostic tail even if an excerpt were attached.
+        assert_eq!(attr_b.diagnostic_tails(&Whose::ALL), "");
+        assert_eq!(
+            attr_a.evidence_for("hardimpactdev/orbit", &Whose::ALL),
+            attr_b.evidence_for("hardimpactdev/orbit", &Whose::ALL)
+        );
+
+        let mut unidentified = Finding::unknown(
+            "Docs",
+            Some(42),
+            Some(11),
+            "the log names fewer failures than the job had",
+        );
+        unidentified.excerpt = Some("line one\nerror: <missing> token=[REDACTED]".into());
+        let attr_unidentified = Attribution {
+            findings: vec![unidentified],
+            ..Attribution::default()
+        };
+        assert_eq!(attr_unidentified.signatures("Docs"), Vec::new());
+        let evidence = attr_unidentified.evidence_for("hardimpactdev/orbit", &Whose::ALL);
+        assert!(
+            evidence.contains("- Docs: no test or error identified\n"),
+            "{evidence}"
+        );
+        assert!(
+            !evidence.contains("line one"),
+            "stable evidence must exclude excerpts:\n{evidence}"
+        );
+        let tails = attr_unidentified.diagnostic_tails(&Whose::ALL);
+        assert!(
+            tails.contains("- Docs:\n  | line one\n  | error: &lt;missing> token=[REDACTED]\n"),
+            "{tails}"
+        );
+    }
 }

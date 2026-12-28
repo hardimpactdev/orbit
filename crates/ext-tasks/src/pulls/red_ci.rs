@@ -262,13 +262,15 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         spent.then_some(HoldReason::BaseRepairSpent),
     )
     .await?;
-    if matches!(shared, Shared::Held(_) | Shared::Settling) {
+    if matches!(shared, Shared::Held(_)) {
         let checks: Vec<_> = failing
             .iter()
             .filter(|check| check.concrete())
             .map(|check| check.name)
             .collect();
         crate::store::await_base(red.task, red.base_branch, &checks).await?;
+    }
+    if matches!(shared, Shared::Held(_) | Shared::Settling) {
         reviews
             .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
             .await?;
@@ -290,13 +292,8 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             .await?;
         return Ok(Red::Not);
     }
-    if let (Shared::Own | Shared::Released(_), Some(elsewhere)) = (&shared, elsewhere) {
-        // A repaired base branch makes nothing the task's: the same decision goes on, with what the wait found.
-        let released = match &shared {
-            Shared::Released(note) => note.as_str(),
-            _ => "",
-        };
-        route::rerun(&host, &reviews, &red, &failing, elsewhere, released).await?;
+    if let (Shared::Own, Some(elsewhere)) = (&shared, elsewhere) {
+        route::rerun(&host, &reviews, &red, &failing, elsewhere).await?;
         return Ok(Red::Held);
     }
     let failing = match &attribution {
@@ -344,7 +341,12 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             return Ok(Red::Not);
         }
         let group = crate::tasks::find(red.task).await?;
-        if group.attention.is_some()
+        let held_by_attention = if released {
+            route::blocked(&group)
+        } else {
+            group.attention.is_some()
+        };
+        if held_by_attention
             || group.ended_at.is_some()
             || group.merged_at.is_some()
             // Carried since the check above.
@@ -360,6 +362,11 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             || live.merged
         {
             return Ok(Red::Not);
+        }
+        if released {
+            // Withdraw only this module's stale hosted-CI question; unrelated attention was already
+            // preserved via `route::blocked(&group)` above.
+            route::withdraw_question(red.task).await?;
         }
         // Reading the logs can take long enough for the base to move again.
         if live.mergeable == Some(false) {
@@ -488,7 +495,8 @@ async fn return_rejection(
     Ok(Some(Red::Round(returned)))
 }
 
-/// The checks of `failing` with a related failure, and the summaries above them unless another failure is among those.
+/// The checks of `failing` with a related failure; aggregate summary checks are kept only when no concrete failing
+/// check exists.
 fn related<'a>(failing: &[Failing<'a>], attribution: &Attribution) -> Vec<Failing<'a>> {
     let is_related = |check: &Failing<'_>| {
         attribution.findings.iter().any(|finding| {
@@ -497,21 +505,15 @@ fn related<'a>(failing: &[Failing<'a>], attribution: &Attribution) -> Vec<Failin
                 && finding.check == check.name
         })
     };
-    let whole = failing
-        .iter()
-        .filter(|check| check.concrete())
-        .all(|check| attribution.only_related(check));
-    failing
-        .iter()
-        .filter(|check| {
-            if check.concrete() {
-                is_related(check)
-            } else {
-                whole
-            }
-        })
-        .cloned()
-        .collect()
+    if failing.iter().any(Failing::concrete) {
+        failing
+            .iter()
+            .filter(|check| check.concrete() && is_related(check))
+            .cloned()
+            .collect()
+    } else {
+        failing.to_vec()
+    }
 }
 
 /// The brief's list of related checks with what failed in each and why it is the task's.
@@ -696,33 +698,47 @@ pub(super) fn failing<'a>(
 
 /// What failed and where, one failing check per line, within [`MAX_LIST_BYTES`].
 fn summary(red: &RedCi<'_>, failing: &[Failing<'_>]) -> String {
-    let mut body = match red.checked {
+    format_summary(red.checked, red.head, red.base_branch, failing)
+}
+
+fn format_summary(
+    checked: Checked<'_>,
+    head: &Commit,
+    base_branch: &str,
+    failing: &[Failing<'_>],
+) -> String {
+    let mut body = match checked {
         Checked::Head => format!(
             "CI failed on the published head {}. Make these checks pass:\n",
-            red.head.as_str()
+            head.as_str()
         ),
         Checked::Group(group) => format!(
             "CI failed on merge queue group {} while the published head {} itself was green, so GitHub took the \
              head out of its merge queue. Make these checks pass on the head merged with its base branch:\n",
             group.as_str(),
-            red.head.as_str()
+            head.as_str()
         ),
         Checked::Evicted(reason) => format!(
             "GitHub removed published head {} from its merge queue ({reason}), and no failing merge-group check was \
              available to inspect. Merge {} and deliver a new commit:\n",
-            red.head.as_str(),
-            red.base_branch
+            head.as_str(),
+            base_branch
         ),
     };
+    let has_concrete = failing.iter().any(Failing::concrete);
+    let shown: Vec<&Failing<'_>> = failing
+        .iter()
+        .filter(|check| !has_concrete || !repairs::aggregate(check.name))
+        .collect();
     let start = body.len();
-    for (listed, check) in failing.iter().enumerate() {
+    for (listed, check) in shown.iter().enumerate() {
         let mut line = format!("- {} ({})", check.name, check.conclusion);
         if let Some(details) = check.details {
             let _ = write!(line, ": {details}");
         }
         line.push('\n');
         if body.len() - start + line.len() > MAX_LIST_BYTES {
-            let _ = writeln!(body, "- and {} more failing checks", failing.len() - listed);
+            let _ = writeln!(body, "- and {} more failing checks", shown.len() - listed);
             break;
         }
         body.push_str(&line);
@@ -898,6 +914,9 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     }
     if !checks {
         withdraw(&repository, &pull, &publication.commit).await?;
+    } else if admission == FeedbackAdmission::Recorded {
+        // Withdraw only this module's stale hosted-CI question so dispatch_feedback can start the round.
+        route::withdraw_question(task).await?;
     }
     // The round's turn may first wake the task instance, which can outlast the webhook request: it runs as its own
     // Operation under the task lock, so GitHub closing the delivery never drops it.
@@ -1282,5 +1301,150 @@ mod tests {
         assert_eq!(found[0].conclusion, "failure");
         // Pending-only or passing runs produce no early failure.
         assert!(completed_failing(&runs[1..], &[]).is_none());
+    }
+
+    #[test]
+    fn related_strips_aggregates_when_concrete_failures_exist_and_falls_back_otherwise() {
+        use super::super::attribution::{Finding, Whose};
+
+        let finding = |check: &str, job: Option<u64>, whose: Whose| Finding {
+            check: check.to_owned(),
+            job,
+            run: Some(7),
+            signature: None,
+            whose,
+            scope: String::new(),
+            history: String::new(),
+            excerpt: None,
+            base: BTreeSet::new(),
+            compared: true,
+        };
+        let failing_check = |name: &'static str, job: Option<u64>| Failing {
+            name,
+            conclusion: "failure",
+            job,
+            run: Some(7),
+            app: Some(super::super::GITHUB_ACTIONS_APP_ID),
+            details: None,
+        };
+        let mixed = [
+            failing_check("Required checks", Some(10)),
+            failing_check("Checks verdict", Some(11)),
+            failing_check("lint", Some(1)),
+            failing_check("test", Some(2)),
+        ];
+
+        // whole == true: all concrete failures are related; aggregates are still stripped.
+        let all_related = Attribution {
+            findings: vec![
+                finding("lint", Some(1), Whose::Related),
+                finding("test", Some(2), Whose::Related),
+            ],
+            ..Attribution::default()
+        };
+        let names: Vec<&str> = related(&mixed, &all_related)
+            .into_iter()
+            .map(|check| check.name)
+            .collect();
+        assert_eq!(names, vec!["lint", "test"]);
+
+        // whole == false: only one concrete failure is related; aggregates and unrelated checks are stripped.
+        let partial = Attribution {
+            findings: vec![
+                finding("lint", Some(1), Whose::Related),
+                finding("test", Some(2), Whose::Unrelated),
+            ],
+            ..Attribution::default()
+        };
+        let names: Vec<&str> = related(&mixed, &partial)
+            .into_iter()
+            .map(|check| check.name)
+            .collect();
+        assert_eq!(names, vec!["lint"]);
+
+        // Aggregate-only fallback: retain aggregates when zero concrete failures exist.
+        let aggregates_only = [
+            failing_check("Required checks", Some(10)),
+            failing_check("Checks verdict", Some(11)),
+        ];
+        let names: Vec<&str> = related(&aggregates_only, &Attribution::default())
+            .into_iter()
+            .map(|check| check.name)
+            .collect();
+        assert_eq!(names, vec!["Required checks", "Checks verdict"]);
+    }
+
+    #[test]
+    fn summary_strips_aggregates_when_concrete_failures_exist_and_falls_back_otherwise() {
+        let head = Commit::parse(&"a".repeat(40)).unwrap();
+        let group = Commit::parse(&"b".repeat(40)).unwrap();
+        let failing_check = |name: &'static str, conclusion: &'static str| Failing {
+            name,
+            conclusion,
+            job: None,
+            run: None,
+            app: None,
+            details: None,
+        };
+
+        // Checked::Head with mixed concrete + aggregate checks.
+        let head_mixed = [
+            failing_check("Required checks", "failure"),
+            failing_check("Checks verdict", "failure"),
+            failing_check("lint", "failure"),
+        ];
+        let text = format_summary(Checked::Head, &head, "main", &head_mixed);
+        assert!(text.contains("- lint (failure)\n"), "{text}");
+        assert!(!text.contains("Required checks"), "{text}");
+        assert!(!text.contains("Checks verdict"), "{text}");
+
+        // Checked::Group with concrete, unfinished non-aggregate, and aggregate checks.
+        let group_mixed = [
+            failing_check("Required checks", "failure"),
+            failing_check("Conn checks", "failure"),
+            failing_check("lint", "failure"),
+            failing_check("test", UNFINISHED),
+        ];
+        let text = format_summary(Checked::Group(&group), &head, "main", &group_mixed);
+        assert!(text.contains("- lint (failure)\n"), "{text}");
+        assert!(text.contains("- test (did not finish)\n"), "{text}");
+        assert!(!text.contains("Required checks"), "{text}");
+        assert!(!text.contains("Conn checks"), "{text}");
+
+        // Checked::Evicted keeps merge-queue check and omits aggregates.
+        let evicted = [
+            failing_check("Required checks", "failure"),
+            failing_check(state::MERGE_QUEUE_CHECK, "CI_FAILURE"),
+        ];
+        let text = format_summary(Checked::Evicted("CI_FAILURE"), &head, "main", &evicted);
+        assert!(
+            text.contains(&format!("- {} (CI_FAILURE)\n", state::MERGE_QUEUE_CHECK)),
+            "{text}"
+        );
+        assert!(!text.contains("Required checks"), "{text}");
+
+        // Aggregate-only fallback when zero concrete failures exist, including when a merge group
+        // has a failed aggregate alongside an unfinished non-aggregate check.
+        let aggregates_only = [
+            failing_check("Required checks", "failure"),
+            failing_check("Checks verdict", "failure"),
+        ];
+        for checked in [Checked::Head, Checked::Group(&group)] {
+            let text = format_summary(checked, &head, "main", &aggregates_only);
+            assert!(text.contains("- Required checks (failure)\n"), "{text}");
+            assert!(text.contains("- Checks verdict (failure)\n"), "{text}");
+        }
+        let group_aggregate_and_unfinished = [
+            failing_check("Required checks", "failure"),
+            failing_check("test", UNFINISHED),
+        ];
+        let text = format_summary(
+            Checked::Group(&group),
+            &head,
+            "main",
+            &group_aggregate_and_unfinished,
+        );
+        assert!(text.contains("- Required checks (failure)\n"), "{text}");
+        assert!(text.contains("- test (did not finish)\n"), "{text}");
     }
 }

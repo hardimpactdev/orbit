@@ -1604,3 +1604,190 @@ async fn a_rerun_never_runs_a_job_nobody_attributed() {
         );
     }
 }
+
+#[test]
+fn diagnostic_excerpt_extracts_bounded_redacted_tail_and_strips_ansi() {
+    let mut log = String::new();
+    for i in 0..60 {
+        log.push_str(&format!(
+            "2026-12-28T10:00:{i:02}.1234567Z step line {i}\n\n"
+        ));
+    }
+    log.push_str("2026-12-28T10:01:01.0000000Z \x1b[31mfatal: gh token ghp_0123456789abcdefghijklmnopqrstuvwxyz0123\x1b[0m\n");
+    log.push_str(
+        "2026-12-28T10:01:02.0000000Z Authorization: Bearer synthetic_bearer_secret_token_98765\n",
+    );
+    log.push_str("2026-12-28T10:01:03.0000000Z remote: https://ci-user:supersecretpass@git.example.test/org/repo.git\n");
+    log.push_str("2026-12-28T10:01:04.0000000Z custom-script: exited unexpectedly\n");
+
+    let excerpt = failures::diagnostic_excerpt(&log).expect("non-empty excerpt");
+    let lines: Vec<&str> = excerpt.lines().collect();
+    assert_eq!(
+        lines.len(),
+        40,
+        "expected last 40 non-empty lines:\n{excerpt}"
+    );
+    assert!(
+        !excerpt.contains("step line 0"),
+        "earlier lines should be dropped"
+    );
+    assert!(
+        excerpt.contains("step line 59"),
+        "recent lines should be kept"
+    );
+    assert!(
+        !excerpt.contains("\x1b["),
+        "ANSI escapes must be stripped:\n{excerpt}"
+    );
+    assert!(
+        !excerpt.contains("2026-12-28T10:01:"),
+        "timestamps should be stripped:\n{excerpt}"
+    );
+    assert!(
+        !excerpt.contains("ghp_0123456789"),
+        "ghp token leaked:\n{excerpt}"
+    );
+    assert!(
+        !excerpt.contains("synthetic_bearer_secret_token_98765"),
+        "bearer token leaked:\n{excerpt}"
+    );
+    assert!(
+        !excerpt.contains("supersecretpass"),
+        "URL credentials leaked:\n{excerpt}"
+    );
+    assert!(excerpt.contains(orbit_redact::REDACTED), "{excerpt}");
+    assert!(
+        excerpt.ends_with("custom-script: exited unexpectedly"),
+        "{excerpt}"
+    );
+
+    // Multi-byte UTF-8 input past 4 KiB stays valid UTF-8 within 4096 bytes and preserves the tail.
+    let long = format!("{}final-marker\n", "é".repeat(3000));
+    let capped = failures::diagnostic_excerpt(&long).expect("capped excerpt");
+    assert!(capped.len() <= 4096, "len={}", capped.len());
+    assert!(capped.ends_with("final-marker"), "{capped}");
+
+    // Blank / whitespace-only log returns None.
+    assert_eq!(failures::diagnostic_excerpt("   \n\n\t\n"), None);
+}
+
+#[test]
+fn diagnostic_excerpt_redacts_cookies_osc_escapes_and_control_split_secrets() {
+    let log = concat!(
+        "2026-12-28T10:00:01Z \x1b]0;ci-title\x07Cookie: session=synthetic_cookie_val; theme=dark\n",
+        "2026-12-28T10:00:02Z Set-Cookie: sid=synthetic_set_cookie_val; HttpOnly\n",
+        // Control characters inserted inside secrets must be stripped BEFORE credential redaction
+        // so redaction never misses reconstructed tokens or headers.
+        "2026-12-28T10:00:03Z ghp_\x000123456789abcdefghijklmnopqrstuvwxyz0123\n",
+        "2026-12-28T10:00:04Z Coo\x00kie: sid=split_cookie_secret\n",
+        "2026-12-28T10:00:05Z Authorization: Bearer \x07synthetic_split_bearer_token\n",
+        "2026-12-28T10:00:06Z custom-tool: failed after request\n",
+    );
+    let excerpt = failures::diagnostic_excerpt(log).expect("non-empty excerpt");
+    for leaked in [
+        "synthetic_cookie_val",
+        "synthetic_set_cookie_val",
+        "ghp_0123456789",
+        "split_cookie_secret",
+        "synthetic_split_bearer_token",
+        "ci-title",
+        "\x1b]",
+        "\x00",
+        "\x07",
+    ] {
+        assert!(
+            !excerpt.contains(leaked),
+            "leaked {leaked:?} in:\n{excerpt}"
+        );
+    }
+    assert!(excerpt.contains(orbit_redact::REDACTED), "{excerpt}");
+    assert!(
+        excerpt.ends_with("custom-tool: failed after request"),
+        "{excerpt}"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn failed_attempt_attaches_redacted_excerpt_only_when_no_failure_identified() {
+    store_app(TEST_KEY).await;
+    let structured_complete = "2026-12-27T10:00:00.1Z \u{1b}[31m        FAIL\u{1b}[0m [   0.412s] ( 1/10) orbit-hub api::a\n\
+         2026-12-27T10:00:01.1Z Summary [  2.000s] 10 tests run: 9 passed, 1 failed, 0 skipped\n\
+         2026-12-27T10:00:02.2Z ##[error]Process completed with exit code 100.\n";
+    let structured_partial = "2026-12-27T10:00:00.1Z \u{1b}[31m        FAIL\u{1b}[0m [   0.412s] ( 1/10) orbit-hub api::b\n\
+         2026-12-27T10:00:01.1Z Summary [  2.000s] 10 tests run: 8 passed, 2 failed, 0 skipped\n\
+         2026-12-27T10:00:02.2Z ##[error]Process completed with exit code 100.\n";
+    let unidentified = "2026-12-27T10:00:00.1Z \x1b[31mtoken=ghp_0123456789abcdefghijklmnopqrstuvwxyz0123\x1b[0m\n\
+         2026-12-27T10:00:01.1Z Authorization: Bearer synthetic_bearer_secret_token_98765\n\
+         2026-12-27T10:00:02.1Z https://ci-user:supersecretpass@git.example.test/org/repo.git\n\
+         2026-12-27T10:00:03.1Z custom-tool: configuration missing\n\
+         2026-12-27T10:00:03.2Z ##[error]Process completed with exit code 1.\n";
+
+    let jobs = [
+        red_job(100, 1, "Rust tests (hub-1)"),
+        red_job(101, 1, "Rust tests (hub-2)"),
+        red_job(102, 1, "Docs"),
+    ];
+    let logs = [
+        (100, structured_complete.to_owned()),
+        (101, structured_partial.to_owned()),
+        (102, unidentified.to_owned()),
+    ];
+    let runs = client::sequence().push(pull_run(1)).push(pull_run(1));
+    let artifacts = [artifact(9, "ci-scope-v1-attempt-1", 42)];
+    let _http = orbit_api(
+        runs,
+        1,
+        &jobs,
+        &logs,
+        &artifacts,
+        packed("scope.json", &scope_json(1)),
+    );
+    let checks = [
+        check(100, "Rust tests (hub-1)"),
+        check(101, "Rust tests (hub-2)"),
+        check(102, "Docs"),
+    ];
+    let read = failures::attempt(API, &orbit(), REPOSITORY, HEAD, 42, &checks)
+        .await
+        .unwrap();
+
+    // Complete structured failure: excerpt stays None, and JSON serialization omits `excerpt`.
+    assert!(read.jobs[0].complete);
+    assert_eq!(read.jobs[0].failures.len(), 1);
+    assert_eq!(read.jobs[0].excerpt, None);
+    let serialized_none = serde_json::to_value(&read.jobs[0]).unwrap();
+    assert!(
+        serialized_none.get("excerpt").is_none(),
+        "{serialized_none}"
+    );
+
+    // Partial structured failure: failures were identified, so excerpt stays None.
+    assert!(!read.jobs[1].complete);
+    assert_eq!(read.jobs[1].failures.len(), 1);
+    assert_eq!(read.jobs[1].excerpt, None);
+
+    // Unidentified failure: excerpt contains redacted stderr tail without secrets or ANSI codes.
+    assert!(!read.jobs[2].complete);
+    assert!(read.jobs[2].failures.is_empty());
+    let excerpt = read.jobs[2].excerpt.as_deref().expect("excerpt populated");
+    assert!(
+        excerpt.contains("custom-tool: configuration missing"),
+        "{excerpt}"
+    );
+    assert!(excerpt.contains(orbit_redact::REDACTED), "{excerpt}");
+    assert!(!excerpt.contains("ghp_0123456789"), "{excerpt}");
+    assert!(
+        !excerpt.contains("synthetic_bearer_secret_token_98765"),
+        "{excerpt}"
+    );
+    assert!(!excerpt.contains("supersecretpass"), "{excerpt}");
+    assert!(!excerpt.contains("\x1b["), "{excerpt}");
+
+    // Serde round-trip preserves excerpt when Some and defaults to None when omitted.
+    let serialized_some = serde_json::to_value(&read.jobs[2]).unwrap();
+    assert_eq!(serialized_some["excerpt"].as_str(), Some(excerpt));
+    let mut without_excerpt = serialized_some;
+    without_excerpt.as_object_mut().unwrap().remove("excerpt");
+    let decoded: orbit_extension::ci::FailedJob = serde_json::from_value(without_excerpt).unwrap();
+    assert_eq!(decoded.excerpt, None);
+}

@@ -27,6 +27,9 @@ use crate::{model::AttentionReason, store::Row, tasks, workflow};
 const RETRY: &str = "tasks.ci_retry";
 /// How the attention this module sets starts.
 const NOTE: &str = "Hosted CI needs a person";
+/// Separator before display-only diagnostic log tails appended to attention notes.
+/// Excluded from attention deduplication so changing diagnostic output does not reflag identical failures.
+const LOG_TAIL_MARKER: &str = "\nDiagnostic log tails (data only):\n";
 /// The longest note.
 const MAX_NOTE_BYTES: usize = 6000;
 const OUTAGE_AGAIN: &str = "GitHub or its runner stopped the checks again after this head's one rerun. Run them again on GitHub once the outage is over.";
@@ -105,25 +108,27 @@ impl<'a> Target<'a> {
             return Ok(());
         };
         self.leave_queue().await?;
-        self.ask(headline, &row.evidence).await
+        self.ask(headline, &row.evidence, "").await
     }
 
     /// Asks a person with the evidence. A question already asked stays as it is, other attention is never replaced, and
     /// a reviewer at work is not interrupted: the read after its verdict asks.
-    async fn ask(&self, headline: &str, evidence: &str) -> HostResult<()> {
-        let mut note = format!(
+    async fn ask(&self, headline: &str, evidence: &str, diagnostic_tails: &str) -> HostResult<()> {
+        let header_and_evidence = format!(
             "{NOTE}: {headline}\nTask {} · pull request https://github.com/{}/pull/{} · head {}\n{evidence}",
             self.task,
             self.repository.name,
             self.number,
             self.head.as_str(),
         );
-        note.truncate(note.floor_char_boundary(MAX_NOTE_BYTES));
+        let (stable, note) = compose_note(&header_and_evidence, diagnostic_tails);
         let group = tasks::find(self.task).await?;
-        let same = group
-            .attention
-            .as_ref()
-            .is_some_and(|attention| attention.message.as_deref() == Some(note.as_str()));
+        let same = group.attention.as_ref().is_some_and(|attention| {
+            attention
+                .message
+                .as_deref()
+                .is_some_and(|existing| stable_note(existing) == stable.as_str())
+        });
         if blocked(&group) || same || !workflow::waits_on_hosted_ci(self.task).await? {
             return Ok(());
         }
@@ -162,8 +167,37 @@ impl<'a> Target<'a> {
             "a failure this change did not cause came back after its one rerun. The pull request stays held until a newer approved head is green and a delivery documents the repair: its verification_summary names {} with the cause and the repair. Use task:start to give the repair to this task.",
             held.name()
         );
-        self.ask(&headline, &evidence).await
+        self.ask(&headline, &evidence, "").await
     }
+}
+
+/// Composes `(stable, display)` attention notes within [`MAX_NOTE_BYTES`], reserving the budget for
+/// structured findings first and appending display-only `diagnostic_tails` only in whatever room remains.
+fn compose_note(header_and_evidence: &str, diagnostic_tails: &str) -> (String, String) {
+    let stable_end = header_and_evidence.floor_char_boundary(MAX_NOTE_BYTES);
+    let stable = header_and_evidence[..stable_end].to_owned();
+    let mut note = stable.clone();
+    if !diagnostic_tails.is_empty() {
+        let remaining = MAX_NOTE_BYTES.saturating_sub(note.len());
+        if remaining > LOG_TAIL_MARKER.len() {
+            let tail_budget = remaining - LOG_TAIL_MARKER.len();
+            let tail_end = diagnostic_tails.floor_char_boundary(tail_budget);
+            let clipped = &diagnostic_tails[..tail_end];
+            if !clipped.is_empty() {
+                note.push_str(LOG_TAIL_MARKER);
+                note.push_str(clipped);
+            }
+        }
+    }
+    (stable, note)
+}
+
+/// Strips the display-only diagnostic tail section from a stored attention note so deduplication
+/// compares only stable structured evidence.
+fn stable_note(message: &str) -> &str {
+    message
+        .split_once(LOG_TAIL_MARKER)
+        .map_or(message, |(stable, _)| stable)
 }
 
 /// Takes task `task`'s published head out of the merge queue before a person's start gives its red CI to the implementer.
@@ -187,7 +221,7 @@ pub(crate) async fn leave_queue(host: &dyn Host, task: i64) -> HostResult<()> {
 }
 
 /// Withdraws this module's own question, if it is still asked.
-async fn withdraw_question(task: i64) -> HostResult<()> {
+pub(super) async fn withdraw_question(task: i64) -> HostResult<()> {
     if asked(&tasks::find(task).await?) {
         crate::clear_attention(task).await?;
     }
@@ -245,7 +279,7 @@ pub(super) async fn refresh(
     match row.filter(Retry::open) {
         Some(row) if row.overdue(Utc::now()) => {
             target.leave_queue().await?;
-            target.ask(NOT_FINISHED, &row.evidence).await
+            target.ask(NOT_FINISHED, &row.evidence, "").await
         }
         row => {
             if row.is_some_and(|row| row.state == State::Claimed) {
@@ -431,6 +465,7 @@ async fn settle(
                     row.evidence,
                     attribution.evidence(target.repository, &Whose::ALL)
                 ),
+                &attribution.diagnostic_tails(&Whose::ALL),
             )
             .await?;
         return Ok(false);
@@ -488,6 +523,7 @@ pub(super) async fn infrastructure(
             .ask(
                 OUTAGE_AGAIN,
                 &attribution.evidence(red.repository, &Whose::ALL),
+                &attribution.diagnostic_tails(&Whose::ALL),
             )
             .await?;
         return Ok(true);
@@ -499,25 +535,22 @@ pub(super) async fn infrastructure(
     {
         return Ok(false);
     }
-    rerun(host, reviews, red, failing, attribution, "").await?;
+    rerun(host, reviews, red, failing, attribution).await?;
     Ok(true)
 }
 
 /// Runs failures that are not the task's once more, or asks a person when the evidence, the head's spent rerun or
-/// several workflow runs forbid it. `released` is what a wait for the base branch found, for the evidence.
+/// several workflow runs forbid it.
 pub(super) async fn rerun(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
     red: &RedCi<'_>,
     failing: &[Failing<'_>],
     attribution: Attribution,
-    released: &str,
 ) -> HostResult<()> {
     let target = Target::of(red);
-    let evidence = format!(
-        "{released}{}",
-        attribution.evidence(red.repository, &Whose::ALL)
-    );
+    let evidence = attribution.evidence(red.repository, &Whose::ALL);
+    let diagnostic_tails = attribution.diagnostic_tails(&Whose::ALL);
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
     if !published(&**host, &**reviews, red).await? || blocked(&tasks::find(red.task).await?) {
         return Ok(());
@@ -556,7 +589,7 @@ pub(super) async fn rerun(
         .set_admission_refusal(red.task, Some(NOT_GREEN.to_owned()))
         .await?;
     if let Some(headline) = refused {
-        return target.ask(headline, &evidence).await;
+        return target.ask(headline, &evidence, &diagnostic_tails).await;
     }
     let attempt = attempts[0];
     // GitHub refuses to run jobs of a run that still works. Its end is read again.
@@ -632,7 +665,7 @@ pub(super) async fn rerun(
                     "Orbit asked GitHub to run a failure this change did not cause once more and got no clear answer. It does not ask again. Look at the run on GitHub."
                 }
             };
-            target.ask(headline, &evidence).await
+            target.ask(headline, &evidence, &diagnostic_tails).await
         }),
     )
     .await?;
@@ -648,4 +681,43 @@ async fn still_published(red: &RedCi<'_>) -> HostResult<bool> {
         && live.head.name == red.head_branch
         && live.base.name == red.base_branch
         && live.mergeable != Some(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_note_reserves_budget_for_structured_findings_and_stable_note_ignores_tails() {
+        let header = "Hosted CI needs a person: Orbit cannot tell\nTask 1 · head abc\n";
+        let findings = format!(
+            "{header}{}- last-check: structured finding preserved\n",
+            "- check: structured finding line\n".repeat(160)
+        );
+        assert!(findings.len() > 5000 && findings.len() < MAX_NOTE_BYTES);
+        let huge_tail = format!("- lint:\n  | {}\n", "stderr-noise ".repeat(400));
+
+        let (stable_a, note_a) = compose_note(&findings, &huge_tail);
+        let (stable_b, note_b) =
+            compose_note(&findings, "- lint:\n  | completely different tail\n");
+
+        // Structured findings are never truncated by a large diagnostic tail.
+        assert_eq!(stable_a, findings);
+        assert_eq!(stable_b, findings);
+        assert!(note_a.contains("- last-check: structured finding preserved"));
+        assert!(note_a.len() <= MAX_NOTE_BYTES);
+        assert!(note_a.contains(LOG_TAIL_MARKER));
+
+        // Deduplication compares only stable findings and ignores changing diagnostic tails.
+        assert_eq!(stable_note(&note_a), stable_a);
+        assert_eq!(stable_note(&note_b), stable_b);
+        assert_eq!(stable_note(&note_a), stable_note(&note_b));
+
+        // When structured findings already fill MAX_NOTE_BYTES, diagnostic tails are omitted cleanly.
+        let full = "x".repeat(MAX_NOTE_BYTES + 200);
+        let (stable_full, note_full) = compose_note(&full, "- lint:\n  | tail\n");
+        assert_eq!(stable_full.len(), MAX_NOTE_BYTES);
+        assert_eq!(note_full, stable_full);
+        assert!(!note_full.contains(LOG_TAIL_MARKER));
+    }
 }

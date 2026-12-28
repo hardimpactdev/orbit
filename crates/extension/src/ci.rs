@@ -23,7 +23,7 @@ pub struct FailureSignature {
 }
 
 /// One failure of a job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobFailure {
     /// Its stable identity.
     pub signature: FailureSignature,
@@ -43,7 +43,7 @@ pub struct FailedCheckRun {
 }
 
 /// One failed job of a run attempt with everything its log says failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedJob {
     /// The job ID in this attempt.
     pub id: u64,
@@ -55,6 +55,10 @@ pub struct FailedJob {
     pub complete: bool,
     /// Whether GitHub or its runner ended the job before any repository code ran.
     pub before_checkout: bool,
+    /// Bounded, redacted stderr tail when no concrete failure was identified. Strictly diagnostic
+    /// context for attention and prompts; never part of failure identity, attribution, or dedup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
 }
 
 /// The failed jobs of one run attempt, all read from that attempt.

@@ -121,7 +121,8 @@ pub(crate) enum Shared {
     Held(Hold),
     /// The task waited for shared repairs and the base branch's checks still run: it keeps waiting.
     Settling,
-    /// The task waited for shared repairs and the base branch no longer fails its checks that way: what became of it.
+    /// The task waited for shared repairs and the base branch is no longer red on its checks: the instruction that
+    /// starts its merge round.
     Released(String),
 }
 
@@ -209,6 +210,7 @@ pub(super) async fn hold(
     )
     .map_err(github_error)?;
     let mut states = Vec::with_capacity(checks.len());
+    let mut base_states = Vec::with_capacity(checks.len());
     for &check in &checks {
         let state = base(
             check,
@@ -224,6 +226,7 @@ pub(super) async fn hold(
             .filter_map(CheckRun::job)
             .collect();
         let same = attribution.is_none_or(|found| found.fails_in(check, &failed));
+        base_states.push(state);
         states.push(if state != Base::Red || same {
             state
         } else if refusal == Some(MAIN_RED)
@@ -236,12 +239,37 @@ pub(super) async fn hold(
         });
     }
     if !states.iter().all(|state| *state == Base::Red) {
-        return Ok(if refusal != Some(MAIN_RED) {
+        if refusal != Some(MAIN_RED) {
+            return Ok(Shared::Own);
+        }
+        let awaited = crate::store::awaited_base(red.task)
+            .await?
+            .filter(|held| held.branch == red.base_branch);
+        let is_held = |check: &str| {
+            awaited
+                .as_ref()
+                .is_some_and(|held| held.checks.iter().any(|name| name == check))
+        };
+        if checks
+            .iter()
+            .zip(&states)
+            .any(|(check, state)| is_held(check) && *state == Base::Pending)
+        {
+            return Ok(Shared::Settling);
+        }
+        let repaired: Vec<&str> = checks
+            .iter()
+            .zip(&base_states)
+            .filter(|(check, state)| is_held(check) && matches!(state, Base::Green | Base::Settled))
+            .map(|(check, _)| *check)
+            .collect();
+        return Ok(if repaired.is_empty() {
+            // No held check on this base branch genuinely recovered (either all held checks are still
+            // red with the same or a different failure, or the held branch/head changed): end the hold
+            // without asking to merge an unrecovered base branch.
             Shared::Own
-        } else if states.contains(&Base::Pending) {
-            Shared::Settling
         } else {
-            Shared::Released(release(red.base_branch, &base_sha, &checks, &states))
+            Shared::Released(release(red.base_branch, &base_sha, &repaired))
         });
     }
 
@@ -319,13 +347,7 @@ pub(super) async fn hold(
 }
 
 /// The instruction that starts the round of a task released from waiting for shared repairs.
-fn release(branch: &str, sha: &str, checks: &[&str], states: &[Base]) -> String {
-    let repaired: Vec<&str> = checks
-        .iter()
-        .zip(states)
-        .filter(|(_, state)| **state != Base::Red)
-        .map(|(check, _)| *check)
-        .collect();
+fn release(branch: &str, sha: &str, repaired: &[&str]) -> String {
     format!(
         "This pull request was held waiting for a shared repair of {branch}. {branch} is no longer red on {} at {sha}. \
          Fetch origin/{branch} and merge it into the task branch; do not fix the shared failure in isolation unless it \
@@ -722,7 +744,7 @@ mod tests {
 
     #[test]
     fn a_release_names_the_repaired_checks_and_asks_to_merge_the_base_branch() {
-        let brief = release("main", "abc", &["lint", "test"], &[Base::Green, Base::Red]);
+        let brief = release("main", "abc", &["lint"]);
         assert!(brief.contains("no longer red on lint at abc"), "{brief}");
         assert!(
             brief.contains("Fetch origin/main and merge it into the task branch"),
@@ -733,7 +755,7 @@ mod tests {
     #[test]
     fn shared_repairs_and_releases_leave_standing_rules_to_dispatch() {
         let repair = draft("main", "abc", "lint", None, None);
-        let released = release("main", "abc", &["lint"], &[Base::Green]);
+        let released = release("main", "abc", &["lint"]);
         assert!(
             repair
                 .brief

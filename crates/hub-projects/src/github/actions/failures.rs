@@ -31,6 +31,10 @@ const MAX_ATTEMPTS: usize = 60;
 const MAX_LOGS: usize = 40;
 /// Pages of the recent runs read; GitHub lists no more than these thousand.
 const HISTORY_PAGES: usize = 10;
+/// Maximum non-empty tail lines kept in [`FailedJob::excerpt`] when no structured failure is identified.
+const MAX_EXCERPT_LINES: usize = 40;
+/// Maximum UTF-8 bytes kept in [`FailedJob::excerpt`].
+const MAX_EXCERPT_BYTES: usize = 4096;
 
 /// The jobs `checks` names, each with everything its log says failed.
 ///
@@ -111,6 +115,11 @@ async fn failed_job(client: &ActionsClient, workflow: i64, job: &Job) -> Result<
         .await
         .unwrap_or_default();
     let read = failure_log::read(&log);
+    let excerpt = if !read.complete && read.found.is_empty() {
+        diagnostic_excerpt(&log)
+    } else {
+        None
+    };
     Ok(FailedJob {
         id,
         name: job.name.clone(),
@@ -126,7 +135,98 @@ async fn failed_job(client: &ActionsClient, workflow: i64, job: &Job) -> Result<
                 files: failure.files,
             })
             .collect(),
+        excerpt,
     })
+}
+
+/// Bounded, redacted tail of an unidentified failure's log: up to [`MAX_EXCERPT_LINES`] non-empty
+/// lines and [`MAX_EXCERPT_BYTES`] bytes. ANSI escapes, timestamps, and control characters are
+/// stripped before credential redaction so no sensitive value can be reconstructed afterwards.
+pub(super) fn diagnostic_excerpt(log: &str) -> Option<String> {
+    let cleaned = strip_ansi(log)
+        .lines()
+        .map(clean_excerpt_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let redacted = orbit_redact::redact_credentials(&cleaned);
+    let mut lines: Vec<&str> = redacted
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(MAX_EXCERPT_LINES)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    let joined = lines.join("\n");
+    if joined.len() <= MAX_EXCERPT_BYTES {
+        return Some(joined);
+    }
+    let start = joined.ceil_char_boundary(joined.len() - MAX_EXCERPT_BYTES);
+    let tail = &joined[start..];
+    (!tail.trim().is_empty()).then(|| tail.to_owned())
+}
+
+/// Drops ANSI CSI and OSC escape sequences before control-character filtering and redaction.
+fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        out.push_str(&input[copied..i]);
+        i += 1;
+        if i >= bytes.len() {
+            copied = i;
+            break;
+        }
+        match bytes[i] {
+            b'[' => {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b']' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        copied = i;
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+fn clean_excerpt_line(line: &str) -> String {
+    let line = match line.split_once(' ') {
+        Some((time, rest)) if chrono::DateTime::parse_from_rfc3339(time).is_ok() => rest,
+        _ => line,
+    };
+    line.chars()
+        .filter(|&c| !c.is_control() || c == '\t')
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 fn signature(workflow: i64, job: &Job, suite: String, identity: String) -> FailureSignature {
