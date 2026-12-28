@@ -1,15 +1,16 @@
-//! Records local idle sleeps and wakes a node reports on `<prefix>.agent.<node>.power`. The Hub
+//! Records local idle sleeps and wakes a node reports on `<prefix>.agent.<node>.power`, or over the message bus. The Hub
 //! follows with its record and also reconciles from the node-state watch if a notice was lost.
 //!
 //! Only the Instance's own node may report it. A notice is safe to repeat and records a wake after Conn revocation.
 
 use orbit_proto::{
     DefaultIdleSleepRequest, DefaultSleepPolicy, IdleSleepReply, IdleSleepRequest, PowerNotice,
-    PowerNoticeReply, subject,
+    PowerNoticeReply, ask, subject,
 };
 
 use crate::{
     AppState,
+    asks::Failure,
     node_requests::{NodeRequest, NodeRequests},
     operations::{conn, power},
 };
@@ -44,23 +45,36 @@ async fn receive(
     requests.serve(32, |request| handle(state, request)).await;
 }
 
+/// The answer to a question or a notice.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Answer {
+    Idle(IdleSleepReply),
+    Notice(PowerNoticeReply),
+}
+
 async fn handle(state: &AppState, request: NodeRequest) -> anyhow::Result<()> {
-    if let Ok(query) = serde_json::from_slice::<IdleSleepRequest>(&request.payload) {
-        request
-            .reply
-            .json(&idle_eligibility(&request.node, query).await)
-            .await
-    } else if let Ok(query) = serde_json::from_slice::<DefaultIdleSleepRequest>(&request.payload) {
-        request
-            .reply
-            .json(&default_idle_eligibility(&request.node, query).await)
-            .await
+    let answer = decide(state, &request.node, &request.payload).await;
+    request.reply.json(&answer).await
+}
+
+async fn decide(state: &AppState, node: &str, payload: &[u8]) -> Answer {
+    if let Ok(query) = serde_json::from_slice::<IdleSleepRequest>(payload) {
+        Answer::Idle(idle_eligibility(node, query).await)
+    } else if let Ok(query) = serde_json::from_slice::<DefaultIdleSleepRequest>(payload) {
+        Answer::Idle(default_idle_eligibility(node, query).await)
     } else {
-        request
-            .reply
-            .json(&answer(state, &request.node, &request.payload).await)
-            .await
+        Answer::Notice(answer(state, node, payload).await)
     }
+}
+
+/// Answers the nodes over the message bus from now on. As over NATS, only after Operation recovery.
+pub fn answer_nodes(state: &AppState) {
+    let app = state.clone();
+    state.asks.on(ask::POWER, move |node: String, payload| {
+        let state = app.clone();
+        async move { Ok::<_, Failure>(decide(&state, &node, &payload).await) }
+    });
 }
 
 pub async fn idle_eligibility(node: &str, request: IdleSleepRequest) -> IdleSleepReply {
@@ -229,6 +243,44 @@ mod tests {
             observed_at: Utc::now(),
         })
         .unwrap()
+    }
+
+    /// A node gets the same bytes over the bus as over NATS, whatever it sends.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_bus_answers_what_nats_answers(app: Application) {
+        let state = state(&app).await;
+        answer_nodes(&state);
+        let id = crate::testing::instance("shop").await;
+        crate::db::set_nats_key("n1", "key").await.unwrap();
+        for (payload, expected) in [
+            (notice(id), r#"{"ok":true}"#),
+            (b"synthetic-secret".to_vec(), r#"{"ok":false}"#),
+            (
+                serde_json::to_vec(&IdleSleepRequest {
+                    idle_instance_id: id.unsigned_abs(),
+                })
+                .unwrap(),
+                "",
+            ),
+            (
+                serde_json::to_vec(&DefaultIdleSleepRequest {
+                    idle_default_instance_id: id.unsigned_abs(),
+                })
+                .unwrap(),
+                "",
+            ),
+        ] {
+            let over_nats = serde_json::to_vec(&decide(&state, "n1", &payload).await).unwrap();
+            let over_bus = state
+                .asks
+                .test_ask(ask::POWER, "n1", payload)
+                .await
+                .unwrap();
+            assert_eq!(over_bus, over_nats);
+            assert!(expected.is_empty() || over_bus == expected, "{over_bus:?}");
+        }
+        let stranger = state.asks.test_ask(ask::POWER, "n2", notice(id)).await;
+        assert_eq!(stranger.unwrap_err().code, crate::asks::UNKNOWN_NODE);
     }
 
     #[laravel::test(app = crate::testing::testing)]

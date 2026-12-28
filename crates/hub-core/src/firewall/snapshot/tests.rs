@@ -178,6 +178,47 @@ async fn revision_rises_only_when_content_changes(app: Application) {
     assert_eq!(firewall.applied(), numbered("n1").await.wanted);
 }
 
+/// The orders of a node on the message bus go over NATS still. So its next NATS connection is another try, while its session on
+/// the bus stays what it was.
+#[laravel::test(app = app)]
+async fn a_stale_node_on_the_bus_gets_one_send_for_each_nats_connection(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    node(state, "n1", Node::default()).await;
+    db::set_nats_key("n1", "key").await.unwrap();
+    db::record_seal_key("n1", &agent.seal_key("n1"))
+        .await
+        .unwrap();
+    deliver(state, "n1").await.unwrap();
+    held(state, "n1", "deny", "25").await;
+    let current = agent.firewall("n1", |f| f.held.clone());
+    presence::test_bus(state, "n1", Some(1)).await;
+    let on_bus = state.presence.connection("n1");
+    assert_eq!(
+        state.presence.transport("n1"),
+        Some(presence::Transport::Bus)
+    );
+    agent.firewall("n1", |f| {
+        f.fails = Some("firewall.apply_failed");
+        f.held.as_mut().unwrap().revision = 1;
+        f.held.as_mut().unwrap().rules.clear();
+    });
+    let sent = orders(state);
+    for (cid, tries) in [(2, 1), (3, 2), (4, 3)] {
+        let conn = presence::ConnId::new("test", cid);
+        presence::test_connect(state, "n1", conn, Utc::now()).await;
+        if cid == 4 {
+            agent.firewall("n1", |f| f.fails = None);
+        }
+        for _ in 0..3 {
+            reports(state, "n1").await;
+            assert_eq!(orders(state), sent + tries, "once per NATS connection");
+        }
+        assert_eq!(state.presence.connection("n1"), on_bus);
+    }
+    assert_eq!(agent.firewall("n1", |f| f.held.clone()), current);
+}
+
 #[laravel::test(app = app)]
 async fn a_stale_report_triggers_one_send(app: Application) {
     let state = &*crate::testing::state(&app).await;

@@ -21,6 +21,7 @@ pub const TEST_FIXTURES: bool = cfg!(feature = "test-fixtures");
 
 pub mod api;
 pub mod app;
+pub mod asks;
 pub mod development_mail;
 pub mod egress;
 pub mod extensions;

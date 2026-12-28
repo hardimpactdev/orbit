@@ -1,4 +1,8 @@
 //! The Hub owns the Conn relay inventory. Extensions opt in by Instance ID.
+//!
+//! A node reports what happens in its chats as observations, over JetStream or the message bus. Either way the extensions of
+//! the Hub get them, one at a time for each node and Instance. One that they took does not reach them again, whichever way and
+//! however late it comes ([`Chats`]).
 
 pub mod catalog;
 
@@ -9,10 +13,11 @@ use std::{
 };
 
 use async_nats::jetstream::Message;
+use data_encoding::HEXLOWER;
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
-    conn,
+    ask, conn,
     jetstream::{self, Acknowledge, ConsumerPullStream, PullFailure, Verdict, with_progress_ack},
     rpc::{
         self, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
@@ -20,7 +25,9 @@ use orbit_proto::{
     },
     stream,
 };
+use sha2::{Digest as _, Sha256};
 
+use crate::asks::{self, Failure};
 use crate::node_requests::NodeRequests;
 use crate::{AppState, api, db, extensions};
 
@@ -54,6 +61,170 @@ pub async fn serve(mut requests: NodeRequests) {
             request.reply.json(&inventory).await
         })
         .await;
+}
+
+/// Answers the nodes over the message bus from now on which Instances' chats they follow.
+pub fn answer_inventory(state: &AppState) {
+    state.asks.on(ask::CONN_INVENTORY, async |node: String, _| {
+        Ok::<_, Failure>(inventory(&node).await?)
+    });
+}
+
+/// Takes the nodes' observations over the message bus from now on. As over NATS, only once the extensions reconciled their
+/// interrupted Operations.
+///
+/// The answer comes after every extension took the observation, or refused it [`HOOK_DELIVERIES`] times. Until then the node
+/// tells it again. A node that waits no longer stops nothing: the observation goes on to the extensions, and its repeat finds
+/// what became of it.
+pub fn answer_chats(state: &AppState) {
+    let app = state.clone();
+    state.asks.on(ask::CHAT, move |node: String, payload| {
+        let state = app.clone();
+        async move {
+            let observation: conn::Observation = asks::read(&payload)?;
+            let chats = std::sync::Arc::clone(&state.chats);
+            let taken = chats.to_the_end(node, observation, |node, observation| async move {
+                deliver(&node, &observation).await
+            });
+            if taken.await? {
+                Ok(())
+            } else {
+                Err(Failure::Failed(
+                    "an extension refused the observation".into(),
+                ))
+            }
+        }
+    });
+}
+
+/// Which event of a node's Instance an observation tells. Not how it tells it: an agent that starts anew tells what it finds
+/// again, at another time and as part of its first look, and that is the same event.
+fn identity(observation: &conn::Observation) -> anyhow::Result<String> {
+    let conn::Observation {
+        instance_id: _,
+        event_id,
+        thread_id,
+        project_id: _,
+        delegated,
+        occurred_at: _,
+        initial: _,
+        event,
+    } = observation;
+    let told = serde_json::to_vec(&(thread_id, delegated, event_id, event))?;
+    Ok(HEXLOWER.encode(&Sha256::digest(told)))
+}
+
+/// How many refused observations the Hub counts at once.
+const REFUSED: usize = 1024;
+
+/// The observations the extensions had, whichever way they came. An acknowledgement or an answer can get lost, the Hub can
+/// restart before JetStream has it, an agent can start anew, and a node can be on both transports. What the extensions took is
+/// in the records for as long as the Instance exists ([`db::conn::observation_taken`]), and is not given to them again.
+#[derive(Default)]
+pub struct Chats {
+    /// How often each observation was refused that came over the bus: node, Instance and [`identity`].
+    refused: std::sync::Mutex<VecDeque<(LaneKey, String, i64)>>,
+    /// One observation of a [`LaneKey`] at a time.
+    lanes: std::sync::Mutex<HashMap<LaneKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl Chats {
+    async fn lane(&self, key: LaneKey) -> tokio::sync::OwnedMutexGuard<()> {
+        let lane = {
+            let mut lanes = self.lanes.lock().expect("conn lanes lock poisoned");
+            lanes.retain(|_, lane| lane.strong_count() > 0);
+            let known = lanes.get(&key).and_then(std::sync::Weak::upgrade);
+            known.unwrap_or_else(|| {
+                let lane = std::sync::Arc::default();
+                lanes.insert(key, std::sync::Arc::downgrade(&lane));
+                lane
+            })
+        };
+        lane.lock_owned().await
+    }
+
+    /// Has `deliver` give the observation to the extensions, unless they took it before. Answers whether they did, then or
+    /// now. One they did not take can come again.
+    async fn once(
+        &self,
+        node: &str,
+        observation: &conn::Observation,
+        deliver: impl Future<Output = anyhow::Result<bool>>,
+    ) -> anyhow::Result<bool> {
+        let failed = |error: laravel::Error| anyhow::anyhow!("{error}");
+        let (instance, event) = (observation.instance_id, identity(observation)?);
+        let _lane = self.lane((node.to_owned(), instance)).await;
+        let taken = db::conn::observation_taken(node, instance, &event).await;
+        if taken.map_err(failed)? {
+            return Ok(true);
+        }
+        let taken = deliver.await?;
+        if taken && let Err(error) = db::conn::take_observation(node, instance, &event).await {
+            // They have it all the same, so it is no reason to have it sent again.
+            tracing::warn!(%error, instance, event = %observation.event_id, "cannot note a Conn observation as taken");
+        }
+        Ok(taken)
+    }
+
+    /// [`Self::once`] for one that comes over the bus, where nothing else counts how often it was refused. One that was
+    /// refused too often is dropped there, as JetStream's are ([`settle`]).
+    async fn over_bus(
+        &self,
+        node: &str,
+        observation: &conn::Observation,
+        deliver: impl Future<Output = anyhow::Result<bool>>,
+    ) -> anyhow::Result<bool> {
+        let lane = (node.to_owned(), observation.instance_id);
+        let event = identity(observation)?;
+        if self.refusals(&lane, &event) >= HOOK_DELIVERIES {
+            return Ok(true);
+        }
+        let taken = self.once(node, observation, deliver).await;
+        let taken = taken.unwrap_or_else(|error| {
+            let (instance, event) = (observation.instance_id, &observation.event_id);
+            tracing::warn!(%error, instance, %event, "Conn observation delivery failed");
+            false
+        });
+        let refusals = self.count(lane, event, taken);
+        Ok(settle(taken, refusals) == Settle::Acknowledge)
+    }
+
+    /// [`Self::over_bus`], also when the caller gives up: the bus drops the future of a call that the node cancels.
+    async fn to_the_end<D, F>(
+        self: std::sync::Arc<Self>,
+        node: String,
+        observation: conn::Observation,
+        deliver: D,
+    ) -> anyhow::Result<bool>
+    where
+        D: FnOnce(String, conn::Observation) -> F,
+        F: Future<Output = anyhow::Result<bool>> + Send + 'static,
+    {
+        let deliver = deliver(node.clone(), observation.clone());
+        let told = async move { self.over_bus(&node, &observation, deliver).await };
+        laravel::task::spawn(told).await?
+    }
+
+    fn refusals(&self, lane: &LaneKey, event: &str) -> i64 {
+        let refused = self.refused.lock().expect("conn refusals lock poisoned");
+        let known = refused.iter().find(|one| one.0 == *lane && one.1 == event);
+        known.map_or(0, |(_, _, refusals)| *refusals)
+    }
+
+    /// Counts another refusal, unless it was `taken`. Answers how many there are by now.
+    fn count(&self, lane: LaneKey, event: String, taken: bool) -> i64 {
+        let refusals = self.refusals(&lane, &event) + 1;
+        let mut refused = self.refused.lock().expect("conn refusals lock poisoned");
+        refused.retain(|one| one.0 != lane || one.1 != event);
+        if taken {
+            return 0;
+        }
+        if refused.len() == REFUSED {
+            refused.pop_front();
+        }
+        refused.push_back((lane, event, refusals));
+        refusals
+    }
 }
 
 async fn inventory(node: &str) -> db::Result<conn::Inventory> {
@@ -473,7 +644,7 @@ async fn open_observations(
 ///
 /// Returns why the consumer could not open or ended.
 pub async fn observations(state: &AppState) -> anyhow::Result<()> {
-    serve_observations(start_observations(state).await?).await
+    serve_observations(state.clone(), start_observations(state).await?).await
 }
 
 /// Relays the observations [`start_observations`] opened until the pull stream ends fatally.
@@ -483,9 +654,16 @@ pub async fn observations(state: &AppState) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// Always returns why the pull stream ended.
-pub async fn serve_observations(observations: ObservationMessages) -> anyhow::Result<()> {
-    relay_observations(observations, |node, observation| async move {
-        deliver(&node, &observation).await
+pub async fn serve_observations(
+    state: AppState,
+    observations: ObservationMessages,
+) -> anyhow::Result<()> {
+    relay_observations(observations, |node, observation| {
+        let chats = std::sync::Arc::clone(&state.chats);
+        async move {
+            let deliver = deliver(&node, &observation);
+            chats.once(&node, &observation, deliver).await
+        }
     })
     .await
 }
@@ -1266,6 +1444,258 @@ mod tests {
         assert_eq!(settle(false, HOOK_DELIVERIES - 1), Settle::Redeliver);
         assert_eq!(settle(false, HOOK_DELIVERIES), Settle::Acknowledge);
         assert_eq!(settle(true, 1), Settle::Acknowledge);
+    }
+
+    /// Extensions that `answer`, and how often they were asked.
+    async fn extension(calls: &AtomicUsize, answer: anyhow::Result<bool>) -> anyhow::Result<bool> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        answer
+    }
+
+    /// Two Instances on `n1`, by their IDs.
+    async fn instances() -> [u64; 2] {
+        let first = crate::testing::instance("first").await.unsigned_abs();
+        let second = crate::testing::instance("second").await.unsigned_abs();
+        [first, second]
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_observation_that_was_taken_reaches_no_extension_again() {
+        let [id, other] = instances().await;
+        let chats = std::cell::RefCell::new(Arc::new(Chats::default()));
+        let calls = AtomicUsize::new(0);
+        let told = || calls.swap(0, Ordering::SeqCst);
+        let tell = async |node: &str, observation: &conn::Observation, bus: bool| {
+            let chats = Arc::clone(&chats.borrow());
+            let deliver = extension(&calls, Ok(true));
+            let taken = if bus {
+                chats.over_bus(node, observation, deliver).await
+            } else {
+                chats.once(node, observation, deliver).await
+            };
+            assert!(taken.unwrap(), "it is acknowledged either way");
+        };
+        let orders = [
+            ("nats, bus, nats", [false, true, false]),
+            ("bus, nats, bus", [true, false, true]),
+            ("nats", [false; 3]),
+            ("bus", [true; 3]),
+        ];
+        for (event, ways) in orders {
+            let one = observation(id, event);
+            for bus in ways {
+                tell("n1", &one, bus).await;
+            }
+            assert_eq!(told(), 1, "{event}");
+        }
+        // Another node, Instance or event is another one.
+        let one = observation(id, "nats");
+        tell("n2", &one, false).await;
+        tell("n1", &observation(other, "nats"), true).await;
+        let resolved = conn::Observation {
+            event: conn::Event::Cleared {
+                request_id: "r1".into(),
+            },
+            ..one.clone()
+        };
+        tell("n1", &resolved, false).await;
+        assert_eq!(told(), 3);
+
+        // Many others later, and to a Hub that restarted. The agent started anew too, and tells what it finds.
+        for n in 0..1100 {
+            tell("n1", &observation(id, &n.to_string()), n % 2 == 0).await;
+        }
+        assert_eq!(told(), 1100);
+        *chats.borrow_mut() = Arc::default();
+        for (event, _) in orders {
+            for bus in [false, true] {
+                let again = conn::Observation {
+                    initial: true,
+                    occurred_at: chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+                    ..observation(id, event)
+                };
+                tell("n1", &again, bus).await;
+            }
+        }
+        assert_eq!(told(), 0);
+
+        // Over both at the same moment.
+        let moment = observation(id, "moment");
+        tokio::join!(tell("n1", &moment, false), tell("n1", &moment, true));
+        assert_eq!(told(), 1);
+
+        // What is known of an Instance goes with it.
+        let known = async || {
+            let count =
+                db::sql("SELECT count(*) FROM conn_observations_taken WHERE instance_id = ?1");
+            let count = count.unwrap().bind(other.cast_signed()).scalar::<i64>();
+            count.await.unwrap().unwrap()
+        };
+        assert_eq!(known().await, 1);
+        db::instances::delete(other.cast_signed()).await.unwrap();
+        assert_eq!(known().await, 0);
+    }
+
+    /// A thread that nobody touched for long is told again when its agent starts anew, whatever else the Instance did since.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_old_observation_stays_known_as_long_as_its_instance() {
+        let [id, _] = instances().await;
+        let chats = Chats::default();
+        let calls = AtomicUsize::new(0);
+        let on = |thread: &str| conn::Observation {
+            thread_id: thread.into(),
+            ..observation(id, &format!("{thread}:turn_finished:r1"))
+        };
+        let [old, new] = ["thread-a", "thread-b"].map(on);
+        let taken = chats.once("n1", &old, extension(&calls, Ok(true)));
+        assert!(taken.await.unwrap());
+        let aged = db::sql("UPDATE conn_observations_taken SET taken_at = ?1").unwrap();
+        let long_ago = chrono::Utc::now() - chrono::TimeDelta::days(400);
+        let aged = aged.bind(db::ts(long_ago)).update().await.unwrap();
+        assert_eq!(aged, 1);
+        let taken = chats.once("n1", &new, extension(&calls, Ok(true)));
+        assert!(taken.await.unwrap());
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        let again = conn::Observation {
+            initial: true,
+            occurred_at: chrono::Utc::now(),
+            ..old
+        };
+        let over_nats = chats.once("n1", &again, extension(&calls, Ok(true)));
+        assert!(over_nats.await.unwrap());
+        let over_bus = chats.over_bus("n1", &again, extension(&calls, Ok(true)));
+        assert!(over_bus.await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The acknowledgement of an observation gets lost, so JetStream delivers it again, also to the next run of the Hub. The
+    /// agent did not hear that it was stored either, and publishes it once more, which is another message.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_lost_acknowledgement_does_not_repeat_an_observation() {
+        let [id, _] = instances().await;
+        let payload = serde_json::to_vec(&observation(id, "a")).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut acks = Vec::new();
+        for hub in [
+            &[(1, 1), (1, 2), (1, 3), (2, 1)][..],
+            &[(1, 4), (2, 2), (3, 1)],
+        ] {
+            let (send, receive) = futures::channel::mpsc::unbounded::<Result<Fake, String>>();
+            let chats = Arc::new(Chats::default());
+            let seen = Arc::clone(&calls);
+            let relay = laravel::task::spawn(super::relay_with(
+                receive,
+                HELD_TIMEOUT,
+                |err: &String| jetstream::classify_status_text(err),
+                move |node, observation| {
+                    let (chats, calls) = (Arc::clone(&chats), Arc::clone(&seen));
+                    async move {
+                        // The first time an extension is not there.
+                        let taken = calls.load(Ordering::SeqCst) > 0;
+                        let deliver = extension(&calls, Ok(taken));
+                        chats.once(&node, &observation, deliver).await
+                    }
+                },
+            ));
+            for (sequence, deliveries) in hub {
+                let (message, recorder) = delivery(*sequence, *deliveries, payload.clone());
+                send.unbounded_send(Ok(message)).unwrap();
+                until("it is settled", || !recorder.sent().is_empty()).await;
+                acks.extend(recorder.sent());
+            }
+            drop(send);
+            relay.await.unwrap().unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "refused once, taken once");
+        let refused = Sent::Nak(Some(REDELIVER_AFTER));
+        assert_eq!((acks.len(), &acks[0]), (7, &refused));
+        assert!(!acks[1..].contains(&refused), "{acks:?}");
+    }
+
+    /// As with JetStream, a node tells a refused one again, and the last refusal drops it.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_observation_that_is_refused_over_the_bus_is_dropped_in_the_end() {
+        let [id, _] = instances().await;
+        let chats = Chats::default();
+        let [refused, taken] = ["a", "b"].map(|event| observation(id, event));
+        let calls = AtomicUsize::new(0);
+        for attempt in 1..=HOOK_DELIVERIES {
+            let answer = if attempt == 1 {
+                Err(anyhow::anyhow!("the database is locked"))
+            } else {
+                Ok(false)
+            };
+            let over = chats
+                .over_bus("n1", &refused, extension(&calls, answer))
+                .await;
+            assert_eq!(over.unwrap(), attempt == HOOK_DELIVERIES, "{attempt}");
+        }
+        let over = chats.over_bus("n1", &refused, extension(&calls, Ok(true)));
+        assert!(over.await.unwrap());
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 5, "it is over");
+        // Nobody took it, so what JetStream has of it is still worth a try.
+        let over = chats.once("n1", &refused, extension(&calls, Ok(true)));
+        assert!(over.await.unwrap());
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
+        for (answer, over) in [(false, false), (true, true), (true, true)] {
+            let got = chats.over_bus("n1", &taken, extension(&calls, Ok(answer)));
+            assert_eq!(got.await.unwrap(), over);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// The node waits no longer for its answer while the extensions are at an observation. They finish, and the node's repeat
+    /// finds that they took it.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_call_that_is_cancelled_does_not_lose_what_became_of_it() {
+        let [id, _] = instances().await;
+        let chats = Arc::new(Chats::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let one = observation(id, "a");
+        let seen = Arc::clone(&calls);
+        let call = Arc::clone(&chats).to_the_end("n1".into(), one.clone(), |_, _| async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            finished.await?;
+            Ok(true)
+        });
+        let cancelled = tokio::time::timeout(Duration::from_millis(100), call).await;
+        assert!(cancelled.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let again = chats.over_bus("n1", &one, extension(&calls, Ok(true)));
+        let (taken, ()) = tokio::join!(again, async { finish.send(()).unwrap() });
+        assert!(taken.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_bus_takes_an_observation_only_from_the_node_it_comes_from(
+        app: laravel::Application,
+    ) {
+        use crate::asks::{INVALID, UNKNOWN_NODE};
+        let state = (*crate::testing::state(&app).await).clone();
+        answer_chats(&state);
+        answer_inventory(&state);
+        let id = crate::testing::instance("shop").await.unsigned_abs();
+        db::set_nats_key("n1", "key").await.unwrap();
+        let ask = async |what: &str, node: &str, payload: Vec<u8>| {
+            let answer = state.asks.test_ask(what, node, payload).await;
+            answer.map_err(|refusal| {
+                assert!(!refusal.message.contains("synthetic-secret"), "{refusal}");
+                refusal.code
+            })
+        };
+        let chat = serde_json::to_vec(&observation(id, "a")).unwrap();
+        assert_eq!(ask(ask::CHAT, "n1", chat.clone()).await.unwrap(), "null");
+        let stranger = ask(ask::CHAT, "stranger", chat).await;
+        assert_eq!(stranger.unwrap_err(), UNKNOWN_NODE);
+        let malformed = ask(ask::CHAT, "n1", b"synthetic-secret".to_vec()).await;
+        assert_eq!(malformed.unwrap_err(), INVALID);
+        let follows = ask(ask::CONN_INVENTORY, "n1", Vec::new()).await.unwrap();
+        assert_eq!(follows, r#"{"instances":[]}"#);
     }
 
     async fn eventually(reached: impl AsyncFn() -> bool) {

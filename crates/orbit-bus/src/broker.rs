@@ -157,15 +157,6 @@ pub(crate) struct Serving {
     _running: TaskTrackerToken,
 }
 
-/// A node that counts as online.
-#[derive(Debug)]
-struct Node {
-    connections: Vec<Id>,
-    newest: Id,
-    /// When the last connection ended; none while there is one.
-    left: Option<Instant>,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct NewestHub {
     connection: Id,
@@ -180,7 +171,9 @@ struct State {
     lasting: HashMap<u64, Lasting>,
     services: BTreeMap<u64, Service>,
     watches: HashMap<u64, Arc<Watch>>,
-    nodes: BTreeMap<String, Node>,
+    /// The connections of each node that has one, the newest last. Whoever watches the nodes takes the newest for the way to
+    /// the node, so a connection that ended is never among them.
+    nodes: BTreeMap<String, Vec<Id>>,
     /// The Hub that came last, also when it is gone. Only this connection acts for the Hub.
     newest_hub: Option<NewestHub>,
     /// The sessions of the Hubs before it, 16 bytes for each start of a Hub. None of them comes in again.
@@ -403,13 +396,8 @@ impl Broker {
         state.sessions.insert(session.id, Arc::clone(session));
         match &session.principal {
             Principal::Node(name) => {
-                let node = state.nodes.entry(name.clone()).or_insert(Node {
-                    connections: Vec::new(),
-                    newest: session.id,
-                    left: None,
-                });
-                node.connections.push(session.id);
-                (node.newest, node.left) = (session.id, None);
+                let connections = state.nodes.entry(name.clone()).or_default();
+                connections.push(session.id);
                 state.mark_node(name);
             }
             Principal::Hub => {
@@ -463,11 +451,10 @@ impl Broker {
             .retain(|_, service| service.session.id != session.id);
         match &session.principal {
             Principal::Node(name) => {
-                if let Some(node) = state.nodes.get_mut(name) {
-                    node.connections.retain(|id| *id != session.id);
-                    match node.connections.last() {
-                        Some(newest) => node.newest = *newest,
-                        None => node.left = Some(Instant::now()),
+                if let Some(connections) = state.nodes.get_mut(name) {
+                    connections.retain(|id| *id != session.id);
+                    if connections.is_empty() {
+                        state.nodes.remove(name);
                     }
                     state.mark_node(name);
                 }
@@ -481,30 +468,10 @@ impl Broker {
         tracing::info!(principal = %session.principal, connection = %session.id, %reason, "a connection ended");
     }
 
-    /// Ends a connection that is over. A node counts as offline when it does not come back within the grace time.
-    pub(crate) fn leave(self: &Arc<Self>, session: &Session, reason: &Refusal) {
-        let mut state = self.state();
-        self.end(&mut state, session, reason);
-        let Principal::Node(name) = &session.principal else {
-            return;
-        };
-        let Some(left) = state.nodes.get(name).and_then(|node| node.left) else {
-            return;
-        };
-        drop(state);
-        let (broker, name) = (Arc::clone(self), name.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep_until(left + broker.limits.node_grace).await;
-            let mut state = broker.state();
-            if state
-                .nodes
-                .get(&name)
-                .is_some_and(|node| node.left == Some(left))
-            {
-                state.nodes.remove(&name);
-                state.mark_node(&name);
-            }
-        });
+    /// Ends a connection that is over. A node is offline once it has no other one: how long to wait for it is up to whoever
+    /// watches.
+    pub(crate) fn leave(&self, session: &Session, reason: &Refusal) {
+        self.end(&mut self.state(), session, reason);
     }
 
     /// Ends every connection, because the server stops.
@@ -709,7 +676,11 @@ impl Broker {
     pub(crate) fn node(&self, name: &str) -> Frame<Answer> {
         Answer::Presence {
             node: name.to_owned(),
-            connection_id: self.state().nodes.get(name).map(|node| node.newest),
+            connection_id: self
+                .state()
+                .nodes
+                .get(name)
+                .and_then(|own| own.last().copied()),
         }
         .into()
     }
@@ -790,21 +761,6 @@ impl Broker {
             session.revoked.store(true, Ordering::Release);
             self.end(state, session, &reason);
             add(&self.counters.revoked_connections);
-        }
-        // A revoked node is not coming back: no grace time.
-        let gone: Vec<_> = state
-            .nodes
-            .keys()
-            .filter(|name| {
-                let node = Principal::Node((*name).clone());
-                let held = state.directory.as_ref();
-                held.is_none_or(|held| !held.content.principals.contains_key(&node))
-            })
-            .cloned()
-            .collect();
-        for name in gone {
-            state.nodes.remove(&name);
-            state.mark_node(&name);
         }
         let forbidden = state
             .lasting

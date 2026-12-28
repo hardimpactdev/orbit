@@ -54,7 +54,8 @@ pub const REVISION_MISMATCH: &str = "firewall.revision_mismatch";
 pub const UNSUPPORTED: &str = "firewall.snapshot_unsupported";
 
 /// The last delivery the Hub tried per node: over which connection of its agent, and which revision. The catch-up tries
-/// each pair once.
+/// each pair once. Orders go over NATS, also to a node that is on the message bus, so its connection there is the one that
+/// counts: each new one is another try.
 #[derive(Clone)]
 pub struct Attempts {
     tried: Arc<Mutex<HashMap<String, Attempt>>>,
@@ -76,11 +77,11 @@ impl Default for Attempts {
 impl Attempts {
     fn made(&self, state: &AppState, node: &str, revision: u64) -> bool {
         self.tried.lock().expect("firewall attempts").get(node)
-            == Some(&(state.presence.connection(node), revision))
+            == Some(&(state.presence.nats_connection(node), revision))
     }
 
     fn mark(&self, state: &AppState, node: &str, revision: u64) {
-        let attempt = (state.presence.connection(node), revision);
+        let attempt = (state.presence.nats_connection(node), revision);
         self.tried
             .lock()
             .expect("firewall attempts")

@@ -13,6 +13,7 @@
 use async_nats::HeaderMap;
 use async_nats::jetstream::object_store::{ObjectInfo, ObjectOptions};
 use base64::Engine as _;
+use bytes::Bytes;
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -96,6 +97,56 @@ pub const END: &str = "end";
 pub const MISSING: &str = "missing";
 /// The Hub could not read the object.
 pub const FAILED: &str = "failed";
+
+/// The answer to a [`ReadRequest`] over the message bus: one chunk and its stream sequence, or none past the last chunk. No
+/// broker stands between the two ends there, so a request's `batch`, `max_bytes` and `inbox` change nothing. A read that
+/// fails is refused with [`BUS_MISSING`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct BusChunk {
+    /// The `after` of the next request.
+    pub seq: u64,
+    pub bytes: Bytes,
+}
+
+/// The object is not in the node's in-bucket: the code of a refused read over the message bus.
+pub const BUS_MISSING: &str = "object.missing";
+
+impl std::fmt::Debug for BusChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BusChunk({}, {} bytes)", self.seq, self.bytes.len())
+    }
+}
+
+impl BusChunk {
+    /// The answer that carries `chunk`: eight bytes of sequence, then the chunk; nothing at the end.
+    #[must_use]
+    pub fn encode(chunk: Option<&Self>) -> Bytes {
+        let Some(chunk) = chunk else {
+            return Bytes::new();
+        };
+        let mut answer = Vec::with_capacity(8 + chunk.bytes.len());
+        answer.extend_from_slice(&chunk.seq.to_be_bytes());
+        answer.extend_from_slice(&chunk.bytes);
+        answer.into()
+    }
+
+    /// Reads an answer. None at the object's end.
+    ///
+    /// # Errors
+    /// The answer is no such thing.
+    pub fn decode(answer: &Bytes) -> Result<Option<Self>, &'static str> {
+        if answer.is_empty() {
+            return Ok(None);
+        }
+        let (seq, _) = answer
+            .split_first_chunk::<8>()
+            .ok_or("a chunk without its sequence")?;
+        Ok(Some(Self {
+            seq: u64::from_be_bytes(*seq),
+            bytes: answer.slice(8..),
+        }))
+    }
+}
 
 /// The chunk size of the objects a node writes.
 pub const CHUNK: usize = 128 * 1024;
@@ -445,6 +496,20 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chunk_over_the_bus_carries_its_sequence_and_the_end_is_empty() {
+        for bytes in [&b"\0dump\xff"[..], b""] {
+            let chunk = BusChunk {
+                seq: u64::MAX - 7,
+                bytes: Bytes::from_static(bytes),
+            };
+            let read = BusChunk::decode(&BusChunk::encode(Some(&chunk)));
+            assert_eq!(read, Ok(Some(chunk)));
+        }
+        assert_eq!(BusChunk::decode(&BusChunk::encode(None)), Ok(None));
+        assert!(BusChunk::decode(&Bytes::from_static(b"short")).is_err());
+    }
 
     #[test]
     fn buckets_and_subjects() {

@@ -20,6 +20,7 @@ pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
 pub mod apt_repository;
+pub mod ask;
 pub mod bulk;
 pub mod bus_role;
 pub mod cluster;

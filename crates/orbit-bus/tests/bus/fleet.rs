@@ -227,7 +227,6 @@ pub fn tuning() -> Tuning {
 /// Short times, so that no test waits for long.
 pub fn limits() -> Limits {
     Limits {
-        node_grace: Duration::from_millis(400),
         conn_offline_grace: Duration::from_millis(400),
         quota: Quota::CLIENT,
         tuning: tuning(),

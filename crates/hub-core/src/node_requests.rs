@@ -1,4 +1,4 @@
-//! Core NATS requests from nodes. The subscription pattern identifies the caller and
+//! Core NATS requests from nodes. What they ask here they can ask over the message bus too ([`crate::asks`]). The subscription pattern identifies the caller and
 //! the only reply capability given to the handler is bound to that caller's inbox, or to
 //! the service reply `nats-server` made for a caller in another account.
 
@@ -8,7 +8,7 @@ use async_nats::{Client, HeaderMap, Message, Subject, Subscriber};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
 use orbit_proto::firewall::confirm;
-use orbit_proto::{instance_inventory, subject};
+use orbit_proto::{ask, instance_inventory, subject};
 
 /// A request admitted on the authenticated node\'s subject.
 pub struct NodeRequest {
@@ -89,13 +89,23 @@ pub struct NodeRequests<S = Subscriber> {
 }
 
 impl NodeRequests {
+    /// Subscribes to `pattern`, `<prefix>.agent.*.<endpoint>`.
+    ///
+    /// # Errors
+    /// The pattern is another one, NATS refused it, or nothing answers the endpoint's requests over the message bus
+    /// ([`ask::NODE_ENDPOINTS`]): a node must find there what it finds here.
     pub async fn subscribe(client: &Client, pattern: String) -> anyhow::Result<Self> {
+        let endpoint = pattern
+            .split_once(".agent.*.")
+            .filter(|(prefix, _)| orbit_proto::is_subject_token(prefix))
+            .map(|(_, endpoint)| endpoint)
+            .filter(|endpoint| orbit_proto::is_subject_token(endpoint));
+        let Some(endpoint) = endpoint else {
+            anyhow::bail!("expected a <prefix>.agent.*.<endpoint> subscription");
+        };
         anyhow::ensure!(
-            pattern
-                .split_once(".agent.*.")
-                .is_some_and(|(prefix, endpoint)| orbit_proto::is_subject_token(prefix)
-                    && orbit_proto::is_subject_token(endpoint)),
-            "expected a <prefix>.agent.*.<endpoint> subscription"
+            ask::for_endpoint(endpoint).is_some(),
+            "nothing on the message bus stands for the node endpoint {endpoint}"
         );
         let messages = client.subscribe(pattern.clone()).await?;
         Ok(Self {
@@ -197,10 +207,26 @@ pub async fn register_instance_inventory(
 async fn inventory_reply(request: &NodeRequest) -> anyhow::Result<instance_inventory::Reply> {
     let query: instance_inventory::Request = serde_json::from_slice(&request.payload)
         .map_err(|_| anyhow::anyhow!("malformed Instance inventory request"))?;
-    let ids = crate::db::instances::inventory_ids(&request.node)
+    complete_inventory(&request.node, query)
         .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    Ok(query.complete(&request.node, ids))
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+async fn complete_inventory(
+    node: &str,
+    query: instance_inventory::Request,
+) -> crate::db::Result<instance_inventory::Reply> {
+    let ids = crate::db::instances::inventory_ids(node).await?;
+    Ok(query.complete(node, ids))
+}
+
+/// Answers the full inventory over the message bus from now on.
+pub fn answer_instance_inventory(state: &crate::AppState) {
+    let answer = async |node: String, payload: Bytes| {
+        let query = crate::asks::read(&payload)?;
+        Ok::<_, crate::asks::Failure>(complete_inventory(&node, query).await?)
+    };
+    state.asks.on(ask::INSTANCES, answer);
 }
 
 /// Answers the nodes that ask whether their changed firewall still lets them reach the Hub.
@@ -225,16 +251,38 @@ pub async fn register_firewall_confirmation(
 async fn confirmation(request: &NodeRequest) -> anyhow::Result<confirm::Reply> {
     let asked: confirm::Request = serde_json::from_slice(&request.payload)
         .map_err(|_| anyhow::anyhow!("malformed firewall confirmation request"))?;
-    let issued = crate::db::firewall::issued(&request.node, asked.applied)
+    let confirmed = confirm_issued(&request.node, asked)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    anyhow::ensure!(
-        issued,
-        "node {} holds firewall revision {}, which this Hub never gave out to it",
-        request.node,
-        asked.applied.revision
-    );
-    Ok(asked.confirm(&request.node))
+    confirmed.ok_or_else(|| {
+        anyhow::anyhow!(
+            "node {} holds firewall revision {}, which this Hub never gave out to it",
+            request.node,
+            asked.applied.revision
+        )
+    })
+}
+
+/// The answer to `asked`; none when the Hub never gave that snapshot out to `node`.
+async fn confirm_issued(
+    node: &str,
+    asked: confirm::Request,
+) -> crate::db::Result<Option<confirm::Reply>> {
+    let issued = crate::db::firewall::issued(node, asked.applied).await?;
+    Ok(issued.then(|| asked.confirm(node)))
+}
+
+/// Confirms the nodes' firewalls over the message bus from now on.
+pub fn answer_firewall_confirmation(state: &crate::AppState) {
+    let answer = async |node: String, payload: Bytes| {
+        let asked: confirm::Request = crate::asks::read(&payload)?;
+        let confirmed = confirm_issued(&node, asked).await?;
+        confirmed.ok_or_else(|| {
+            let why = "the Hub never gave this firewall snapshot out to the node";
+            crate::asks::Failure::from(crate::asks::Refusal::new(crate::asks::DENIED, why))
+        })
+    };
+    state.asks.on(ask::FIREWALL_CONFIRM, answer);
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -375,6 +423,44 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
+    async fn instance_inventory_over_the_bus_is_the_nodes_own(app: laravel::Application) {
+        let state = crate::testing::state(&app).await;
+        answer_instance_inventory(&state);
+        crate::managed::answer_nodes(&state);
+        let own = crate::testing::instance("own").await.unsigned_abs();
+        crate::db::insert_node("other", "host2", &[], chrono::Utc::now())
+            .await
+            .unwrap();
+        for node in ["n1", "other"] {
+            crate::db::set_nats_key(node, node).await.unwrap();
+        }
+        let query = instance_inventory::Request::fresh();
+        let payload = serde_json::to_vec(&query).unwrap();
+        for (node, expected) in [("n1", vec![own]), ("other", vec![])] {
+            let asked = state.asks.test_ask(ask::INSTANCES, node, payload.clone());
+            let ids = query.validate(node, &asked.await.unwrap()).unwrap();
+            assert_eq!(ids, expected.into_iter().collect());
+            let managed = state.asks.test_ask(ask::MANAGED, node, "").await.unwrap();
+            assert_eq!(managed, r#"{"tools":[],"processes":[]}"#);
+        }
+        for (what, node, payload, code) in [
+            (
+                ask::INSTANCES,
+                "n1",
+                "synthetic-secret",
+                crate::asks::INVALID,
+            ),
+            (ask::INSTANCES, "nobody", "{}", crate::asks::UNKNOWN_NODE),
+            (ask::MANAGED, "nobody", "", crate::asks::UNKNOWN_NODE),
+        ] {
+            let refused = state.asks.test_ask(what, node, payload).await;
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.code, code, "{what}");
+            assert!(!refused.message.contains("synthetic-secret"));
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
     async fn instance_inventory_never_answers_a_failed_read(app: laravel::Application) {
         let state = crate::testing::state(&app).await;
         let mut requests = NodeRequests::fixture(
@@ -435,8 +521,17 @@ mod tests {
                 .await
                 .unwrap();
         }
+        answer_firewall_confirmation(&state);
+        // Over both transports alike. The bus says why it has no answer.
+        let over_bus = async |node: &str, asked: confirm::Request| {
+            let payload = serde_json::to_vec(&asked).unwrap();
+            let answer = state.asks.test_ask(ask::FIREWALL_CONFIRM, node, payload);
+            let answer = answer.await.map_err(|refusal| refusal.code)?;
+            Ok::<_, String>(asked.confirmed_by(node, &answer))
+        };
         let answer = async |node: &str, applied| {
             let asked = confirm::Request::fresh(applied);
+            let bus = over_bus(node, asked).await;
             let message = test_message(
                 confirm::subject("alt", node),
                 Some(&format!("_INBOX.{node}.abc")),
@@ -445,8 +540,11 @@ mod tests {
             let mut requests =
                 NodeRequests::fixture(&state.nats, confirm::subject("alt", "*"), [message]);
             let request = requests.next().await.unwrap();
-            let reply = confirmation(&request).await.ok()?;
-            Some(asked.confirmed_by(node, &serde_json::to_vec(&reply).unwrap()))
+            let reply = confirmation(&request).await.ok();
+            let confirmed =
+                reply.map(|reply| asked.confirmed_by(node, &serde_json::to_vec(&reply).unwrap()));
+            assert_eq!(bus.as_ref().ok().copied(), confirmed, "{bus:?}");
+            confirmed
         };
         // The one it holds after it put a newer one back counts as well.
         assert_eq!(answer("a", applied(2, 4252)).await, Some(true));
@@ -456,6 +554,12 @@ mod tests {
         assert_eq!(answer("a", applied(3, 4252)).await, None);
         assert_eq!(answer("a", applied(2, 4251)).await, None);
         assert_eq!(answer("a", applied(u64::MAX, 4252)).await, None);
+        let foreign = over_bus("b", confirm::Request::fresh(applied(2, 4252))).await;
+        assert_eq!(foreign, Err(crate::asks::DENIED.to_owned()));
+        let malformed = state
+            .asks
+            .test_ask(ask::FIREWALL_CONFIRM, "a", "synthetic-secret");
+        assert_eq!(malformed.await.unwrap_err().code, crate::asks::INVALID);
         // A Hub rolled back to an earlier release numbers a snapshot without this table. It counts all the same, also
         // once the next one replaced it.
         let digest = applied(3, 4253).digest.to_string();
@@ -527,7 +631,13 @@ mod tests {
     #[tokio::test]
     async fn subscriptions_require_the_wildcard_to_identify_the_node() {
         let state = crate::AppState::offline().await;
-        for pattern in ["*.agent.node.power", "orbit.agent.*.*", "orbit.agent.*.>"] {
+        for pattern in [
+            "*.agent.node.power",
+            "orbit.agent.*.*",
+            "orbit.agent.*.>",
+            // Nothing stands for it on the message bus.
+            "orbit.agent.*.orders",
+        ] {
             assert!(
                 NodeRequests::subscribe(&state.nats, pattern.to_owned())
                     .await

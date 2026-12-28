@@ -15,6 +15,8 @@
 //! ([`crate::bulk::carrier`]). The others move through the Hub's file store ([`artifacts`]) or between the two nodes. The
 //! relay's subject also takes a node's requests for the lane's certificates and tickets ([`crate::bulk`]).
 //!
+//! What the relay answers over NATS, the Hub also answers over the message bus ([`answer_nodes`]).
+//!
 //! An uploaded seed archive waits in the file store until its create names the node ([`hand_over_seed`]). One that an
 //! earlier Hub release put into `<prefix>-seed-archives` is still handed over from there.
 
@@ -29,10 +31,12 @@ use async_nats::jetstream::{
     self,
     object_store::{Config, ObjectStore},
 };
+use orbit_bus_proto::Refusal;
 use orbit_proto::bulk::ObjectRequest;
-use orbit_proto::{github_credentials, object, subject};
+use orbit_proto::{ask, github_credentials, object, subject};
 
 use crate::AppState;
+use crate::asks::{self, Failure};
 use crate::bulk::{Carrier, Kind};
 use crate::operations::JobError;
 
@@ -849,6 +853,48 @@ pub async fn relay(
     anyhow::bail!("node relay subscription ended")
 }
 
+/// Answers over the message bus from now on what the relay answers over NATS, each kind of request under its own name: one
+/// chunk of an object in the node's own in-bucket for each read, the bulk lane's requests, and GitHub credentials.
+pub fn answer_nodes(state: &AppState, credentials: Credentials) {
+    let app = state.clone();
+    state.asks.on_bytes(ask::OBJECT, move |node, payload| {
+        let state = app.clone();
+        async move {
+            let request: object::ReadRequest = asks::read(&payload)?;
+            let (nats, prefix) = (&state.nats, &state.subject_prefix);
+            let chunk = read_chunk(nats, prefix, &node, &request)
+                .await
+                .map_err(|Missing| {
+                    Refusal::new(object::BUS_MISSING, "the object is not there for the node")
+                })?
+                .map(|(seq, bytes)| object::BusChunk { seq, bytes });
+            Ok::<_, Failure>(object::BusChunk::encode(chunk.as_ref()))
+        }
+    });
+    let app = state.clone();
+    state.asks.on(ask::BULK, move |node: String, payload| {
+        let state = app.clone();
+        async move {
+            Ok::<_, Failure>(match serde_json::from_slice(&payload) {
+                Ok(request) => crate::bulk::answer(Some(&state), &node, request).await,
+                Err(_) => crate::bulk::malformed(),
+            })
+        }
+    });
+    let api = state.github_api.clone();
+    state
+        .asks
+        .on(ask::GITHUB_CREDENTIAL, move |node: String, payload| {
+            let api = api.clone();
+            async move {
+                Ok::<_, Failure>(match serde_json::from_slice(&payload) {
+                    Ok(request) => credentials(&api, &node, request).await,
+                    Err(_) => github_credentials::Reply::Unavailable,
+                })
+            }
+        });
+}
+
 /// The headers and bytes for a validated relay request; None when `nats-server` sends the answer, a window of chunks.
 /// Without `github` or `bulk`, those requests are answered as unavailable.
 pub async fn answer(
@@ -1125,6 +1171,27 @@ mod tests {
         let certify = serde_json::json!({"certify": {"public_key": key.public_pem()}});
         let ticket =
             serde_json::json!({"ticket": {"artifact": "dump-0001", "direction": "download"}});
+        // The bus has a name for each kind of request, and answers with the same bytes.
+        answer_nodes(&state, |_, _, _| {
+            Box::pin(std::future::ready(github_credentials::Reply::Denied))
+        });
+        let now = chrono::Utc::now();
+        crate::db::insert_node("a", "a", &[], now).await.unwrap();
+        crate::db::set_nats_key("a", "key").await.unwrap();
+        for payload in [serde_json::json!({"certify": 1}), ticket.clone()] {
+            let (_, over_nats) = ask(payload.clone(), Some(&state)).await;
+            let over_bus = state.asks.test_ask(ask::BULK, "a", payload.to_string());
+            assert_eq!(over_bus.await.unwrap(), over_nats, "{payload}");
+        }
+        for (payload, expected) in [
+            (r#"{"instance_id":1}"#, github_credentials::Reply::Denied),
+            ("synthetic-secret", github_credentials::Reply::Unavailable),
+        ] {
+            let over_bus = state.asks.test_ask(ask::GITHUB_CREDENTIAL, "a", payload);
+            let expected = serde_json::to_vec(&expected).unwrap();
+            assert_eq!(over_bus.await.unwrap(), expected);
+        }
+
         let (headers, body) = ask(certify.clone(), Some(&state)).await;
         assert_eq!(status(&headers), None);
         let Reply::Certificate { certificate, root } = serde_json::from_slice(&body).unwrap()
@@ -1426,6 +1493,48 @@ mod tests {
             single.extend_from_slice(&answer.payload);
         }
         assert!(single == data, "read {} of {}", single.len(), data.len());
+
+        // Over the message bus, where a window and an inbox mean nothing: the same chunks, only for the node they are for.
+        let app = crate::testing::testing();
+        app.scope(async || {
+            let mut state = (*app.resolve::<AppState>().await).clone();
+            state.nats = relay.live.hub.clone();
+            state.subject_prefix = "alt".into();
+            answer_nodes(&state, |_, _, _| {
+                unreachable!("nobody asks for a credential")
+            });
+            for node in ["a", "b"] {
+                let now = chrono::Utc::now();
+                crate::db::insert_node(node, node, &[], now).await.unwrap();
+                crate::db::set_nats_key(node, node).await.unwrap();
+            }
+            let ask = async |node: &str, payload: Vec<u8>| {
+                let answer = state.asks.test_ask(ask::OBJECT, node, payload).await;
+                answer.map_err(|refusal| refusal.code)
+            };
+            let mut request = sent_to("dump-0001", "_INBOX.b.stolen");
+            let mut over_bus = Vec::new();
+            loop {
+                let answer = ask("a", serde_json::to_vec(&request).unwrap()).await;
+                let Some(chunk) = object::BusChunk::decode(&answer.unwrap()).unwrap() else {
+                    break;
+                };
+                request.after = chunk.seq;
+                over_bus.extend_from_slice(&chunk.bytes);
+            }
+            assert!(
+                over_bus == data,
+                "read {} of {}",
+                over_bus.len(),
+                data.len()
+            );
+            let own = serde_json::to_vec(&read("dump-0001", None, None)).unwrap();
+            let missing = Err(object::BUS_MISSING.to_owned());
+            assert_eq!(ask("b", own).await, missing, "it is for a");
+            let malformed = ask("a", b"synthetic-secret".to_vec()).await;
+            assert_eq!(malformed, Err(asks::INVALID.to_owned()));
+        })
+        .await;
         assert!(relay.windows().await.is_empty());
         assert_eq!(relay.live.violations(), Vec::<String>::new());
     }
