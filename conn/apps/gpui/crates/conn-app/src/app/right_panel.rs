@@ -193,10 +193,14 @@ impl ConnMacApp {
             }
         };
         let read = self.read_task_for_preview(task_id);
+        let profile = self.tab_sync.profile;
         cx.spawn(async move |this, cx| {
             let fresh = read.await;
             let _ = this.update(cx, |app, cx| {
-                app.finish_task_preview(owner, &request, generation, fresh, cx);
+                // It was for the tabs of the profile bound then.
+                if app.tab_sync.profile == profile {
+                    app.finish_task_preview(owner, &request, generation, fresh, cx);
+                }
             });
         })
         .detach();

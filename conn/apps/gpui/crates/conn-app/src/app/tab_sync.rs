@@ -604,8 +604,6 @@ impl ConnMacApp {
             sync: std::mem::replace(&mut self.tab_sync.sync, next.sync),
         };
         self.tab_sync.others.insert(old, left);
-        // A task preview still on its way was for the tabs that went.
-        self.task_previews.begin();
         self.tab_sync.latest = None;
         self.tab_sync.scheduled = None;
         self.right_panel_tabs = RightPanelTabs::default();
