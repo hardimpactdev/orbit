@@ -331,8 +331,9 @@ fn is_authority_char(ch: char) -> bool {
 }
 
 /// `written` without the `*`, `_` or `~` marks at its end that close emphasis opened in `before`,
-/// the text the address follows. Marks that close a run the address opened itself, or that close
-/// nothing, are part of the address.
+/// the text the address follows. Marks that close nothing there are part of the address, and so is
+/// the end of a `__name__` that is its last segment. A single mark that starts a segment
+/// (`/_search`, `/_cluster/health`) is a prefix: it does not claim the mark that closes the prose.
 fn without_closing_marks<'a>(before: &str, written: &'a str) -> Option<&'a str> {
     let mark = written
         .chars()
@@ -340,8 +341,9 @@ fn without_closing_marks<'a>(before: &str, written: &'a str) -> Option<&'a str> 
         .filter(|ch| matches!(ch, '*' | '_' | '~'))?;
     let inner = written.trim_end_matches(mark);
     let run = written.len() - inner.len();
-    let own = open_marks(inner, mark, |_| true);
-    if own.contains(&run) {
+    let segment = inner.rsplit(['/', '?', '#', '&', '=']).next()?;
+    let own = open_marks(segment, mark, |_| true);
+    if mark == '_' && run > 1 && own.contains(&run) {
         return None;
     }
     // A mark in a path (`src/_x`) or in an earlier address opens nothing in the prose.
@@ -707,6 +709,30 @@ mod tests {
             ("**_http://beast/x._**", "http://beast/x"),
             ("~~old: http://beast/x~~", "http://beast/x"),
             ("**see http://beast/__tests__**", "http://beast/__tests__"),
+            (
+                "_Check http://beast/_cluster/health._",
+                "http://beast/_cluster/health",
+            ),
+            (
+                "_Check http://beast/_cluster/health_.",
+                "http://beast/_cluster/health",
+            ),
+            ("_Check http://beast/_search_", "http://beast/_search"),
+            ("__Check http://beast/_search__", "http://beast/_search"),
+            ("__Check http://beast/__a__/b__", "http://beast/__a__/b"),
+            ("*Check http://beast/*x*", "http://beast/*x"),
+            (
+                "Check http://beast/_cluster/health_",
+                "http://beast/_cluster/health_",
+            ),
+            (
+                "__dirname is http://beast/__tests__",
+                "http://beast/__tests__",
+            ),
+            (
+                "_see http://beast/?in=__tests___",
+                "http://beast/?in=__tests__",
+            ),
             ("__http://beast/__tests____", "http://beast/__tests__"),
             ("_see http://beast/__tests___.", "http://beast/__tests__"),
             ("http://beast/__tests__", "http://beast/__tests__"),

@@ -4826,16 +4826,21 @@ mod tests {
         }
     }
 
-    /// The marks that end a path are the address's own: what a click opens and Copy Link writes.
+    /// The marks that end a path are the address's own, and the ones that close emphasis around it
+    /// are not: what a click opens and Copy Link writes.
     #[test]
     fn a_user_messages_address_keeps_the_marks_that_end_its_path() {
         let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
-        let url = "https://forge.test/org/repo/tree/main/__tests__";
-        for line in [
-            url.to_owned(),
-            format!("See {url}."),
-            format!("**{url}**"),
-            format!("**see {url}**."),
+        let tests = "https://forge.test/org/repo/tree/main/__tests__";
+        let health = "http://localhost:9200/_cluster/health";
+        for (line, url) in [
+            (tests.to_owned(), tests),
+            (format!("See {tests}."), tests),
+            (format!("**{tests}**"), tests),
+            (format!("**see {tests}**."), tests),
+            (format!("_See {tests}_"), tests),
+            (format!("_Check {health}._"), health),
+            (format!("_Check {health}_"), health),
         ] {
             let StyledFlow {
                 ranges, targets, ..
