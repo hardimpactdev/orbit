@@ -406,13 +406,16 @@ fn probe_binary_socket_activation(binary: &Path) -> bool {
 }
 
 fn probe_binary_socket_activation_with_limit(binary: &Path, limit: Duration) -> bool {
-    let mut command = BoundedCommand::new(binary, limit);
-    command
-        .args(["serve", "--help"])
-        .env_clear()
-        .stdout_limit(CAPABILITY_PROBE_STDOUT_LIMIT)
-        .discard_stderr();
-    let Ok(output) = command.run() else {
+    // A just-written binary can be busy for a moment. That says nothing about it, and the answer is cached.
+    let Ok(output) = orbit_agent::stage::run_unpacked(|| {
+        let mut command = BoundedCommand::new(binary, limit);
+        command
+            .args(["serve", "--help"])
+            .env_clear()
+            .stdout_limit(CAPABILITY_PROBE_STDOUT_LIMIT)
+            .discard_stderr();
+        command
+    }) else {
         return false;
     };
     output.success() && output.stdout_lossy().contains(SOCKET_ACTIVATION_MARKER)
@@ -4171,7 +4174,17 @@ pub(super) mod tests {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
+        // As a process forked while the binary was written: it holds it open, so the first run is refused as busy.
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&new_bin)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(writer);
+        });
         assert!(binary_supports_socket_activation(&new_bin));
+        release.join().unwrap();
         assert!(!binary_supports_socket_activation(&old_bin));
         assert!(!binary_supports_socket_activation(&broken_bin));
         assert!(!binary_supports_socket_activation(
