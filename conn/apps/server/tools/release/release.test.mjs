@@ -845,11 +845,11 @@ test("conn-server: only the strict sidecar and exactly the pair are accepted", (
   }
   NodeFS.writeFileSync(NodePath.join(good.out, SN.sidecar), R.connServerSidecar(good.digest, SN.archive));
   NodeAssert.equal(checkConnServer(good.out).status, 0);
-  // The co-published orbit-station name never stands in for, or beside, the staged one.
-  const legacy = SN.archive.replace("conn-server-", "orbit-station-");
-  NodeFS.copyFileSync(good.archive, NodePath.join(good.out, legacy));
+  // The same bytes under another name never stand in for, or beside, the staged one.
+  const other = SN.archive.replace("conn-server-", "orbit-other-");
+  NodeFS.copyFileSync(good.archive, NodePath.join(good.out, other));
   NodeAssert.match(checkConnServer(good.out).stderr, /exactly/);
-  NodeFS.rmSync(NodePath.join(good.out, legacy));
+  NodeFS.rmSync(NodePath.join(good.out, other));
   NodeFS.writeFileSync(NodePath.join(good.out, "extra.txt"), "x");
   NodeAssert.match(checkConnServer(good.out).stderr, /exactly/);
   NodeFS.rmSync(NodePath.join(good.out, "extra.txt"));

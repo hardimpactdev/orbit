@@ -278,7 +278,7 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
     let spec = APPROVED_CONN_SERVER_PROOF;
     assert_eq!(
         spec.route,
-        "/api/v1/internal/macos-signing/proof/agent-station-0.7.7"
+        "/api/v1/internal/macos-signing/proof/conn-server-0.7.7"
     );
     assert_eq!(spec.operator_node, None);
     assert_eq!(spec.target, ReleaseTarget::ConnServer);
@@ -322,7 +322,7 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
         msg,
         concat!(
             "orbit-macos-signing-proof-v1\n",
-            "POST /api/v1/internal/macos-signing/proof/agent-station-0.7.7\n",
+            "POST /api/v1/internal/macos-signing/proof/conn-server-0.7.7\n",
             "caller=workstation-mac\n",
             "repository=hardimpactdev/orbit\n",
             "target=agent-station\n",
@@ -364,7 +364,7 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
         "/internal/releases/macos/sign?target=agent-station&repository={APPROVED_REPOSITORY}&version=0.7.8&commit={COMMIT}&expected_input_sha256={}",
         sha256_hex(UNSIGNED_ZIP)
     );
-    let old_proof_path = "/internal/macos-signing/proof/agent-station-0.7.7";
+    let old_proof_path = "/internal/macos-signing/proof/conn-server-0.7.7";
     for path in [url.as_str(), old_proof_path] {
         for ip in [SERVING_IP, ci_ip, Ipv4Addr::new(10, 44, 0, 250)] {
             app.request(Method::POST, path)
@@ -386,7 +386,7 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
                 || op.path.contains("macos-sign")
                 || op.path.contains("/macos/sign")
                 || op.path.contains("/api/v1/internal/")
-                || op.path.contains("agent-station-0.7.7")
+                || op.path.contains("conn-server-0.7.7")
         }),
         "macOS signing must not appear in the public API catalogue"
     );
@@ -399,7 +399,7 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
     assert!(!openapi.contains("macos-signing"));
     assert!(!openapi.contains("macos.app_sign"));
     assert!(!openapi.contains("/api/v1/internal/"));
-    assert!(!openapi.contains("agent-station-0.7.7"));
+    assert!(!openapi.contains("conn-server-0.7.7"));
 
     let mcp_resp = app
         .post("/mcp")
@@ -424,7 +424,7 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
     );
     assert!(!mcp_text.contains("macos-signing"));
     assert!(!mcp_text.contains("macos.app_sign"));
-    assert!(!mcp_text.contains("agent-station-0.7.7"));
+    assert!(!mcp_text.contains("conn-server-0.7.7"));
 
     // Generic `node:action` cannot dispatch `macos.app_sign`.
     let action_resp = app
@@ -440,8 +440,8 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
 async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middleware(
     app: Application,
 ) {
-    const EXACT_PROD_PATH: &str = "/api/v1/internal/macos-signing/proof/agent-station-0.7.7";
-    const OLD_RETIRED_PATH: &str = "/internal/macos-signing/proof/agent-station-0.7.7";
+    const EXACT_PROD_PATH: &str = "/api/v1/internal/macos-signing/proof/conn-server-0.7.7";
+    const OLD_RETIRED_PATH: &str = "/internal/macos-signing/proof/conn-server-0.7.7";
     const MISSING_PROOF_MSG: &str =
         "Valid detached Ed25519 operator proof approval and fresh timestamp are required.";
 
@@ -508,7 +508,7 @@ async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middlewa
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], "peer.origin_forbidden");
 
-    // 3. Retired old path `/internal/macos-signing/proof/agent-station-0.7.7` returns 404 (no alias).
+    // 3. Retired old path `/internal/macos-signing/proof/conn-server-0.7.7` returns 404 (no alias).
     let old_spec = ConnServerProofSpec {
         route: OLD_RETIRED_PATH,
         ..spec

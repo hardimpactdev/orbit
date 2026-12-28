@@ -114,7 +114,7 @@ class ReleaseBaseTests(unittest.TestCase):
                               text=True).stdout.strip()
 
     def _history(self):
-        """promoted (P) -> failed push touching Station (F) -> failed push touching the Technician (G)
+        """promoted (P) -> failed push touching Conn Server (F) -> failed push touching Orbit Agent (G)
         -> current push touching only docs (C)."""
         import tempfile
 
@@ -198,7 +198,7 @@ class SelectionTests(unittest.TestCase):
     def test_selects_only_affected_mac_targets(self):
         cases = [
             (
-                "station only",
+                "conn-server only",
                 [rs.CONN_SERVER_LINUX, rs.CONN_SERVER_DARWIN],
                 [],
                 {
@@ -240,7 +240,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "commander only",
+                "conn only",
                 [rs.CONN_MACOS],
                 [],
                 {
@@ -447,7 +447,7 @@ class SelectionTests(unittest.TestCase):
             outputs, _ = asp.select_targets(ROOT, ["changed"])
             self.assertEqual({key for key, value in outputs.items() if value},
                              {"apple_sign_conn_server", "apple_sign_agent", "apple_sign_conn", "apple_deliver_polar"})
-            selection["current_releases"] = ["technician-darwin-arm64"]
+            selection["current_releases"] = []
             self.assertFalse(asp.select_targets(ROOT, ["changed"])[0]["apple_sign_agent"])
 
     def test_contract_constants_and_verified_artifact_names(self):
@@ -503,22 +503,8 @@ class SelectionTests(unittest.TestCase):
         )
         for spec in asp.TARGETS.values():
             self.assertFalse(spec["verified_artifact_prefix"].startswith("release-"))
-        # Runs of commits before the renames stay readable by their own complete contract.
-        legacy = {
-            "station-darwin-arm64": (rs.CONN_SERVER_DARWIN, "Station"),
-            "technician-darwin-arm64": (rs.AGENT_DARWIN, "Darwin Technician"),
-            "commander-darwin-arm64": (rs.CONN_MACOS, "Commander"),
-        }
-        self.assertEqual(set(asp.LEGACY_TARGETS), set(legacy))
-        for name, (target, label) in legacy.items():
-            spec = asp.SIGNING_CONTRACTS[name]
-            self.assertEqual(asp.verified_artifact_name(name, 12345, 2), f"apple-signing-verified-{name}-12345-2")
-            self.assertEqual(spec["output_key"], asp.TARGETS[target]["output_key"])
-            self.assertTrue(all(label in step for step in spec["verify_steps"]), spec["verify_steps"])
-            self.assertIn(label, spec["attest_job"])
-            self.assertEqual(rs.logical_artifact(name), target)
-        self.assertEqual(asp.LEGACY_TARGETS["technician-darwin-arm64"]["stage_artifact_prefix"],
-                         "release-orbit-agent-darwin-arm64-attempt")
+        # Every contract is live, or the iPhone app's own next one. No other product has a second spelling.
+        self.assertEqual(set(asp.SIGNING_CONTRACTS), {*asp.TARGETS, "conn-ios-arm64"})
 
     def test_conn_verify_step_accepts_legacy_and_nested_cef_host_layouts(self):
         import yaml
@@ -652,7 +638,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(selected["apple_sign_remote_control"], expected)
 
         # Changing only chromium-pin.json selects conn-gpui + tooling with zero unknown paths,
-        # triggers ONLY apple_deliver_chromium (no per-app Commander/Station/Technician/Polar rebuild).
+        # triggers ONLY apple_deliver_chromium (no per-app Conn/Conn Server/Orbit Agent/Polar rebuild).
         sel = surfaces.select({asp.CHROMIUM_PIN_PATH}, ROOT)
         self.assertEqual(sel.unknown, [])
         self.assertEqual(sel.jobs(), {"conn-gpui", "tooling"})

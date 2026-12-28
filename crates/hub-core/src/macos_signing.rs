@@ -12,7 +12,7 @@
 //!   with exactly one sealed `Orbit Remote Control Helper.app`)
 //! - **Conn Server** ([`ReleaseTarget::ConnServer`], `Conn Server.app`, `.zip`,
 //!   `dev.hardimpact.conn.server`)
-//! - **Commander** ([`ReleaseTarget::ConnMac`], `Conn.app`, `.zip`, `dev.hardimpact.conn`,
+//! - **Conn for Mac** ([`ReleaseTarget::ConnMac`], `Conn.app`, `.zip`, `dev.hardimpact.conn`,
 //!   exactly one helper layout: the legacy four flat helpers `conn-browser-panel`,
 //!   `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer`, or `conn-browser-panel`,
 //!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Conn CEF Host.app`
@@ -680,7 +680,7 @@ pub enum ReleaseTarget {
     ConnServer,
     /// Standalone Orbit Remote Control.app.
     RemoteControl,
-    /// Commander (`Conn.app`, `dev.hardimpact.conn`, exact 4-helper set: `conn-browser-panel`,
+    /// Conn for Mac (`Conn.app`, `dev.hardimpact.conn`, exact 4-helper set: `conn-browser-panel`,
     /// `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer` with `allow-jit` only on
     /// `conn-cef-renderer`) — operable `.app` release target gated on a Hub-verified
     /// [`SignedCefRuntimeBinding`].
@@ -3948,7 +3948,7 @@ pub struct VerifiedConnServerSigning {
 /// signing run of `source_commit` from the unsigned signing input `input_sha256`, on the designated
 /// signer node under the approved repository and team, and returns its signed output.
 ///
-/// The unsigned signing input (what a promoted `station-darwin-arm64` entry names) and the signed
+/// The unsigned signing input (what a promoted `conn-server-darwin-arm64` entry names) and the signed
 /// output (what the Hub publishes and delivers) stay distinct: a receipt whose signed digest equals
 /// the input digest is refused.
 ///

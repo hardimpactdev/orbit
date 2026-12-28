@@ -508,7 +508,7 @@ async fn hub_backups_round_trip_through_the_private_s3_client() {
 #[tokio::test]
 async fn release_pruner_ignores_hub_backups() {
     assert!(is_hub_backup_key("hub-backups/latest.json"));
-    assert!(!is_hub_backup_key("macos/commander/hub-backups/x"));
+    assert!(!is_hub_backup_key("macos/conn/hub-backups/x"));
     assert!(!is_hub_backup_key("static/hub-backups/1/x"));
     assert_release_pruner_ignores_hub_backups().await;
 }

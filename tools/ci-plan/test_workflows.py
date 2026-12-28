@@ -428,11 +428,11 @@ class WorkflowTests(unittest.TestCase):
         run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
         self.assertNotEqual(run.returncode, 0)
 
-    def test_publish_hands_github_py_the_hub_under_every_name_it_requires(self):
+    def test_publish_hands_github_py_the_built_assets_alone(self):
         step = next(s for s in self.jobs["publish"]["steps"]
                     if s.get("name") == "Upload the commit assets to builds-main")
         sha = "a" * 40
-        for binary, names in [("orbit-hub", github.HUB_NAMES), ("orbit-dns", ("orbit-dns",))]:
+        for binary in ("orbit-hub", "orbit-dns"):
             with self.subTest(binary=binary), tempfile.TemporaryDirectory() as folder:
                 tmp = Path(folder)
                 built = tmp / "assets" / "release-linux-attempt-1"
@@ -448,12 +448,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual((tmp / "published").read_text(),
                                  f'tools/ci-plan/github.py publish assets {sha} ["{binary}"]\n')
-                found = {p.name: p.read_bytes() for p in built.iterdir() if p.suffix != ".sha256"}
-                self.assertEqual(found, {f"{name}-{sha}-linux-x86_64": b"binary" for name in names})
-                for name in names[1:]:
-                    self.assertEqual(subprocess.run(
-                        ["sha256sum", "--check", "--strict", f"{name}-{sha}-linux-x86_64.sha256"],
-                        cwd=built, capture_output=True).returncode, 0)
+                self.assertEqual([p.name for p in built.iterdir()], [f"{binary}-{sha}-linux-x86_64"])
 
     def test_a_dns_only_main_push_builds_and_publishes_linux_only(self):
         from test_publishing import required, simulate_ci
@@ -3523,16 +3518,15 @@ class WorkflowTests(unittest.TestCase):
                 f"{spec['verified_artifact_prefix']}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}",
             )
 
-        # The Hub's contracts (signing.rs) hold the live names and the ones older runs carry.
+        # The Hub's contracts (signing.rs) hold the live names.
         hub = SIGNING_RS.read_text()
-        for contracts in (asp.TARGETS, asp.LEGACY_TARGETS):
-            for target, spec in contracts.items():
-                if target == rs.CONN_IOS:  # a Hub release pipeline names it, not signing.rs
-                    continue
-                for name in (spec["build_job"], spec["attest_job"], spec["verify_job"], *spec["verify_steps"],
-                             spec["verified_artifact_prefix"], spec.get("unpinned_bootstrap_step")):
-                    if name is not None:
-                        self.assertIn(f'"{name}"', hub, target)
+        for target, spec in asp.TARGETS.items():
+            if target == rs.CONN_IOS:  # a Hub release pipeline names it, not signing.rs
+                continue
+            for name in (spec["build_job"], spec["attest_job"], spec["verify_job"], *spec["verify_steps"],
+                         spec["verified_artifact_prefix"], spec.get("unpinned_bootstrap_step")):
+                if name is not None:
+                    self.assertIn(f'"{name}"', hub, target)
 
         # Every job's `if:` refuses PRs, merge groups, dispatches, tags, non-main branches, and forks.
         for job_name, job in jobs.items():
@@ -5231,7 +5225,7 @@ class ConnServerWorkflowTests(unittest.TestCase):
                       if "github.py conn-server-publish" in str(step.get("run", ""))}
         self.assertEqual(publishers, {"conn-server-linux.yml"})
         # ci.yml publishes only the Hub and the Agent: its publish job never names a Conn Server asset.
-        self.assertNotIn("station", str(load("ci.yml")["jobs"]["publish"]).lower())
+        self.assertNotIn("conn-server", str(load("ci.yml")["jobs"]["publish"]).lower())
         # The selector maps a Conn Server-only change to a main-push release of the Linux Conn Server.
         import release_selection as rs
         self.assertIn(".github/workflows/conn-server-linux.yml", rs.PACKAGING)
@@ -5324,7 +5318,6 @@ class ConnServerWorkflowTests(unittest.TestCase):
         self.assertIn('--sha256-file "$RUNNER_TEMP/build-a/$n_linuxTarball.sha256"', run)
         self.assertIn("sha256sum --check --strict", run)
         self.assertIn('archive="conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"', run)
-        self.assertNotIn('orbit-station', run)
         self.assertIn("printf '%s  %s\\n'", run)
         self.assertIn('tools/release/conn-server-verify.sh "$RUNNER_TEMP/conn-server" "$GITHUB_SHA" "$VERSION" "$digest"', run)
         # No Rust cache: every build is clean.
@@ -5370,7 +5363,7 @@ class ConnServerWorkflowTests(unittest.TestCase):
             if path.name != "conn-server-linux.yml":
                 self.assertNotIn("conn-server-linux-build.yml", re.sub(r"#.*", "", text), path.name)
         ci = load("ci.yml")["jobs"]
-        self.assertEqual({job for job in ci if "station" in job or "conn-server-linux" in job}, set())
+        self.assertEqual({job for job in ci if "conn-server-linux" in job}, set())
         from test_publishing import simulate_ci, required
         out = {"selected": json.dumps(["rust", "tooling"]), "releases": '["orbit-hub","orbit-agent"]',
                "hub_changed": True, "agent_changed": True, "publish": True}
@@ -5392,7 +5385,6 @@ class ConnServerWorkflowTests(unittest.TestCase):
         self.assertIn("SIGNING_WORKFLOW_PATH,", source)
         self.assertIn('attempt.status != "completed" || attempt.conclusion.as_deref() != Some("success")', source)
         self.assertIn("/actions/workflows/{}/runs", source)
-        self.assertNotIn("station-linux", source)
         self.assertNotIn("conn-server-linux", source)
         path = re.search(r'SIGNING_WORKFLOW_PATH: &str = "([^"]+)"', source)[1]
         sha = "a" * 40
@@ -5540,7 +5532,8 @@ class ConnServerWorkflowTests(unittest.TestCase):
         self.assertIn("--fail", download)
         self.assertIn('for name in "$archive" "$archive.sha256"', download)
         self.assertEqual(self.conn_server()["env"]["CONN_SERVER_REPOSITORY"], "hardimpactdev/orbit")
-        self.assertIn('for product in conn-server orbit-station', download)
+        self.assertIn('archive="conn-server-$GITHUB_SHA-linux-x86_64.tar.gz"', download)
+        self.assertEqual(download.count("curl"), 1)
         check = steps["Verify the downloaded pair"]
         self.assertIn('tools/release/conn-server-verify.sh "$RUNNER_TEMP/download" "$GITHUB_SHA" "$VERSION" "$SHA256"', check["run"])
         self.assertEqual(check["env"]["SHA256"], "${{ needs.publish.outputs.sha256 }}")
@@ -5548,22 +5541,6 @@ class ConnServerWorkflowTests(unittest.TestCase):
         for published, built, ok in (("a" * 64, "a" * 64, True), ("a" * 64, "b" * 64, False), ("", "", False)):
             status, *_ = run_step(script, {"SHA256": published, "BUILD_SHA256": built})
             self.assertEqual(status == 0, ok)
-        # The older name must hold the same verified bytes and name itself in its sidecar.
-        legacy = steps["Verify the co-published orbit-station pair"]
-        self.assertEqual(legacy["env"]["SHA256"], "${{ needs.publish.outputs.sha256 }}")
-        data, sha = b"verified bytes", "c" * 40
-        digest = github.hashlib.sha256(data).hexdigest()
-        name = f"orbit-station-{sha}-linux-x86_64.tar.gz"
-        for body, line, ok in ((data, f"{digest}  {name}\n", True), (b"other", f"{digest}  {name}\n", False),
-                               (data, f"{digest}  conn-server-{sha}-linux-x86_64.tar.gz\n", False),
-                               (b"other", f"{github.hashlib.sha256(b'other').hexdigest()}  {name}\n", False)):
-            with self.subTest(line=line, body=body), tempfile.TemporaryDirectory() as temp:
-                folder = Path(temp) / "download-orbit-station"
-                folder.mkdir()
-                (folder / name).write_bytes(body)
-                (folder / f"{name}.sha256").write_text(line)
-                status, *_ = run_step(legacy["run"], {"RUNNER_TEMP": temp, "GITHUB_SHA": sha, "SHA256": digest})
-                self.assertEqual(status == 0, ok)
         checkout = next(s for s in verify["steps"] if s.get("uses", "").startswith("actions/checkout@"))
         self.assertNotIn("sparse-checkout", checkout["with"])
         self.assertEqual(steps["Setup Node"]["with"]["node-version"], load("conn-server-release.yml")["env"]["NODE_VERSION"])

@@ -69,32 +69,11 @@ COMPONENTS = {
     ORBIT_MACOS: {"component": "orbit", "platform": "darwin-arm64"},
 }
 
-# The other spelling of each renamed artifact: the older one where the ID above is new, and the coming
-# one where it is not.
-OTHER_IDS = {
-    AGENT_DARWIN: "technician-darwin-arm64",
-    CONN_SERVER_DARWIN: "station-darwin-arm64",
-    CONN_MACOS: "commander-darwin-arm64",
-    AGENT_LINUX: "technician-linux-x86_64",
-    CONN_SERVER_LINUX: "station-linux-x86_64",
-    CONN_IOS: "conn-ios-arm64",
-}
-_LOGICAL_IDS = {other: name for name, other in OTHER_IDS.items()}
-
-
-def logical_artifact(name):
-    """The ID in COMPONENTS of an artifact named in either spelling."""
-    return _LOGICAL_IDS.get(name, name)
-
-
+# The ID the iPhone app's artifact takes at its own cutover.
+CONN_IOS_NEXT = "conn-ios-arm64"
 CONN_SERVERS = (CONN_SERVER_LINUX, CONN_SERVER_DARWIN)
 LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
 LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"
-# The names a diff from a commit before the rename still carries.
-PACKAGING_ALIASES = {
-    ".github/workflows/station-linux.yml": LINUX_SERVER_WORKFLOW,
-    ".github/workflows/station-linux-build.yml": LINUX_SERVER_BUILD,
-}
 
 # plan.BINARIES -> artifacts. ci.yml builds orbit-agent for Linux (release-binaries) and macOS
 # (release-agent-darwin) from the same `agent_changed`, so both follow the agent. orbit-dns builds for
@@ -1166,7 +1145,7 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
             if selected or len(result.uncertainties) > doubts:
                 continue
         # 1c. A file a packaging script copies, even from inside a package folder (chrome.json).
-        packaging = PACKAGING.get(PACKAGING_ALIASES.get(path, path))
+        packaging = PACKAGING.get(path)
         if packaging or any(path.startswith(t) for t in PACKAGING_TREES):
             ids, why = packaging or next(v for t, v in PACKAGING_TREES.items() if path.startswith(t))
             if not plan.test_path(path):

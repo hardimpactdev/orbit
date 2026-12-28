@@ -243,11 +243,6 @@ impl ManagedAppSpec {
         }
     }
 
-    /// The keys a delivered publication can sit under, in the order they are read.
-    fn publication_keys(&self) -> Vec<ArtifactKey> {
-        self.artifact_key.delivery_keys(self.builtin)
-    }
-
     fn is_remote_control(&self) -> bool {
         self.builtin == Some(ApprovedMacApp::RemoteControl)
             || self.artifact_key == ArtifactKey::macos_remote_control()
@@ -711,7 +706,7 @@ pub(crate) async fn reconcile_with_options(
     for spec in &managed_apps {
         let mut app_report = AppReconcileReport::default();
 
-        let (artifact_key, latest) = match target_publication(spec).await {
+        let latest = match target_publication(spec).await {
             Ok(Some(found)) => found,
             Ok(None) => {
                 report.merge_spec(spec, app_report);
@@ -736,7 +731,10 @@ pub(crate) async fn reconcile_with_options(
             continue;
         }
 
-        let paths = match artifact_key.object_paths(&latest.revision, &latest.archive_filename) {
+        let paths = match spec
+            .artifact_key
+            .object_paths(&latest.revision, &latest.archive_filename)
+        {
             Ok(paths) if paths.archive_key == latest.archive_key() => paths,
             Ok(_) => {
                 let msg = format!(
@@ -863,7 +861,7 @@ pub(crate) async fn reconcile_with_options(
         }
 
         if pins_shifted {
-            shifted_artifact_keys.extend(spec.publication_keys());
+            shifted_artifact_keys.push(spec.artifact_key.clone());
         }
         report.merge_spec(spec, app_report);
     }
@@ -895,19 +893,11 @@ pub(crate) async fn reconcile_with_options(
     report
 }
 
-/// The latest active publication `spec` delivers, with the key it was published under.
-async fn target_publication(
-    spec: &ManagedAppSpec,
-) -> Result<Option<(ArtifactKey, PublicationRecord)>, String> {
-    for key in spec.publication_keys() {
-        let latest = storage_config::latest_active_publication(&key.as_str())
-            .await
-            .map_err(|err| format!("read latest active {} publication: {err}", spec.target_id))?;
-        if let Some(latest) = latest {
-            return Ok(Some((key, latest)));
-        }
-    }
-    Ok(None)
+/// The latest active publication `spec` delivers.
+async fn target_publication(spec: &ManagedAppSpec) -> Result<Option<PublicationRecord>, String> {
+    storage_config::latest_active_publication(&spec.artifact_key.as_str())
+        .await
+        .map_err(|err| format!("read latest active {} publication: {err}", spec.target_id))
 }
 
 #[derive(Debug, Clone)]

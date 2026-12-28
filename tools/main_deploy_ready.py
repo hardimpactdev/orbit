@@ -18,17 +18,16 @@ import publishing
 
 DEPTH = 200
 KEYED_LOOKUPS = 5
-# Each binary this checkout publishes, with every name its assets and planner tokens may carry, preferred
-# first. A Hub build from before its rename has only its orbit-gateway pair.
-BINARIES = {"orbit-hub": ("orbit-hub", "orbit-gateway"), "orbit-agent": ("orbit-agent",)}
-SUPPLEMENT_BINARIES = {**BINARIES, "orbit-dns": ("orbit-dns",)}
+# The runtime binaries fleet/runtime.rs selects, then every binary this checkout publishes.
+BINARIES = ("orbit-hub", "orbit-agent")
+SUPPLEMENT_BINARIES = (*BINARIES, "orbit-dns")
 # The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
 SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",)}
 
 
 def released(tokens, binaries):
     """The `binaries` a planner's release tokens name, in `binaries` order."""
-    return [binary for binary, names in binaries.items() if not set(names).isdisjoint(tokens)]
+    return [binary for binary in binaries if binary in tokens]
 
 
 def time_left(deadline, subject):
@@ -172,8 +171,7 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     missing = {}
     for binary in binaries:
         for index, sha in enumerate(chain):
-            names = [f"{name}-{sha}-linux-x86_64{suffix}"
-                     for name in SUPPLEMENT_BINARIES[binary] for suffix in SUFFIXES[binary]]
+            names = [f"{binary}-{sha}-linux-x86_64{suffix}" for suffix in SUFFIXES[binary]]
             if any(0 < sizes.get(name, 0) <= 256 * 1024 * 1024
                    and 0 < sizes.get(name + ".sha256", 0) <= 512 for name in names):
                 # The runtime stops at the newest complete pair, even on a revert.

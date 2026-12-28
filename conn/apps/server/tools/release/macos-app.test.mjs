@@ -261,7 +261,7 @@ PY
 
 /**
  * Mirrors crates/agent/src/macos/app_sign.rs checks (`inspect_zip_containment`,
- * `scan_extracted_bundle`, and `validate_bundle_policy`) for ApprovedBundle::Station.
+ * `scan_extracted_bundle`, and `validate_bundle_policy`) for ApprovedBundle::ConnServer.
  */
 function assertAppSignCompliant(zipPath, { version = V, commit = SHA } = {}) {
   const bytes = NodeFS.readFileSync(zipPath);

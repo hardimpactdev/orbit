@@ -757,13 +757,13 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
 
 #[test]
 fn redact_delivery_error_scrubs_presigned_urls_and_credentials() {
-    let raw = "download failed for https://nl-ams1.upcloudobjects.com/orbit-releases/macos/commander/aaa/conn.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIASECRET/20261217/nl-ams1/s3/aws4_request&X-Amz-Signature=deadbeefcafebabe0123456789 (status 403)";
+    let raw = "download failed for https://nl-ams1.upcloudobjects.com/orbit-releases/macos/conn/aaa/conn.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIASECRET/20261217/nl-ams1/s3/aws4_request&X-Amz-Signature=deadbeefcafebabe0123456789 (status 403)";
     let redacted = redact_delivery_error(raw);
     assert!(!redacted.contains("AKIASECRET"));
     assert!(!redacted.contains("deadbeefcafebabe"));
     assert!(!redacted.contains("X-Amz-Signature"));
     assert!(redacted.contains(
-        "https://nl-ams1.upcloudobjects.com/orbit-releases/macos/commander/aaa/conn.zip?<redacted>"
+        "https://nl-ams1.upcloudobjects.com/orbit-releases/macos/conn/aaa/conn.zip?<redacted>"
     ));
 }
 
@@ -826,19 +826,9 @@ async fn reconcile_options_default_samples_fresh_clock_across_elapsed_time() {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn older_key_delivers_until_the_first_publication_under_the_current_key(app: Application) {
-    let urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&urls);
-    let agent = Agent::new(move |kind, params| {
-        assert_eq!(kind, action::MACOS_APP_INSTALL);
-        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
-        order.validate().expect("order passes validation");
-        let receipt = ok_install_receipt(&order, None);
-        seen.lock().expect("lock").push(order.download_url);
-        Ok(receipt)
-    });
+async fn delivery_reads_only_the_products_own_key(app: Application) {
+    let agent = Agent::new(|_, _| panic!("nothing is published for delivery"));
     let app_state = hub_with_agent(&app, Arc::clone(&agent)).await;
-
     let t0 = Utc::now();
     configure_s3_storage().await;
     register_offline_signing_identity(&app_state, &agent).await;
@@ -851,69 +841,19 @@ async fn older_key_delivers_until_the_first_publication_under_the_current_key(ap
         Some(AGENT_COMMIT),
     )
     .await;
-    let publish_older = async |commit, version, sha, at| {
-        publish_conn_mac_release_under(
-            &ArtifactKey::former_macos_conn(),
-            "conn-commander-macos-arm64.zip",
-            commit,
-            version,
-            sha,
-            50_000_000,
-            at,
-        )
-        .await
-    };
-
-    publish_older(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, t0).await;
-    let first = reconcile_with_options(&app_state, &test_opts(t0)).await;
-    assert_eq!(first.installed, vec![DELIVERY_HOST], "{first:?}");
-
-    // The first release under the current key takes over, even from a later one under the older key.
-    let t1 = t0 + TimeDelta::minutes(20);
-    publish_conn_mac_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t1).await;
-    publish_older(
-        COMMIT_V3,
-        "0.9.3",
-        ARCHIVE_SHA_V3,
-        t1 + TimeDelta::minutes(1),
+    publish_conn_mac_release_under(
+        &ArtifactKey::macos("other-conn").unwrap(),
+        "conn-macos-arm64.zip",
+        COMMIT_V1,
+        "0.9.1",
+        ARCHIVE_SHA_V1,
+        50_000_000,
+        t0,
     )
     .await;
-    let t2 = t1 + TimeDelta::minutes(2);
-    let second = reconcile_with_options(&app_state, &test_opts(t2)).await;
-    assert_eq!(second.installed, vec![DELIVERY_HOST], "{second:?}");
-    assert_eq!(second.target_revision.as_deref(), Some(COMMIT_V2));
-
-    let urls = urls.lock().expect("lock");
-    assert_eq!(urls.len(), 2);
-    assert!(urls[0].contains(&format!(
-        "macos/commander/{COMMIT_V1}/conn-commander-macos-arm64.zip"
-    )));
-    assert!(urls[1].contains(&format!("macos/conn/{COMMIT_V2}/conn-macos-arm64.zip")));
-}
-
-#[test]
-fn only_renamed_builtin_apps_read_a_second_publication_key() {
-    let keys = |spec: &ManagedAppSpec| -> Vec<String> {
-        spec.publication_keys()
-            .iter()
-            .map(ArtifactKey::as_str)
-            .collect()
-    };
-    let mut conn = ManagedAppSpec::from_builtin(ApprovedMacApp::ConnMac);
-    assert_eq!(keys(&conn), ["macos/conn", "macos/commander"]);
-    // A configured pipeline that still names the older key follows the built-in releases.
-    conn.artifact_key = ArtifactKey::former_macos_conn();
-    assert_eq!(keys(&conn), ["macos/conn", "macos/commander"]);
-    conn.artifact_key = ArtifactKey::macos("acme-app").unwrap();
-    assert_eq!(keys(&conn), ["macos/acme-app"]);
-    conn.artifact_key = ArtifactKey::macos_conn();
-    conn.builtin = None;
-    assert_eq!(keys(&conn), ["macos/conn"]);
-
-    let server = ManagedAppSpec::from_builtin(ApprovedMacApp::ConnServer);
-    assert_eq!(keys(&server), ["macos/conn-server", "macos/station"]);
-    let orbit = ManagedAppSpec::from_builtin(ApprovedMacApp::Orbit);
-    assert_eq!(keys(&orbit), ["macos/orbit"]);
+    let report = reconcile_with_options(&app_state, &test_opts(t0)).await;
+    assert!(report.installed.is_empty(), "{report:?}");
+    assert_eq!(report.target_revision, None);
 }
 
 async fn publish_conn_server_release(

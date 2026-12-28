@@ -3865,7 +3865,7 @@ pub(crate) enum ReconcileOutcome {
     not(test),
     expect(
         dead_code,
-        reason = "production automation calls reconcile_products so Chromium runs between Conn Server/Technician and Conn"
+        reason = "production automation calls reconcile_products so Chromium runs between Conn Server/Orbit Agent and Conn"
     )
 )]
 pub(crate) async fn reconcile<D, F, G, GF>(
@@ -3899,7 +3899,7 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "reconciles a selected product subset so Conn Server/Technician, Chromium, and Conn stay error-isolated"
+    reason = "reconciles a selected product subset so Conn Server/Orbit Agent, Chromium, and Conn stay error-isolated"
 )]
 pub(crate) async fn reconcile_products<D, F, G, GF>(
     app_state: &AppState,

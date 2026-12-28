@@ -164,30 +164,13 @@ TARGETS = {
 }
 
 
-def _respelled(target, label, other_label):
-    """The contract of `target` in its other spelling (rs.OTHER_IDS)."""
-    spec = TARGETS[target].copy()
-    for key in ("build_job", "attest_job", "verify_job", "unpinned_bootstrap_step"):
-        if key in spec:
-            spec[key] = spec[key].replace(label, other_label)
-    spec["verify_steps"] = tuple(step.replace(label, other_label) for step in spec["verify_steps"])
-    for key in ("stage_artifact_prefix", "verified_artifact_prefix"):
-        if spec[key].startswith("apple-signing-"):  # the Orbit Agent stages ci.yml's release artifact
-            spec[key] = spec[key].replace(target, rs.OTHER_IDS[target])
-    return spec
-
-
-# The names that runs of commits before the renames carry, by the older spelling of the target.
-LEGACY_TARGETS = {rs.OTHER_IDS[target]: _respelled(target, label, legacy) for target, label, legacy in (
-    (rs.CONN_SERVER_DARWIN, "Conn Server", "Station"),
-    (rs.AGENT_DARWIN, "Orbit Agent", "Darwin Technician"),
-    (rs.CONN_MACOS, "Conn", "Commander"),
-)}
-# Every complete contract, indexed by the spelling of the target.
+# Every complete contract by release ID: the live ones, and the iPhone app's under the ID its cutover takes.
 SIGNING_CONTRACTS = {
     **TARGETS,
-    **LEGACY_TARGETS,
-    rs.OTHER_IDS[rs.CONN_IOS]: _respelled(rs.CONN_IOS, "iOS", "iOS"),
+    rs.CONN_IOS_NEXT: {
+        key: value.replace(rs.CONN_IOS, rs.CONN_IOS_NEXT) if key.endswith("_artifact_prefix") else value
+        for key, value in TARGETS[rs.CONN_IOS].items()
+    },
 }
 
 
@@ -304,7 +287,7 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
         spec = SIGNING_CONTRACTS.get(target)
         if spec is None:
             continue
-        if rs.logical_artifact(target) == rs.AGENT_DARWIN and target not in answer["current_releases"]:
+        if target == rs.AGENT_DARWIN and target not in answer["current_releases"]:
             continue
         selected[spec["output_key"]] = True
     return selected, list(answer["uncertainties"])

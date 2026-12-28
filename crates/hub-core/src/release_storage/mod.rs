@@ -5,15 +5,10 @@
 //! - `macos/conn/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/conn-server/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/agent/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
-//! - `macos/{commander,station,technician}/<commit_40hex>/<filename>`: releases of the same three
-//!   products published before those keys. Read, presigned, protected and pruned; Orbit's own signing
-//!   never writes them.
 //! - `macos/orbit/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/remote-control/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `macos/chromium/<cef_version>/<platform>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `linux/conn-server/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
-//! - `linux/station/<commit_40hex>/<filename>`: Linux Conn Server releases mirrored before
-//!   `linux/conn-server`. Read, presigned, protected and pruned, never written.
 //! - `static/<artifact_id>/<version_or_sha>/<filename>` (+ `.sha256`, `manifest.json`)
 //!
 //! `hub-backups/` belongs to [`crate::hub_backup`] and is never an artifact key: the pruner
@@ -29,7 +24,6 @@ pub(crate) mod tests;
 
 use std::fmt;
 
-use orbit_proto::macos_app_install::ApprovedMacApp;
 use orbit_proto::macos_signing::is_valid_source_commit;
 
 pub use config::{
@@ -148,7 +142,7 @@ impl ArtifactKey {
         Self::new(ArtifactNamespace::Static, slug)
     }
 
-    /// Built-in helper constructor for `macos/conn`, where new Conn for Mac releases go.
+    /// Built-in helper constructor for `macos/conn`, Conn for Mac releases.
     #[must_use]
     pub fn macos_conn() -> Self {
         Self {
@@ -157,7 +151,7 @@ impl ArtifactKey {
         }
     }
 
-    /// Built-in helper constructor for `macos/conn-server`, where new macOS Conn Server releases go.
+    /// Built-in helper constructor for `macos/conn-server`, macOS Conn Server releases.
     #[must_use]
     pub fn macos_conn_server() -> Self {
         Self {
@@ -166,66 +160,12 @@ impl ArtifactKey {
         }
     }
 
-    /// Built-in helper constructor for `macos/agent`, where new macOS Orbit Agent releases go.
+    /// Built-in helper constructor for `macos/agent`, macOS Orbit Agent releases.
     #[must_use]
     pub fn macos_agent() -> Self {
         Self {
             namespace: ArtifactNamespace::Macos,
             slug: "agent".to_owned(),
-        }
-    }
-
-    /// Every key that can hold a Conn for Mac macOS release: [`Self::macos_conn`], then the older
-    /// [`Self::former_macos_conn`].
-    #[must_use]
-    pub fn macos_conn_keys() -> [Self; 2] {
-        [Self::macos_conn(), Self::former_macos_conn()]
-    }
-
-    /// Every key that can hold a Conn Server macOS release: [`Self::macos_conn_server`], then the older
-    /// [`Self::former_macos_conn_server`].
-    #[must_use]
-    pub fn macos_conn_server_keys() -> [Self; 2] {
-        [Self::macos_conn_server(), Self::former_macos_conn_server()]
-    }
-
-    /// Every key that can hold an Orbit Agent macOS release: [`Self::macos_agent`], then the older
-    /// [`Self::former_macos_agent`].
-    #[must_use]
-    pub fn macos_agent_keys() -> [Self; 2] {
-        [Self::macos_agent(), Self::former_macos_agent()]
-    }
-
-    /// The keys a delivery target configured with this key reads publications from, in order. A renamed
-    /// built-in app has two: its older key serves until the current one has a publication, also when a
-    /// configured pipeline still names the older one. Delivery and the pruner's pins both use this.
-    #[must_use]
-    pub fn delivery_keys(&self, builtin: Option<ApprovedMacApp>) -> Vec<Self> {
-        if builtin.is_some() {
-            for keys in [Self::macos_conn_keys(), Self::macos_conn_server_keys()] {
-                if keys.contains(self) {
-                    return keys.into();
-                }
-            }
-        }
-        vec![self.clone()]
-    }
-
-    /// Built-in helper constructor for `macos/commander`, Conn for Mac's older key.
-    #[must_use]
-    pub fn former_macos_conn() -> Self {
-        Self {
-            namespace: ArtifactNamespace::Macos,
-            slug: "commander".to_owned(),
-        }
-    }
-
-    /// Built-in helper constructor for `macos/station`, the macOS Conn Server's older key.
-    #[must_use]
-    pub fn former_macos_conn_server() -> Self {
-        Self {
-            namespace: ArtifactNamespace::Macos,
-            slug: "station".to_owned(),
         }
     }
 
@@ -247,15 +187,6 @@ impl ArtifactKey {
         }
     }
 
-    /// Built-in helper constructor for `macos/technician`, the macOS Orbit Agent's older key.
-    #[must_use]
-    pub fn former_macos_agent() -> Self {
-        Self {
-            namespace: ArtifactNamespace::Macos,
-            slug: "technician".to_owned(),
-        }
-    }
-
     /// Built-in helper constructor for `macos/chromium`.
     #[must_use]
     pub fn macos_chromium() -> Self {
@@ -265,28 +196,12 @@ impl ArtifactKey {
         }
     }
 
-    /// Built-in helper constructor for `linux/conn-server`, where new Linux Conn Server releases go.
+    /// Built-in helper constructor for `linux/conn-server`, Linux Conn Server releases.
     #[must_use]
     pub fn linux_conn_server() -> Self {
         Self {
             namespace: ArtifactNamespace::Linux,
             slug: "conn-server".to_owned(),
-        }
-    }
-
-    /// Every key that can hold a Linux Conn Server release a node runs: [`Self::linux_conn_server`],
-    /// then the older [`Self::former_linux_conn_server`].
-    #[must_use]
-    pub fn linux_conn_server_keys() -> [Self; 2] {
-        [Self::linux_conn_server(), Self::former_linux_conn_server()]
-    }
-
-    /// Built-in helper constructor for `linux/station`, the Linux Conn Server's older key.
-    #[must_use]
-    pub fn former_linux_conn_server() -> Self {
-        Self {
-            namespace: ArtifactNamespace::Linux,
-            slug: "station".to_owned(),
         }
     }
 
@@ -326,11 +241,10 @@ impl ArtifactKey {
         self.namespace == ArtifactNamespace::Macos && self.slug == "chromium"
     }
 
-    /// Returns whether this key holds Linux Conn Server releases ([`Self::linux_conn_server_keys`]).
+    /// Returns whether this key holds Linux Conn Server releases ([`Self::linux_conn_server`]).
     #[must_use]
     pub fn holds_linux_conn_server(&self) -> bool {
-        self.namespace == ArtifactNamespace::Linux
-            && matches!(self.slug.as_str(), "conn-server" | "station")
+        self.namespace == ArtifactNamespace::Linux && self.slug == "conn-server"
     }
 
     /// Canonical string form used as the S3 prefix root and `release_publications.artifact_key`.
