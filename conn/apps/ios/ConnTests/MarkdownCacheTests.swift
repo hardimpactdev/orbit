@@ -140,6 +140,53 @@ final class MarkdownCacheTests: XCTestCase {
         XCTAssertEqual(WebLink.verbatim(plain), AttributedString(plain))
     }
 
+    /// Where each link sits in `text`, by characters, and its target.
+    private func places(_ text: AttributedString?) throws -> [String] {
+        let text = try XCTUnwrap(text)
+        return text.runs[\.link].compactMap { link, range in
+            link.map {
+                let start = text.characters.distance(from: text.startIndex, to: range.lowerBound)
+                return "\(start)+\(text[range].characters.count) \($0.absoluteString)"
+            }
+        }
+    }
+
+    /// A mark at the end of an address is part of it unless one opened before the address.
+    func testAddressesKeepTheirOwnTrailingMarks() throws {
+        for address in ["https://a.test/item_", "https://docs.test/api#object.__init__", "https://a.test/g*", "https://a.test/x~"] {
+            for source in [address, "See \(address)", "See \(address) now", "some_name, *note* \(address)", "https://a.test/_x \(address)"] {
+                for end in ["", ".", ",", "?!", ")", "].", ")."] {
+                    for text in [WebLink.markdown(source + end), WebLink.verbatim(source + end)] {
+                        XCTAssertEqual(try links(text).last, "\(address) -> \(address)", source + end)
+                    }
+                }
+            }
+        }
+        for (source, address) in [("**https://a.test/x**.", "https://a.test/x"), ("*https://a.test/item_*", "https://a.test/item_"),
+                                  ("_https://a.test/x_", "https://a.test/x"), ("**see https://a.test/x**!", "https://a.test/x"),
+                                  ("~~https://a.test/x~~", "https://a.test/x"), ("'https://a.test/x',", "https://a.test/x")] {
+            XCTAssertEqual(try links(WebLink.markdown(source)), ["\(address) -> \(address)"], source)
+            XCTAssertEqual(try links(WebLink.verbatim(source)), ["\(address) -> \(address)"], source)
+        }
+    }
+
+    /// The same label written as a link and left bare: only the written one links.
+    func testEachWrittenLinkIsKeptBesideBareText() throws {
+        for (label, target) in [("www.a.test", "http://www.a.test"), ("a@b.test", "mailto:a@b.test"), ("ftp://a.test/x", "ftp://a.test/x")] {
+            let length = label.count
+            for written in ["[\(label)](<\(target)>)", "[\(label)](\(target))", "[\(label)]( <\(target)> \"title\")",
+                            "[**\(label)**](<\(target)>)", "[`\(label)`](<\(target)>)"] {
+                XCTAssertEqual(try places(WebLink.markdown(written)), ["0+\(length) \(target)"], written)
+                XCTAssertEqual(try places(WebLink.markdown("\(label) \(written) \(label)")), ["\(length + 1)+\(length) \(target)"], written)
+                XCTAssertEqual(try places(WebLink.markdown("\(written), \(label)")), ["0+\(length) \(target)"], written)
+                XCTAssertEqual(try places(WebLink.markdown("“é” \(label)\r\n\(written)\n**\(label)**")),
+                               ["\(length + 5)+\(length) \(target)"], written)
+            }
+            XCTAssertEqual(try places(WebLink.markdown("\(label), **\(label)** (\(label))")), [], label)
+        }
+        XCTAssertEqual(try places(WebLink.markdown("a@b.test <a@b.test> a@b.test")), ["9+8 mailto:a@b.test"])
+    }
+
     @MainActor
     private func image(_ view: some View) throws -> UIImage {
         try XCTUnwrap(ImageRenderer(content: view.frame(width: 350, alignment: .leading)).uiImage)

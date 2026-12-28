@@ -20,9 +20,9 @@ enum WebLink {
             // `git+https://` and `xhttps://` are other schemes.
             if scheme.lowerBound > text.startIndex {
                 let before = text[text.index(before: scheme.lowerBound)]
-                if before.isLetter || before.isNumber || "+-_".contains(before) { continue }
+                if before.isLetter || before.isNumber || "+-".contains(before) { continue }
             }
-            let end = addressEnd(in: text, from: scheme.upperBound)
+            let end = addressEnd(in: text, of: scheme)
             guard let url = URL(string: String(text[scheme.lowerBound..<end])), isWeb(url) else { continue }
             found.append((scheme.lowerBound..<end, url))
             from = end
@@ -43,13 +43,17 @@ enum WebLink {
     /// A written link (`[label](target)`, `<target>`) keeps its own target, and code is a link
     /// only when all of it is one address. Characters and styles stay as parsed.
     static func markdown(_ source: String) -> AttributedString? {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        // The parser reads a CRLF as one line feed and counts it as one in its source positions.
+        let source = source.replacingOccurrences(of: "\r\n", with: "\n")
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace, appliesSourcePositionAttributes: true
+        )
         guard var text = try? AttributedString(markdown: source, options: options) else { return nil }
-        for run in text.runs {
-            if let url = run.link, isGuess(url, for: String(text[run.range].characters), in: source) {
-                text[run.range].link = nil
-            }
+        for (link, range) in text.runs[\.link] {
+            if let link, isGuess(link, over: text[range], in: source) { text[range].link = nil }
         }
+        // Positions split runs of one style.
+        text.markdownSourcePosition = nil
         let characters = String(text.characters)
         guard characters.contains("://") else { return text }
         var plain: [Range<AttributedString.Index>] = []
@@ -81,15 +85,24 @@ enum WebLink {
 
     /// Whether the Markdown parser made this link from bare text. It also links `www.` hosts, mail
     /// and `ftp:` addresses, and takes a closing quote or bracket into an address, so
-    /// ``matches(in:)`` alone decides what bare text links to.
-    private static func isGuess(_ url: URL, for text: String, in source: String) -> Bool {
+    /// ``matches(in:)`` alone decides what bare text links to. What follows the label in the source
+    /// tells: a written link goes on with `](`, or stands in `<` and `>`.
+    private static func isGuess(_ url: URL, over label: AttributedSubstring, in source: String) -> Bool {
+        let text = String(label.characters)
         guard ["", "http://", "mailto:"].contains(where: { URL(string: $0 + text) == url }) else { return false }
-        return !["<\(text)>", "](\(text)", "](\(url.absoluteString)"].contains(where: source.contains)
+        // The parser gives no position to an address it finds at the start of a piece of text.
+        guard let last = label.runs.reversed().first?.markdownSourcePosition else { return true }
+        let bytes = source.utf8
+        guard let end = bytes.index(bytes.startIndex, offsetBy: last.endColumn, limitedBy: bytes.endIndex) else { return true }
+        // A styled label (`[**label**](target)`) closes its style first.
+        if bytes[end...].drop(while: { "*_~` ".utf8.contains($0) }).starts(with: "](".utf8) { return false }
+        return !(bytes[end...].first == UInt8(ascii: ">") && bytes[..<end].reversed().starts(with: ("<" + text).utf8.reversed()))
     }
 
-    /// Where the address starting before `start` ends: at a space, a quote or an unbalanced
-    /// closing bracket, less trailing sentence punctuation.
-    private static func addressEnd(in text: String, from start: String.Index) -> String.Index {
+    /// Where an address ends: at a space, a quote or an unbalanced closing bracket, less trailing
+    /// sentence punctuation and the closing half of a quote or style mark opened before it.
+    private static func addressEnd(in text: String, of scheme: Range<String.Index>) -> String.Index {
+        let start = scheme.upperBound
         var end = start
         var parens = 0
         var brackets = 0
@@ -110,11 +123,42 @@ enum WebLink {
             }
             end = text.index(after: end)
         }
+        var closed: Set<Character> = []
         while end > start {
-            let last = text.index(before: end)
-            guard ".,;:!?…'’*_~".contains(text[last]) else { break }
-            end = last
+            let last = text[text.index(before: end)]
+            if ".,;:!?…’".contains(last) {
+                end = text.index(before: end)
+            } else if "*_~'".contains(last), closed.insert(last).inserted,
+                      let length = openMark(last, in: text, before: scheme.lowerBound),
+                      text[start..<end].reversed().prefix(while: { $0 == last }).count >= length {
+                end = text.index(end, offsetBy: -length)
+            } else {
+                break
+            }
         }
         return end
+    }
+
+    /// The length of the `mark` (`**` is 2) still open on this line where an address starts. Without
+    /// one, a mark that ends the address is its own: `…/item_`, `…#object.__init__`.
+    private static func openMark(_ mark: Character, in text: String, before address: String.Index) -> Int? {
+        let line = text[..<address].lastIndex(where: \.isNewline).map(text.index(after:)) ?? text.startIndex
+        var open: [Int] = []
+        var at = line
+        while let first = text[at..<address].firstIndex(of: mark) {
+            let after = text[first..<address].firstIndex { $0 != mark } ?? address
+            let length = text.distance(from: first, to: after)
+            let before = first > line ? text[text.index(before: first)] : " "
+            // The address itself follows a mark right before it.
+            let next = text[after]
+            let word = next.isLetter || next.isNumber
+            if !before.isWhitespace, !word, let match = open.lastIndex(of: length) {
+                open.removeSubrange(match...)
+            } else if before.isWhitespace || "([{\"'“‘*_~".contains(before), word || "([{\"'“‘*_~`".contains(next) {
+                open.append(length)
+            }
+            at = after
+        }
+        return open.last
     }
 }
