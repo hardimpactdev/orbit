@@ -715,16 +715,13 @@ async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Du
     }
     // A resent duplicate can remain unacknowledged for up to ACK_WAIT (30 s)
     // after the check finishes, adding at most two extra polls.
-    let counts = futures::future::join_all(
-        last.nodes
-            .keys()
-            .map(|name| app_state.bus.unfinished_orders(name)),
-    )
+    let works = futures::future::join_all(last.nodes.keys().map(|name| async move {
+        let on_bus = orbit_hub_core::db::order_transports::unfinished_on(name, Utc::now()).await;
+        matches!(on_bus, Ok(1..))
+            || matches!(app_state.bus.unfinished_orders(name).await, Ok((_, 1..)))
+    }))
     .await;
-    if counts
-        .into_iter()
-        .all(|count| matches!(count, Ok((_, 1..))))
-    {
+    if works.into_iter().all(|works| works) {
         return until_due(limit, Utc::now()).map(|left| left.min(ACTIVE_ORDER_RETRY_DELAY));
     }
     None

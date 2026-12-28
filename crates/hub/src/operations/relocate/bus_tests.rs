@@ -2,21 +2,26 @@
 //! that does not start or a source that does not stop, either of which leaves the source in charge until a new request moves
 //! the bus, the Hub's own agentless node as the source, and the targets refused before anything is recorded.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
+use orbit_bus_client::{Client, client::Serving};
+use orbit_bus_proto::{fleet, order::Order};
 use orbit_proto::bus_role::BusRole;
 use orbit_proto::server_binary::BinaryPin;
 use orbit_proto::state::KnownRoles;
-use orbit_proto::{ActionError, action};
+use orbit_proto::{ActionError, ActionResult, action};
 use serde_json::{Value, json};
 
 use crate::api::tests::{SERVING_NODE, TestState, call, finished, state};
 use crate::bus::fake::Agent;
-use crate::{AppState, db};
+use crate::live_bus::LiveBus;
+use crate::presence::Transport;
+use crate::{AppState, bus_link, db, operations};
 
 const WORKS: u8 = 0;
 const NEVER_STARTS: u8 = 1;
@@ -106,7 +111,7 @@ fn upgraded(s: &TestState, node: &str) {
     s.node_states.record_known_roles(node, known);
 }
 
-async fn fleet(s: &TestState, holder: &str) {
+async fn holds(s: &TestState, holder: &str) {
     online(s, "src", Some("10.44.0.2")).await;
     online(s, "dst", Some("10.44.0.5")).await;
     upgraded(s, "dst");
@@ -145,7 +150,7 @@ fn orders(s: &TestState) -> Vec<String> {
 #[laravel::test(app = app::<WORKS>)]
 async fn the_target_starts_then_takes_the_role_and_the_source_stops(app: Application) {
     let s = state(&app).await;
-    fleet(&s, "src").await;
+    holds(&s, "src").await;
     let (now, bus) = (Utc::now(), "quic://10.44.0.2:4470".parse().unwrap());
     let end = now.timestamp() + 900;
     db::bus_access::ticketed("dst", &bus, &[7; 16], end, now)
@@ -175,7 +180,7 @@ async fn the_target_starts_then_takes_the_role_and_the_source_stops(app: Applica
 #[laravel::test(app = app::<NEVER_STARTS>)]
 async fn a_target_that_does_not_start_leaves_the_source_in_charge(app: Application) {
     let s = state(&app).await;
-    fleet(&s, "src").await;
+    holds(&s, "src").await;
     let done = relocate(&s, "src").await;
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(done["error_code"], "bus.service_failed");
@@ -188,7 +193,7 @@ async fn a_target_that_does_not_start_leaves_the_source_in_charge(app: Applicati
 #[laravel::test(app = app::<STAYS_ONCE>)]
 async fn a_source_that_does_not_stop_keeps_the_role_and_a_new_request_moves_it(app: Application) {
     let s = state(&app).await;
-    fleet(&s, "src").await;
+    holds(&s, "src").await;
     let done = relocate(&s, "src").await;
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(done["error_code"], "bus.stop_failed");
@@ -214,7 +219,7 @@ async fn a_source_that_does_not_stop_keeps_the_role_and_a_new_request_moves_it(a
 #[laravel::test(app = app::<WORKS>)]
 async fn a_source_lost_during_the_install_keeps_the_role(app: Application) {
     let s = state(&app).await;
-    fleet(&s, "src").await;
+    holds(&s, "src").await;
     let agent = s.bus.agent().unwrap();
     agent.hold(true);
     let (status, reply) = request(&s, "dst", "src").await;
@@ -234,7 +239,7 @@ async fn a_source_lost_during_the_install_keeps_the_role(app: Application) {
 #[laravel::test(app = app::<WORKS>)]
 async fn the_hub_stops_the_bus_beside_it_with_the_one_command_its_host_allows(app: Application) {
     let s = state(&app).await;
-    fleet(&s, SERVING_NODE).await;
+    holds(&s, SERVING_NODE).await;
     host(&s, false);
     let done = relocate(&s, SERVING_NODE).await;
     assert_eq!(done["status"], "failed", "{done}");
@@ -255,7 +260,7 @@ async fn the_hub_stops_the_bus_beside_it_with_the_one_command_its_host_allows(ap
 #[laravel::test(app = app::<WORKS>)]
 async fn a_target_that_cannot_run_the_bus_is_refused_and_nothing_changes(app: Application) {
     let s = state(&app).await;
-    fleet(&s, "src").await;
+    holds(&s, "src").await;
     online(&s, "lost", None).await;
     online(&s, "outside", Some("192.168.6.5")).await;
     online(&s, "agentless", Some("10.44.0.27")).await;
@@ -289,7 +294,7 @@ async fn a_target_that_cannot_run_the_bus_is_refused_and_nothing_changes(app: Ap
 #[laravel::test(app = app::<NO_BUILD>)]
 async fn without_a_verified_build_the_bus_does_not_move(app: Application) {
     let s = state(&app).await;
-    fleet(&s, "src").await;
+    holds(&s, "src").await;
     let (status, reply) = request(&s, "dst", "src").await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "bus.pin_missing");
@@ -342,4 +347,149 @@ async fn a_failed_first_install_can_be_removed(app: Application) {
     let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert!(holders().await.is_empty());
+}
+
+/// A fleet whose bus really runs on `src`, with the agents of both nodes on it. `src` is on NATS as well, unless it is `alone`.
+struct Live {
+    source: LiveBus,
+    target: LiveBus,
+    /// What each node got over the bus, as `<node> <kind>`.
+    came: Arc<Mutex<Vec<String>>>,
+    _agents: Vec<(Client, Serving)>,
+}
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    let ended = tokio::time::timeout(LIMIT, future).await;
+    ended.unwrap_or_else(|_| panic!("{what} takes too long"))
+}
+
+async fn live(s: &TestState, alone: bool) -> Live {
+    holds(s, "src").await;
+    let mut source = LiveBus::down(s, "10.44.0.2").await;
+    let mut target = LiveBus::down(s, "10.44.0.5").await;
+    source.start().await;
+    // It listens before the target's `role.add` answers.
+    target.start().await;
+    laravel::task::spawn(bus_link::follow((**s).clone()));
+    usable(s, "10.44.0.2").await;
+    if alone {
+        crate::presence::test_go_offline(s, "src", Utc::now()).await;
+    }
+    let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
+    let came: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut agents = Vec::new();
+    for node in ["src", "dst"] {
+        let client = source.enroll(s, node).await;
+        let took = Arc::clone(&came);
+        let subject = fleet::to_node(node, fleet::ORDER);
+        let serving = client.serve_calls(&subject, move |request| {
+            let now = Utc::now().timestamp();
+            let order = Order::verify(&request.payload, hub.as_bytes(), node, now);
+            let took = Arc::clone(&took);
+            async move {
+                took.lock().unwrap().push(format!("{node} {}", order?.kind));
+                let done = ActionResult::success(uuid::Uuid::nil(), json!({}));
+                Ok(serde_json::to_vec(&done).unwrap().into())
+            }
+        });
+        let serving = within("serving", serving).await.unwrap();
+        within("the bus", async {
+            while s.presence.transport(node) != Some(Transport::Bus) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        agents.push((client, serving));
+    }
+    assert_eq!(s.presence.on_nats("src"), !alone);
+    Live {
+        source,
+        target,
+        came,
+        _agents: agents,
+    }
+}
+
+async fn usable(s: &TestState, address: &str) {
+    let at = format!("quic://{address}:4470");
+    within("the Hub's way to the bus", async {
+        while bus_link::usable(s)
+            .await
+            .map(|bus| bus.endpoint.to_string())
+            != Some(at.clone())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// `src` stops the bus it is on itself, as its agent does before it answers, and only then answers `role.remove`.
+async fn stops_its_bus(s: &TestState, live: &mut Live) {
+    let agent = s.bus.agent().unwrap();
+    agent.wait_for_held_receipt().await;
+    assert!(holders().await.iter().any(|(node, _)| node == "src"));
+    live.source.stop().await;
+    s.bus.release_held();
+}
+
+/// The source's agent is on the bus that it stops, and every connection to that ends before the agent answers.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_source_on_its_own_bus_still_answers_that_it_stopped(app: Application) {
+    let s = state(&app).await;
+    let mut live = live(&s, false).await;
+    s.bus.agent().unwrap().hold_kind(action::ROLE_REMOVE);
+    let (done, ()) = tokio::join!(
+        within("the relocation", relocate(&s, "src")),
+        within("the stop", stops_its_bus(&s, &mut live))
+    );
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(holders().await, active("dst"));
+    assert_eq!(*live.came.lock().unwrap(), ["dst role.add"]);
+    assert_eq!(orders(&s), ["src role.remove"]);
+    usable(&s, "10.44.0.5").await;
+    live.target.stop().await;
+}
+
+/// The same without a target. Nobody gets an order over the bus that is gone afterwards, whatever the Hub still sees on it.
+#[laravel::test(app = app::<WORKS>)]
+async fn the_node_that_runs_the_bus_answers_that_it_removed_it(app: Application) {
+    let s = state(&app).await;
+    let mut live = live(&s, false).await;
+    s.bus.agent().unwrap().hold_kind(action::ROLE_REMOVE);
+    let remove = async {
+        let path = "/api/v1/nodes/src/roles/bus";
+        let (status, reply) = call(&s, Method::DELETE, path, Some(json!({"force": true}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        finished(&s, reply["data"]["id"].as_str().unwrap()).await
+    };
+    let (done, ()) = tokio::join!(
+        within("the removal", remove),
+        within("the stop", stops_its_bus(&s, &mut live))
+    );
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(holders().await.is_empty());
+    crate::presence::test_bus(&s, "dst", Some(9)).await;
+    assert_eq!(s.presence.transport("dst"), Some(Transport::Bus));
+    for node in ["src", "dst"] {
+        let sent = operations::send_action(&s, node, action::PING, json!({}));
+        within("the next order", sent).await.unwrap();
+    }
+    assert!(live.came.lock().unwrap().is_empty());
+    assert_eq!(orders(&s), ["src role.remove", "src ping", "dst ping"]);
+}
+
+/// Without NATS nobody could hear that the source stopped its bus. So nothing is stopped, and the request says why at once.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_source_on_nothing_but_its_own_bus_is_not_told_to_stop_it(app: Application) {
+    let s = state(&app).await;
+    let live = live(&s, true).await;
+    let done = within("the relocation", relocate(&s, "src")).await;
+    assert_eq!(done["error_code"], "bus.node_not_on_nats", "{done}");
+    assert_eq!(holders().await, active("src"));
+    let came = live.came.lock().unwrap().clone();
+    assert!(!came.contains(&"src role.remove".to_owned()), "{came:?}");
+    assert!(orders(&s).iter().all(|order| !order.starts_with("src")));
 }

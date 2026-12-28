@@ -15,6 +15,7 @@
 //! The nodes learn the bus's address when they ask for their certificate ([`certify`]). Those that are on the bus count as
 //! online ([`presence::follow_bus`]), and the Hub answers there what it answers over NATS ([`crate::asks`]).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
@@ -29,6 +30,7 @@ use tokio::time::Instant;
 
 use crate::access::{self, RevokeFailureCode, WireGuardNetwork};
 use crate::bus_access::SyncError;
+use crate::bus_orders::{self, Calls};
 use crate::{AppState, bus_role, db, pki, presence};
 
 /// How long the Hub's certificate lasts. Each client gets a new one, and makes way for the next after half of that.
@@ -80,6 +82,30 @@ impl Dialed {
     }
 }
 
+/// Held by whoever waits for an order.
+pub(crate) struct Waits<'a> {
+    link: &'a Link,
+    order: (String, String),
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        let mut waits = self
+            .link
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = waits.get_mut(&self.order) {
+            *count -= 1;
+            if *count == 0 {
+                waits.remove(&self.order);
+            }
+        }
+        drop(waits);
+        self.link.abandoned.notify_one();
+    }
+}
+
 /// The Hub's end of the bus.
 #[derive(Debug, Default)]
 pub struct Link {
@@ -87,12 +113,19 @@ pub struct Link {
     configured: Option<Endpoint>,
     /// The client that [`follow`] keeps on the bus.
     client: RwLock<Option<Dialed>>,
+    /// How many wait for each order and node ([`Waits`]).
+    waits: std::sync::Mutex<HashMap<(String, String), usize>>,
+    /// Somebody gave up waiting for an order.
+    abandoned: tokio::sync::Notify,
+    /// Tests: how long one call for an order may stay open.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    calls: std::sync::Mutex<Option<Calls>>,
     /// Tests: how long the Hub's certificate lasts.
     #[cfg(any(test, feature = "test-fixtures"))]
     lifetime: std::sync::Mutex<Option<TimeDelta>>,
     /// Tests: where the bus at an address of the records really listens.
     #[cfg(any(test, feature = "test-fixtures"))]
-    listening: std::sync::Mutex<std::collections::HashMap<String, Endpoint>>,
+    listening: std::sync::Mutex<HashMap<String, Endpoint>>,
 }
 
 impl Link {
@@ -115,6 +148,40 @@ impl Link {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Counts the caller as one that waits for the order `id` of `node`.
+    pub(crate) fn wait_for(&self, id: &str, node: &str) -> Waits<'_> {
+        let order = (id.to_owned(), node.to_owned());
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        *waits.entry(order.clone()).or_default() += 1;
+        Waits { link: self, order }
+    }
+
+    /// Whether somebody waits for the order `id` of `node`.
+    pub(crate) fn waits(&self, id: &str, node: &str) -> bool {
+        let waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.contains_key(&(id.to_owned(), node.to_owned()))
+    }
+
+    /// Returns once somebody stopped to wait for an order since the last time.
+    pub(crate) async fn abandoned(&self) {
+        self.abandoned.notified().await;
+    }
+
+    /// How long one call for an order may stay open.
+    pub(crate) fn calls(&self) -> Calls {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Some(calls) = *self.calls.lock().expect("no test panicked with it") {
+            return calls;
+        }
+        Calls::ORDER
+    }
+
+    /// Tests: a call for an order stays open for so long.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn limit_calls(&self, calls: Calls) {
+        *self.calls.lock().expect("no test panicked with it") = Some(calls);
     }
 
     /// Calls whoever serves `subject`, for up to `limit`, over the connection there is now. Unlike [`Client::call`] it never
@@ -296,6 +363,7 @@ pub async fn follow(state: AppState) {
                     () = give_lists(&state, &dialed) => true,
                     () = outdated(&state, &dialed) => false,
                     () = answer_nodes(&state, &dialed.client) => false,
+                    () = bus_orders::settle(&state) => false,
                     () = &mut online => false,
                 };
                 state.bus_link.hold(None);

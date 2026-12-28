@@ -2,19 +2,22 @@
 //! ([`crate::bus`]) while the fleet moves. Which of the two an order takes is saved before it is sent
 //! ([`crate::db::order_transports`]), and nothing here ever turns to NATS.
 //!
-//! An order ([`send`]) is one call that stays open until its action ended. The Hub calls again with the same order until it has
-//! the answer or the order's time is over: after a lost connection, a restart of the node's agent or its own. The node's
-//! journal answers what ran already, and an order that still runs is joined, so nothing runs twice.
+//! An order ([`send`]) is a call that stays open until its action ended. The Hub calls again with the same order until it has
+//! the answer or the order's time is over: after a lost connection, a restart of the node's agent or its own, and before a call
+//! gets too old ([`Calls`]). The node's journal answers what ran already, and an order that still runs is joined, so nothing
+//! runs twice.
 //!
-//! Orders can hold passwords. Nothing here logs one, or puts one into an error. An error does not repeat what a node said
-//! either, only its code.
+//! The records know each order that may still run ([`db::order_transports::unfinished`]), whether or not somebody waits for it.
+//! [`settle`] asks the nodes about those that nobody waits for any more.
+//!
+//! Orders can hold passwords. Nothing here logs one, or puts one into an error. An error repeats the code with which a node
+//! refused, and what a failed action said without the order's values ([`secrets`]).
 
 use std::time::Duration;
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
 use orbit_bus_client::Error;
-use orbit_bus_proto::stream::LONGEST_CALL;
 use orbit_bus_proto::{code, fleet, order};
 use orbit_proto::{ActionError, ActionResult, rpc};
 use serde_json::Value;
@@ -24,14 +27,25 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::bus::jittered_backoff;
 use crate::bus_link::Link;
-use crate::db;
 use crate::operations::{JobError, db_err};
+use crate::presence::Transport;
+use crate::{AppState, db};
+
+mod secrets;
+
+use secrets::{Secrets, is_code, withhold};
 
 /// The first and the longest pause before the bus is asked again.
 const RETRY: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// How long the Hub asks once what became of an order.
 const OUTCOME_WAIT: Duration = Duration::from_secs(30);
+/// How long after an order's time a node may still take it, as the two clocks may differ.
+const SKEW: i64 = 60;
+/// How soon [`settle`] looks again for orders of which nobody could say what became of them.
+const SETTLE_AGAIN: Duration = Duration::from_secs(30);
+/// How long it leaves the records alone in between, whatever happens.
+const SETTLE_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 /// The Hub is not connected to the bus.
 const AWAY: &str = "bus.unavailable";
 
@@ -41,6 +55,35 @@ pub struct Signed {
     pub kind: String,
     /// Wiped when they are dropped.
     bytes: Bytes,
+    expires_at: DateTime<Utc>,
+    secrets: Secrets,
+    /// [`Secrets::digest`].
+    digest: String,
+}
+
+/// How long one call for an order may stay open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Calls {
+    pub longest: Duration,
+    /// When the Hub calls again for an order that takes longer than that. It leaves the call before, which cancels nothing, and
+    /// the node joins the new one to the action. So much later the old one would have ended the action.
+    pub renew: Duration,
+}
+
+impl Calls {
+    pub const ORDER: Self = Self {
+        longest: Duration::from_hours(2),
+        renew: Duration::from_hours(1),
+    };
+
+    /// The limit of the next call for an order with `left` to go, and after how long the Hub renews it, if it has to.
+    fn next(self, left: Duration) -> (Duration, Option<Duration>) {
+        if left > self.longest {
+            (self.longest, Some(self.renew))
+        } else {
+            (left, None)
+        }
+    }
 }
 
 impl std::fmt::Debug for Signed {
@@ -71,6 +114,8 @@ pub async fn sign(
         ));
     }
     let key = db::hub_key::signing_key().await.map_err(db_err)?;
+    let secrets = Secrets::of(params);
+    let digest = secrets.digest(&key);
     let params = serde_json::to_vec(params)
         .map_err(|_| JobError::coded("order.invalid", "the parameters are no JSON"))?;
     let mut order = order::Order {
@@ -92,21 +137,24 @@ pub async fn sign(
         id: order.order_id,
         kind: order.kind,
         bytes: Bytes::from_owner(signed),
+        expires_at,
+        secrets,
+        digest,
     })
 }
 
-/// Refuses an order that may take longer than a call can stay open: the bus would cancel its work.
+/// Refuses an order that may take longer than a node lets one expire ahead.
 ///
 /// # Errors
 /// `operation.too_long`.
-pub fn fits_a_call(timeout: Duration) -> Result<(), JobError> {
-    if timeout < LONGEST_CALL {
+pub fn fits(timeout: Duration) -> Result<(), JobError> {
+    if i64::try_from(timeout.as_secs()).is_ok_and(|seconds| seconds < order::LONGEST) {
         return Ok(());
     }
     Err(JobError::coded(
         "operation.too_long",
         format_args!(
-            "the order may take {}s, longer than a call on the message bus",
+            "the order may take {}s, longer than a node takes orders for",
             timeout.as_secs()
         ),
     ))
@@ -177,6 +225,35 @@ pub async fn send(
     wait: Duration,
     resend: &Mutex<()>,
 ) -> Result<ActionResult, ActionError> {
+    // From before the records say that it may run, so that nobody else asks about it meanwhile.
+    let _waits = link.wait_for(&order.id, node);
+    let known = db::order_transports::begin(&order.id, node, order.expires_at, &order.digest).await;
+    let known = known.map_err(db_err)?;
+    let mut result = deliver(link, node, order, wait, resend).await?;
+    ended(&order.id, node, None).await;
+    if known {
+        order.secrets.clean(&mut result);
+    } else {
+        // The journal may answer for the values the order was first sent with, and those are gone.
+        withhold(node, &order.id, &mut result);
+    }
+    Ok(result)
+}
+
+/// The records may keep an order that ended: [`settle`] asks for it then.
+async fn ended(id: &str, node: &str, until: Option<i64>) {
+    if let Err(error) = db::order_transports::ended(id, node, until).await {
+        tracing::warn!(order = %id, %node, %error, "cannot note that an order ended");
+    }
+}
+
+async fn deliver(
+    link: &Link,
+    node: &str,
+    order: &Signed,
+    wait: Duration,
+    resend: &Mutex<()>,
+) -> Result<ActionResult, ActionError> {
     let subject = fleet::to_node(node, fleet::ORDER);
     let deadline = Instant::now() + wait;
     let mut pause = Pause::new();
@@ -188,7 +265,16 @@ pub async fn send(
         if left.is_zero() {
             return Err(unanswered(node, wait, &why));
         }
-        match link.call(&subject, order.bytes.clone(), left).await {
+        let (limit, renew) = link.calls().next(left);
+        let call = link.call(&subject, order.bytes.clone(), limit);
+        let answer = match renew {
+            None => call.await,
+            Some(renew) => match tokio::time::timeout(renew, call).await {
+                Ok(answer) => answer,
+                Err(_) => continue,
+            },
+        };
+        match answer {
             Ok(answer) => {
                 return serde_json::from_slice(&answer).map_err(|_| {
                     ActionError::coded(
@@ -243,7 +329,13 @@ pub async fn call<C: rpc::Call>(
             Ok(answer) => {
                 return serde_json::from_slice::<rpc::Answer<C::Reply>>(&answer)
                     .map_err(|_| malformed("answer to"))?
-                    .into_result();
+                    .into_result()
+                    .map_err(|error| {
+                        // Its own words may be about the order.
+                        let code = error.split(':').next().filter(|code| is_code(code));
+                        let code = code.unwrap_or("no code");
+                        format!("node {node} refused {} ({code})", C::KIND)
+                    });
             }
             Err(error) => error,
         };
@@ -258,6 +350,53 @@ pub async fn call<C: rpc::Call>(
         }
         pause.wait(left).await;
     }
+}
+
+/// Tells `node` to cancel `order`, as [`call`] does.
+///
+/// # Errors
+/// As [`call`].
+pub async fn cancel(
+    link: &Link,
+    node: &str,
+    order: &rpc::CancelOrder,
+    wait: Duration,
+    retry: Duration,
+) -> Result<rpc::CancelOrderReply, String> {
+    let reply = call(link, node, order, wait, retry).await?;
+    if matches!(
+        reply,
+        rpc::CancelOrderReply::Fenced | rpc::CancelOrderReply::Finished
+    ) {
+        ended(&order.id, node, None).await;
+    }
+    Ok(reply)
+}
+
+/// The result of the order `id` from the journal of `node`; none when it has none. Whoever asks does not have the order's values,
+/// so a failure keeps only its code and evidence.
+///
+/// # Errors
+/// As [`call`].
+pub async fn recall(
+    link: &Link,
+    node: &str,
+    id: &str,
+    wait: Duration,
+    retry: Duration,
+) -> Result<Option<ActionResult>, String> {
+    let outcome = rpc::OrderOutcome {
+        id: id.to_owned(),
+        // The answer needs a moment to arrive.
+        wait_seconds: wait.as_secs().saturating_sub(5),
+    };
+    let rpc::OrderOutcomeReply::Ended(mut result) = call(link, node, &outcome, wait, retry).await?
+    else {
+        return Ok(None);
+    };
+    ended(id, node, None).await;
+    withhold(node, id, &mut result);
+    Ok(Some(result))
 }
 
 /// Waits up to `wait` for the result of the order `id`, which `node` got earlier. Sends no order, so nothing starts.
@@ -278,17 +417,77 @@ pub async fn wait_receipt(
             return Err(unanswered(node, wait, "no result"));
         }
         let limit = left.min(OUTCOME_WAIT);
-        let outcome = rpc::OrderOutcome {
-            id: id.to_owned(),
-            // The answer needs a moment to arrive.
-            wait_seconds: limit.as_secs().saturating_sub(5),
-        };
-        let outcome = call(link, node, &outcome, limit, Duration::ZERO).await;
-        if let Ok(rpc::OrderOutcomeReply::Ended(result)) = outcome {
+        if let Ok(Some(result)) = recall(link, node, id, limit, Duration::ZERO).await {
             return Ok(result);
         }
         pause.wait(left).await;
     }
+}
+
+/// What [`settle`] learned of an order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    Ended,
+    Runs,
+    Unknown,
+}
+
+/// Finds out what became of the orders that nobody waits for any more, as after a restart of the Hub or a job that gave up. Until
+/// their node says that they ended, the records count them as unfinished. Never ends.
+pub async fn settle(state: &AppState) {
+    let link = &state.bus_link;
+    let mut changes = state.presence.changes();
+    loop {
+        changes.borrow_and_update();
+        let (unfinished, failed) = match db::order_transports::unfinished(Utc::now()).await {
+            Ok(orders) => (orders, false),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read which orders are unfinished");
+                (Vec::new(), true)
+            }
+        };
+        // Whoever waits for one learns it first, and a node that is away tells nothing.
+        let asked = unfinished.iter().filter(|order| {
+            !link.waits(&order.id, &order.node)
+                && state.presence.transport(&order.node) == Some(Transport::Bus)
+        });
+        let settled = futures::future::join_all(asked.map(|order| ask(link, order))).await;
+        tokio::time::sleep(SETTLE_PAUSE).await;
+        if settled.contains(&Settled::Runs) {
+            // It answers once one of them ends, or after a while.
+            continue;
+        }
+        let again = failed || settled.contains(&Settled::Unknown);
+        tokio::select! {
+            () = link.abandoned() => {}
+            _ = changes.changed() => {}
+            () = tokio::time::sleep(SETTLE_AGAIN), if again => {}
+        }
+    }
+}
+
+async fn ask(link: &Link, order: &db::order_transports::Unfinished) -> Settled {
+    let outcome = rpc::OrderOutcome {
+        id: order.id.clone(),
+        wait_seconds: OUTCOME_WAIT.as_secs() - 5,
+    };
+    let outcome = call(link, &order.node, &outcome, OUTCOME_WAIT, Duration::ZERO).await;
+    let over = match outcome {
+        Ok(rpc::OrderOutcomeReply::Running) => return Settled::Runs,
+        // The agent restarted during the action, so nothing of it runs. Only its own job sends it again.
+        Ok(rpc::OrderOutcomeReply::Ended(_) | rpc::OrderOutcomeReply::Interrupted) => true,
+        // It may be on its way as long as the node would take it.
+        Ok(rpc::OrderOutcomeReply::Unknown) => Utc::now().timestamp() > order.until + SKEW,
+        Err(error) => {
+            tracing::debug!(%error, order = %order.id, "nobody says what became of an order");
+            false
+        }
+    };
+    if !over || link.waits(&order.id, &order.node) {
+        return Settled::Unknown;
+    }
+    ended(&order.id, &order.node, Some(order.until)).await;
+    Settled::Ended
 }
 
 #[cfg(test)]
@@ -381,6 +580,33 @@ mod tests {
         let error = error.unwrap_err();
         assert_eq!(error.code(), "order.too_large");
         assert!(!error.message().contains(SECRET));
+    }
+
+    /// Two hours are one call. What takes longer is more than one, each for at most two hours, and none of them is left until its
+    /// limit: that would cancel the action.
+    #[test]
+    fn no_call_for_an_order_stays_open_for_more_than_two_hours() {
+        use orbit_proto::action;
+        let hours = Duration::from_hours;
+        assert_eq!(Calls::ORDER.next(hours(2)), (hours(2), None));
+        let seeded = json!({"seed_archive": {"key": "k"}});
+        let create = crate::operations::order_timeout(action::INSTANCE_CREATE, &seeded);
+        assert_eq!(create, Duration::from_mins(210));
+        for budget in [create, Duration::from_secs(7201), hours(23)] {
+            let (mut left, mut calls) = (budget, 0);
+            loop {
+                let (limit, renew) = Calls::ORDER.next(left);
+                assert!(limit <= hours(2) && limit <= left);
+                calls += 1;
+                let Some(renew) = renew else {
+                    assert_eq!(limit, left, "the last one has all the time that is left");
+                    break;
+                };
+                assert!(renew + Duration::from_mins(30) < limit);
+                left -= renew;
+            }
+            assert!(calls > 1, "{budget:?}");
+        }
     }
 
     /// A node's refusal may say anything. Only its code goes on.

@@ -2,7 +2,9 @@ use laravel::db::Transaction;
 
 /// Over which transport each order goes, while the fleet moves from NATS to the message bus (`db::order_transports`):
 ///
-/// - `order_transports`: the transport of an order for a node, saved before the order is sent for the first time.
+/// - `order_transports`: the transport of an order for a node, saved before the order is sent for the first time. For one on the
+///   bus also until when, in Unix seconds, its node may begin it, as long as nobody knows that it ended (`unfinished_until`),
+///   and a keyed digest of the values it was first sent with (`secrets`).
 /// - `operations.orders_pinned`: whether the Hub that recorded the Operation saves that for its orders. Without it an order
 ///   that has no transport saved may have gone out over NATS already, as every order did before.
 ///
@@ -14,9 +16,12 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             order_id TEXT NOT NULL,
             node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
             transport TEXT NOT NULL CHECK (transport IN ('nats', 'bus')),
+            unfinished_until INTEGER,
+            secrets TEXT,
             PRIMARY KEY (order_id, node)
         )",
         "CREATE INDEX order_transports_node ON order_transports (node)",
+        "CREATE INDEX order_transports_unfinished ON order_transports (node) WHERE unfinished_until IS NOT NULL",
         "ALTER TABLE operations ADD COLUMN orders_pinned INTEGER NOT NULL DEFAULT 0",
     ] {
         tx.query(sql).statement().await?;

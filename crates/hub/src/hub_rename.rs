@@ -37,6 +37,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use orbit_hub_core::db::{
     self, hub_rename as records,
     nats_user::{self, Phase},
+    order_transports,
 };
 use orbit_hub_core::{EffectiveBroker, bus::Bus, nats_auth::Keys, presence};
 use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
@@ -242,7 +243,7 @@ trait Host {
     async fn converge_broker(&mut self, restart: bool) -> Result<bool>;
     /// Whether the running broker lets in the user the Hub connects as in `phase`. An error when it does not say.
     async fn admits(&mut self, phase: Phase) -> Result<bool>;
-    /// How many orders of `node` wait, and how many its Agent took and has not finished.
+    /// How many orders of `node` wait on NATS, and how many its Agent took from there and has not finished.
     async fn unfinished_orders(&mut self, node: &str) -> Result<(u64, u64)>;
     /// Deletes the orders of `node` that wait.
     async fn drop_orders(&mut self, node: &str) -> Result<()>;
@@ -540,7 +541,7 @@ impl<H: Host> Rename<H> {
         }
         self.refuse_operations(&journal.from).await?;
         if journal.agent.is_some() {
-            let (waiting, taken) = self.host.unfinished_orders(&journal.from).await?;
+            let (waiting, taken) = self.unfinished_orders(&journal.from).await?;
             ensure!(
                 waiting + taken == 0,
                 "hub_rename.orders_open: {} order(s) for {} are not finished; try again once they are",
@@ -591,13 +592,25 @@ impl<H: Host> Rename<H> {
             .context("rename the serving node")
     }
 
+    /// How many orders of `node` wait, and how many its Agent took and has not finished, on NATS and on the message bus. The
+    /// records know those on the bus, whoever waited for them. The Hub asks the Agent what became of each while it serves; one
+    /// that ends while the Hub is stopped still counts, until the Hub is back.
+    async fn unfinished_orders(&mut self, node: &str) -> Result<(u64, u64)> {
+        let (waiting, taken) = self.host.unfinished_orders(node).await?;
+        let name = node.to_owned();
+        let on_bus = self
+            .db(async move || order_transports::unfinished_on(&name, chrono::Utc::now()).await)
+            .await?;
+        Ok((waiting, taken + on_bus))
+    }
+
     /// Refuses while the node's Agent works on an order, with the Hub stopped. The orders it has not taken go: no
     /// Operation waits for them, and it must not take one while it changes its name.
     async fn refuse_taken_orders(&mut self, journal: &Journal, node: &str) -> Result<()> {
         if journal.agent.is_none() {
             return Ok(());
         }
-        let (_, taken) = self.host.unfinished_orders(node).await?;
+        let (_, taken) = self.unfinished_orders(node).await?;
         ensure!(
             taken == 0,
             "hub_rename.orders_open: the Agent of {node} works on {taken} order(s); try again once they are finished"
@@ -650,7 +663,7 @@ impl<H: Host> Rename<H> {
     async fn refuse_open_work(&mut self, journal: &Journal, current: &str) -> Result<()> {
         self.refuse_operations(current).await?;
         if journal.agent.is_some() {
-            let (_, taken) = self.host.unfinished_orders(current).await?;
+            let (_, taken) = self.unfinished_orders(current).await?;
             ensure!(
                 taken == 0,
                 "hub_rename.orders_open: the Agent of {current} works on {taken} order(s); try again once they are \

@@ -4,6 +4,7 @@
 //! restart of the Hub, and never to the other one. A node keeps its results per order, but only what reaches it can be
 //! recognized, so an order that waits on one transport and goes out on the other could run twice.
 
+use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
 use super::{Result, sql};
@@ -69,9 +70,86 @@ pub async fn pinned(id: &str, node: &str) -> Result<Option<Transport>> {
     }))
 }
 
+/// How long an order on the bus counts as unfinished after its time was over, when its node never says what became of it. NATS
+/// forgets an order it still holds after a day too.
+const FORGOTTEN: TimeDelta = TimeDelta::hours(24);
+
+/// An order on the message bus of which the Hub does not know that it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    pub id: String,
+    pub node: String,
+    /// When the node must not begin it any more, in Unix seconds.
+    pub until: i64,
+}
+
+/// Notes, before the pinned order `id` goes out over the bus, that `node` may begin it until `until`. `secrets` is the digest of
+/// the values it is sent with. Answers whether they are those it was first sent with.
+///
+/// # Errors
+/// The records cannot be written, or the order is not pinned. Nothing may be sent then.
+pub async fn begin(id: &str, node: &str, until: DateTime<Utc>, secrets: &str) -> Result<bool> {
+    let same = sql("UPDATE order_transports
+         SET unfinished_until = max(coalesce(unfinished_until, 0), ?3), secrets = coalesce(secrets, ?4)
+         WHERE order_id = ?1 AND node = ?2 AND transport = 'bus' RETURNING secrets = ?4")?
+    .bind(id)
+    .bind(node)
+    .bind(until.timestamp())
+    .bind(secrets)
+    .scalar::<bool>()
+    .await?;
+    same.ok_or_else(|| laravel::Error::msg(format!("order {id} is not pinned to the message bus")))
+}
+
+/// Notes that the order `id` of `node` ended, or never begins. With `until`, only if it was not sent again since.
+///
+/// # Errors
+/// The records cannot be written.
+pub async fn ended(id: &str, node: &str, until: Option<i64>) -> Result<()> {
+    sql("UPDATE order_transports SET unfinished_until = NULL
+         WHERE order_id = ?1 AND node = ?2 AND (?3 IS NULL OR unfinished_until = ?3)")?
+    .bind(id)
+    .bind(node)
+    .bind(until)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// The orders on the bus that may still run, or begin, at `now`. The records keep them whoever waited for them, also while the
+/// Hub is stopped.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn unfinished(now: DateTime<Utc>) -> Result<Vec<Unfinished>> {
+    sql(
+        "SELECT order_id, node, unfinished_until FROM order_transports WHERE unfinished_until > ?1",
+    )?
+    .bind((now - FORGOTTEN).timestamp())
+    .select()
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(Unfinished {
+            id: row.try_get(0)?,
+            node: row.try_get(1)?,
+            until: row.try_get(2)?,
+        })
+    })
+    .collect()
+}
+
+/// How many of [`unfinished`] are for `node`.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn unfinished_on(node: &str, now: DateTime<Utc>) -> Result<u64> {
+    let orders = unfinished(now).await?;
+    Ok(orders.iter().filter(|order| order.node == node).count() as u64)
+}
+
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use serde_json::json;
 
     use super::*;
@@ -165,6 +243,60 @@ mod tests {
         // So does one whose Operation the records do not have.
         let gone = operations::first_order_id(Uuid::new_v4(), "ping");
         assert_eq!(pin(&gone, "n1", ON_BUS).await.unwrap(), Transport::Nats);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_order_on_the_bus_is_unfinished_until_somebody_knows_that_it_ended(
+        _app: laravel::Application,
+    ) {
+        node("n1").await;
+        let now = Utc::now();
+        let (id, nats) = (order().await, order().await);
+        pin(&id, "n1", ON_BUS).await.unwrap();
+        pin(&nats, "n1", ON_NATS).await.unwrap();
+        assert!(begin(&nats, "n1", now, "a").await.is_err(), "it is on NATS");
+        assert_eq!(
+            unfinished_on("n1", now).await.unwrap(),
+            0,
+            "nothing was sent"
+        );
+        assert!(begin(&id, "n1", now, "a").await.unwrap());
+        assert!(
+            !begin(&id, "n1", now + TimeDelta::hours(1), "b")
+                .await
+                .unwrap()
+        );
+        assert!(begin(&id, "n1", now, "a").await.unwrap());
+        let until = (now + TimeDelta::hours(1)).timestamp();
+        let open = Unfinished {
+            id: id.clone(),
+            node: "n1".into(),
+            until,
+        };
+        assert_eq!(unfinished(now).await.unwrap(), [open]);
+        ended(&id, "n1", Some(until - 1)).await.unwrap();
+        assert_eq!(
+            unfinished_on("n1", now).await.unwrap(),
+            1,
+            "it was sent again"
+        );
+        let late = now + TimeDelta::hours(1) + FORGOTTEN;
+        assert_eq!(
+            unfinished_on("n1", late - TimeDelta::seconds(1))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            unfinished_on("n1", late + TimeDelta::seconds(1))
+                .await
+                .unwrap(),
+            0
+        );
+        ended(&id, "n1", None).await.unwrap();
+        assert_eq!(unfinished_on("n1", now).await.unwrap(), 0);
+        assert!(begin(&id, "n1", now, "a").await.unwrap());
+        assert_eq!(unfinished_on("n1", now).await.unwrap(), 1);
     }
 
     #[laravel::test(app = crate::testing::testing)]

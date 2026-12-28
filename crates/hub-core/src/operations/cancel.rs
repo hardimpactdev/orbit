@@ -207,7 +207,7 @@ pub(super) async fn send_outcome(
                     let cancel = async {
                         let _held = resend.lock().await;
                         let left = deadline.saturating_duration_since(Instant::now());
-                        bus_orders::call(&state.bus_link, node, &call, CANCEL_CALL, left).await
+                        bus_orders::cancel(&state.bus_link, node, &call, CANCEL_CALL, left).await
                     };
                     tokio::select! {
                         biased;

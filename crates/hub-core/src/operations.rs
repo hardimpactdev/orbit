@@ -1540,7 +1540,7 @@ pub async fn send_order_receipt_outcome(
     crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
     let expires_at = Utc::now() + timeout;
-    let order = match route(state, node, &id).await? {
+    let order = match route(state, node, &id, bus_work(kind, &params.0)).await? {
         // The params are sealed to the node's key: no secret is ever plain text on NATS.
         Route::Nats { recipient } => cancel::Dispatch::Nats {
             order: Order::sealed(id, kind.into(), node, &params.0, expires_at, &recipient)
@@ -1548,7 +1548,7 @@ pub async fn send_order_receipt_outcome(
             recipient,
         },
         Route::Bus => {
-            bus_orders::fits_a_call(timeout)?;
+            bus_orders::fits(timeout)?;
             let signed = bus_orders::sign(node, id, kind, &params.0, expires_at).await?;
             cancel::Dispatch::Bus(signed)
         }
@@ -1576,9 +1576,72 @@ enum Route {
     Bus,
 }
 
+/// What an order does to the message bus that the node may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusWork {
+    None,
+    /// It starts the bus or restarts it, which can fail.
+    Starts,
+    /// It stops the bus for good.
+    Stops,
+}
+
+fn bus_work(kind: &str, params: &Value) -> BusWork {
+    let bus = |role: &Value| role.as_str() == Some(orbit_proto::BUS_ROLE);
+    match kind {
+        action::ROLE_REMOVE if bus(&params["role"]) => BusWork::Stops,
+        action::ROLE_ADD if bus(&params["role"]) => BusWork::Starts,
+        action::NODE_CONVERGE
+            if params["roles"]
+                .as_array()
+                .is_some_and(|roles| roles.iter().any(bus)) =>
+        {
+            BusWork::Starts
+        }
+        _ => BusWork::None,
+    }
+}
+
+/// The transport a new order for `node` takes: the one that reaches it ([`crate::presence::Presence::transport`]), except that
+/// the bus must live as long as the order.
+///
+/// - An order that stops the bus which its node runs would never be answered there, so it goes over NATS, or not at all.
+/// - One that starts or restarts that bus goes over NATS when that has the node.
+/// - The bus counts only while the records name one. While its role is being removed the nodes may still be on it.
+///
+/// None when nobody reaches the node: then its last order says where it comes back.
+async fn choose(
+    state: &AppState,
+    node: &str,
+    work: BusWork,
+) -> Result<Option<Transport>, JobError> {
+    let reached = state.presence.transport(node);
+    let on_nats = state.presence.on_nats(node);
+    let runs_it = work != BusWork::None
+        && db::get_role(node, orbit_proto::BUS_ROLE)
+            .await
+            .map_err(db_err)?
+            .is_some();
+    if runs_it && work == BusWork::Stops && reached == Some(Transport::Bus) && !on_nats {
+        return Err(JobError::coded(
+            "bus.node_not_on_nats",
+            format_args!(
+                "node {node} runs the message bus and is not on NATS, so it could not answer once the bus stopped"
+            ),
+        ));
+    }
+    // A holder without a usable address is no bus either.
+    let named = matches!(crate::bus_link::endpoint(state).await, Ok(Some(_)));
+    Ok(match reached {
+        Some(Transport::Bus) if on_nats && (runs_it || !named) => Some(Transport::Nats),
+        None if !named || runs_it => Some(Transport::Nats),
+        reached => reached,
+    })
+}
+
 /// The way order `id` goes to `node`, saved before anything of it is sent. It never changes afterwards: when the node cannot be
 /// reached there, the order fails there.
-async fn route(state: &AppState, node: &str, id: &str) -> Result<Route, JobError> {
+async fn route(state: &AppState, node: &str, id: &str, work: BusWork) -> Result<Route, JobError> {
     let Some(seal_key) = db::node_seal_key(node).await.map_err(db_err)? else {
         return Err(format!("node {node} not found").into());
     };
@@ -1587,15 +1650,20 @@ async fn route(state: &AppState, node: &str, id: &str) -> Result<Route, JobError
             "node {node} has no seal key yet: its agent sends one with its first heartbeat"
         ))
     };
-    let reached = state.presence.transport(node);
-    let pinned = if seal_key.is_some() || reached == Some(Transport::Bus) {
-        db::order_transports::pin(id, node, reached).await
-    } else {
-        // A new order could not be sent, so nothing is decided about it. One on the bus needs no key.
-        let pinned = db::order_transports::pinned(id, node).await;
-        pinned.map(|pinned| pinned.unwrap_or(Transport::Nats))
+    let pinned = db::order_transports::pinned(id, node).await;
+    let pinned = match pinned.map_err(db_err)? {
+        Some(pinned) => pinned,
+        None => {
+            let chosen = choose(state, node, work).await?;
+            if seal_key.is_none() && chosen != Some(Transport::Bus) {
+                // Nothing can be sent, so nothing is decided either. An order on the bus needs no key.
+                return Err(unsealed());
+            }
+            let pinned = db::order_transports::pin(id, node, chosen).await;
+            pinned.map_err(db_err)?
+        }
     };
-    match pinned.map_err(db_err)? {
+    match pinned {
         Transport::Nats => Ok(Route::Nats {
             recipient: seal_key.ok_or_else(unsealed)?,
         }),
@@ -1612,7 +1680,7 @@ pub async fn cancel_order(
     wait: Duration,
     retry: Duration,
 ) -> Result<rpc::CancelOrderReply, String> {
-    let route = route(state, node, &order.id).await;
+    let route = route(state, node, &order.id, BusWork::None).await;
     match route.map_err(|error| error.to_string())? {
         Route::Nats { recipient } => {
             let sent = state
@@ -1620,7 +1688,7 @@ pub async fn cancel_order(
                 .call_retrying(node, &recipient, order, wait, retry);
             sent.await
         }
-        Route::Bus => bus_orders::call(&state.bus_link, node, order, wait, retry).await,
+        Route::Bus => bus_orders::cancel(&state.bus_link, node, order, wait, retry).await,
     }
 }
 
@@ -1638,8 +1706,8 @@ pub async fn wait_order_receipt(
             format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    let reached = state.presence.transport(node);
-    let pinned = db::order_transports::pin(order_id, node, reached).await;
+    let chosen = choose(state, node, BusWork::None).await?;
+    let pinned = db::order_transports::pin(order_id, node, chosen).await;
     match pinned.map_err(db_err)? {
         Transport::Nats => state.bus.wait_receipt(node, order_id, timeout).await,
         Transport::Bus => bus_orders::wait_receipt(&state.bus_link, node, order_id, timeout).await,
@@ -1664,22 +1732,18 @@ pub async fn recall_order_journal(
             format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    let recipient = match route(state, node, order_id).await? {
+    let recipient = match route(state, node, order_id, BusWork::None).await? {
         Route::Nats { recipient } => recipient,
         Route::Bus => {
-            let call = rpc::OrderOutcome {
-                id: order_id.to_owned(),
-                wait_seconds: 0,
-            };
             let retry = call_retry_window(state, node).min(timeout);
-            let outcome = bus_orders::call(&state.bus_link, node, &call, timeout, retry).await?;
-            return match outcome {
-                rpc::OrderOutcomeReply::Ended(result) => Ok(result),
-                _ => Err(JobError::coded(
+            let recalled =
+                bus_orders::recall(&state.bus_link, node, order_id, timeout, retry).await?;
+            return recalled.ok_or_else(|| {
+                JobError::coded(
                     "operation.no_result",
                     format_args!("node {node} has no result of order {order_id}"),
-                )),
-            };
+                )
+            });
         }
     };
     let expired_at = Utc::now() - chrono::Duration::seconds(60);
@@ -1769,23 +1833,19 @@ mod tests {
         }
     }
 
-    /// Every kind with the params that let it take longest. The bus cancels a call after its longest time, and the Hub needs a
-    /// moment to hear the end.
+    /// Every kind with the params that let it take longest.
     #[test]
-    fn no_order_takes_longer_than_a_call_on_the_bus() {
+    fn no_order_takes_longer_than_a_node_lets_it_on_the_bus() {
         let longest = json!({
             "nested": {}, "seed_archive": {}, "runtime": "docker", "phase": "deliver",
             "timeout_seconds": u64::MAX, "cleanup_timeout_seconds": u64::MAX,
             "restart": vec!["unit"; 32], "databases": vec!["db"; 34], "users": vec!["login"; 3],
         });
         for kind in action::ALL {
-            let budget = order_timeout(kind, &longest) + Duration::from_mins(15);
-            assert!(
-                bus_orders::fits_a_call(budget).is_ok(),
-                "{kind}: {budget:?}"
-            );
+            let budget = order_timeout(kind, &longest);
+            assert!(bus_orders::fits(budget).is_ok(), "{kind}: {budget:?}");
         }
-        let late = bus_orders::fits_a_call(orbit_bus_proto::stream::LONGEST_CALL);
+        let late = bus_orders::fits(Duration::from_hours(24));
         assert_eq!(late.unwrap_err().code(), "operation.too_long");
     }
 

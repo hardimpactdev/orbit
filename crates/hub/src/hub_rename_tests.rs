@@ -24,6 +24,8 @@ struct Fake {
     taken: u64,
     /// Orders it takes just before the Hub stops.
     taken_late: u64,
+    /// The Hub sends an order over the message bus just before it stops.
+    late_on_bus: bool,
     /// Whether the Hub admitted an Operation on the node while the Agent was awaited.
     admitted: Vec<bool>,
     fail: Option<&'static str>,
@@ -58,6 +60,9 @@ impl Host for Fake {
         self.call("stop", "")?;
         self.hub_down = true;
         self.taken += std::mem::take(&mut self.taken_late);
+        if std::mem::take(&mut self.late_on_bus) {
+            rusqlite::Connection::open(&self.database)?.execute_batch(ON_BUS)?;
+        }
         Ok(())
     }
     async fn start_hub(&mut self, _: &str) -> Result<()> {
@@ -704,6 +709,54 @@ fn a_move_that_meets_late_work_leaves_the_agent_at_it() {
     refused(run(f.rename.start()), "hub_rename.orders_open");
     assert_eq!(f.rename.host.calls, ["stop", "serve gateway", "forget hub"]);
     assert_eq!(f.records(), before);
+}
+
+/// An order that the serving node got over the message bus and has not finished, whose Operation is over or never was.
+const ON_BUS: &str = "INSERT INTO order_transports (order_id, node, transport, unfinished_until)
+     SELECT 'firewall-1', name, 'bus', unixepoch() + 600 FROM nodes WHERE nats_key = 'UAGENT'";
+const OFF_BUS: &str = "UPDATE order_transports SET unfinished_until = NULL";
+
+/// No Operation is open and NATS holds nothing, but the Agent works on an order from the message bus.
+#[test]
+fn work_from_the_message_bus_is_never_renamed_away_under() {
+    // Before the Hub stops, and just as it stops. Neither leaves a mark or restarts the Agent.
+    let mut f = Fixture::prepared();
+    let names = f.names();
+    f.exec(ON_BUS);
+    let before = f.records();
+    refused(run(f.rename.start()), "hub_rename.orders_open");
+    assert!(f.rename.host.calls.is_empty(), "{:?}", f.rename.host.calls);
+    assert_eq!(f.records(), before);
+    f.exec("DELETE FROM order_transports");
+    f.rename.host.late_on_bus = true;
+    refused(run(f.rename.start()), "hub_rename.orders_open");
+    let calls = f.rename.host.calls.clone();
+    assert_eq!(
+        calls,
+        [
+            "stop".into(),
+            format!("serve {}", names.0),
+            "forget hub".into()
+        ]
+    );
+    assert_eq!(f.records(), before);
+    // It ended. The order keeps its transport under the new name.
+    f.exec(OFF_BUS);
+    run(f.rename.start()).unwrap();
+    assert_eq!(f.one("SELECT node FROM order_transports"), "hub");
+
+    // The way back, before the Hub stops and just as it stops.
+    f.rename.host.calls.clear();
+    f.exec("UPDATE order_transports SET unfinished_until = unixepoch() + 600");
+    refused(run(f.rename.rollback()), "hub_rename.orders_open");
+    assert!(f.rename.host.calls.is_empty(), "{:?}", f.rename.host.calls);
+    f.exec("DELETE FROM order_transports");
+    f.rename.host.late_on_bus = true;
+    refused(run(f.rename.rollback()), "hub_rename.orders_open");
+    assert_eq!(f.rename.host.calls, ["stop", "serve hub"]);
+    f.exec(OFF_BUS);
+    run(f.rename.rollback()).unwrap();
+    assert_eq!(f.names(), names);
 }
 
 /// The WireGuard hub's records name their node, so neither way renames a node that has become it.

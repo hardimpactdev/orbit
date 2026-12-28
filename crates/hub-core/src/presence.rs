@@ -716,6 +716,14 @@ impl Presence {
             .map(|connection| connection.transport())
     }
 
+    /// Whether NATS reaches the node, whatever the bus has: it has a live main connection there, or is within its disconnect
+    /// grace.
+    #[must_use]
+    pub fn on_nats(&self, node: &str) -> bool {
+        self.seen(node)
+            .is_some_and(|seen| !seen.connections.is_empty() || seen.leaving)
+    }
+
     /// A receiver that changes on every connection change, agent update, expiry, or forget.
     #[must_use]
     pub fn changes(&self) -> watch::Receiver<u64> {

@@ -86,7 +86,7 @@ sequenceDiagram
       T-->>G: Listens on 4470/udp while the source's bus still runs
       Note over S: The source stops its bus before it loses the role
       alt source has an Orbit Agent
-        G->>S: Stop orbit-bus.service and delete its build and config (role.remove bus)
+        G->>S: Stop orbit-bus.service and delete its build and config (role.remove bus), over NATS, as no answer could come over the bus that stops (bus.node_not_on_nats without NATS)
       else source is the agentless serving Hub
         G->>G: sudo systemctl disable --now orbit-bus.service (bus.source_not_stopped when it fails)
       end
