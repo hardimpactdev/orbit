@@ -369,8 +369,12 @@ async fn single(
     let result = admit(host, reviews, task, &repository, &pull).await;
     match &result {
         Ok(()) => {
+            orbit::policy_read(reviews, &repository, task).await?;
             reviews.set_admission_refusal(task, None).await?;
             clear_merge_refused(task).await?;
+        }
+        Err(refusal) if refusal.code == orbit::UNREAD => {
+            orbit::show_unread(reviews, &repository, task, &pull).await?;
         }
         Err(refusal) if is_permanent_merge_refusal_code(refusal.code) => {
             reviews

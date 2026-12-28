@@ -601,6 +601,7 @@ const REQUIRED: &str = "Required checks";
 const PASS: ActionsRun = (REQUIRED, "completed", Some("success"));
 const CI: &str = "tasks.pr_merge.ci_not_green";
 const UNREAD: &str = "tasks.pr_merge.orbit_policy_unread";
+const UNREAD_CAUSE: &str = "Rules of main could not be read";
 
 #[tokio::test]
 async fn orbit_waits_for_its_actions_aggregate_on_both_merge_paths() {
@@ -2124,6 +2125,10 @@ async fn orbit_shows_an_unread_policy_until_it_recovers() {
                         "{name}: {:?}",
                         op.error
                     );
+                    assert_eq!(
+                        admission_refusal(&orbit.s, orbit.task.unwrap()).await,
+                        UNREAD
+                    );
                     assert_operations_hold_none_of(&[TOKEN]).await;
                 }
 
@@ -2134,12 +2139,22 @@ async fn orbit_shows_an_unread_policy_until_it_recovers() {
                 assert!(merges(&github).is_empty());
                 let Some(task) = orbit.task else { return };
                 assert_eq!(admission_refusal(&orbit.s, task).await, Value::Null);
+                assert_eq!(
+                    cause(&orbit.s, task).await,
+                    Value::Null,
+                    "{entry:?}: {name}"
+                );
 
                 // A queued pull request waits for nothing.
                 fail(&mut github.lock().unwrap(), secret.clone());
                 tick().await;
                 assert_eq!(
                     admission_refusal(&orbit.s, task).await,
+                    Value::Null,
+                    "{entry:?}: {name}"
+                );
+                assert_eq!(
+                    cause(&orbit.s, task).await,
                     Value::Null,
                     "{entry:?}: {name}"
                 );
@@ -2170,28 +2185,9 @@ async fn orbit_unread_policy_keeps_every_other_reason() {
             orbit.apply(unavailable).await;
             tick().await;
             assert_eq!(admission_refusal(&orbit.s, task).await, code);
+            assert_ne!(cause(&orbit.s, task).await, UNREAD_CAUSE, "{code}");
             orbit.undo(change).await;
         }
-        // The repair of the base branch and the reruns read their own refusal back.
-        for code in [
-            "main_red",
-            "ci_infra_failure",
-            "ci_retry",
-            "ci_repeated_failure",
-        ] {
-            let code: &'static str = format!("tasks.pr_merge.{code}").leak();
-            db::sql("UPDATE tasks SET admission_refusal = ?1, admission_refused_head = ?2")
-                .unwrap()
-                .bind(code)
-                .bind(HEAD)
-                .statement()
-                .await
-                .unwrap();
-            orbit.apply(unavailable).await;
-            tick().await;
-            assert_eq!(admission_refusal(&orbit.s, task).await, code);
-        }
-        sql("UPDATE tasks SET admission_refusal = NULL, admission_refused_head = NULL").await;
         orbit.restore();
         orbit
             .interrupted(1, Moment::AnsweredBefore, unavailable)
@@ -2257,4 +2253,164 @@ async fn logged(work: impl Future<Output = ()>) -> String {
     work.with_subscriber(subscriber).await;
     let logs = sink.0.lock().unwrap().clone();
     String::from_utf8(logs).unwrap()
+}
+
+/// The cause of the problem `task:show` gives the task, or null.
+async fn cause(s: &TestState, task: i64) -> Value {
+    let (_, shown) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    shown["data"]["problem"]["cause"].clone()
+}
+
+fn rules_unavailable(github: &mut GitHub) {
+    github.rules = Some((StatusCode::SERVICE_UNAVAILABLE, String::new()));
+}
+
+/// Whichever read of the pass fails, and whatever the task recorded before, a person sees that the rules of `main` could
+/// not be read. The first complete read ends that, and the pull request goes on.
+#[tokio::test]
+async fn orbit_shows_an_unread_policy_from_every_read_and_beside_every_wait() {
+    /// What the task is in when the read fails, by the statement that puts it there.
+    const EARLIER: [(&str, Option<&str>, Option<&str>); 6] = [
+        // The reads before admission: the refresh of a pending rerun comes first.
+        (
+            "a pending rerun",
+            Some("INSERT INTO task_ci_retries (project_id, pull_request, head_sha, task_id, run_id, attempt, state,
+                      signatures, evidence, claimed_at, updated_at)
+                  SELECT project_id, 61, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', id, 5, 1, 'pending', '[]',
+                      'evidence', strftime('%Y-%m-%dT%H:%M:%fZ'), strftime('%Y-%m-%dT%H:%M:%fZ') FROM tasks"),
+            Some("tasks.pr_merge.ci_retry"),
+        ),
+        ("a base branch repair", None, Some("tasks.pr_merge.main_red")),
+        ("an outage", None, Some("tasks.pr_merge.ci_infra_failure")),
+        ("a repeated failure", None, Some("tasks.pr_merge.ci_repeated_failure")),
+        // Left from an earlier pass: neither says why the pull request waits now.
+        ("an old refusal", None, Some("tasks.pr_merge.ci_not_green")),
+        (
+            "an admission whose dequeue was never delivered",
+            Some("UPDATE task_publications SET pr_enqueued_at = '2026-12-20T10:00:00.000000Z'"),
+            None,
+        ),
+    ];
+    for (name, statement, waits) in EARLIER {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, Entry::Sweep).await;
+            let task = orbit.task.unwrap();
+            if let Some(statement) = statement {
+                sql(statement).await;
+            }
+            if let Some(code) = waits {
+                db::sql("UPDATE tasks SET admission_refusal = ?1, admission_refused_head = ?2, admission_refused_at = ?3")
+                    .unwrap()
+                    .bind(code)
+                    .bind(HEAD)
+                    .bind(db::ts(Utc::now()))
+                    .statement()
+                    .await
+                    .unwrap();
+            }
+            rules_unavailable(&mut github.lock().unwrap());
+            for _ in 0..2 {
+                tick().await;
+                assert_eq!(cause(&orbit.s, task).await, UNREAD_CAUSE, "{name}");
+                // What a repair or a rerun reads back is still there.
+                let kept = waits.filter(|code| *code != CI).unwrap_or(UNREAD);
+                assert_eq!(admission_refusal(&orbit.s, task).await, kept, "{name}");
+                no_writes(&github);
+            }
+            orbit.restore();
+            orbit.admit().await;
+            assert_eq!(cause(&orbit.s, task).await, Value::Null, "{name}");
+            assert_eq!(admission_refusal(&orbit.s, task).await, Value::Null, "{name}");
+            assert_eq!(enqueues(&github), [61], "{name}");
+            assert!(merges(&github).is_empty());
+        })
+        .await;
+    }
+}
+
+/// An approved draft only waits for its CI before Orbit marks it ready, so an unread policy is what a person sees there
+/// too. A draft still in review waits for that, and one a person made waits for them.
+#[tokio::test]
+async fn orbit_shows_an_unread_policy_on_its_approved_draft() {
+    for auto_merge in [true, false] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, Entry::Sweep).await;
+            let task = orbit.task.unwrap();
+            if !auto_merge {
+                orbit.apply(AUTO_MERGE_OFF).await;
+            }
+            redraft(&mut github.lock().unwrap());
+            rules_unavailable(&mut github.lock().unwrap());
+            tick().await;
+            assert_ne!(cause(&orbit.s, task).await, UNREAD_CAUSE);
+
+            sql("INSERT INTO task_workflows (task_id, state) SELECT id, '{}' FROM tasks WHERE true
+                 ON CONFLICT (task_id) DO NOTHING")
+            .await;
+            db::sql("UPDATE task_workflows SET state = json(?1)")
+                .unwrap()
+                .bind(
+                    json!({"work": task, "step": {"Approved": HEAD},
+                        "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"}})
+                    .to_string(),
+                )
+                .statement()
+                .await
+                .unwrap();
+            managed_draft(task, HEAD, DraftReview::Received).await;
+            orbit.apply(NO_APPROVAL).await;
+            tick().await;
+            assert_ne!(cause(&orbit.s, task).await, UNREAD_CAUSE);
+            sql("UPDATE task_agents SET role = 'reviewer'").await;
+
+            tick().await;
+            assert_eq!(cause(&orbit.s, task).await, UNREAD_CAUSE);
+            no_writes(&github);
+
+            github.lock().unwrap().rules = None;
+            orbit.admit().await;
+            assert_eq!(cause(&orbit.s, task).await, Value::Null);
+            let gh = github.lock().unwrap();
+            assert_eq!(gh.ready_calls, 1);
+            assert_eq!(gh.enqueues.len(), usize::from(auto_merge));
+            assert!(gh.merges.is_empty());
+        })
+        .await;
+    }
+}
+
+/// A manual attempt shows its reason on the task too, and the next one that reads the rules ends it. A pull request
+/// someone queued on GitHub waits for nothing, though Orbit recorded no admission.
+#[tokio::test]
+async fn orbit_manual_admission_shows_and_ends_an_unread_policy() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let orbit = Orbit::new(&app, &github, Entry::Manual).await;
+        let task = orbit.task.unwrap();
+        rules_unavailable(&mut github.lock().unwrap());
+        github.lock().unwrap().queued = vec![61];
+        orbit.admit().await;
+        assert_eq!(orbit.reason().await.unwrap(), UNREAD);
+        tick().await;
+        assert_eq!(cause(&orbit.s, task).await, Value::Null);
+
+        github.lock().unwrap().queued.clear();
+        orbit.admit().await;
+        assert_eq!(cause(&orbit.s, task).await, UNREAD_CAUSE);
+        assert_eq!(admission_refusal(&orbit.s, task).await, UNREAD);
+        no_writes(&github);
+
+        orbit.restore();
+        orbit.admit().await;
+        assert_eq!(cause(&orbit.s, task).await, Value::Null);
+        assert_eq!(admission_refusal(&orbit.s, task).await, Value::Null);
+        assert_eq!(enqueues(&github), [61]);
+        assert!(merges(&github).is_empty());
+    })
+    .await;
 }

@@ -15,6 +15,10 @@ use super::{
     dependency_group, github_error, mutation_error, not_ready, outside_author, outside_task,
     reactive, same_repository,
 };
+use crate::{
+    model::HoldReason,
+    problem::{self, Decision},
+};
 
 /// The default branch whose merge queue is the only way in.
 const BRANCH: &str = "main";
@@ -124,6 +128,62 @@ pub(super) fn unread(repository: &Repository, base: &str, error: Error) -> Refus
             "Orbit could not read what {BRANCH} requires: {error}. It reads that again by itself. If this stays, a repository administrator of {ORBIT_REPOSITORY} must check the rules of {BRANCH} and GitHub's status."
         ),
     )
+}
+
+/// Shows on `task` that `unread` keeps its otherwise eligible `pull` waiting. A refusal the task waits with is read back by
+/// the repairs, reruns and outages it names, so it stays and the hold beside it says this. A queued pull request waits for
+/// nothing: GitHub says whether it is, and only without that answer the recorded admission does.
+pub(super) async fn show_unread(
+    reviews: &dyn TaskReviews,
+    repository: &Repository,
+    task: i64,
+    pull: &PullRequest,
+) -> HostResult<()> {
+    let head = Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
+    let queued = match queue(repository, pull, &head).await {
+        Ok(state) => state == QueueState::Queued,
+        Err(refusal) if reactive::RECORDED.contains(&refusal.code) => false,
+        Err(_) => crate::publish::admitted(task).await?.is_some(),
+    };
+    if queued {
+        return problem::settle(task, Decision::Policy, None).await;
+    }
+    problem::settle(task, Decision::Policy, Some(HoldReason::PolicyUnread)).await?;
+    if !waits(reviews, task).await? {
+        reviews
+            .set_admission_refusal(task, Some(UNREAD.to_owned()))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Ends what [`show_unread`] showed, once the policy was read completely.
+pub(super) async fn policy_read(
+    reviews: &dyn TaskReviews,
+    repository: &Repository,
+    task: i64,
+) -> HostResult<()> {
+    if !is_orbit(&repository.name) {
+        return Ok(());
+    }
+    problem::settle(task, Decision::Policy, None).await?;
+    if reviews.admission_refusal(task).await?.as_deref() == Some(UNREAD) {
+        reviews.set_admission_refusal(task, None).await?;
+    }
+    Ok(())
+}
+
+/// Whether the task waits with a refusal that later passes read back.
+pub(super) async fn waits(reviews: &dyn TaskReviews, task: i64) -> HostResult<bool> {
+    Ok(matches!(
+        reviews.admission_refusal(task).await?.as_deref(),
+        Some(
+            super::repairs::MAIN_RED
+                | super::red_ci::CI_INFRA_FAILURE
+                | super::retry::CI_RETRY
+                | super::retry::CI_REPEATED
+        )
+    ))
 }
 
 /// Whether `pull` is in the merge queue of `main` at `head` or may enter it. Its head, base and queue and the queue of

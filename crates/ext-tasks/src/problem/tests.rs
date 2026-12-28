@@ -591,6 +591,31 @@ async fn a_new_live_head_starts_over(_app: Application) {
     assert_ne!(problem(&host, id).await, Value::Null);
 }
 
+/// Rules GitHub did not answer show at once beside the refusal the task waits with, never in place of a hold that says
+/// more, and go with their own decision.
+#[laravel::test(app = app)]
+async fn an_unread_policy_shows_beside_the_refusal_and_after_every_other_hold(_app: Application) {
+    let host = fake("awake").await;
+    let id = task("waiting_for_review").await;
+    let policy = async |hold| settle(id, Decision::Policy, hold).await.unwrap();
+    for code in [MAIN_RED, "tasks.pr_merge.ci_retry"] {
+        refuse(id, Some(code)).await;
+        policy(Some(HoldReason::PolicyUnread)).await;
+        let shown = problem(&host, id).await;
+        assert_eq!(shown["cause"], "Rules of main could not be read", "{code}");
+        assert_eq!(find(id).await.admission_refusal.as_deref(), Some(code));
+        policy(None).await;
+        assert_eq!(problem(&host, id).await, Value::Null, "{code}");
+    }
+    settle(id, Decision::Conflict, Some(HoldReason::ConflictMoved))
+        .await
+        .unwrap();
+    policy(Some(HoldReason::PolicyUnread)).await;
+    assert_eq!(problem(&host, id).await["cause"], "Merge conflict");
+    policy(None).await;
+    assert_eq!(problem(&host, id).await["cause"], "Merge conflict");
+}
+
 /// A person's re-draft outranks every hold and refusal; a draft someone else pushed to waits its hour.
 #[laravel::test(app = app)]
 async fn a_draft_is_judged_by_who_changed_it(_app: Application) {

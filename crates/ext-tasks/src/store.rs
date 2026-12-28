@@ -631,7 +631,10 @@ pub(crate) async fn hold_merge(
     .bind(task)
     .bind(hold.as_str())
     .bind(ts(now))
-    .bind(decision != Decision::BaseRepair)
+    .bind(!matches!(
+        decision,
+        Decision::BaseRepair | Decision::Policy
+    ))
     .update()
     .await?
         > 0)

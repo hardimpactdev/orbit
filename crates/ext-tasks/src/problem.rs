@@ -280,6 +280,7 @@ fn hold_text(reason: Option<HoldReason>) -> Refused {
             ));
         }
         Some(HoldReason::Redrafted) => return Refused::Never,
+        Some(HoldReason::PolicyUnread) => POLICY_UNREAD,
         None => CANNOT_MERGE,
     })
 }
@@ -303,6 +304,11 @@ const CANNOT_MERGE: Text = text(
 const WRONG_AUTHOR: Text = text(
     "Pull request from someone else",
     "Orbit did not open this pull request, so it does not merge it. Merge it by hand if it is right.",
+);
+
+const POLICY_UNREAD: Text = text(
+    "Rules of main could not be read",
+    "GitHub did not completely answer what main requires, so the pull request waits and Orbit tries again by itself. If this stays, a repository administrator must check the rules of main and GitHub's status.",
 );
 
 const WRONG_PLACE: Text = text(
@@ -375,10 +381,7 @@ fn refusal_text(code: &str) -> Refused {
             "Default branch is not main",
             "GitHub does not show main as the default branch of Orbit's own repository, so the pull request waits. A repository administrator must make main the default branch again.",
         )),
-        "tasks.pr_merge.orbit_policy_unread" => Refused::AtOnce(text(
-            "Rules of main could not be read",
-            "GitHub did not completely answer what main requires, so the pull request waits and Orbit tries again by itself. If this stays, a repository administrator must check the rules of main and GitHub's status.",
-        )),
+        "tasks.pr_merge.orbit_policy_unread" => Refused::AtOnce(POLICY_UNREAD),
         "tasks.pr_merge.orbit_queue" => Refused::AtOnce(text(
             "No merge queue on main",
             "Orbit's own pull requests merge only through the merge queue of main, and GitHub shows none for this one. A repository administrator must restore it on GitHub.",
@@ -406,6 +409,8 @@ pub(crate) enum Decision {
     Ownership,
     /// Whether a person turned the ready pull request back into a draft.
     Redraft,
+    /// Whether GitHub answered what Orbit's own `main` requires. Any other hold says more and stays.
+    Policy,
 }
 
 impl HoldReason {
@@ -424,6 +429,7 @@ impl HoldReason {
                 Decision::Ownership
             }
             Self::Redrafted => Decision::Redraft,
+            Self::PolicyUnread => Decision::Policy,
         }
     }
 }
