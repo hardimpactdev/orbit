@@ -40,6 +40,8 @@ struct Git {
     base: String,
     candidate: String,
     drift: AtomicBool,
+    /// Conn Server's answer about the task checkout, while set; otherwise it is clean.
+    work: Mutex<Option<Value>>,
 }
 
 fn git(at: &Path, args: &[&str]) -> String {
@@ -99,6 +101,7 @@ impl Git {
             base,
             candidate,
             drift: false.into(),
+            work: Mutex::default(),
         })
     }
 
@@ -115,7 +118,6 @@ impl Git {
     }
 
     fn verify(&self, checkout: &TaskCheckout) -> Result<Value, ActionError> {
-        assert_eq!(checkout.commit.as_str(), self.candidate);
         assert!(checkout.branch.starts_with("task-"));
         if git(&self.guest, &["rev-parse", "HEAD"]) != checkout.commit.as_str() {
             return Err(ActionError::coded(
@@ -215,9 +217,16 @@ impl Git {
                 self.verify(&serde_json::from_value(params.clone()).unwrap())
             }
             // `{}` is no `task.work` reply, so the fake answers Conn Server's clean read of the task checkout.
-            action::INSTANCE_DESTROY
-            | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
-            | rpc::kind::TASK_WORK => Ok(json!({})),
+            rpc::kind::TASK_WORK => {
+                let work = self.work.lock().unwrap().clone();
+                Ok(work.unwrap_or_else(|| json!({})))
+            }
+            action::INSTANCE_WAKE => {
+                Ok(json!({"wake": "resumed", "restore": "complete", "automatic_sleep": true}))
+            }
+            action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
+                Ok(json!({}))
+            }
             // A published task that only waits parks its task instance (`task/park-and-wake`): freeze only.
             action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen", "plan": "ready"})),
             rpc::kind::TASK_HISTORY => Ok(crate::api::tests::history_answer(params)),
@@ -557,80 +566,85 @@ async fn parked(app: &Application, instance: i64) {
     assert_eq!(sleep.input["freeze_only"], true);
 }
 
+/// A test Hub on real NATS whose node answers from `git` and whose GitHub is `api`.
+fn publishing_app(nats: async_nats::Client, git: Arc<Git>, api: String) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        state.github_api = api.as_str().into();
+        state.task_git_remote = Some(git.remote.clone());
+        state.nats = nats.clone();
+        let agent = bus::fake::Agent::new({
+            let nats = nats.clone();
+            let git = Arc::clone(&git);
+            move |kind, params| git.order(&nats, kind, params)
+        });
+        state.bus = Arc::new(bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Brings the node online with the Project's default Instance, seeded at the base commit.
+async fn seeded(app: &Application, s: &TestState, project: i64, git: &Git) {
+    s.bus.setup().await.unwrap();
+    let state = app.resolve::<AppState>().await;
+    crate::objects::bucket(&state.nats, object::out_bucket(&state.subject_prefix, NODE))
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now)
+        .await
+        .unwrap();
+    db::access::set_address(NODE, Some("10.44.0.42"))
+        .await
+        .unwrap();
+    db::set_role(NODE, "app-dev", "active", now).await.unwrap();
+    crate::presence::test_seen(NODE, "0.1.0", now)
+        .await
+        .unwrap();
+    db::record_seal_key(NODE, &s.bus.agent().unwrap().seal_key(NODE))
+        .await
+        .unwrap();
+    orbit_hub_test_support::github::store_app(orbit_hub_test_support::github::TEST_KEY).await;
+    let (status, body) = call(
+        s,
+        axum::http::Method::PATCH,
+        "/api/v1/projects/shop",
+        Some(json!({"default_branch":"main"})),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let seed = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: NODE.into(),
+            worker_node: None,
+            name: "default".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_seed(seed.id, &format!("seed-{}", git.base), &git.base, now)
+        .await
+        .unwrap();
+    db::instances::set_status(seed.id, "active", now)
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review() {
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     let git = Git::new();
     let (github, api) = GitHub::start(Arc::clone(&git)).await;
-    let nats = live.hub.clone();
-    let app = crate::app::testing_mcp_with({
-        let git = Arc::clone(&git);
-        move |state| {
-            state.github_api = api.as_str().into();
-            state.task_git_remote = Some(git.remote.clone());
-            state.nats = nats.clone();
-            let agent = bus::fake::Agent::new({
-                let nats = nats.clone();
-                let git = Arc::clone(&git);
-                move |kind, params| git.order(&nats, kind, params)
-            });
-            state.bus =
-                Arc::new(bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
-        }
-    });
+    let app = publishing_app(live.hub.clone(), Arc::clone(&git), api);
     app.scope(async || {
         let (s, project) = ready(&app).await;
-        s.bus.setup().await.unwrap();
-        let state = app.resolve::<AppState>().await;
-        crate::objects::bucket(&state.nats, object::out_bucket(&state.subject_prefix, NODE))
-            .await
-            .unwrap();
-        let now = chrono::Utc::now();
-        db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now)
-            .await
-            .unwrap();
-        db::access::set_address(NODE, Some("10.44.0.42"))
-            .await
-            .unwrap();
-        db::set_role(NODE, "app-dev", "active", now).await.unwrap();
-        crate::presence::test_seen(NODE, "0.1.0", now)
-            .await
-            .unwrap();
-        db::record_seal_key(NODE, &s.bus.agent().unwrap().seal_key(NODE))
-            .await
-            .unwrap();
-        orbit_hub_test_support::github::store_app(orbit_hub_test_support::github::TEST_KEY).await;
-        let (status, body) = call(
-            &s,
-            axum::http::Method::PATCH,
-            "/api/v1/projects/shop",
-            Some(json!({"default_branch":"main"})),
-        )
-        .await;
-        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        let seed = db::instances::insert(
-            &db::instances::NewInstance {
-                project_id: project,
-                node: NODE.into(),
-                worker_node: None,
-                name: "default".into(),
-                branch: Some("main".into()),
-                root: None,
-                domain: None,
-                source_instance_id: None,
-                environment: serde_json::Map::new(),
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        db::instances::set_seed(seed.id, &format!("seed-{}", git.base), &git.base, now)
-            .await
-            .unwrap();
-        db::instances::set_status(seed.id, "active", now)
-            .await
-            .unwrap();
+        seeded(&app, &s, project, &git).await;
 
         // The Project still refuses the old publication setting.
         let (status, body) = call(
@@ -768,6 +782,88 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
                 .contains(&git.candidate)
         );
         assert_eq!(writes[3].1["variables"]["id"], "PR_existing");
+    })
+    .await;
+}
+
+/// A parked task whose only work is commits that were never published: `task:cancel` wakes it, exports the branch with real
+/// Git, proves the bundle, stores it and only then removes the Instance. What it stored gives the work back in a fresh
+/// clone, and nothing reached the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_cancelled_task_gives_its_unpublished_commits_back() {
+    let live = crate::nats_auth::tests::Live::start(&[]).await;
+    let git = Git::new();
+    let (_github, api) = GitHub::start(Arc::clone(&git)).await;
+    let app = publishing_app(live.hub.clone(), Arc::clone(&git), api);
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        seeded(&app, &s, project, &git).await;
+        // The publication fails, because the checkout moved on: the task has no pull request and parks.
+        git.drift.store(true, Ordering::SeqCst);
+        let (task, instance, branch) = checked_task(&app, &s, project, &git.candidate, None).await;
+        parked(&app, i64::try_from(instance).unwrap()).await;
+        std::fs::write(git.guest.join("change.txt"), "never published").unwrap();
+        let head = commit(&git.guest, "unpublished work");
+        *git.work.lock().unwrap() = Some(json!({
+            "readAt": "2026-12-28T10:00:00.000Z", "state": "dirty", "truncated": false,
+            "checkouts": [{
+                "path": orbit_proto::INSTANCE_WORKSPACE, "projectId": "p1", "threadIds": [], "reason": null,
+                "work": {
+                    "state": "dirty", "branch": branch, "headCommit": head, "hasRemote": true,
+                    "hasUpstream": false, "aheadOfUpstream": 0, "behindUpstream": 0, "stashes": 0,
+                    "unpushed": {"count": 3, "head": 3, "branches": [{"name": branch, "count": 3}],
+                                 "commits": [], "truncated": false},
+                    "uncommitted": {"files": 0, "insertions": 0, "deletions": 0, "paths": [],
+                                    "truncated": false, "exact": true}
+                }
+            }]
+        }));
+
+        let path = format!("{T}/{task}/cancel");
+        let (status, cancel) = call(&s, axum::http::Method::POST, &path, None).await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{cancel}");
+        let state = app.resolve::<AppState>().await;
+        let mut releases = state.locks.releases(Some(Duration::from_secs(30)));
+        loop {
+            let shown = show(&s, &task).await;
+            if shown["status"] == "cancelled" {
+                break;
+            }
+            assert!(shown["needs_attention"] != "unsaved_work", "{shown}");
+            assert!(releases.next().await, "the cancel did not settle: {shown}");
+        }
+        let removed = s.bus.agent().unwrap().runs();
+        assert!(removed.iter().any(|run| run.kind == action::INSTANCE_DESTROY));
+        // Only the default branch is on the remote, at the commit it had.
+        assert!(git.remote_head(&branch).is_none());
+        assert_eq!(git.remote_head("main").as_deref(), Some(git.base.as_str()));
+
+        // The resumed cancel's Operation names the bundle.
+        let result = last_op("tasks.cancel").await.unwrap().result.unwrap();
+        let kept = &result["recovery_bundles"][0];
+        assert_eq!(kept["head_commit"], head, "{result}");
+        assert_eq!(kept["base_commit"], git.base);
+        std::fs::remove_dir_all(&git.guest).unwrap();
+        let answer = crate::api::tests::HubRequests::request(
+            &s.app,
+            axum::http::Method::GET,
+            kept["download"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(answer.status(), axum::http::StatusCode::OK);
+        let folder = git.scratch.path();
+        std::fs::write(folder.join("task.bundle"), answer.bytes()).unwrap();
+        self::git(folder, &["clone", "-q", git.remote.to_str().unwrap(), "restored"]);
+        let restored = folder.join("restored");
+        let refspec = format!("{branch}:recovered/{branch}");
+        self::git(&restored, &["fetch", "-q", "../task.bundle", &refspec]);
+        self::git(&restored, &["switch", "-q", &format!("recovered/{branch}")]);
+        assert_eq!(self::git(&restored, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            std::fs::read_to_string(restored.join("change.txt")).unwrap(),
+            "never published"
+        );
     })
     .await;
 }

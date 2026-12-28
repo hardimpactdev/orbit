@@ -504,6 +504,7 @@
               "api/task/turn",
               "api/task/finish",
               "api/task/cancel",
+              "api/task/recovery-bundle",
               "api/task/complete",
               "api/task/archive",
               "api/task/brief-review",

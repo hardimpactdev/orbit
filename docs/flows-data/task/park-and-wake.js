@@ -167,6 +167,8 @@
       "      G-)I: Request one safety wake and resume the end<br/>see task/cancel and task/complete",
       "      G->>I: Read unsaved work before removal<br/>retry failed reads for up to 30 seconds",
       "      %%> What it does:",
+      "      %%> - each `task:cancel` request may wake the Instance once; all completions of a task share one safety wake",
+      "      %%> - a cancel stores commits that were never published as a recovery bundle first",
       "      %%> - a failed wake, an unreadable Instance or unsaved or unknown work keeps the Instance and flags `unsaved_work`",
       "    end",
       "    G->>I: Destroy the task instance once cleared<br/>instance.destroy",

@@ -7798,3 +7798,95 @@ async fn task_objective_direct_todo_command_and_note_start(app: Application) {
         assert!(reserved(id).await.is_some());
     }
 }
+
+/// `task:recovery-bundle` over the real router: JSON names each kept bundle, any other request gets the exact bytes, and
+/// neither answers for a caller, a task or bytes it should not.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn a_recovery_bundle_is_described_and_downloaded(app: Application) {
+    use sha2::Digest as _;
+    let (s, project) = ready(&app).await;
+    let (status, created) = create(
+        &s,
+        json!({"project_id": project, "title": "Cancelled", "status": "backlog", "brief": READY, "objectives": command()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let task = created["data"]["id"].as_i64().unwrap();
+    let (old, new) = ("a".repeat(40), "b".repeat(40));
+    for (head, bytes) in [(&old, &b"\x00older\xff"[..]), (&new, b"\x00newer\xff")] {
+        db::sql(
+            "INSERT INTO task_recovery_bundles
+                 (task_id, repository, branch, head_commit, base_branch, base_commit, sha256, size_bytes, bundle, created_at)
+             VALUES (?1, 'https://github.com/acme/shop.git', 'task-1', ?2, 'main', ?3, ?4, ?5, ?6, '2026-12-28T10:00:00Z')",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(head.clone())
+        .bind("c".repeat(40))
+        .bind(format!("{:x}", sha2::Sha256::digest(bytes)))
+        .bind(i64::try_from(bytes.len()).unwrap())
+        .bind(bytes.to_vec())
+        .statement()
+        .await
+        .unwrap();
+    }
+    let path = format!("{T}/{task}/recovery-bundle");
+    let get = async |uri: &str, accept: Option<&str>| {
+        let mut request = crate::api::tests::HubRequests::request(&s.app, Method::GET, uri);
+        if let Some(accept) = accept {
+            request = request.header("accept", accept);
+        }
+        request.await
+    };
+
+    // The bundle is source code: a peer the Hub does not know gets none of it.
+    let stranger = MakesHttpRequests::request(&app, Method::GET, &path).await;
+    assert_eq!(stranger.status(), StatusCode::FORBIDDEN);
+
+    let described = get(&path, Some("application/json")).await;
+    assert_eq!(described.status(), StatusCode::OK);
+    let described: Value = serde_json::from_slice(described.bytes()).unwrap();
+    let kept = described["data"].as_array().unwrap();
+    assert_eq!(kept.len(), 2, "{described}");
+    assert_eq!(kept[0]["head_commit"], new);
+    assert_eq!(kept[0]["download"], format!("{path}?commit={new}"));
+    assert!(
+        kept[0]["restore"]
+            .as_str()
+            .unwrap()
+            .contains("task-1:recovered/task-1"),
+        "{described}"
+    );
+    let (mcp, error) = tool(&s, "task-recovery-bundle", json!({"task": task})).await;
+    assert!(!error, "{mcp}");
+    assert_eq!(mcp, described);
+
+    let newest = get(&path, None).await;
+    assert_eq!(newest.status(), StatusCode::OK);
+    assert_eq!(newest.bytes().to_vec(), b"\x00newer\xff");
+    assert_eq!(
+        newest.headers()["content-disposition"],
+        format!("attachment; filename=\"task-{task}.bundle\"")
+    );
+    let named = get(kept[1]["download"].as_str().unwrap(), None).await;
+    assert_eq!(named.bytes().to_vec(), b"\x00older\xff");
+
+    let unknown = get(&format!("{path}?commit={}", "d".repeat(40)), None).await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    for query in ["commit=HEAD", "commit=abc", "limit=1"] {
+        let (status, body) = call(&s, Method::GET, &format!("{path}?{query}"), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+    }
+    let (status, body) = call(&s, Method::GET, &format!("{T}/999/recovery-bundle"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Bytes that are no longer what Orbit verified are never handed out as the work.
+    db::sql("UPDATE task_recovery_bundles SET bundle = x'00' WHERE head_commit = ?1")
+        .unwrap()
+        .bind(new)
+        .statement()
+        .await
+        .unwrap();
+    let (status, body) = call(&s, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}

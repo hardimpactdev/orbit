@@ -25,6 +25,7 @@ use hardened::HardenedGit;
 
 pub mod base_update;
 pub mod grouped;
+pub mod recovery;
 
 #[derive(Clone, Copy)]
 pub enum Remote<'a> {

@@ -8,16 +8,21 @@
 //! Conn Server's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list
 //! both read `clean` there. Anything else holds the end: dirty, untracked, unpushed or stashed work, a row Conn Server could
 //! not read, an unknown state, a truncated list, a missing task checkout, or a read that failed. A held end keeps the
-//! task instance and flags `unsaved_work` with what was found. Nothing is committed, pushed, uploaded or discarded.
+//! task instance and flags `unsaved_work` with what was found. Nothing is committed, pushed or discarded.
+//!
+//! A cancel loses commits that were never published, and the agents cannot push them. When commits on the checked-out task
+//! branch are all there is to lose, the Hub keeps them as a verified bundle ([`crate::recovery`]) and the cancel goes on.
+//! Any other work holds it.
 //!
 //! Orbit pushes a task branch from Hub, so the guest has no remote-tracking ref for it and Conn Server counts its
 //! published commits as unpushed. In a task checkout they count as saved only when HEAD, on its checked-out branch, is
 //! the commit Orbit recorded as published and every unpushed commit on any local branch is one of HEAD's.
 //!
-//! A sleeping task instance is woken at most once per end for this check (doc 331, Option A): the end records its
+//! A sleeping task instance is woken for this check at most once per completion, and once per explicit `task:cancel`
+//! (doc 331, Option A; [`store::open_cancel_attempt`]): the end records its
 //! pending teardown and the spent safety wake, releases the task lock and lets the wake ([`crate::wake`]) run without it,
 //! within [`TEARDOWN_SAFETY_WAKE_TIMEOUT`]. The wake's end takes the task lock again and runs the end once more. A wake
-//! that fails or times out holds the end as unknown work; no retry and no later merge wakes the task instance again for
+//! that fails or times out holds the end as unknown work; nothing that runs by itself wakes the task instance again for
 //! that end. Reads never wake a task instance.
 //!
 //! An automated implementer's settled handoff reads the same snapshot ([`handoff`]) and is taken only from a clean task
@@ -44,6 +49,9 @@ use crate::{
     store::{self, Row, TaskInstance},
     tasks, wake, workflow,
 };
+
+/// How often a cancel keeps the task branch and reads the checkout again before it gives up on one that keeps changing.
+const PRESERVE_ATTEMPTS: usize = 3;
 
 /// How long the one safety wake of a teardown may take before its work counts as unknown. Its own short deadline, not
 /// the provisioning timeout: an end must not wait hours for a task instance that cannot wake.
@@ -242,6 +250,51 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commi
     out
 }
 
+/// Why the commits of the task checkout are not all on the task branch `branch`: another branch or none is checked out,
+/// or another local branch holds commits too.
+fn astray(work: &Work, expected: &[Vec<&str>], branch: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for row in &work.checkouts {
+        if !expected
+            .iter()
+            .any(|paths| paths.contains(&row.path.as_str()))
+        {
+            continue;
+        }
+        let Some(checkout) = &row.work else { continue };
+        if checkout.unpushed.count == 0 {
+            continue;
+        }
+        if let Some(problem) = off_branch(checkout, branch) {
+            out.push(problem);
+        } else if checkout.unpushed.count != checkout.unpushed.head {
+            out.push(format!(
+                "the task checkout holds commits that are not on the task branch {branch}"
+            ));
+        }
+    }
+    out
+}
+
+/// What the task checkout has checked out instead of the task branch `branch`.
+fn off_branch(checkout: &CheckoutWork, branch: &str) -> Option<String> {
+    if checkout.branch.as_deref() == Some(branch) {
+        return None;
+    }
+    let found = checkout.branch.as_deref().map_or_else(
+        || "no branch (detached HEAD)".to_owned(),
+        |name| {
+            quoted(name).map_or_else(
+                || "another branch".to_owned(),
+                |name| format!("branch {name}"),
+            )
+        },
+    );
+    Some(format!(
+        "the task checkout is on {found}, not on the task branch {branch}"
+    ))
+}
+
 /// What stands for a name that looks like a credential in a message.
 const WITHHELD: &str = "a name that looks like a credential";
 
@@ -360,20 +413,7 @@ pub(crate) fn reconcile_handoff(work: &Work, expected: &[Vec<&str>], branch: &st
             .iter()
             .any(|paths| paths.contains(&row.path.as_str()));
         if task_checkout {
-            if checkout.branch.as_deref() != Some(branch) {
-                let found = checkout.branch.as_deref().map_or_else(
-                    || "no branch (detached HEAD)".to_owned(),
-                    |name| {
-                        quoted(name).map_or_else(
-                            || "another branch".to_owned(),
-                            |name| format!("branch {name}"),
-                        )
-                    },
-                );
-                unsafe_work.push(format!(
-                    "the task checkout is on {found}, not on the task branch {branch}"
-                ));
-            }
+            unsafe_work.extend(off_branch(checkout, branch));
             head = checkout.head_commit.as_deref().and_then(Commit::parse);
             if head.is_none() {
                 unknown.push("the task checkout has no readable HEAD".to_owned());
@@ -485,13 +525,31 @@ fn verb(end: End) -> &'static str {
     }
 }
 
-/// The message of an end held for `problems`.
-fn held_message(end: End, problems: &[String]) -> String {
+/// The message of an end held for `problems`, with `next`: how to go on without losing anything.
+fn held_message(end: End, problems: &[String], next: &str) -> String {
     format!(
-        "The task Instance was kept: its unsaved work could not be confirmed safe. {}. Save or push the work and repeat {}, or repeat it with force: true to remove the task Instance anyway.",
+        "The task Instance was kept: its unsaved work could not be confirmed safe. {}. {next} To discard what is left in it, use {} with force: true.",
         problems.join("; "),
         verb(end)
     )
+}
+
+/// How to go on from work that was read. The agents cannot push, so nobody is told to.
+fn save_first(end: End, branch: &str) -> String {
+    match end {
+        End::Cancel => format!(
+            "To keep the work, commit all of it on the task branch {branch} in the task Instance, leave no stash and no commit on another branch, and repeat task:cancel: Orbit then keeps those commits as a recovery bundle."
+        ),
+        End::Complete => "Copy what you still need out of the task Instance and remove it there, then repeat task:complete.".to_owned(),
+    }
+}
+
+/// How to go on from a task instance that sleeps and was not read.
+fn wake_first(end: End) -> &'static str {
+    match end {
+        End::Cancel => "Repeat task:cancel to wake it and look again.",
+        End::Complete => "Wake it with task:wake, then repeat task:complete.",
+    }
 }
 
 /// Holds the end: keeps the task instance and flags `unsaved_work` with `message`.
@@ -530,7 +588,7 @@ pub(crate) async fn wake_failed(task: i64, end: End, error: &Refusal) -> Refusal
             error.message.trim_end().trim_end_matches('.')
         )
     };
-    hold(task, held_message(end, &[problem])).await
+    hold(task, held_message(end, &[problem], wake_first(end))).await
 }
 
 /// The refusal of a safety wake that did not end within [`TEARDOWN_SAFETY_WAKE_TIMEOUT`].
@@ -657,9 +715,115 @@ async fn read_work(
     })
 }
 
+/// Whether an end keeps this task flagged now, as [`hold`] left it: nothing that runs by itself tries that end again. The
+/// `unsaved_work` of an implementer's handoff is not one: no end looked at that work yet.
+pub(crate) async fn holds(task: &Row) -> HostResult<bool> {
+    Ok(task
+        .attention
+        .as_ref()
+        .is_some_and(|attention| attention.reason == AttentionReason::UnsavedWork)
+        && !workflow::handoff_holds_work(task.id).await?)
+}
+
+/// Clears the flag of an end that held `task` ([`holds`]), now that its work is known to be safe.
+pub(crate) async fn release_hold(task: i64) -> HostResult<()> {
+    if !holds(&tasks::find(task).await?).await? {
+        return Ok(());
+    }
+    tasks::transaction(async {
+        store::clear(task, Utc::now()).await?;
+        workflow::changed(task).await
+    })
+    .await
+}
+
+/// Reads the awake task instance's work, and for a cancel keeps the commits that would be lost with it. `Ok` only when the
+/// last read found nothing that is not published or kept: what an agent commits during an export is read, and kept, too.
+async fn work_is_safe(
+    host: &dyn Host,
+    task: i64,
+    binding: &TaskInstance,
+    instance: i64,
+    end: End,
+    check: Check,
+) -> HostResult<()> {
+    let call = orbit_proto::rpc::TaskWork {
+        instance_id: u64::try_from(instance)
+            .map_err(|_| Refusal::new(500, "internal", "The task Instance ID is invalid."))?,
+    };
+    let (expected, branch) = (expected(binding), binding.name.as_str());
+    // Recorded only once the task branch was pushed and its pull request opened or updated.
+    let saved = match crate::publish::pull_request(task).await? {
+        // An update someone pushed on GitHub is not in the checkout, which still holds the delivery it updates.
+        Some(pull) => Some(workflow::carry::delivered_head(task, pull.commit).await?),
+        None => None,
+    };
+    let refuse = async |problems: Vec<String>| {
+        hold(task, held_message(end, &problems, &save_first(end, branch))).await
+    };
+    let reason = |error: &Refusal| {
+        orbit_redact::redact_credentials(error.message.trim_end().trim_end_matches('.'))
+    };
+    for _ in 0..PRESERVE_ATTEMPTS {
+        let work = match read_work(host, call, check).await {
+            Ok(work) => work,
+            Err(error) => {
+                return Err(refuse(vec![format!(
+                    "its unsaved work could not be read, so it is unknown ({})",
+                    reason(&error)
+                )])
+                .await);
+            }
+        };
+        let mut problems = problems(&work, &expected, saved.as_ref());
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let head = match reconcile_handoff(&work, &expected, branch) {
+            Handoff::Read {
+                head,
+                pending,
+                only_head: true,
+            } if matches!(end, End::Cancel) && pending.is_empty() => head,
+            _ => {
+                problems.extend(astray(&work, &expected, branch));
+                return Err(refuse(problems).await);
+            }
+        };
+        let kept = match crate::recovery::kept(task, &head).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => crate::recovery::preserve(host, task, instance, &head).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = kept {
+            let damaged = error.code == crate::recovery::DAMAGED;
+            problems.push(format!(
+                "Orbit could not keep these commits as a recovery bundle ({})",
+                reason(&error)
+            ));
+            let next = if damaged {
+                "Copy the commits out of the task Instance: repeating task:cancel finds the same damaged bundle."
+            } else {
+                "Repeat task:cancel to try again, or copy the commits out of the task Instance."
+            };
+            let refused = hold(task, held_message(end, &problems, next)).await;
+            // Held as any other work, under the code that names what is wrong with the Hub's own copy.
+            return Err(if damaged && refused.code == HELD {
+                Refusal::new(error.status, error.code, refused.message)
+            } else {
+                refused
+            });
+        }
+    }
+    Err(refuse(vec![
+        "its work kept changing while Orbit saved it".to_owned(),
+    ])
+    .await)
+}
+
 /// Whether task instance `instance` of `task` may be removed by `end`. Called with the task lock. `Ok` when its work is
-/// known to be safe; otherwise the end is held (`tasks.unsaved_work`, flagged) or waits for its one safety wake
-/// (`tasks.instance_waking`), which this starts without the task lock.
+/// known to be safe, or now kept ([`work_is_safe`]); otherwise the end is held (`tasks.unsaved_work`, flagged) or waits
+/// for its one safety wake (`tasks.instance_waking`), which this starts without the task lock.
 /// Keep the wake conditions in sync with [`defer_completion`].
 pub(crate) async fn guard(
     host: &Arc<dyn Host>,
@@ -684,27 +848,7 @@ pub(crate) async fn guard(
         return Ok(());
     }
     if facts.power == "awake" && !facts.busy {
-        let call = orbit_proto::rpc::TaskWork {
-            instance_id: u64::try_from(instance)
-                .map_err(|_| Refusal::new(500, "internal", "The task Instance ID is invalid."))?,
-        };
-        // Recorded only once the task branch was pushed and its pull request opened or updated.
-        let saved = match crate::publish::pull_request(task.id).await? {
-            // An update someone pushed on GitHub is not in the checkout, which still holds the delivery it updates.
-            Some(pull) => Some(workflow::carry::delivered_head(task.id, pull.commit).await?),
-            None => None,
-        };
-        let problems = match read_work(&**host, call, check).await {
-            Ok(work) => problems(&work, &expected(binding), saved.as_ref()),
-            Err(error) => vec![format!(
-                "its unsaved work could not be read, so it is unknown ({})",
-                orbit_redact::redact_credentials(error.message.trim_end().trim_end_matches('.'))
-            )],
-        };
-        if problems.is_empty() {
-            return Ok(());
-        }
-        return Err(hold(task.id, held_message(end, &problems)).await);
+        return work_is_safe(&**host, task.id, binding, instance, end, check).await;
     }
     // A safety wake already runs for a teardown: its end runs the end again. A retry or a later merge meanwhile waits for
     // it and never counts it as spent.
@@ -714,7 +858,7 @@ pub(crate) async fn guard(
     if request_wake(task.id, end).await? {
         return Err(waking());
     }
-    // The one safety wake for this end ran already: a retry or a later merge never wakes the task instance again.
+    // The safety wake ran already, for this cancellation or for any completion: only a new `task:cancel` gets another.
     if let Some(attention) = &task.attention
         && attention.reason == AttentionReason::UnsavedWork
     {
@@ -724,8 +868,8 @@ pub(crate) async fn guard(
         ));
     }
     let problem = format!(
-        "the task instance sleeps, and the one safety wake {} may use already ran, so its work is unknown. Wake it with task:wake first",
+        "the task instance sleeps, and the one safety wake {} may use already ran, so its work is unknown",
         verb(end)
     );
-    Err(hold(task.id, held_message(end, &[problem])).await)
+    Err(hold(task.id, held_message(end, &[problem], wake_first(end))).await)
 }

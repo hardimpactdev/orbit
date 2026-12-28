@@ -740,6 +740,35 @@ pub struct PublishedPullRequest {
     pub repository_id: Option<i64>,
 }
 
+/// A task branch the Hub exported from its Instance as a Git bundle, and proved to restore: a fresh clone of
+/// `repository` with `base_branch` takes the bundle and then holds the whole branch. The bundle leaves out only what
+/// `base` holds, a commit on `base_branch` itself.
+#[derive(Clone)]
+pub struct TaskBranchBundle {
+    /// The repository to clone, as an HTTPS URL without credentials.
+    pub repository: String,
+    /// The one branch the bundle names, at the exported commit.
+    pub branch: String,
+    /// The Project's default branch.
+    pub base_branch: String,
+    /// The commit of `base_branch` the task Instance was cloned from.
+    pub base: orbit_proto::instance_check::Commit,
+    /// The Git bundle.
+    pub bundle: Vec<u8>,
+}
+
+impl std::fmt::Debug for TaskBranchBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskBranchBundle")
+            .field("repository", &self.repository)
+            .field("branch", &self.branch)
+            .field("base_branch", &self.base_branch)
+            .field("base", &self.base)
+            .field("bytes", &self.bundle.len())
+            .finish()
+    }
+}
+
 /// Opens the Hub's SQLite transactions. The Hub database has one connection, so the Host marks each open
 /// transaction: a [`Host`] call that waits for a lock, NATS or an Operation refuses inside it instead of holding the
 /// connection. Extensions call [`crate::transaction`], which resolves this from the container.
@@ -1053,6 +1082,13 @@ pub trait Host: Transactions {
         instance: i64,
         commit: orbit_proto::instance_check::Commit,
     ) -> BoxFuture<'_, HostResult<Vec<u8>>>;
+    /// Exports a restricted Instance's task branch at `commit` and proves, against the Project's repository, that the
+    /// bundle restores it. Pushes nothing: GitHub is only read. Fails when the export or the proof does.
+    fn preserve_task_branch(
+        &self,
+        instance: i64,
+        commit: orbit_proto::instance_check::Commit,
+    ) -> BoxFuture<'_, HostResult<TaskBranchBundle>>;
     /// Rechecks the guest's HEAD. Revisions must fast-forward the exact expected remote head.
     fn push_task_branch(
         &self,

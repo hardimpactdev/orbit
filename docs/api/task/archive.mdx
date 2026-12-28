@@ -27,6 +27,7 @@ While a task runs, Conn Server owns each agent's live conversation. The Hub can 
 | Captured child threads of those conversations | Numeric usage and costs, and line diffs |
 | | Delivery and review receipts, and their findings |
 | | Hub checks, the pull request and the retained revision |
+| | [Recovery bundles](/api/task/recovery-bundle) of a cancelled task |
 
 The deletion covers every agent, every subtask and every attempt, including correction and conflict rounds, and every child thread captured under them. It happens in one step: either all of the task's history is deleted and the task is archived, or nothing changes.
 

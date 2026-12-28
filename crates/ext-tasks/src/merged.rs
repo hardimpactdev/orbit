@@ -382,9 +382,9 @@ pub(crate) async fn closed_unmerged(project: i64, number: u64) -> HostResult<usi
 }
 
 /// Cancels open task `task` whose pull request closed without merging, under its task lock, as `tasks.cancel` with the
-/// unsaved-work check. A task that ended or merged meanwhile, or whose end already waits for its safety wake, is left
-/// alone. GitHub is read live first: a pull request reopened since changes nothing, and one that merged into the
-/// default branch records the merge and ends as merged instead.
+/// unsaved-work check. A task that ended or merged meanwhile, or whose end already waits for its safety wake or holds
+/// unsaved work, is left alone. GitHub is read live first: a pull request reopened since changes nothing, and one that
+/// merged into the default branch records the merge and ends as merged instead.
 pub(crate) async fn after_close(host: Arc<dyn Host>, task: i64) -> HostResult<()> {
     // Waits for any cancel, start, publication or other end that holds the task: a `task:cancel` that closed this pull
     // request itself ends the task first.
@@ -398,8 +398,9 @@ pub(crate) async fn after_close(host: Arc<dyn Host>, task: i64) -> HostResult<()
     else {
         return Ok(());
     };
-    // The safety wake owns a pending end; its own end runs the cancel once.
-    if store::teardown(task).await?.is_some() {
+    // The safety wake owns a pending end; its own end runs the cancel once. An end that already found unsaved work waits
+    // for a person: every reconciliation of the closed pull request would only find the same work again.
+    if store::teardown(task).await?.is_some() || crate::teardown::holds(&row).await? {
         return Ok(());
     }
     let Some(number) = crate::publish::pull_request(task)
@@ -430,7 +431,7 @@ pub(crate) async fn after_close(host: Arc<dyn Host>, task: i64) -> HostResult<()
                 Box::pin(async move {
                     lifecycle::close(&worker, task, End::Cancel, crate::teardown::Check::Work)
                         .await?;
-                    Ok(OperationOutput::default())
+                    crate::recovery::output(task, None).await
                 }),
             )
             .await?;

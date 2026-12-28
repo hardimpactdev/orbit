@@ -879,7 +879,7 @@ async fn teardown_resume(
         lock,
         Box::pin(async move {
             lifecycle::close(&worker, task, end, crate::teardown::Check::AfterWake).await?;
-            Ok(OperationOutput::default())
+            crate::recovery::output(task, None).await
         }),
     )
     .await?;

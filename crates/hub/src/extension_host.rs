@@ -556,6 +556,17 @@ impl Resources for HubResources {
         })
     }
 
+    fn preserve_task_branch(
+        &self,
+        id: i64,
+        commit: Commit,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskBranchBundle>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::task_publish::preserve(&self.state, id, commit).await
+        })
+    }
+
     fn push_task_branch(
         &self,
         id: i64,

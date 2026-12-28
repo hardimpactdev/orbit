@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/tasks/{task}/cancel"
 description: "Cancel a task via a tasks.cancel Operation."
 ---
 
-Stop a queued or active task before merge. Cancellation first handles the task’s recorded pull request, then stops the start attempt and any running check before removing the Instance. A completed task or one with a recorded merge refuses cancellation, even with `force`.
+Stop a queued or active task before merge. Cancellation first makes sure that nothing in the Instance would be lost. Only then does it close the task’s pull request and remove the Instance. A completed task or one with a recorded merge refuses cancellation, even with `force`.
 
 ```bash
 curl -s -X POST "$HUB/api/v1/tasks/1/cancel"
@@ -17,9 +17,9 @@ curl -s -X POST "$HUB/api/v1/tasks/1/cancel"
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running `tasks.cancel` Operation and `poll_after_seconds`.
 - **Task lock.** If another Operation holds the task, including a start creating its copy, wait for that Operation to finish before retrying.
-- **Pull request.** Orbit dequeues the task’s open pull request if needed and closes it through the GitHub App. A temporary GitHub failure stops teardown with `github.unavailable`. If GitHub reports the merge into the default branch, Orbit records it, schedules completion and refuses cancellation with `tasks.not_cancellable`.
+- **Pull request.** Orbit reads the pull request before it changes anything. After the [work check](#unsaved-work) it dequeues the open pull request if needed and closes it through the GitHub App. A temporary GitHub failure stops the cancellation with `github.unavailable` and keeps the Instance and the open pull request. If GitHub reports the merge into the default branch, Orbit records it, schedules completion and refuses cancellation with `tasks.not_cancellable`.
 - **Missing or unrelated pull request.** If the App repository is permanently unavailable, the pull request is missing or it belongs to another repository or author, Orbit warns and proceeds without closing it.
-- **Teardown.** After the [work check](#unsaved-work), Orbit destroys the Instance and its model guard, cancels open subtasks and clears reservations, waits and queue entries. A queued start cannot resume after cancellation. A merge recorded during teardown wins and the task ends completed.
+- **Teardown.** Once the pull request is closed and the work was checked once more, Orbit destroys the Instance and its model guard, cancels open subtasks and clears reservations, waits and queue entries. A queued start cannot resume after cancellation. A merge recorded during teardown wins and the task ends completed.
 
 ### After cancellation
 
@@ -27,15 +27,33 @@ Read the Operation result to confirm teardown.
 
 - **Preview**: Destroying the Instance withdraws its own Routes, so an interactive Linux task's private preview stops answering with its copy, and `interactive.preview` becomes null. Only the Route bound to the task's Instance goes.
 - **Retry**: When the Instance cannot be destroyed, the Operation fails and the task keeps its status and its slot. Repeat `task:cancel` to retry. On a cancelled task it finds nothing left and succeeds.
-- **Closed pull request.** A close without merge triggers cancellation after a live recheck. Reopening before that check prevents automatic cancellation. Reopening after teardown cannot restart the task.
+- **Closed pull request.** A close without merge triggers cancellation after a live recheck. Reopening before that check prevents automatic cancellation. A cancellation already held for unsaved work is not repeated by itself. Reopening after teardown cannot restart the task.
 - **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-cancel` when `tasks` is enabled.
 
 ## Unsaved work
 
-The default request has no body or `{}`. For a busy or parked Instance, Orbit can request one safety wake. The Operation reports `tasks.instance_waking` and the wake resumes cancellation. Orbit retries failed reads for up to 30 seconds after waking. Unsaved or unknown work keeps the Instance and flags `unsaved_work`. The pull request may already be closed.
+The default request has no body or `{}`. Orbit reads the work in the Instance before it closes the pull request:
 
-Preserve any work you need before retrying. The only optional body field is the boolean `force`. Sending `{"force": true}` skips only the work check and can discard local changes, commits and stashes. The Operation records the choice and warns of possible loss.
+| What Orbit finds | What it does |
+| --- | --- |
+| Nothing unsaved, or only published commits | Goes on with the cancellation. |
+| Only commits on the task branch that were never published | Stores them as a [recovery bundle](#recovery-bundles), then goes on. |
+| Uncommitted or untracked files, stashes, commits on another branch, another branch or a detached `HEAD`, or work it cannot read | Keeps the Instance and the open pull request, and flags `unsaved_work`. |
+
+For a busy or parked Instance, each request can wake it once. The Operation reports `tasks.instance_waking` and the wake resumes cancellation. Requests made while it wakes share that wake. Orbit retries failed reads for up to 30 seconds after waking.
+
+To keep work that holds a cancellation, commit all of it on the task branch in the Instance, leave no stash and no commit on another branch, and repeat `task:cancel`. Orbit does not repeat a held cancellation by itself.
+
+The only optional body field is the boolean `force`. Sending `{"force": true}` skips only the work check and can discard local changes, commits and stashes. The Operation records the choice and warns of possible loss.
+
+## Recovery bundles
+
+The agents cannot push, and Orbit pushes only reviewed work. It never pushes the commits of a cancelled task, since that could start CI or a merge. It stores them on the Hub as a Git bundle instead, and proves first that the bundle restores onto the repository's default branch.
+
+The Operation's result lists each bundle under `recovery_bundles` with its base and head commit, SHA-256, download path and restore commands. Read them later with [`task:recovery-bundle`](/api/task/recovery-bundle).
+
+A bundle holds at most 16 MiB. One that cannot be exported, proven or stored holds the cancellation as unsaved work, and nothing is closed or removed.
 
 ## Flow
 

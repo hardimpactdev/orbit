@@ -1061,31 +1061,30 @@ async fn task_teardown_safety_a_commit_after_the_publication_keeps_the_task_inst
     held(&fake, group.id, "5 unpushed commit(s)").await;
 }
 
+/// The same unpublished commits hold a completion, which publishes and keeps nothing, and are kept by a cancel
+/// (`cancel_pull_request`).
 #[laravel::test(app = app)]
-async fn task_teardown_safety_unpushed_commits_of_an_unpublished_task_keep_the_task_instance(
+async fn task_teardown_safety_only_a_cancel_keeps_unpublished_commits_and_goes_on(
     _app: Application,
 ) {
     let (group, fake) = waiting("awake").await;
-    tasks_store::sql("DELETE FROM task_publications WHERE task_id = ?1")
-        .unwrap()
-        .bind(group.id)
-        .statement()
-        .await
-        .unwrap();
-    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work(
-        "dirty",
-        &[published_row(WORKSPACE, 4)],
-    )));
+    let mut row = published_row(WORKSPACE, 5);
+    row["work"]["headCommit"] = json!("89abcdef0123456789abcdef0123456789abcdef");
+    *fake.work_reply.lock().unwrap() = Some(Ok(conn_server_work("dirty", &[row])));
+    merge(group.id).await;
     let refused = lifecycle::close(
         &fake.host(),
         group.id,
-        lifecycle::End::Cancel,
+        lifecycle::End::Complete,
         teardown::Check::Work,
     )
     .await
     .unwrap_err();
     assert_eq!(refused.code, teardown::HELD);
-    held(&fake, group.id, "4 unpushed commit(s)").await;
+    let message = held(&fake, group.id, "5 unpushed commit(s)").await;
+    assert!(message.contains("repeat task:complete"), "{message}");
+    assert!(!message.contains("or push"), "{message}");
+    assert_eq!(calls_of(&fake, "preserve_task_branch"), 0);
 }
 
 #[laravel::test(app = app)]
@@ -2225,7 +2224,8 @@ async fn task_teardown_safety_read_after_wake_retries_until_guest_ready(_app: Ap
     .unwrap_err();
     assert_eq!(error.code, teardown::WAKING);
     woken(&fake).await;
-    assert_eq!(calls_of(&fake, "task_work"), 2);
+    // The failed read, its retry, and the last read before the removal.
+    assert_eq!(calls_of(&fake, "task_work"), 3);
     ended(task, TaskStatus::Cancelled).await;
     assert!(tasks::find(task).await.unwrap().attention.is_none());
 }

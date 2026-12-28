@@ -27296,7 +27296,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Cancels a task and removes its Instance and model guard. A task whose pull request merged is refused with `409 tasks.not_cancellable`, also while its cleanup failed: use `task:complete`. A merge recorded while a cancel runs wins, and the task ends `completed`. Task, subtask, handoff and agent history remains available. Orbit captures agent history at park and refreshes it before removing an awake Instance. Repeat to retry cleanup or confirm a prior cancellation. Before the Instance is removed, Orbit reads its unsaved work through the Conn Server on the Instance (`GET /api/orbit/work`). The Instance is removed only when the task checkout is reported and clean and no other checkout holds work. Uncommitted, untracked, unpushed or stashed work, a checkout that is not a repository or could not be read, a truncated or unknown answer, a missing task checkout, or a persistent read failure keeps the Instance: the Operation fails with `409 tasks.unsaved_work` and the task is flagged `needs_attention` `unsaved_work` with what was found. Orbit never commits, pushes, uploads or discards that work. A sleeping task Instance is woken once per verb for this check, within 60 seconds, without holding the task: the Operation fails with `409 tasks.instance_waking`, and the verb runs again on its own once the wake ends. After a safety wake, the resumed step retries failed reads for up to 30 seconds. It checks the first response immediately. A wake that fails or times out keeps the Instance as unknown work, and no retry wakes it again for the same verb. Reading the task never wakes it. Send `force: true` to remove the Instance without the check.",
+        "description": "Cancels a task and removes its Instance and model guard. A task whose pull request merged is refused with `409 tasks.not_cancellable`, also while its cleanup failed: use `task:complete`. A merge recorded while a cancel runs wins, and the task ends `completed`. Task, subtask, handoff and agent history remains available. Orbit captures agent history at park and refreshes it before removing an awake Instance. Repeat to retry cleanup or confirm a prior cancellation. Orbit reads the pull request first, makes the task's work safe next, and only then closes the pull request and removes the Instance: a cancellation that is held or fails before that leaves both as they were. It reads the unsaved work through the Conn Server on the Instance (`GET /api/orbit/work`), and once more after the pull request closed. The Instance is removed only when the task checkout is reported and clean and no other checkout holds work. When the only work at risk is commits on the checked-out task branch that were never published, the Hub exports them as a Git bundle, proves that it restores onto the repository's default branch, stores it and goes on: the Operation's result lists it under `recovery_bundles`, and `task:recovery-bundle` downloads it. Orbit never pushes those commits. A bundle is at most 16 MiB; one that cannot be exported, proven or stored holds the cancellation. Uncommitted, untracked or stashed work, commits on another branch, another branch or a detached `HEAD` checked out, a checkout that is not a repository or could not be read, a truncated or unknown answer, a missing task checkout, or a persistent read failure keeps the Instance: the Operation fails with `409 tasks.unsaved_work` and the task is flagged `needs_attention` `unsaved_work` with what was found. Orbit never commits, pushes or discards that work, and nothing repeats a held cancellation by itself. Each request may wake a sleeping task Instance once for this check, and requests while it wakes share that wake, within 60 seconds, without holding the task: the Operation fails with `409 tasks.instance_waking`, and the cancellation runs again on its own once the wake ends. After a safety wake, the resumed step retries failed reads for up to 30 seconds. It checks the first response immediately. A wake that fails or times out keeps the Instance as unknown work; only another request wakes it again. Reading the task never wakes it. Send `force: true` to remove the Instance without the check.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -27322,7 +27322,7 @@
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the `tasks.cancel` Operation.",
+            "description": "Accepted. Returns the `tasks.cancel` Operation. Once it succeeded, its result lists the commits Orbit stored under `recovery_bundles`, if any.",
             "content": {
               "application/json": {
                 "schema": {
@@ -27442,6 +27442,177 @@
           },
           "503": {
             "description": "GitHub could not be read to confirm the merge (`github.unavailable`). Nothing changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/recovery-bundle": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "task-recovery-bundle",
+        "summary": "Read the commits a cancelled task never published",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Answers what `task:cancel` stored before it removed the task's Instance: the commits of the task branch that were never published, as a Git bundle that Orbit proved to restore onto the repository's default branch. With `Accept: application/json`, as MCP asks, the reply describes every bundle, newest first, with the commands that restore it. Otherwise it is the newest bundle itself, or the one at `commit`, checked against its stored SHA-256. A bundle stays with its task, also once the task is archived. Needs Hub access, because it holds source code. The read is passive: it reaches neither a node nor GitHub.",
+        "parameters": [
+          {
+            "name": "commit",
+            "in": "query",
+            "description": "Only the bundle of this branch head, a full lowercase commit ID.",
+            "schema": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Git bundle as an attachment, or the description of the task's bundles when JSON was asked for. The list is empty when the cancellation stored nothing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "task_id",
+                          "repository",
+                          "branch",
+                          "head_commit",
+                          "base_branch",
+                          "base_commit",
+                          "sha256",
+                          "size_bytes",
+                          "created_at",
+                          "download",
+                          "restore"
+                        ],
+                        "properties": {
+                          "task_id": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "repository": {
+                            "type": "string",
+                            "description": "The repository to clone."
+                          },
+                          "branch": {
+                            "type": "string",
+                            "description": "The task branch, the one branch the bundle names."
+                          },
+                          "head_commit": {
+                            "type": "string",
+                            "description": "The commit the branch restores to."
+                          },
+                          "base_branch": {
+                            "type": "string",
+                            "description": "The default branch the bundle restores onto."
+                          },
+                          "base_commit": {
+                            "type": "string",
+                            "description": "The commit of the default branch the task started from. The bundle leaves out what it holds."
+                          },
+                          "sha256": {
+                            "type": "string",
+                            "description": "The SHA-256 of the bundle."
+                          },
+                          "size_bytes": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "download": {
+                            "type": "string",
+                            "description": "The Hub path that answers the bundle's bytes."
+                          },
+                          "restore": {
+                            "type": "string",
+                            "description": "The commands that restore the branch in a clone of the repository."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "Content-Disposition": {
+                "description": "The attachment filename for the binary response.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Accept"
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID or `commit`, or another argument (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The stored bundle is not the one Orbit verified (`tasks.recovery_damaged`).",
             "content": {
               "application/json": {
                 "schema": {

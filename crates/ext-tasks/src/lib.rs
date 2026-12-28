@@ -120,6 +120,7 @@ mod published_revisions_migration;
 mod pulls;
 mod queue;
 mod receipt;
+mod recovery;
 mod relay;
 mod reservation;
 mod retries;
@@ -146,7 +147,7 @@ mod workflow;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension as RequestExtension, Json, body::Bytes};
 use chrono::Utc;
@@ -221,6 +222,11 @@ impl Extension for Tasks {
         route.post("task:finish", "/tasks/{task}/finish", finish_route);
         route.post("task:cancel", "/tasks/{task}/cancel", cancel_route);
         route.post("task:complete", "/tasks/{task}/complete", complete_route);
+        route.get(
+            "task:recovery-bundle",
+            "/tasks/{task}/recovery-bundle",
+            recovery_bundle_route,
+        );
         route.post(
             "task:request-changes",
             "/tasks/{task}/request-changes",
@@ -827,6 +833,18 @@ async fn history_route(
     let args = evidence::history::Args::parse(&query)?;
     let authorized = evidence::history::authorize(&*host, &caller).await?;
     Ok(Json(evidence::history::read(authorized, id, &args).await?))
+}
+
+async fn recovery_bundle_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    query: Result<Query<Map<String, Value>>, QueryRejection>,
+    headers: HeaderMap,
+) -> HostResult<Response> {
+    let id = tasks::task_id(&json!(task))?;
+    let Query(query) = query.map_err(|e| validation(e.body_text()))?;
+    recovery::download(&*host, &caller, id, &query, &headers).await
 }
 
 async fn update_route(
