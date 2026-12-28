@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Tests of what the base keeps in its inner fleet: the inner guests' limits (inner-setup.sh limits), the inner
-# hub.env (HUB_ENV_SH in fanout-common.sh), every guest's journal cap (JOURNALD_CAP_SH), the stop of the inner guests, and
-# the base's records.
+# hub.env (HUB_ENV_SH in fanout-common.sh), the stop of the inner guests, and the base's records.
 #   bash dev/fanout/tests/inner.test.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -67,26 +66,6 @@ printf 'ORBIT_TOKEN=old\n' >>"$env_file"
 check "a stale bearer token is reported without its value" "$(gw_env)" "ORBIT_TOKEN removed from $env_file"
 check "a stale bearer token is removed" "$(grep -c '^ORBIT_TOKEN=' "$env_file")" 0
 check "the Hub restarts after the token is removed" "$(cat "$stub/systemctl.log")" "try-restart orbit-hub"
-
-# The journal cap: the drop-in an existing guest gets, with journald restarted only when the file changed.
-rm -f "$stub/systemctl.log"
-cap_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$JOURNALD_CAP_SH"' t "$HERE")
-cap_dir=$stub/journald.conf.d
-cap() { env PATH="$stub:$PATH" sh -c "$cap_sh" journald "$cap_dir" 2>&1; }
-check "a guest without the cap gets it" "$(cap)" "journal capped at 100M"
-check "the drop-in caps the journal" "$(cat "$cap_dir/10-orbit-size.conf")" "$(printf '[Journal]\nSystemMaxUse=100M')"
-check "journald restarts to trim to the cap" "$(cat "$stub/systemctl.log")" "restart systemd-journald"
-rm "$stub/systemctl.log"
-check "a second run prints nothing" "$(cap)" ""
-check "a second run restarts nothing" "$(cat "$stub/systemctl.log" 2>/dev/null)" ""
-echo "[Journal]" >"$cap_dir/10-orbit-size.conf"
-cap >/dev/null
-check "another cap is replaced" "$(grep -c '^SystemMaxUse=100M$' "$cap_dir/10-orbit-size.conf")" 1
-check "journald restarts after the replacement" "$(cat "$stub/systemctl.log")" "restart systemd-journald"
-# A new guest's cloud-config writes the same file, so the first refresh finds nothing to change.
-check "inner-setup.sh writes the same drop-in for a new guest" \
-  "$(grep -A3 -- '- path: /etc/systemd/journald.conf.d/10-orbit-size.conf' "$HERE/inner-setup.sh" | sed -n 's/^    //p')" \
-  "$(cat "$cap_dir/10-orbit-size.conf")"
 
 # The hub.db step: a database the schema migration cannot adopt moves aside, any other stays.
 printf '#!/bin/sh\ntrue\n' >"$stub/chown"; chmod +x "$stub/chown"

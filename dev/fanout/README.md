@@ -35,6 +35,25 @@ agents pass `instance_proxy` (`http://10.232.2.1:3128`), so Instance containers 
 GitHub through it. Every clone starts that way. None of them is an Orbit Instance: Orbit does not know them, and upstream (the Conn
 server) and the GitHub token timer are fenced off at `/etc/orbit/orbit-fanout`.
 
+### Guest disk use
+
+The guests share the inner volume, and below 512 MiB free NATS JetStream stops and the inner Hub cannot start.
+`fanout-fleet.py converge` alone owns what keeps them small, in the Hub's guest, `app-dev` and `app-prod`:
+
+- **Journal, before the node converge:** `/etc/systemd/journald.conf.d/10-orbit-size.conf` (`SystemMaxUse=100M`), a restart of
+  `systemd-journald`, then `journalctl --rotate --vacuum-size=100M`. Only when all three succeeded does it record the cap as
+  settled (`.10-orbit-size.settled` beside the file). Until then every run does all three again; after that a run changes nothing.
+- **Packages, after the node converge:** `apt-get clean`. `/var/lib/apt/lists` stays: Orbit Agent reads it to verify security
+  updates.
+
+Either one fails the converge and names the guest: a stopped guest, or a held APT lock. `wait_fleet` runs the journal part alone
+(`fanout-fleet.py journals`) when the inner Hub is not healthy after 30 seconds, so a full volume cannot keep it down.
+
+A guest gets the cap at the first converge: a base's `seed` or `refresh`, `orbit-host-copy.sh`, a manual `fanout-fleet converge`,
+or the next Instance deploy that changes the runtime or the agent. A deploy that changes neither skips the converge, and
+`seed --no-refresh` snapshots the base without one. None of this applies to real hosts, so it does not belong in the agent's
+roles.
+
 ## Scripts
 
 Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy.sh` does it for Shark and Sabre).
@@ -42,7 +61,7 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
 | Script | What it does |
 | --- | --- |
 | `orbit-base.sh seed\|refresh\|snapshot\|status\|prune` | Beast: seed `orbit-base` once (fresh `inner-orbit-base` btrfs volume + fresh Ubuntu 26.04 inner guests); refresh = sizes, `hub.env`, `main`'s head, container-local Rust toolchain, runtime build, health + Fleet Root CA trust, fleet join, full converge, snapshot |
-| `fanout-fleet.py join\|agents\|converge\|check\|attest` | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined; `agents` puts the Hub's agent on each node and waits for it online; `converge` runs one full `node.converge` of both nodes and fails when it fails; `check` prints one line per node and fails on a node whose staged agent differs from the Hub's or on a failed attestation; `attest [--json] [node...]` hashes `/proc/<MainPID>/exe` of `orbit-hub.service` and each node's `orbit-agent.service` against the staged builds (exit 10 stale running binary, 12 unobservable, such as `MainPID` 0: an infrastructure failure) |
+| `fanout-fleet.py join\|agents\|converge\|journals\|check\|attest` | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined; `agents` puts the Hub's agent on each node and waits for it online; `converge` caps every inner guest's journal, runs one full `node.converge` of both nodes and empties every guest's APT archives (see [Guest disk use](#guest-disk-use)), and fails when a step fails; `journals` runs only the journal cap; `check` prints one line per node and fails on a node whose staged agent differs from the Hub's or on a failed attestation; `attest [--json] [node...]` hashes `/proc/<MainPID>/exe` of `orbit-hub.service` and each node's `orbit-agent.service` against the staged builds (exit 10 stale running binary, 12 unobservable, such as `MainPID` 0: an infrastructure failure) |
 | `orbit-runtime-refresh` | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/orbit-runtime` and `/srv/orbit-agent`, switch `current`, restart NATS and the Hub |
 | `inner-setup.sh [limits]` | In a base (`/root/inner-setup.sh`): create the `inner` btrfs pool, `oe-nested`, and missing Ubuntu 26.04 guests + bootstrap `gateway` units; `limits` sets the existing guests' CPU, memory and swap to its table |
 | `orbit-host-copy.sh <shark\|sabre>` | From the Mac: copy or refresh `orbit-base` on Shark or Sabre with `zfs send` to the LAN address, incremental; rebind outer bridge IP (when different) and inner DNAT, then one full converge of the inner nodes before snapshotting |
