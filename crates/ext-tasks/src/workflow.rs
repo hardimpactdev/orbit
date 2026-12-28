@@ -1772,6 +1772,7 @@ async fn resume_repair(
                 return Err(correction_required());
             }
             workflow.review.history.begin_loop();
+            workflow.conflict_prior_approved = false;
         }
         workflow.review.held = false;
         // The held prompt is released as it was saved, with the start's guidance after its findings.
@@ -2038,7 +2039,10 @@ pub(crate) async fn begin_merge_round(
     let prior_approved = !draft_rejected
         && (draft_approved
             || matches!(&current.step, Step::Approved(head) if *head == round.head)
-            || (current.merge_round.is_some() && current.conflict_prior_approved)
+            || current
+                .merge_round
+                .as_ref()
+                .is_some_and(|prev| prev.head == round.head && current.conflict_prior_approved)
             || current.review_approval_id.is_some());
     let instruction = with_fixup(task, instruction, current.feedback_source.as_deref()).await?;
     let guidance = current.review.guidance;
@@ -2488,7 +2492,8 @@ async fn queue_fixup(
     next.feedback_base = Some(base);
     next.feedback_source = Some(source);
     next.merge_round = workflow.merge_round.take();
-    next.conflict_prior_approved = workflow.conflict_prior_approved;
+    // New feedback starts a fresh review loop; never inherit conflict-only scope.
+    next.conflict_prior_approved = false;
     next.conflict_merged = workflow.conflict_merged;
     next.interactive = workflow.interactive.take();
     *workflow = next;
@@ -3862,6 +3867,7 @@ async fn apply_review(
                 prompt.push_str("\n\n");
                 prompt.push_str(ci);
             }
+            workflow.conflict_prior_approved = false;
             queue_repair(&group, workflow, prompt).await?;
             let review = &mut workflow.review;
             review.migrated = None;
@@ -3956,8 +3962,18 @@ impl Workflow {
         self.merge_round.is_some() || self.feedback_base.is_some()
     }
 
+    /// The already-approved published head whose conflict resolution is under its initial review,
+    /// before any review rejection, guided restart, or post-merge CI repair widens or shifts scope.
+    fn prior_approved_conflict_head(&self) -> Option<&Commit> {
+        (self.conflict_prior_approved
+            && self.review.history.is_empty()
+            && self.review.rejected.is_none())
+        .then(|| self.merge_round.as_ref().map(|merge| &merge.head))
+        .flatten()
+    }
+
     fn conflict_scope(&self) -> context::ConflictScope {
-        if self.conflict_prior_approved {
+        if self.prior_approved_conflict_head().is_some() {
             context::ConflictScope::PriorApproved
         } else {
             context::ConflictScope::Draft
@@ -3989,12 +4005,7 @@ impl Workflow {
                 .rejected
                 .as_ref()
                 .or_else(|| self.red_ci_base())
-                .or_else(|| {
-                    self.merge_round
-                        .as_ref()
-                        .filter(|_| self.conflict_prior_approved)
-                        .map(|merge| &merge.head)
-                })
+                .or_else(|| self.prior_approved_conflict_head())
         } else {
             self.review.history.endpoint()
         }
@@ -4348,6 +4359,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         feedback::complete(task, &source.key()).await?;
         workflow.review.ci_repair = Some(head.clone());
         if exhausted || stop.is_some() {
+            workflow.conflict_prior_approved = false;
             workflow.review.rejected = Some(head.clone());
             workflow.review.red_ci_approved = verdict.findings().is_empty().then(|| head.clone());
             workflow.review_approval_id = None;
@@ -4389,6 +4401,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
             .map_err(crate::database_error)?;
             return Ok(false);
         }
+        workflow.conflict_prior_approved = false;
         workflow.review.rejected = Some(head.clone());
         workflow.review.red_ci_approved = verdict.findings().is_empty().then(|| head.clone());
         workflow.review_approval_id = None;
@@ -4427,13 +4440,14 @@ fn red_ci_candidate(workflow: &Workflow) -> Option<Commit> {
 }
 
 /// The approved head the candidate repairs after red hosted CI, read from the saved round and verdicts so a review
-/// rebuilt after publication keeps its scope. `None` on a first review, a correction, a conflict round, or once the
-/// reviewer rejected a commit of the round.
+/// rebuilt after publication keeps its scope. `None` on a first review, a correction, an unapproved conflict round,
+/// or once the reviewer rejected a commit of the round.
 async fn prior_approved(task: i64, workflow: &Workflow) -> HostResult<Option<Commit>> {
-    if workflow.merge_round.is_some() || !workflow.review.history.is_empty() {
+    if !workflow.review.history.is_empty() {
         return Ok(None);
     }
-    // [`join`] also saves an approved head as `rejected` when its CI fails, so its verdict decides.
+    // [`join`] and [`assign_ci`] also save an approved draft head as `rejected` when its CI fails, including after
+    // a conflict round's merge commit passed review, so its verdict decides.
     let Some(head) = &workflow.review.rejected else {
         return Ok(workflow.red_ci_base().cloned());
     };
@@ -4715,6 +4729,7 @@ async fn assign_ci(
                     workflow.review.history.open(&verdict),
                 )));
             }
+            workflow.conflict_prior_approved = false;
             workflow.review.rejected = Some(head.clone());
             workflow.review.red_ci_approved = approved.then_some(head);
         }
@@ -6701,8 +6716,7 @@ async fn review_instruction(
         {
             let _ = write!(instruction, "\n\nThe CI failure it fixes:\n{brief}");
         }
-    }
-    if let Some(reviewed) = reviewed {
+    } else if let Some(reviewed) = reviewed {
         let _ = write!(
             instruction,
             "\n\nThis commit repairs the last reviewed commit {}. Decide only the unresolved findings and the regressions this repair introduced or exposed ({}..{}).",

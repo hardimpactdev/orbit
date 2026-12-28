@@ -1099,6 +1099,30 @@ fn post_approval_ci_fix_review_is_scoped_to_the_diff_since_approval() {
             assert!(!rules.contains("- First review:"), "{rules}");
         }
     }
+    // A post-approval CI fix inside a pinned conflict round emits only Post-approval CI fix (never Conflict review).
+    let conflict_ci_fix = context::render(&Facts {
+        merge_base: Some(commit("9999999999999999999999999999999999999999")),
+        conflict_scope: context::ConflictScope::Draft,
+        prior_approved: Some(commit(FIRST)),
+        ..facts(true, None)
+    });
+    let conflict_ci_rules = policy(&conflict_ci_fix);
+    assert!(
+        conflict_ci_rules.contains("- Post-approval CI fix:"),
+        "{conflict_ci_rules}"
+    );
+    assert!(
+        !conflict_ci_rules.contains("- Conflict review:"),
+        "{conflict_ci_rules}"
+    );
+    assert!(
+        !conflict_ci_rules.contains("- First review:"),
+        "{conflict_ci_rules}"
+    );
+    assert!(
+        conflict_ci_rules.contains("Never rerun a failed PR or merge-group check"),
+        "ORBIT_REVIEW overflowed POLICY_LIMIT:\n{conflict_ci_rules}"
+    );
     let first = context::render(&facts(false, None));
     let rereview = context::render(&Facts {
         reviewed: Some(commit(REJECTED)),

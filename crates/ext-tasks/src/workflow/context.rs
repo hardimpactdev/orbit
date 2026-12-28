@@ -252,7 +252,8 @@ fn policy(facts: &Facts) -> String {
         if facts.prior_approved.is_some() {
             rules.push_str("- Post-approval CI fix: the prior approved head already passed review. Inspect only the Repair diff (scope repair) through next_offset null and its interactions with the approved head. Read other files only to check those interactions or verify an objective. Block only on a defect the fix introduces, an incomplete or weakened CI fix, or data loss or corruption, a security hole, or stopping live work outside this task. Weakened assertions, deleted or skipped tests and disabled checks always block. Do not reopen untouched code already approved in the prior head.\n");
         }
-        if facts.merge_base.is_some() && facts.reviewed.is_none() {
+        if facts.merge_base.is_some() && facts.reviewed.is_none() && facts.prior_approved.is_none()
+        {
             if facts.conflict_scope == ConflictScope::PriorApproved {
                 rules.push_str("- Conflict review: the prior published head already passed review. Inspect the Repair diff (scope repair) for the conflict resolution and interactions with the incoming base only. Block only on incorrect or incomplete conflict resolution (such as dropping incoming base or task changes), a defect introduced by the merge, or data loss or corruption, a security hole, or stopping live work outside this task. Do not reopen untouched code already approved in the prior head, and do not block on pre-existing defects inherited unchanged from the incoming base.\n");
             } else {
