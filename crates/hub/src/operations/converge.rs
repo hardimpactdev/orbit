@@ -775,7 +775,7 @@ async fn apply(
             .ok_or("node was removed")?;
         let desired = mailpit::Desired::new(state, &node)?;
         if work.roles.iter().any(|role| role == development_mail::ROLE)
-            || desired.needs_converge().await?
+            || desired.needs_converge(state).await?
         {
             Some(desired)
         } else {

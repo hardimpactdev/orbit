@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use orbit_vpn_zone::suffix_of;
 /// The zone's shape, names and lookup, shared with the hub's agent (`orbit-agent-vpn`).
-pub use orbit_vpn_zone::{Published, Zone, normalize, valid_name};
+pub use orbit_vpn_zone::{Published, WITHHELD, Zone, normalize, valid_name};
 
 /// The zone digest an agent answers for a `vpn.converge` (`{"address", "dns"}`) or `dns.converge` ([`Published`])
 /// order: SHA-256 of the envelope it saves. `None` when the order carries no zone. The Hub compares the reply with it,
@@ -80,8 +80,8 @@ pub struct DirectAnswer {
 pub struct ManagedRoute {
     pub domain: String,
     pub node: String,
-    /// The active Cluster the node belongs to. That Cluster's stored answer then serves the name; without one the name
-    /// gets no record of its own, never the member's unproved address.
+    /// The active Cluster the node belongs to. That Cluster's stored answer then serves the name; without one the name is
+    /// [`WITHHELD`], so no suffix that points at the member answers its unproved address.
     pub cluster: Option<i64>,
 }
 
@@ -355,13 +355,10 @@ pub fn build(facts: &Facts) -> Zone {
             Some(cluster) => cluster_answer(facts, cluster, &name, owner),
             None => owner,
         };
-        zone.records.remove(&name);
         for answers in zone.overrides.values_mut() {
             answers.remove(&name);
         }
-        if let Some(address) = address {
-            zone.records.insert(name, address);
-        }
+        zone.records.insert(name, address.unwrap_or(WITHHELD));
     }
     // Only the serving host answers the Hub's names, even without a role or an agent.
     let hub = hub_answer(facts.serving.as_ref(), address_of);
@@ -991,10 +988,46 @@ mod tests {
         }
     }
 
-    /// A Cluster that answers nothing for the name leaves it without a record: the member's address is not proved, and
-    /// neither another Cluster's claim nor an answer proved for an earlier holder stands in.
+    /// A Cluster that answers nothing for the name withholds it: the member's address is not proved, and no suffix that
+    /// points at the member, another Cluster's claim or a proof for an earlier holder stands in. The answers are the ones
+    /// both DNS servers give.
     #[test]
-    fn a_clustered_fleet_mailpit_without_a_cluster_answer_has_no_record() {
+    fn a_clustered_fleet_mailpit_without_a_cluster_answer_does_not_resolve() {
+        use orbit_vpn_zone::Answer;
+
+        let holder = ip("10.44.0.17");
+        let askers = [ip("10.44.0.3"), ip("10.44.0.16"), ip("10.44.0.99")].map(IpAddr::V4);
+        let zone = |clusters, direct| {
+            build(&Facts {
+                domain: "mesh".into(),
+                nodes: vec![
+                    node("beast", "10.44.0.3", &[("app-dev", "active")]),
+                    node("ingress", "10.44.0.16", &[("ingress", "active")]),
+                    node("services", "10.44.0.17", &[("mail-dev", "active")]),
+                ],
+                managed: vec![ManagedRoute {
+                    domain: "mailpit.orbit".into(),
+                    node: "services".into(),
+                    cluster: Some(2),
+                }],
+                // Everyone's suffix points at the holder, and `beast` has its own answers that do too.
+                imported: [
+                    ("suffix", "orbit", ""),
+                    ("suffix", "orbit", "beast"),
+                    ("record", "mailpit.orbit", "beast"),
+                ]
+                .map(|(kind, name, requester)| Imported {
+                    kind: kind.into(),
+                    name: name.into(),
+                    address: holder,
+                    requester: requester.into(),
+                })
+                .into(),
+                clusters,
+                direct,
+                ..Facts::default()
+            })
+        };
         for (clusters, direct) in [
             (vec![], vec![]),
             (
@@ -1007,14 +1040,34 @@ mod tests {
             ),
             (vec![], vec![proved(2, "mailpit.orbit", "10.44.0.3")]),
         ] {
-            let zone = mailpit_zone(Some(2), clusters, direct);
-            assert!(
-                !zone.records.contains_key("mailpit.orbit"),
-                "{:?}",
-                zone.records
-            );
-            let holder = ip("10.44.0.17");
-            assert!(!zone.suffixes.values().any(|address| *address == holder));
+            let zone = zone(clusters, direct);
+            for asker in askers {
+                assert_eq!(zone.answer("mailpit.orbit", true, asker), Answer::NoData);
+                assert_eq!(
+                    zone.answer("other.orbit", true, asker),
+                    Answer::Address(holder)
+                );
+            }
+        }
+        for (clusters, direct, serving) in [
+            (
+                vec![routed(2, None, &["mailpit.orbit"], "10.44.0.16")],
+                vec![],
+                ip("10.44.0.16"),
+            ),
+            (
+                vec![],
+                vec![proved(2, "mailpit.orbit", "10.44.0.17")],
+                holder,
+            ),
+        ] {
+            let zone = zone(clusters, direct);
+            for asker in askers {
+                assert_eq!(
+                    zone.answer("mailpit.orbit", true, asker),
+                    Answer::Address(serving)
+                );
+            }
         }
     }
 

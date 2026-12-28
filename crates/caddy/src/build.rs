@@ -19,7 +19,7 @@ use super::config::{
     ResponseMatcher, ReverseProxy, Route, Server, Storage, Tls, Transport, TransportTls,
     TrustedProxies, Upstream,
 };
-use super::site::{Dial, Publication, Site};
+use super::site::{Dial, Publication, Site, within};
 use super::state::{Authority, Listener, MetricsListener, State};
 
 /// The server of the node's sites on the HTTPS port.
@@ -409,29 +409,48 @@ fn metrics_server(state: &State, listener: MetricsListener) -> Server {
     }
 }
 
-/// The connections a Cluster rule for `site` admits: from `sources`, and from this node itself, whose release switch
-/// probes the same HTTPS site. A front web server on this host connects from there too, so a site that names its networks
-/// also checks the visitor such a connection brings.
-fn admitted(site: &Site, sources: Vec<String>) -> Vec<Matcher> {
-    let remote = |ranges| Matcher {
-        remote_ip: Some(RemoteIp { ranges }),
-        ..Matcher::default()
-    };
-    let own = ["127.0.0.0/8".to_owned(), "::1".to_owned()];
-    if site.clients.is_empty() {
-        return vec![remote(sources.into_iter().chain(own).collect())];
+/// The guard of a private site that names its own visitors' networks ([`Site::clients`]). Every connection must bring a
+/// visitor from those networks, by the address Caddy resolves: a Cluster Router and a front web server on this host
+/// forward theirs. A Cluster rule for the site narrows which connections count: `member`, the Router's, and `direct`,
+/// the proved direct clients (`None` without such a policy).
+fn own_networks(site: &Site, member: &[String], direct: Option<Vec<String>>) -> Route {
+    if member.is_empty() && direct.is_none() {
+        return refuse_clients(site.clients.clone());
     }
+    let ruled = direct.is_some();
+    let mut connections = member.to_vec();
+    connections.extend(direct.unwrap_or_default());
+    connections.extend(["127.0.0.0/8".into(), "::1".into()]);
     let mut admitted = vec![Matcher {
+        remote_ip: Some(RemoteIp {
+            ranges: connections,
+        }),
         client_ip: Some(RemoteIp {
             ranges: site.clients.clone(),
         }),
-        ..remote(own.into())
+        ..Matcher::default()
     }];
-    // An empty direct-client policy admits no direct visitor at all.
-    if !sources.is_empty() {
-        admitted.insert(0, remote(sources));
+    // Caddy trusts the Router's addresses, so for a visit from the Router's own host it resolves the connection instead
+    // of the visitor the Router names: itself, at its address in the site's networks.
+    let router: Vec<String> = member
+        .iter()
+        .filter(|address| site.clients.iter().any(|network| within(network, address)))
+        .cloned()
+        .collect();
+    if !router.is_empty() {
+        admitted.push(Matcher {
+            remote_ip: Some(RemoteIp {
+                ranges: member.to_vec(),
+            }),
+            header: BTreeMap::from([("X-Forwarded-For".into(), router)]),
+            ..Matcher::default()
+        });
     }
-    admitted
+    if ruled {
+        refuse_direct(admitted)
+    } else {
+        refuse_unless(admitted, Some(421))
+    }
 }
 
 fn refuse_sources(ranges: Vec<String>, status_code: Option<u16>) -> Route {
@@ -644,14 +663,18 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
         };
         let member = union(|c| &c.member_sources);
         let router = union(|c| &c.router_sources);
+        let direct = direct_clients(state, site);
         let mut sources = if !member.is_empty() {
-            member
-        } else if site.clients.is_empty() && site.domain.ends_with(".prod") {
+            member.clone()
+        } else if site.domain.ends_with(".prod") {
             router
         } else {
             Vec::new()
         };
-        if let Some(direct) = direct_clients(state, site) {
+        let own = || ["127.0.0.0/8".to_owned(), "::1".to_owned()];
+        if !site.clients.is_empty() {
+            routes.push(own_networks(site, &member, direct));
+        } else if let Some(direct) = direct {
             // Router-only proxy trust stays with `member_sources`: direct clients only pass this matcher on their own
             // connection address and never in `trusted_proxies`.
             for client in direct {
@@ -659,12 +682,15 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
                     sources.push(client);
                 }
             }
-            routes.push(refuse_direct(admitted(site, sources)));
+            sources.extend(own());
+            routes.push(refuse_direct(vec![Matcher {
+                remote_ip: Some(RemoteIp { ranges: sources }),
+                ..Matcher::default()
+            }]));
         } else if !sources.is_empty() {
-            routes.push(refuse_unless(admitted(site, sources), Some(421)));
-        } else if !site.clients.is_empty() {
-            // No Cluster rule guards the site (yet, or any more): its own networks do.
-            routes.push(refuse_clients(site.clients.clone()));
+            // The release switch probes the same HTTPS site from its own node.
+            sources.extend(own());
+            routes.push(refuse_sources(sources, Some(421)));
         }
     }
     if let Some(check) = state.ingress_checks.get(&site.id) {

@@ -483,10 +483,10 @@ fn a_site_for_one_network_refuses_other_visitors_on_every_listener() {
     );
 }
 
-/// The site's own networks guard it exactly while no Cluster rule does: the Router's connections take the place of direct
-/// visitors, and a visitor behind a front web server on the node is still checked.
+/// A Cluster rule narrows which connections reach a site that names its own networks. The visitor each one brings still
+/// has to come from those networks: a Router also admits visitors from members' earlier LAN addresses.
 #[test]
-fn a_cluster_rule_takes_the_place_of_a_sites_own_networks() {
+fn a_cluster_rule_never_widens_a_sites_own_networks() {
     let sites = state(&[
         json!({"id": 8, "domain": "mailpit.orbit", "publication": "private",
             "upstream": "http://127.0.0.1:8026", "clients": ["10.44.0.0/24"]}),
@@ -506,17 +506,21 @@ fn a_cluster_rule_takes_the_place_of_a_sites_own_networks() {
         let route = routes.iter().find(|r| r["@id"] == id).unwrap();
         route["handle"][0]["routes"][0].clone()
     };
-    let own = json!([{"not": [{"client_ip": {"ranges": ["10.44.0.0/24"]}}]}]);
-    let front = json!({
-        "remote_ip": {"ranges": ["127.0.0.0/8", "::1"]},
-        "client_ip": {"ranges": ["10.44.0.0/24"]},
+    let visitors = json!({"ranges": ["10.44.0.0/24"]});
+    let from = |ranges: &[&str]| json!({"remote_ip": {"ranges": ranges}, "client_ip": visitors});
+    // The Router's own host, which it names by its address in the site's networks.
+    let router_host = json!({
+        "remote_ip": {"ranges": ["10.44.0.16", "192.168.6.16"]},
+        "header": {"X-Forwarded-For": ["10.44.0.16"]},
     });
 
-    // The Router's connections, on any network it reaches the member over.
-    let member = json!({"member_sources": ["10.44.0.16", "192.168.6.16"], "router_sources": [], "proxies": []});
+    let routers = json!(["10.44.0.16", "192.168.6.16"]);
+    let member = json!({"member_sources": routers, "router_sources": [], "proxies": []});
     let routed = first(Some(member.clone()), "route-8");
-    let router = json!({"remote_ip": {"ranges": ["10.44.0.16", "192.168.6.16"]}});
-    assert_eq!(routed["match"], json!([{"not": [router, front]}]));
+    assert_eq!(
+        routed["match"],
+        json!([{"not": [from(&["10.44.0.16", "192.168.6.16", "127.0.0.0/8", "::1"]), router_host]}])
+    );
     assert_eq!(routed["handle"][0]["status_code"], 421);
     // The member's other sites keep the rule they had.
     assert_eq!(
@@ -525,23 +529,41 @@ fn a_cluster_rule_takes_the_place_of_a_sites_own_networks() {
     );
 
     // Direct mode: exactly the policy's clients, and none while it is empty.
-    let direct = |clients: serde_json::Value| {
-        json!({"member_sources": [], "router_sources": [], "proxies": [],
-            "direct_clients": [{"domain": "mailpit.orbit", "clients": clients}]})
+    let policy = |members: &serde_json::Value, clients: serde_json::Value| {
+        json!({"member_sources": members, "router_sources": [], "proxies": [], "direct_clients": [
+            {"domain": "mailpit.orbit", "clients": clients},
+            {"domain": "app.orbit", "clients": ["0.0.0.0/0", "::/0"]}]})
     };
-    let proved = first(Some(direct(json!(["10.44.0.0/24"]))), "route-8");
-    let clients = json!({"remote_ip": {"ranges": ["10.44.0.0/24"]}});
-    assert_eq!(proved["match"], json!([{"not": [clients, front]}]));
+    let proved = first(Some(policy(&json!([]), json!(["10.44.0.0/24"]))), "route-8");
+    assert_eq!(
+        proved["match"],
+        json!([{"not": [from(&["10.44.0.0/24", "127.0.0.0/8", "::1"])]}])
+    );
     assert_eq!(proved["handle"][0]["status_code"], 403);
-    let denied = first(Some(direct(json!([]))), "route-8");
-    assert_eq!(denied["match"], json!([{"not": [front]}]));
+    let denied = first(Some(policy(&json!([]), json!([]))), "route-8");
+    assert_eq!(
+        denied["match"],
+        json!([{"not": [from(&["127.0.0.0/8", "::1"])]}])
+    );
+    // Through a cutover both paths work, for the same visitors.
+    let both = first(Some(policy(&routers, json!(["10.44.0.0/24"]))), "route-8");
+    assert_eq!(
+        both["match"],
+        json!([{"not": [
+            from(&["10.44.0.16", "192.168.6.16", "10.44.0.0/24", "127.0.0.0/8", "::1"]),
+            router_host,
+        ]}])
+    );
 
-    // No Cluster, one whose Router has not taken the member yet or let go of it, and the Router's own site.
+    // No Cluster, one without a rule for the member, and the Router's own site.
     let open = json!({"member_sources": [], "router_sources": [], "proxies": []});
-    let router = json!({"member_sources": [], "router_sources": ["10.44.0.0/24"], "proxies": []});
+    let router = json!({"member_sources": [], "router_sources": ["10.44.0.0/24", "192.168.6.40"], "proxies": []});
     for cluster in [None, Some(open), Some(router)] {
         let unruled = first(cluster, "route-8");
-        assert_eq!(unruled["match"], own);
+        assert_eq!(
+            unruled["match"],
+            json!([{"not": [{"client_ip": visitors}]}])
+        );
         assert_eq!(unruled["handle"][0]["abort"], true);
     }
 }

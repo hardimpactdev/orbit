@@ -575,6 +575,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         refresh_cluster_routes: Some(|state, members| {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),
+        dns_outstanding: Some(|state| Box::pin(crate::vpn::dns_outstanding(state))),
         refresh_vpn: Some(|state| Box::pin(crate::vpn::refresh(state))),
         refresh_vpn_peers: Some(|state| Box::pin(crate::vpn::refresh_peers(state))),
         sync_cluster_lan: Some(|state, node| {

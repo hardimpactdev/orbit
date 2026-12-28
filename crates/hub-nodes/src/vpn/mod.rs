@@ -972,6 +972,75 @@ async fn claim_dns(state: &AppState) -> Claim {
         .expect("an untimed DNS claim waits until free")
 }
 
+/// What the `dns` holder should have applied, and what identifies it.
+struct DesiredDns {
+    published: zone::Published,
+    /// The zone digest the holder answers.
+    expected: String,
+    /// The destination, its addresses, the zone and the agent release.
+    key: String,
+    outstanding: bool,
+}
+
+/// `None` without VPN settings.
+async fn desired_dns(
+    state: &AppState,
+    destination: &DnsDestination,
+) -> Result<Option<DesiredDns>, JobError> {
+    let snapshot = db::transaction(async |_| {
+        let Some(settings) = store::settings().await? else {
+            return Ok(None);
+        };
+        let zone = canonical_zone(&settings, serving(state)).await?;
+        let release = db::get_node(&destination.node)
+            .await?
+            .and_then(|node| node.version);
+        Ok(Some((zone, release, store::dns_applied().await?)))
+    })
+    .await
+    .map_err(db_err)?;
+    let Some((zone, release, applied)) = snapshot else {
+        return Ok(None);
+    };
+    let published = destination.published(zone);
+    let expected = published.digest();
+    let key = digest(&json!({
+        "node": destination.node,
+        "published": expected,
+        "release": release,
+    }))?;
+    Ok(Some(DesiredDns {
+        outstanding: applied.as_deref() != Some(&key),
+        published,
+        expected,
+        key,
+    }))
+}
+
+/// Whether the active `dns` holder has yet to apply the zone as the records give it now, such as after a publication it
+/// refused. An older agent takes the zone in `vpn.converge`, whose own applied input every node converge checks.
+pub async fn dns_outstanding(state: &AppState) -> db::Result<bool> {
+    if store::settings()
+        .await?
+        .is_none_or(|settings| settings.converged_at.is_none())
+    {
+        return Ok(false);
+    }
+    let failed = |error: JobError| laravel::Error::msg(error.message().to_owned());
+    let destination = match DnsDestination::active().await {
+        Ok(destination) => destination,
+        // No holder to have applied anything: the publication reports why.
+        Err(_) => return Ok(true),
+    };
+    if !supports_dns_converge(state, &destination.node) {
+        return Ok(false);
+    }
+    Ok(desired_dns(state, &destination)
+        .await
+        .map_err(failed)?
+        .is_some_and(|dns| dns.outstanding))
+}
+
 /// Publishes the canonical zone to `destination` in `dns.converge`. Skips (`dns.unchanged`) when the applied key, made
 /// of the destination, its addresses, the zone and the agent release, is the one recorded, unless `force`. The reply's
 /// digest must be the digest of what was sent. Never touches the hub's applied input or its convergence.
@@ -994,29 +1063,16 @@ pub async fn publish_dns_to(
             ),
         ));
     }
-    let snapshot = db::transaction(async |_| {
-        let Some(settings) = store::settings().await? else {
-            return Ok(None);
-        };
-        let zone = canonical_zone(&settings, serving(state)).await?;
-        let release = db::get_node(&destination.node)
-            .await?
-            .and_then(|node| node.version);
-        Ok(Some((zone, release, store::dns_applied().await?)))
-    })
-    .await
-    .map_err(db_err)?;
-    let Some((zone, release, applied)) = snapshot else {
+    let Some(DesiredDns {
+        published,
+        expected,
+        key,
+        outstanding,
+    }) = desired_dns(state, destination).await?
+    else {
         return Ok(json!({"skipped": "vpn.inactive"}));
     };
-    let published = destination.published(zone);
-    let expected = published.digest();
-    let key = digest(&json!({
-        "node": destination.node,
-        "published": expected,
-        "release": release,
-    }))?;
-    if !force && applied.as_deref() == Some(&key) {
+    if !force && !outstanding {
         return Ok(json!({"skipped": "dns.unchanged", "node": destination.node}));
     }
     let mut out = operations::send_step(
@@ -1927,6 +1983,27 @@ pub async fn cluster_dns_direct(state: &AppState, answer: &zone::DirectAnswer) -
     db::transaction(async |_| {
         store::delete_cluster_answer(answer.cluster_id).await?;
         store::set_direct_answer(answer, now).await
+    })
+    .await
+    .map_err(db_err)?;
+    publish_dns_claimed(state, Push::Changed).await
+}
+
+/// Withdraws `names` from a Cluster's proved direct answers and publishes the zone: a later Route under one of them needs
+/// its own proof. Publishes also when an earlier attempt already dropped the proofs, so a retry reaches the hub.
+pub async fn cluster_dns_retire(state: &AppState, cluster: i64, names: &[String]) -> JobResult {
+    let _claim = claim_dns(state).await;
+    cluster_dns_ready_for(Some(state)).await?;
+    db::transaction(async |_| {
+        let stored = store::direct_answers()
+            .await?
+            .into_iter()
+            .find(|answer| answer.cluster_id == cluster);
+        if let Some(mut answer) = stored {
+            answer.names.retain(|proof| !names.contains(&proof.name));
+            store::set_direct_answer(&answer, Utc::now()).await?;
+        }
+        Ok(())
     })
     .await
     .map_err(db_err)?;

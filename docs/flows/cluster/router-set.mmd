@@ -45,6 +45,7 @@ sequenceDiagram
       %%> What it does:
       %%> - proxies each member's private Route to `<member LAN or WireGuard>:<member caddy_https_port>`; uses LAN when both nodes have a LAN address and WireGuard otherwise
       %%> - the candidate serves Cluster names on its client-facing HTTPS port 443; a candidate whose Caddy listens only on an overridden port (for example 8444) or only on loopback is not ready
+      %%> - a Router that holds the fleet's Mailpit also trusts the other Router until the cutover ends, since either may bring its visitors
       GW->>R: cluster.router_probe<br/>SNI · Fleet Root CA trust
       %%> What it does:
       %%> - for every Cluster name, the candidate opens TLS to `<WireGuard>:443` on its own WireGuard interface, sends the name as SNI, and trusts only the Fleet Root CA

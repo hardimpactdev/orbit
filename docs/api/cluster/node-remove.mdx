@@ -17,7 +17,7 @@ curl -s -X DELETE "$HUB/api/v1/clusters/1/nodes/beast" \
 
 An inactive Cluster or a Cluster without a Router returns `200 OK` with the updated Cluster.
 
-An active Cluster with a Router returns `202 Accepted` with a `cluster.node_remove` [Operation](/concepts/operations). If the departing Node serves private Routes, Orbit reopens direct access, restores direct private DNS answers, and waits for cached answers to expire before removing those Routes from the Router.
+An active Cluster with a Router returns `202 Accepted` with a `cluster.node_remove` [Operation](/concepts/operations). If the departing Node serves private Routes, Orbit reopens direct access, restores direct private DNS answers, and waits for cached answers to expire before removing those Routes from the Router. The fleet's Mailpit answers on both paths until then.
 
 A matching `Idempotency-Key` replays the original response or Operation.
 

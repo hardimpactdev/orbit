@@ -356,9 +356,9 @@ enum Listener {
 /// Keep probe faults local to the test Hub. Concurrent Clusters can use the same Router addresses.
 type Listeners = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, &'static str, Listener)>>>;
 
-/// The node of the test Hub whose Caddy refuses every Cluster configuration.
+/// The node of the test Hub that refuses every Cluster configuration and every zone sent in `dns.converge`.
 #[derive(Clone, Default)]
-struct RefusesConfigure(std::sync::Arc<std::sync::Mutex<Option<&'static str>>>);
+struct Refuses(std::sync::Arc<std::sync::Mutex<Option<&'static str>>>);
 /// The hub refuses the next DNS answer naming this Router address once.
 static REFUSE_DNS_FOR: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 
@@ -534,7 +534,7 @@ fn router_agent() -> Application {
 
     let listeners = Listeners::default();
     let fixture = listeners.clone();
-    let refuses = RefusesConfigure::default();
+    let refuses = Refuses::default();
     let refuses_fixture = refuses.clone();
     crate::app::testing_builder(move |state| {
         let listeners = listeners.clone();
@@ -568,11 +568,19 @@ fn router_agent() -> Application {
                     "test refused DNS",
                 ))
             }
-            action::CLUSTER_CADDY_CONFIGURE if *refuses.0.lock().unwrap() == Some(node) => {
+            action::CLUSTER_CADDY_CONFIGURE | action::DNS_CONVERGE
+                if *refuses.0.lock().unwrap() == Some(node) =>
+            {
                 Err(orbit_proto::ActionError::coded(
-                    "caddy.apply_failed",
-                    "test refused Caddy configure",
+                    "test.refused",
+                    "test refused the order",
                 ))
+            }
+            action::DNS_CONVERGE => Ok(json!({
+                "digest": orbit_hub_core::vpn_zone::expected_digest(kind, params).unwrap()
+            })),
+            action::NODE_WIREGUARD_CONVERGE if node == "mmail" => {
+                Ok(json!({"public_key": MAIL_KEY}))
             }
             action::CLUSTER_CADDY_CONFIGURE if refuses_member_sources(node, &params["config"]) => {
                 Err(orbit_proto::ActionError::coded(
@@ -2087,6 +2095,70 @@ async fn assert_router_mode(s: &TestState, domain: &str) {
 }
 
 const INBOX: &str = "mailpit.orbit";
+/// The WireGuard key the member `mmail` reports.
+const MAIL_KEY: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+
+/// `mmail`, a member with a LAN address that serves nothing but the fleet's Mailpit.
+async fn mail_member(s: &TestState, cluster: Option<i64>) {
+    let now = Utc::now();
+    let agent = s.bus.agent().unwrap();
+    node("mmail", Some("192.168.6.12")).await;
+    db::vpn::set_wireguard_ip("mmail", Some("10.44.0.12".parse().unwrap()))
+        .await
+        .unwrap();
+    db::node_settings::set_wireguard_key("mmail", MAIL_KEY)
+        .await
+        .unwrap();
+    db::record_seal_key("mmail", &agent.seal_key("mmail"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("mmail", "0.1.0", now)
+        .await
+        .unwrap();
+    db::set_role("mmail", "mail-dev", "active", now)
+        .await
+        .unwrap();
+    if let Some(cluster) = cluster {
+        clusters::add_member(cluster, "mmail", now).await.unwrap();
+    }
+}
+
+type Runs = Vec<crate::bus::fake::Run>;
+
+/// The first private DNS publication in `runs` that answers the inbox at `address`.
+fn announced(runs: &Runs, address: &str) -> usize {
+    runs.iter()
+        .position(|run| {
+            run.kind == orbit_proto::action::VPN_CONVERGE
+                && run.params["dns"]["records"][INBOX] == address
+        })
+        .unwrap()
+}
+
+/// The Cluster configurations `node` got in `runs`, with their positions.
+fn configurations(runs: &Runs, node: &str) -> Vec<(usize, Value)> {
+    runs.iter()
+        .enumerate()
+        .filter(|(_, run)| {
+            run.node == node && run.kind == orbit_proto::action::CLUSTER_CADDY_CONFIGURE
+        })
+        .map(|(at, run)| (at, run.params["config"].clone()))
+        .collect()
+}
+
+/// What `mmail` holds while both its own address and the Router's may be in use: the Router is trusted to name its
+/// visitors, and the inbox admits WireGuard visitors on either path.
+fn assert_both_paths(config: &Value) {
+    let network = crate::access::WireGuardNetwork::configured().cidr();
+    assert_eq!(
+        config["member_sources"],
+        json!(["10.44.0.10", "192.168.6.10"])
+    );
+    assert_eq!(
+        config["direct_clients"],
+        json!([{"domain": INBOX, "clients": [network]}])
+    );
+}
 
 async fn add_mail_dev(s: &TestState) {
     let op = router_operation(
@@ -2140,8 +2212,7 @@ async fn the_cluster_router_serves_the_fleet_mailpit_until_mail_dev_goes(app: Ap
     );
     assert!(answers(INBOX).await);
     assert_eq!(zone_answer(&s).await["records"][INBOX], "10.44.0.10");
-    // The holder admits the Router on both of its addresses. Its Caddy lets that rule take the place of the site's own
-    // networks (`orbit-caddy`'s `a_cluster_rule_takes_the_place_of_a_sites_own_networks`).
+    // The holder admits the Router on both of its addresses, and through it only WireGuard visitors (`orbit-caddy`'s `a_cluster_rule_never_widens_a_sites_own_networks`).
     let runs = agent.runs();
     let site = runs
         .iter()
@@ -2152,13 +2223,18 @@ async fn the_cluster_router_serves_the_fleet_mailpit_until_mail_dev_goes(app: Ap
         .rposition(|run| run.node == "mmember" && run.kind == action::CLUSTER_CADDY_CONFIGURE)
         .unwrap();
     assert!(site < rule);
+    // The site keeps its own networks, so the holder checks the visitors the Router brings.
+    let sites = runs[site].params["sites"].as_array().unwrap();
+    let inbox = sites.iter().find(|site| site["domain"] == INBOX).unwrap();
+    let network = crate::access::WireGuardNetwork::configured().cidr();
+    assert_eq!(inbox["clients"], json!([network]));
     assert_eq!(
         runs[rule].params["config"]["member_sources"],
         json!(["10.44.0.10", "192.168.6.10"])
     );
 
     // The Router refuses the withdrawal: the Route stays `removing`, so the retry still finds it.
-    let refuses = app.resolve::<RefusesConfigure>().await;
+    let refuses = app.resolve::<Refuses>().await;
     *refuses.0.lock().unwrap() = Some("mrouter");
     let remove = async || {
         router_operation(
@@ -2193,18 +2269,11 @@ async fn the_cluster_router_serves_the_fleet_mailpit_until_mail_dev_goes(app: Ap
     assert_eq!(configured, ["mrouter"]);
 }
 
-/// Retiring a node's own Mailpit Route from before the fleet one takes it off the Router, which would otherwise answer
-/// `502` for it. A fleet Route the Router does not know yet asks for a converge, and publishing it settles that.
-#[laravel::test(app = router_agent)]
-async fn the_cluster_router_follows_retired_and_older_mailpit_routes(app: Application) {
-    use crate::api::routes::mailpit;
-
-    let s = state(&app).await;
-    routed_cluster(&s, "direct-shop.orbit").await;
-    let own = "mailpit.mmember.orbit";
+/// `mmember`'s own active Mailpit Route from before the fleet one.
+async fn own_mailpit_route(domain: &str) {
     let id = db::routes::insert_mailpit(
         &db::routes::NewRoute {
-            domain: own.into(),
+            domain: domain.into(),
             publication: "private".into(),
             node: "mmember".into(),
             instance_id: None,
@@ -2219,6 +2288,18 @@ async fn the_cluster_router_follows_retired_and_older_mailpit_routes(app: Applic
     db::routes::set_status(id, "active", Utc::now())
         .await
         .unwrap();
+}
+
+/// Retiring a node's own Mailpit Route from before the fleet one takes it off the Router, which would otherwise answer
+/// `502` for it. A fleet Route the Router does not know yet asks for a converge, and publishing it settles that.
+#[laravel::test(app = router_agent)]
+async fn the_cluster_router_follows_retired_and_older_mailpit_routes(app: Application) {
+    use crate::api::routes::mailpit;
+
+    let s = state(&app).await;
+    routed_cluster(&s, "direct-shop.orbit").await;
+    let own = "mailpit.mmember.orbit";
+    own_mailpit_route(own).await;
     activate(&s).await;
     assert!(proxies(&s, own) && answers(own).await);
     mailpit::retire_node_route(&s, "mmember", "retire")
@@ -2231,9 +2312,9 @@ async fn the_cluster_router_follows_retired_and_older_mailpit_routes(app: Applic
     super::mailpit::seed_fleet_route(&s, "mmember").await;
     let holder = db::get_node("mmember").await.unwrap().unwrap();
     let desired = || mailpit::Desired::new(&s, &holder).unwrap();
-    assert!(desired().needs_converge().await.unwrap());
+    assert!(desired().needs_converge(&s).await.unwrap());
     desired().publish(&s, "publish").await.unwrap();
-    assert!(!desired().needs_converge().await.unwrap());
+    assert!(!desired().needs_converge(&s).await.unwrap());
     assert!(proxies(&s, INBOX));
 }
 
@@ -2250,7 +2331,7 @@ async fn a_direct_cluster_answers_the_fleet_mailpit_only_once_proved(app: Applic
     set(json!({"mode": "direct"})).await;
     add_mail_dev(&s).await;
     let zone = zone_answer(&s).await;
-    assert!(zone["records"][INBOX].is_null(), "{zone}");
+    assert_eq!(zone["records"][INBOX], WITHHELD, "{zone}");
     assert_eq!(zone["records"]["direct-shop.orbit"], "10.44.0.11");
 
     set(json!({"mode": "router", "router": "mrouter"})).await;
@@ -2262,6 +2343,333 @@ async fn a_direct_cluster_answers_the_fleet_mailpit_only_once_proved(app: Applic
     let names: Vec<&str> = direct[0].names.iter().map(|n| n.name.as_str()).collect();
     assert_eq!(names, ["direct-shop.orbit", INBOX]);
     assert_eq!(zone_answer(&s).await["records"][INBOX], "10.44.0.11");
+}
+
+/// The address of a name the zone keeps from resolving.
+const WITHHELD: &str = "0.0.0.0";
+
+/// The names `mmember` proved in direct mode go with their Mailpit Routes, and a returning holder needs a new proof.
+#[laravel::test(app = router_agent)]
+async fn a_direct_proof_goes_with_its_mailpit_route(app: Application) {
+    use crate::api::routes::mailpit;
+
+    let s = state(&app).await;
+    routed_cluster(&s, "direct-shop.orbit").await;
+    activate(&s).await;
+    add_mail_dev(&s).await;
+    let own = "mailpit.mmember.orbit";
+    own_mailpit_route(own).await;
+    let op = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let proofs = async || -> Vec<String> {
+        let direct = db::vpn::direct_answers().await.unwrap();
+        direct[0].names.iter().map(|n| n.name.clone()).collect()
+    };
+    assert_eq!(proofs().await, ["direct-shop.orbit", own, INBOX]);
+
+    mailpit::retire_node_route(&s, "mmember", "retire")
+        .await
+        .unwrap();
+    assert_eq!(proofs().await, ["direct-shop.orbit", INBOX]);
+    let policy = last_config(&s, "mmember")["direct_clients"].clone();
+    assert_eq!(policy.as_array().unwrap().len(), 2, "{policy}");
+
+    let op = router_operation(
+        &s,
+        Method::DELETE,
+        "/api/v1/nodes/mmember/roles/mail-dev",
+        Some(json!({"force": true})),
+        "node.role_remove",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(proofs().await, ["direct-shop.orbit"]);
+    // What the hub was sent last, and what a rebuild gives.
+    let runs = s.bus.agent().unwrap().runs();
+    let sent = runs
+        .iter()
+        .rfind(|run| run.kind == orbit_proto::action::VPN_CONVERGE)
+        .unwrap();
+    for records in [
+        &sent.params["dns"]["records"],
+        &zone_answer(&s).await["records"],
+    ] {
+        assert_eq!(records["direct-shop.orbit"], "10.44.0.11");
+        assert!(
+            records[INBOX].is_null() && records[own].is_null(),
+            "{records}"
+        );
+    }
+
+    add_mail_dev(&s).await;
+    assert_eq!(proofs().await, ["direct-shop.orbit"]);
+    assert_eq!(zone_answer(&s).await["records"][INBOX], WITHHELD);
+}
+
+/// A holder whose Mailpit was published before its Cluster routed it has no rule for the Router. A change of another
+/// member's Route gives it one before the Router and DNS take the name, or leaves the name out.
+#[laravel::test(app = router_agent)]
+async fn another_members_change_routes_an_older_mailpit_only_with_its_holders_rule(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_cluster(&s, "direct-shop.orbit").await;
+    mail_member(&s, Some(1)).await;
+    activate(&s).await;
+    super::mailpit::seed_fleet_route(&s, "mmail").await;
+    let holder = db::get_node("mmail").await.unwrap().unwrap();
+    let desired = || crate::api::routes::mailpit::Desired::new(&s, &holder).unwrap();
+
+    let refuses = app.resolve::<Refuses>().await;
+    *refuses.0.lock().unwrap() = Some("mmail");
+    private_route(&s, "mmember", "one.orbit").await;
+    assert!(proxies(&s, "one.orbit") && answers("one.orbit").await);
+    assert!(!proxies(&s, INBOX) && !answers(INBOX).await);
+    assert!(desired().needs_converge(&s).await.unwrap());
+
+    *refuses.0.lock().unwrap() = None;
+    let before = agent.runs().len();
+    private_route(&s, "mmember", "two.orbit").await;
+    let runs = agent.runs().split_off(before);
+    let rule = configurations(&runs, "mmail").remove(0);
+    assert_eq!(
+        rule.1["member_sources"],
+        json!(["10.44.0.10", "192.168.6.10"])
+    );
+    let router = configurations(&runs, "mrouter").remove(0);
+    assert!(router.1["proxies"].to_string().contains(INBOX));
+    assert!(rule.0 < router.0 && router.0 < announced(&runs, "10.44.0.10"));
+    assert!(!desired().needs_converge(&s).await.unwrap());
+
+    // The Cluster answers for it now: the next change leaves the holder alone.
+    let before = agent.runs().len();
+    private_route(&s, "mmember", "three.orbit").await;
+    assert!(configurations(&agent.runs().split_off(before), "mmail").is_empty());
+}
+
+/// Activating, deactivating, joining and leaving move the inbox's visitors between its holder and the Router. Both ways
+/// work before DNS moves and until cached answers expired.
+#[laravel::test(app = router_agent)]
+async fn the_fleet_mailpit_answers_on_both_paths_while_dns_moves(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_cluster(&s, "direct-shop.orbit").await;
+    mail_member(&s, Some(1)).await;
+    super::mailpit::seed_fleet_route(&s, "mmail").await;
+    let change = async |method: Method, path: &str, body: Option<Value>, kind: &str| {
+        let before = agent.runs().len();
+        let op = router_operation(&s, method, path, body, kind).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+        agent.runs().split_off(before)
+    };
+    let member = "/api/v1/clusters/1/nodes/mmail";
+    let (activate, deactivate) = (
+        "/api/v1/clusters/1/activate",
+        "/api/v1/clusters/1/deactivate",
+    );
+    for (method, path, kind) in [
+        (Method::POST, activate, "cluster.activate"),
+        (Method::PUT, member, "cluster.node_add"),
+    ] {
+        let runs = change(method, path, None, kind).await;
+        let configs = configurations(&runs, "mmail");
+        let moved = announced(&runs, "10.44.0.10");
+        assert_eq!(configs.len(), 2, "{kind}: {configs:?}");
+        assert!(configs[0].0 < moved && moved < configs[1].0, "{kind}");
+        assert_both_paths(&configs[0].1);
+        assert_eq!(
+            configs[1].1["member_sources"],
+            json!(["10.44.0.10", "192.168.6.10"])
+        );
+        assert!(configs[1].1.get("direct_clients").is_none(), "{kind}");
+        if kind == "cluster.activate" {
+            // Its other members open as before.
+            let other = configurations(&runs, "mmember").remove(0).1;
+            assert_eq!(other["member_sources"], json!([]));
+            assert!(other.get("direct_clients").is_none());
+        }
+
+        // And back.
+        let (method, path, body, kind) = if kind == "cluster.activate" {
+            let force = Some(json!({"force": true}));
+            (Method::DELETE, member, force, "cluster.node_remove")
+        } else {
+            (Method::POST, deactivate, None, "cluster.deactivate")
+        };
+        let runs = change(method, path, body, kind).await;
+        let configs = configurations(&runs, "mmail");
+        let moved = announced(&runs, "10.44.0.12");
+        assert_eq!(configs.len(), 2, "{kind}: {configs:?}");
+        assert!(configs[0].0 < moved && moved < configs[1].0, "{kind}");
+        assert_both_paths(&configs[0].1);
+        assert!(configs[1].1.is_null(), "{kind}: {configs:?}");
+    }
+}
+
+/// Replacing a Router that holds the inbox itself: until cached answers expired, the old and the new Router may each
+/// bring the other's visitors, and afterwards only the serving one is trusted.
+#[laravel::test(app = router_agent)]
+async fn a_router_that_holds_the_fleet_mailpit_trusts_the_other_one_through_a_cutover(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_cluster(&s, "direct-shop.orbit").await;
+    mail_member(&s, Some(1)).await;
+    activate(&s).await;
+    super::mailpit::seed_fleet_route(&s, "mmail").await;
+    let network = crate::access::WireGuardNetwork::configured().cidr();
+    let inbox = json!([{"domain": INBOX, "clients": [network]}]);
+    let (first, mail) = (
+        json!(["10.44.0.10", "192.168.6.10"]),
+        json!(["10.44.0.12", "192.168.6.12"]),
+    );
+    for (router, address, trusted_after) in [
+        ("mmail", "10.44.0.12", json!([])),
+        ("mrouter", "10.44.0.10", first.clone()),
+    ] {
+        let before = agent.runs().len();
+        let path = format!("/api/v1/clusters/1/router/{router}");
+        let op = router_operation(&s, Method::PUT, &path, None, "cluster.router_set").await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+        let runs = agent.runs().split_off(before);
+        let configs = configurations(&runs, "mmail");
+        let moved = announced(&runs, address);
+        let staged = &configs.iter().rfind(|(at, _)| *at < moved).unwrap().1;
+        // The other Router is `mrouter` both times: first the retiring one, then the candidate.
+        assert_eq!(staged["member_sources"], first, "{router}: {staged}");
+        assert_eq!(staged["direct_clients"], inbox, "{router}: {staged}");
+        assert_eq!(staged["router_sources"], json!([network]));
+        assert!(staged["proxies"].to_string().contains("direct-shop.orbit"));
+        let last = &configs.last().unwrap();
+        assert!(moved < last.0);
+        assert_eq!(last.1["member_sources"], trusted_after, "{router}");
+        assert!(last.1.get("direct_clients").is_none(), "{router}");
+        let member = last_config(&s, "mmember");
+        let serving = if router == "mmail" { &mail } else { &first };
+        assert_eq!(&member["member_sources"], serving);
+    }
+}
+
+/// A forced recovery ends without a Router: the hub is sent the holder's own address once the Cluster is inactive.
+#[laravel::test(app = router_agent)]
+async fn a_forced_recovery_answers_the_fleet_mailpit_at_its_holder(app: Application) {
+    let s = state(&app).await;
+    routed_cluster(&s, "direct-shop.orbit").await;
+    mail_member(&s, Some(1)).await;
+    super::mailpit::seed_fleet_route(&s, "mmail").await;
+    activate(&s).await;
+    let router = Some("mrouter");
+    clusters::set_router(
+        1,
+        router,
+        Some("activating"),
+        None,
+        clusters::State::Active,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let agent = s.bus.agent().unwrap();
+    let before = agent.runs().len();
+    let op = router_operation(
+        &s,
+        Method::DELETE,
+        "/api/v1/clusters/1/router",
+        Some(json!({"force": true})),
+        "cluster.router_unset",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = agent.runs().split_off(before);
+    let configs = configurations(&runs, "mmail");
+    assert_both_paths(&configs[0].1);
+    assert!(configs.last().unwrap().1.is_null());
+    announced(&runs, "10.44.0.12");
+}
+
+/// The hub refuses the zone after the Router took the inbox: ordinary converges of the unchanged holder publish it
+/// until the hub has it, and only then succeed.
+#[laravel::test(app = router_agent)]
+async fn a_holder_converge_retries_private_dns_the_hub_refused(app: Application) {
+    use orbit_proto::{action, state as report};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_cluster(&s, "direct-shop.orbit").await;
+    mail_member(&s, Some(1)).await;
+    activate(&s).await;
+    super::mailpit::seed_fleet_route(&s, "mmail").await;
+    let known = report::KnownRoles {
+        known_roles: Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect()),
+        capabilities: vec![orbit_proto::DNS_CONVERGE_CAPABILITY.into()],
+        ..Default::default()
+    };
+    s.node_states.record_known_roles("vpn", known);
+    crate::vpn::converge_node(&s, "mmail", crate::vpn::PeerConverge::Full)
+        .await
+        .unwrap();
+    let peer = agent
+        .runs()
+        .into_iter()
+        .rfind(|run| run.node == "mmail" && run.kind == action::NODE_WIREGUARD_CONVERGE)
+        .unwrap();
+    let mut state: report::NodeState = serde_json::from_value(json!({
+        "node": "mmail",
+        "observed_at": Utc::now(),
+        "roles": {"mail-dev": {"planned": "p", "applied": "p", "drift": []}},
+        "tools": {},
+        "settings": "",
+        "role_settings": orbit_proto::RoleSettings::default().digest(),
+        "firewall": {"mode": "enforce", "detected_mode": "enforce", "in_sync": true,
+            "transport_ports": s.firewall_ports.transport()},
+    }))
+    .unwrap();
+    state.pki = crate::pki::reported("mmail").await;
+    state.wireguard_peer = Some(report::WireGuardPeerState {
+        input_digest: report::wireguard_peer_input_digest(&peer.params).unwrap(),
+        public_key: MAIL_KEY.into(),
+    });
+    s.node_states.record(state, Utc::now());
+
+    let converge = async || {
+        let before = agent.runs().len();
+        let path = "/api/v1/nodes/mmail/converge";
+        let op = router_operation(&s, Method::POST, path, None, "node.converge").await;
+        let runs = agent.runs().split_off(before);
+        let sent: Vec<_> = runs
+            .into_iter()
+            .filter(|run| run.kind != action::FIREWALL_CLUSTER_LAN)
+            .collect();
+        (op, sent)
+    };
+    let refuses = app.resolve::<Refuses>().await;
+    *refuses.0.lock().unwrap() = Some("vpn");
+    for attempt in 1..=2 {
+        let (op, runs) = converge().await;
+        assert_eq!(op["status"], "failed", "{attempt}: {op}");
+        assert!(runs.iter().any(|run| run.kind == action::DNS_CONVERGE));
+        assert!(proxies(&s, INBOX) && answers(INBOX).await);
+    }
+    *refuses.0.lock().unwrap() = None;
+    let (op, runs) = converge().await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let zone = runs
+        .iter()
+        .rfind(|run| run.kind == action::DNS_CONVERGE)
+        .unwrap();
+    assert_eq!(zone.params["zone"]["records"][INBOX], "10.44.0.10");
+    // The role and the peer were in sync throughout: only the outstanding publication asked for work.
+    assert!(runs.iter().all(
+        |run| run.kind != action::NODE_CONVERGE && run.kind != action::NODE_WIREGUARD_CONVERGE
+    ));
+    let (op, runs) = converge().await;
+    assert_eq!(
+        op["result"]["nodes"]["mmail"]["status"], "unchanged",
+        "{op}"
+    );
+    assert!(runs.is_empty(), "{runs:?}");
 }
 
 #[laravel::test(app = router_agent)]

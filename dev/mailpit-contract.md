@@ -21,12 +21,18 @@ The Hub publishes one private Route for the UI. `routes.fleet_mailpit` marks it 
 | The holder | `mailpit.<suffix>` answers | The holder's Caddy admits |
 | --- | --- | --- |
 | Outside an active Cluster | The holder's WireGuard address | `clients` |
-| In an active Cluster in Router mode | The Router's WireGuard address | The Router's addresses (`member_sources`). The Router admits the fleet's WireGuard network. |
+| In an active Cluster in Router mode | The Router's WireGuard address | The Router's connections (`member_sources`), with a visitor from `clients` |
 | The Cluster's Router itself | Its own WireGuard address | `clients` |
-| In a Cluster in direct mode | The holder's WireGuard address, once `cluster:mode:set` proved the name | The proved direct clients: the fleet's WireGuard network |
-| In an active Cluster that does not answer for it, such as a Route published in direct mode | No record of its own, never the unproved member address | `clients` |
+| In a Cluster in direct mode | The holder's WireGuard address, once `cluster:mode:set` proved the name | The proved direct clients, which are the fleet's WireGuard network |
+| In an active Cluster that does not answer for it, such as a Route published in direct mode | Nothing: the name is withheld (NODATA), also from a suffix that points at the unproved member | `clients` |
 
-Publishing takes the Cluster's lock, then the node's send lock. It converges the holder's Caddy, commits the Route, and refreshes the Router and DNS (`RouteChanges`). Every withdrawal, also of a node's own `mailpit.<node>.<suffix>`, sets the Route `removing`, converges the node's Caddy, refreshes the Router and DNS, and only then deletes the Route. When the role took Caddy with it, only the Router and DNS are refreshed. A failed withdrawal leaves the Route `removing`, which nothing publishes, and a retry finishes it. A converge of the holder publishes again while its Router does not answer for the name.
+Publishing takes the Cluster's lock, then the node's send lock. It converges the holder's Caddy, commits the Route, and refreshes the Router and DNS (`RouteChanges`). Every withdrawal, also of a node's own `mailpit.<node>.<suffix>`, sets the Route `removing`, converges the node's Caddy, refreshes the Router and DNS, and only then deletes the Route. In direct mode the refresh retires the name's proof instead, so a holder that returns needs a new one. When the role took Caddy with it, only the Router or proof and DNS are refreshed. A failed withdrawal leaves the Route `removing`, which nothing publishes, and a retry finishes it. A converge of the holder publishes again until its Router answers for the name and the `dns` holder has applied the zone.
+
+A holder without a Cluster rule refuses the Router over the LAN, because it cannot tell the Router's visitors apart. So the holder gets its rule before DNS names the Router:
+
+- **Another member's change** first gives the rule to a holder the Cluster does not answer for yet, such as one from before the Cluster routed Mailpit. If the holder does not take it, the change goes on without the name, and the holder's own converge publishes it.
+- **Activating, deactivating, joining and leaving** open both paths before DNS moves and until cached answers expired: the holder trusts the Router and still admits direct WireGuard visitors. Its other sites stay open meanwhile, as other members' are.
+- **Replacing the Router** has the holder trust both Routers until cached answers expired, also when it is one of them.
 
 ```json
 {"id": 31, "domain": "mailpit.orbit", "publication": "private", "upstream": "http://127.0.0.2:8026",
@@ -35,7 +41,7 @@ Publishing takes the Cluster's lock, then the node's send lock. It converges the
 
 `mailpit.<suffix>` is a reserved domain.
 
-`clients` is the boundary of the inbox while no Cluster rule guards it: Caddy closes the connection of every visitor whose address is outside the fleet's WireGuard network. The Hub always sends it, and the holder's Caddy lets a Cluster rule take its place only while it holds one. So the inbox is never open to other networks: not before the Router's sources arrive, nor after the holder leaves its Cluster or the Cluster is deactivated. It matters because other roles on the holder (`websocket`, `ingress`, an app role) open Caddy's ports to every network. The check is on the visitor's address as Caddy resolves it: the connection's own for a direct client on any port, or the one a trusted front web server on the same host forwarded, read from the right so a visitor cannot claim another. A front server that forwards no visitor address gets no answer. Under a Cluster rule, visitors of a front server on the holder are still checked this way.
+`clients` is the boundary of the inbox: Caddy refuses every visitor whose address is outside the fleet's WireGuard network. The Hub always sends it. A Cluster rule narrows which connections may bring such a visitor and never widens it. That matters for a Router too, since it also admits visitors from members' earlier LAN addresses until a LAN change is finished. The boundary matters because other roles on the holder (`websocket`, `ingress`, an app role) open Caddy's ports to every network. The check is on the visitor's address as Caddy resolves it: the connection's own for a direct client on any port, or the one the Cluster Router or a trusted front web server on the same host forwarded, read from the right so a visitor cannot claim another. A front server that forwards no visitor address gets no answer. The Router's own host is admitted by the WireGuard address the Router forwards for it.
 
 On a holder with a non-default `caddy_http_port`, a front web proxy on the same host reaches the Route over Caddy's loopback HTTP site, like every private Route there.
 

@@ -722,6 +722,8 @@ pub struct Hooks {
     pub verify_darwin_agent_pin: Option<VerifyDarwinAgentPin>,
     pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
+    /// Whether the `dns` holder has yet to apply the private DNS zone as the records give it now.
+    pub dns_outstanding: Option<DnsOutstanding>,
     pub refresh_vpn: Option<RefreshVpn>,
     pub refresh_vpn_peers: Option<RefreshVpn>,
     pub sync_cluster_lan: Option<SyncClusterLan>,
@@ -789,6 +791,7 @@ pub type PublishRun =
     )
         -> BoxFuture<'a, orbit_extension::HostResult<orbit_extension::PublishedPullRequest>>;
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
+pub type DnsOutstanding = for<'a> fn(&'a AppState) -> BoxFuture<'a, laravel::Result<bool>>;
 pub type SyncClusterLan = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
 pub type DnsPin = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Option<serde_json::Value>>;
 pub type ResolveBootstrapAgent =

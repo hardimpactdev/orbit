@@ -347,6 +347,28 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     .collect()
 }
 
+/// The private domains the Cluster's members are withdrawing now.
+pub async fn removing_private_domains(id: i64) -> Result<Vec<String>> {
+    sql(
+        "SELECT r.domain FROM routes r JOIN cluster_nodes m ON m.node = r.node
+         WHERE m.cluster_id = ?1 AND r.status = 'removing' AND r.publication = 'private'
+         ORDER BY r.domain",
+    )?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+/// The fleet Mailpit's Route while it is active: its domain.
+pub async fn fleet_mailpit() -> Result<Option<String>> {
+    sql("SELECT domain FROM routes WHERE fleet_mailpit = 1 AND status = 'active' LIMIT 1")?
+        .scalar::<String>()
+        .await
+}
+
 /// The joining Node is checked alongside existing members before it has a membership row.
 pub async fn routing_busy(id: i64, candidate: Option<&str>) -> Result<bool> {
     Ok(sql("WITH members(node) AS (

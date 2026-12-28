@@ -48,16 +48,17 @@ impl Desired {
             && route.upstream.as_ref() == Some(&self.upstream)
     }
 
-    pub async fn needs_converge(&self) -> Result<bool, JobError> {
+    pub async fn needs_converge(&self, state: &AppState) -> Result<bool, JobError> {
         let published = route_on(&self.node, false)
             .await?
             .is_some_and(|r| self.matches(&r));
-        Ok(!published || !self.routed().await.map_err(db_err)?)
+        Ok(!published || !self.routed(state).await.map_err(db_err)?)
     }
 
-    /// Whether the active Router of the holder's Cluster, if it has one, already answers for the Route. It does not
-    /// after a refresh that failed, or when the Route is older than its place in the Cluster.
-    async fn routed(&self) -> crate::db::Result<bool> {
+    /// Whether private DNS already sends the Route's visitors to the active Router of the holder's Cluster, if it has
+    /// one. It does not after a refresh that failed, or when the Route is older than its place in the Cluster. A stored
+    /// answer alone is no proof: it is saved before the `dns` holder takes it.
+    async fn routed(&self, state: &AppState) -> crate::db::Result<bool> {
         let Some(cluster) = clusters::for_member(&self.node)
             .await?
             .filter(|cluster| cluster.active_router().is_some())
@@ -65,16 +66,21 @@ impl Desired {
             return Ok(true);
         };
         let answers = vpn::cluster_answers().await?;
-        Ok(answers
+        let stored = answers
             .iter()
-            .any(|a| a.cluster_id == cluster.id && a.names.contains(&self.domain)))
+            .any(|a| a.cluster_id == cluster.id && a.names.contains(&self.domain));
+        Ok(stored
+            && match state.hooks.dns_outstanding {
+                Some(outstanding) => !outstanding(state).await?,
+                None => true,
+            })
     }
 
     /// Publishes through the ordinary Caddy projection, commits the acknowledged Route, then has the holder's Cluster
     /// Router and private DNS follow it.
     pub async fn publish(self, state: &AppState, step: &str) -> Result<(), JobError> {
         // The Cluster before the node's send, as every Route change takes them.
-        let cluster = RouteChanges::lock(state, [self.node.as_str()]).await?;
+        let cluster = RouteChanges::lock_managed(state, &self.node).await?;
         let send = claim_send(state, &self.node).await?;
         let conflict = || {
             JobError::coded(
@@ -175,9 +181,9 @@ pub async fn retire_node_route(state: &AppState, node: &str, step: &str) -> Resu
     remove(state, node, true, true, step).await
 }
 
-/// Removes the fleet's Mailpit Route from the node, or (`own`) the node's from before it. The Cluster Router and DNS drop
-/// it while its row reads `removing`, before the row goes. A failure leaves the row `removing`: nothing publishes it
-/// again, since its Mailpit is gone, and a retry finishes it.
+/// Removes the fleet's Mailpit Route from the node, or (`own`) the node's from before it. The Cluster's Router or
+/// direct proof and DNS drop it while its row reads `removing`, before the row goes. A failure leaves the row `removing`:
+/// nothing publishes it again, since its Mailpit is gone, and a retry finishes it.
 async fn remove(
     state: &AppState,
     node: &str,
@@ -185,7 +191,7 @@ async fn remove(
     caddy_remains: bool,
     step: &str,
 ) -> Result<(), JobError> {
-    let mut cluster = RouteChanges::lock(state, [node]).await?;
+    let mut cluster = RouteChanges::lock_managed(state, node).await?;
     let send = claim_send(state, node).await?;
     let Some(route) = route_on(node, own).await? else {
         return Ok(());
