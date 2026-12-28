@@ -119,7 +119,7 @@ const REFUSED: usize = 1024;
 
 /// The observations the extensions had, whichever way they came. An acknowledgement or an answer can get lost, the Hub can
 /// restart before JetStream has it, an agent can start anew, and a node can be on both transports. What the extensions took is
-/// in the records ([`db::conn::observation_taken`]), and is not given to them again.
+/// in the records for as long as the Instance exists ([`db::conn::observation_taken`]), and is not given to them again.
 #[derive(Default)]
 pub struct Chats {
     /// How often each observation was refused that came over the bus: node, Instance and [`identity`].
@@ -1535,6 +1535,39 @@ mod tests {
         assert_eq!(known().await, 1);
         db::instances::delete(other.cast_signed()).await.unwrap();
         assert_eq!(known().await, 0);
+    }
+
+    /// A thread that nobody touched for long is told again when its agent starts anew, whatever else the Instance did since.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_old_observation_stays_known_as_long_as_its_instance() {
+        let [id, _] = instances().await;
+        let chats = Chats::default();
+        let calls = AtomicUsize::new(0);
+        let on = |thread: &str| conn::Observation {
+            thread_id: thread.into(),
+            ..observation(id, &format!("{thread}:turn_finished:r1"))
+        };
+        let [old, new] = ["thread-a", "thread-b"].map(on);
+        let taken = chats.once("n1", &old, extension(&calls, Ok(true)));
+        assert!(taken.await.unwrap());
+        let aged = db::sql("UPDATE conn_observations_taken SET taken_at = ?1").unwrap();
+        let long_ago = chrono::Utc::now() - chrono::TimeDelta::days(400);
+        let aged = aged.bind(db::ts(long_ago)).update().await.unwrap();
+        assert_eq!(aged, 1);
+        let taken = chats.once("n1", &new, extension(&calls, Ok(true)));
+        assert!(taken.await.unwrap());
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+
+        let again = conn::Observation {
+            initial: true,
+            occurred_at: chrono::Utc::now(),
+            ..old
+        };
+        let over_nats = chats.once("n1", &again, extension(&calls, Ok(true)));
+        assert!(over_nats.await.unwrap());
+        let over_bus = chats.over_bus("n1", &again, extension(&calls, Ok(true)));
+        assert!(over_bus.await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     /// The acknowledgement of an observation gets lost, so JetStream delivers it again, also to the next run of the Hub. The

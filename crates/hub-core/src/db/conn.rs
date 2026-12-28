@@ -931,10 +931,6 @@ pub async fn delete_node_held(ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// How long the Hub knows an observation of an Instance that stays: longer than JetStream keeps one, and than an agent goes on
-/// telling one.
-const OBSERVATION_KNOWN: chrono::TimeDelta = chrono::TimeDelta::days(30);
-
 /// Whether every extension took the observation `event` that `node` made of the Instance.
 pub async fn observation_taken(node: &str, instance_id: u64, event: &str) -> Result<bool> {
     let Ok(instance) = i64::try_from(instance_id) else {
@@ -951,32 +947,24 @@ pub async fn observation_taken(node: &str, instance_id: u64, event: &str) -> Res
     Ok(known.is_some())
 }
 
-/// Notes that they did. No extension gets one of an Instance that the Hub does not record, so there is nothing to note then.
+/// Notes that they did, for as long as the Instance exists: an agent that starts anew tells every thread it follows again,
+/// however old. No extension gets one of an Instance that the Hub does not record, so there is nothing to note then.
 pub async fn take_observation(node: &str, instance_id: u64, event: &str) -> Result<()> {
     let Ok(instance) = i64::try_from(instance_id) else {
         return Ok(());
     };
-    let now = chrono::Utc::now();
-    super::transaction(async |_| {
-        sql("DELETE FROM conn_observations_taken WHERE instance_id = ?1 AND taken_at < ?2")?
-            .bind(instance)
-            .bind(super::ts(now - OBSERVATION_KNOWN))
-            .delete()
-            .await?;
-        sql(
-            "INSERT INTO conn_observations_taken (instance_id, node, digest, taken_at)
-             SELECT id, ?2, ?3, ?4 FROM instances WHERE id = ?1
-             ON CONFLICT DO NOTHING",
-        )?
-        .bind(instance)
-        .bind(node)
-        .bind(event)
-        .bind(super::ts(now))
-        .statement()
-        .await?;
-        Ok(())
-    })
-    .await
+    sql(
+        "INSERT INTO conn_observations_taken (instance_id, node, digest, taken_at)
+         SELECT id, ?2, ?3, ?4 FROM instances WHERE id = ?1
+         ON CONFLICT DO NOTHING",
+    )?
+    .bind(instance)
+    .bind(node)
+    .bind(event)
+    .bind(ts(Utc::now()))
+    .statement()
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

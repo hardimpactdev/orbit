@@ -4,7 +4,8 @@ use laravel::db::Transaction;
 ///
 /// - `operation_progress.orders`: the orders that reported a phase of an Operation, a JSON list with the newest last
 ///   (`operations::progress`). A late repeat says which order it is of, and so whether the phase went on since.
-/// - `conn_observations_taken`: the Conn observations that every extension took (`conn_relay`), each by a digest.
+/// - `conn_observations_taken`: the Conn observations that every extension took (`conn_relay`), each by a digest. They stay as
+///   long as their Instance: an agent that starts anew tells every thread it follows again, however old.
 ///
 /// Additive only: a phase from before has no orders, and a Hub rolled back to the previous release ignores both.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
