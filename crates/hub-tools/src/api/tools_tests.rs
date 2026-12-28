@@ -92,6 +92,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 transport_ports: Some(state.firewall_ports.transport()),
                 in_sync: Some(true),
                 wireguard_listen_port: None,
+                applied: None,
             }),
             reserved: [
                 ("caddy", "tool.package_role_owned"),
@@ -521,7 +522,10 @@ async fn darwin_dispatch_rejects_missing_asset_origin_and_preserves_linux(app: A
     crate::operations::tools::write_held(&state, &linux_tool, "update", &linux_held)
         .await
         .unwrap();
-    assert_eq!(agent.runs().len(), 1);
+    // The Linux node's first report also brings its firewall up to date.
+    let mut tools = agent.runs();
+    tools.retain(|run| !run.kind.starts_with("firewall."));
+    assert_eq!(tools.len(), 1);
 }
 
 fn testing_with_darwin_verifier_and_agent() -> Application {

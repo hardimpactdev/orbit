@@ -17098,7 +17098,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "A rule with the same identity has the other action (`firewall_rule.conflict`), a rule for both protocols would sit beside a single-protocol rule (`firewall_rule.overlap`), or another firewall Operation holds the node (`operation.target_busy`).",
+            "description": "A rule with the same identity has the other action (`firewall_rule.conflict`), a rule for both protocols would sit beside a single-protocol rule (`firewall_rule.overlap`), the node's agent takes no firewall snapshots (`firewall_rule.snapshot_unsupported`), or another firewall Operation holds the node (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -17171,7 +17171,7 @@
             }
           },
           "409": {
-            "description": "Another firewall Operation holds the node (`operation.target_busy`).",
+            "description": "Another firewall Operation holds the node (`operation.target_busy`), or its agent takes no firewall snapshots (`firewall_rule.snapshot_unsupported`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -37402,10 +37402,6 @@
           "schedule.enable",
           "schedule.disable",
           "schedule.run",
-          "firewall.allow",
-          "firewall.deny",
-          "firewall.remove",
-          "firewall.list",
           "tool.manager_list"
         ],
         "description": "Allow-listed debug action kind accepted by `POST /api/v1/nodes/{node}/actions`."

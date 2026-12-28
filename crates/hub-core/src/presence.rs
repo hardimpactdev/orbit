@@ -482,6 +482,17 @@ impl Presence {
         self.seen(node).is_some_and(|s| s.online)
     }
 
+    /// The newest main connection of the node's agent: another one after every reconnect, also within the disconnect grace.
+    #[must_use]
+    pub fn connection(&self, node: &str) -> Option<ConnId> {
+        let seen = self.seen(node)?;
+        let newest = |(conn, start): &(ConnId, DateTime<Utc>)| (*start, conn.cid);
+        seen.connections
+            .into_iter()
+            .max_by_key(newest)
+            .map(|(conn, _)| conn)
+    }
+
     /// A receiver that changes on every connection change, agent update, expiry, or forget.
     #[must_use]
     pub fn changes(&self) -> watch::Receiver<u64> {
@@ -1243,6 +1254,9 @@ async fn record_state(
         && devices_starting(previous.as_ref())
         && !devices_starting(Some(&observed));
     let changed = state.node_states.record(observed, at);
+    if queue_events {
+        crate::firewall::snapshot::reported(state, node);
+    }
     if returned || devices_came_up {
         reconcile_mac(state, &node.name);
     }
@@ -1282,6 +1296,12 @@ fn reconcile_vpn_peers(state: &AppState) {
     laravel::task::spawn(async move {
         refresh(&state).await;
     });
+}
+
+/// Connects `node`'s main agent over `conn` in tests, as a connect advisory does, also while it is online.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_connect(state: &AppState, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
+    main_connected(state, node, conn, at).await
 }
 
 /// Marks `node` offline immediately in tests (simulating a disconnected agent after grace expiry)
@@ -2679,6 +2699,7 @@ mod tests {
             transport_ports: None,
             in_sync: Some(true),
             wireguard_listen_port: None,
+            applied: None,
         });
         s.seq = 5;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);

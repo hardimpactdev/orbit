@@ -235,6 +235,12 @@ async fn role(node: &str, role: &str) -> Option<String> {
     db::get_role(node, role).await.unwrap().map(|r| r.status)
 }
 
+/// The relocation's own orders. The nodes take firewall snapshots too, whenever they are due.
+fn without_firewall(mut runs: Vec<Run>) -> Vec<Run> {
+    runs.retain(|run| !run.kind.starts_with("firewall."));
+    runs
+}
+
 fn orders(runs: &[Run]) -> Vec<String> {
     runs.iter()
         .map(|r| format!("{} {}", r.node, r.kind))
@@ -285,7 +291,7 @@ async fn moves_private_dns_with_one_active_holder_and_keeps_the_vpn(app: Applica
     assert_eq!(done["status"], "succeeded", "{done}");
 
     let agent = s.bus.agent().unwrap();
-    let runs = agent.runs();
+    let runs = without_firewall(agent.runs());
     let sent = orders(&runs);
     assert_eq!(
         sent[..4],
@@ -440,7 +446,7 @@ async fn a_target_that_never_serves_rolls_back_and_keeps_the_source(app: Applica
     let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(done["error_code"], "dns.handover_incomplete", "{done}");
-    let runs = s.bus.agent().unwrap().runs();
+    let runs = without_firewall(s.bus.agent().unwrap().runs());
     assert_eq!(
         orders(&runs),
         [

@@ -1,6 +1,6 @@
-//! Env-gated offscreen renders of the Files panel's Markdown preview
-//! (`render_markdown_preview_screenshots`). The fixture is the lab's `README.md`
-//! (`filesFixture.ts`).
+//! Offscreen renders of Markdown. The Files panel's preview
+//! (`render_markdown_preview_screenshots`) is env-gated; its fixture is the lab's `README.md`
+//! (`filesFixture.ts`). The glint of a wrapped chip is checked in its pixels.
 
 use std::path::Path;
 
@@ -188,6 +188,143 @@ fn render_markdown_preview_screenshots() {
             image
                 .save(dir.join(format!("{name}-{label}.png")))
                 .expect("a saved PNG");
+        }
+    }
+}
+
+/// An address in inline code, wider than its column.
+const LONG_URL: &str =
+    "https://forge.test/org/repo/tree/main/packages/desktop/src?query=wrapped-inline-code";
+
+struct WrappedChip {
+    tokens: Tokens,
+    opened: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl Render for WrappedChip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        let opened = self.opened.clone();
+        let options = MarkdownOptions {
+            on_open_url: Some(std::rc::Rc::new(move |url, _, _| {
+                opened.borrow_mut().push(url.to_owned());
+                true
+            })),
+            ..MarkdownOptions::default()
+        };
+        div()
+            .size_full()
+            .bg(hsla(chat_page(&self.tokens)))
+            .child(render_markdown(
+                "wrapped",
+                &format!("`{LONG_URL}`"),
+                &self.tokens,
+                &options,
+            ))
+    }
+}
+
+/// A press on any line of a wrapped address lights the glyphs of every line, moves nothing, and
+/// opens the one address; with Reduce Motion on the picture never changes.
+#[test]
+fn a_press_on_a_wrapped_chip_lights_every_line_of_it() {
+    use crate::inline_code::painted_chips;
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{MouseButton, point};
+
+    const WIDTH: f32 = 300.0;
+    let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
+        std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
+        std::sync::Arc::new(conn_assets::superhero::AppAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("a built-in theme"));
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (window, _view) = ctx.update(|cx| {
+        gpui_kit::init(cx);
+        conn_assets::fonts::register(cx);
+        conn_ui::theme::apply_kit_theme(&tokens, cx);
+        cx.set_reduce_motion(false);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(WIDTH), px(120.0)),
+            ))),
+            focus: false,
+            show: false,
+            ..Default::default()
+        };
+        let opened = opened.clone();
+        gpui_kit::open_window(options, cx, |_, cx| {
+            cx.new(|_| WrappedChip { tokens, opened })
+        })
+        .expect("a window")
+    });
+    // One frame's chip fragments, `(left, top, width)`, and its picture.
+    let shot = |ctx: &mut gpui_kit::HeadlessAppContext| {
+        ctx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            painted_chips::take();
+            window.render_frame(cx);
+        })
+        .expect("a frame");
+        let fragments = painted_chips::take();
+        (
+            fragments,
+            ctx.capture_screenshot(window).expect("a screenshot"),
+        )
+    };
+    let (fragments, still) = shot(&mut ctx);
+    assert!(fragments.len() >= 2, "the chip wraps: {fragments:?}");
+    let columns = still.width() as usize;
+    let scale = columns as f32 / WIDTH;
+    // How many pixels of each fragment's line are clearly lighter than in `still`, both as RGBA.
+    let lighter = |image: &[u8]| -> Vec<usize> {
+        let light = |pixel: &[u8; 4]| pixel[..3].iter().map(|c| i32::from(*c)).sum::<i32>();
+        let row = columns * 4;
+        fragments
+            .iter()
+            .map(|(_, top, _)| {
+                let from = (f32::from(*top) * scale) as usize * row;
+                let to = ((f32::from(*top) + super::BODY_LINE_HEIGHT_PX) * scale) as usize * row;
+                image[from..to]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(still.as_raw()[from..to].as_chunks::<4>().0)
+                    .filter(|(now, before)| light(now) > light(before) + 30)
+                    .count()
+            })
+            .collect()
+    };
+
+    for reduced in [false, true] {
+        ctx.update(|cx| cx.set_reduce_motion(reduced));
+        for (left, top, width) in &fragments {
+            let on = point(*left + *width * 0.5, *top + px(11.0));
+            ctx.update_window(window, |_, window, cx| {
+                window.pointer_down(on, MouseButton::Left, cx);
+            })
+            .expect("a press");
+            ctx.advance_clock(std::time::Duration::from_millis(50));
+            let (during, lit) = shot(&mut ctx);
+            assert_eq!(during, fragments, "the chip keeps its place");
+            if reduced {
+                assert!(lit == still, "Reduce Motion plays nothing");
+            } else {
+                let lighter = lighter(lit.as_raw());
+                assert!(
+                    lighter.iter().all(|pixels| *pixels > 50),
+                    "every line lights: {lighter:?}"
+                );
+            }
+            ctx.advance_clock(std::time::Duration::from_millis(100));
+            let (_, after) = shot(&mut ctx);
+            assert!(after == still, "the chip looks as it did before");
+            ctx.update_window(window, |_, window, cx| {
+                window.pointer_up(on, MouseButton::Left, cx);
+            })
+            .expect("a release");
+            assert_eq!(opened.borrow_mut().split_off(0), [LONG_URL]);
         }
     }
 }

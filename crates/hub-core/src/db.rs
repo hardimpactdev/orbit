@@ -157,6 +157,9 @@ pub struct Node {
     pub offline_since: Option<DateTime<Utc>>,
     /// Lowercase `[a-z0-9-]{1,32}` tags used by release pipeline node selectors (e.g. `canary`, `workstation`).
     pub tags: Vec<String>,
+    /// The number of the node's firewall snapshot, and the rule change it waits for.
+    #[serde(skip)]
+    pub firewall: firewall::Numbered,
 }
 
 /// Serializes a recorded role under its public name ([`orbit_proto::ownership_name`]).
@@ -372,6 +375,32 @@ pub async fn record_version(name: &str, version: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// The `firewall_*` columns of [`node_row`].
+fn numbered(r: &Row) -> Result<firewall::Numbered> {
+    let invalid = |e: &dyn std::fmt::Display| {
+        laravel::Error::msg(format!("the node's firewall snapshot does not read: {e}"))
+    };
+    let revision = u64::try_from(r.try_get::<i64>(15)?).map_err(|e| invalid(&e))?;
+    let digest: Option<String> = r.try_get(16)?;
+    let change: Option<String> = r.try_get(17)?;
+    Ok(firewall::Numbered {
+        wanted: digest
+            .map(|digest| {
+                digest
+                    .parse()
+                    .map(|digest| orbit_proto::firewall::Applied { revision, digest })
+            })
+            .transpose()
+            .map_err(|e| invalid(&e))?,
+        change: change
+            .map(|change| serde_json::from_str(&change))
+            .transpose()
+            .map_err(|e| invalid(&e))?,
+        stale: r.try_get::<i64>(18)? != 0,
+        conflict: r.try_get::<i64>(19)? != 0,
+    })
+}
+
 fn node_row(r: &Row) -> Result<Node> {
     Ok(Node {
         name: r.try_get(0)?,
@@ -390,11 +419,12 @@ fn node_row(r: &Row) -> Result<Node> {
         dns_server_override: r.try_get(12)?,
         offline_since: opt_time(r, 13)?,
         tags: json(r, 14)?,
+        firewall: numbered(r)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -411,7 +441,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)

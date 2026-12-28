@@ -11,19 +11,20 @@ use super::color::hsla;
 use super::{
     BODY_FONT_PX, BODY_LINE_HEIGHT_PX, BUBBLE_GROUPED_RADIUS_PX, BUBBLE_RADIUS_PX, ChatView,
     MONO_FONT_FAMILY, UI_FONT_PX, USER_ACTIONS_PAD_TOP_PX, attachment_thumb, cache, markdown,
-    selection,
+    selection, thread_links,
 };
 use crate::a11y::ConnA11yExt as _;
 
-/// Fast check for whether user message text may contain an inline thread, Orbit document or
-/// file link. Thread links go by [`conn_desktop::control::find_thread_link`], so every scheme
-/// the parser reads (`conn://`, `conn-dev://`, `orbit://`, `orbit-dev://`) counts,
-/// in any case.
+/// Fast check for whether user message text may contain an inline thread, Orbit document, file or
+/// web link. Web addresses go by [`thread_links::find_web_link`], as the parser's do. Thread links
+/// go by [`conn_desktop::control::find_thread_link`], so every scheme the parser reads
+/// (`conn://`, `conn-dev://`, `orbit://`, `orbit-dev://`) counts, in any case.
 fn may_have_inline_links(text: &str) -> bool {
     conn_desktop::control::find_thread_link(text, 0).is_some()
         || text.contains("://document/")
         || text.contains("file://")
         || text.contains("](")
+        || thread_links::find_web_link(text, 0).is_some()
 }
 
 struct MessageBody<'a> {
@@ -53,8 +54,8 @@ pub(super) struct UserBubble<'a> {
 
 impl ChatView {
     /// Renders user message text: plain selectable text in the common case, or inline thread/file
-    /// link chips when the text contains `conn://thread/...`, `orbit://thread/...`, `file://...`, or
-    /// Markdown links.
+    /// link chips when the text contains `conn://thread/...`, `orbit://thread/...`, `file://...`, a
+    /// web address, or Markdown links.
     fn render_user_text(
         &self,
         id: &str,
@@ -464,10 +465,22 @@ mod tests {
             "see orbit://document/orbit/1",
             "see file:///tmp/a.rs",
             "see [a](b)",
+            "see https://menbasic.test",
+            "see (HTTP://localhost:3000).",
+            "see [site](https://menbasic.test)",
         ] {
             assert!(may_have_inline_links(text), "{text}");
         }
-        for text in ["plain words", "orbit://task/42", "orbit thread e/t", ""] {
+        for text in [
+            "plain words",
+            "orbit://task/42",
+            "orbit thread e/t",
+            "menbasic.test on localhost:3000",
+            "an http:// prefix",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "",
+        ] {
             assert!(!may_have_inline_links(text), "{text}");
         }
     }

@@ -273,8 +273,9 @@ impl TakenIn {
             let (automatic, conflicts) = merged_tree(root, ours, theirs)?;
             taken.conflicts.extend(conflicts);
             let actual = tree_of(root, merge)?;
-            if automatic != actual {
-                taken.pairs.push((automatic, actual));
+            let pair = (automatic, actual);
+            if pair.0 != pair.1 && !taken.pairs.contains(&pair) {
+                taken.pairs.push(pair);
             }
         }
         Ok(taken)
@@ -1094,6 +1095,20 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, mut args: Args) -> ToolResult 
         binding.push_str(incoming);
     }
     let message = str_arg(&args, "message").ok_or_else(denied)?;
+    let text = review_prompt(message, &key, base, round, repair, incoming.as_deref());
+    args.insert("binding".into(), json!(binding));
+    args.insert("message".into(), json!(text));
+    threads::send(cx, &args).await
+}
+
+fn review_prompt(
+    message: &str,
+    key: &str,
+    base: &str,
+    round: &str,
+    repair: &str,
+    incoming: Option<&str>,
+) -> String {
     let scope_guidance = if repair.is_empty() {
         "Use orbit_review_read with view files then diff for each available scope through next_offset null. Then trace changed names and files to callers and consumers outside the diff, within the scope of this review"
     } else {
@@ -1107,14 +1122,12 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, mut args: Args) -> ToolResult 
             text.push_str(&format!("\n{scope} {from}"));
         }
     }
-    if let Some(incoming) = &incoming {
+    if let Some(incoming) = incoming {
         text.push_str(&format!(
             "\nThe repair scope leaves out the changes that came only from {incoming} on the base branch. After the repair it compares each merge commit with Git's own merge of its parents, so a resolution shows even where the base branch won. Check each path its conflicts list names."
         ));
     }
-    args.insert("binding".into(), json!(binding));
-    args.insert("message".into(), json!(text));
-    threads::send(cx, &args).await
+    text
 }
 
 #[cfg(test)]
@@ -2128,5 +2141,112 @@ mod tests {
             "pub fn order_total(cents: u32) {}\n"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A `PriorApproved` conflict review passes `repair = round = prior_head` where `commit` itself is the merge
+    /// commit of `(prior_head, incoming_base)`. `TakenIn::read` must emit the conflict-resolution pair once, never twice.
+    #[test]
+    fn prior_approved_conflict_merge_commit_emits_repair_diff_once_without_duplication() {
+        let repo = Repo::new();
+        repo.write("shared.txt", "line 1\nline 2\nline 3\n");
+        repo.write("unrelated.txt", "orig\n");
+        repo.write("task_only.txt", "orig\n");
+        let _start = repo.commit();
+
+        repo.run(&["checkout", "-qb", "task"]);
+        repo.write("shared.txt", "line 1\ntask side\nline 3\n");
+        repo.write("task_only.txt", "approved task change\n");
+        let prior_head = repo.commit();
+
+        repo.run(&["checkout", "-q", "main"]);
+        repo.write("shared.txt", "line 1\nmain side\nline 3\n");
+        repo.write("unrelated.txt", "incoming base change\n");
+        let incoming = repo.commit();
+
+        repo.run(&["checkout", "-q", "task"]);
+        assert!(!repo.output(&["merge", "-q", "main"]).status.success());
+        repo.write("shared.txt", "line 1\nboth sides\nline 3\n");
+        let merged = repo.commit();
+
+        assert_eq!(
+            taken_in(&repo.0, &merged, &incoming, &prior_head, "main").unwrap(),
+            Some(incoming.clone())
+        );
+        let taken = TakenIn::read(&repo.0, &merged, &prior_head, &incoming).unwrap();
+        assert_eq!(taken.pairs.len(), 1, "merge commit pair must not repeat");
+        assert_eq!(
+            taken.conflicts.into_iter().collect::<Vec<_>>(),
+            vec!["shared.txt"]
+        );
+
+        let binding =
+            format!("review:round:{merged}:{incoming}:{prior_head}:{prior_head}:{incoming}");
+        let files = repo.read(&binding, "files");
+        let files_text = files["text"].as_str().unwrap();
+        assert_eq!(files_text.matches("M\tshared.txt\n").count(), 1, "{files}");
+        assert!(!files_text.contains("unrelated.txt"), "{files}");
+        assert!(!files_text.contains("task_only.txt"), "{files}");
+
+        let diff = repo.read(&binding, "diff");
+        let diff_text = diff["text"].as_str().unwrap();
+        assert_eq!(diff_text.matches("+both sides").count(), 1, "{diff_text}");
+        assert!(!diff_text.contains("incoming base change"), "{diff_text}");
+        assert!(!diff_text.contains("approved task change"), "{diff_text}");
+        assert_eq!(diff["left_out"], json!(incoming));
+        assert_eq!(diff["conflicts"], json!(["shared.txt"]));
+    }
+
+    #[test]
+    fn review_prompt_uses_narrow_repair_guidance_for_prior_approved_conflict_and_full_scope_otherwise()
+     {
+        let base = "1111111111111111111111111111111111111111";
+        let prior_head = "2222222222222222222222222222222222222222";
+
+        // First review: no repair base -> full-scope guidance.
+        let first = review_prompt("Review commit.", "h1", base, "", "", None);
+        assert!(
+            first.contains("Use orbit_review_read with view files then diff for each available scope through next_offset null"),
+            "{first}"
+        );
+        assert!(
+            !first.contains("Start with orbit_review_read on the repair scope"),
+            "{first}"
+        );
+
+        // Unapproved-draft conflict review: `round` set, `repair` empty -> full-scope guidance.
+        let draft_conflict = review_prompt("Review conflict.", "h2", base, prior_head, "", None);
+        assert!(
+            draft_conflict.contains("Use orbit_review_read with view files then diff for each available scope through next_offset null"),
+            "{draft_conflict}"
+        );
+        assert!(draft_conflict.contains(&format!("\ntask {base}")));
+        assert!(draft_conflict.contains(&format!("\nround {prior_head}")));
+        assert!(!draft_conflict.contains("\nrepair "));
+
+        // `PriorApproved` conflict review: `repair = prior_head` + `incoming = Some(base)` -> narrow repair guidance.
+        let prior_approved = review_prompt(
+            "Review conflict.",
+            "h3",
+            base,
+            prior_head,
+            prior_head,
+            Some(base),
+        );
+        assert!(
+            prior_approved.contains("Start with orbit_review_read on the repair scope (view files then diff through next_offset null)"),
+            "{prior_approved}"
+        );
+        assert!(
+            !prior_approved.contains(
+                "Use orbit_review_read with view files then diff for each available scope"
+            ),
+            "{prior_approved}"
+        );
+        assert!(prior_approved.contains(&format!("\ntask {base}")));
+        assert!(prior_approved.contains(&format!("\nround {prior_head}")));
+        assert!(prior_approved.contains(&format!("\nrepair {prior_head}")));
+        assert!(prior_approved.contains(&format!(
+            "The repair scope leaves out the changes that came only from {base} on the base branch."
+        )));
     }
 }

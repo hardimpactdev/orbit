@@ -840,6 +840,8 @@ pub mod fake {
         call_no_responders: AtomicUsize,
         /// The branch and HEAD of each Instance's clean task checkout, by Instance ID ([`Agent::checked_out`]).
         checkouts: Mutex<HashMap<u64, (String, String)>>,
+        /// The firewall of each node that keeps one ([`Agent::keep_firewall`]).
+        firewalls: Mutex<HashMap<String, crate::firewall::fake::Node>>,
     }
 
     /// An empty reply to a call of `kind`.
@@ -848,6 +850,9 @@ pub mod fake {
         match kind {
             kind::PROCESS_LOGS => serde_json::json!({"unit": "unit", "output": ""}),
             kind::TOOL_SCAN => serde_json::json!({"managers": []}),
+            kind::FIREWALL_LIST => serde_json::json!({
+                "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []
+            }),
             kind::DATABASE_QUERY => {
                 serde_json::json!({"columns": [], "row_count": 0, "rows": [], "truncated": false})
             }
@@ -916,6 +921,7 @@ pub mod fake {
                 object_store: Mutex::default(),
                 call_no_responders: AtomicUsize::new(0),
                 checkouts: Mutex::default(),
+                firewalls: Mutex::default(),
             })
         }
 
@@ -1123,6 +1129,38 @@ pub mod fake {
             self.pending.lock().expect("fake agent lock poisoned").len()
         }
 
+        /// Has `node` keep its firewall from snapshots and answer for it as such an agent does, starting from `firewall`.
+        pub fn keep_firewall(&self, node: &str, firewall: crate::firewall::fake::Node) {
+            self.firewalls
+                .lock()
+                .expect("fake agent lock poisoned")
+                .insert(node.to_owned(), firewall);
+        }
+
+        /// Reads or changes the firewall `node` keeps.
+        pub fn firewall<T>(
+            &self,
+            node: &str,
+            with: impl FnOnce(&mut crate::firewall::fake::Node) -> T,
+        ) -> T {
+            let mut firewalls = self.firewalls.lock().expect("fake agent lock poisoned");
+            with(firewalls.get_mut(node).expect("the node keeps a firewall"))
+        }
+
+        fn answer(&self, node: &str, kind: &str, params: &Value) -> ActionResult {
+            let kept = self
+                .firewalls
+                .lock()
+                .expect("fake agent lock poisoned")
+                .get_mut(node)
+                .and_then(|firewall| firewall.answer(kind, params));
+            match kept {
+                Some(Ok(output)) => ActionResult::success(uuid::Uuid::nil(), output),
+                Some(Err(error)) => ActionResult::failure(uuid::Uuid::nil(), error),
+                None => (self.answer)(node, kind, params),
+            }
+        }
+
         /// Answers one call as the agent's call server does: opens it with the node's key and runs [`Answer`] on its kind
         /// and params. A call takes no journal and is never held.
         pub(super) fn call<C: orbit_proto::rpc::Call>(
@@ -1144,7 +1182,7 @@ pub mod fake {
                     node: node.to_owned(),
                     order: request.clone(),
                 });
-            let outcome = (self.answer)(node, &request.kind, &params).into_result();
+            let outcome = self.answer(node, &request.kind, &params).into_result();
             self.runs
                 .lock()
                 .expect("fake agent lock poisoned")
@@ -1199,7 +1237,7 @@ pub mod fake {
                         .open(node, key)
                         .expect("the order opens with the node's key")
                 };
-                let done = (self.answer)(node, &order.kind, &params);
+                let done = self.answer(node, &order.kind, &params);
                 self.runs
                     .lock()
                     .expect("fake agent lock poisoned")

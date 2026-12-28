@@ -153,6 +153,23 @@ pub fn shape(
     conn_ui::text::shape_single_line(window, text, size, run, None)
 }
 
+/// `text`, all or a piece of `chip`'s label, in the chip's own font and size.
+fn shape_label(window: &Window, chip: &ChipPlan, text: &str, color: Hsla) -> ShapedLine {
+    shape(
+        window,
+        text,
+        gpui_kit::Font {
+            family: chip.font_family.into(),
+            features: gpui_kit::FontFeatures::default(),
+            fallbacks: None,
+            weight: chip.font_weight,
+            style: gpui_kit::FontStyle::Normal,
+        },
+        px(chip.code_px),
+        color,
+    )
+}
+
 /// The chip's text in `chip.shaped` from byte `from`, as many whole characters as fit `width`.
 /// At least one character, so a chip split across lines always makes progress.
 fn chars_that_fit(shaped: &ShapedLine, from: usize, width: f32) -> usize {
@@ -319,6 +336,8 @@ impl InlineCodeText {
             });
             let last = fragments.len().saturating_sub(1);
             let mut cursor = 0;
+            // The label's lines as painted: where each one starts, and its text.
+            let mut lines: Vec<(gpui_kit::Point<Pixels>, ShapedLine)> = Vec::new();
             for (index, &(x, y, count)) in fragments.iter().enumerate() {
                 let width = count as f32 * chip.space_px;
                 #[cfg(any(test, feature = "test-support"))]
@@ -343,60 +362,7 @@ impl InlineCodeText {
                 if fragments.len() == 1 {
                     let content_width = icon_lead + f32::from(chip.shaped.width());
                     let start_x = x + px(((width - content_width) / 2.0).max(pad));
-                    let text_x = start_x + px(icon_lead);
-                    if let Err(err) = chip.shaped.paint(
-                        point(text_x, y),
-                        text_line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    ) {
-                        log::debug!("inline code paint failed: {err}");
-                    }
-                    // A chip that wraps across lines does not glint.
-                    if let Some((range, at, t)) = &glint
-                        && *range == chip.range
-                    {
-                        let row = super::link_glint::Row {
-                            left: text_x,
-                            right: text_x + chip.shaped.width(),
-                            top: y,
-                            height: line_height,
-                        };
-                        super::link_glint::paint(
-                            &[row],
-                            *at,
-                            *t,
-                            window,
-                            cx,
-                            |_, strength, window, cx| {
-                                let line = shape(
-                                    window,
-                                    &chip.shaped.text,
-                                    gpui_kit::Font {
-                                        family: chip.font_family.into(),
-                                        features: gpui_kit::FontFeatures::default(),
-                                        fallbacks: None,
-                                        weight: chip.font_weight,
-                                        style: gpui_kit::FontStyle::Normal,
-                                    },
-                                    px(chip.code_px),
-                                    super::link_glint::lit(chip.color, strength),
-                                );
-                                if let Err(err) = line.paint(
-                                    point(text_x, y),
-                                    text_line_height,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                ) {
-                                    log::debug!("inline code glint paint failed: {err}");
-                                }
-                            },
-                        );
-                    }
+                    lines.push((point(start_x + px(icon_lead), y), chip.shaped.clone()));
                 } else if cursor < code_len {
                     // A chip wider than the line: the label continues on each fragment.
                     let lead = if index == 0 { pad + icon_lead } else { 0.0 };
@@ -408,32 +374,51 @@ impl InlineCodeText {
                         chars_that_fit(&chip.shaped, cursor, room)
                     };
                     let piece = &chip.shaped.text[cursor..end];
-                    let line = shape(
-                        window,
-                        piece,
-                        gpui_kit::Font {
-                            family: chip.font_family.into(),
-                            features: gpui_kit::FontFeatures::default(),
-                            fallbacks: None,
-                            weight: chip.font_weight,
-                            style: gpui_kit::FontStyle::Normal,
-                        },
-                        px(chip.code_px),
-                        chip.color,
-                    );
-                    let text_x = x + px(lead);
-                    if let Err(err) = line.paint(
-                        point(text_x, y),
-                        text_line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    ) {
-                        log::debug!("inline code paint failed: {err}");
-                    }
+                    let line = shape_label(window, chip, piece, chip.color);
+                    lines.push((point(x + px(lead), y), line));
                     cursor = end;
                 }
+            }
+
+            for (origin, line) in &lines {
+                if let Err(err) =
+                    line.paint(*origin, text_line_height, TextAlign::Left, None, window, cx)
+                {
+                    log::debug!("inline code paint failed: {err}");
+                }
+            }
+            // One glint runs through every line of the chip, laid end to end.
+            if let Some((range, at, t)) = &glint
+                && *range == chip.range
+            {
+                let rows: Vec<super::link_glint::Row> = lines
+                    .iter()
+                    .map(|(origin, line)| super::link_glint::Row {
+                        left: origin.x,
+                        right: origin.x + line.width(),
+                        top: origin.y,
+                        height: line_height,
+                    })
+                    .collect();
+                super::link_glint::paint(
+                    &rows,
+                    *at,
+                    *t,
+                    window,
+                    cx,
+                    |index, strength, window, cx| {
+                        let Some((origin, line)) = lines.get(index) else {
+                            return;
+                        };
+                        let color = super::link_glint::lit(chip.color, strength);
+                        let lit = shape_label(window, chip, &line.text, color);
+                        if let Err(err) =
+                            lit.paint(*origin, text_line_height, TextAlign::Left, None, window, cx)
+                        {
+                            log::debug!("inline code glint paint failed: {err}");
+                        }
+                    },
+                );
             }
         }
     }

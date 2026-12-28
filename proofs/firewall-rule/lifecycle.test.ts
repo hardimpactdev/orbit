@@ -399,8 +399,8 @@ test(
           facet,
         );
 
-        // Someone deletes the whole table by hand. A live read says so, the stored record
-        // follows it, and the next change puts every rule back.
+        // Someone deletes the whole table by hand. A live read says so, and the stored record
+        // follows it. A repeat of a rule the node holds changes nothing: the agent repairs its table itself.
         const table = withAgentPaused(w, agentPid(w, node), () => {
           exec(w, node, ["nft", "delete", "table", "inet", "orbit_firewall"]);
           return script(w, node, "nft list table inet orbit_firewall >/dev/null 2>&1 && echo present || echo absent");
@@ -410,7 +410,9 @@ test(
         facts.push({ removed_table: gone.live, rules: gone.rules.map(ruleFact) });
         expect(gone.live.status).toBe("absent");
         expect(gone.rules.map((r: any) => r.drift)).toEqual(["missing_on_node", "missing_on_node"]);
-        await mutate({ action: "allow", port: "19450", protocol: "tcp", source: allowed }, "applied");
+        await mutate({ action: "allow", port: "19450", protocol: "tcp", source: allowed }, "rule_exists");
+        const repaired = Date.now() + 60_000;
+        while (get(w, list + "&live=true")[0].live.status !== "present" && Date.now() < repaired) await Bun.sleep(1000);
         state("table restored", [{ id: narrow.rule }, { id: broad.rule }]);
         // A rule whose line is already gone still leaves the records.
         withAgentPaused(w, agentPid(w, node), () => exec(w, node, ["nft", "delete", "table", "inet", "orbit_firewall"]));

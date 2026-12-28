@@ -164,9 +164,11 @@ fn failed(section: &str, failure: &Failure) -> String {
 /// The mode, and the counters of the policy table.
 fn rules<N: Netfilter + Copy>(host: &HostFirewall<'_, N>) -> Rules {
     let _guard = LOCK.lock().expect("firewall lock is poisoned");
-    let config = match host.load() {
-        Ok(Some(config)) => config,
-        Ok(None) => return (None, Section::error("firewall_audit.not_restored")),
+    let (mode, stored) = match host.load() {
+        Ok(stored) => match stored.mode {
+            Some(mode) => (mode, stored),
+            None => return (None, Section::error("firewall_audit.not_restored")),
+        },
         Err(error) => {
             tracing::warn!(%error, "cannot read the firewall configuration");
             return (None, Section::error("firewall_audit.store_failed"));
@@ -175,14 +177,14 @@ fn rules<N: Netfilter + Copy>(host: &HostFirewall<'_, N>) -> Rules {
     let section = match host.netfilter.read(&super::table(&host.roles.prefix)) {
         Ok(live) if live.present => counters(&live),
         // A shared host has no table until something needs one.
-        Ok(_) => match host.firewall(config.mode, config.transport_ports).plan() {
+        Ok(_) => match host.firewall(mode, &stored).plan() {
             Ok((None, _)) => Section::without(Status::Absent),
             Ok((Some(_), _)) => Section::error("firewall_audit.table_missing"),
             Err(failure) => Section::error(failed("rules", &failure)),
         },
         Err(failure) => Section::error(failed("rules", &failure)),
     };
-    (Some(config.mode), section)
+    (Some(mode), section)
 }
 
 /// One entry for each chain and rule name, in table order after the host floor.

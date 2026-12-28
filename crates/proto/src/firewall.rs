@@ -1,4 +1,4 @@
-//! Firewall rule orders and the transport configuration and policy reported by a node.
+//! The firewall snapshot the Hub sends a node, and the policy and table a node reports.
 
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
@@ -6,6 +6,9 @@ use std::num::NonZeroU16;
 use serde::{Deserialize, Serialize};
 
 pub mod audit;
+mod snapshot;
+
+pub use snapshot::{Applied, Apply, Digest, PARAM as SNAPSHOT_PARAM, Snapshot};
 
 /// Whether Orbit enforces default-drop host policy or coexists alongside an external active firewall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -31,30 +34,7 @@ impl PolicyMode {
     }
 }
 
-/// The input of `firewall.allow` and `firewall.deny`.
-///
-/// The firewall types refuse a member they do not know, unlike the other wire types. A member a
-/// newer Hub adds to a rule narrows it (an interface, a destination); an agent that ignored it
-/// would open more than the operator asked for. Such a rule fails until the agent knows the member.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuleInput {
-    pub id: u64,
-    pub port: String,
-    pub protocol: String,
-    pub source: String,
-}
-
-/// The input of `firewall.remove`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IdentityInput {
-    pub port: String,
-    pub protocol: String,
-    pub source: String,
-}
-
-/// The firewall state reported by the node.
+/// The answer of `firewall.list`: the node's rules and table, and the snapshot they come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub table: String,
@@ -62,6 +42,9 @@ pub struct Report {
     pub in_sync: bool,
     pub rules: Vec<FirewallRule>,
     pub live: Vec<LiveRule>,
+    /// The last snapshot the node applied. None from an agent that takes no snapshots, or before its first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<Applied>,
 }
 
 /// Allow or deny.
@@ -87,6 +70,9 @@ pub enum Transport {
 }
 
 /// One operator rule on the node.
+///
+/// The firewall types refuse a member they do not know, unlike the other wire types. A member a newer Hub adds to a rule
+/// narrows it (an interface, a destination); an agent that ignored it would open more than the operator asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallRule {
@@ -103,8 +89,7 @@ pub struct FirewallRule {
 }
 
 /// A rule's identity: port, protocol and source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     /// One port or a range `first:last`.
     pub port: String,
@@ -159,12 +144,6 @@ pub struct LiveRule {
     pub comment: String,
 }
 
-/// A Hub request to add, change, or remove one operator rule.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Mutation<T> {
-    pub rule: T,
-}
-
 /// TCP or UDP for a Cluster LAN allow rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,6 +167,7 @@ impl ClusterLanProtocol {
 
 /// One inbound allow rule for a Cluster member over a private IPv4 LAN (`/32` source).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterLanAllow {
     /// Private IPv4 address of the peer or Cluster Router.
     pub source: Ipv4Addr,
@@ -195,13 +175,6 @@ pub struct ClusterLanAllow {
     pub protocol: ClusterLanProtocol,
     /// Host destination port.
     pub port: NonZeroU16,
-}
-
-/// The input of `firewall.cluster_lan`: the node's complete desired Cluster LAN allow list.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClusterLanRules {
-    #[serde(default)]
-    pub allows: Vec<ClusterLanAllow>,
 }
 
 /// The Hub's transport ports, sent with node configuration and persisted by the agent.
@@ -225,7 +198,8 @@ pub struct TransportPorts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bulk: Option<NonZeroU16>,
     /// The UDP port the `bus` node's message bus (`orbit-bus`) listens on. A Hub or an agent from before the message bus
-    /// names none ([`BUS_PORT`]).
+    /// names none ([`BUS_PORT`]), and neither does a
+    /// [`Snapshot`]: an agent from before the message bus refuses one with a member it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bus: Option<NonZeroU16>,
 }
@@ -277,6 +251,9 @@ pub struct FirewallState {
     /// The node's local WireGuard UDP listen port from its `wg-quick` config, when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard_listen_port: Option<NonZeroU16>,
+    /// The last snapshot the node applied. None from an agent that takes no snapshots, or before its first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<Applied>,
 }
 
 impl FirewallState {

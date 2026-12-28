@@ -87,43 +87,16 @@ fn any_protocol_renders_both_and_any_source_matches_both_families() {
     assert!(crate::policy::render("orbit_firewall", &input, &forward).is_ok());
 }
 
-fn read_rule(action: Verdict, value: serde_json::Value) -> Result<FirewallRule, &'static str> {
-    rule_input(
-        action,
-        serde_json::from_value(value).map_err(|_| "firewall.input_invalid")?,
-    )
-}
-
-fn read_identity(value: serde_json::Value) -> Result<Identity, &'static str> {
-    identity_input(serde_json::from_value(value).map_err(|_| "firewall.input_invalid")?)
-}
-
 #[test]
 fn inputs_are_checked_field_by_field() {
-    let ok = json!({"id": 1, "port": "8000:8100", "protocol": "any", "source": "2001:db8::/32"});
-    assert_eq!(
-        read_rule(Allow, ok.clone()),
-        Ok(rule(1, Allow, "8000:8100", Any, "2001:db8::/32"))
-    );
-    let with = |key: &str, value: serde_json::Value| {
-        let mut params = ok.clone();
-        params[key] = value;
-        read_rule(Deny, params)
-    };
-    assert_eq!(with("id", json!(0)), Err("firewall.input_invalid"));
-    assert_eq!(with("id", json!("1")), Err("firewall.input_invalid"));
-    assert_eq!(with("label", json!("x")), Err("firewall.input_invalid"));
+    let checked = |id, port: &str, source: &str| check(&rule(id, Deny, port, Any, source));
+    assert_eq!(checked(1, "8000:8100", "2001:db8::/32"), Ok(()));
+    assert_eq!(checked(0, "25", "any"), Err("firewall.input_invalid"));
     for port in ["0", "65536", "smtp", "80:80", "100:90", "080", ""] {
         assert_eq!(
-            with("port", json!(port)),
+            checked(1, port, "any"),
             Err("firewall.port_invalid"),
             "{port}"
-        );
-    }
-    for protocol in ["icmp", "TCP", ""] {
-        assert_eq!(
-            with("protocol", json!(protocol)),
-            Err("firewall.protocol_invalid")
         );
     }
     for source in [
@@ -136,7 +109,7 @@ fn inputs_are_checked_field_by_field() {
         "anywhere",
     ] {
         assert_eq!(
-            with("source", json!(source)),
+            checked(1, "25", source),
             Err("firewall.source_invalid"),
             "{source}"
         );
@@ -149,55 +122,36 @@ fn inputs_are_checked_field_by_field() {
         "::/0",
         "fe80::1",
     ] {
-        assert!(with("source", json!(source)).is_ok(), "{source}");
+        assert_eq!(checked(1, "25", source), Ok(()), "{source}");
     }
-    assert_eq!(
-        read_identity(json!({"port": "22", "protocol": "tcp", "source": "any"})),
-        Ok(Identity {
-            port: "22".into(),
-            protocol: Tcp,
-            source: "any".into()
-        })
-    );
-    assert_eq!(
-        read_identity(json!({"id": 1, "port": "22", "protocol": "tcp", "source": "any"})),
-        Err("firewall.input_invalid")
-    );
 }
 
 #[test]
-fn admission_keeps_one_rule_per_identity() {
-    let rules = vec![rule(1, Allow, "25", Tcp, "any")];
-    // A repeat changes nothing.
+fn a_node_keeps_one_rule_per_identity_and_id() {
+    let beside = |other| admit(&[rule(1, Allow, "25", Tcp, "any"), other]);
     assert_eq!(
-        admit(&rules, rule(1, Allow, "25", Tcp, "any")),
-        Ok(rules.clone())
-    );
-    // A new id for the same identity replaces the old one in place.
-    assert_eq!(
-        admit(&rules, rule(4, Allow, "25", Tcp, "any")),
-        Ok(vec![rule(4, Allow, "25", Tcp, "any")])
-    );
-    assert_eq!(
-        admit(&rules, rule(2, Deny, "25", Tcp, "any")),
+        beside(rule(2, Deny, "25", Tcp, "any")),
         Err("firewall.rule_conflict")
     );
     assert_eq!(
-        admit(&rules, rule(2, Deny, "25", Any, "any")),
+        beside(rule(2, Deny, "25", Any, "any")),
         Err("firewall.rule_overlap")
     );
     assert_eq!(
-        admit(&rules, rule(1, Deny, "26", Tcp, "any")),
+        beside(rule(1, Deny, "26", Tcp, "any")),
         Err("firewall.rule_id_taken")
     );
+    assert_eq!(
+        beside(rule(2, Deny, "smtp", Tcp, "any")),
+        Err("firewall.port_invalid")
+    );
+    assert_eq!(beside(rule(2, Allow, "25", Udp, "any")), Ok(()));
     // Overlap at another scope is how a port is restricted.
-    let restricted = admit(&rules, rule(2, Deny, "25", Tcp, "203.0.113.9")).unwrap();
-    assert_eq!(restricted.len(), 2);
-    let full: Vec<_> = (1..=u64::try_from(MAX_RULES).expect("rule limit"))
+    assert_eq!(beside(rule(2, Deny, "25", Tcp, "203.0.113.9")), Ok(()));
+    let mut full: Vec<_> = (1..=u64::try_from(MAX_RULES).expect("rule limit"))
         .map(|id| rule(id, Allow, &id.to_string(), Tcp, "any"))
         .collect();
-    assert_eq!(
-        admit(&full, rule(9999, Allow, "9999", Udp, "any")),
-        Err("firewall.rule_limit")
-    );
+    assert_eq!(admit(&full), Ok(()));
+    full.push(rule(9999, Allow, "9999", Udp, "any"));
+    assert_eq!(admit(&full), Err("firewall.rule_limit"));
 }
