@@ -315,6 +315,7 @@ fn stages(
                 detail: facts.deploy_release_id.clone(),
                 ..stage(State::Failed)
             },
+            Some("untracked") => stage(State::NotApplicable),
             // Unmerged, merged without a recorded deployment outcome, or a Project with no production Instance.
             _ => stage(State::Pending),
         }
@@ -333,6 +334,7 @@ fn stages(
                 detail: facts.deploy_commit.clone(),
                 ..stage(State::Failed)
             },
+            Some("untracked") => stage(State::NotApplicable),
             _ => stage(State::Pending),
         }
     };
@@ -560,6 +562,17 @@ mod tests {
                 (State::Failed, State::Failed)
             );
         }
+        // A pure non-Hub merge is neither deployed nor verified by a Hub release.
+        let untracked = TaskFacts {
+            deploy_commit: None,
+            deploy_release_id: None,
+            ..merged(Some("untracked"), Some(M))
+        };
+        let s = stages(&revision(), true, &untracked, None, None, None);
+        assert_eq!(
+            (s.deployment.state, s.verification.state),
+            (State::NotApplicable, State::NotApplicable)
+        );
         // A verified outcome without its deployment time is not a verification.
         let mut facts = merged(Some("verified"), Some(M));
         facts.deployed_at = None;

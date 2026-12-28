@@ -9,7 +9,7 @@
       "  %% kind: database_server.transfer",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  %% lane S icon=database pill=source tone=amber",
       "  %% lane D icon=database pill=destination tone=purple",
       "  %% lane I icon=server pill=instances tone=green",

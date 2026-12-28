@@ -1,0 +1,132 @@
+---
+title: "firewall:audit"
+sidebarTitle: "firewall:audit"
+openapi: "/openapi.json GET /api/v1/nodes/{node}/firewall-audit"
+description: "See which peers reach a node over WireGuard, and what listens on it, before you tighten its access."
+---
+
+Read who uses a Linux node's WireGuard access and what else accepts traffic there. On a node in `enforce` mode, the rules `floor:wireguard-if` and `floor:wireguard-docker-dnat` accept every port from every peer. This read names the peers that rely on them.
+
+```bash
+curl -s "$HUB/api/v1/nodes/node-a/firewall-audit"
+```
+
+```json
+{
+  "data": {
+    "node": "node-a",
+    "agent": { "state": "online", "since": null },
+    "status": "ok",
+    "error_code": null,
+    "audit": {
+      "mode": "enforce",
+      "rules": {
+        "status": "ok", "error_code": null, "truncated": false,
+        "items": [{ "chain": "input", "comment": "floor:wireguard-if", "packets": 41 }]
+      },
+      "flows": {
+        "status": "ok", "error_code": null, "truncated": false,
+        "observed_since": "2026-12-01T08:00:00Z", "full": false,
+        "items": [{
+          "source": "10.44.0.6", "destination": "10.44.0.5", "port": 15432, "protocol": "tcp",
+          "interface": "orbit", "path": "docker", "new_state_packets": 3, "last_seen": "2026-12-28T10:00:00Z"
+        }]
+      },
+      "listeners": {
+        "status": "ok", "error_code": null, "truncated": false,
+        "items": [{ "protocol": "tcp", "address": "0.0.0.0", "port": 22, "process": "sshd" }]
+      },
+      "docker_ports": {
+        "status": "ok", "error_code": null, "truncated": false,
+        "items": [{
+          "name": "reports", "image": "postgres:18", "host_address": "10.44.0.5", "host_port": 15432,
+          "container_port": 5432, "protocol": "tcp"
+        }]
+      },
+      "ufw_rules": { "status": "absent", "error_code": null, "truncated": false, "items": null }
+    }
+  }
+}
+```
+
+The node is read live and nothing on it changes. The Hub keeps no copy.
+
+## Section status
+
+Each section of `audit` has its own `status`, so one failed read never hides the others. `items` is a list only when the status is `ok`. An empty list means that nothing was found.
+
+| Status | Meaning |
+| --- | --- |
+| `ok` | The section was read. |
+| `absent` | There is nothing to read: Docker or `ufw` is not installed, or a `coexist` node needs no Orbit table. |
+| `inactive` | `ufw` is installed and switched off. |
+| `error` | The section could not be read. `error_code` says why. |
+
+The node gives all sections 10 seconds together. A section that is not ready by then has the error `firewall_audit.timed_out`. Each list has a maximum length and size, which keep the whole reply under 512 KiB over HTTP and MCP alike, and `truncated` is true when entries were left out.
+
+## Sections
+
+| Section | Contents |
+| --- | --- |
+| `rules` | The packets counted by Orbit's own table, summed by `chain` and rule name (`comment`). Orbit's own `floor:` rules come first. |
+| `flows` | The peers seen on the WireGuard interface and what each one reached, the latest first. |
+| `listeners` | TCP listeners and unconnected UDP sockets on any address except loopback. `process` is the short name the kernel keeps for the process, or null when no process holds the socket, as for WireGuard's own port. A socket held by processes with different names is listed once for each. |
+| `docker_ports` | The TCP and UDP ports that running containers publish now, with the container's name and image. |
+| `ufw_rules` | The rule lines of `ufw status numbered`, without credentials and control characters, at most 256 bytes each. |
+
+`mode` is the node's firewall mode, `enforce` or `coexist`, or null when the node's firewall configuration could not be read.
+
+### Rule counters
+
+Counters cover the time since the table was last loaded. Many changes load it again and start every counter at zero, such as a new firewall rule, a role change or a transfer between nodes. A low count does not show that a rule is unused, so look at `flows` for that.
+
+### Observed flows
+
+The node records a flow when a peer opens a TCP connection or sends UDP to it over WireGuard, and the node's firewall lets the packet through. The record is kept apart from the firewall table, so it outlives firewall changes and agent restarts. `observed_since` says when recording began.
+
+- **`path`** is `host` for traffic to the node itself and `docker` for traffic that Docker forwards to a container's published port.
+- **`port`** and **`destination`** are what the peer used. For a container, that is the published port on the node, not the port inside the container.
+- **`new_state_packets`** counts packets that belong to no established connection yet. It includes repeated attempts and UDP that nobody answered, so it is neither a number of connections nor the count of a floor rule.
+- **`last_seen`** is when the last of those packets came. A long connection that stays open does not move it. A flow is forgotten 30 days after `last_seen`.
+- **`full`** is true when the node has no room for another flow. It keeps 1,024 for each path, and new callers go unrecorded until an older flow expires.
+
+Flows also include access that a narrower rule accepted first, such as SSH or one of your own firewall rules. A connection that was open before recording began appears once it reconnects. A reboot clears all flows. Only IPv4 is recorded, because WireGuard addresses are IPv4.
+
+## When the node cannot be read
+
+The request still answers `200`, with `status: "unverifiable"`, an `error_code` and `audit: null`.
+
+| `error_code` | Meaning |
+| --- | --- |
+| `firewall_rule.platform_unsupported` | The node does not run Linux. |
+| `node.offline` | The node's agent is not online, or the node has none. |
+| `rpc.unknown` | The node's agent is too old for this read. Update the agent. |
+| `firewall_rule.agent_failed` | The agent did not answer in time, or its answer could not be read. |
+
+## Flow
+
+<div className="flow-at" data-chart="firewall/audit"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No node has this name. |
+| `500` | `internal` | Internal database error. |
+
+A section with status `error` has one of these codes:
+
+| Code | Sections | Meaning |
+| --- | --- | --- |
+| `firewall_audit.timed_out` | all | The section was not ready in time. |
+| `firewall_audit.read_failed` | all | The node could not read it. The agent's log has the cause. |
+| `firewall_audit.table_missing` | `rules` | The node should have its firewall table and does not. |
+| `firewall_audit.not_restored` | `rules` | The agent has not stored a firewall mode yet. |
+| `firewall_audit.store_failed` | `rules` | The stored firewall configuration or rules could not be read. |
+| `firewall_audit.observation_missing` | `flows` | The node does not record flows. [`node:converge`](/api/node/converge) with `full: true` or an agent restart starts it again. |
+| `firewall_audit.observation_outdated` | `flows` | The node records flows in an earlier form or for another interface. [`node:converge`](/api/node/converge) with `full: true` or an agent restart replaces it. |
+| `firewall_audit.input_invalid` | `rules`, `flows` | The node's settings name no valid table or WireGuard interface. |
+| `firewall_audit.docker_inactive` | `docker_ports` | Docker is installed and not running. The audit does not start it. |
+| `firewall_audit.docker_unavailable` | `docker_ports` | Docker is running and does not answer. |
+| `firewall_audit.ufw_failed` | `ufw_rules` | `ufw` is installed and its status could not be read. |

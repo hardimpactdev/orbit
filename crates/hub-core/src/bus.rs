@@ -25,6 +25,9 @@ use tokio::sync::oneshot;
 
 /// How long the stream keeps an order no agent pulled.
 const ORDER_AGE: Duration = Duration::from_secs(24 * 3600);
+/// The durable receipts consumer a Hub of an earlier release leaves when it launches a manual release: it reads the
+/// receipts under this name before it hands over. No Hub of this release makes it.
+const LAUNCHER_RECEIPTS: &str = "gateway-receipts";
 /// How soon a send tries again to store an order NATS did not take.
 const STORE_RETRY: Duration = Duration::from_secs(1);
 /// Maximum retry budget for transient `NoResponders` on a node that is online or undergoing a
@@ -190,7 +193,10 @@ impl Bus {
         self.agent.as_ref()
     }
 
-    /// Makes the orders and receipts streams and the Hub's receipts consumer, or keeps them.
+    /// Makes the orders and receipts streams and the Hub's receipts consumer, or keeps them. A [`LAUNCHER_RECEIPTS`]
+    /// consumer goes first: a work queue takes one consumer. The Hub that read it has stopped, and every receipt it did
+    /// not acknowledge stays in the stream for [`stream::HUB_RECEIPTS`]. That Hub reads either one, so it still starts
+    /// when the release switches back.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
         let work_queue = |name: String, subjects: String| js_stream::Config {
             name,
@@ -229,6 +235,23 @@ impl Bus {
             ))
             .await
             .map_err(|e| anyhow::anyhow!("receipts stream: {e}"))?;
+        match receipts.consumer_info(LAUNCHER_RECEIPTS).await {
+            Ok(_) => {
+                receipts
+                    .delete_consumer(LAUNCHER_RECEIPTS)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("delete receipts consumer {LAUNCHER_RECEIPTS}: {e}")
+                    })?;
+                tracing::info!(
+                    from = LAUNCHER_RECEIPTS,
+                    to = stream::HUB_RECEIPTS,
+                    "receipts taken over from the Hub that launched this one"
+                );
+            }
+            Err(e) if missing_consumer(&e) => {}
+            Err(e) => anyhow::bail!("receipts consumer {LAUNCHER_RECEIPTS}: {e}"),
+        }
         receipts
             .get_or_create_consumer(
                 stream::HUB_RECEIPTS,
@@ -1644,6 +1667,91 @@ mod tests {
         until(&|left| left == 0).await;
         assert!(!routing.is_finished());
         routing.abort();
+    }
+
+    /// A Hub of an earlier release launches this one by hand and leaves the receipts on its own consumer: one delivered
+    /// but not settled, one never delivered. This Hub starts, takes each once and holds the only consumer, also after it
+    /// starts again.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_started_hub_takes_the_receipts_over_from_the_hub_that_launched_it() {
+        let nats = Nats::start().await;
+        let js = jetstream::new(nats.connect().await);
+        let receipts = js
+            .create_stream(js_stream::Config {
+                name: stream::receipts("orbit"),
+                subjects: vec![subject::receipts_all("orbit")],
+                retention: js_stream::RetentionPolicy::WorkQueue,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let durable = |name: &str| consumer::pull::Config {
+            durable_name: Some(name.to_owned()),
+            ack_policy: consumer::AckPolicy::Explicit,
+            ack_wait: ACK_WAIT,
+            ..Default::default()
+        };
+        let launcher = receipts
+            .create_consumer(durable(LAUNCHER_RECEIPTS))
+            .await
+            .unwrap();
+        receipts
+            .create_consumer(durable(stream::HUB_RECEIPTS))
+            .await
+            .expect_err("a work queue takes one consumer");
+        for order in ["op.settled", "op.in-flight", "op.waiting"] {
+            store_receipt(&js, order).await;
+        }
+        let mut delivered = launcher.fetch().max_messages(2).messages().await.unwrap();
+        delivered
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .double_ack()
+            .await
+            .unwrap();
+        delivered.next().await.unwrap().unwrap();
+
+        let bus = std::sync::Arc::new(Bus::new(nats.connect().await, "orbit"));
+        let waiting = ["op.in-flight", "op.waiting"].map(|order| bus.wait_for("beast", order));
+        let consumer = bus.setup().await.unwrap();
+        let unclaimed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (router, log) = (
+            std::sync::Arc::clone(&bus),
+            std::sync::Arc::clone(&unclaimed),
+        );
+        let routing = tokio::spawn(async move {
+            router
+                .route_receipts(consumer, |order| {
+                    log.lock().unwrap().push(order);
+                    async { ReceiptFate::Keep }
+                })
+                .await
+        });
+        for (order, result) in ["op.in-flight", "op.waiting"].into_iter().zip(waiting) {
+            let taken = tokio::time::timeout(Duration::from_secs(10), result)
+                .await
+                .expect("the receipt arrives")
+                .unwrap();
+            assert_eq!(taken.output, json!({"ran": order}));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while receipts.get_info().await.unwrap().state.messages > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("every receipt is settled");
+        assert!(unclaimed.lock().unwrap().is_empty(), "none came twice");
+        assert!(!routing.is_finished());
+        routing.abort();
+
+        let again = Bus::new(nats.connect().await, "orbit");
+        again.setup().await.unwrap();
+        let names = receipts.consumer_names().map(Result::unwrap);
+        assert_eq!(names.collect::<Vec<_>>().await, [stream::HUB_RECEIPTS]);
     }
 
     struct FakeReceipt {

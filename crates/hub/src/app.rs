@@ -457,6 +457,7 @@ pub fn serve(
                 laravel::task::spawn(operations::clusters::resume_router_lan_changes(
                     (*state).clone(),
                 ));
+                laravel::task::spawn(operations::clusters::resume_departures((*state).clone()));
                 let macos_hub = app
                     .resolve::<orbit_hub_projects::github::scaleset::MacosScaleSetHub>()
                     .await?;
@@ -572,6 +573,10 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         refresh_cluster_routes: Some(|state, members| {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),
+        clear_departed_clusters: Some(|state, node| {
+            Box::pin(operations::clusters::clear_abandoned(state, node))
+        }),
+        dns_outstanding: Some(|state| Box::pin(crate::vpn::dns_outstanding(state))),
         refresh_vpn: Some(|state| Box::pin(crate::vpn::refresh(state))),
         refresh_vpn_peers: Some(|state| Box::pin(crate::vpn::refresh_peers(state))),
         sync_cluster_lan: Some(|state, node| {

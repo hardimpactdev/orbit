@@ -51,10 +51,14 @@ def renderer_arrows(source: str) -> list[str]:
 
 
 def renderer_icons(source: str) -> set[str]:
-    """The lane icons docs/sequence-diagram.js draws: the keys of the path table in its `icon` function."""
+    """The lane icons docs/sequence-diagram.js draws: the keys of the path table in its `icon` function and
+    the former names it still draws."""
     start = source.index('function icon(')
     table = source[start:source.index('};', start)]
-    return set(re.findall(r'^\s+(\w+): `', table, re.M))
+    former = re.search(r'^const FORMER_ICONS\b[^{]*\{([^}]*)\}', source, re.M)
+    if former is None:
+        raise SystemExit('docs/sequence-diagram.js: expected the FORMER_ICONS table')
+    return set(re.findall(r'^\s+(\w+): `', table, re.M)) | set(re.findall(r'(\w+):', former[1]))
 
 
 def stylesheet_tones(css: str) -> set[str]:

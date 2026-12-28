@@ -6,10 +6,10 @@ use std::sync::Arc;
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, BrokerInspect, BrokerInspection,
     CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
-    DatabaseTables, DependencyScan, DockerProcessState, FirewallList, Handler, NodeDoctor,
-    ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply, SchemaTables,
-    TableNames, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt,
-    TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
+    DatabaseTables, DependencyScan, DockerProcessState, FirewallAudit, FirewallList, Handler,
+    NodeDoctor, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply,
+    SchemaTables, TableNames, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply,
+    TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -99,6 +99,13 @@ impl Handler for Calls {
 
     fn firewall_list(&self, _: FirewallList) -> Result<orbit_proto::firewall::Report, String> {
         redacted(firewall::list(&self.0))
+    }
+
+    fn firewall_audit(
+        &self,
+        _: FirewallAudit,
+    ) -> Result<orbit_proto::firewall::audit::Audit, String> {
+        Ok(firewall::audit(&self.0))
     }
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String> {

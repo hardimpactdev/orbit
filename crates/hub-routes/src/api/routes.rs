@@ -1860,6 +1860,10 @@ async fn converge_locked(
     candidate: Option<&Route>,
     step: Option<&str>,
 ) -> JobResult {
+    // A rule left from a Cluster the node is no member of any more would refuse the visitors of a new site.
+    if let Some(clear) = state.hooks.clear_departed_clusters {
+        clear(state, node).await?;
+    }
     let current = operations::current_operation();
     let (sites, keep) = {
         // After a stage drops out, its sites are gone or already in the committed Routes.
@@ -1911,7 +1915,8 @@ async fn converge_locked(
                         path: format!("{}{path}", super::PREFIX)
                     });
                 }
-                // The fleet's inbox is for WireGuard peers only, whatever else opens the holder's Caddy ports.
+                // The fleet's inbox is for WireGuard peers only, whatever else opens the holder's Caddy ports. Behind a
+                // Cluster Router the holder's Caddy admits the Router instead, for as long as it holds that rule.
                 if r.fleet_mailpit {
                     site["clients"] = json!([crate::access::WireGuardNetwork::configured().cidr()]);
                 }

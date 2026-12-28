@@ -86,7 +86,7 @@ impl Published {
 /// The private DNS zone: exact records, suffixes, and per-requester overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Zone {
-    /// Exact names and their address.
+    /// Exact names and their address. [`WITHHELD`] keeps a name in the zone without an address, over any suffix.
     #[serde(default)]
     pub records: BTreeMap<String, Ipv4Addr>,
     /// Suffixes and their address: each answers itself and every name below it.
@@ -100,6 +100,11 @@ pub struct Zone {
     pub overrides: BTreeMap<String, BTreeMap<String, Ipv4Addr>>,
 }
 
+/// The address of a record whose name must not resolve, not even through a suffix that covers it: the question gets
+/// [`Answer::NoData`]. It has the wire form of any record, so a server that does not know it answers an address that
+/// names no host, and still never the suffix's.
+pub const WITHHELD: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+
 /// What a question gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
@@ -109,7 +114,7 @@ pub struct Zone {
 pub enum Answer {
     /// One A record, authoritative.
     Address(Ipv4Addr),
-    /// The name is in the zone but has no record of the asked type: NOERROR, no answer.
+    /// The name is in the zone but has no record of the asked type, or is [`WITHHELD`]: NOERROR, no answer.
     NoData,
     /// Not a zone name: the hub's upstream resolvers answer it.
     Forward,
@@ -171,7 +176,7 @@ impl Zone {
                     .copied()
             });
         match found {
-            Some(address) if is_a => Answer::Address(address),
+            Some(address) if is_a && address != WITHHELD => Answer::Address(address),
             Some(_) => Answer::NoData,
             None => Answer::Forward,
         }

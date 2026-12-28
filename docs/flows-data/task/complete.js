@@ -9,7 +9,7 @@
       "  %% kind: tasks.complete",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  %% lane I icon=server pill=core tone=amber",
       "  %% lane GH icon=cloud pill=external tone=teal",

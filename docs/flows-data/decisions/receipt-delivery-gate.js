@@ -9,7 +9,7 @@
       "  autonumber",
       "  %% lane TI icon=terminal pill=instance tone=gray",
       "  %% lane Agent icon=server pill=relays tone=amber",
-      "  %% lane GW icon=gateway pill=decides tone=blue",
+      "  %% lane GW icon=hub pill=decides tone=blue",
       "  %% lane GH icon=server pill=target tone=purple",
       "  participant TI as Task instance<br/>.git/orbit/receipts",
       "  participant Agent as Node agent<br/>orbit-agent",

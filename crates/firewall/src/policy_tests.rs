@@ -695,7 +695,9 @@ impl Packet<'_> {
                     }
                     Expr::Counter => {}
                     Expr::Verdict(v) => return v.clone(),
-                    Expr::SetMark | Expr::Other(_) => panic!("unexpected {expr:?}"),
+                    Expr::SetMark | Expr::Record { .. } | Expr::Other(_) => {
+                        panic!("unexpected {expr:?}")
+                    }
                 }
             }
         }

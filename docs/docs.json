@@ -343,7 +343,8 @@
             "pages": [
               "api/firewall-rule/list",
               "api/firewall-rule/create",
-              "api/firewall-rule/destroy"
+              "api/firewall-rule/destroy",
+              "api/firewall/audit"
             ]
           },
           {

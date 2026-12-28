@@ -9,7 +9,7 @@
       "  %% kind: annotation.deliver",
       "  %% scope: one annotation delivered to its owning thread, after an intake from an Instance caller, an intake with `notify_owner: true`, or a reassignment",
       "  autonumber",
-      "  %% lane G icon=gateway pill=hub tone=blue",
+      "  %% lane G icon=hub pill=hub tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  %% lane T icon=server pill=node tone=teal",
       "  %% lane F icon=workflow pill=factory tone=green",

@@ -3,7 +3,9 @@
 //!
 //! The table is `<prefix>_firewall` in the `inet` family, with `-` in the name prefix written as `_`: `orbit_firewall`,
 //! or `orbit_alt_firewall` on a node shared with another Orbit installation. The rules file is in
-//! `/var/lib/<prefix>/agent/firewall`. The agent touches no other table.
+//! `/var/lib/<prefix>/agent/firewall`. Beside it, `<prefix>_firewall_observe` only records who reached what over
+//! WireGuard ([`orbit_firewall::policy::observe`]), for the read-only `firewall.audit` ([`audit`]). The agent touches no
+//! other table.
 //!
 //! - On pure Orbit nodes (no external active `ufw`), the table enforces default-drop `input` and `forward` with
 //!   Orbit's lockout floor, role ports, Incus bridge host services, and Docker DNAT guardrails (keeping WAN locked out
@@ -19,13 +21,15 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use chrono::Utc;
 use orbit_firewall::kernel::NodeNetfilter;
 use orbit_firewall::nft::Ruleset;
+use orbit_firewall::policy::observe::{self, Observer};
 use orbit_firewall::policy::{
     HostPolicy, LanDatabase, LanPeerPort, PolicyMode, Protocol, ServicePort,
 };
 use orbit_firewall::rules::{self, FirewallRule, Verdict};
-use orbit_firewall::store::{Firewall, Netfilter, RULES_FILE};
+use orbit_firewall::store::{Firewall, RULES_FILE};
 use orbit_proto::firewall::{
     ClusterLanAllow, ClusterLanRules, FirewallState, IdentityInput, Mutation, Report, RuleInput,
     TransportPorts,
@@ -34,6 +38,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Context, role, roles};
+
+mod audit;
+mod listeners;
 
 // Serializes node configuration and whole-table updates with rule mutations and observation.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -47,6 +54,13 @@ pub(super) const BULK_LAN_PEER_PREFIX: &str = "bulk:";
 /// The `inet` table the agent owns for this name prefix.
 pub fn table(prefix: &str) -> String {
     format!("{}_firewall", prefix.replace('-', "_"))
+}
+
+/// Every `inet` table the agent owns for this name prefix: the policy table and the observation table.
+pub(super) fn tables(prefix: &str) -> [String; 2] {
+    let policy = table(prefix);
+    let observation = observe::table(&policy);
+    [policy, observation]
 }
 
 /// Parses `Port <n>` directives from an `sshd_config` file.
@@ -839,7 +853,24 @@ impl<N: Copy> HostFirewall<'_, N> {
     }
 }
 
-impl<N: Netfilter + Copy> HostFirewall<'_, N> {
+impl<N: Observer + Copy> HostFirewall<'_, N> {
+    /// Keeps the observation table installed, in both modes. It decides about no packet, so a failure is logged and
+    /// costs only the audit's flows, never the policy table or the agent's start.
+    fn install_observation(&self) {
+        let settings = self.roles.effective();
+        let installed = observe::ensure(
+            &self.netfilter,
+            &observe::table(&table(&settings.prefix)),
+            settings.wireguard_interface(),
+            u64::try_from(Utc::now().timestamp()).unwrap_or_default(),
+        );
+        match installed {
+            Ok(true) => tracing::info!("WireGuard flow observation installed"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "cannot install WireGuard flow observation"),
+        }
+    }
+
     fn save(&self, config: Configuration) -> Result<(), String> {
         fs::create_dir_all(&self.roles.state)
             .map_err(|err| format!("firewall.store_failed: create {}: {err}", self.roles.state))?;
@@ -882,6 +913,16 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         install: impl FnOnce() -> Result<bool, String>,
     ) -> Result<bool, String> {
         let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let restored = self.restore_locked(probe, install);
+        self.install_observation();
+        restored
+    }
+
+    fn restore_locked(
+        &self,
+        probe: impl FnOnce() -> io::Result<PolicyMode>,
+        install: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
         let current = self.load()?;
         let mode = if current.is_none() {
             check_mode(probe)
@@ -910,7 +951,11 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         probe: impl FnOnce() -> Option<PolicyMode>,
     ) -> Result<(), String> {
         let _guard = LOCK.lock().expect("firewall lock is poisoned");
-        self.apply(self.load()?, probe(), ports).map(drop)
+        let applied = self
+            .load()
+            .and_then(|current| self.apply(current, probe(), ports));
+        self.install_observation();
+        applied.map(drop)
     }
 
     fn apply(
@@ -1325,6 +1370,11 @@ pub fn list(ctx: &Context) -> Result<Report, String> {
     with_firewall(&ctx.roles, |fw| fw.list()).map_err(|error| error.to_string())
 }
 
+/// `firewall.audit`: changes nothing, and reports what it cannot read section by section.
+pub(super) fn audit(ctx: &Context) -> orbit_proto::firewall::audit::Audit {
+    audit::read(&ctx.roles)
+}
+
 /// Loads the persisted policy and rules before connecting to NATS.
 pub fn restore(roles: &roles::Settings) -> Result<(), String> {
     let changed = HostFirewall::system(roles).restore_on_start(probe_mode, || {
@@ -1516,8 +1566,8 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
 
     use orbit_firewall::Failure;
-    use orbit_firewall::nft::{Expr, Ruleset, Verdict as NftVerdict};
-    use orbit_firewall::store::Live;
+    use orbit_firewall::nft::{Element, Expr, Ruleset, Set, Verdict as NftVerdict};
+    use orbit_firewall::store::{Live, Netfilter};
     use orbit_proto::firewall::ClusterLanProtocol;
 
     use super::*;
@@ -1525,7 +1575,14 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct TestKernel {
         table: RefCell<Option<Ruleset>>,
+        pub(super) observation: RefCell<Option<Ruleset>>,
+        pub(super) elements: RefCell<Vec<(&'static str, Element)>>,
+        /// What each rule of the policy table counted; 0 where the list ends.
+        pub(super) packets: RefCell<Vec<u64>>,
+        replaces: Cell<usize>,
         fail_replace: Cell<bool>,
+        pub(super) fail_read: Cell<bool>,
+        pub(super) fail_observation: Cell<bool>,
         wg_config: Option<PathBuf>,
         etc_ssh: Option<PathBuf>,
         ssh_port_env: Option<u16>,
@@ -1533,21 +1590,40 @@ pub(crate) mod tests {
 
     impl Netfilter for &TestKernel {
         fn replace(&self, ruleset: &Ruleset) -> Result<(), Failure> {
+            if observes(&ruleset.table) {
+                if self.fail_observation.get() {
+                    return Err(Failure::from("firewall.apply_failed"));
+                }
+                self.elements.borrow_mut().clear();
+                self.observation.replace(Some(ruleset.clone()));
+                return Ok(());
+            }
             if self.fail_replace.get() {
                 return Err(Failure::from("firewall.apply_failed"));
             }
+            self.replaces.set(self.replaces.get() + 1);
             self.table.replace(Some(ruleset.clone()));
             Ok(())
         }
 
-        fn remove(&self, _: &str) -> Result<(), Failure> {
-            self.reboot();
+        fn remove(&self, table: &str) -> Result<(), Failure> {
+            self.slot(table).replace(None);
             Ok(())
         }
 
-        fn read(&self, _: &str) -> Result<Live, Failure> {
+        fn read(&self, table: &str) -> Result<Live, Failure> {
+            let fail = if observes(table) {
+                &self.fail_observation
+            } else {
+                &self.fail_read
+            };
+            if fail.get() {
+                return Err(Failure::from("firewall.read_failed"));
+            }
+            let packets = self.packets.borrow();
+            let packets = packets.iter().copied().chain(std::iter::repeat(0));
             Ok(self
-                .table
+                .slot(table)
                 .borrow()
                 .as_ref()
                 .map(|table| Live {
@@ -1555,12 +1631,38 @@ pub(crate) mod tests {
                     comment: Some(table.comment.clone()),
                     chains: table.chains.clone(),
                     rules: table.rules.clone(),
+                    packets: packets.take(table.rules.len()).map(Some).collect(),
                 })
                 .unwrap_or_default())
         }
     }
 
+    impl Observer for &TestKernel {
+        fn sets(&self, table: &str) -> Result<Vec<Set>, Failure> {
+            let table = self.slot(table).borrow();
+            Ok(table.as_ref().map_or_default(|table| table.sets.clone()))
+        }
+
+        fn elements(&self, _: &str, set: &str) -> Result<Vec<Element>, Failure> {
+            let elements = self.elements.borrow();
+            let of_set = elements.iter().filter(|(name, _)| *name == set);
+            Ok(of_set.map(|(_, element)| element.clone()).collect())
+        }
+    }
+
+    fn observes(table: &str) -> bool {
+        table.ends_with("_observe")
+    }
+
     impl TestKernel {
+        fn slot(&self, table: &str) -> &RefCell<Option<Ruleset>> {
+            if observes(table) {
+                &self.observation
+            } else {
+                &self.table
+            }
+        }
+
         pub(crate) fn install_vpn(roles: &roles::Settings) {
             fs::create_dir_all(roles.role_marks()).unwrap();
             fs::write(Path::new(&roles.role_marks()).join("vpn"), "installed").unwrap();
@@ -1573,7 +1675,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn host<'a>(&'a self, roles: &'a roles::Settings) -> HostFirewall<'a, &'a Self> {
+        pub(super) fn host<'a>(&'a self, roles: &'a roles::Settings) -> HostFirewall<'a, &'a Self> {
             HostFirewall {
                 roles,
                 netfilter: self,
@@ -1618,6 +1720,7 @@ pub(crate) mod tests {
 
         pub(crate) fn reboot(&self) {
             self.table.replace(None);
+            self.observation.replace(None);
         }
 
         pub(crate) fn ruleset(&self) -> Ruleset {
@@ -1662,7 +1765,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn settings(dir: &tempfile::TempDir) -> roles::Settings {
+    pub(super) fn settings(dir: &tempfile::TempDir) -> roles::Settings {
         let mut settings = roles::tests::settings("orbit");
         settings.state = dir.path().to_str().unwrap().into();
         settings
@@ -1670,6 +1773,118 @@ pub(crate) mod tests {
 
     fn failing_probe() -> io::Result<PolicyMode> {
         Err(io::Error::other("ufw status failed"))
+    }
+
+    /// The Unix seconds in the observation table's comment.
+    fn observed_since(kernel: &TestKernel) -> u64 {
+        let table = kernel.observation.borrow();
+        let comment = &table.as_ref().expect("observation table").comment;
+        comment.rsplit('=').next().unwrap().parse().unwrap()
+    }
+
+    fn a_flow() -> (&'static str, Element) {
+        let element = Element {
+            key: vec![10, 44, 0, 2, 10, 44, 0, 1, 6, 0, 0, 0, 0x1f, 0x90, 0, 0],
+            packets: 1,
+            expires_ms: 1000,
+        };
+        ("host_flows", element)
+    }
+
+    #[test]
+    fn observe_table_survives_main_table_replace_and_agent_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let kernel = TestKernel::default();
+        kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
+        // As if it had been installed a while ago.
+        let (table, interface) = (tables("orbit")[1].clone(), roles.wireguard_interface());
+        kernel
+            .observation
+            .replace(Some(observe::ruleset(&table, interface, 1000).unwrap()));
+        kernel.elements.borrow_mut().push(a_flow());
+
+        let replaces = kernel.replaces.get();
+        kernel.save_deny(&roles);
+        let peer = LanPeerPort {
+            source: "192.168.6.11".parse().unwrap(),
+            port: NonZeroU16::new(8444).unwrap(),
+        };
+        kernel.set_lan_peer(&roles, "bulk:1:a", Some(peer)).unwrap();
+        assert_eq!(kernel.replaces.get(), replaces + 2);
+        kernel.restore(&roles, failing_probe).unwrap();
+        kernel.configure(&roles, None).unwrap();
+        assert_eq!(observed_since(&kernel), 1000);
+        assert_eq!(kernel.elements.borrow().len(), 1);
+
+        // A reboot clears it, and the next start installs it again.
+        kernel.reboot();
+        kernel.restore(&roles, failing_probe).unwrap();
+        assert!(observed_since(&kernel) > 1000);
+    }
+
+    #[test]
+    fn observe_uses_the_effective_wireguard_interface_in_both_modes() {
+        for mode in [PolicyMode::Enforce, PolicyMode::Coexist] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut roles = settings(&dir);
+            let kernel = TestKernel::default();
+            let installed = |interface: &str| {
+                let table = tables("orbit")[1].clone();
+                let wanted = observe::ruleset(&table, interface, observed_since(&kernel));
+                *kernel.observation.borrow() == Some(wanted.unwrap())
+            };
+            kernel.restore(&roles, || Ok(mode)).unwrap();
+            assert!(installed("orbit"), "{mode:?}: named after the prefix");
+            roles.wireguard_interface = Some("wg-shared".into());
+            kernel.elements.borrow_mut().push(a_flow());
+            kernel.restore(&roles, failing_probe).unwrap();
+            assert!(installed("wg-shared"), "{mode:?}");
+            assert!(kernel.elements.borrow().is_empty(), "flows of another one");
+            // A shared host without rules has no policy table, and is observed all the same.
+            assert_eq!(kernel.table.borrow().is_some(), mode == PolicyMode::Enforce);
+        }
+    }
+
+    #[test]
+    fn observe_install_adds_no_main_table_replacement() {
+        // The same start, change and restart, with the observation table refused and installed.
+        let [without, with] = [true, false].map(|refused| {
+            let dir = tempfile::tempdir().unwrap();
+            let roles = settings(&dir);
+            let kernel = TestKernel::default();
+            kernel.fail_observation.set(refused);
+            let mut host = kernel.host(&roles);
+            host.process_ports_ready = |_| true;
+            let mut replaces = Vec::new();
+            for _ in 0..2 {
+                // Agent start reapplies the table around the process-port classifier.
+                host.restore_on_start(|| Ok(PolicyMode::Enforce), || Ok(true))
+                    .unwrap();
+                replaces.push(kernel.replaces.get());
+                host.configure(None, || None).unwrap();
+                replaces.push(kernel.replaces.get());
+            }
+            assert_eq!(kernel.observation.borrow().is_none(), refused);
+            (replaces, kernel.ruleset())
+        });
+        assert_eq!(without, with);
+    }
+
+    #[test]
+    fn observe_install_failure_does_not_fail_firewall_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let kernel = TestKernel::default();
+        kernel.fail_observation.set(true);
+        kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
+        kernel.configure(&roles, None).unwrap();
+        assert_default_drop(&kernel.ruleset(), true);
+        assert!(kernel.observation.borrow().is_none());
+        // The next converge tries again.
+        kernel.fail_observation.set(false);
+        kernel.configure(&roles, None).unwrap();
+        assert!(kernel.observation.borrow().is_some());
     }
 
     #[test]

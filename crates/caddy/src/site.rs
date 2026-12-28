@@ -22,7 +22,8 @@ pub struct Site {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<orbit_proto::ingress::Authorization>,
     /// The only networks whose visitors this private site answers, such as the fleet's WireGuard network. Checked on the
-    /// visitor's own address, also behind a front web server or a Cluster Router; a request without one is refused.
+    /// visitor's own address, also behind a front web server on this host or a Cluster Router; a request without one is
+    /// refused. A Cluster rule for the site narrows which connections may bring such a visitor, and never widens this.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<String>,
     /// A proxy that exposes only selected paths of a fleet HTTPS service.
@@ -172,6 +173,36 @@ fn is_network(network: &str) -> bool {
         };
         prefix.parse::<u8>().is_ok_and(|p| (1..=bits).contains(&p))
     })
+}
+
+/// Whether `address` lies in the CIDR `network`.
+pub(crate) fn within(network: &str, address: &str) -> bool {
+    use std::net::IpAddr;
+    let Some((base, prefix)) = network.split_once('/') else {
+        return false;
+    };
+    let (Ok(base), Ok(address), Ok(prefix)) = (
+        base.parse::<IpAddr>(),
+        address.parse::<IpAddr>(),
+        prefix.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    match (base, address) {
+        (IpAddr::V4(base), IpAddr::V4(address)) if prefix <= 32 => {
+            (u32::from(base) ^ u32::from(address))
+                .checked_shr(32 - prefix)
+                .unwrap_or(0)
+                == 0
+        }
+        (IpAddr::V6(base), IpAddr::V6(address)) if prefix <= 128 => {
+            (u128::from(base) ^ u128::from(address))
+                .checked_shr(128 - prefix)
+                .unwrap_or(0)
+                == 0
+        }
+        _ => false,
+    }
 }
 
 impl Site {

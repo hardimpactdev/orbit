@@ -222,3 +222,23 @@ fn suffix_of_finds_the_most_specific_parent() {
     assert_eq!(suffix_of(&suffixes, "test"), Some("test"));
     assert_eq!(suffix_of(&suffixes, "attest"), None);
 }
+
+#[test]
+fn a_withheld_name_gets_no_address_from_any_suffix() {
+    let mut zone = published().zone;
+    let member = Ipv4Addr::new(10, 44, 0, 17);
+    let asker = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 99));
+    zone.suffixes.insert("orbit".into(), member);
+    zone.requesters.insert(asker, "asker".into());
+    zone.overrides
+        .insert("asker".into(), BTreeMap::from([("orbit".into(), member)]));
+    zone.records.insert("mailpit.orbit".into(), WITHHELD);
+    zone.validate().unwrap();
+    for source in [asker, IpAddr::V4(Ipv4Addr::new(10, 44, 0, 98))] {
+        assert_eq!(zone.answer("mailpit.orbit", true, source), Answer::NoData);
+        assert_eq!(
+            zone.answer("other.orbit", true, source),
+            Answer::Address(member)
+        );
+    }
+}

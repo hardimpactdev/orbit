@@ -722,6 +722,11 @@ pub struct Hooks {
     pub verify_darwin_agent_pin: Option<VerifyDarwinAgentPin>,
     pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
+    /// Has a node drop the configuration of a Cluster it left, if an earlier attempt failed. Leaves a membership change
+    /// that still runs alone.
+    pub clear_departed_clusters: Option<ClearDepartedClusters>,
+    /// Whether the `dns` holder has yet to apply the private DNS zone as the records give it now.
+    pub dns_outstanding: Option<DnsOutstanding>,
     pub refresh_vpn: Option<RefreshVpn>,
     pub refresh_vpn_peers: Option<RefreshVpn>,
     pub sync_cluster_lan: Option<SyncClusterLan>,
@@ -770,6 +775,8 @@ pub type RefreshClusterRoutes = for<'a> fn(
     &'a AppState,
     &'a std::collections::BTreeMap<i64, Vec<&'a str>>,
 ) -> BoxFuture<'a, Result<(), JobError>>;
+pub type ClearDepartedClusters =
+    for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Result<(), JobError>>;
 /// Takes the Operation kind and the Project's id.
 pub type CheckScheduledOperation = for<'a> fn(&'a str, i64) -> BoxFuture<'a, api::ApiResult<()>>;
 /// Takes the Operation kind, the Project's id and the run. Links the run to the Operation in the transaction that records
@@ -789,6 +796,7 @@ pub type PublishRun =
     )
         -> BoxFuture<'a, orbit_extension::HostResult<orbit_extension::PublishedPullRequest>>;
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
+pub type DnsOutstanding = for<'a> fn(&'a AppState) -> BoxFuture<'a, laravel::Result<bool>>;
 pub type SyncClusterLan = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
 pub type DnsPin = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Option<serde_json::Value>>;
 pub type ResolveBootstrapAgent =

@@ -8,7 +8,7 @@
       "  %% kind: architecture.operation",
       "  autonumber",
       "  %% lane Caller icon=terminal pill=caller tone=gray",
-      "  %% lane Hub icon=gateway pill=control tone=blue",
+      "  %% lane Hub icon=hub pill=control tone=blue",
       "  %% lane DB icon=database pill=store tone=purple",
       "  %% lane NATS icon=workflow pill=bus tone=green",
       "  %% lane Agent icon=server pill=executes tone=amber",

@@ -10,7 +10,7 @@
       "  %% internal: task pull request events go to the tasks extension's merge queue (`TaskMergeQueue`, `crates/ext-tasks/src/pulls.rs`), the only consumer of each delivery, for each Project that uses the App for that repository",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  %% lane GH icon=cloud pill=external tone=purple",
       "  participant C as GitHub<br/>Webhook delivery",
       "  participant GW as Hub<br/>orbit-hub",

@@ -4,6 +4,7 @@
 //! - [`rules`]: a rule's identity, its checks, and Orbit's order on the node (narrower sources first).
 //! - [`policy`]: the matches each rule renders as, the default-drop host floor and Docker DNAT guardrails on pure
 //!   Orbit nodes, coexistence mode for shared hosts, and the read-back of a live rule.
+//! - [`policy::observe`]: the second table, which only records who reached what over `WireGuard`.
 //! - [`nft`], [`nl`], [`kernel`]: the one atomic netlink batch that replaces the table, and the dumps that read it
 //!   back. No `nft` CLI runs.
 //! - [`store`]: the rules file that survives a reboot, and the whole actions the agent runs (`allow`, `deny`, `remove`,

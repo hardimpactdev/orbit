@@ -188,6 +188,14 @@ test('a lane icon the renderer knows draws a glyph', () => {
   assert.equal(count(svg, 'class="glyph"'), 2);
 });
 
+test('the protected rename chart keeps its glyphs under the icon name it was written with', () => {
+  const src = readFileSync(new URL('hub/hub-rename.mmd', import.meta.url), 'utf8');
+  assert.match(src, /%% lane H icon=gateway /);
+  const { svg } = render(src);
+  assert.equal(count(svg, 'class="glyph-t"'), 0);
+  assert.equal(svg, render(src.replace('icon=gateway', 'icon=hub')).svg);
+});
+
 test('the adapter can load first and keeps every error line in the SVG and panel', () => {
   const src = readFileSync(new URL('realtime/auth.mmd', import.meta.url), 'utf8');
   const { svg, root, panel } = render(src, [ADAPTER, BUNDLE]);

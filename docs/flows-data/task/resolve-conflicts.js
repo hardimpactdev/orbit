@@ -13,7 +13,7 @@
       "  %% internal: a task instance that sleeps (parked, or put to sleep with `instance:sleep`) or that another Operation holds does not refuse a round: the round is recorded, its first step requests the wake of `task/park-and-wake`, and the end of the wake fetches the pinned base and sends the turn; a wake that fails flags `wake_failed`, keeps the round, and `task:start` or Resolve conflicts requests the wake again",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=reacts tone=blue",
+      "  %% lane G icon=hub pill=reacts tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  %% lane GH icon=cloud pill=external tone=teal",
       "  %% lane I icon=server pill=instance tone=amber",

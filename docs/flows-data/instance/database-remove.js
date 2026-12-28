@@ -9,7 +9,7 @@
       "  %% kind: instance.database_remove",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=state tone=purple",
       "  %% lane N icon=workflow pill=bus tone=green",
       "  %% lane A icon=server pill=executes tone=amber",

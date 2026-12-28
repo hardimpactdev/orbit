@@ -14,6 +14,8 @@ Each fallback stays until its precondition is shown to hold on the live fleet. N
 | The Hub's role recorded as `gateway` | `crates/proto/src/lib.rs` (`LEGACY_HUB_ROLE`) | No node of any fleet records the role under that name. |
 | The `gateway` member of a private site's authorization | `crates/proto/src/ingress.rs` (`Authorization`) | No node's `agent/caddy.json` holds it. An Agent writes that file again only when a site changes, and refuses every Caddy change while it cannot read it. |
 | The `gateway` member of the broker's authorization | `crates/proto/src/nats.rs` (`Authorization::former`) | The first row is done. The member carries the former user during a rotation, and Agents of every release read it under this name. |
+| The receipts consumer `gateway-receipts` a launching Hub leaves | `crates/hub-core/src/bus.rs` (`LAUNCHER_RECEIPTS`) | Every Hub runs a release that has `LAUNCHER_RECEIPTS`, so no launching Hub makes that consumer any more. |
+| The diagram icon `gateway`, drawn as `hub` | `tools/sequence-diagram/src/icons.ts` (`FORMER_ICONS`) | `docs/flows/hub/hub-rename.mmd` is gone and no saved chart selects `icon=gateway`. |
 | Built-in targets a release pipelines file names as before | `crates/hub-core/src/release_pipelines.rs` (`parse_managed_file`) | No start of any Hub logs that its `ORBIT_RELEASE_PIPELINES_CONFIG` file names a built-in target by a former name. The API refuses those names already. |
 | The refusal of an `app-install.toml` or `apple-signing.toml` entry under a former built-in ID | `crates/agent/src/macos/policy_config.rs` (`refuse_former_id`) | No Mac's file has one. Until its operator renames the entry, that Mac installs or signs nothing: an ignored entry would lift the restrictions it sets. |
 

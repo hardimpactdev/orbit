@@ -9,7 +9,7 @@
       "  %% kind: node.add",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  %% lane B icon=workflow pill=bus tone=green",
       "  %% lane N icon=server pill=target tone=amber",
       "  participant C as HTTP / MCP<br/>API · MCP tools",

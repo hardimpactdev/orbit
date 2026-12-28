@@ -839,6 +839,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("instance-websocket-add", &["instance", "app"]),
         ("instance-clone", &["instance", "node", "name", "domain"]),
         ("firewall-rule-list", &[]),
+        ("firewall-audit", &["node"]),
         ("node-add", &["name", "wireguard_ip"]),
         ("database-query", &["database", "sql"]),
         ("env-update", &["instance", "key", "value"]),
@@ -927,6 +928,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("instance-websocket-add", "app", "string"),
         ("instance-clone", "node", "string"),
         ("firewall-rule-list", "node", "string"),
+        ("firewall-audit", "node", "string"),
         ("firewall-rule-list", "managed", "boolean"),
         ("firewall-rule-list", "live", "boolean"),
         ("node-add", "wireguard_ip", "string"),
@@ -2207,6 +2209,195 @@ mod project_sync {
         let none = http(&app, NO_GRANT_IP).await;
         for key in ["environments", "projects", "filings"] {
             assert_eq!(none["data"][key], json!([]), "{none}");
+        }
+    }
+}
+
+/// The size of a whole `firewall-audit` reply in each form it is served in.
+mod firewall_audit {
+    use orbit_proto::firewall::PolicyMode;
+    use orbit_proto::firewall::audit::{
+        Audit, Flow, FlowPath, Flows, Listener, MAX_REPLY_BYTES, Protocol, PublishedPort,
+        RuleCounter, Section,
+    };
+
+    use super::*;
+
+    const NODE: &str = "a-node-with-the-longest-name-the-hub-takes-0123456789-012345678";
+
+    fn numbered<T>(count: u16, entry: impl Fn(u16) -> T) -> Section<T> {
+        Section::ok((1..=count).map(entry).collect(), false)
+    }
+
+    /// A busy shared host with short names: 400 operator rules, both flow sets full, and every other list at its cap.
+    fn ordinary() -> Audit {
+        Audit {
+            mode: Some(PolicyMode::Coexist),
+            rules: numbered(800, |n| RuleCounter {
+                chain: if n % 2 == 0 { "input" } else { "forward" }.into(),
+                comment: format!("orbit:rule-{}", n.div_ceil(2)),
+                packets: Some(u64::from(n) * 1000),
+            }),
+            flows: Flows {
+                section: numbered(2048, |n| Flow {
+                    source: [10, 44, (n / 250) as u8, (n % 250) as u8].into(),
+                    destination: [10, 44, 0, 5].into(),
+                    port: 10_000 + n,
+                    protocol: Protocol::Tcp,
+                    interface: "orbit".into(),
+                    path: if n % 2 == 0 {
+                        FlowPath::Host
+                    } else {
+                        FlowPath::Docker
+                    },
+                    new_state_packets: u64::from(n),
+                    last_seen: "2026-12-28T10:00:00Z".parse().unwrap(),
+                }),
+                observed_since: Some("2026-12-01T08:00:00Z".parse().unwrap()),
+                full: true,
+            },
+            listeners: numbered(512, |n| Listener {
+                protocol: Protocol::Tcp,
+                address: "10.44.0.5".parse().unwrap(),
+                port: 20_000 + n,
+                process: Some("web-server".into()),
+            }),
+            docker_ports: numbered(512, |n| PublishedPort {
+                name: format!("service-{n}"),
+                image: format!("registry.example/team/service-{n}:2026.12"),
+                host_address: "10.44.0.5".parse().unwrap(),
+                host_port: 30_000 + n,
+                container_port: 8080,
+                protocol: Protocol::Tcp,
+            }),
+            ufw_rules: numbered(512, |n| {
+                format!(
+                    "[{n:3}] {}/tcp                  ALLOW IN    10.44.0.0/16",
+                    40_000 + n
+                )
+            }),
+        }
+    }
+
+    /// Every text as long as the node sends it, of characters that JSON escapes, and more entries than any cap.
+    fn escaped() -> Audit {
+        let long = "\"\\".repeat(128);
+        let mut audit = ordinary();
+        audit.rules = numbered(4096, |_| RuleCounter {
+            chain: long.clone(),
+            comment: long.clone(),
+            packets: Some(u64::MAX),
+        });
+        for flow in audit.flows.section.items.as_mut().unwrap() {
+            (flow.source, flow.destination) = ([255; 4].into(), [255; 4].into());
+            (flow.interface, flow.new_state_packets) = ("wireguard-iface".into(), u64::MAX);
+        }
+        for listener in audit.listeners.items.as_mut().unwrap() {
+            listener.process = Some(long.clone());
+        }
+        for port in audit.docker_ports.items.as_mut().unwrap() {
+            (port.name, port.image) = (long.clone(), long.clone());
+        }
+        audit.ufw_rules = numbered(4096, |_| long.clone());
+        audit
+    }
+
+    fn with_agent(audit: fn() -> Audit) -> Application {
+        crate::app::testing_mcp_with(move |state| {
+            // The agent fits its answer before it sends it, with this same function.
+            let agent = crate::bus::fake::Agent::new(move |kind, _| {
+                assert_eq!(kind, orbit_proto::rpc::kind::FIREWALL_AUDIT);
+                let mut audit = audit();
+                audit.fit();
+                Ok(serde_json::to_value(audit).unwrap())
+            });
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    fn busy_node() -> Application {
+        with_agent(ordinary)
+    }
+
+    fn escaped_node() -> Application {
+        with_agent(escaped)
+    }
+
+    /// Serves the audit over HTTP and as a tool, checks both sizes and that they say the same, and returns it.
+    async fn served(app: &Application, audit: fn() -> Audit) -> Audit {
+        record_serving().await;
+        let state = api::tests::state(app).await;
+        let now = chrono::Utc::now();
+        crate::db::insert_node(NODE, "10.0.0.5", &[], now)
+            .await
+            .unwrap();
+        let seal = state.bus.agent().unwrap().seal_key(NODE);
+        crate::db::record_seal_key(NODE, &seal).await.unwrap();
+        crate::presence::test_seen(NODE, "0.1.0", now)
+            .await
+            .unwrap();
+
+        let mut fitted = audit();
+        fitted.fit();
+        let answer = serde_json::to_vec(&orbit_proto::rpc::Answer::Ok(&fitted)).unwrap();
+        let http = app
+            .get(format!("/api/v1/nodes/{NODE}/firewall-audit"))
+            .await
+            .text();
+        let call = tool_request("firewall-audit", json!({"node": NODE}));
+        let mcp = app.post("/mcp").json(call).await.text();
+        for (form, size) in [
+            ("agent", answer.len()),
+            ("HTTP", http.len()),
+            ("MCP", mcp.len()),
+        ] {
+            assert!(size < MAX_REPLY_BYTES, "{form}: {size}");
+        }
+        assert!(mcp.len() > http.len());
+
+        let http: Value = serde_json::from_str(&http).unwrap();
+        let mcp: Value = serde_json::from_str(&mcp).unwrap();
+        assert_eq!(mcp["result"]["isError"], false);
+        assert_eq!(tool_body(&mcp), http);
+        assert_eq!(http["data"]["status"], "ok");
+        let audit: Audit = serde_json::from_value(http["data"]["audit"].clone()).unwrap();
+        assert_eq!(audit, fitted);
+        audit
+    }
+
+    /// What was sent of a section, and whether its flag says so.
+    fn kept<T>(sent: &Section<T>, had: &Section<T>) -> usize {
+        let (sent_items, had_items) = (sent.items.as_ref().unwrap(), had.items.as_ref().unwrap());
+        assert_eq!(sent.status, had.status);
+        assert_eq!(sent.truncated, sent_items.len() < had_items.len());
+        sent_items.len()
+    }
+
+    #[laravel::test(app = busy_node)]
+    async fn a_busy_node_fits_every_form_of_the_reply(app: Application) {
+        let (sent, had) = (served(&app, ordinary).await, ordinary());
+        assert!(sent.flows.full);
+        assert_eq!(sent.flows.observed_since, had.flows.observed_since);
+        assert!(kept(&sent.rules, &had.rules) > 700);
+        assert!(kept(&sent.flows.section, &had.flows.section) > 1400);
+        assert_eq!(kept(&sent.listeners, &had.listeners), 512);
+        assert!(kept(&sent.docker_ports, &had.docker_ports) > 200);
+        assert!(kept(&sent.ufw_rules, &had.ufw_rules) > 400);
+    }
+
+    #[laravel::test(app = escaped_node)]
+    async fn escaped_text_fits_every_form_of_the_reply(app: Application) {
+        let (sent, had) = (served(&app, escaped).await, escaped());
+        for kept in [
+            kept(&sent.rules, &had.rules),
+            kept(&sent.flows.section, &had.flows.section),
+            kept(&sent.listeners, &had.listeners),
+            kept(&sent.docker_ports, &had.docker_ports),
+            kept(&sent.ufw_rules, &had.ufw_rules),
+        ] {
+            assert!(kept > 0);
         }
     }
 }

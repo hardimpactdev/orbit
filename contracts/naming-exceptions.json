@@ -4,7 +4,7 @@
     "files": {
       "AGENTS.md": {"Commander": 2, "Factory": 1, "Factory Portal": 1, "Gateway": 1, "Station": 2, "Technician": 1},
       "contracts/README.md": {"Commander": 1, "Factory": 1, "Gateway": 2, "Station": 1, "T3": 1, "Technician": 1, "conn-gateway-api": 1, "gateway": 1, "gateway-openapi": 1, "gateway-operations": 1},
-      "contracts/naming-handoff.md": {"Commander": 1, "Factory": 1, "Station": 1, "T3": 1, "Technician": 1, "gateway": 10}
+      "contracts/naming-handoff.md": {"Commander": 1, "Factory": 1, "Station": 1, "T3": 1, "Technician": 1, "gateway": 12, "gateway-receipts": 1}
     }
   },
   "network": {
@@ -19,6 +19,7 @@
       "apps/remote-control/src/main.rs": {"default_gateway": 1, "gateway": 10},
       "apps/remote-control/src/server.rs": {"gateway": 2},
       "apps/remote-control/src/server_tests.rs": {"gateway": 1},
+      "conn/apps/gpui/crates/conn-panel-files/assets/diagram.js": {"gateway": 1},
       "conn/apps/server/crates/conn-provider-claude/src/catalog.rs": {"gateway": 1},
       "conn/apps/server/crates/conn-provider-claude/src/mapper/mod.rs": {"gateway": 2},
       "conn/apps/server/crates/conn-provider-claude/src/mapper/notices.rs": {"gateway-cooldown": 1},
@@ -81,7 +82,9 @@
       "docs/flows/instance/transfer.mmd": {"gateway": 1},
       "docs/openapi.json": {"gateway": 1},
       "proofs/fixtures/egress_fixture.py": {"gateway": 10},
-      "proofs/process/egress.ts": {"gateway": 13}
+      "proofs/process/egress.ts": {"gateway": 13},
+      "tools/sequence-diagram/dist/diagram.js": {"gateway": 1},
+      "tools/sequence-diagram/src/flowchart-parser.ts": {"gateway": 1}
     }
   },
   "simlock": {
@@ -94,18 +97,26 @@
   "fallbacks": {
     "reason": "Transition fallbacks and the callers that still need them. naming-handoff.md says when each goes.",
     "files": {
+      "conn/apps/gpui/crates/conn-panel-files/assets/diagram.js": {"gateway": 1},
       "conn/crates/conn-orbit/src/panels/bridge_guard.rs": {"gateway": 1},
+      "conn/docs/sequence-diagram.js": {"gateway": 1},
       "crates/agent/src/macos/policy_config.rs": {"commander": 1, "conn_gpui": 1, "darwin_technician": 1, "station": 2},
       "crates/caddy/src/state.rs": {"gateway": 1},
       "crates/hub-core/src/access.rs": {"GATEWAY": 1, "Gateway": 1, "ORBIT_GATEWAY_HOSTS": 4, "gateway": 15},
+      "crates/hub-core/src/bus.rs": {"gateway-receipts": 1},
       "crates/hub-core/src/db/nats_user.rs": {"gateway": 4},
       "crates/hub-core/src/nats_auth.rs": {"Gateway": 1, "gateway": 4},
       "crates/hub-core/src/release_pipelines.rs": {"commander": 12, "conn_gpui": 2, "darwin_technician": 2, "station": 18},
       "crates/hub-core/src/vpn_zone.rs": {"gateway": 38},
       "crates/hub/src/api/converge.rs": {"gateway": 1},
       "crates/hub/src/api/resource_tests/node_access.rs": {"gateway": 7},
+      "crates/hub/tests/cli.rs": {"gateway-receipts": 1},
       "crates/proto/src/ingress.rs": {"gateway": 2},
-      "crates/proto/src/nats.rs": {"gateway": 1}
+      "crates/proto/src/nats.rs": {"gateway": 1},
+      "docs/flows/render_test.mjs": {"gateway": 2},
+      "docs/sequence-diagram.js": {"gateway": 1},
+      "tools/sequence-diagram/dist/diagram.js": {"gateway": 1},
+      "tools/sequence-diagram/src/icons.ts": {"gateway": 1}
     }
   },
   "refused": {
@@ -228,11 +239,9 @@
     }
   },
   "stored": {
-    "reason": "Values an installed release stored, sends or matches: columns, tables, keys, error codes, wire members, object keys, environment settings and the icon key that saved charts select with icon=gateway.",
+    "reason": "Values an installed release stored, sends or matches: columns, tables, keys, error codes, wire members, object keys and environment settings.",
     "files": {
-      "conn/apps/gpui/crates/conn-panel-files/assets/diagram.js": {"gateway": 9},
       "conn/apps/server/crates/conn-server/src/auth.rs": {"Gateway": 6, "ORBIT_GATEWAY_REGISTRATION_LABEL": 2},
-      "conn/docs/sequence-diagram.js": {"gateway": 2},
       "contracts/hub-inventory/callers.md": {"station": 1},
       "crates/agent-tools/src/agent_install/mod.rs": {"technician": 1},
       "crates/agent/src/executor/converge.rs": {"station": 1},
@@ -292,21 +301,16 @@
       "crates/proto/src/state.rs": {"station": 1, "station_observation": 1},
       "docs/concepts/fleet-releases.mdx": {"ORBIT_GATEWAY_RELEASE_URL": 1},
       "docs/concepts/websockets.mdx": {"gateway": 3},
-      "docs/flows-data/hub/hub-rename.js": {"gateway": 7},
+      "docs/flows-data/hub/hub-rename.js": {"gateway": 8},
       "docs/flows-data/hub/polar-release.js": {"commander-ios-arm64": 1},
       "docs/flows-data/hub/release-deploy.js": {"gateway": 3, "gateway-release": 1, "orbit-gateway": 1},
-      "docs/flows/hub/hub-rename.mmd": {"gateway": 7},
+      "docs/flows/hub/hub-rename.mmd": {"gateway": 8},
       "docs/flows/hub/polar-release.mmd": {"commander-ios-arm64": 1},
       "docs/flows/hub/release-deploy.mmd": {"gateway": 3, "gateway-release": 1, "orbit-gateway": 1},
-      "docs/flows/test_check.py": {"gateway": 2},
       "docs/guides/rename-the-hub-node.mdx": {"gateway": 6},
       "docs/guides/restore-a-hub.mdx": {"gateway": 1},
-      "docs/sequence-diagram.js": {"gateway": 2},
       "scripts/migrate-hub-host.py": {"ORBIT_GATEWAY_": 2, "gateway": 22, "gateway-release": 1, "gateway_releases": 1, "orbit-gateway": 9},
-      "scripts/test_migrate_hub_host.py": {"Gateway": 1, "ORBIT_GATEWAY_HOSTS": 1, "ORBIT_GATEWAY_RELEASE_KEEP": 1, "PREFIX-gateway": 11, "gateway": 35, "gateway-release-1": 1, "gateway_releases": 1, "nORBIT_GATEWAY_HOSTS": 1, "nORBIT_GATEWAY_RELEASE_KEEP": 1, "nORBIT_GATEWAY_URL": 1, "orbit-gateway": 11},
-      "tools/sequence-diagram/dist/diagram.js": {"gateway": 9},
-      "tools/sequence-diagram/src/flowchart-parser.ts": {"gateway": 7},
-      "tools/sequence-diagram/src/icons.ts": {"gateway": 2}
+      "scripts/test_migrate_hub_host.py": {"Gateway": 1, "ORBIT_GATEWAY_HOSTS": 1, "ORBIT_GATEWAY_RELEASE_KEEP": 1, "PREFIX-gateway": 11, "gateway": 35, "gateway-release-1": 1, "gateway_releases": 1, "nORBIT_GATEWAY_HOSTS": 1, "nORBIT_GATEWAY_RELEASE_KEEP": 1, "nORBIT_GATEWAY_URL": 1, "orbit-gateway": 11}
     }
   }
 }
