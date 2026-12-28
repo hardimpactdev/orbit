@@ -1088,7 +1088,8 @@ impl ConnMacApp {
     }
 
     /// `rightPanel.new` (`Cmd+T`): opens the `+` menu while the right panel shows and the
-    /// terminal does not have the keyboard.
+    /// terminal does not have the keyboard. From a Browser tab's page or address field it adds
+    /// another Browser tab instead, with its address field ready for typing.
     pub(super) fn open_right_panel_add_menu(
         &mut self,
         window: &mut Window,
@@ -1099,6 +1100,12 @@ impl ConnMacApp {
         let blocked = !self.right_panel_add_menu_open && self.shortcut_blocking_layer_open(cx);
         if !self.layout.right_panel_open || terminal_focused || blocked {
             cx.propagate();
+            return;
+        }
+        if self.right_panel.read(cx).browser_has_keyboard(window, cx) {
+            self.add_right_panel_tab(RightPanelTab::Browser, cx);
+            self.right_panel
+                .update(cx, |panel, cx| panel.focus_browser_address(window, cx));
             return;
         }
         if !self.right_panel_add_menu_open {

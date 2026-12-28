@@ -23,17 +23,20 @@ use conn_theme::Tokens;
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_web::host_runtime::{DevToolsEvent, HostRuntime, HostView as BrowserView, ViewRequest};
 use conn_web::{
-    ContextMenuEvent, CursorKind, Modifiers as WebModifiers, MouseButton as WebMouseButton,
-    NewTabRequest, Rect as WebRect, WebError, WebRuntimeState,
+    ContextMenuEvent, CursorKind, LoadReport, LoadSignal, Modifiers as WebModifiers,
+    MouseButton as WebMouseButton, NewTabRequest, Rect as WebRect, WebError, WebRuntimeState,
 };
 use conn_web_proto::{CloseReason, DialogRequest, PickerRequest};
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Escape, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp,
+};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt as _, Context, Entity, EventEmitter, FontWeight, IntoElement,
-    ParentElement, Render, Styled, Subscription, Transformation, Window, div, percentage, px,
+    Animation, AnimationExt as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
+    IntoElement, ParentElement, Render, Styled, Subscription, Transformation, Window, div,
+    percentage, px,
 };
 use gpui_kit::{
     CursorStyle, FocusHandle, KeyDownEvent, KeyUpEvent, Modifiers as GpuiModifiers, MouseButton,
@@ -41,6 +44,7 @@ use gpui_kit::{
     ScrollEvent, Task, TouchPhase, canvas,
 };
 
+use super::address_completion::{AddressCompletion, MAX_COMPLETIONS, render_completions};
 use super::annotator_surfaces::{self, SurfaceHitTester};
 use super::browser_context_menu::{MenuActions, OpenMenu, render_context_menu};
 use super::browser_inline_logins::{
@@ -145,7 +149,12 @@ enum BrowserOverlayEvent {
         raw: serde_json::Value,
     },
     ToolbarResponse(conn_web::ToolbarResponse),
-    LoadStart,
+    /// The main frame committed a new document, at this address.
+    LoadStart {
+        url: String,
+        report: LoadReport,
+    },
+    LoadFailed(LoadReport),
     PreviewResult {
         request_id: String,
         ok: bool,
@@ -156,6 +165,7 @@ enum BrowserOverlayEvent {
     LoadEnd {
         url: String,
         status: i32,
+        report: LoadReport,
     },
     ContextMenu(ContextMenuEvent),
     OpenTab(NewTabRequest),
@@ -241,6 +251,8 @@ pub struct BrowserPanel {
     #[cfg(any(test, feature = "test-support"))]
     annotations_revision: u64,
     url_input: Entity<InputState>,
+    /// What the built-in toolbar's address field offers for the typed text.
+    completion: AddressCompletion,
     url: String,
     /// The URL last written into the address field, so it follows navigation.
     shown_url: String,
@@ -397,8 +409,23 @@ impl BrowserPanel {
         subscriptions.push(cx.subscribe_in(
             &url_input,
             window,
-            |this, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let find = this.completer();
+                    if this.completion.edited(find, input, window, cx).is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::Blur => {
+                    if this.completion.dismiss(input, window, cx) {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(url) = this.completion.accept(None, input, window, cx) {
+                        this.navigate(url, cx);
+                        return;
+                    }
                     let raw = input.read(cx).value().to_string();
                     let normalized = normalize_url(&raw);
                     if address_text(&normalized) != raw {
@@ -407,8 +434,18 @@ impl BrowserPanel {
                     }
                     this.navigate(normalized, cx);
                 }
+                InputEvent::Focus => {}
             },
         ));
+        subscriptions.push(
+            cx.subscribe(&url_input, |this, _, event: &InputEditsEvent, _| {
+                this.completion.note_edits(event);
+            }),
+        );
+
+        subscriptions.push(cx.observe(&url_input, |this, input, cx| {
+            this.completion.note_selection(&input, cx);
+        }));
 
         let focus_handle = cx.focus_handle();
         subscriptions.push(cx.on_focus(&focus_handle, window, |this, _window, _cx| {
@@ -466,6 +503,7 @@ impl BrowserPanel {
             #[cfg(any(test, feature = "test-support"))]
             annotations_revision: 0,
             url_input,
+            completion: AddressCompletion::default(),
             shown_url: initial_url.clone(),
             url: initial_url,
             _subscriptions: subscriptions,
@@ -589,6 +627,77 @@ impl BrowserPanel {
                 visit.at_ms,
                 self.visits.environment_hostname(),
             );
+            if let Some(page) = &visit.page {
+                BrowserHistory::global().confirm_visit(
+                    key,
+                    &visit.url,
+                    page,
+                    visit.at_ms,
+                    self.visits.environment_hostname(),
+                );
+            }
+        }
+    }
+
+    /// Finds the addresses of this project that loaded before and start with the typed text,
+    /// newest first.
+    pub(crate) fn completer(&self) -> impl FnOnce(&str) -> Vec<String> + use<> {
+        let key = self.visits.project_key().map(str::to_owned);
+        move |typed| {
+            key.map_or_else(Vec::new, |key| {
+                BrowserHistory::global().completions(&key, typed, MAX_COMPLETIONS)
+            })
+        }
+    }
+
+    /// Takes a load report of the page. The page of the opened address may complete once it loaded,
+    /// in the project it was opened in: this tab can be another project's by then.
+    fn load_reported(&mut self, report: LoadReport) {
+        if let Some(visit) = self.visits.load_reported(report) {
+            BrowserHistory::global().confirm_visit(
+                &visit.project_key,
+                &visit.opened,
+                &visit.page,
+                visit.at_ms,
+                visit.environment_hostname.as_deref(),
+            );
+        }
+    }
+
+    /// Whether the page area (the page, or what stands in for it) or the built-in toolbar's
+    /// address field has the keyboard.
+    #[must_use]
+    pub fn has_keyboard(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+            || self.url_input.focus_handle(cx).is_focused(window)
+    }
+
+    /// Gives the built-in toolbar's address field the keyboard.
+    pub fn focus_address(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.url_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn step_completion(&mut self, down: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.completion.step(down, &self.url_input, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn dismiss_completion(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.completion.dismiss(&self.url_input, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn choose_completion(&mut self, index: usize, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let url = self
+            .completion
+            .accept(Some(index), &self.url_input, window, cx);
+        if let Some(url) = url {
+            self.navigate(url, cx);
         }
     }
 
@@ -606,14 +715,9 @@ impl BrowserPanel {
             (view.url(), view.title())
         };
         if let Some((opened, title)) = self.visits.title_for(&url, &title)
-            && let Some(key) = self.visits.project_key()
+            && let Some((key, hostname)) = self.visits.opened_in()
         {
-            BrowserHistory::global().set_title(
-                key,
-                &opened,
-                &title,
-                self.visits.environment_hostname(),
-            );
+            BrowserHistory::global().set_title(key, &opened, &title, hostname);
         }
     }
 
@@ -637,6 +741,55 @@ impl BrowserPanel {
     #[cfg(any(test, feature = "test-support"))]
     pub fn history_context_for_test(&self) -> Option<String> {
         self.visits.project_key().map(str::to_owned)
+    }
+
+    /// Stands in for Chromium loading `url` with `status`: its document starts and finishes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn load_for_test(&mut self, url: &str, status: i32) {
+        self.load_moved_for_test(url, url, status);
+    }
+
+    /// [`Self::load_for_test`] of a document committed at `committed` whose script changes its
+    /// address to `url` before it finishes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn load_moved_for_test(&mut self, committed: &str, url: &str, status: i32) {
+        let stamp = self.visits.load_stamp();
+        let started = stamp.report(LoadSignal::Started);
+        self.visits.document_started(committed, started);
+        self.load_reported(stamp.report(LoadSignal::Finished {
+            url: url.to_owned(),
+            status,
+        }));
+    }
+
+    /// What the address field offers for `typed` in the project of `key`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn completions_for_test(key: &str, typed: &str) -> Vec<String> {
+        BrowserHistory::global().completions(key, typed, MAX_COMPLETIONS)
+    }
+
+    /// Restarts the app's history: what its file does not keep is gone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn restart_history_for_test() {
+        BrowserHistory::global().restart_for_test();
+    }
+
+    /// The app's history as its file holds it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn history_file_for_test() -> String {
+        BrowserHistory::global().file_for_test()
+    }
+
+    /// How many addresses this tab was asked to open.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn asked_for_test(&self) -> u32 {
+        self.asked
+    }
+
+    /// The built-in toolbar's address field.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn address_input_for_test(&self) -> Entity<InputState> {
+        self.url_input.clone()
     }
 
     /// `(address, title)` of the pages the app's history holds under `key`, newest first.
@@ -2255,6 +2408,7 @@ impl BrowserPanel {
     }
 
     pub fn go_back(&mut self, cx: &mut Context<'_, Self>) {
+        self.visits.left();
         self.user_load = true;
         let first = self.page_use.touch();
         self.use_page(first, cx);
@@ -2265,6 +2419,7 @@ impl BrowserPanel {
     }
 
     pub fn go_forward(&mut self, cx: &mut Context<'_, Self>) {
+        self.visits.left();
         self.user_load = true;
         let first = self.page_use.touch();
         self.use_page(first, cx);
@@ -2275,6 +2430,8 @@ impl BrowserPanel {
     }
 
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
+        let url = self.current_url();
+        self.visits.retried(&url, now_ms());
         self.user_load = true;
         let first = self.page_use.touch();
         self.use_page(first, cx);
@@ -2450,6 +2607,7 @@ impl BrowserPanel {
         let applied_frame_rate = self.applied_frame_rate.clone();
         let host_handle = self.host_handle.clone();
         let passkey_token = self.passkey_token.clone();
+        let stamp = self.visits.load_stamp();
         let entity = cx.entity().downgrade();
 
         // Defer BrowserView creation until after GPUI finishes the current frame.
@@ -2556,9 +2714,23 @@ impl BrowserPanel {
                         let address = annotator.clone();
                         browser_view.on_address_change(move |url| address.address_changed(url));
                         let start = annotator.clone();
+                        let start_stamp = stamp.clone();
                         browser_view.on_load_start(move |url| {
                             start.load_started(url);
-                            let _ = start_tx.send(BrowserOverlayEvent::LoadStart);
+                            let report = start_stamp.report(LoadSignal::Started);
+                            let _ = start_tx.send(BrowserOverlayEvent::LoadStart {
+                                url: url.to_owned(),
+                                report,
+                            });
+                        });
+                        let error_tx = overlay_tx.clone();
+                        let error_stamp = stamp.clone();
+                        browser_view.on_load_error(move |error, main_frame| {
+                            let report = error_stamp.report(LoadSignal::Failed {
+                                error: error.clone(),
+                                main_frame,
+                            });
+                            let _ = error_tx.send(BrowserOverlayEvent::LoadFailed(report));
                         });
                         browser_view.on_toolbar_response(move |response| {
                             let _ =
@@ -2589,9 +2761,14 @@ impl BrowserPanel {
                         });
                         browser_view.on_load_end(move |url, status| {
                             annotator.address_changed(url);
+                            let report = stamp.report(LoadSignal::Finished {
+                                url: url.to_owned(),
+                                status,
+                            });
                             let _ = overlay_tx.send(BrowserOverlayEvent::LoadEnd {
                                 url: url.to_owned(),
                                 status,
+                                report,
                             });
                         });
 
@@ -2686,8 +2863,12 @@ impl BrowserPanel {
                                                 #[cfg(not(feature = "panel-web-toolbar"))]
                                                 let _ = response;
                                             }
-                                            BrowserOverlayEvent::LoadStart => {
+                                            BrowserOverlayEvent::LoadStart { url, report } => {
+                                                panel.visits.document_started(&url, report);
                                                 panel.on_load_start(cx);
+                                            }
+                                            BrowserOverlayEvent::LoadFailed(report) => {
+                                                panel.load_reported(report);
                                             }
                                             BrowserOverlayEvent::PreviewResult {
                                                 request_id,
@@ -2725,7 +2906,12 @@ impl BrowserPanel {
                                             BrowserOverlayEvent::OpenTab(request) => {
                                                 cx.emit(BrowserTabEvent::OpenTab(request));
                                             }
-                                            BrowserOverlayEvent::LoadEnd { url, status } => {
+                                            BrowserOverlayEvent::LoadEnd {
+                                                url,
+                                                status,
+                                                report,
+                                            } => {
+                                                panel.load_reported(report);
                                                 panel.page_settled(&url, status);
                                                 panel.on_load_end(cx);
                                             }
@@ -3586,6 +3772,7 @@ impl Render for BrowserPanel {
                 self.url_input.update(cx, |input, cx| {
                     input.set_value(address_text(&current_url), window, cx);
                 });
+                self.completion.reset(address_text(&current_url));
             }
             self.report_title(cx);
         }
@@ -3760,6 +3947,7 @@ impl Render for BrowserPanel {
                     &self.card_clip,
                     &self.tokens,
                     cx.listener(move |this, _, _, cx| {
+                        this.visits.retried(&retry_url, now_ms());
                         this.user_load = true;
                         #[cfg(any(test, feature = "test-support"))]
                         this.retries_for_test.push(retry_url.clone());
@@ -3852,6 +4040,13 @@ impl Render for BrowserPanel {
         }
 
         let vault_slot = self.render_vault_slot(cx);
+        let completions = render_completions(
+            &self.completion,
+            TOOLBAR_HEIGHT_PX,
+            &self.tokens,
+            Self::choose_completion,
+            cx,
+        );
 
         v_flex()
             .relative()
@@ -3878,6 +4073,16 @@ impl Render for BrowserPanel {
                         div()
                             .id("browser-url-bar")
                             .a11y_group("browser.url-bar", format!("Address bar: {}", self.url))
+                            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                                this.step_completion(false, window, cx);
+                            }))
+                            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                                this.step_completion(true, window, cx);
+                            }))
+                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                this.dismiss_completion(window, cx);
+                            }))
+                            .relative()
                             .flex()
                             .flex_row()
                             .flex_1()
@@ -3900,7 +4105,8 @@ impl Render for BrowserPanel {
                                         .text_size(px(UI_TEXT_PX)),
                                 ),
                             )
-                            .children(vault_slot),
+                            .children(vault_slot)
+                            .children(completions),
                     )
                     .child(self.render_actions_toolbar_group(cx)),
             )

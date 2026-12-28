@@ -21,7 +21,7 @@ use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 
 /// `recents.slice(0, 8)`.
-const RECENT_LIMIT: usize = 8;
+pub(super) const RECENT_LIMIT: usize = 8;
 /// `text-sm`: 14px / 20px.
 const TEXT_PX: f32 = 14.0;
 const TEXT_LINE_PX: f32 = 20.0;
@@ -537,6 +537,7 @@ mod tests {
             url: url.to_owned(),
             last_visited_at: NOW - ago_ms,
             title: title.map(str::to_owned),
+            ..HistoryEntry::default()
         }
     }
 

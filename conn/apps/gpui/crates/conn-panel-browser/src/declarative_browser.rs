@@ -16,7 +16,7 @@
 //! history/new-tab page, `preview_host`, and macOS Annotator hit-testing).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,19 +36,22 @@ use conn_ui::text::sanitize_single_line;
 use conn_ui::theme::MONO_FONT;
 use conn_web::{NewTabRequest, Rect as WebRect};
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Escape, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp,
+};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Context, Entity, EventEmitter, FontWeight,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Transformation,
-    Window, div, percentage, px,
+    Animation, AnimationExt as _, AnyElement, App, Context, Entity, EventEmitter, Focusable as _,
+    FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task,
+    Transformation, Window, div, percentage, px,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
+use super::address_completion::{AddressCompletion, render_completions};
 use super::browser::{BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation};
 use crate::preview_host::{BrowserHandle, Handles, PageFacts};
 use conn_annotations::AnnotationAction;
@@ -64,6 +67,10 @@ const ENV_BIN: &str = "CONN_DECLARATIVE_BROWSER_BIN";
 #[cfg(any(test, not(feature = "test-support")))]
 const BINARY_NAME: &str = "conn-browser-panel";
 const DEFAULT_OWNER_KEY: &str = "default";
+/// The toolbar's address field in the child's tree.
+const ADDRESS_INPUT_ID: &str = "url.input";
+/// The most typed texts remembered until the child's tree shows one of them.
+const MAX_SENT_DRAFTS: usize = 64;
 /// Hidden browser surfaces kept alive alongside the shown one, matching `RightPanel`'s cap.
 const MAX_PARKED_SURFACES: usize = 6;
 const DEFAULT_HIDDEN_BOUNDS: WebRect = WebRect {
@@ -312,10 +319,52 @@ pub(super) const fn icon_asset(icon: IconName) -> &'static str {
 
 struct ManagedInput {
     state: Entity<InputState>,
+    /// The surface whose value the field holds. Every tab has its own draft in the child.
+    surface_id: Option<String>,
     last_child_value: String,
+    /// Typed texts the child was told of since `last_child_value`, oldest first. A tree made
+    /// before it read the newest one shows an older one, which must not undo the typing.
+    sent_drafts: VecDeque<String>,
+    /// The page's new address, which the field shows from the next draw on. The child's tree
+    /// cannot tell it from typed text that happens to be the same.
+    page_address: Option<String>,
+    completion: AddressCompletion,
     submit_id: Rc<RefCell<Option<String>>>,
     syncing_from_child: Rc<Cell<bool>>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 3],
+}
+
+impl ManagedInput {
+    /// Whether `value` is typed text coming back from the child.
+    fn takes_echo(&mut self, value: &str, cx: &App) -> bool {
+        match self.sent_drafts.iter().position(|sent| sent == value) {
+            Some(index) => {
+                self.sent_drafts.drain(..=index);
+                true
+            }
+            None => self.completion.draft(&self.state, cx) == value,
+        }
+    }
+
+    /// Shows `value`, which nobody typed.
+    fn show(&mut self, value: &str, window: &mut Window, cx: &mut App) {
+        self.completion.reset(value.to_owned());
+        if self.state.read(cx).value().as_ref() != value {
+            self.syncing_from_child.set(true);
+            self.state.update(cx, |state, cx| {
+                state.set_value(value.to_owned(), window, cx);
+            });
+            self.syncing_from_child.set(false);
+        }
+    }
+
+    /// Remembers a value the child will hold for the tab, in order.
+    fn note_sent(&mut self, value: String) {
+        self.sent_drafts.push_back(value);
+        if self.sent_drafts.len() > MAX_SENT_DRAFTS {
+            self.sent_drafts.pop_front();
+        }
+    }
 }
 
 /// Live host-owned [`BrowserPanel`] surface surviving `conn-browser-panel` child restarts.
@@ -726,7 +775,6 @@ impl DeclarativeBrowserPanel {
             let mut nav_to_send = None;
             if let Some(entry) = this.surfaces.get_mut(&sid_obs) {
                 if entry.last_nav_state.as_ref() != Some(&nav_state) {
-                    entry.last_nav_state = Some(nav_state.clone());
                     nav_to_send = Some(nav_state);
                 }
                 if entry.last_chrome != chrome {
@@ -735,7 +783,7 @@ impl DeclarativeBrowserPanel {
                 }
             }
             if let Some(msg) = nav_to_send {
-                this.send_to_child(msg);
+                this.publish_nav_state(&sid_obs, msg, cx);
             }
             if should_notify {
                 cx.notify();
@@ -1613,23 +1661,45 @@ impl DeclarativeBrowserPanel {
         self.send_to_child(PanelInbound::UiEvent { id, kind });
     }
 
-    fn send_surface_state(&mut self, surface_id: &str, cx: &App) {
+    fn send_surface_state(&mut self, surface_id: &str, cx: &mut Context<'_, Self>) {
         let Some(entry) = self.surfaces.get_mut(surface_id) else {
             return;
         };
         let msg = entry.browser.read(cx).nav_state_for_declarative(surface_id);
-        entry.last_nav_state = Some(msg.clone());
-        self.send_to_child(msg);
+        self.publish_nav_state(surface_id, msg, cx);
     }
 
-    fn sync_surface_state_if_changed(&mut self, surface_id: &str, cx: &App) {
+    /// Tells the child what `surface_id`'s page shows now. A new address takes the place of what
+    /// the tab's field holds, as it does in the child.
+    fn publish_nav_state(
+        &mut self,
+        surface_id: &str,
+        msg: PanelInbound,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(entry) = self.surfaces.get_mut(surface_id) else {
+            return;
+        };
+        let before = entry.last_nav_state.replace(msg.clone());
+        let address = page_address(Some(&msg));
+        let moved = page_address(before.as_ref()) != address;
+        self.send_to_child(msg);
+        if moved
+            && let Some(field) = self.inputs.get_mut(ADDRESS_INPUT_ID)
+            && field.surface_id.as_deref() == Some(surface_id)
+        {
+            field.page_address = Some(address);
+            cx.notify();
+        }
+    }
+
+    fn sync_surface_state_if_changed(&mut self, surface_id: &str, cx: &mut Context<'_, Self>) {
         let Some(entry) = self.surfaces.get_mut(surface_id) else {
             return;
         };
         let msg = entry.browser.read(cx).nav_state_for_declarative(surface_id);
         if entry.last_nav_state.as_ref() != Some(&msg) {
-            entry.last_nav_state = Some(msg.clone());
-            self.send_to_child(msg);
+            self.publish_nav_state(surface_id, msg, cx);
         }
     }
 
@@ -1661,15 +1731,19 @@ impl DeclarativeBrowserPanel {
     ) -> Entity<InputState> {
         if let Some(entry) = self.inputs.get_mut(id) {
             *entry.submit_id.borrow_mut() = submit_id;
-            if entry.last_child_value != value {
+            let other_tab = entry.surface_id != self.active_surface_id;
+            if let Some(address) = entry.page_address.take_if(|_| !other_tab) {
+                // The trees of what was typed before it are still to come, and then its own.
+                entry.show(&address, window, cx);
+                entry.note_sent(address);
+            }
+            if other_tab || entry.last_child_value != value {
+                entry.surface_id.clone_from(&self.active_surface_id);
                 entry.last_child_value = value.to_owned();
-                if entry.state.read(cx).value().as_ref() != value {
-                    entry.syncing_from_child.set(true);
-                    let next_value = value.to_owned();
-                    entry.state.update(cx, |state, cx| {
-                        state.set_value(next_value, window, cx);
-                    });
-                    entry.syncing_from_child.set(false);
+                if other_tab || !entry.takes_echo(value, cx) {
+                    entry.page_address = None;
+                    entry.sent_drafts.clear();
+                    entry.show(value, window, cx);
                 }
             }
             return entry.state.clone();
@@ -1688,48 +1762,167 @@ impl DeclarativeBrowserPanel {
         let submit_slot = Rc::new(RefCell::new(submit_id));
         let syncing = Rc::new(Cell::new(false));
         let input_id = id.to_owned();
-        let submit_for_cb = submit_slot.clone();
+        let (edits_id, selection_id) = (id.to_owned(), id.to_owned());
         let syncing_for_cb = syncing.clone();
 
         let subscription = cx.subscribe_in(
             &state,
             window,
-            move |this, input, event: &InputEvent, _window, cx| {
+            move |this, _, event: &InputEvent, window, cx| {
                 if syncing_for_cb.get() {
                     return;
                 }
                 match event {
-                    InputEvent::Change => {
-                        let current = input.read(cx).value().to_string();
-                        this.send_ui_event(
-                            input_id.clone(),
-                            UiEventKind::Change { value: current },
-                        );
-                    }
+                    InputEvent::Change => this.input_edited(&input_id, window, cx),
                     InputEvent::PressEnter { .. } => {
-                        let current = input.read(cx).value().to_string();
-                        let target_id = submit_for_cb
-                            .borrow()
-                            .clone()
-                            .unwrap_or_else(|| input_id.clone());
-                        this.send_ui_event(target_id, UiEventKind::Submit { value: current });
+                        this.submit_input(&input_id, None, window, cx);
                     }
-                    _ => {}
+                    InputEvent::Blur => {
+                        this.dismiss_completion(&input_id, window, cx);
+                    }
+                    InputEvent::Focus => {}
                 }
             },
         );
+        let edits = cx.subscribe(&state, move |this, _, event: &InputEditsEvent, _| {
+            if let Some(entry) = this.inputs.get_mut(&edits_id) {
+                entry.completion.note_edits(event);
+            }
+        });
+        let selection = cx.observe(&state, move |this, state, cx| {
+            if let Some(entry) = this.inputs.get_mut(&selection_id) {
+                entry.completion.note_selection(&state, cx);
+            }
+        });
 
         self.inputs.insert(
             id.to_owned(),
             ManagedInput {
                 state: state.clone(),
+                surface_id: self.active_surface_id.clone(),
                 last_child_value: value.to_owned(),
+                sent_drafts: VecDeque::new(),
+                page_address: None,
+                completion: AddressCompletion::default(),
                 submit_id: submit_slot,
                 syncing_from_child: syncing,
-                _subscription: subscription,
+                _subscriptions: [subscription, edits, selection],
             },
         );
         state
+    }
+
+    /// The user edited field `id`. The child hears of the typed text only, never of a preview.
+    fn input_edited(&mut self, id: &str, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let page = (id == ADDRESS_INPUT_ID)
+            .then(|| self.active_browser())
+            .flatten();
+        let Some(entry) = self.inputs.get_mut(id) else {
+            return;
+        };
+        let state = entry.state.clone();
+        let completer = page.map(|page| page.read(cx).completer());
+        let find = |typed: &str| completer.map_or_else(Vec::new, |find| find(typed));
+        let Some(draft) = entry.completion.edited(find, &state, window, cx) else {
+            return;
+        };
+        entry.note_sent(draft.clone());
+        self.send_ui_event(id.to_owned(), UiEventKind::Change { value: draft });
+        cx.notify();
+    }
+
+    /// Submits field `id`: the match in row `choice`, else the highlighted one, else its text.
+    fn submit_input(
+        &mut self,
+        id: &str,
+        choice: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(entry) = self.inputs.get_mut(id) else {
+            return;
+        };
+        let state = entry.state.clone();
+        let value = entry
+            .completion
+            .accept(choice, &state, window, cx)
+            .unwrap_or_else(|| state.read(cx).value().to_string());
+        let target_id = entry.submit_id.borrow().clone();
+        self.send_ui_event(
+            target_id.unwrap_or_else(|| id.to_owned()),
+            UiEventKind::Submit { value },
+        );
+        cx.notify();
+    }
+
+    /// Takes field `id`'s list and preview away. `false` when it showed none.
+    fn dismiss_completion(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(entry) = self.inputs.get_mut(id) else {
+            return false;
+        };
+        let state = entry.state.clone();
+        let dismissed = entry.completion.dismiss(&state, window, cx);
+        if dismissed {
+            cx.notify();
+        }
+        dismissed
+    }
+
+    fn step_completion(&mut self, down: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(entry) = self.inputs.get_mut(ADDRESS_INPUT_ID) else {
+            return;
+        };
+        let state = entry.state.clone();
+        if entry.completion.step(down, &state, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn choose_completion(&mut self, index: usize, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.submit_input(ADDRESS_INPUT_ID, Some(index), window, cx);
+    }
+
+    fn address_state(&self) -> Option<&Entity<InputState>> {
+        self.inputs.get(ADDRESS_INPUT_ID).map(|entry| &entry.state)
+    }
+
+    /// Whether the shown page or the toolbar's address field has the keyboard.
+    #[must_use]
+    pub fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.active_browser()
+            .is_some_and(|page| page.read(cx).has_keyboard(window, cx))
+            || self
+                .address_state()
+                .is_some_and(|state| state.focus_handle(cx).is_focused(window))
+    }
+
+    /// Gives the toolbar's address field the keyboard. The tab selected before this call owns
+    /// what is typed next.
+    pub fn focus_address(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(state) = self.address_state() {
+            state.update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
+    /// The toolbar's address field.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn address_input_for_test(&self) -> Option<Entity<InputState>> {
+        self.address_state().cloned()
+    }
+
+    /// Whether the child has not caught up with the selected tab: its tree still shows another
+    /// surface, whose address field and page must not come back.
+    fn tree_is_behind(&self, tree: &UiNode) -> bool {
+        self.active_surface_id.as_deref().is_some_and(|active| {
+            surface_belongs_to_owner(active, &self.owner_key)
+                && find_browser_slot(tree).is_some_and(|shown| shown != active)
+        })
     }
 
     fn ensure_surface(
@@ -2076,6 +2269,15 @@ impl DeclarativeBrowserPanel {
         let field_bg = to_hsla(self.tokens.shell_field);
         let field_border = to_hsla(self.tokens.shell_divider_header);
         let trailing = trailing_slot.and_then(|kind| self.render_host_slot(kind, cx));
+        let completions = self.inputs.get(id).and_then(|entry| {
+            render_completions(
+                &entry.completion,
+                TOOLBAR_HEIGHT_PX,
+                &self.tokens,
+                Self::choose_completion,
+                cx,
+            )
+        });
 
         div()
             .id(SharedString::from(format!("decl-input-{id}")))
@@ -2087,6 +2289,21 @@ impl DeclarativeBrowserPanel {
                     placeholder.to_owned()
                 },
             )
+            .when(id == ADDRESS_INPUT_ID, |field| {
+                field
+                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                        this.step_completion(false, window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        this.step_completion(true, window, cx);
+                    }))
+                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                        if this.dismiss_completion(ADDRESS_INPUT_ID, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+            })
+            .relative()
             .flex()
             .flex_row()
             .flex_1()
@@ -2114,6 +2331,7 @@ impl DeclarativeBrowserPanel {
                 ),
             )
             .children(trailing)
+            .children(completions)
             .into_any_element()
     }
 
@@ -2213,7 +2431,7 @@ impl DeclarativeBrowserPanel {
                             ],
                         },
                         UiNode::TextInput {
-                            id: "url.input".to_owned(),
+                            id: ADDRESS_INPUT_ID.to_owned(),
                             value: url_draft,
                             placeholder: "Search or enter URL".to_owned(),
                             submit_id: Some("url.submit".to_owned()),
@@ -2264,7 +2482,8 @@ impl Render for DeclarativeBrowserPanel {
         {
             self.ensure_surface(&surface_id, window, cx);
         }
-        let body = if let Some(tree) = self.tree.clone() {
+        let current = self.tree.clone().filter(|tree| !self.tree_is_behind(tree));
+        let body = if let Some(tree) = current {
             // Ensure the active BrowserPanel surface exists before rendering the toolbar row so
             // the Vault slot can bind to it on the first frame.
             if let Some(surface_id) = find_browser_slot(&tree) {
@@ -2357,6 +2576,14 @@ fn find_browser_slot(node: &UiNode) -> Option<&str> {
         | UiNode::Row { children, .. }
         | UiNode::PillGroup { children } => children.iter().find_map(find_browser_slot),
         _ => None,
+    }
+}
+
+/// The address a field shows for a page in this state; none for a blank or unknown one.
+fn page_address(state: Option<&PanelInbound>) -> String {
+    match state {
+        Some(PanelInbound::BrowserState { url, .. }) if !is_blank_page(url) => url.clone(),
+        _ => String::new(),
     }
 }
 
@@ -2986,5 +3213,514 @@ mod tests {
             "https://conn.dev/docs",
             "direct host_handle must receive PageFacts on BrowserCmd::Navigate"
         );
+    }
+
+    /// The panel in a window of its own, with no child process.
+    fn open_panel(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<DeclarativeBrowserPanel>) {
+        let tokens = conn_theme::Tokens::derive(
+            &conn_theme::theme_by_id("dark-ocean").expect("a built-in theme"),
+        );
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        gpui_kit::size(px(800.0), px(600.0)),
+                    ))),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|cx| {
+                        DeclarativeBrowserPanel::new_with_binary(
+                            tokens.clone(),
+                            Default::default(),
+                            None,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("a window")
+        })
+    }
+
+    /// The tree the child sends for `surface` while it holds `draft` for that tab.
+    fn child_tree(panel: &DeclarativeBrowserPanel, surface: &str, draft: &str, cx: &App) -> UiNode {
+        let mut tree = panel.default_toolbar_tree(surface, cx);
+        let UiNode::Column { children, .. } = &mut tree else {
+            panic!("root column")
+        };
+        let UiNode::Row { children, .. } = &mut children[0] else {
+            panic!("toolbar row")
+        };
+        let UiNode::TextInput { value, .. } = &mut children[1] else {
+            panic!("address field")
+        };
+        *value = draft.to_owned();
+        tree
+    }
+
+    /// Each tab's draft is what was typed in it. A preview never reaches the child, a tree the
+    /// child sends never undoes typing, and another tab or a blur takes the preview away.
+    #[gpui_kit::test]
+    fn completion_keeps_tab_drafts(cx: &mut TestAppContext) {
+        const ONE: &str = "https://site.test/one";
+        const TWO: &str = "https://site.test/two";
+        let (first, second) = (1, 2);
+        let (window, panel) = open_panel(cx);
+        let select = |cx: &mut TestAppContext, tab: BrowserTabId| {
+            cx.update_window(window, |_, w, cx| {
+                panel.update(cx, |p, cx| {
+                    p.select_tab(tab, DEFAULT_OWNER_KEY, Some(&mut *w), cx);
+                });
+                w.render_frame(cx);
+            })
+            .expect("window");
+            cx.read(|cx| panel.read(cx).bound_surface_for_test(tab))
+                .expect("a bound tab")
+        };
+        let answer = |cx: &mut TestAppContext, surface: &str, draft: &str| {
+            cx.update_window(window, |_, w, cx| {
+                panel.update(cx, |p, cx| {
+                    let tree = child_tree(p, surface, draft, cx);
+                    p.handle_child_outbound(PanelOutbound::Render { tree }, cx);
+                });
+                w.render_frame(cx);
+            })
+            .expect("window");
+        };
+        let keys = |cx: &mut TestAppContext, text: &str| {
+            cx.update_window(window, |_, w, cx| {
+                w.input(text, cx);
+                w.render_frame(cx);
+            })
+            .expect("window");
+        };
+        let press = |cx: &mut TestAppContext, key: &str| {
+            cx.update_window(window, |_, w, cx| {
+                w.press(key, cx);
+                w.render_frame(cx);
+            })
+            .expect("window");
+        };
+        // The field's text, what of it is selected, and whether the list shows.
+        let field = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, w, cx| {
+                let input = panel.read(cx).address_input_for_test().expect("a field");
+                let input = input.read(cx);
+                (
+                    input.value().to_string(),
+                    input.selected_value().to_string(),
+                    w.try_find("browser-completions").is_some(),
+                )
+            })
+            .expect("window")
+        };
+        let shows = |text: &str, rest: &str, open: bool| (text.to_owned(), rest.to_owned(), open);
+
+        cx.update(|cx| {
+            panel.update(cx, |p, cx| {
+                p.set_history_context(Some("drafts".into()), None, cx);
+                p.set_visible(true, cx);
+            });
+        });
+        let one = select(cx, first);
+        let page = cx
+            .read(|cx| panel.read(cx).tab_browser(first).cloned())
+            .expect("the tab's page");
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                for url in [ONE, TWO] {
+                    page.navigate(url, cx);
+                    page.load_for_test(url, 200);
+                }
+                page.navigate("about:blank", cx);
+            });
+        });
+        answer(cx, &one, "");
+        // Only an active window reports focus changes.
+        cx.update_window(window, |_, w, _| w.activate_window())
+            .expect("window");
+        cx.run_until_parked();
+        let (tx, mut told) = mpsc::unbounded_channel();
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |p, cx| {
+                p.set_inbound_observer_for_test(tx);
+                p.focus_address(w, cx);
+            });
+        })
+        .expect("window");
+
+        keys(cx, "S");
+        assert_eq!(field(cx), shows("Site.test/two", "ite.test/two", true));
+        keys(cx, "i");
+        assert_eq!(field(cx), shows("Site.test/two", "te.test/two", true));
+        // The child's trees: made before it read the last key, then after it.
+        for draft in ["", "S", "Si"] {
+            answer(cx, &one, draft);
+            assert_eq!(field(cx), shows("Site.test/two", "te.test/two", true));
+        }
+        press(cx, "backspace");
+        assert_eq!(field(cx), shows("Si", "", true), "a deletion stays one");
+        press(cx, "backspace");
+        assert_eq!(field(cx), shows("S", "", true));
+        keys(cx, "x");
+        assert_eq!(field(cx), shows("Sx", "", false), "nothing starts with it");
+        press(cx, "backspace");
+        keys(cx, "i");
+        assert_eq!(field(cx), shows("Site.test/two", "te.test/two", true));
+
+        // Another tab, at once and before the child answers, with its own empty draft.
+        let two = select(cx, second);
+        assert_ne!(one, two);
+        assert_eq!(field(cx), shows("", "", false));
+        keys(cx, "q");
+        for (surface, draft) in [(&one, "Si"), (&two, ""), (&two, "q")] {
+            answer(cx, surface, draft);
+            assert_eq!(field(cx), shows("q", "", false), "{surface} {draft}");
+        }
+
+        // Back in the first tab: what was typed there, and nothing offered for it.
+        assert_eq!(select(cx, first), one);
+        answer(cx, &one, "Si");
+        assert_eq!(field(cx), shows("Si", "", false));
+        keys(cx, "t");
+        assert_eq!(field(cx), shows("Site.test/two", "e.test/two", true));
+        press(cx, "down");
+        assert_eq!(field(cx), shows("Site.test/one", "e.test/one", true));
+        cx.update_window(window, |_, w, cx| w.blur(cx))
+            .expect("window");
+        cx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .expect("window");
+        cx.run_until_parked();
+        assert_eq!(
+            field(cx),
+            shows("Sit", "", false),
+            "a blur drops the preview"
+        );
+
+        // The page's own address replaces what the field shows.
+        answer(cx, &one, ONE);
+        assert_eq!(field(cx), shows(ONE, "", false));
+
+        let mut drafts = Vec::new();
+        while let Ok(message) = told.try_recv() {
+            if let PanelInbound::UiEvent { id, kind } = message {
+                match kind {
+                    UiEventKind::Change { value } => drafts.push(value),
+                    UiEventKind::Submit { .. } => panic!("typing submitted {id}"),
+                    UiEventKind::Click => assert!(id.starts_with("tab.select:"), "{id}"),
+                }
+            }
+        }
+        assert_eq!(
+            drafts,
+            ["S", "Si", "Si", "S", "Sx", "S", "Si", "q", "Sit"],
+            "the child hears of typed text only"
+        );
+    }
+
+    /// The panel with one tab, whose project loaded `ONE` and `TWO`, its address field focused and
+    /// everything the child is told observed.
+    struct OneTab {
+        window: gpui_kit::AnyWindowHandle,
+        panel: Entity<DeclarativeBrowserPanel>,
+        surface: String,
+        told: mpsc::UnboundedReceiver<PanelInbound>,
+    }
+
+    const ONE: &str = "https://docs.test/Guide";
+    const TWO: &str = "https://docs.test/Other";
+
+    impl OneTab {
+        fn open(cx: &mut TestAppContext, project: &str) -> Self {
+            let (window, panel) = open_panel(cx);
+            let surface = cx
+                .update_window(window, |_, w, cx| {
+                    w.activate_window();
+                    let surface = panel.update(cx, |p, cx| {
+                        p.set_history_context(Some(project.to_owned()), None, cx);
+                        p.set_visible(true, cx);
+                        p.select_tab(1, DEFAULT_OWNER_KEY, Some(&mut *w), cx);
+                        let page = p.tab_browser(1).cloned().expect("the tab's page");
+                        page.update(cx, |page, cx| {
+                            for url in [TWO, ONE] {
+                                page.navigate(url, cx);
+                                page.load_for_test(url, 200);
+                            }
+                            page.navigate("about:blank", cx);
+                        });
+                        p.bound_surface_for_test(1).expect("a bound tab")
+                    });
+                    w.render_frame(cx);
+                    surface
+                })
+                .expect("window");
+            let (tx, told) = mpsc::unbounded_channel();
+            let tab = Self {
+                window,
+                panel,
+                surface,
+                told,
+            };
+            tab.answer(cx, "");
+            tab.with(cx, |p, w, cx| {
+                p.set_inbound_observer_for_test(tx);
+                p.focus_address(w, cx);
+            });
+            tab
+        }
+
+        fn with<R>(
+            &self,
+            cx: &mut TestAppContext,
+            f: impl FnOnce(
+                &mut DeclarativeBrowserPanel,
+                &mut Window,
+                &mut Context<'_, DeclarativeBrowserPanel>,
+            ) -> R,
+        ) -> R {
+            let result = cx
+                .update_window(self.window, |_, w, cx| {
+                    self.panel.update(cx, |p, cx| f(p, w, cx))
+                })
+                .expect("window");
+            cx.run_until_parked();
+            cx.update_window(self.window, |_, w, cx| w.render_frame(cx))
+                .expect("window");
+            result
+        }
+
+        /// The child's tree while it holds `draft` for the tab.
+        fn answer(&self, cx: &mut TestAppContext, draft: &str) {
+            self.with(cx, |p, _, cx| {
+                let tree = child_tree(p, &self.surface, draft, cx);
+                p.handle_child_outbound(PanelOutbound::Render { tree }, cx);
+            });
+        }
+
+        fn input(&self, cx: &mut TestAppContext) -> Entity<InputState> {
+            cx.read(|cx| self.panel.read(cx).address_input_for_test())
+                .expect("a field")
+        }
+
+        fn select(&self, cx: &mut TestAppContext, range: std::ops::Range<usize>) {
+            let input = self.input(cx);
+            self.with(cx, |_, _, cx| {
+                input.update(cx, |input, cx| input.set_selected_range(range, cx));
+            });
+        }
+
+        /// Replaces the whole field in one edit, as a paste does.
+        fn paste(&self, cx: &mut TestAppContext, text: &str) {
+            let input = self.input(cx);
+            self.with(cx, |_, w, cx| {
+                input.update(cx, |input, cx| {
+                    input.select_all(w, cx);
+                    input.replace(text.to_owned(), w, cx);
+                });
+            });
+        }
+
+        fn keys(&self, cx: &mut TestAppContext, text: &str) {
+            cx.update_window(self.window, |_, w, cx| w.input(text, cx))
+                .expect("window");
+            self.with(cx, |_, _, _| ());
+        }
+
+        fn press(&self, cx: &mut TestAppContext, key: &str) {
+            cx.update_window(self.window, |_, w, cx| w.press(key, cx))
+                .expect("window");
+            self.with(cx, |_, _, _| ());
+        }
+
+        /// The field's text and what of it is selected.
+        fn field(&self, cx: &mut TestAppContext) -> (String, String) {
+            let input = self.input(cx);
+            cx.read(|cx| {
+                let input = input.read(cx);
+                (
+                    input.value().to_string(),
+                    input.selected_value().to_string(),
+                )
+            })
+        }
+
+        /// The drafts the child was told of since the last call.
+        fn drafts(&mut self) -> Vec<String> {
+            let mut drafts = Vec::new();
+            while let Ok(message) = self.told.try_recv() {
+                if let PanelInbound::UiEvent {
+                    kind: UiEventKind::Change { value },
+                    ..
+                } = message
+                {
+                    drafts.push(value);
+                }
+            }
+            drafts
+        }
+    }
+
+    fn typed(text: &str) -> (String, String) {
+        (text.to_owned(), String::new())
+    }
+
+    /// An edit of the typed text in front of a preview keeps the preview out of the draft, whether
+    /// it is typed, deleted or composed. The selected rest is still replaced by what is typed.
+    #[gpui_kit::test]
+    fn an_edit_before_the_preview_leaves_it_out_of_the_draft(cx: &mut TestAppContext) {
+        let mut tab = OneTab::open(cx, "edit-in-prefix");
+        let previewed = |text: &str, rest: &str| (text.to_owned(), rest.to_owned());
+        let start = |tab: &OneTab, cx: &mut TestAppContext| {
+            tab.paste(cx, "docs");
+            assert_eq!(tab.field(cx), previewed("docs.test/Guide", ".test/Guide"));
+        };
+
+        start(&tab, cx);
+        tab.select(cx, 2..2);
+        tab.keys(cx, "x");
+        assert_eq!(tab.field(cx), typed("doxcs"), "inserted");
+        for key in ["escape", "end"] {
+            tab.press(cx, key);
+            assert_eq!(tab.field(cx), typed("doxcs"), "{key}");
+        }
+        assert_eq!(tab.drafts(), ["docs", "doxcs"]);
+
+        start(&tab, cx);
+        tab.select(cx, 2..2);
+        tab.press(cx, "backspace");
+        assert_eq!(tab.field(cx), typed("dcs"), "deleted");
+        // A selection over the end of the typed text, and one that starts at it.
+        start(&tab, cx);
+        tab.select(cx, 3..7);
+        tab.keys(cx, "x");
+        assert_eq!(tab.field(cx), typed("docx"), "replaced across the end");
+        start(&tab, cx);
+        tab.select(cx, 4..4);
+        tab.keys(cx, "x");
+        assert_eq!(tab.field(cx), typed("docsx"), "typed after the draft");
+        assert_eq!(
+            tab.drafts(),
+            ["docs", "dcs", "docs", "docx", "docs", "docsx"]
+        );
+
+        // The deletion still matches, so the list is open: a blur keeps only the typed text.
+        start(&tab, cx);
+        tab.select(cx, 1..4);
+        tab.press(cx, "backspace");
+        assert_eq!(tab.field(cx), typed("d"));
+        tab.press(cx, "down");
+        assert_eq!(
+            tab.field(cx),
+            previewed("docs.test/Guide", "ocs.test/Guide")
+        );
+        tab.with(cx, |_, w, cx| w.blur(cx));
+        assert_eq!(tab.field(cx), typed("d"));
+        tab.with(cx, |p, w, cx| p.focus_address(w, cx));
+
+        // Composed text is reported once it is committed, as one edit of the whole field.
+        for (at, composed, draft) in [(2..2, "é", "doécs"), (4..15, "ü", "docsü")] {
+            start(&tab, cx);
+            tab.select(cx, at.clone());
+            let input = tab.input(cx);
+            cx.update_window(tab.window, |_, w, cx| {
+                let handler = gpui_kit::ElementInputHandler::new(Bounds::default(), input.clone());
+                let mut keyboard = gpui_kit::test::TestInput::new(handler, w);
+                keyboard.compose_text(None, "´", None, cx);
+                keyboard.compose_text(None, composed, None, cx);
+            })
+            .expect("window");
+            let live = cx.read(|cx| {
+                let entry = &tab.panel.read(cx).inputs[ADDRESS_INPUT_ID];
+                entry.completion.draft(&entry.state, cx)
+            });
+            assert_eq!(live, draft, "while it is composed");
+            cx.update_window(tab.window, |_, w, cx| {
+                let handler = gpui_kit::ElementInputHandler::new(Bounds::default(), input);
+                gpui_kit::test::TestInput::new(handler, w).commit_text(composed, cx);
+            })
+            .expect("window");
+            tab.with(cx, |_, _, _| ());
+            assert_eq!(tab.field(cx), typed(draft));
+        }
+        let drafts = tab.drafts();
+        assert_eq!(drafts[drafts.len() - 1], "docsü");
+        assert!(
+            drafts.iter().all(|draft| !draft.contains('/')),
+            "{drafts:?}"
+        );
+
+        // Another tab and back: the child holds what was typed.
+        start(&tab, cx);
+        tab.select(cx, 2..2);
+        tab.keys(cx, "x");
+        tab.with(cx, |p, w, cx| {
+            p.select_tab(2, DEFAULT_OWNER_KEY, Some(w), cx)
+        });
+        tab.with(cx, |p, w, cx| {
+            p.select_tab(1, DEFAULT_OWNER_KEY, Some(w), cx)
+        });
+        let kept = tab.drafts().pop().expect("a draft");
+        tab.answer(cx, &kept);
+        assert_eq!(tab.field(cx), typed("doxcs"));
+    }
+
+    /// A page the tab goes to shows its address, also when the same text was typed before and
+    /// edited since. A tree that only repeats earlier typing changes nothing.
+    #[gpui_kit::test]
+    fn a_page_change_replaces_an_abandoned_draft_it_equals(cx: &mut TestAppContext) {
+        const EDITED: &str = "https://docs.test/Guide/abandoned";
+        for from_recents in [true, false] {
+            let mut tab = OneTab::open(cx, &format!("abandoned-{from_recents}"));
+            // The child sends no tree for typing, so none of this is answered yet.
+            tab.paste(cx, ONE);
+            tab.paste(cx, EDITED);
+            tab.press(cx, "escape");
+            assert_eq!(tab.field(cx), typed(EDITED));
+            assert_eq!(tab.drafts(), [ONE, EDITED]);
+
+            if from_recents {
+                cx.update_window(tab.window, |_, w, cx| {
+                    w.click(format!("browser-recent-open:{ONE}"), cx);
+                })
+                .expect("window");
+                tab.with(cx, |_, _, _| ());
+            } else {
+                tab.with(cx, |p, w, cx| {
+                    p.navigate_tab(1, DEFAULT_OWNER_KEY, ONE.to_owned(), Some(w), cx);
+                });
+            }
+            assert_eq!(tab.field(cx), typed(ONE), "from recents {from_recents}");
+            // The trees made before the child knew of the page, then those after it.
+            for draft in ["", ONE, EDITED, ONE, ONE] {
+                tab.answer(cx, draft);
+                assert_eq!(tab.field(cx), typed(ONE), "{draft}");
+            }
+
+            // Newer typing outlives a late tree of the older.
+            tab.with(cx, |p, w, cx| p.focus_address(w, cx));
+            for text in ["zeta", "zeta/1", "zeta/12"] {
+                tab.paste(cx, text);
+            }
+            for draft in [ONE, "zeta", "zeta/1", "zeta/12"] {
+                tab.answer(cx, draft);
+                assert_eq!(tab.field(cx), typed("zeta/12"), "{draft}");
+            }
+            // A preview goes too when the page moves on.
+            tab.paste(cx, "docs");
+            assert_ne!(tab.field(cx).1, "");
+            tab.with(cx, |p, w, cx| {
+                p.navigate_tab(1, DEFAULT_OWNER_KEY, TWO.to_owned(), Some(w), cx);
+            });
+            assert_eq!(tab.field(cx), typed(TWO));
+        }
     }
 }

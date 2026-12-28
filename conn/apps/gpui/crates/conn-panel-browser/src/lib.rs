@@ -4,6 +4,7 @@
 
 pub mod addons;
 mod address;
+mod address_completion;
 pub mod agent_calls;
 pub mod annotator_surfaces;
 pub mod browser;
