@@ -442,9 +442,6 @@ pub fn serve(
                     .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
                 crate::api::github::spawn_webhook_catchup((*state).clone());
                 laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
-                laravel::task::spawn(crate::hub_release::settle_receipts_at_start(
-                    (*state).clone(),
-                ));
                 operations::resume(&state).await?;
                 if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
                     tracing::warn!(%error, "could not check the Macs' settings at startup");
@@ -594,7 +591,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         rebind_bridge: Some(|state, node| Box::pin(operations::rebind_bridge(state, node))),
         converge_runtimes: Some(operations::converge::converge_runtimes),
-        dns_pin: Some(|state, node| Box::pin(operations::converge::dns_pin_params(state, node))),
+        server_pin: Some(|state, server, node| {
+            Box::pin(operations::converge::server_pin(state, server, node))
+        }),
         check_scheduled_operation: Some(|kind, project| {
             Box::pin(async move {
                 match kind {

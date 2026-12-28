@@ -14,9 +14,9 @@ curl -s -X DELETE $HUB/api/v1/nodes/beast/firewall-rules/12
 ## Behavior
 
 - **One rule of this node.** Any other id, a rule of another node included, answers `404 firewall_rule.not_found` and sends nothing.
-- **Starts `firewall.remove`.** The rule becomes `removing` and the reply is the Operation. When the node no longer has the rule, the record is deleted and `result.outcome` is `removed`, or `rule_absent` when the table had already lost it. A table left with no rule is deleted from the node.
-- **A failure keeps the record.** When the node cannot remove the rule, it becomes `failed` with its `error_code` (the codes of [`firewall-rule:create`](/api/firewall-rule/create#error-codes)); destroy it again after fixing the cause.
-- **One change per node.** While another `firewall.*` Operation runs on the node, the request answers `409 operation.target_busy` and the rule stays as it was.
+- **Starts `firewall.remove`.** The rule becomes `removing` and the reply is the Operation. When the node no longer has the rule, the record is deleted and `result.outcome` is `removed`, or `rule_absent` when the node never held the rule, for example because it refused to add it. A table left with no rule is deleted from the node.
+- **A failure keeps the rule.** When the node cannot remove the rule, it stays on the node and in every later snapshot, and becomes `failed` with its `error_code` (the codes of [`firewall-rule:create`](/api/firewall-rule/create#error-codes)); destroy it again after fixing the cause.
+- **One change per node.** While another `firewall.*` Operation runs on the node, the request answers `409 operation.target_busy` and the rule stays as it was. An agent that takes no firewall snapshots answers `409 firewall_rule.snapshot_unsupported`; update it first.
 - **Mind the order.** Destroying a deny opens what it blocked; destroying an allow closes what it let through above a deny. To lift a restriction, destroy the deny before the allows.
 - **Only recorded rules.** A line someone added to the node's table by hand has no id; [`firewall-rule:list`](/api/firewall-rule/list) shows it under `live.unmatched`, and the next change to the node's rules replaces the whole table without it.
 
@@ -37,5 +37,6 @@ curl -s -X DELETE $HUB/api/v1/nodes/beast/firewall-rules/12
 | `404` | `not_found` | No node has this name. |
 | `404` | `firewall_rule.not_found` | The node has no rule with this id. |
 | `409` | `operation.target_busy` | Another firewall Operation runs on the node. |
+| `409` | `firewall_rule.snapshot_unsupported` | The node's agent takes no firewall snapshots. Update the agent, then remove the rule. |
 | `422` | `firewall_rule.platform_unsupported` | The node does not run Linux. |
 | `500` | `internal` | Internal database error. |

@@ -30,8 +30,8 @@ use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, Status, idempotency as idb};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-const UNSIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-release-unsigned-conn-server";
-const SIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-release-signed-conn-server-ok";
+const UNSIGNED_ZIP: &[u8] = b"PK\x03\x04hub-release-unsigned-conn-server";
+const SIGNED_ZIP: &[u8] = b"PK\x03\x04hub-release-signed-conn-server-ok";
 const NICK_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 6);
 const NICK_WG_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const TEST_NOW: i64 = 1_797_353_200;
@@ -267,7 +267,7 @@ fn proof_request_builder(
     HttpRequest::builder()
         .method(Method::POST)
         .uri(CONN_SERVER_PROOF_ROUTE)
-        .header(header::HOST, "gateway.orbit")
+        .header(header::HOST, "hub.orbit")
         .header(header::CONTENT_TYPE, "application/zip")
         .header(PROOF_TIMESTAMP_HEADER, timestamp_unix.to_string())
         .header(PROOF_SIGNATURE_HEADER, sig)
@@ -468,7 +468,7 @@ async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middlewa
         let mut builder = HttpRequest::builder()
             .method(Method::POST)
             .uri(EXACT_PROD_PATH)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header("x-forwarded-for", NICK_IP.to_string())
             .header("x-forwarded-proto", "https");
         if let Some(ct) = ct {
@@ -496,10 +496,10 @@ async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middlewa
     let origin_req = HttpRequest::builder()
         .method(Method::POST)
         .uri(EXACT_PROD_PATH)
-        .header(header::HOST, "gateway.orbit")
+        .header(header::HOST, "hub.orbit")
         .header("x-forwarded-for", NICK_IP.to_string())
         .header("x-forwarded-proto", "https")
-        .header(header::ORIGIN, "https://gateway.orbit")
+        .header(header::ORIGIN, "https://hub.orbit")
         .body(Body::empty())
         .expect("origin probe");
     let (status, body) =
@@ -517,7 +517,7 @@ async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middlewa
     let old_path_req = HttpRequest::builder()
         .method(Method::POST)
         .uri(OLD_RETIRED_PATH)
-        .header(header::HOST, "gateway.orbit")
+        .header(header::HOST, "hub.orbit")
         .header("x-forwarded-for", NICK_IP.to_string())
         .header("x-forwarded-proto", "https")
         .header(header::CONTENT_TYPE, "application/zip")
@@ -536,7 +536,7 @@ async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middlewa
     let stale_route_sig_req = HttpRequest::builder()
         .method(Method::POST)
         .uri(EXACT_PROD_PATH)
-        .header(header::HOST, "gateway.orbit")
+        .header(header::HOST, "hub.orbit")
         .header("x-forwarded-for", NICK_IP.to_string())
         .header("x-forwarded-proto", "https")
         .header(header::CONTENT_TYPE, "application/zip")
@@ -558,7 +558,7 @@ async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middlewa
     let ok_req = HttpRequest::builder()
         .method(Method::POST)
         .uri(EXACT_PROD_PATH)
-        .header(header::HOST, "gateway.orbit")
+        .header(header::HOST, "hub.orbit")
         .header("x-forwarded-for", NICK_IP.to_string())
         .header("x-forwarded-proto", "https")
         .header(header::CONTENT_TYPE, "application/zip")
@@ -608,7 +608,7 @@ async fn proof_route_signs_over_https_trusted_proxy_and_enforces_durable_one_sho
         after_body_now_unix: None,
     });
 
-    // 1. Happy path via trusted local HTTPS proxy (`https://gateway.orbit`).
+    // 1. Happy path via trusted local HTTPS proxy (`https://hub.orbit`).
     let req = proof_request_builder(&spec, now, &test_signing_key())
         .header("x-forwarded-for", NICK_IP.to_string())
         .header("x-forwarded-proto", "https")
@@ -799,20 +799,15 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
 
-    // Another active `gateway` role node is refused.
+    // Another active `hub` role node is refused.
     let gw2_ip = Ipv4Addr::new(10, 44, 0, 8);
-    db::insert_node(
-        "hub-2",
-        &gw2_ip.to_string(),
-        &["gateway".into()],
-        Utc::now(),
-    )
-    .await
-    .expect("insert hub-2");
+    db::insert_node("hub-2", &gw2_ip.to_string(), &["hub".into()], Utc::now())
+        .await
+        .expect("insert hub-2");
     db::access::set_address("hub-2", Some(&gw2_ip.to_string()))
         .await
         .expect("set gw2 ip");
-    db::set_role("hub-2", "gateway", "active", Utc::now())
+    db::set_role("hub-2", "hub", "active", Utc::now())
         .await
         .expect("activate gw2");
     let gw2_req = proof_request_builder(&spec, now, &test_signing_key())
@@ -940,7 +935,7 @@ async fn proof_route_denies_all_browsers_and_untrusted_hosts(app: Application) {
         });
 
     let cases: &[(&str, &str)] = &[
-        ("origin", "https://gateway.orbit"),
+        ("origin", "https://hub.orbit"),
         ("origin", "https://attacker.example"),
         ("sec-fetch-site", "same-origin"),
         ("sec-fetch-site", "none"),
@@ -1042,7 +1037,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
         HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, "application/zip")
             .header(PROOF_TIMESTAMP_HEADER, now.to_string())
             .body(Body::from(UNSIGNED_ZIP.to_vec()))
@@ -1051,7 +1046,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
         HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, "application/zip")
             .header(PROOF_SIGNATURE_HEADER, &valid_sig)
             .body(Body::from(UNSIGNED_ZIP.to_vec()))
@@ -1060,7 +1055,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
         HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, "application/zip")
             .header(PROOF_TIMESTAMP_HEADER, now.to_string())
             .header(PROOF_TIMESTAMP_HEADER, now.to_string())
@@ -1071,7 +1066,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
         HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, "application/zip")
             .header(PROOF_TIMESTAMP_HEADER, now.to_string())
             .header(PROOF_SIGNATURE_HEADER, &valid_sig)
@@ -1090,7 +1085,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
         HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, "application/zip")
             .header(PROOF_TIMESTAMP_HEADER, format!("0{now}"))
             .header(PROOF_SIGNATURE_HEADER, &valid_sig)
@@ -1104,7 +1099,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
         HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, "application/zip")
             .header(PROOF_TIMESTAMP_HEADER, now.to_string())
             .header(
@@ -1117,7 +1112,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
         HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, "application/zip")
             .header(PROOF_TIMESTAMP_HEADER, now.to_string())
             .header(PROOF_SIGNATURE_HEADER, "not-a-valid-signature")
@@ -1286,7 +1281,7 @@ async fn proof_route_rejects_malformed_requests_wrong_length_and_wrong_digest_be
         let req = HttpRequest::builder()
             .method(method)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .body(Body::empty())
             .unwrap();
         let (status, body) =
@@ -1303,7 +1298,7 @@ async fn proof_route_rejects_malformed_requests_wrong_length_and_wrong_digest_be
         let req = HttpRequest::builder()
             .method(Method::POST)
             .uri(uri)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, "application/zip")
             .header(PROOF_TIMESTAMP_HEADER, now.to_string())
             .header(
@@ -1349,7 +1344,7 @@ async fn proof_route_rejects_malformed_requests_wrong_length_and_wrong_digest_be
         let mut builder = HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(PROOF_TIMESTAMP_HEADER, now.to_string())
             .header(
                 PROOF_SIGNATURE_HEADER,
@@ -1391,7 +1386,7 @@ async fn proof_route_rejects_malformed_requests_wrong_length_and_wrong_digest_be
         let req = HttpRequest::builder()
             .method(Method::POST)
             .uri(CONN_SERVER_PROOF_ROUTE)
-            .header(header::HOST, "gateway.orbit")
+            .header(header::HOST, "hub.orbit")
             .header(header::CONTENT_TYPE, ct)
             .body(Body::from_stream(huge_stream))
             .unwrap();
@@ -1419,7 +1414,7 @@ async fn proof_route_rejects_malformed_requests_wrong_length_and_wrong_digest_be
     let over_req = HttpRequest::builder()
         .method(Method::POST)
         .uri(CONN_SERVER_PROOF_ROUTE)
-        .header(header::HOST, "gateway.orbit")
+        .header(header::HOST, "hub.orbit")
         .header(header::CONTENT_TYPE, "application/zip")
         .header(header::CONTENT_LENGTH, over_pinned.to_string())
         .body(Body::from_stream(over_stream))

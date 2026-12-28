@@ -999,7 +999,7 @@ async fn encrypted_config_probe_and_app_key_rotation() {
 
     // Verify APP_KEY rotation re-encrypts both release_artifact_storage columns.
     let db_dir = tempfile::tempdir().expect("temp db dir");
-    let db_path = db_dir.path().join("gateway.db");
+    let db_path = db_dir.path().join("hub.db");
     let app1 = test_app_file(&db_path, &key1, None);
     app1.scope(async || {
         config::allow_loopback_for_test(async {

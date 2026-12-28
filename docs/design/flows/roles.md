@@ -1,6 +1,6 @@
 # Role convergence (role add, converge, remove)
 
-`node:role:add NODE ROLE`, `node:role:add NODE ROLE --converge` and `node:role:remove NODE ROLE` for Omega's roles: `gateway`,
+`node:role:add NODE ROLE`, `node:role:add NODE ROLE --converge` and `node:role:remove NODE ROLE` for Omega's roles: `hub`,
 `app-dev`, `app-prod`, `database`, `websocket`. The add and the converge apply the same phases; the converge repairs drift on
 a role the node already has. Beast joins in slice 2 as a real app-dev node.
 
@@ -78,12 +78,13 @@ sequenceDiagram
 | Role | Orders | Check |
 | --- | --- | --- |
 | all | `package.ensure` per pinned package; `account.ensure` `orbit-*` accounts; `file.ensure` runtime folder link | Packages at their pins |
-| `gateway` | `file.ensure` NATS config and units; `systemd.unit.ensure` `nats-server`, `orbit-hub` | Units active; NATS answers |
+| `hub` | `file.ensure` NATS config and units; `systemd.unit.ensure` `nats-server`, `orbit-hub` | Units active; NATS answers |
 | `app-dev` | Incus: `package.ensure` (install the pinned base and client or upgrade an older version, include the VM package only if installed, then wait for Incus); `incus.pool.read`, then pool create **(new: `incus.pool.ensure`)**: btrfs dir on a nested node, a new dataset of the chosen zpool on a real node; `incus.network.ensure` bridge; `incus.project.ensure` `orbit-instances` (`omega-instances` on Beast); `incus.profile.ensure` default profile (root disk, port isolation, runtime folder read-only); `incus.acl.ensure` common NIC ACL; stock image build through a typed guest recipe (`incus.image.ensure`: a build container, commands with explicit argv and files written through the Incus file API, then publish under the alias; the image name's digest covers the whole recipe, so the first converge after the agent update rebuilds the image once and the same recipe never builds again); `file.ensure` + `systemd.unit.ensure` egress proxy; `file.ensure` ZFS ARC cap (real node). Caddy: `file.ensure` binary, base JSON config; `systemd.unit.ensure` (`caddy run --resume`); whole-config load through `admin.sock` | Pool, project, profile, image alias present; Caddy runs and applies the configuration |
 | `app-prod` | As app-dev with the release pool and project `orbit-releases`, the production runtime folder without dev tools, the power helper for preparation sleep; on a non-nested node without other swap, `zram-swap.service`, which runs the agent's own `zram-swap` command | Same; `zram swap` drifts while swap is off |
 | `database` | `package.ensure` Docker; `systemd.unit.ensure` docker | Docker answers |
 | `websocket` | Run the pinned Reverb container with a read-only registry directory. Configure its private listener through Caddy. | The agent checks the local listener, then watches the registry and replaces `apps.json` atomically. |
 | `nats` | None for adoption. `orbit-hub broker-adopt --node <name>` (`3D-5`) adopts an installed broker in place: it runs the read-only `broker-probe` checks (a managed node through its Orbit Agent's `nats.inspect`, the agentless serving Hub through a local read), then records the node's `active` `nats` row and the verified broker settings in one `BEGIN IMMEDIATE` transaction. It never restarts the broker or writes its config, certificates or `JetStream` store. `broker-unadopt` undoes only that record, and refuses when anything changed since. SQLite keeps one `nats` row at most (`node_roles_single_nats`). Relocation (`3J-4`) comes later. | Doctor compares `nats` like every other role. |
+| `bus` | The pinned `orbit-bus` build, its config (`bus.json`, only root reads it) and `orbit-bus.service`, in one install that puts the former server back when the new one doesn't listen. `orbit-hub bus-config` prints the same config for a Hub whose own node has no Orbit Agent, and records that node as the holder. SQLite keeps one `bus` row at most (`node_roles_single_bus`). | The unit runs and its process holds the UDP port |
 
 Every order is desired state: it reads, changes only what differs, and answers a change count. A converge sends the same
 orders; unchanged phases may be skipped by digest, but the check always runs.

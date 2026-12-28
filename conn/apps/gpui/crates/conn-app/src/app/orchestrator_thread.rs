@@ -62,15 +62,9 @@ impl ConnMacApp {
         }
         let window = window.map(|w| w.window_handle());
         cx.spawn(async move |this, cx| {
-            use conn_contract::rpc::projects::ensure_scratch;
-            let result = connection
-                .call::<ensure_scratch::Payload, ensure_scratch::Success>(
-                    "projects.ensureScratch",
-                    &conn_contract::ServerProbePayload {},
-                )
-                .await;
-            let project = match result {
-                Ok(project) => project,
+            let result = super::draft_machine::ensure_scratch(&connection).await;
+            let project_id = match result {
+                Ok(project_id) => project_id,
                 Err(err) => {
                     let _ = this.update(cx, |app, cx| {
                         app.refuse_orchestrator_thread(
@@ -85,13 +79,8 @@ impl ConnMacApp {
             let launch = move |app: &mut ConnMacApp,
                                window: Option<&mut Window>,
                                cx: &mut Context<'_, ConnMacApp>| {
-                match environment {
-                    Some(environment) => {
-                        app.record_linked_scratch(project.project_id.clone(), environment);
-                    }
-                    None => app.scratch_project_id = Some(project.project_id.clone()),
-                }
-                app.launch_orchestrator_draft(project.project_id, &connection, prompt, window, cx);
+                app.record_scratch(project_id.clone(), environment);
+                app.launch_orchestrator_draft(project_id, &connection, prompt, window, cx);
             };
             match window {
                 Some(window) => {
@@ -105,19 +94,6 @@ impl ConnMacApp {
             }
         })
         .detach();
-    }
-
-    /// The listed, unarchived General (scratch) project of `environment` (`None`: the primary).
-    fn general_project_on(&self, environment: Option<&str>) -> Option<String> {
-        self.shell
-            .projects
-            .iter()
-            .find(|p| {
-                p.archived_at.is_none()
-                    && self.linked_environment_of_project(&p.id) == environment
-                    && self.is_scratch_project(&p.id, Some(&p.workspace_root))
-            })
-            .map(|p| p.id.clone())
     }
 
     /// Opens a new draft of its own in General `project_id`, never the project's parked one,
@@ -145,7 +121,12 @@ impl ConnMacApp {
         }
         self.user_selected_thread = true;
         self.pending_restore_thread_id = None;
-        let session = self.new_draft_session(project_id, cx);
+        let environment = self
+            .linked_environment_of_project(&project_id)
+            .map(str::to_owned);
+        let mut session = self.new_draft_session(project_id, environment, cx);
+        // A launch that fails leaves a draft that still launches on the orchestrator only.
+        session.machine = self.agent_machine();
         self.park_active_draft();
         self.activate_draft(session, window.as_deref_mut(), cx);
         self.launch_draft(prompt, Vec::new(), window, cx);

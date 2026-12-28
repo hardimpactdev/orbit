@@ -908,7 +908,7 @@ mod tests {
             |file: &str| json!({"runtime": "systemd", "command": ["/x"], "environment_file": file});
         assert!(check(&["development"], spec("/srv/workspace/apps/web/.env")).is_empty());
         for bad in [
-            "/etc/orbit/gateway.env",
+            "/etc/orbit/hub.env",
             "/etc/orbit/agent.env",
             "/etc/orbit/processes/7/abc.env",
             "/srv/workspace",

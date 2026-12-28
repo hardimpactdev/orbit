@@ -320,7 +320,7 @@ async fn node_add_bootstraps_over_ssh_before_it_waits_for_a_heartbeat(app: Appli
     assert_eq!(
         op["input"],
         json!({"name": "local", "host": "10.0.0.5", "ssh_port": 22, "ssh_user": "root",
-            "ssh_key": "gateway", "ssh_host_fingerprint": FP, "login_user": "orbit", "http_port": 80, "https_port": 443,
+            "ssh_key": "hub", "ssh_host_fingerprint": FP, "login_user": "orbit", "http_port": 80, "https_port": 443,
             "harden_ssh": true, "roles": ["app-dev"]})
     );
 
@@ -851,7 +851,7 @@ async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
         ),
         (
             "node.hub_removal_forbidden",
-            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'gateway', 'active', '2026-12-07 00:00:00+00:00')",
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'hub', 'active', '2026-12-07 00:00:00+00:00')",
             "DELETE FROM node_roles",
         ),
         (
@@ -1831,12 +1831,13 @@ async fn node_add_refuses_every_conflicting_role_pair_before_creating_node_or_op
     }
 }
 
-/// The Hub's role has one public name. A node that recorded it as `gateway` shows it as `hub`, and requests name it
-/// `hub` alone. Adding it renames the record: one `role.add`, no `role.remove`, and one row under the new name. An
-/// agent that refuses the name leaves the record as it was, and no other node can take the role.
+/// The Hub's role has one public name. A node that recorded it under its former name shows it as `hub`, and requests
+/// name it `hub` alone. Adding it renames the record: one `role.add`, no `role.remove`, and one row under the new
+/// name. An agent that refuses the name leaves the record as it was, and no other node can take the role.
 #[test]
 fn role_add_renames_the_hub_role_without_removing_it() {
     use orbit_proto::action;
+    let former = orbit_proto::LEGACY_HUB_ROLE;
     let dir = tempfile::tempdir().unwrap();
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let refuse = std::sync::atomic::AtomicBool::new(true);
@@ -1857,7 +1858,7 @@ fn role_add_renames_the_hub_role_without_removing_it() {
                 .unwrap();
             heartbeat(name).await;
         }
-        db::set_role("control", "gateway", "active", Utc::now())
+        db::set_role("control", former, "active", Utc::now())
             .await
             .unwrap();
         let add = async |node: &str, role: &str| {
@@ -1893,26 +1894,24 @@ fn role_add_renames_the_hub_role_without_removing_it() {
             assert_eq!(shown.pointer(role), Some(&json!("hub")), "{shown}");
         }
         let operations = operation_count().await;
-        let (status, refused) = add("control", "gateway").await;
+        let (status, refused) = add("control", former).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert!(
             refused["error"]["details"]["role"][0]
                 .as_str()
                 .unwrap()
-                .starts_with("unknown role gateway; roles are hub, app-dev,"),
+                .starts_with(&format!("unknown role {former}; roles are hub, app-dev,")),
             "{refused}"
         );
-        for uri in [
-            "/api/v1/nodes/control/roles/gateway",
-            "/api/v1/nodes/other/roles/gateway",
-        ] {
+        for node in ["control", "other"] {
             let force = Some(json!({"force": true}));
-            let (status, refused) = call(&state, Method::DELETE, uri, force).await;
+            let uri = format!("/api/v1/nodes/{node}/roles/{former}");
+            let (status, refused) = call(&state, Method::DELETE, &uri, force).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         }
         assert_eq!(operation_count().await, operations);
 
-        for (outcome, recorded) in [("failed", "gateway"), ("succeeded", "hub")] {
+        for (outcome, recorded) in [("failed", former), ("succeeded", "hub")] {
             let (status, op) = add("control", "hub").await;
             assert_eq!(status, StatusCode::ACCEPTED, "{op}");
             let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
@@ -2946,7 +2945,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
 
     let dir = std::env::temp_dir().join(format!("orbit-node-lock-a-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|kind, params| {
         Ok(match kind {
@@ -3067,7 +3066,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
 }
 
 /// Finding 1 scenario (b): while `node.remove` runs on a node, `POST /nodes/{node}/roles`
-/// (including `gateway`) is refused with `409 operation.target_busy` so it cannot slip in and
+/// (including `hub`) is refused with `409 operation.target_busy` so it cannot slip in and
 /// bypass `node.hub_removal_forbidden`.
 #[test]
 fn role_add_hub_is_refused_during_node_remove() {
@@ -3077,7 +3076,7 @@ fn role_add_hub_is_refused_during_node_remove() {
 
     let dir = std::env::temp_dir().join(format!("orbit-node-lock-b-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
@@ -3163,7 +3162,7 @@ fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
 
     let dir = std::env::temp_dir().join(format!("orbit-node-lock-c-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
         action::ROLE_ADD if params["role"] == "app-prod" => Err("simulated role failure".into()),
@@ -3263,7 +3262,7 @@ fn websocket_role_add_listener_failure_leaves_role_failed_and_retryable() {
 
     let dir = std::env::temp_dir().join(format!("orbit-ws-apply-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     static FAIL_LISTENER: AtomicBool = AtomicBool::new(true);
     FAIL_LISTENER.store(true, Ordering::SeqCst);
@@ -3409,7 +3408,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
     let dir =
         std::env::temp_dir().join(format!("orbit-node-reenroll-vpn-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"ok": true})));
 
@@ -3513,7 +3512,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Finding 3 (cleanup & fleet unblock): a failed never-checked-in `vpn` or `gateway` node
+/// Finding 3 (cleanup & fleet unblock): a failed never-checked-in `vpn` or `hub` node
 /// (including after heartbeat timeout when `nats_key` was stored) can be removed with
 /// `offline: true` + `force: true` and does not block another node from taking that singleton
 /// role, while an in-flight `pending` enrollment and any checked-in holder still block the fleet
@@ -3523,7 +3522,7 @@ fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_f
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("orbit-node-unblock-r3-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"ok": true})));
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -3537,7 +3536,7 @@ fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_f
         crate::app::migrate().await.unwrap();
         let state = state(&app).await;
 
-        // Seed failed never-checked-in `vpn` and `gateway` nodes (simulating bootstrap failure or
+        // Seed failed never-checked-in `vpn` and `hub` nodes (simulating bootstrap failure or
         // heartbeat timeout with `nats_key` set, `seal_key`/`version` null).
         db::insert_node("hub-1", "10.0.0.10", &["vpn".into()], Utc::now())
             .await
@@ -3547,10 +3546,10 @@ fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_f
             .await
             .unwrap();
 
-        db::insert_node("gw-1", "10.0.0.20", &["gateway".into()], Utc::now())
+        db::insert_node("gw-1", "10.0.0.20", &["hub".into()], Utc::now())
             .await
             .unwrap();
-        db::fail_pending_roles("gw-1", &["gateway".into()])
+        db::fail_pending_roles("gw-1", &["hub".into()])
             .await
             .unwrap();
 
@@ -3614,7 +3613,7 @@ fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_f
         assert_eq!(done["status"], "succeeded", "{done}");
         assert!(db::get_node("hub-1").await.unwrap().is_none());
 
-        // 3. Another node can take `gateway` (via node:role:add) despite failed never-checked-in `gw-1`,
+        // 3. Another node can take `hub` (via node:role:add) despite failed never-checked-in `gw-1`,
         // and `gw-1` can be removed with `offline + force`.
         db::insert_node("gw-2", "10.0.0.22", &[], Utc::now())
             .await
@@ -3648,9 +3647,9 @@ fn failed_never_checked_in_vpn_and_hub_can_be_removed_offline_and_do_not_block_f
         assert_eq!(done["status"], "succeeded", "{done}");
         assert!(db::get_node("gw-1").await.unwrap().is_none());
 
-        // 4. Contrast: a checked-in node with a `failed` `gateway` or `vpn` role still forbids
+        // 4. Contrast: a checked-in node with a `failed` Hub role (here under its former name) or `vpn` role still forbids
         // offline+force removal and still blocks another node.
-        db::set_role("gw-2", "gateway", "failed", Utc::now())
+        db::set_role("gw-2", orbit_proto::LEGACY_HUB_ROLE, "failed", Utc::now())
             .await
             .unwrap();
         let (status, res) = call(
@@ -3712,7 +3711,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("orbit-node-r4-f1a-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
 
     // Phase 1: heartbeat timeout (node_add_timeout = 0s) after SSH bootstrap succeeds.
@@ -3919,7 +3918,7 @@ fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("orbit-node-r4-f2a-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|kind, params| {
         assert_eq!(kind, orbit_proto::action::ROLE_REMOVE);
@@ -4077,7 +4076,7 @@ fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("orbit-node-r4-f2b-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|kind, params| {
         assert_eq!(kind, orbit_proto::action::ROLE_REMOVE);
@@ -4243,7 +4242,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("orbit-node-r5-a-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
 
     let bootstrap1 = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
@@ -4494,7 +4493,7 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("orbit-node-r5-b-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
 
     let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"ok": true})));
@@ -4677,12 +4676,12 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
             (
                 "app-1",
                 crate::operations::relocate::KIND,
-                json!({"role": "gateway", "from": "other"}),
+                json!({"role": orbit_proto::LEGACY_HUB_ROLE, "from": "other"}),
             ),
             (
                 "other",
                 crate::operations::relocate::KIND,
-                json!({"role": "gateway", "from": "app-1"}),
+                json!({"role": orbit_proto::LEGACY_HUB_ROLE, "from": "app-1"}),
             ),
             ("app-1", crate::operations::kind::NODE_CONVERGE, json!({})),
             (

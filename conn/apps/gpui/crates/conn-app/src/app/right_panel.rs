@@ -118,6 +118,7 @@ impl ConnMacApp {
             .and_then(|id| self.shell.find_thread(id))
             .map(|thread| thread.project_id.clone())
             .or_else(|| self.draft.as_ref().map(|draft| draft.project_id.clone()))
+            .filter(|project_id| !project_id.is_empty())
     }
 
     /// Opens the Browser tab and loads `url`.
@@ -392,9 +393,7 @@ impl ConnMacApp {
     pub(super) fn sync_panel_owner(&mut self) -> bool {
         let owner = match (&self.layout.selected_thread_id, &self.draft) {
             (Some(thread), _) => Some(self.panel_owner_of_thread(thread)),
-            (None, Some(draft)) => {
-                Some(self.panel_owner_of_draft(&draft.draft_id, &draft.project_id))
-            }
+            (None, Some(draft)) => Some(self.panel_owner_of_draft(draft)),
             (None, None) => None,
         };
         let mut panel = ThreadPanel {
@@ -713,11 +712,14 @@ impl ConnMacApp {
     }
 
     /// Whose right panel draft `draft` shows: the draft on its project's environment.
-    pub(super) fn panel_owner_of_draft(&self, draft: &str, project_id: &str) -> PanelOwner {
+    pub(super) fn panel_owner_of_draft(
+        &self,
+        draft: &crate::drafts::DraftThreadState,
+    ) -> PanelOwner {
         let environment = self
-            .linked_environment_of_project(project_id)
-            .map_or_else(|| self.primary_panel_environment(), str::to_owned);
-        PanelOwner::new(environment, draft)
+            .linked_environment_of_draft(draft)
+            .unwrap_or_else(|| self.primary_panel_environment());
+        PanelOwner::new(environment, &draft.draft_id)
     }
 
     /// A thread deleted here takes its right panel and browsers with it. Shell events do not:
@@ -1006,7 +1008,9 @@ impl ConnMacApp {
     pub(super) fn shown_thread_has_project(&self) -> bool {
         match (&self.layout.selected_thread_id, &self.draft) {
             (Some(thread), _) => self.thread_has_project(thread),
-            (None, Some(draft)) => self.project_has_project(&draft.project_id),
+            (None, Some(draft)) => {
+                draft.machine.is_none() && self.project_has_project(&draft.project_id)
+            }
             (None, None) => true,
         }
     }

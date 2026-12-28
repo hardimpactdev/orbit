@@ -239,3 +239,160 @@ fn fleet_ca_leaves_the_upgrade_of_an_existing_database_to_the_hub() {
     );
     assert_eq!(show(), made.stdout);
 }
+
+/// A process that is stopped when its test ends.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A manual deploy from an earlier release: its Hub moves the receipts to its own consumer and stops, and `serve` finds
+/// them there. The started Hub serves `/health`, settles the pending receipt and leaves its own consumer alone.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_serve_starts_on_the_receipts_consumer_its_launcher_leaves() {
+    use async_nats::jetstream::{self, consumer, stream as js_stream};
+    use futures::StreamExt as _;
+    use orbit_proto::{ActionResult, Receipt, stream, subject};
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn until<T>(what: &str, step: impl AsyncFn() -> Option<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(done) = step().await {
+                    return done;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what} in time"))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    // The broker admits this Hub's own user, as on a host.
+    let config = orbit_hub(dir.path(), &["nats-config".into()]);
+    assert!(config.status.success(), "{config:?}");
+    let ports = dir.path().join("ports");
+    std::fs::create_dir(&ports).unwrap();
+    std::fs::write(dir.path().join("nats.conf"), config.stdout).unwrap();
+    let _broker = Running(
+        Command::new(std::env::var("ORBIT_TEST_NATS_SERVER").unwrap())
+            .arg("-c")
+            .arg(dir.path().join("nats.conf"))
+            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+            .arg(dir.path().join("store"))
+            .arg("--ports_file_dir")
+            .arg(&ports)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let url = until("the broker listens", async || {
+        let file = std::fs::read_dir(&ports).ok()?.next()?.ok()?.path();
+        let ports: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        Some(ports["nats"][0].as_str()?.to_owned())
+    })
+    .await;
+    let seed = orbit_hub_core::nats_auth::Keys::from_seed(&key(7))
+        .unwrap()
+        .connect_seed();
+    let client = until("the broker answers", async || {
+        async_nats::ConnectOptions::with_nkey(seed.clone())
+            .connect(&url)
+            .await
+            .ok()
+    })
+    .await;
+
+    let js = jetstream::new(client);
+    let receipts = js
+        .create_stream(js_stream::Config {
+            name: stream::receipts("orbit"),
+            subjects: vec![subject::receipts_all("orbit")],
+            retention: js_stream::RetentionPolicy::WorkQueue,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    receipts
+        .create_consumer(consumer::pull::Config {
+            durable_name: Some("gateway-receipts".into()),
+            ack_policy: consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4();
+    let receipt = Receipt {
+        order: format!("{id}.node.converge.0"),
+        result: ActionResult::success(id, serde_json::json!({})),
+    };
+    js.publish(
+        subject::receipts("orbit", "beast"),
+        serde_json::to_vec(&receipt).unwrap().into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    // The key the Hub reaches new nodes with: it does not start without one.
+    let ssh = dir.path().join("ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(ssh.join("hub"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let log = dir.path().join("hub.log");
+    let mut hub = Command::new(env!("CARGO_BIN_EXE_orbit-hub"));
+    hub.arg("serve")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("ORBIT_SSH_KEY_DIR", &ssh)
+        .env("APP_KEY", key(7))
+        .env("ORBIT_DB", dir.path().join("orbit.db"))
+        .env("ORBIT_LISTEN", listen.to_string())
+        .env("ORBIT_NATS_SEED", key(7))
+        .env("ORBIT_NATS_URL", &url)
+        .env("ORBIT_WIREGUARD_CIDR", "10.44.0.0/24")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap());
+    let hub = std::sync::Mutex::new(Running(hub.spawn().unwrap()));
+    until("the Hub is healthy", async || {
+        let ended = hub.lock().unwrap().0.try_wait().unwrap();
+        assert!(
+            ended.is_none(),
+            "{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        let mut stream = tokio::net::TcpStream::connect(listen).await.ok()?;
+        let request =
+            format!("GET /health HTTP/1.1\r\nhost: {listen}\r\nconnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.ok()?;
+        answer.starts_with("HTTP/1.1 200 ").then_some(())
+    })
+    .await;
+    until("the pending receipt is settled", async || {
+        (receipts.get_info().await.ok()?.state.messages == 0).then_some(())
+    })
+    .await;
+    let names = receipts.consumer_names().map(Result::unwrap);
+    assert_eq!(names.collect::<Vec<_>>().await, [stream::HUB_RECEIPTS]);
+}

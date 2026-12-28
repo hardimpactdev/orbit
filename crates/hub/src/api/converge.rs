@@ -146,20 +146,20 @@ pub(crate) struct Admitted {
 
 impl Admitted {
     pub fn start(self, state: &AppState) {
-        let agent_fleet = self.operation.input["agent_fleet"] == true;
+        let origin = operations::converge::Origin::of(&self.operation.input);
         operations::run(state, self.operation, move |s| {
             operations::converge::run_with_pin(
                 s,
                 self.targets,
                 self.full,
                 self.deferred_agent_pin,
-                agent_fleet,
+                origin,
             )
         });
     }
 }
 
-/// Admits an interactive batch. The caller owns the transaction.
+/// Admits a batch an operator starts. The caller owns the transaction.
 pub(crate) async fn admit_many(
     state: &AppState,
     names: &[String],
@@ -168,7 +168,7 @@ pub(crate) async fn admit_many(
     admit_operation(
         state,
         MANY,
-        json!({"nodes": names, "full": full}),
+        json!({"nodes": names, "full": full, "operator": true}),
         names,
         None,
         full,
@@ -506,7 +506,7 @@ async fn node_converge(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
     validate_scope(&n, b.roles.as_deref(), true)?;
-    let input = json!({"roles": b.roles, "full": b.full});
+    let input = json!({"roles": b.roles, "full": b.full, "operator": true});
     let admitted = super::transaction(async || {
         admit_operation(
             &state,
@@ -570,18 +570,17 @@ mod tests {
     use crate::db;
 
     /// A node with `roles` at the given statuses.
-    /// A second node's `nats` row, even a `failed` one, is refused by the database itself.
-    async fn nats_fixture_is_refused() {
-        node("nats-held", &[("nats", "failed")]).await;
-        db::insert_node("nats-other", "h", &[], Utc::now())
-            .await
-            .unwrap();
+    /// A second node's row of `role`, even a `failed` one, is refused by the database itself.
+    async fn second_row_is_refused(role: &str) {
+        let (held, other) = (format!("{role}-held"), format!("{role}-other"));
+        node(&held, &[(role, "failed")]).await;
+        db::insert_node(&other, "h", &[], Utc::now()).await.unwrap();
         assert!(
-            db::set_role("nats-other", "nats", "failed", Utc::now())
+            db::set_role(&other, role, "failed", Utc::now())
                 .await
                 .is_err()
         );
-        db::delete_role("nats-held", "nats").await.unwrap();
+        db::delete_role(&held, role).await.unwrap();
     }
 
     async fn node(name: &str, roles: &[(&str, &str)]) {
@@ -676,6 +675,7 @@ mod tests {
                     transport_ports: Some(state.firewall_ports.transport()),
                     in_sync: Some(true),
                     wireguard_listen_port: None,
+                    applied: None,
                 }),
                 reserved: BTreeMap::new(),
             },
@@ -691,7 +691,7 @@ mod tests {
     async fn node_show_reports_stale_hub_transport_ports(app: Application) {
         let state = state(&app).await;
         // The broker owner is compared the same way as the Hub node.
-        for (name, role) in [("n1", "gateway"), ("n2", "nats")] {
+        for (name, role) in [("n1", "hub"), ("n2", "nats")] {
             node(name, &[(role, "active")]).await;
             crate::presence::test_heartbeat(name, Utc::now())
                 .await
@@ -1041,15 +1041,15 @@ mod tests {
     const DNS_BINARY: &[u8] = b"orbit-dns-binary";
 
     /// The fake GitHub's listener, bound before the Hub state so its URL can be the state's `github_api`.
-    static FAKE_GITHUB: std::sync::Mutex<Option<std::net::TcpListener>> =
-        std::sync::Mutex::new(None);
+    static FAKE_GITHUB: std::sync::Mutex<Vec<(String, std::net::TcpListener)>> =
+        std::sync::Mutex::new(Vec::new());
 
     /// A Hub with a release origin, a release service and a fake GitHub that publishes one green `orbit-dns`
     /// build, and an agent that answers every order.
     fn with_dns_release() -> Application {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
-        *FAKE_GITHUB.lock().unwrap() = Some(listener);
+        FAKE_GITHUB.lock().unwrap().push((api.clone(), listener));
         let database = tempfile::tempdir().unwrap().keep().join("orbit.db");
         let database = database.to_string_lossy().into_owned();
         crate::app::testing_builder(move |state| {
@@ -1061,8 +1061,7 @@ mod tests {
         })
         .with_config(|config, _| {
             config.set(
-                orbit_hub_core::release_assets::AssetOrigin::parse("https://gateway.orbit")
-                    .unwrap(),
+                orbit_hub_core::release_assets::AssetOrigin::parse("https://hub.orbit").unwrap(),
             );
         })
         .with_services(move |services| {
@@ -1091,13 +1090,16 @@ mod tests {
     }
 
     /// Serves the fake GitHub bound by [`with_dns_release`].
-    async fn serve_dns_release() -> String {
+    async fn serve_dns_release(github_api: &str) -> String {
         use axum::{Json, Router, routing::get, routing::post};
         use sha2::{Digest as _, Sha256};
 
         orbit_hub_test_support::github::store_app(orbit_hub_test_support::github::TEST_KEY).await;
-        let asset = format!("orbit-dns-{DNS_COMMIT}-linux-x86_64");
-        let line = format!("{:x}  {asset}\n", Sha256::digest(DNS_BINARY));
+        // Both of Orbit's servers, with the same bytes.
+        let assets = ["orbit-dns", "orbit-bus"].map(|b| format!("{b}-{DNS_COMMIT}-linux-x86_64"));
+        let lines = assets
+            .clone()
+            .map(|asset| format!("{:x}  {asset}\n", Sha256::digest(DNS_BINARY)));
         let repo = "/repos/hardimpactdev/orbit";
         let routes = Router::new()
             .route(
@@ -1137,23 +1139,36 @@ mod tests {
             .route(
                 &format!("{repo}/releases/1/assets"),
                 get(move || {
-                    let asset = asset.clone();
+                    let [dns, bus] = assets.clone();
                     async move {
                         Json(json!([
-                            {"id": 1, "name": asset, "size": DNS_BINARY.len(), "state": "uploaded"},
-                            {"id": 2, "name": format!("{asset}.sha256"), "size": 140, "state": "uploaded"},
+                            {"id": 1, "name": dns, "size": DNS_BINARY.len(), "state": "uploaded"},
+                            {"id": 2, "name": format!("{dns}.sha256"), "size": 140, "state": "uploaded"},
+                            {"id": 3, "name": bus, "size": DNS_BINARY.len(), "state": "uploaded"},
+                            {"id": 4, "name": format!("{bus}.sha256"), "size": 140, "state": "uploaded"},
                         ]))
                     }
                 }),
             )
             .route(
-                &format!("{repo}/releases/assets/2"),
-                get(move || {
-                    let line = line.clone();
-                    async move { line }
+                &format!("{repo}/releases/assets/{{id}}"),
+                get(move |axum::extract::Path(id): axum::extract::Path<usize>| {
+                    // An odd ID is a binary, the even one after it its checksum.
+                    let line = lines[(id - 1) / 2].clone();
+                    async move {
+                        if id % 2 == 1 {
+                            DNS_BINARY.to_vec()
+                        } else {
+                            line.into_bytes()
+                        }
+                    }
                 }),
             );
-        let listener = FAKE_GITHUB.lock().unwrap().take().unwrap();
+        let listener = {
+            let mut bound = FAKE_GITHUB.lock().unwrap();
+            let own = bound.iter().position(|(api, _)| **api == *github_api);
+            bound.swap_remove(own.unwrap()).1
+        };
         listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
@@ -1168,7 +1183,7 @@ mod tests {
         use orbit_proto::{action, state::KnownRoles};
 
         let state = state(&app).await;
-        let digest = serve_dns_release().await;
+        let digest = serve_dns_release(&state.github_api).await;
         let agent = state.bus.agent().unwrap();
         node("hub", &[("vpn", "active"), ("dns", "active")]).await;
         db::record_seal_key("hub", &agent.seal_key("hub"))
@@ -1215,17 +1230,136 @@ mod tests {
         let url = new["dns"]["url"].as_str().unwrap();
         assert!(
             url.starts_with(&format!(
-                "https://gateway.orbit/api/v1/hub/agent-assets/{DNS_COMMIT}/download?binary=orbit-dns&node=hub&"
+                "https://hub.orbit/api/v1/hub/agent-assets/{DNS_COMMIT}/download?binary=orbit-dns&node=hub&"
             )),
             "{url}"
         );
+    }
+
+    /// An agent from before `bus` keeps converging without it, as one refused role fails the whole order. One that knows it
+    /// gets its verified, node-bound `orbit-bus` pin and the server's config, whose key no record holds.
+    #[laravel::test(app = with_dns_release)]
+    async fn a_bus_node_gets_its_build_and_config_once_its_agent_knows_the_role(app: Application) {
+        use orbit_proto::{action, bus_role::BusRole, state::KnownRoles};
+
+        let state = state(&app).await;
+        let digest = serve_dns_release(&state.github_api).await;
+        let agent = state.bus.agent().unwrap();
+        node("center", &[("database", "active"), ("bus", "active")]).await;
+        db::access::set_address("center", Some("10.44.0.9"))
+            .await
+            .unwrap();
+        db::record_seal_key("center", &agent.seal_key("center"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("center", Utc::now())
+            .await
+            .unwrap();
+        let converge = async || {
+            report(&state, "center", &[("database", false)]).await;
+            let (status, body) = post(&state, "/api/v1/nodes/center/converge", None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert!(!done.to_string().contains("PRIVATE KEY"));
+            let mut runs = agent.runs().into_iter();
+            runs.rfind(|run| run.kind == action::NODE_CONVERGE)
+                .expect("a node.converge order")
+                .params
+        };
+        let old = converge().await;
+        assert_eq!(old["roles"], json!(["database"]), "{old}");
+        assert!(old.get("bus").is_none(), "{old}");
+        // It still gets the ports it needs.
+        assert_eq!(old["transport_ports"]["nats"], 4222);
+        assert_eq!(old["transport_ports"]["agent_nats"], 4222);
+
+        let known = KnownRoles {
+            known_roles: Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect()),
+            ..KnownRoles::default()
+        };
+        state.node_states.record_known_roles("center", known);
+        let new = converge().await;
+        assert_eq!(new["roles"], json!(["database", "bus"]), "{new}");
+        assert_eq!(new["transport_ports"]["bus"], 4470);
+        let bus: BusRole = serde_json::from_value(new["bus"].clone()).unwrap();
+        assert_eq!(bus.server.listen.to_string(), "10.44.0.9:4470");
+        assert!(bus.server.key.0.contains("PRIVATE KEY"));
+        let release = bus.release.unwrap();
+        assert_eq!(
+            (release.commit.as_str(), release.sha256),
+            (DNS_COMMIT, digest)
+        );
+        assert!(release.url.contains("?binary=orbit-bus&node=center&"));
+    }
+
+    /// The node a server's pin names downloads the build while it holds the role. The target of a bus relocation has no
+    /// row yet, so the running relocation stands for one. Nobody else gets the build.
+    #[laravel::test(app = with_dns_release)]
+    async fn a_server_build_goes_to_its_roles_holder_and_to_the_target_of_a_bus_move(
+        app: Application,
+    ) {
+        use laravel::testing::MakesHttpRequests as _;
+        use orbit_proto::server_binary::Server;
+
+        let state = state(&app).await;
+        serve_dns_release(&state.github_api).await;
+        for (name, address) in [("src", "10.44.0.2"), ("dst", "10.44.0.5")] {
+            node(name, &[]).await;
+            db::access::set_address(name, Some(address)).await.unwrap();
+        }
+        let paths = async |server| {
+            let pin = crate::operations::converge::server_pin(&state, server, "dst")
+                .await
+                .unwrap();
+            pin.url
+                .strip_prefix("https://hub.orbit")
+                .unwrap()
+                .to_owned()
+        };
+        let (dns, bus) = (paths(Server::Dns).await, paths(Server::Bus).await);
+        let get = async |path: &str, ip: &str| {
+            let ip: std::net::IpAddr = ip.parse().unwrap();
+            app.get(path).with_ip(ip).await
+        };
+        for path in [&dns, &bus] {
+            get(path, "10.44.0.5").await.assert_status(403);
+        }
+
+        // Only a running relocation of the bus itself stands for the row.
+        let input = json!({"role": "bus", "from": "src"});
+        crate::operations::record("dst", "node.role_relocate", input)
+            .await
+            .unwrap();
+        get(&bus, "10.44.0.5").await.assert_status(200);
+        get(&bus, "10.44.0.2").await.assert_status(403);
+        get(&dns, "10.44.0.5").await.assert_status(403);
+        for change in [
+            "UPDATE operations SET params = json_set(params, '$.role', 'dns')",
+            "UPDATE operations SET params = json_set(params, '$.role', 'bus'), status = 'failed'",
+        ] {
+            db::sql(change).unwrap().update().await.unwrap();
+            get(&bus, "10.44.0.5").await.assert_status(403);
+        }
+
+        db::set_role("dst", "bus", "active", Utc::now())
+            .await
+            .unwrap();
+        get(&bus, "10.44.0.5").await.assert_status(200);
+        // A grant for one binary opens no other.
+        let forged = bus.replace("binary=orbit-bus", "binary=orbit-dns");
+        db::set_role("dst", "dns", "active", Utc::now())
+            .await
+            .unwrap();
+        get(&forged, "10.44.0.5").await.assert_status(403);
+        get(&dns, "10.44.0.5").await.assert_status(200);
     }
 
     #[laravel::test(app = with_converge_agent)]
     async fn changed_ports_send_node_configuration_without_reapplying_roles(app: Application) {
         use orbit_proto::action;
         let state = state(&app).await;
-        node("n1", &[("gateway", "active")]).await;
+        node("n1", &[("hub", "active")]).await;
         let agent = state.bus.agent().unwrap();
         db::record_seal_key("n1", &agent.seal_key("n1"))
             .await
@@ -1233,7 +1367,7 @@ mod tests {
         crate::presence::test_heartbeat("n1", Utc::now())
             .await
             .unwrap();
-        report(&state, "n1", &[("gateway", true)]).await;
+        report(&state, "n1", &[("hub", true)]).await;
         let mut observed = state.node_states.latest("n1").unwrap();
         observed
             .firewall
@@ -1257,6 +1391,57 @@ mod tests {
             runs[0].params["transport_ports"],
             json!(state.firewall_ports.transport())
         );
+    }
+
+    /// The node applied more than this Hub, restored from a backup, ever sent. Only an operator's converge replaces it.
+    #[laravel::test(app = with_converge_agent)]
+    async fn only_a_converge_an_operator_starts_replaces_a_conflicting_firewall(app: Application) {
+        use orbit_hub_core::firewall::fake;
+        let state = state(&app).await;
+        node("n1", &[]).await;
+        let agent = state.bus.agent().unwrap();
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("n1", Utc::now())
+            .await
+            .unwrap();
+        let ports = state.firewall_ports.transport();
+        let ahead = orbit_proto::firewall::Snapshot::new(9, Vec::new(), ports, Vec::new());
+        let held = fake::Node {
+            held: Some(ahead.clone()),
+            ..Default::default()
+        };
+        agent.keep_firewall("n1", held);
+        fake::announce(&state, "n1");
+        state
+            .node_states
+            .record(fake::report(&state, "n1"), Utc::now());
+        let applied = || agent.firewall("n1", |firewall| firewall.applied().unwrap());
+
+        let automatic =
+            crate::api::transaction(async || super::admit_node(&state, "n1", None, false).await)
+                .await
+                .unwrap();
+        let id = automatic.operation.id.to_string();
+        automatic.start(&state);
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let converges = || {
+            let mut runs = agent.runs();
+            runs.retain(|run| run.kind == orbit_proto::action::NODE_CONVERGE);
+            runs
+        };
+        assert!(converges()[0].params.get("firewall_snapshot").is_none());
+        assert_eq!(applied(), ahead.applied());
+
+        let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(converges()[1].params["firewall_snapshot"]["revision"], 10);
+        assert_eq!(applied().revision, 10);
+        let record = db::get_node("n1").await.unwrap().unwrap();
+        assert_eq!(record.firewall.wanted, Some(applied()));
     }
 
     #[laravel::test(app = with_converge_agent)]
@@ -2519,7 +2704,10 @@ mod tests {
             Some(json!({"full": true})),
         )
         .await;
-        assert_eq!(body["data"]["input"], json!({"roles": null, "full": true}));
+        assert_eq!(
+            body["data"]["input"],
+            json!({"roles": null, "full": true, "operator": true})
+        );
         let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
         assert!(
             done["error"]
@@ -2907,17 +3095,20 @@ mod tests {
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
-    /// (`vpn`, `dns`, `gateway`, `websocket`, `mail-dev`, `nats`) while another node holds it (`db::other_role_holder`), with
+    /// (`vpn`, `dns`, `hub`, `websocket`, `mail-dev`, `nats`, `bus`) while another node holds it (`db::other_role_holder`), with
     /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
         let state = state(&app).await;
-        // SQLite keeps one `nats` row at most (`node_roles_single_nats`), so two nodes cannot hold it at all.
-        nats_fixture_is_refused().await;
+        // SQLite keeps one `nats` and one `bus` row at most (`node_roles_single_nats`, `node_roles_single_bus`), so two
+        // nodes cannot hold either at all.
+        for role in ["nats", "bus"] {
+            second_row_is_refused(role).await;
+        }
         for singleton in orbit_proto::SINGLETON_ROLES
             .iter()
             .copied()
-            .filter(|role| *role != "nats")
+            .filter(|role| !["nats", "bus"].contains(role))
         {
             let public = orbit_proto::ownership_name(singleton);
             let first = format!("{singleton}-1");
@@ -3046,10 +3237,13 @@ mod tests {
         let state = state(&app).await;
         // Neither node checked in, so neither blocks the other via `other_role_holder`, yet
         // converging both in one batch must refuse with `node.role_conflict`.
-        nats_fixture_is_refused().await;
+        for role in ["nats", "bus"] {
+            second_row_is_refused(role).await;
+        }
         node("bystander", &[("app-dev", "active")]).await;
         // The Hub's role is one singleton under both of its names.
-        for (held, singleton) in [("vpn", "vpn"), ("gateway", "hub"), ("hub", "gateway")] {
+        let (hub, former) = (orbit_proto::HUB_ROLE, orbit_proto::LEGACY_HUB_ROLE);
+        for (held, singleton) in [("vpn", "vpn"), (former, hub), (hub, former)] {
             let (a, b) = (format!("{held}-a"), format!("{held}-b"));
             node(&a, &[(held, "failed")]).await;
             node(&b, &[(singleton, "failed")]).await;

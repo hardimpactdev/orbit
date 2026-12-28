@@ -7,7 +7,7 @@
 //!
 //! So the serving release is reported as verified again: whenever the fleet's rollout moved on, and at the newest main
 //! commit it covers ([`deployed_through`](crate::github::release::Settings::deployed_through)). The Tasks extension
-//! decides per merge: a merge that needs Hub, Agent or `orbit-dns` (with or without another runtime) verifies once
+//! decides per merge: a merge that needs Hub, Agent, `orbit-dns` or `orbit-bus` (with or without another runtime) verifies once
 //! those Hub-managed runtimes roll out, while a merge that changed only a runtime the Hub does not deploy is recorded
 //! `untracked` ([`awaited_rollouts`](super::awaited_rollouts)).
 
@@ -242,8 +242,8 @@ mod tests {
             hub: true,
             ..Needs::default()
         };
-        let dns = Needs {
-            dns: true,
+        let server = Needs {
+            server: true,
             ..Needs::default()
         };
         let pure_other = Needs {
@@ -279,7 +279,7 @@ mod tests {
             for waits in [
                 Some(agent),
                 Some(both),
-                Some(dns),
+                Some(server),
                 Some(Needs {
                     other: true,
                     ..agent
@@ -288,7 +288,10 @@ mod tests {
                     other: true,
                     ..both
                 }),
-                Some(Needs { other: true, ..dns }),
+                Some(Needs {
+                    other: true,
+                    ..server
+                }),
                 None,
             ] {
                 assert!(!deployed(waits, &[]).await, "{waits:?} on {ran:?}");
@@ -309,8 +312,8 @@ mod tests {
         }
         assert!(deployed(Some(agent), &[AGENT]).await);
         assert!(deployed(Some(both), &[AGENT]).await);
-        assert!(deployed(Some(dns), &[HUB]).await);
-        assert!(!deployed(Some(dns), &[AGENT]).await);
+        assert!(deployed(Some(server), &[HUB]).await);
+        assert!(!deployed(Some(server), &[AGENT]).await);
         // Mixed Hub-managed + other merges verify once their required Hub-managed fleet rollouts contain them.
         assert!(
             deployed(
@@ -332,8 +335,26 @@ mod tests {
             )
             .await
         );
-        assert!(deployed(Some(Needs { other: true, ..dns }), &[HUB]).await);
-        assert!(!deployed(Some(Needs { other: true, ..dns }), &[AGENT]).await);
+        assert!(
+            deployed(
+                Some(Needs {
+                    other: true,
+                    ..server
+                }),
+                &[HUB]
+            )
+            .await
+        );
+        assert!(
+            !deployed(
+                Some(Needs {
+                    other: true,
+                    ..server
+                }),
+                &[AGENT]
+            )
+            .await
+        );
         assert!(!deployed(Some(pure_other), &[AGENT, HUB]).await);
         assert!(!deployed(None, &[AGENT, HUB]).await);
     }

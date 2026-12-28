@@ -9,7 +9,7 @@
       "  %% kind: instance.transfer",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  %% lane S icon=server pill=source tone=amber",
       "  %% lane D icon=server pill=destination tone=purple",
       "  %% lane W icon=server pill=worker tone=green",

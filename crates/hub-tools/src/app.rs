@@ -14,12 +14,12 @@ pub fn testing_builder(
     )
 }
 
-/// [`testing`] with `https://gateway.orbit` as the Hub's agent-asset origin.
+/// [`testing`] with `https://hub.orbit` as the Hub's agent-asset origin.
 pub fn testing_with_origin() -> Application {
     testing_builder(|_| {})
         .with_config(|config, _| {
             config.set(
-                orbit_hub_core::release_assets::AssetOrigin::parse("https://gateway.orbit")
+                orbit_hub_core::release_assets::AssetOrigin::parse("https://hub.orbit")
                     .expect("test origin"),
             );
         })

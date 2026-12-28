@@ -425,7 +425,7 @@ async fn exercise(s: &TestState, remote: &Shared) {
         code(&call(s, Method::POST, &serving, Some(profile())).await.1),
         "upcloud.unsupported"
     );
-    for role in ["vpn", "gateway"] {
+    for role in ["vpn", "hub"] {
         db::set_role("edge", role, "active", Utc::now())
             .await
             .unwrap();
@@ -511,7 +511,7 @@ async fn exercise(s: &TestState, remote: &Shared) {
     assert_eq!(remote.lock().unwrap().writes.len(), 3);
     assert_eq!(code(&select(s, &review, true).await), "upcloud.stale");
     remote.lock().unwrap().rules.clear();
-    for role in ["vpn", "gateway"] {
+    for role in ["vpn", "hub"] {
         db::set_role("edge", role, "active", Utc::now())
             .await
             .unwrap();

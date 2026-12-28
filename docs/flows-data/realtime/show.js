@@ -9,7 +9,7 @@
       "  %% kind: realtime.show",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  participant C as HTTP<br/>API client",
       "  participant G as Hub<br/>orbit-hub",
       "  C->>G: realtime:show<br/>GET /api/v1/realtime",

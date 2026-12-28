@@ -5817,7 +5817,7 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
             let session_id = Uuid::new_v4().to_string();
             seed_incident_quarantined_proof(incident_id, "proof-ineligible", 1, &session_id).await;
 
-            let guard_mutations: [(&str, &str, &str); 14] = [
+            let guard_mutations: [(&str, &str, &str); 13] = [
                 (
                     "running_status",
                     "UPDATE operations SET status = 'running' WHERE id = ?1",
@@ -5836,11 +5836,6 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
                 (
                     "wrong_owner_name",
                     "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-hub-other' WHERE operation_id = ?1",
-                    "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-hub-proof-ineligible' WHERE operation_id = ?1",
-                ),
-                (
-                    "former_owner_name",
-                    "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-gateway-proof-ineligible' WHERE operation_id = ?1",
                     "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-hub-proof-ineligible' WHERE operation_id = ?1",
                 ),
                 (

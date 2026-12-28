@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(Stamp::of(&file).unwrap(), None);
         fs::write(
             &file,
-            r#"{"listen":"127.0.0.1","zone":{"records":{"gateway.orbit":"10.6.0.2"}}}"#,
+            r#"{"listen":"127.0.0.1","zone":{"records":{"hub.orbit":"10.6.0.2"}}}"#,
         )
         .unwrap();
         let first = Stamp::of(&file).unwrap().unwrap();

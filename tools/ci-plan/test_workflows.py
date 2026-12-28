@@ -160,13 +160,14 @@ def _self_hosted_release_mac_runs_on(flag_var, runner_label):
 
 ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 ORBIT_STUDIO_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-studio")
-ORBIT_MINI_VM_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm")
+# Retired route, kept only to prove the policy refuses it.
+RETIRED_MINI_VM_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm")
 ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LINUX_RELEASE_CI_ENABLED", "orbit-linux-release")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "macos-agent"): ORBIT_STUDIO_RUNS_ON,
     ("ci.yml", "release-agent-darwin"): ORBIT_STUDIO_RUNS_ON,
-    ("macos-ipc.yml", "swift"): ORBIT_MINI_VM_RUNS_ON,
+    ("macos-ipc.yml", "swift"): ORBIT_STUDIO_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_STUDIO_RUNS_ON,
     ("conn-ios-checks.yml", "apple"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-conn-server"): ORBIT_STUDIO_RUNS_ON,
@@ -397,8 +398,9 @@ class WorkflowTests(unittest.TestCase):
         job = self.jobs["release-binaries"]
         step = next(s for s in job["steps"] if s.get("id") == "build")
         self.assertEqual(step["env"]["ORBIT_DNS_BUILD_COMMIT"], "${{ github.sha }}")
+        self.assertEqual(step["env"]["ORBIT_BUS_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertEqual(step["env"]["ORBIT_HUB_BUILD_COMMIT"], "${{ github.sha }}")
-        self.assertIn('./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"', step["run"])
+        self.assertIn('"./assets/$binary" --version | grep -Fx "$binary $GITHUB_SHA"', step["run"])
         self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.release_plan.outputs.dns_changed }}")
         for name in ("release-binaries", "publish"):
             self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs[name]["if"], name)
@@ -438,12 +440,37 @@ class WorkflowTests(unittest.TestCase):
         run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
         self.assertNotEqual(run.returncode, 0)
 
+    def test_release_binaries_builds_and_smoke_checks_orbit_bus(self):
+        self.assertEqual(self.jobs["plan"]["outputs"]["bus_changed"], "${{ steps.release_plan.outputs.bus_changed }}")
+        for name in ("release-binaries", "publish"):
+            self.assertIn("needs.plan.outputs.bus_changed == 'true'", self.jobs[name]["if"], name)
+        self.assertNotIn("bus_changed", self.jobs["release-agent-darwin"]["if"])
+        verify = next(s for s in self.jobs["required"]["steps"] if s.get("name") == "Verify every stage")
+        self.assertEqual(verify["env"]["BUS_CHANGED"], "${{ needs.plan.outputs.bus_changed }}")
+        ready = next(s for s in self.jobs["linux-deploy-ready"]["steps"] if "PUBLISH_WANTED" in s.get("env", {}))
+        self.assertIn("needs.plan.outputs.bus_changed == 'true'", ready["env"]["PUBLISH_WANTED"])
+        run, tmp, sha = self.run_linux_release_build(["orbit-bus"])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((tmp / "cargo.log").read_text(), "build --locked --release -p orbit-bus --bin orbit-bus\n")
+        asset = f"orbit-bus-{sha}-linux-x86_64"
+        self.assertEqual(sorted(p.name for p in (tmp / "assets").iterdir()), [asset, f"{asset}.sha256"])
+        # A binary without the commit embedded fails the smoke check.
+        run, _, _ = self.run_linux_release_build(["orbit-bus"], embed=False)
+        self.assertNotEqual(run.returncode, 0)
+
+    def test_the_nats_jobs_stay_beside_the_bus(self):
+        self.assertIn("nats", self.jobs)
+        for job in ("verdict", "required"):
+            self.assertIn("nats", self.jobs[job]["needs"], job)
+        self.assertTrue((ROOT / ".github/workflows/warm-rust-cache.yml").is_file())
+
     def test_a_build_commit_is_read_only_by_the_crate_of_the_binary_it_stamps(self):
         """Cargo rebuilds a crate when a variable it reads at compile time changes, and every crate that depends on
         it. The release build stamps another commit each time, so a read below the binary's own crate would rebuild
         everything above it for every release, whatever the warm target holds."""
         step = next(s for s in self.jobs["release-binaries"]["steps"] if s.get("id") == "build")
-        stamped = {"ORBIT_HUB_BUILD_COMMIT": "crates/hub", "ORBIT_DNS_BUILD_COMMIT": "crates/dns"}
+        stamped = {"ORBIT_HUB_BUILD_COMMIT": "crates/hub", "ORBIT_DNS_BUILD_COMMIT": "crates/dns",
+                   "ORBIT_BUS_BUILD_COMMIT": "crates/orbit-bus"}
         self.assertEqual({name for name in step["env"] if name.endswith("_BUILD_COMMIT")}, set(stamped))
         sources = {path: path.read_text() for path in (ROOT / "crates").rglob("*.rs")}
         manifests = {path: path.read_text() for path in ROOT.glob("**/Cargo.toml")
@@ -484,7 +511,7 @@ class WorkflowTests(unittest.TestCase):
         step = next(s for s in self.jobs["publish"]["steps"]
                     if s.get("name") == "Upload the commit assets to builds-main")
         sha = "a" * 40
-        for binary in ("orbit-hub", "orbit-dns"):
+        for binary in ("orbit-hub", "orbit-dns", "orbit-bus"):
             with self.subTest(binary=binary), tempfile.TemporaryDirectory() as folder:
                 tmp = Path(folder)
                 built = tmp / "assets" / "release-linux-attempt-1"
@@ -512,6 +539,8 @@ class WorkflowTests(unittest.TestCase):
                          {"release-binaries": "success", "release-agent-darwin": "skipped", "publish": "success",
                           "apple-signing-inputs": "skipped"})
         self.assertEqual(required(needs, out), [])
+        # orbit-bus alone goes the same way.
+        self.assertEqual(simulate_ci(out | {"releases": '["orbit-bus"]', "dns_changed": False, "bus_changed": True}), needs)
         # Without dns_changed nothing builds; a pull request never builds.
         quiet = simulate_ci(out | {"dns_changed": False})
         self.assertTrue(all(quiet[job]["result"] == "skipped" for job in gate.RELEASE_JOBS))
@@ -614,7 +643,8 @@ class WorkflowTests(unittest.TestCase):
         for changed, switch in product((True, False), (True, False)):
             context = {"needs.plan.outputs.publish": str(switch).lower(),
                        "needs.plan.outputs.hub_changed": str(changed).lower(),
-                       "needs.plan.outputs.agent_changed": "false", "needs.plan.outputs.dns_changed": "false"}
+                       "needs.plan.outputs.agent_changed": "false", "needs.plan.outputs.dns_changed": "false",
+                       "needs.plan.outputs.bus_changed": "false"}
             self.assertEqual(bool(eval_github_expression(step["env"]["PUBLISH_WANTED"], context)), changed and switch)
 
     def test_main_deploy_ready_results(self):
@@ -918,7 +948,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_hosted_runners_only_and_no_secrets(self):
         # Every checked workflow stays secret-free and GitHub-hosted, except the nine reviewed
-        # macOS self-hosted opt-ins on orbit-nick behind ORBIT_NICK_CI_ENABLED.
+        # macOS self-hosted opt-ins on orbit-studio behind ORBIT_NICK_CI_ENABLED.
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-nick"))
         for path in WORKFLOWS.glob("*.yml"):
@@ -1069,8 +1099,8 @@ class WorkflowTests(unittest.TestCase):
         for workflow, key, job in signed:
             with self.subTest(workflow=workflow, job=key):
                 self.assertIsNone(signing_runner_problem(job["runs-on"]))
-        # A move to the Mini VMs or to a label the Hub does not know is refused.
-        for runner in (ORBIT_MINI_VM_RUNS_ON, _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-new"),
+        # A move to the retired Mini VMs or to a label the Hub does not know is refused.
+        for runner in (RETIRED_MINI_VM_RUNS_ON, _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-new"),
                        "orbit-mini-vm", "xcode-28", ["orbit-studio", "orbit-mini-vm"], "${{ inputs.runner }}"):
             with self.subTest(refused=runner):
                 self.assertIsNotNone(signing_runner_problem(runner))
@@ -1130,12 +1160,11 @@ class WorkflowTests(unittest.TestCase):
         )
         for (wf_name, job_name), expected_expr in REVIEWED_PR_SELF_HOSTED_RUNS_ON.items():
             is_linux = "'orbit-linux'" in expected_expr
-            is_mini_vm = "'orbit-mini-vm'" in expected_expr
             is_studio = "'orbit-studio'" in expected_expr
-            flag_var = "ORBIT_LINUX_CI_ENABLED" if is_linux else ("ORBIT_MINI_VM_ENABLED" if is_mini_vm else "ORBIT_NICK_CI_ENABLED")
-            other_flag_var = "ORBIT_NICK_CI_ENABLED" if (is_linux or is_mini_vm) else "ORBIT_MINI_VM_ENABLED"
-            runner_label = "orbit-linux" if is_linux else ("orbit-mini-vm" if is_mini_vm else ("orbit-studio" if is_studio else "orbit-nick"))
-            other_runner_label = "orbit-nick" if (is_linux or is_mini_vm) else "orbit-mini-vm"
+            flag_var = "ORBIT_LINUX_CI_ENABLED" if is_linux else "ORBIT_NICK_CI_ENABLED"
+            other_flag_var = "ORBIT_NICK_CI_ENABLED" if is_linux else "ORBIT_MINI_VM_ENABLED"
+            runner_label = "orbit-linux" if is_linux else ("orbit-studio" if is_studio else "orbit-nick")
+            other_runner_label = "orbit-nick" if is_linux else "orbit-mini-vm"
             self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
             # Never derive runner labels directly from caller inputs or upstream job outputs:
             # orbit-nick stays strictly static; orbit-linux only narrows the literal label via
@@ -1163,6 +1192,7 @@ class WorkflowTests(unittest.TestCase):
                 ["orbit-nick"],
                 ["self-hosted", "orbit-nick"],
                 "${{ vars.ORBIT_MINI_VM_RUNNER }}",
+                RETIRED_MINI_VM_RUNS_ON,
                 "${{ inputs.runner }}",
                 "${{ needs.plan.outputs.runner }}",
                 expected_expr.replace(f"vars.{flag_var} == 'true' && ", ""),
@@ -1370,7 +1400,7 @@ class WorkflowTests(unittest.TestCase):
         job_specs = (
             ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
-            ("macos-ipc.yml", "swift", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
+            ("macos-ipc.yml", "swift", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("apple-signing-inputs.yml", "build-conn-server", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
@@ -1584,7 +1614,7 @@ class WorkflowTests(unittest.TestCase):
                 )
 
                 # Negative cases -> hosted fallback
-                other_flag_key = "vars.ORBIT_NICK_CI_ENABLED" if flag_var != "ORBIT_NICK_CI_ENABLED" else "vars.ORBIT_MINI_VM_ENABLED"
+                other_flag_key = "vars.ORBIT_MINI_VM_ENABLED"
                 negatives = [
                     ("flag missing (PR)", {k: v for k, v in pr_base.items() if k != flag_key}),
                     ("flag empty (PR)", pr_base | {flag_key: ""}),
@@ -2064,9 +2094,9 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
 
-        # macos-agent routes to fast physical Macs (orbit-studio); light macos-ipc routes to orbit-mini-vm.
+        # macos-agent and macos-ipc route to fast physical Macs (orbit-studio).
         self.assertEqual(job["runs-on"], ORBIT_STUDIO_RUNS_ON)
-        self.assertEqual(load("macos-ipc.yml")["jobs"]["swift"]["runs-on"], ORBIT_MINI_VM_RUNS_ON)
+        self.assertEqual(load("macos-ipc.yml")["jobs"]["swift"]["runs-on"], ORBIT_STUDIO_RUNS_ON)
 
         # Repo-pinned Rust 1.100.1 verified against rust-toolchain.toml.
         pin = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
@@ -3171,7 +3201,7 @@ class WorkflowTests(unittest.TestCase):
                                  "macos-cache-warmup.yml gpui-cache", "macos-cache-warmup.yml ios-cache",
                                  "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio", "orbit-mini-vm", "orbit-proof"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio", "orbit-proof"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),
@@ -5643,7 +5673,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
 
     def test_release_outputs_and_apple_signing_plan_use_push_before(self):
         outputs = self.jobs["plan"]["outputs"]
-        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed"):
+        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed", "bus_changed"):
             self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
             self.assertEqual(self.plan_steps["release_plan"]["env"]["PLAN_" + key.upper()],
                              f"${{{{ steps.plan.outputs.{key} }}}}", key)
@@ -5659,12 +5689,12 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         env = {"PUSH_BEFORE": "b" * 40,
                "PLAN_RELEASES": '["orbit-agent"]', "PLAN_RELEASE_PACKAGES": '{"orbit-agent":"orbit-agent"}',
                "PLAN_HUB_CHANGED": "false",
-               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false"}
+               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "PLAN_BUS_CHANGED": "false"}
         status, outputs, _, log = run_step(script, env)
         self.assertEqual(status, 0, log)
         self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
                                   'hub_changed=false\n'
-                                  'agent_changed=true\ndns_changed=false\nsupplement_agent_base=\n')
+                                  'agent_changed=true\ndns_changed=false\nbus_changed=false\nsupplement_agent_base=\n')
 
     def test_canonical_main_push_supplements_from_builds_main(self):
         script = self.plan_steps["release_plan"]["run"]
@@ -5675,10 +5705,11 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
             "GITHUB_SERVER_URL": "https://github.com", "GH_TOKEN": "tok",
             "PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}",
             "PLAN_HUB_CHANGED": "false", "PLAN_AGENT_CHANGED": "false", "PLAN_DNS_CHANGED": "false",
+            "PLAN_BUS_CHANGED": "false",
         }
         expected = (
             'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
-            'hub_changed=false\nagent_changed=true\ndns_changed=false\n'
+            'hub_changed=false\nagent_changed=true\ndns_changed=false\nbus_changed=false\n'
             f'supplement_agent_base={"a" * 40}\n'
         )
         stubs = (

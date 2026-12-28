@@ -38,6 +38,12 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
         relocate::KIND => return relocate::resume(state, op),
+        kinds::firewall::ALLOW | kinds::firewall::DENY | kinds::firewall::REMOVE => {
+            op.input["rule_id"].as_i64()?;
+            Resumed::from(
+                Box::pin(orbit_hub_nodes::operations::firewall::resume(s, op.clone())) as Job,
+            )
+        }
         kinds::tools::UPDATE
             if op.status == db::Status::Queued
                 && op.input["manager"]
@@ -153,7 +159,7 @@ mod resume_tests {
             (Outcome::SwitchedBack, "hub.release_switched_back"),
         ] {
             let (mut op, _) = records::admit(
-                "gateway",
+                "hub",
                 records::Admission {
                     commit: &commit,
                     previous: &previous,
@@ -196,7 +202,7 @@ mod resume_tests {
     #[tokio::test]
     async fn every_durable_kind_has_a_recovery_job() {
         let state = AppState::offline().await;
-        let node_add = json!({"name": "n", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "gateway",
+        let node_add = json!({"name": "n", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "hub",
             "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
             "harden_ssh": true, "roles": []});
         let transfer_from = |source: &str, destination: &str| {
@@ -227,6 +233,9 @@ mod resume_tests {
                     "transfer": "0123456789abcdef", "previous": "active", "instance_ids": [4]
                 }),
             ),
+            (firewall::ALLOW, json!({"rule_id": 3})),
+            (firewall::DENY, json!({"rule_id": 3})),
+            (firewall::REMOVE, json!({"rule_id": 3})),
             (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
             (
                 kind::NODE_CONVERGE,
@@ -270,7 +279,6 @@ mod resume_tests {
             (kind::PROCESS_UPDATE, json!({"process": 2})),
             (kind::PROCESS_START, json!({"process": 2})),
             (kind::PROCESS_DESTROY, json!({"process": 2})),
-            (firewall::ALLOW, json!({"rule_id": 3})),
             (tools::INSTALL, json!({"tool_id": 1, "previous": null})),
             (tools::CONVERGE, json!({"tool_ids": [1, 2]})),
             (

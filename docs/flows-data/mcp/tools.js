@@ -9,7 +9,7 @@
       "  %% kind: mcp.tools",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=control tone=blue",
+      "  %% lane G icon=hub pill=control tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  %% lane H icon=server pill=handlers tone=amber",
       "  participant C as HTTP / MCP<br/>MCP client",

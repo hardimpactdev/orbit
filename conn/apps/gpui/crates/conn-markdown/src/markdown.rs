@@ -34,7 +34,8 @@ use crate::link_glint;
 use crate::link_hover::{LinkHoverEvent, Rect, link_anchor};
 use crate::selection::{FlowInfo, FlowProbe, PressSlot, SelectableFlow, SelectionScope};
 use crate::thread_links::{
-    ProsePart, ThreadDirectory, ThreadLink, chip_label, parse_thread_link, split_bare_links,
+    ProsePart, ThreadDirectory, ThreadLink, chip_label, is_whole_web_link, parse_thread_link,
+    split_bare_links, web_link_at,
 };
 use conn_desktop::control::{is_conn_scheme, parse_deep_link};
 use conn_ui::a11y::ConnA11yExt as _;
@@ -906,8 +907,9 @@ fn collect_inline(node: &Node, style: InlineStyle, link: Option<&str>, out: &mut
     }
 }
 
-/// Prose text. A thread link written out in it (`conn://thread/<env>/<thread>`) becomes a link
-/// span of its own, so it renders as a chip like a Markdown link to the thread does.
+/// Prose text. A link written out in it becomes a link span of its own: a thread link
+/// (`conn://thread/<env>/<thread>`) renders as a chip like a Markdown link to the thread does, and
+/// a web address GFM leaves alone (`http://my_app:3000`) as a web link.
 fn push_text(out: &mut Vec<InlineSpan>, text: &str, style: InlineStyle, link: Option<&str>) {
     if link.is_some() {
         return push_span(out, text, style, link);
@@ -915,7 +917,7 @@ fn push_text(out: &mut Vec<InlineSpan>, text: &str, style: InlineStyle, link: Op
     for part in split_bare_links(text) {
         match part {
             ProsePart::Text(text) => push_span(out, &text, style, None),
-            ProsePart::ThreadLink(url) | ProsePart::DocumentLink(url) => {
+            ProsePart::ThreadLink(url) | ProsePart::DocumentLink(url) | ProsePart::WebLink(url) => {
                 push_span(out, &url, style, Some(&url));
             }
         }
@@ -2106,7 +2108,8 @@ enum ClickTarget {
 }
 
 /// Renders plain multi-line user text while turning embedded thread links (`conn://thread/...`,
-/// `orbit://thread/...`), `file://...` URLs, and Markdown file/thread links into inline chips.
+/// `orbit://thread/...`), `file://...` URLs, and Markdown file/thread links into inline chips, and
+/// web addresses and Markdown web links into links.
 pub fn render_plain_with_inline_links(
     id: &str,
     text: &str,
@@ -2137,9 +2140,9 @@ pub fn render_plain_with_inline_links(
     col.into_any_element()
 }
 
-/// Parses one line of plain user text into inline spans, recognizing Markdown thread/file links,
-/// bare `file://` URLs, and bare `conn://thread/...` / `orbit://thread/...`
-/// links without invoking full Markdown block syntax.
+/// Parses one line of plain user text into inline spans, recognizing Markdown thread/file/web
+/// links, bare `file://`, `http://` and `https://` URLs, and bare `conn://thread/...` /
+/// `orbit://thread/...` links without invoking full Markdown block syntax.
 fn parse_plain_inline_spans(line: &str, workspace_root: Option<&str>) -> Vec<InlineSpan> {
     let mut out = Vec::new();
     let mut plain_start = 0;
@@ -2159,6 +2162,15 @@ fn parse_plain_inline_spans(line: &str, workspace_root: Option<&str>) -> Vec<Inl
             flush_plain(&mut out, &line[plain_start..cursor]);
             push_span(&mut out, &label, InlineStyle::default(), Some(target));
             cursor += end_rel;
+            plain_start = cursor;
+            continue;
+        }
+        // Taken whole here, so nothing inside the address (`?open=file:///a.rs`) is read as a link.
+        if let Some(web) = web_link_at(line, cursor) {
+            flush_plain(&mut out, &line[plain_start..cursor]);
+            let url = &line[web.clone()];
+            push_span(&mut out, url, InlineStyle::default(), Some(url));
+            cursor = web.end;
             plain_start = cursor;
             continue;
         }
@@ -2244,7 +2256,16 @@ fn parse_plain_markdown_link<'a>(
     if !after.starts_with('(') {
         return None;
     }
-    let close_paren = after.get(1..)?.find(')')? + 1;
+    // The `)` that closes the destination, past any pair inside it (`…/Rust_(language)`).
+    let mut depth = 0_usize;
+    let close_paren = after.char_indices().find_map(|(index, ch)| {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(index)
+    })?;
     let target = after[1..close_paren].trim();
     let target = target
         .strip_prefix('<')
@@ -2255,6 +2276,7 @@ fn parse_plain_markdown_link<'a>(
     }
     let is_supported = parse_thread_link(target).is_some()
         || conn_desktop::control::parse_document_link(target).is_some()
+        || is_whole_web_link(target)
         || resolve_markdown_file_link(target, workspace_root).is_some();
     if !is_supported {
         return None;
@@ -2929,21 +2951,10 @@ fn build_styled_text_with_targets(
             Some(ClickTarget::Thread(link.clone()))
         } else if let Some(url) = &span.link {
             Some(link_click_target(url, file_links_enabled, workspace_root))
-        } else if span.style.code && file_links_enabled {
-            resolve_clickable_file_path(&span.text, workspace_root).map(|location| {
-                ClickTarget::WorkspaceFile(FileLink {
-                    location,
-                    relative: written_relative(&span.text),
-                })
-            })
+        } else if span.style.code {
+            code_click_target(&span.text, file_links_enabled, workspace_root)
         } else {
             None
-        };
-        let is_clickable_file = matches!(target, Some(ClickTarget::WorkspaceFile(_)));
-        let code_color = if is_clickable_file {
-            hsla(tokens.info_foreground)
-        } else {
-            prose_override.unwrap_or_else(|| hsla(tokens.foreground))
         };
         let chip_font = || gpui_kit::Font {
             family: SANS_FONT_FAMILY.into(),
@@ -2958,6 +2969,19 @@ fn build_styled_text_with_targets(
             } else {
                 accent
             }
+        };
+        let link_color = chip_ink(hsla(tokens.info_foreground));
+        // Code that opens something reads as a link; a link that goes nowhere stays plain code.
+        let opens = target.as_ref().is_some_and(|target| match target {
+            ClickTarget::Url(url) => opens_externally(url),
+            ClickTarget::WorkspaceFile(_) | ClickTarget::Thread(_) | ClickTarget::DeepLink(_) => {
+                true
+            }
+        });
+        let code_color = if opens {
+            link_color
+        } else {
+            prose_override.unwrap_or_else(|| hsla(tokens.foreground))
         };
 
         // Custom descriptive link text (`[see the spacing rules](file:///.../timeline_spacing.rs#L32-L36)`):
@@ -3141,11 +3165,11 @@ fn build_styled_text_with_targets(
         } else if span.link.is_some() {
             (
                 sans(span.style.bold, span.style.italic),
-                hsla(tokens.info_foreground),
+                link_color,
                 None,
                 Some(UnderlineStyle {
                     thickness: px(1.0),
-                    color: Some(hsla(tokens.info_foreground)),
+                    color: Some(link_color),
                     wavy: false,
                 }),
             )
@@ -3572,6 +3596,32 @@ fn link_click_target(
         });
     }
     ClickTarget::Url(url.to_owned())
+}
+
+/// What a click on inline code that is not itself a link opens: the web address it spells out,
+/// or the workspace file it names. Any other code (a command, a flag) opens nothing.
+fn code_click_target(
+    code: &str,
+    file_links_enabled: bool,
+    workspace_root: Option<&str>,
+) -> Option<ClickTarget> {
+    let written = code.trim();
+    if is_whole_web_link(written) {
+        return Some(link_click_target(
+            written,
+            file_links_enabled,
+            workspace_root,
+        ));
+    }
+    if !file_links_enabled {
+        return None;
+    }
+    resolve_clickable_file_path(code, workspace_root).map(|location| {
+        ClickTarget::WorkspaceFile(FileLink {
+            location,
+            relative: written_relative(code),
+        })
+    })
 }
 
 /// Whether a clicked link may go to the system's URL handler: it has a scheme, and that scheme
@@ -4621,6 +4671,196 @@ mod tests {
             InlineLook::default(),
         )
         .targets
+    }
+
+    #[test]
+    fn a_web_address_in_inline_code_is_a_link_with_the_web_menu() {
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+        let flow = |markdown: &str| {
+            build_styled_text_with_targets(
+                &paragraph_spans(markdown),
+                &tokens,
+                None,
+                Some("/repo"),
+                true,
+                None,
+                None,
+                InlineLook::default(),
+            )
+        };
+        for url in [
+            "https://menbasic.test",
+            "http://localhost:3000/app",
+            "HTTP://beast:8080/x?y=(1)",
+        ] {
+            let StyledFlow {
+                text,
+                runs,
+                ranges,
+                targets,
+                ..
+            } = flow(&format!("`{url}`"));
+            assert_eq!(targets, vec![ClickTarget::Url(url.to_owned())]);
+            assert_eq!(
+                menu_targets(&ranges, &targets),
+                vec![(0..text.len(), LinkMenuTarget::Web(url.to_owned()))]
+            );
+            // Still code on its background, in the link colour.
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].font.family.as_ref(), MONO_FONT_FAMILY);
+            assert!(runs[0].background_color.is_some());
+            assert_eq!(runs[0].color, hsla(tokens.info_foreground));
+        }
+        for code in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "curl https://menbasic.test",
+            "menbasic.test",
+            "localhost:3000",
+            "https://",
+            "https://...",
+            "https://{host}/x",
+            "http:localhost",
+            "--url=https://menbasic.test",
+            "conn://app/welcome",
+        ] {
+            let StyledFlow { runs, targets, .. } = flow(&format!("`{code}`"));
+            assert!(
+                !targets
+                    .iter()
+                    .any(|target| matches!(target, ClickTarget::Url(_))),
+                "{code}: {targets:?}"
+            );
+            if targets.is_empty() {
+                assert_eq!(runs[0].color, hsla(tokens.foreground), "{code}");
+            }
+        }
+        assert!(matches!(
+            flow("`src/app.rs`").targets.as_slice(),
+            [ClickTarget::WorkspaceFile(_)]
+        ));
+        // Spelled as code or as prose, the Hub's address of a document opens in the app.
+        let document = "https://hub.orbit/api/v1/projects/orbit/documents/341/content";
+        assert_eq!(
+            flow(&format!("`{document}`")).targets,
+            vec![ClickTarget::DeepLink(document.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_bare_web_address_in_prose_is_a_link_whatever_its_host() {
+        let web = |url: &str| ClickTarget::Url(url.to_owned());
+        for (markdown, url) in [
+            ("Open http://localhost:3000 now", "http://localhost:3000"),
+            (
+                "Check http://beast:8080/health.",
+                "http://beast:8080/health",
+            ),
+            ("Live (https://menbasic.test)", "https://menbasic.test"),
+            ("Live (http://localhost:3000)", "http://localhost:3000"),
+            ("**http://localhost:3000**", "http://localhost:3000"),
+            (
+                "http://localhost:3000/?a=1&b=2, ok",
+                "http://localhost:3000/?a=1&b=2",
+            ),
+            (
+                "https://x.test/?next=/conn://thread/e1/t1",
+                "https://x.test/?next=/conn://thread/e1/t1",
+            ),
+            ("<https://a.test/x>", "https://a.test/x"),
+            ("[site](http://localhost:3000)", "http://localhost:3000"),
+            // GFM links no host with an underscore; the prose scanner does.
+            ("Up (http://my_app:3000/x).", "http://my_app:3000/x"),
+        ] {
+            assert_eq!(click_targets(markdown), vec![web(url)], "{markdown}");
+        }
+        for markdown in ["An http:// prefix", "localhost:3000", "javascript:alert(1)"] {
+            assert_eq!(click_targets(markdown), Vec::new(), "{markdown}");
+        }
+    }
+
+    #[test]
+    fn user_text_links_bare_and_markdown_web_addresses() {
+        for (line, expected) in [
+            (
+                "see https://menbasic.test.",
+                ("https://menbasic.test", "https://menbasic.test"),
+            ),
+            (
+                "(http://localhost:3000)",
+                ("http://localhost:3000", "http://localhost:3000"),
+            ),
+            (
+                "[site](https://menbasic.test)!",
+                ("site", "https://menbasic.test"),
+            ),
+            (
+                "[Rust](https://a.test/Rust_(language))",
+                ("Rust", "https://a.test/Rust_(language)"),
+            ),
+            (
+                "http://localhost/?open=file:///tmp/a.rs",
+                (
+                    "http://localhost/?open=file:///tmp/a.rs",
+                    "http://localhost/?open=file:///tmp/a.rs",
+                ),
+            ),
+        ] {
+            assert_eq!(
+                linked(&parse_plain_inline_spans(line, None)),
+                vec![expected],
+                "{line}"
+            );
+        }
+        for line in [
+            "[x](javascript:alert(1))",
+            "[x](data:text/html,hi)",
+            "[x](vbscript:y)",
+            "[x](https://)",
+            "[x](menbasic.test)",
+            "menbasic.test and localhost:3000",
+        ] {
+            let spans = parse_plain_inline_spans(line, None);
+            assert!(linked(&spans).is_empty(), "{line}: {spans:?}");
+            assert_eq!(spans_text(&spans), line);
+        }
+    }
+
+    /// The marks that end a path are the address's own, and the ones that close emphasis around it
+    /// are not: what a click opens and Copy Link writes.
+    #[test]
+    fn a_user_messages_address_keeps_the_marks_that_end_its_path() {
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+        let tests = "https://forge.test/org/repo/tree/main/__tests__";
+        let health = "http://localhost:9200/_cluster/health";
+        for (line, url) in [
+            (tests.to_owned(), tests),
+            (format!("See {tests}."), tests),
+            (format!("**{tests}**"), tests),
+            (format!("**see {tests}**."), tests),
+            (format!("_See {tests}_"), tests),
+            (format!("_Check {health}._"), health),
+            (format!("_Check {health}_"), health),
+        ] {
+            let StyledFlow {
+                ranges, targets, ..
+            } = build_styled_text_with_targets(
+                &parse_plain_inline_spans(&line, None),
+                &tokens,
+                None,
+                None,
+                false,
+                None,
+                None,
+                InlineLook::default(),
+            );
+            assert_eq!(targets, vec![ClickTarget::Url(url.to_owned())], "{line}");
+            let menu: Vec<_> = menu_targets(&ranges, &targets)
+                .into_iter()
+                .map(|(_, target)| target)
+                .collect();
+            assert_eq!(menu, vec![LinkMenuTarget::Web(url.to_owned())], "{line}");
+        }
     }
 
     #[test]

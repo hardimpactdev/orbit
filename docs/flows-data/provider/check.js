@@ -9,7 +9,7 @@
       "  %% kind: provider.check",
       "  autonumber",
       "  %% lane C icon=terminal pill=trigger tone=gray",
-      "  %% lane G icon=gateway pill=decides tone=blue",
+      "  %% lane G icon=hub pill=decides tone=blue",
       "  %% lane V icon=server pill=feeds tone=amber",
       "  %% lane T icon=workflow pill=works tone=green",
       "  participant C as Project schedule or caller<br/>Hub scheduler · HTTP · MCP",

@@ -88,6 +88,7 @@ enum Command {
     HubRestore,
     HubRename,
     NatsConfig,
+    BusConfig,
     FleetCa,
     ActionsPreflight,
     BrokerProbe,
@@ -113,6 +114,8 @@ impl Command {
             Some(hub_restore::COMMAND) => Self::HubRestore,
             Some(hub_rename::COMMAND) => Self::HubRename,
             Some("nats-config") => Self::NatsConfig,
+            Some("bus-config") if rest.is_empty() => Self::BusConfig,
+            Some("bus-config") => return Err("bus-config takes no arguments"),
             Some("fleet-ca") => Self::FleetCa,
             Some("actions-preflight") => Self::ActionsPreflight,
             Some("broker-probe") => Self::BrokerProbe,
@@ -168,6 +171,17 @@ fn main() -> ExitCode {
         Command::NatsConfig => match nats_config::from_env(app::tool, app::offline_tool) {
             Ok(config) => {
                 print!("{config}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("orbit-hub: {err:#}");
+                ExitCode::FAILURE
+            }
+        },
+        // `orbit-hub bus-config` prints a config for the message bus that runs beside the Hub, its private key in it.
+        Command::BusConfig => match bus_config() {
+            Ok(config) => {
+                println!("{}", config.as_str());
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -332,6 +346,7 @@ fn every_known_command_line_is_accepted() {
         Command::HubRename
     ));
     assert!(matches!(parse(&["nats-config"]), Command::NatsConfig));
+    assert!(matches!(parse(&["bus-config"]), Command::BusConfig));
     assert!(matches!(parse(&["fleet-ca", "show"]), Command::FleetCa));
     assert!(matches!(
         parse(&["actions-preflight"]),
@@ -382,6 +397,123 @@ fn unknown_command_lines_are_refused() {
     // The framework would refuse this one too, but only after the migrations.
     let error = Command::parse(&["serve".into(), "--bogus".into()]).unwrap_err();
     assert_eq!(error, "serve takes no arguments");
+    let error = Command::parse(&["bus-config".into(), "--bogus".into()]).unwrap_err();
+    assert_eq!(error, "bus-config takes no arguments");
+}
+
+/// `bus-config`: a new config for the `orbit-bus` that runs beside the Hub, at the Hub's own address (`ORBIT_SERVING_NODE`,
+/// `ORBIT_SERVING_ADDRESS`), as JSON.
+fn bus_config() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let network = access::WireGuardNetwork::from_env()?;
+    let serving = orbit_hub_core::state::Serving::from_env(network)?
+        .context("ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS are required")?;
+    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
+    orbit_hub_core::state::refuse_competing_database(db_path.as_ref())?;
+    let app = app::tool(&db_path, Some(network));
+    bus_config_in(app, &serving, db_path.as_ref())
+}
+
+/// The config under the Fleet Root CA in the database at `db_path`, which gets one when it has none. The Hub's own node holds
+/// the `bus` role from then on. The database stays at the schema it has: the Hub that serves from it owns that, and only one
+/// that knows the role has the index that keeps it on one node.
+fn bus_config_in(
+    app: laravel::Application,
+    serving: &orbit_hub_core::state::Serving,
+    db_path: &std::path::Path,
+) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    anyhow::ensure!(
+        orbit_hub_core::bus_role::knows_role(db_path),
+        "the Hub's database does not know the bus role yet: start this Hub release once first"
+    );
+    let config = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(app.scope(async move || {
+            app::check_key()?;
+            let now = chrono::Utc::now();
+            let config = orbit_hub_core::bus_role::server(&serving.node, serving.address, now)
+                .await
+                .map_err(|error| laravel::Error::msg(error.to_string()))?;
+            orbit_hub_core::bus_role::hold_beside_hub(&serving.node, now)
+                .await
+                .map_err(laravel::Error::msg)?;
+            Ok::<_, laravel::Error>(config)
+        }))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(zeroize::Zeroizing::new(serde_json::to_string(&config)?))
+}
+
+/// `bus-config` leaves the schema and an older or missing database alone, and gives the Hub's own agentless node the role.
+#[test]
+fn bus_config_prints_a_config_without_upgrading_the_database() {
+    use laravel::crypt::{Cipher, Encrypter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("hub.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let serving = orbit_hub_core::state::Serving {
+        node: "hub".into(),
+        address: "10.44.0.1".parse().unwrap(),
+    };
+    let tool = || {
+        app::testing_on(
+            &db_path,
+            &key,
+            bus::fake::Agent::new(|_, _| Ok(serde_json::Value::Null)),
+        )
+    };
+
+    let missing = dir.path().join("missing.db");
+    let error = bus_config_in(tool(), &serving, &missing).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("start this Hub release once first"),
+        "{error}"
+    );
+    assert!(!missing.exists());
+
+    let run = |work: std::pin::Pin<Box<dyn std::future::Future<Output = laravel::Result<()>>>>| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(tool().scope(async move || work.await))
+            .unwrap();
+    };
+    run(Box::pin(async {
+        app::migrate().await?;
+        db::insert_node("hub", "10.44.0.1", &[], chrono::Utc::now()).await?;
+        db::return_node_to_agentless("hub").await?;
+        Ok(())
+    }));
+    let schema = || -> i64 {
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM migrations", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = schema();
+    let first = bus_config_in(tool(), &serving, &db_path).unwrap();
+    let second = bus_config_in(tool(), &serving, &db_path).unwrap();
+    assert_ne!(*first, *second, "each config has a key of its own");
+    assert_eq!(schema(), before);
+    let config: serde_json::Value = serde_json::from_str(&second).unwrap();
+    assert_eq!(config["listen"], "10.44.0.1:4470");
+    let fields: std::collections::BTreeSet<_> = config.as_object().unwrap().keys().collect();
+    let fields: Vec<_> = fields.into_iter().collect();
+    assert_eq!(
+        fields,
+        ["certificate", "key", "listen", "root"],
+        "what orbit-bus reads"
+    );
+    assert!(config["key"].as_str().unwrap().contains("PRIVATE KEY"));
+    run(Box::pin(async {
+        let holders = db::node_settings::role_holders("bus").await?;
+        assert_eq!(holders, [("hub".to_owned(), "active".to_owned())]);
+        Ok(())
+    }));
 }
 
 const FLEET_CA_USAGE: &str = "usage: orbit-hub fleet-ca generate [--replace]

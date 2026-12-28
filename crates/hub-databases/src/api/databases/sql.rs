@@ -295,9 +295,9 @@ pub(super) mod tests {
         assert_eq!(res["error"]["code"], "database.server_inactive");
     }
 
-    /// A node whose agent never answers a call: the read fails as a bad gateway, with no Operation.
+    /// A node whose agent never answers a call: the read fails as `bad_gateway`, with no Operation.
     #[laravel::test(app = crate::app::testing)]
-    async fn a_read_on_a_node_that_cannot_answer_is_a_bad_gateway(app: Application) {
+    async fn a_read_on_a_node_that_cannot_answer_fails_without_an_operation(app: Application) {
         let s = state(&app).await;
         active_database().await;
         let (status, res) = call(

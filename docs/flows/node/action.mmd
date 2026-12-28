@@ -4,7 +4,7 @@ sequenceDiagram
   %% kind: node.action
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane GW icon=hub pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
@@ -14,7 +14,7 @@ sequenceDiagram
   %% deviation: debugging endpoint for allow-listed agent actions with WireGuard peer identity, redaction check, and JetStream orders/receipts — no Orbit predecessor
   C->>GW: node:action<br/>POST /api/v1/nodes/{node}/actions
   %%> Request:
-  %%> - `POST /api/v1/nodes/{node}/actions` with `kind` (one of the 18 allow-listed debug actions) and optional `params`
+  %%> - `POST /api/v1/nodes/{node}/actions` with `kind` (one of the 7 allow-listed debug actions) and optional `params`
   Note over GW: Validate kind, secrets, node<br/>WireGuard peer · allow-list · redactor · SQLite
   %%> Requirements:
   %%> - checks WireGuard peer identity and node access (`403`)

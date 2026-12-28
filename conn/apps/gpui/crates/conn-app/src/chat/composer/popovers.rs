@@ -1,6 +1,6 @@
 //! One composer popover at a time (Nick, #323).
 //!
-//! The model picker, the permission menus, the context meter, the implement menu, the prompt
+//! The model picker, the machine picker, the permission menus, the context meter, the implement menu, the prompt
 //! stash and the branch and workspace pickers each own an `open` flag that their trigger flips.
 //! Rather than make every trigger close the others, [`Composer::keep_one_popover`] runs before
 //! each render: when more than one is open it keeps the one that opened last and closes the rest.
@@ -13,6 +13,7 @@ use super::Composer;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Popover {
     ModelPicker,
+    Machine,
     FooterPermissions,
     Implement,
     ContextMeter,
@@ -35,6 +36,7 @@ impl Composer {
     fn open_popovers(&self) -> Vec<Popover> {
         let flags = [
             (Popover::ModelPicker, self.model_picker_open),
+            (Popover::Machine, self.machine_menu_open),
             (Popover::FooterPermissions, self.footer_permissions_open),
             (Popover::Implement, self.implement_menu_open),
             (Popover::ContextMeter, self.context_meter_open),
@@ -55,6 +57,7 @@ impl Composer {
                 self.picker_settings.reset();
                 self.permission_preview = None;
             }
+            Popover::Machine => self.machine_menu_open = false,
             Popover::FooterPermissions => self.footer_permissions_open = false,
             Popover::Implement => self.implement_menu_open = false,
             Popover::ContextMeter => self.context_meter_open = false,

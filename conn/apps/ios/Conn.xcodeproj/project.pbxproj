@@ -11,6 +11,7 @@
 		065568327293027BBAC6D5A6 /* ConnCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2FD75455596219E78B67B80B /* ConnCore.xcframework */; };
 		086E11C4D2557C0F73E0B7FA /* ConnSymbols.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5E65CBEE5DAA2A531FDBEFB8 /* ConnSymbols.xcassets */; };
 		08B78CB940C77DD796F99FE7 /* Dictation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5EB1DEDCC9F3900D76DCF92 /* Dictation.swift */; };
+		0E4981B97EA2BAB0FD745073 /* WebLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCBF657450F2DE6B3FCC4E0E /* WebLink.swift */; };
 		0E762194DEB1EEC9949DAFB1 /* ThreadMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 362BABC1D0CE218BFEC81CE0 /* ThreadMessages.swift */; };
 		11F90A4595F8C522E1A4F744 /* PullRequestsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A380BEABDE2E2C5A0D33192E /* PullRequestsTabView.swift */; };
 		126C19B374C5E0A4AEF38770 /* ComposerUploads.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A1EC2E9D961B52A03AA5595 /* ComposerUploads.swift */; };
@@ -176,6 +177,7 @@
 		F7425B395B824B6191534A3E /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		FAACE0A20EBC8600175A4B2C /* SettingsMicrophoneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsMicrophoneView.swift; sourceTree = "<group>"; };
 		FB7340F2E25B5730D8ACAED5 /* ThreadReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadReview.swift; sourceTree = "<group>"; };
+		FCBF657450F2DE6B3FCC4E0E /* WebLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebLink.swift; sourceTree = "<group>"; };
 		FE1AD029EE4A656FCF9F0368 /* QueuedMessagesUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuedMessagesUITests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -319,6 +321,7 @@
 				D20A6DB48E5FE229DD63A44B /* ThreadWorktreeCard.swift */,
 				7008F6E4031009E6DD67DF79 /* TimelineEntryViews.swift */,
 				B7E66C7A039E6AF64A272AF6 /* VoiceSettings.swift */,
+				FCBF657450F2DE6B3FCC4E0E /* WebLink.swift */,
 				9801FA3C8411705F36721B72 /* WorkspaceRootView.swift */,
 			);
 			path = Conn;
@@ -518,6 +521,7 @@
 				311ACDAE17B1C7CD799417FD /* ThreadWorktreeCard.swift in Sources */,
 				A399F8620E541780A63B7B9B /* TimelineEntryViews.swift in Sources */,
 				40853AC6C7D49A4AAA5C19F9 /* VoiceSettings.swift in Sources */,
+				0E4981B97EA2BAB0FD745073 /* WebLink.swift in Sources */,
 				9ADD2E6E60470D1BC518EDF1 /* WorkspaceRootView.swift in Sources */,
 				418D760D3144BAD26EF87FFA /* conn_ffi.swift in Sources */,
 			);

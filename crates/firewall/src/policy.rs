@@ -252,6 +252,9 @@ pub struct HostPolicy {
     /// Admission only, so these do not affect the rendered table or its hash.
     #[serde(skip)]
     pub protected_wireguard_ports: Vec<u16>,
+    /// The UDP port of the fleet's message bus on the node that runs it, open on the `WireGuard` interface only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_port: Option<u16>,
     /// Instance bridge interface name (such as `orbitinst0`), if the node hosts Incus containers.
     pub incus_bridge: Option<String>,
     /// Host TCP ports reachable from `incus_bridge` (such as `3128` for `orbit-proxy` and Caddy `8443`).
@@ -290,6 +293,7 @@ impl HostPolicy {
             wireguard_interface: None,
             wireguard_ports: Vec::new(),
             protected_wireguard_ports: Vec::new(),
+            bus_port: None,
             incus_bridge: None,
             bridge_input_ports: Vec::new(),
             role_ports: Vec::new(),
@@ -350,6 +354,7 @@ impl HostPolicy {
         if self.ssh_ports.is_empty()
             || self.ssh_ports.contains(&0)
             || self.wireguard_ports.contains(&0)
+            || self.bus_port == Some(0)
             || self.bridge_input_ports.contains(&0)
             || self
                 .wireguard_interface
@@ -782,6 +787,13 @@ pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, A
         let mut wg = Vec::from(l4(Protocol::Udp.number()));
         wg.extend(port(&p.to_string(), 2));
         out.push(accept("wireguard", wg));
+    }
+    // Before the operator rules: they never cut the fleet off from its message bus.
+    if let (Some(bus), Some(wg)) = (host.bus_port, &host.wireguard_interface) {
+        let mut e = Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ));
+        e.extend(l4(Protocol::Udp.number()));
+        e.extend(port(&bus.to_string(), 2));
+        out.push(accept("bus", e));
     }
     out
 }

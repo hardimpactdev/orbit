@@ -221,7 +221,7 @@ fn fixture(prefix: &str) -> (tempfile::TempDir, Files, FakeHost, SetupConfig, In
     };
     let input = Input::from_params(&json!({
         "login_user": "orbit",
-        "public_key": "ssh-ed25519 GATEWAY",
+        "public_key": "ssh-ed25519 HUB",
         "harden_ssh": false,
     }))
     .unwrap();
@@ -251,7 +251,7 @@ fn setup_installs_the_fleet_root_after_packages_and_refreshes_only_when_needed()
     let input = |pem| {
         Input::from_params(&json!({
             "login_user": "orbit",
-            "public_key": "ssh-ed25519 GATEWAY",
+            "public_key": "ssh-ed25519 HUB",
             "harden_ssh": false,
             "fleet_root_ca": pem,
         }))
@@ -320,7 +320,7 @@ fn setup_refuses_invalid_fleet_roots_and_symlinks_before_package_changes() {
     let params = |pem| {
         json!({
             "login_user": "orbit",
-            "public_key": "ssh-ed25519 GATEWAY",
+            "public_key": "ssh-ed25519 HUB",
             "harden_ssh": false,
             "fleet_root_ca": pem,
         })
@@ -409,7 +409,7 @@ fn converge_installs_the_fleet_root_on_a_node_with_no_roles() {
 fn defaults_include_all_orbit_base_packages_and_resolute_release() {
     let input = Input::from_params(&json!({
         "login_user": "orbit",
-        "public_key": "ssh-ed25519 GATEWAY",
+        "public_key": "ssh-ed25519 HUB",
         "harden_ssh": true,
     }))
     .unwrap();
@@ -449,7 +449,7 @@ fn restores_owned_dns_before_account_creation_and_repeats_without_duplicate_keys
         assert_eq!(fs::metadata(home.join(dir)).unwrap().mode() & 0o777, 0o700);
     }
     let keys = home.join(".ssh/authorized_keys");
-    assert_eq!(fs::read_to_string(&keys).unwrap(), "ssh-ed25519 GATEWAY\n");
+    assert_eq!(fs::read_to_string(&keys).unwrap(), "ssh-ed25519 HUB\n");
     assert_eq!(fs::metadata(&keys).unwrap().mode() & 0o777, 0o600);
     let sudoers = files.path("/etc/sudoers.d/orbit-alt-orbit");
     assert_eq!(
@@ -490,7 +490,7 @@ fn restores_owned_dns_before_account_creation_and_repeats_without_duplicate_keys
     host.0.borrow_mut().sudo = true;
     host.0.borrow_mut().events.clear();
     apply(&files, &mut host, &cfg, &input).unwrap();
-    assert_eq!(fs::read_to_string(keys).unwrap(), "ssh-ed25519 GATEWAY\n");
+    assert_eq!(fs::read_to_string(keys).unwrap(), "ssh-ed25519 HUB\n");
     assert!(
         !host
             .0
@@ -754,7 +754,7 @@ fn preserves_existing_directory_modes_and_keys_and_refuses_linked_paths_before_p
     }
     assert_eq!(
         fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap(),
-        "unrelated key\nssh-ed25519 GATEWAY\n"
+        "unrelated key\nssh-ed25519 HUB\n"
     );
 }
 

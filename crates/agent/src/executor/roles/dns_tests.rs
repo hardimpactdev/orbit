@@ -9,20 +9,21 @@ use orbit_agent_vpn::dns::{
     verify_answers,
 };
 
+use super::super::server::socket_inodes;
 use super::*;
 
-fn pin() -> DnsBinaryPin {
-    DnsBinaryPin {
+fn pin() -> BinaryPin {
+    BinaryPin {
         commit: "a".repeat(40),
         sha256: "b".repeat(64),
-        url: "https://gateway.orbit/api/v1/hub/agent-assets/x/download?binary=orbit-dns".into(),
+        url: "https://hub.orbit/api/v1/hub/agent-assets/x/download?binary=orbit-dns".into(),
     }
 }
 
 fn published(listen: &str) -> Published {
     serde_json::from_value(json!({
         "listen": listen,
-        "zone": {"records": {"gateway.orbit": "10.6.0.2"}, "suffixes": {"test": "10.6.0.7"}}
+        "zone": {"records": {"hub.orbit": "10.6.0.2"}, "suffixes": {"test": "10.6.0.7"}}
     }))
     .unwrap()
 }
@@ -31,7 +32,7 @@ fn dual(listen: &str, lan: &str, hub: &str) -> Published {
     serde_json::from_value(json!({
         "listen": listen,
         "lan": lan,
-        "zone": {"records": {"gateway.orbit": hub}, "suffixes": {"test": "10.6.0.7"}}
+        "zone": {"records": {"hub.orbit": hub}, "suffixes": {"test": "10.6.0.7"}}
     }))
     .unwrap()
 }
@@ -60,7 +61,7 @@ struct FakeService {
 }
 
 impl Service for FakeService {
-    fn stage(&mut self, _: &DnsBinaryPin) -> Result<bool, String> {
+    fn stage(&mut self, _: &BinaryPin) -> Result<bool, String> {
         self.log.borrow_mut().push("stage");
         if self.fail_stage {
             return Err("checksum mismatch".into());
@@ -190,8 +191,8 @@ fn staging_failures_change_nothing() {
     assert_eq!(*log.borrow(), ["stage"]);
 
     // An invalid pin is refused before any download; the error never echoes the grant.
-    let bad = DnsBinaryPin {
-        url: "http://gateway.orbit/secret".into(),
+    let bad = BinaryPin {
+        url: "http://hub.orbit/secret".into(),
         ..pin()
     };
     let err = activate(&mut changing(&log), &file, Some(&bad)).unwrap_err();
@@ -386,7 +387,7 @@ impl Loopback {
 }
 
 impl Service for Loopback {
-    fn stage(&mut self, _: &DnsBinaryPin) -> Result<bool, String> {
+    fn stage(&mut self, _: &BinaryPin) -> Result<bool, String> {
         let changed = !self.staged;
         self.staged = true;
         Ok(changed)
@@ -520,7 +521,7 @@ fn cold_dns_install_starts_standalone_service_on_first_zone() {
     let mut next = zone.clone();
     next.zone
         .records
-        .insert("gateway.orbit".into(), "10.6.0.30".parse().unwrap());
+        .insert("hub.orbit".into(), "10.6.0.30".parse().unwrap());
     let out = publish(&mut service, &file, next.clone()).unwrap();
     assert_eq!(out["started"], false);
     assert_eq!(file.saved().unwrap(), Some(next.clone()));
@@ -576,7 +577,7 @@ fn failed_dns_service_never_binds_port_53_in_agent() {
     let mut next = before.clone();
     next.zone
         .records
-        .insert("gateway.orbit".into(), "10.6.0.40".parse().unwrap());
+        .insert("hub.orbit".into(), "10.6.0.40".parse().unwrap());
     let err = publish(&mut service, &file, next).unwrap_err();
     assert!(
         err.starts_with("dns.verify_failed: orbit-dns exited at start"),
@@ -622,7 +623,7 @@ fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
     let mut next = before.clone();
     next.zone
         .records
-        .insert("gateway.orbit".into(), "10.6.0.20".parse().unwrap());
+        .insert("hub.orbit".into(), "10.6.0.20".parse().unwrap());
     let err = publish(&mut service, &file, next.clone()).unwrap_err();
     assert!(err.starts_with("dns.verify_failed"), "{err}");
     assert!(err.ends_with("the previous zone is saved again"), "{err}");
@@ -653,30 +654,6 @@ fn retirement_with_the_stand_in_frees_the_port_and_deletes_the_zone() {
     assert!(!service.serving());
     assert_eq!(file.saved().unwrap(), None);
     assert!(port_is_free(port));
-}
-
-#[test]
-fn port_ownership_reads_the_processes_sockets_in_proc_net() {
-    let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
-    let tcp = [format!(
-        "{header}\n   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 111 1\n   1: 0100007F:0035 0200007F:C001 06 00000000:00000000 00:00000000 00000000     0        0 112 1\n"
-    )];
-    let udp = [format!(
-        "{header}\n 100: 0100007F:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 222 2\n"
-    )];
-    let both: BTreeSet<u64> = [111, 222].into();
-    assert!(owns_port(&both, &tcp, &udp, 53));
-    assert!(!owns_port(&both, &tcp, &udp, 5353));
-    // A TIME_WAIT connection is no listener, and a process without the UDP socket does not own the port.
-    assert!(!owns_port(&[112, 222].into(), &tcp, &udp, 53));
-    assert!(!owns_port(&[111].into(), &tcp, &udp, 53));
-    assert!(!owns_port(&both, &[String::new()], &[String::new()], 53));
-
-    let fds = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink("socket:[111]", fds.path().join("3")).unwrap();
-    std::os::unix::fs::symlink("/dev/null", fds.path().join("4")).unwrap();
-    std::os::unix::fs::symlink("socket:[222]", fds.path().join("5")).unwrap();
-    assert_eq!(socket_inodes(fds.path()), both);
 }
 
 #[test]

@@ -1324,7 +1324,7 @@ mod tests {
             std::env::temp_dir().join(format!("orbit-actions-upgrade-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gateway.db");
+        let path = dir.join("hub.db");
         let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
         let boot = || {
             crate::app::configure(

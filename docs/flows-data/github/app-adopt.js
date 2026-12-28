@@ -9,7 +9,7 @@
       "  %% kind: github.app.adopt",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane GH icon=server pill=target tone=purple",
       "  %% lane D icon=database pill=target tone=amber",
       "  participant C as HTTP caller<br/>API only · no MCP",

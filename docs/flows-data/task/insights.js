@@ -8,7 +8,7 @@
       "  %% command: task:insights",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=report tone=blue",
+      "  %% lane G icon=hub pill=report tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  participant C as HTTP / MCP<br/>API · MCP tools",
       "  participant G as Hub<br/>Tasks",

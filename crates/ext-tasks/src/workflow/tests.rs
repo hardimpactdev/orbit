@@ -788,7 +788,15 @@ async fn corrected_once(pending: &[&str], received: Option<&str>) {
         received.is_none(),
         "{correction}"
     );
-    assert!(correction.contains("Do no other work"), "{correction}");
+    if pending.is_empty() {
+        assert!(correction.contains("Do no other work"), "{correction}");
+    } else {
+        assert!(
+            correction.contains("3. Do not expand scope or do unrelated refactoring; fix only a build or lint error in those uncommitted files if needed so the commit is green."),
+            "{correction}"
+        );
+        assert!(!correction.contains("Do no other work"), "{correction}");
+    }
     assert!(!correction.contains("Implement the requested work"));
     if !pending.is_empty() {
         assert!(correction.contains("never its folder and never with `git add -A`"));
@@ -1100,7 +1108,9 @@ async fn handoff_single_correction_that_stalls_is_retried_without_a_second_one(_
         "{}",
         sent[2]
     );
-    assert!(sent[2].contains("Do no other work: no further edits, fixes or refactoring."));
+    assert!(sent[2].contains(
+        "Do not expand scope or do unrelated refactoring; fix only a build or lint error in those uncommitted files if needed so the commit is green."
+    ));
     for broad in [
         "Orbit sends one correction",
         "Implement the requested work",
@@ -2479,6 +2489,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         setup_recoveries: None,
         merge_round: None,
         conflict_prior_approved: false,
+        conflict_merged: false,
         feedback_base: None,
         feedback_source: None,
         conflict_implementer: None,
@@ -3287,7 +3298,7 @@ async fn task_objective_integrated_delivery_and_independent_review(_app: Applica
     assert!(group.objectives.is_none());
     group.objectives = Some(serde_json::from_value(json!([
         {"id":"second","position":2,"title":"Test queries","verify_command":"cargo test queries","directory":"api"},
-        {"id":"first","position":1,"title":"Empty search","area":"Gateway","verify_note":"Inspect empty results"}
+        {"id":"first","position":1,"title":"Empty search","area":"Hub","verify_note":"Inspect empty results"}
     ])).unwrap());
     tasks_store::save(&group, Utc::now()).await.unwrap();
     let task = group.id;

@@ -497,6 +497,8 @@ pub struct AppState {
     pub events: realtime::Outbox,
     /// Configured ports used by the deny guard and managed list.
     pub firewall_ports: firewall::HubPorts,
+    /// Which firewall snapshots the catch-up already tried.
+    pub firewall_attempts: firewall::snapshot::Attempts,
     /// Explicit opt-in policy and private repository allowlist for `ci:scaleset:macos-native`.
     pub macos_scaleset_policy: scaleset_macos::MacosNativePolicy,
     /// Reactive wakeup channel bumped whenever a native macOS host slot is cleaned or quarantined.
@@ -625,6 +627,7 @@ impl AppState {
             release_alert_webhook: config.release_alert_webhook.clone(),
             events: realtime::Outbox::default(),
             firewall_ports: config.firewall_ports,
+            firewall_attempts: Default::default(),
             macos_scaleset_policy: config.macos_scaleset_policy.clone(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),
@@ -694,6 +697,7 @@ impl AppState {
             release_alert_webhook: None,
             events: realtime::Outbox::default(),
             firewall_ports: firewall::HubPorts::default(),
+            firewall_attempts: Default::default(),
             macos_scaleset_policy: scaleset_macos::MacosNativePolicy::disabled(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),
@@ -757,9 +761,9 @@ pub struct Hooks {
     pub egress_changed: Option<fn(db::egress::Scope) -> BoxFuture<'static, ()>>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
     pub converge_runtimes: Option<ConvergeRuntimes>,
-    /// The destination-specific `orbit-dns` pin a `dns` role install carries (`role.add`), or `None` when the Hub has
-    /// no verified build: the node keeps its in-process private DNS.
-    pub dns_pin: Option<DnsPin>,
+    /// The build of one of Orbit's own servers for the node that runs it, which its role's install carries (`role.add`), or
+    /// `None` when the Hub has no verified build: the node keeps the one it has.
+    pub server_pin: Option<ServerPin>,
     /// Refuses a native Operation that a Project may not schedule.
     pub check_scheduled_operation: Option<CheckScheduledOperation>,
     /// Starts the native Operation of a queued Project schedule run.
@@ -798,7 +802,11 @@ pub type PublishRun =
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
 pub type DnsOutstanding = for<'a> fn(&'a AppState) -> BoxFuture<'a, laravel::Result<bool>>;
 pub type SyncClusterLan = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
-pub type DnsPin = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Option<serde_json::Value>>;
+pub type ServerPin = for<'a> fn(
+    &'a AppState,
+    orbit_proto::server_binary::Server,
+    &'a str,
+) -> BoxFuture<'a, Option<orbit_proto::server_binary::BinaryPin>>;
 pub type ResolveBootstrapAgent =
     fn(&AppState) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
 pub type VerifyDarwinAgentPin =

@@ -28,8 +28,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use orbit_proto::nats;
 use orbit_proto::rpc::{self, BrokerInspect, BrokerInspection};
+use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE, nats};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -263,14 +263,14 @@ pub fn read_fleet(path: &Path) -> anyhow::Result<Fleet> {
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let mut fleet = Fleet::default();
-        let mut holders = conn.prepare(
+        let mut holders = conn.prepare(&format!(
             "SELECT r.node, r.role, n.seal_key
              FROM node_roles r
              JOIN nodes n ON n.name = r.node
-             WHERE r.role IN ('nats', 'hub', 'gateway')
+             WHERE r.role IN ('nats', '{HUB_ROLE}', '{LEGACY_HUB_ROLE}')
                AND (r.status != 'failed' OR n.seal_key IS NOT NULL OR n.version IS NOT NULL OR r.role = 'nats')
              ORDER BY r.node",
-        )?;
+        ))?;
         let rows = holders.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -332,7 +332,7 @@ pub fn check_owner(
             (*owner, Some(node.clone()))
         }
         Target::LegacyColocated => {
-            facts.insert("gateway_holders", json!(fleet.hub));
+            facts.insert("hub_holders", json!(fleet.hub));
             if !fleet.nats.is_empty() {
                 failures.push(fail(
                     "owner.nats_holder_present",

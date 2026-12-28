@@ -33,7 +33,11 @@ use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use orbit_hub_core::development_mail;
 use orbit_proto::{
-    action, firewall::PolicyMode, is_singleton_role, ownership_name, state::NodeState,
+    action,
+    firewall::PolicyMode,
+    is_singleton_role, ownership_name,
+    server_binary::{BinaryPin, Server},
+    state::NodeState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -211,7 +215,27 @@ pub struct DeferredAgentPin {
 /// past the post-converge hooks.
 #[cfg(test)]
 pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult {
-    run_with_pin(state, targets, full, None, false).await
+    run_with_pin(state, targets, full, None, Origin::default()).await
+}
+
+/// Who started a converge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// Fleet release automation, which leaves host Conn Servers to their own worker.
+    pub agent_fleet: bool,
+    /// An operator, through the API. Only their converge replaces a firewall this Hub never sent
+    /// ([`orbit_hub_core::firewall::snapshot::overrule`]).
+    pub operator: bool,
+}
+
+impl Origin {
+    /// Reads the origin from the Operation's input, where admission put it.
+    pub fn of(input: &Value) -> Self {
+        Self {
+            agent_fleet: input["agent_fleet"] == true,
+            operator: input["operator"] == true,
+        }
+    }
 }
 
 /// Converges `targets`, applying any deferred fleet agent rollout pin only after exclusive Hub
@@ -221,7 +245,7 @@ pub async fn run_with_pin(
     targets: Vec<Target>,
     full: bool,
     deferred_agent_pin: Option<DeferredAgentPin>,
-    agent_fleet: bool,
+    origin: Origin,
 ) -> JobResult {
     let started = Instant::now();
     if let Some(pin) = deferred_agent_pin {
@@ -238,7 +262,7 @@ pub async fn run_with_pin(
             node_mailpit: format!("node-mailpit-node-{i}"),
         })
         .collect();
-    let mut prepared = plans(&state, &targets, full, agent_fleet).await?;
+    let mut prepared = plans(&state, &targets, full, origin.agent_fleet).await?;
     let mut seen_singletons: HashMap<String, String> = HashMap::new();
     for (target, entry) in targets.iter().zip(&mut prepared) {
         if entry.is_err() {
@@ -273,7 +297,12 @@ pub async fn run_with_pin(
         let target = &targets[i];
         let state = &state;
         let orders = orders[i].clone();
-        async move { (i, apply(state, target, p, full, orders).await) }
+        async move {
+            (
+                i,
+                apply(state, target, p, full, origin.operator, orders).await,
+            )
+        }
     };
     let serving = state.serving_node.as_deref();
     let prior_failure = results.iter().enumerate().find_map(|(i, res)| {
@@ -659,6 +688,10 @@ async fn prepare(
         tools: desired_tools(&tools),
         role_settings: node.settings.digest(),
         transport_ports: Some(state.firewall_ports.transport()),
+        firewall: node.firewall.wanted,
+        firewall_stale: node.firewall.stale
+            || !orbit_hub_core::firewall::snapshot::current(state, &node).await?,
+        firewall_conflict: node.firewall.conflict,
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),
@@ -697,6 +730,7 @@ async fn apply(
     target: &Target,
     p: Prepared,
     full: bool,
+    operator: bool,
     orders: Orders,
 ) -> Result<Value, crate::operations::JobError> {
     let Prepared {
@@ -821,6 +855,9 @@ async fn apply(
             "node.converge phase"
         );
     };
+    if work.firewall && operator {
+        orbit_hub_core::firewall::snapshot::overrule(state, &target.node).await?;
+    }
     if work.has_node_work() {
         let mut params = role_params(
             target,
@@ -856,9 +893,12 @@ async fn apply(
         if work.provider_cli || work.host_conn_server {
             attach_provider_clis(&mut params, &target.node).await?;
         }
-        attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
+        attach_dns_pin(&mut params, &work.roles, &target.node, state).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
+        }
+        if let Some(bus) = bus_params(state, &target.node, &work.roles).await? {
+            params["bus"] = bus;
         }
         let start = Instant::now();
         let res = send_order(
@@ -1229,34 +1269,49 @@ async fn attach_conn_server(
 /// The `dns` role owner moves port 53 to `orbit-dns.service` once it holds a verified build, so a converge that sends
 /// `dns` carries the `orbit-dns` pin. Without one the payload carries no `dns` and the node keeps the private DNS it
 /// serves: a missing pin never fails converge.
-async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, github_api: &str) {
+async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, state: &AppState) {
     if !roles.iter().any(|r| r == "dns") {
         return;
     }
-    if let Some(pin) = dns_pin_for(node, github_api).await {
-        params["dns"] = pin;
+    if let Some(pin) = server_pin(state, Server::Dns, node).await {
+        params["dns"] = json!(pin);
     }
 }
 
-/// The `orbit-dns` pin for the managed Linux `node`, signed for it alone; `None` without a verified build. Only an
-/// order that installs or converges the `dns` role carries it: `dns.converge` zone updates never mint a download grant.
-async fn dns_pin_for(node: &str, github_api: &str) -> Option<Value> {
+/// The build of `server` for the managed Linux `node`, signed for it alone; `None` without a verified one
+/// ([`orbit_hub_core::state::Hooks::server_pin`]). Only an order that installs or converges the server's role carries it:
+/// `dns.converge` zone updates never mint a download grant.
+pub(crate) async fn server_pin(state: &AppState, server: Server, node: &str) -> Option<BinaryPin> {
     match db::get_node(node).await {
         Ok(Some(n)) if n.agent && n.platform == "linux" => {}
         _ => return None,
     }
-    match crate::hub_release::agent_assets::dns_pin(github_api, node).await {
-        Ok(pin) => pin.map(|pin| json!(pin)),
+    match crate::hub_release::agent_assets::server_pin(&state.github_api, server, node).await {
+        Ok(pin) => pin,
         Err(err) => {
-            tracing::warn!(%node, "dns order carries no orbit-dns pin: {err}");
+            let binary = server.binary();
+            tracing::warn!(%node, binary, "the order carries no build of the server: {err}");
             None
         }
     }
 }
 
-/// The `dns` role install's pin (`role.add dns`, [`orbit_hub_core::state::Hooks::dns_pin`]).
-pub(crate) async fn dns_pin_params(state: &AppState, node: &str) -> Option<Value> {
-    dns_pin_for(node, &state.github_api).await
+/// The message bus's part ([`orbit_hub_core::bus_role::params`]) of a converge of `roles` on `node` that includes `bus`. The
+/// server's key is in it, so it goes only into the sealed `node.converge` params and is never logged or recorded.
+async fn bus_params(
+    state: &AppState,
+    node: &str,
+    roles: &[String],
+) -> Result<Option<Value>, String> {
+    if !roles.iter().any(|r| r == orbit_proto::BUS_ROLE) {
+        return Ok(None);
+    }
+    let Some(record) = db::get_node(node).await.map_err(db_err)? else {
+        return Err("node was removed".into());
+    };
+    orbit_hub_core::bus_role::params(state, &record)
+        .await
+        .map(Some)
 }
 
 /// The broker config ([`orbit_proto::nats::BrokerConfig`]) for a converge of `roles` on `node` that includes `nats`,
@@ -1386,7 +1441,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
                 serde_json::from_value(op.input["roles"].clone()).ok()?,
             )
         };
-    let agent_fleet = op.input["agent_fleet"] == true;
+    let origin = Origin::of(&op.input);
     let deferred_pin: Option<DeferredAgentPin> = op
         .input
         .get("deferred_agent_pin")
@@ -1408,7 +1463,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
                 },
             });
         }
-        run_with_pin(state, targets, full, deferred_pin, agent_fleet).await
+        run_with_pin(state, targets, full, deferred_pin, origin).await
     });
     Some(Resumed::from(job))
 }
@@ -1855,7 +1910,7 @@ mod tests {
             vec![
                 prepared(&[], true),
                 prepared(&["nats"], true),
-                prepared(&["gateway"], true),
+                prepared(&["hub"], true),
             ],
             Some("n2"),
             None,
@@ -1878,7 +1933,7 @@ mod tests {
                 prepared(&[], true),
                 prepared(&[], true),
                 prepared(&["nats"], true),
-                prepared(&["gateway"], true),
+                prepared(&["hub"], true),
             ],
             Some("n3"),
             None,
@@ -1906,7 +1961,7 @@ mod tests {
     async fn serving_host_converges_alone_last_after_every_other_node() {
         let (results, events) = sequence_with_serving(
             vec![
-                prepared(&["gateway"], true),
+                prepared(&["hub"], true),
                 prepared(&["app-dev"], true),
                 prepared(&["app-prod"], true),
                 prepared(&["database"], false),
@@ -1952,7 +2007,7 @@ mod tests {
             vec![
                 prepared(&["app-dev"], true),
                 prepared(&["app-prod"], true),
-                prepared(&["gateway"], true),
+                prepared(&["hub"], true),
             ],
             Some("n2"),
             None,
@@ -1966,10 +2021,7 @@ mod tests {
 
         // Non-agent node fails role work: serving host is still held.
         let (results, events) = sequence_with_serving(
-            vec![
-                prepared(&["database"], false),
-                prepared(&["gateway"], false),
-            ],
+            vec![prepared(&["database"], false), prepared(&["hub"], false)],
             Some("n1"),
             None,
             Some(0),
@@ -1982,7 +2034,7 @@ mod tests {
 
         // Prior preparation failure on another node holds the serving host too.
         let (results, events) = sequence_with_serving(
-            vec![prepared(&[], false), prepared(&["gateway"], true)],
+            vec![prepared(&[], false), prepared(&["hub"], true)],
             Some("n1"),
             Some((
                 0,
@@ -1999,7 +2051,7 @@ mod tests {
 
         // Alone in the batch, the serving host runs normally.
         let (results, events) =
-            sequence_with_serving(vec![prepared(&["gateway"], true)], Some("n0"), None, None).await;
+            sequence_with_serving(vec![prepared(&["hub"], true)], Some("n0"), None, None).await;
         assert!(results[&0].is_ok());
         assert_eq!(events, ["start n0", "end n0"]);
     }

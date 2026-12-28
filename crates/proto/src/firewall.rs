@@ -1,4 +1,4 @@
-//! Firewall rule orders and the transport configuration and policy reported by a node.
+//! The firewall snapshot the Hub sends a node, and the policy and table a node reports.
 
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
@@ -6,6 +6,9 @@ use std::num::NonZeroU16;
 use serde::{Deserialize, Serialize};
 
 pub mod audit;
+mod snapshot;
+
+pub use snapshot::{Applied, Apply, Digest, PARAM as SNAPSHOT_PARAM, Snapshot};
 
 /// Whether Orbit enforces default-drop host policy or coexists alongside an external active firewall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -31,30 +34,7 @@ impl PolicyMode {
     }
 }
 
-/// The input of `firewall.allow` and `firewall.deny`.
-///
-/// The firewall types refuse a member they do not know, unlike the other wire types. A member a
-/// newer Hub adds to a rule narrows it (an interface, a destination); an agent that ignored it
-/// would open more than the operator asked for. Such a rule fails until the agent knows the member.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuleInput {
-    pub id: u64,
-    pub port: String,
-    pub protocol: String,
-    pub source: String,
-}
-
-/// The input of `firewall.remove`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IdentityInput {
-    pub port: String,
-    pub protocol: String,
-    pub source: String,
-}
-
-/// The firewall state reported by the node.
+/// The answer of `firewall.list`: the node's rules and table, and the snapshot they come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub table: String,
@@ -62,6 +42,9 @@ pub struct Report {
     pub in_sync: bool,
     pub rules: Vec<FirewallRule>,
     pub live: Vec<LiveRule>,
+    /// The last snapshot the node applied. None from an agent that takes no snapshots, or before its first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<Applied>,
 }
 
 /// Allow or deny.
@@ -87,6 +70,9 @@ pub enum Transport {
 }
 
 /// One operator rule on the node.
+///
+/// The firewall types refuse a member they do not know, unlike the other wire types. A member a newer Hub adds to a rule
+/// narrows it (an interface, a destination); an agent that ignored it would open more than the operator asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallRule {
@@ -103,8 +89,7 @@ pub struct FirewallRule {
 }
 
 /// A rule's identity: port, protocol and source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     /// One port or a range `first:last`.
     pub port: String,
@@ -159,12 +144,6 @@ pub struct LiveRule {
     pub comment: String,
 }
 
-/// A Hub request to add, change, or remove one operator rule.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Mutation<T> {
-    pub rule: T,
-}
-
 /// TCP or UDP for a Cluster LAN allow rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,6 +167,7 @@ impl ClusterLanProtocol {
 
 /// One inbound allow rule for a Cluster member over a private IPv4 LAN (`/32` source).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterLanAllow {
     /// Private IPv4 address of the peer or Cluster Router.
     pub source: Ipv4Addr,
@@ -195,13 +175,6 @@ pub struct ClusterLanAllow {
     pub protocol: ClusterLanProtocol,
     /// Host destination port.
     pub port: NonZeroU16,
-}
-
-/// The input of `firewall.cluster_lan`: the node's complete desired Cluster LAN allow list.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClusterLanRules {
-    #[serde(default)]
-    pub allows: Vec<ClusterLanAllow>,
 }
 
 /// The Hub's transport ports, sent with node configuration and persisted by the agent.
@@ -216,7 +189,7 @@ pub struct TransportPorts {
     /// The WireGuard UDP listener.
     pub wireguard: Option<NonZeroU16>,
     /// Whether the broker runs apart from the Hub's host (its owner is `external`), as after a `nats` relocation's
-    /// cutover. The `gateway` role then keeps only the client `nats` port: the agent and WebSocket broker ports are the
+    /// cutover. The Hub's role then keeps only the client `nats` port: the agent and WebSocket broker ports are the
     /// `nats` node's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub broker_external: bool,
@@ -224,10 +197,19 @@ pub struct TransportPorts {
     /// transfer runs. A Hub or an agent from before the bulk lane names none ([`BULK_PEER_PORT`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bulk: Option<NonZeroU16>,
+    /// The UDP port the `bus` node's message bus (`orbit-bus`) listens on. A Hub or an agent from before the message bus
+    /// names none ([`BUS_PORT`]), and neither does a
+    /// [`Snapshot`]: an agent from before the message bus refuses one with a member it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<NonZeroU16>,
 }
 
 /// The default of [`TransportPorts::bulk`].
 pub const BULK_PEER_PORT: NonZeroU16 = NonZeroU16::new(4460).expect("4460 is nonzero");
+
+/// The default of [`TransportPorts::bus`]: the port the message bus's own protocol names (`orbit_bus_proto::PORT`, which
+/// the Hub checks at compile time).
+pub const BUS_PORT: NonZeroU16 = NonZeroU16::new(4470).expect("4470 is nonzero");
 
 impl TransportPorts {
     /// The floor for a node that has yet to receive transport configuration.
@@ -239,14 +221,19 @@ impl TransportPorts {
             wireguard: None,
             broker_external: false,
             bulk: None,
+            bus: None,
         }
     }
 
-    /// Whether a node that reports `reported` holds these ports. An agent from before the bulk lane drops
-    /// [`Self::bulk`], so a report without it says nothing about that port.
+    /// Whether a node that reports `reported` holds these ports. An agent from before the bulk lane or the message bus
+    /// drops [`Self::bulk`] or [`Self::bus`], so a report without one says nothing about that port.
     #[must_use]
     pub fn held_as(self, reported: Self) -> bool {
-        self == reported || (reported.bulk.is_none() && Self { bulk: None, ..self } == reported)
+        Self {
+            bulk: reported.bulk.and(self.bulk),
+            bus: reported.bus.and(self.bus),
+            ..self
+        } == reported
     }
 }
 
@@ -264,6 +251,9 @@ pub struct FirewallState {
     /// The node's local WireGuard UDP listen port from its `wg-quick` config, when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard_listen_port: Option<NonZeroU16>,
+    /// The last snapshot the node applied. None from an agent that takes no snapshots, or before its first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<Applied>,
 }
 
 impl FirewallState {
@@ -338,6 +328,82 @@ mod tests {
             (earlier.nats, earlier.agent_nats),
             (new.nats, new.agent_nats)
         );
+    }
+
+    /// An agent from before the message bus, which needs `nats` and `agent_nats`, reads the ports of a newer Hub, and one
+    /// that knows the bus reads those of an older Hub.
+    #[test]
+    fn transport_ports_name_the_bus_beside_the_broker() {
+        let new = TransportPorts {
+            bulk: Some(BULK_PEER_PORT),
+            bus: Some(BUS_PORT),
+            ..TransportPorts::bootstrap(NonZeroU16::new(4223).unwrap())
+        };
+        let encoded = serde_json::to_value(new).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "nats": 4222, "agent_nats": 4223, "realtime": null, "wireguard": null, "bulk": 4460, "bus": 4470
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<TransportPorts>(encoded.clone()).unwrap(),
+            new
+        );
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Earlier {
+            nats: NonZeroU16,
+            agent_nats: NonZeroU16,
+            realtime: Option<NonZeroU16>,
+            wireguard: Option<NonZeroU16>,
+            #[serde(default)]
+            broker_external: bool,
+            #[serde(default)]
+            bulk: Option<NonZeroU16>,
+        }
+        let earlier: Earlier = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(
+            earlier,
+            Earlier {
+                nats: new.nats,
+                agent_nats: new.agent_nats,
+                realtime: None,
+                wireguard: None,
+                broker_external: false,
+                bulk: new.bulk,
+            }
+        );
+
+        let mut older = encoded;
+        older.as_object_mut().unwrap().remove("bus");
+        let older: TransportPorts = serde_json::from_value(older).unwrap();
+        assert_eq!(older, TransportPorts { bus: None, ..new });
+        // What the older agent reports back is the configuration it was sent.
+        assert!(new.held_as(older));
+        for neither in [
+            TransportPorts {
+                bulk: None,
+                ..older
+            },
+            TransportPorts { bulk: None, ..new },
+        ] {
+            assert!(new.held_as(neither), "{neither:?}");
+        }
+        for other in [
+            TransportPorts {
+                bus: NonZeroU16::new(4471),
+                ..new
+            },
+            TransportPorts {
+                agent_nats: new.nats,
+                ..older
+            },
+        ] {
+            assert!(!new.held_as(other), "{other:?}");
+        }
+        // A Hub that names no bus port has nothing for a report to contradict only while the report names none either.
+        assert!(!older.held_as(new));
     }
 
     #[test]

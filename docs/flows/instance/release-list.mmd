@@ -6,7 +6,7 @@ sequenceDiagram
   %% deviation: returns up to two retained release containers (verified live first, then old, each with 12-char release, full commit, and selected flag) from Instance readback columns instead of three directory names sorted by name from deployment history
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=intent tone=blue
+  %% lane G icon=hub pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub

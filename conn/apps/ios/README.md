@@ -50,6 +50,11 @@ link (`?taskId=…`) asks Hub first (`OrbitCore.resolveAgentLink`): `Live` opens
 the environment Hub confirmed, `History` opens the task's record in the Tasks tab with a notice,
 `Revoked` shows the refusal, and a transport error offers Try again (`AgentLinkNotice.swift`).
 
+An `http://` or `https://` address in a message is a link (`WebLink.swift`): bare text, inline code
+that is nothing else, and the user's own messages. A host without a scheme stays text. In an open
+thread a web link opens in Safari's in-app page over the thread, a thread link opens in Conn and any
+other scheme goes to iOS (`MessageActions`). Links in a saved conversation do nothing.
+
 A row in a task record's Agents tab asks Hub the same way (`TaskAgentPeek.swift`). `Live` opens the
 agent's current conversation in a temporary session. `History` opens the saved copy of that
 conversation read only, with no composer or live actions (`SavedConversationView.swift`). It holds

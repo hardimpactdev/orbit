@@ -89,6 +89,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 transport_ports: Some(state.firewall_ports.transport()),
                 in_sync: Some(true),
                 wireguard_listen_port: None,
+                applied: None,
             }),
             reserved: [
                 ("caddy", "tool.package_role_owned"),
@@ -123,6 +124,13 @@ fn definition() -> Value {
         "components": ["main"],
         "signing_key": {"url": "https://cli.github.com/packages/githubcli-archive-keyring.gpg", "fingerprint": FINGERPRINT},
     })
+}
+
+/// The Tool orders alone: a reporting node's firewall is brought up to date beside them.
+fn tool_runs(agent: &crate::bus::fake::Agent) -> Vec<crate::bus::fake::Run> {
+    let mut runs = agent.runs();
+    runs.retain(|run| !run.kind.starts_with("firewall."));
+    runs
 }
 
 fn with_release_agent() -> Application {
@@ -207,7 +215,16 @@ async fn release_node(state: &TestState, name: &str, version: &str) -> Heartbeat
     hb.sha256 = Some(BINARY_SHA.into());
     // Its reports announce `hub_key.pin`: without the Hub's key it would have node work beside its Tools.
     hb.hub_public_key = Some(db::hub_key::public_key().await.unwrap());
+    // They announce `firewall.snapshot` too: the node holds the one the Hub wants.
+    let agent = state.bus.agent().unwrap();
+    agent.keep_firewall(name, Default::default());
     put_heartbeat(state, &hb).await;
+    orbit_hub_core::firewall::snapshot::deliver(state, name)
+        .await
+        .unwrap();
+    let mut observed = state.node_states.latest(name).unwrap();
+    observed.firewall.as_mut().unwrap().applied = agent.firewall(name, |f| f.applied());
+    state.node_states.record(observed, Utc::now());
     hb
 }
 
@@ -246,7 +263,7 @@ async fn install_confirms_the_agent_pin_and_tracks_runtime_drift_by_node(app: Ap
         done["result"]["nodes"]["n1"]["unchanged"],
         json!(["tool:orbit/orbit-agent"])
     );
-    assert_eq!(state.bus.agent().unwrap().runs().len(), 1);
+    assert_eq!(tool_runs(state.bus.agent().unwrap()).len(), 1);
 
     hb.sha256 = Some(SHA.into());
     put_heartbeat(&state, &hb).await;
@@ -390,7 +407,7 @@ async fn agent_converge_holds_other_nodes_after_a_canary_rollback(app: Applicati
     )
     .await;
     agent.wait_for_held_receipt().await;
-    assert_eq!(agent.runs()[0].node, "n1");
+    assert_eq!(tool_runs(agent)[0].node, "n1");
 
     let core = agent_tool("n1").await;
     canary.install = Some(InstallRecord {
@@ -417,7 +434,7 @@ async fn agent_converge_holds_other_nodes_after_a_canary_rollback(app: Applicati
             .unwrap()
             .contains("n2: not converged")
     );
-    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(tool_runs(agent).len(), 1);
     let core = agent_tool("n1").await;
     assert_eq!(core.installed_version.as_deref(), Some("v1"));
     assert_eq!(core.desired_version.as_deref(), Some("v2"));
@@ -555,7 +572,7 @@ fn retrying_a_failed_tool_update_rolls_back_to_the_last_confirmed_intent() {
 
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -713,7 +730,7 @@ fn tool_converge_records_repository_outcomes_and_moves_only_confirmed_pins() {
     let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(reply);
     let app = crate::app::testing_on(
-        &dir.path().join("gateway.db"),
+        &dir.path().join("hub.db"),
         &key,
         std::sync::Arc::clone(&agent),
     );

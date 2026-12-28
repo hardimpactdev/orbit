@@ -17,7 +17,7 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use orbit_proto::firewall::{FirewallState, TransportPorts};
+use orbit_proto::firewall::{Applied, FirewallState, TransportPorts};
 use orbit_proto::{
     InstallOutcome, ROLES,
     host_link::DevicesOrder,
@@ -73,6 +73,8 @@ impl Received {
 pub struct Observation {
     state: Arc<NodeState>,
     transport_ports: Option<TransportPorts>,
+    /// Whether the node's agent takes firewall snapshots, so that it should report the wanted one.
+    takes_snapshots: bool,
 }
 
 impl Deref for Observation {
@@ -306,6 +308,9 @@ impl NodeStates {
             Observation {
                 state,
                 transport_ports: self.transport_ports,
+                takes_snapshots: self
+                    .known_roles(node)
+                    .supports(orbit_proto::FIREWALL_SNAPSHOT_CAPABILITY),
             },
             at,
         ))
@@ -942,7 +947,7 @@ fn probe_reason(probe: &DnsProbeObservation) -> Option<HealthReason> {
     }
 }
 
-/// The private (`hub.orbit`, or `gateway.orbit` from an older agent, through the private resolver) and public (a fixed
+/// The private (`hub.orbit`, or its former name from an older agent, through the private resolver) and public (a fixed
 /// name through the host resolver) DNS resolution of `node` from its last bucket report `report`, each read on its own.
 pub fn dns_resolution_health(
     node: &db::Node,
@@ -1131,6 +1136,12 @@ pub struct Desired {
     pub hub_key: Option<String>,
     /// Hub transport configuration, when planning a converge.
     pub transport_ports: Option<TransportPorts>,
+    /// The last firewall snapshot the Hub numbered for the node ([`crate::firewall::snapshot`]), which it should report.
+    pub firewall: Option<Applied>,
+    /// Whether the Hub wants other content than that by now, so that no report is in sync.
+    pub firewall_stale: bool,
+    /// Whether the node said it holds something this Hub never sent it, whatever its last report says.
+    pub firewall_conflict: bool,
     /// The roles the node's agent said it accepts ([`NodeStates::known_roles`]).
     pub agent_roles: KnownRoles,
 }
@@ -1150,6 +1161,9 @@ impl Default for Desired {
             fleet_root_ca: None,
             hub_key: None,
             transport_ports: None,
+            firewall: None,
+            firewall_stale: false,
+            firewall_conflict: false,
             agent_roles: KnownRoles::default(),
         }
     }
@@ -1425,6 +1439,9 @@ pub fn desired(
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         hub_key: None,
         transport_ports: None,
+        firewall: node.firewall.wanted,
+        firewall_stale: node.firewall.stale,
+        firewall_conflict: node.firewall.conflict,
         agent_roles: KnownRoles::default(),
     }
 }
@@ -1495,7 +1512,14 @@ pub fn items(
     let ports = desired
         .transport_ports
         .or_else(|| observed.and_then(|report| report.transport_ports));
-    compare_items(desired, observed.map(Observation::deref), agent, ports)
+    let takes_snapshots = observed.is_some_and(|report| report.takes_snapshots);
+    compare_items(
+        desired,
+        observed.map(Observation::deref),
+        agent,
+        ports,
+        takes_snapshots,
+    )
 }
 
 fn compare_items(
@@ -1503,6 +1527,7 @@ fn compare_items(
     observed: Option<&NodeState>,
     agent: Option<&AgentState>,
     ports: Option<TransportPorts>,
+    takes_snapshots: bool,
 ) -> Vec<Item> {
     let mut out = Vec::new();
     for role in ROLES {
@@ -1538,7 +1563,8 @@ fn compare_items(
         });
     }
     if let Some(firewall) = observed.and_then(|state| state.firewall) {
-        out.push(firewall_item(firewall, ports));
+        let snapshot = snapshot_drift(firewall.applied, desired, takes_snapshots);
+        out.push(firewall_item(firewall, ports, snapshot));
     }
     if let Some(disabled) = observed.and_then(|state| state.apt_auto_upgrades_disabled) {
         out.push(Item {
@@ -1615,7 +1641,28 @@ fn transport_ports_mismatch(firewall: FirewallState, ports: TransportPorts) -> b
         .is_some_and(|reported| ports.held_as(reported))
 }
 
-fn firewall_item(firewall: FirewallState, ports: Option<TransportPorts>) -> Item {
+/// How the snapshot a node `applied` differs from the desired one. An agent that takes none, and was never sent any, is
+/// compared by its table and ports alone.
+fn snapshot_drift(
+    applied: Option<Applied>,
+    desired: &Desired,
+    takes_snapshots: bool,
+) -> Option<&'static str> {
+    use crate::firewall::snapshot::{REVISION_CONFLICT, REVISION_MISMATCH};
+
+    let wanted = desired.firewall;
+    if desired.firewall_conflict || applied.is_some_and(|held| held.conflicts_with(wanted)) {
+        return Some(REVISION_CONFLICT);
+    }
+    let settled = wanted.is_some() && applied == wanted && !desired.firewall_stale;
+    (!settled && (takes_snapshots || wanted.is_some())).then_some(REVISION_MISMATCH)
+}
+
+fn firewall_item(
+    firewall: FirewallState,
+    ports: Option<TransportPorts>,
+    snapshot: Option<&str>,
+) -> Item {
     let mut drift = Vec::new();
     if firewall
         .detected_mode
@@ -1629,6 +1676,7 @@ fn firewall_item(firewall: FirewallState, ports: Option<TransportPorts>) -> Item
     if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
         drift.push("firewall.transport_ports_mismatch".into());
     }
+    drift.extend(snapshot.map(str::to_owned));
     let unverifiable =
         drift.is_empty() && (firewall.detected_mode.is_none() || firewall.in_sync.is_none());
     if firewall.detected_mode.is_none() {
@@ -1708,7 +1756,12 @@ pub struct Plan {
 /// Tool update that would bring a newer agent. The Hub sends such a role only to an agent whose report lists it
 /// in `known_roles` (every agent built with the role in [`orbit_proto::ROLES`] does), or that already reports it
 /// installed.
-pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["mail-dev", "dns", orbit_proto::HUB_ROLE];
+pub const AGENT_ANNOUNCED_ROLES: &[&str] = &[
+    "mail-dev",
+    "dns",
+    orbit_proto::HUB_ROLE,
+    orbit_proto::BUS_ROLE,
+];
 
 /// A Tool to load and send in the node's converge order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1767,6 +1820,10 @@ pub fn plan(
             .and_then(|state| state.firewall)
             .is_none_or(|firewall| {
                 transport_ports_mismatch(firewall, ports)
+                    || (desired
+                        .agent_roles
+                        .supports(orbit_proto::FIREWALL_SNAPSHOT_CAPABILITY)
+                        && snapshot_drift(firewall.applied, desired, true).is_some())
                     || firewall.detected_mode.is_none()
                     || firewall.needs_reconcile()
             })
@@ -1844,7 +1901,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
-        compare_items(desired, observed, None, desired.transport_ports)
+        compare_items(desired, observed, None, desired.transport_ports, false)
     }
 
     fn role(in_sync: bool) -> RoleState {
@@ -2250,6 +2307,7 @@ mod tests {
             transport_ports: Some(ports),
             in_sync: Some(true),
             wireguard_listen_port: None,
+            applied: None,
         };
         state.firewall = Some(healthy);
         assert!(plan(&desired, Some(&state), None, false).is_empty());
@@ -2272,6 +2330,79 @@ mod tests {
         let work = plan(&desired, Some(&state), None, false);
         assert!(work.firewall);
         assert!(work.roles.is_empty());
+    }
+
+    #[test]
+    fn a_node_on_an_older_revision_is_not_in_sync() {
+        use std::num::NonZeroU16;
+
+        use orbit_proto::firewall::{PolicyMode, Snapshot};
+
+        let ports = TransportPorts::bootstrap(NonZeroU16::new(4253).unwrap());
+        let snapshot = |revision| Snapshot::new(revision, Vec::new(), ports, Vec::new()).applied();
+        let mut state = observed();
+        state.roles.clear();
+        // Its own table matches what it holds, whatever the Hub wants.
+        let mut check = |applied, wanted, capable: bool, stale: bool| {
+            let desired = Desired {
+                transport_ports: Some(ports),
+                firewall: wanted,
+                firewall_stale: stale,
+                agent_roles: KnownRoles {
+                    capabilities: capable
+                        .then(|| orbit_proto::FIREWALL_SNAPSHOT_CAPABILITY.to_owned())
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            state.firewall = Some(FirewallState {
+                mode: PolicyMode::Enforce,
+                detected_mode: Some(PolicyMode::Enforce),
+                transport_ports: Some(ports),
+                in_sync: Some(true),
+                wireguard_listen_port: None,
+                applied,
+            });
+            let shown = compare_items(&desired, Some(&state), None, None, capable);
+            let [item] = shown.try_into().unwrap();
+            (
+                item.matches,
+                item.drift,
+                plan(&desired, Some(&state), None, false).firewall,
+            )
+        };
+        let drifts = |code: &str| (false, vec![code.to_owned()], true);
+        let in_sync = (true, Vec::new(), false);
+        assert_eq!(
+            check(Some(snapshot(4)), Some(snapshot(4)), true, false),
+            in_sync
+        );
+        // The Hub wants other content by now, though it has numbered none yet.
+        assert_eq!(
+            check(Some(snapshot(4)), Some(snapshot(4)), true, true),
+            drifts("firewall.revision_mismatch")
+        );
+        for (applied, wanted) in [
+            (Some(snapshot(3)), Some(snapshot(4))),
+            (None, Some(snapshot(4))),
+            (None, None),
+        ] {
+            assert_eq!(
+                check(applied, wanted, true, false),
+                drifts("firewall.revision_mismatch")
+            );
+        }
+        // A Hub restored from a backup.
+        for wanted in [Some(snapshot(4)), None] {
+            assert_eq!(
+                check(Some(snapshot(5)), wanted, true, false),
+                drifts("firewall.revision_conflict")
+            );
+        }
+        // An agent from before snapshots is compared by its table and ports.
+        assert_eq!(check(None, None, false, false), in_sync);
     }
 
     /// An agent from before the bulk lane reports its ports without that one: it is in sync, not adrift for good.
@@ -2314,6 +2445,7 @@ mod tests {
                 transport_ports: Some(reported),
                 in_sync: Some(true),
                 wireguard_listen_port: None,
+                applied: None,
             });
             assert_eq!(
                 plan(&desired, Some(&state), None, false).is_empty(),
@@ -2485,7 +2617,7 @@ mod tests {
         // Every role in sync: an unrelated promotion, or a carried artifact at an older revision that the node already
         // runs, changes no input a role compares, so the node gets no order at all.
         let desired = Desired {
-            roles: ["gateway", "app-prod", "database", "websocket", "nats"]
+            roles: ["hub", "app-prod", "database", "websocket", "nats"]
                 .map(String::from)
                 .to_vec(),
             ..Default::default()
@@ -2506,12 +2638,7 @@ mod tests {
         assert_eq!(p.roles, ["database"]);
         assert_eq!(
             p.unchanged,
-            [
-                "role:gateway",
-                "role:app-prod",
-                "role:websocket",
-                "role:nats"
-            ]
+            ["role:hub", "role:app-prod", "role:websocket", "role:nats"]
         );
         assert!(!p.firewall && !p.unattended_apt && p.fleet_root_ca.is_none());
 
@@ -2729,6 +2856,7 @@ mod tests {
             transport_ports: None,
             in_sync: Some(false),
             wireguard_listen_port: None,
+            applied: None,
         });
         changed.seq = 5;
         assert!(states.record(changed.clone(), now + TimeDelta::minutes(10)));
@@ -3508,6 +3636,7 @@ mod tests {
             settings: Default::default(),
             offline_since: None,
             tags: Vec::new(),
+            firewall: Default::default(),
         }
     }
 
@@ -4034,12 +4163,12 @@ mod tests {
         assert_eq!(route.observed, Some(vec!["10.6.0.2".to_owned()]));
         assert_eq!(route.name, "hub.orbit");
 
-        // An agent from before the Hub's name changed asks `gateway.orbit`, which the zone answers alike.
+        // An agent from before the Hub's name changed asks its former name, which the zone answers alike.
         let mut older = verified.clone();
-        private_probe(&mut older).name = Some("gateway.orbit".into());
+        private_probe(&mut older).name = Some(crate::vpn_zone::LEGACY_HUB_NAME.into());
         assert_eq!(read(&older, Some(INTENDED)), (HealthStatus::Ok, None));
         let route = private_route_health(&node, Liveness::Online, Some(&older), Some(INTENDED));
-        assert_eq!(route.name, "gateway.orbit");
+        assert_eq!(route.name, crate::vpn_zone::LEGACY_HUB_NAME);
 
         let mismatch = (HealthStatus::Failing, Some(HealthReason::RouteMismatch));
         assert_eq!(

@@ -57,7 +57,7 @@ async fn seed_existing_vpn() {
     )
     .await
     .unwrap();
-    seed_private_dns_record("record", "gateway.orbit", "10.44.0.2", "").await;
+    seed_private_dns_record("record", "hub.orbit", "10.44.0.2", "").await;
     seed_private_dns_record("record", "executor.nckrtl.com", "10.44.0.5", "").await;
     seed_private_dns_record("record", "shop.example.com", "10.44.0.5", "").await;
     seed_private_dns_record("suffix", "test", "10.44.0.5", "").await;
@@ -131,9 +131,9 @@ async fn applies_stored_private_dns_and_a_peer_rekey(app: Application) {
     assert_eq!(runs[0].params["peers"].as_array().unwrap().len(), 2);
     assert_eq!(runs[0].params["transport_ports"]["wireguard"], 51820);
     assert_eq!(runs[0].params["dns"]["suffixes"]["test"], "10.44.0.5");
-    // A stored `gateway.orbit` answer no longer claims the name: only the serving host answers it.
+    // A stored `hub.orbit` answer no longer claims the name: only the serving host answers it.
     assert_eq!(
-        runs[0].params["dns"]["records"]["gateway.orbit"],
+        runs[0].params["dns"]["records"]["hub.orbit"],
         crate::api::tests::SERVING_IP.to_string()
     );
     assert_eq!(
@@ -191,7 +191,7 @@ async fn applies_stored_private_dns_and_a_peer_rekey(app: Application) {
     let runs = agent.runs();
     let wg_runs: Vec<_> = runs
         .iter()
-        .filter(|r| r.kind != action::FIREWALL_CLUSTER_LAN)
+        .filter(|r| r.kind != action::FIREWALL_APPLY)
         .collect();
     assert_eq!(
         wg_runs.len(),
@@ -946,7 +946,7 @@ async fn cluster_dns_reaches_the_dns_holder_while_the_hub_takes_no_orders(app: A
     assert_eq!(last.params["zone"]["suffixes"]["test"], "10.44.0.5");
 }
 
-/// The binary's `dns_pin` hook, signing a pin for the node it is asked about.
+/// The binary's `server_pin` hook, signing a pin for the node it is asked about.
 fn pinning_agent() -> Application {
     crate::app::testing_with(|state| {
         let agent = Agent::new(|kind, params| match kind {
@@ -956,10 +956,14 @@ fn pinning_agent() -> Application {
         state.bus = std::sync::Arc::new(
             Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
         );
-        state.hooks.dns_pin = Some(|_, node| {
-            let node = node.to_owned();
+        state.hooks.server_pin = Some(|_, server, node| {
+            let url = format!("{}-grant-for-{node}", server.binary());
             Box::pin(async move {
-                Some(json!({"commit": "c".repeat(40), "url": format!("grant-for-{node}")}))
+                Some(orbit_proto::server_binary::BinaryPin {
+                    commit: "c".repeat(40),
+                    sha256: "a".repeat(64),
+                    url,
+                })
             })
         });
     })
@@ -984,7 +988,7 @@ async fn a_cold_dns_only_install_carries_the_destinations_own_pin(app: Applicati
         .unwrap();
     let runs = agent.runs();
     assert_eq!(runs[0].params["role"], "dns");
-    assert_eq!(runs[0].params["dns"]["url"], "grant-for-resolver");
+    assert_eq!(runs[0].params["dns"]["url"], "orbit-dns-grant-for-resolver");
     assert!(
         runs[1].params.get("dns").is_none(),
         "only the dns role carries a pin"

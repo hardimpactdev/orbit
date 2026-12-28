@@ -24,9 +24,9 @@ use orbit_hub_core::{
     macos_signing::{
         RetainedDarwinAgent, SignError, error_code, hub_caller, lookup_retained_darwin_agent,
     },
-    release_assets::{AssetBinary, AssetOrigin, DARWIN_ASSET_NOT_READY, Grant, VerifiedDarwinPin},
+    release_assets::{AssetOrigin, DARWIN_ASSET_NOT_READY, Grant, VerifiedDarwinPin},
 };
-use orbit_proto::dns_binary::DnsBinaryPin;
+use orbit_proto::server_binary::{BinaryPin, Server};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
@@ -115,35 +115,39 @@ pub(crate) async fn ensure_bootstrap_agent(
     }))
 }
 
-/// The `orbit-dns` build the `dns` role owner `node` should run: the newest green `orbit-dns` build
-/// on main (found on its own since CI publishes it only when it changes), its published SHA-256,
-/// and a short-lived download URL only `node` can use. The Hub fetches and verifies the binary
-/// from GitHub itself when the node downloads it, so the node never holds GitHub credentials.
-/// `None` when no release origin, GitHub App or published build is there: the node keeps the DNS
-/// it serves.
-pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBinaryPin>, String> {
+/// The build of `server` its role's owner `node` should run: the newest green build on main (found on its own since CI
+/// publishes it only when it changes), its published SHA-256, and a short-lived download URL only `node` can use. The Hub
+/// fetches and verifies the binary from GitHub itself when the node downloads it, so the node never holds GitHub
+/// credentials. `None` when no release origin, GitHub App or published build is there: the node keeps the build it has.
+pub(crate) async fn server_pin(
+    github_api: &str,
+    server: Server,
+    node: &str,
+) -> Result<Option<BinaryPin>, String> {
     let Some(origin) = AssetOrigin::configured() else {
         return Ok(None);
     };
     let Ok(service) = super::service().await else {
         return Ok(None);
     };
-    let Some(commit) = release_or_local(service.source.latest_green_dns(github_api).await)? else {
+    let Some(commit) =
+        release_or_local(service.source.latest_green_server(server, github_api).await)?
+    else {
         return Ok(None);
     };
     let Some(sha256) = release_or_local(
         service
             .source
-            .checksum(github_api, Binary::Dns, &commit)
+            .checksum(github_api, Binary::Server(server), &commit)
             .await,
     )?
     else {
         return Ok(None);
     };
     let url = origin
-        .sign_dns(&commit, &sha256, node)
-        .map_err(|error| format!("sign orbit-dns download: {error}"))?;
-    let pin = DnsBinaryPin {
+        .sign_server(server, &commit, &sha256, node)
+        .map_err(|error| format!("sign {} download: {error}", server.binary()))?;
+    let pin = BinaryPin {
         commit,
         sha256,
         url,
@@ -152,16 +156,25 @@ pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBi
     Ok(Some(pin))
 }
 
-/// Serves the verified `orbit-dns` binary to the `dns` role owner its grant names.
-async fn download_dns(
+/// Whether `node` holds the role of `server`, or takes it over: a relocation that moves the role's one row, as the bus's
+/// does, gives its target none before the cutover.
+async fn runs_server(server: Server, node: &str) -> db::Result<bool> {
+    Ok(db::get_role(node, server.role()).await?.is_some()
+        || (server == Server::Bus
+            && db::role_relocation_running(server.role(), Some(node)).await?))
+}
+
+/// Serves the verified binary of `server` to its role's owner, whom the grant names.
+async fn download_server(
     state: &AppState,
+    server: Server,
     caller: &Caller,
     commit: &str,
     grant: &Grant,
 ) -> ApiResult<Response> {
     if grant.platform != Platform::LinuxX86_64
         || grant.node.as_deref() != Some(caller.node.as_str())
-        || db::get_role(&caller.node, "dns").await?.is_none()
+        || !runs_server(server, &caller.node).await?
     {
         return Err(forbidden());
     }
@@ -170,7 +183,7 @@ async fn download_dns(
         .source
         .download(
             &state.github_api,
-            Binary::Dns,
+            Binary::Server(server),
             commit,
             &std::env::temp_dir(),
         )
@@ -619,8 +632,8 @@ pub(crate) async fn download(
     if !grant.valid_for_caller(&commit, &caller.node) {
         return Err(forbidden());
     }
-    if grant.binary == AssetBinary::Dns {
-        return download_dns(&state, caller, &commit, &grant).await;
+    if let Some(server) = grant.binary.server() {
+        return download_server(&state, server, caller, &commit, &grant).await;
     }
     let service = super::service().await?;
     match grant.platform {
@@ -785,7 +798,7 @@ mod tests {
     fn testing() -> Application {
         crate::app::testing_builder(|_| {})
             .with_config(|config, _| {
-                config.set(AssetOrigin::parse("https://gateway.orbit").unwrap());
+                config.set(AssetOrigin::parse("https://hub.orbit").unwrap());
             })
             .create()
     }
@@ -796,11 +809,7 @@ mod tests {
         let origin = AssetOrigin::configured().unwrap();
         let pin = origin.pin(&"a".repeat(40), Platform::LinuxX86_64, "b".repeat(64));
         let signed = orbit_hub_core::release_assets::for_order(&pin, "prod1").unwrap();
-        let path = |url: &str| {
-            url.strip_prefix("https://gateway.orbit")
-                .unwrap()
-                .to_owned()
-        };
+        let path = |url: &str| url.strip_prefix("https://hub.orbit").unwrap().to_owned();
 
         app.get(path(&pin.url))
             .await
@@ -838,7 +847,7 @@ mod tests {
     async fn darwin_pins_renew_for_darwin_and_linux_pins_keep_their_format(_app: Application) {
         let origin = AssetOrigin::configured().unwrap();
         let commit = "a".repeat(40);
-        let base = format!("https://gateway.orbit/api/v1/hub/agent-assets/{commit}/download");
+        let base = format!("https://hub.orbit/api/v1/hub/agent-assets/{commit}/download");
 
         let linux = origin.pin(&commit, Platform::LinuxX86_64, "b".repeat(64));
         assert_eq!(linux.url, base);
@@ -900,11 +909,7 @@ mod tests {
         .await
         .unwrap();
 
-        let path = |url: &str| {
-            url.strip_prefix("https://gateway.orbit")
-                .unwrap()
-                .to_owned()
-        };
+        let path = |url: &str| url.strip_prefix("https://hub.orbit").unwrap().to_owned();
         let darwin = orbit_hub_core::release_assets::for_order(&pin, "nick").unwrap();
         let linux = orbit_hub_core::release_assets::for_order(
             &origin.pin(&commit, Platform::LinuxX86_64, "b".repeat(64)),
@@ -992,7 +997,7 @@ mod tests {
 
         crate::app::testing_builder(|_| {})
             .with_config(move |config, _| {
-                config.set(AssetOrigin::parse("https://gateway.orbit").unwrap());
+                config.set(AssetOrigin::parse("https://hub.orbit").unwrap());
                 config.set(guard.clone());
             })
             .with_services(move |services| {
@@ -1376,7 +1381,7 @@ mod tests {
             .assert_json_path(
                 "data.release.url",
                 format!(
-                    "https://gateway.orbit/api/v1/hub/agent-assets/{COMMIT_SIGNED}/download?platform=darwin-arm64"
+                    "https://hub.orbit/api/v1/hub/agent-assets/{COMMIT_SIGNED}/download?platform=darwin-arm64"
                 ),
             )
             .assert_json_path("data.release.sha256", signed_archive_sha.as_str())
@@ -1422,7 +1427,7 @@ mod tests {
         assert!(download_url.contains("platform=darwin-arm64"));
         assert!(download_url.contains("node=nick"));
         let download_path = download_url
-            .strip_prefix("https://gateway.orbit")
+            .strip_prefix("https://hub.orbit")
             .unwrap()
             .to_owned();
 
@@ -1438,7 +1443,7 @@ mod tests {
             let mut req = axum::http::Request::builder()
                 .method(axum::http::Method::GET)
                 .uri(uri)
-                .header(header::HOST, "gateway.orbit")
+                .header(header::HOST, "hub.orbit")
                 .body(Body::empty())
                 .unwrap();
             req.extensions_mut()
@@ -1694,7 +1699,7 @@ mod tests {
         app.get(
             wrong_digest_signed
                 .url
-                .strip_prefix("https://gateway.orbit")
+                .strip_prefix("https://hub.orbit")
                 .unwrap(),
         )
         .with_ip(NICK_IP)
@@ -1723,7 +1728,7 @@ mod tests {
         let valid_signed = orbit_hub_core::release_assets::for_order(&valid_pin, "nick").unwrap();
         let download_path = valid_signed
             .url
-            .strip_prefix("https://gateway.orbit")
+            .strip_prefix("https://hub.orbit")
             .unwrap()
             .to_owned();
 
@@ -2121,7 +2126,7 @@ mod tests {
         let signed_zip_grant = origin.sign(&zip_release, "nick").unwrap();
         let zip_dl_path = signed_zip_grant
             .url
-            .strip_prefix("https://gateway.orbit")
+            .strip_prefix("https://hub.orbit")
             .unwrap();
         async fn get_raw(
             app: &Application,
@@ -2135,7 +2140,7 @@ mod tests {
             let mut req = axum::http::Request::builder()
                 .method(axum::http::Method::GET)
                 .uri(uri)
-                .header(header::HOST, "gateway.orbit")
+                .header(header::HOST, "hub.orbit")
                 .body(Body::empty())
                 .unwrap();
             req.extensions_mut()
@@ -2192,7 +2197,7 @@ mod tests {
         let signed_tar_grant = origin.sign(&tar_release, "nick").unwrap();
         let tar_dl_path = signed_tar_grant
             .url
-            .strip_prefix("https://gateway.orbit")
+            .strip_prefix("https://hub.orbit")
             .unwrap();
         let (tar_status, tar_headers, tar_body) = get_raw(&app, tar_dl_path, NICK_IP).await;
         assert_eq!(tar_status, StatusCode::OK);
@@ -2236,21 +2241,6 @@ mod tests {
                 .with_ip(SERVING_IP)
                 .await
                 .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
-        }
-    }
-
-    #[laravel::test(app = testing)]
-    async fn agent_assets_have_no_route_at_the_former_path(app: Application) {
-        record_serving().await;
-        let commit = "a".repeat(40);
-        for path in [
-            format!("{commit}?platform=darwin-arm64"),
-            format!("{commit}/download?platform=darwin-arm64"),
-        ] {
-            app.get(format!("/api/v1/gateway/agent-assets/{path}"))
-                .with_ip(SERVING_IP)
-                .await
-                .assert_status(StatusCode::NOT_FOUND);
         }
     }
 }

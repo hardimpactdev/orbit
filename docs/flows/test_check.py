@@ -14,7 +14,7 @@ import build  # noqa: E402
 import check  # noqa: E402
 
 ARROWS = ['-->>', '->>', '--x', '-x', '--)', '-)']
-ICONS = {'gateway', 'server'}
+ICONS = {'hub', 'server'}
 TONES = {'blue', 'amber'}
 HEAD = 'sequenceDiagram\n  participant G as Hub\n  participant A as Agent\n'
 
@@ -30,7 +30,7 @@ class ChartSyntax(unittest.TestCase):
 
     def test_every_statement_the_renderer_draws_passes(self):
         body = (
-            '  autonumber\n  %% lane G icon=gateway pill=intent tone=blue\n'
+            '  autonumber\n  %% lane G icon=hub pill=intent tone=blue\n'
             '  G->>A: call<br/>detail\n  %%> Why:\n  A--)G: progress\n  A-)G: event\n  G->>G: to itself\n'
             '  alt ok\n    A-->>G: reply\n  else failed\n    A--xG: error\n    G-xA: stop\n  end\n'
             '  par one\n    Note over G,A: both\n  and two\n    Note over A: one\n  end\n'
@@ -156,7 +156,7 @@ class Renderer(unittest.TestCase):
     def test_the_lists_come_from_the_renderer_and_the_stylesheet(self):
         source = (build.DOCS / 'sequence-diagram.js').read_text()
         self.assertEqual(check.renderer_arrows(source), ARROWS)
-        self.assertLessEqual({'gateway', 'server', 'terminal', 'workflow', 'database', 'cloud', 'desktop', 'mobile', 'browser', 'lsp'}, check.renderer_icons(source))
+        self.assertLessEqual({'hub', 'server', 'terminal', 'workflow', 'database', 'cloud', 'desktop', 'mobile', 'browser', 'lsp'}, check.renderer_icons(source))
         tones = check.stylesheet_tones((build.DOCS / 'flow.css').read_text())
         self.assertLessEqual({'gray', 'blue', 'green', 'amber', 'purple', 'indigo', 'teal', 'red'}, tones)
 

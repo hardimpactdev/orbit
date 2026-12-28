@@ -9,7 +9,7 @@
       "  %% kind: ai-router.model.pin",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=policy tone=blue",
+      "  %% lane G icon=hub pill=policy tone=blue",
       "  %% lane N icon=workflow pill=snapshot tone=green",
       "  participant C as Operator<br/>HTTP",
       "  participant G as Hub<br/>AI Router",

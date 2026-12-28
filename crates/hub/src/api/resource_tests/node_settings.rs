@@ -238,7 +238,7 @@ async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: 
     for (idx, (role, from, held, held_status)) in [
         ("ingress", "in-src", "app-dev", "active"),
         ("ingress", "in-src", "database", "active"),
-        ("ingress", "in-src", "gateway", "pending"),
+        ("ingress", "in-src", "hub", "pending"),
     ]
     .into_iter()
     .enumerate()
@@ -452,7 +452,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
 
     let dir = std::env::temp_dir().join(format!("orbit-settings-clear-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|kind, params| {
         Ok(match kind {
@@ -1208,7 +1208,7 @@ async fn operation_count() -> usize {
 async fn hub_relocate_is_refused_with_or_without_force_before_any_operation(app: Application) {
     let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
-    relocation_node(agent, "source", "10.0.0.10", "gateway").await;
+    relocation_node(agent, "source", "10.0.0.10", "hub").await;
     relocation_node(agent, "target", "10.0.0.11", "").await;
     for body in [
         json!({"force": false}),
@@ -1223,7 +1223,7 @@ async fn hub_relocate_is_refused_with_or_without_force_before_any_operation(app:
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
+                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, bus, vpn, dns."
             ]),
             "{body}"
         );
@@ -1231,11 +1231,7 @@ async fn hub_relocate_is_refused_with_or_without_force_before_any_operation(app:
         assert_eq!(agent.runs().len(), runs, "{body}");
     }
     assert_eq!(
-        db::get_role("source", "gateway")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        db::get_role("source", "hub").await.unwrap().unwrap().status,
         "active"
     );
     assert!(db::list_roles("target").await.unwrap().is_empty());
@@ -1244,17 +1240,17 @@ async fn hub_relocate_is_refused_with_or_without_force_before_any_operation(app:
 #[laravel::test(app = relocation_app::<false, false>)]
 async fn an_admitted_hub_relocate_resumes_after_restart(app: Application) {
     use crate::locks::{Key, ResourceKind};
-    use orbit_proto::action;
+    use orbit_proto::{LEGACY_HUB_ROLE, action};
 
     let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
-    relocation_node(agent, "source", "10.0.0.10", "gateway").await;
+    relocation_node(agent, "source", "10.0.0.10", LEGACY_HUB_ROLE).await;
     relocation_node(agent, "target", "10.0.0.11", "").await;
     // Admitted before Hub moves were refused, and left running by the Hub that stopped.
     let op = crate::operations::record(
         "target",
         crate::operations::relocate::KIND,
-        json!({"role": "gateway", "from": "source"}),
+        json!({"role": LEGACY_HUB_ROLE, "from": "source"}),
     )
     .await
     .unwrap();
@@ -1271,7 +1267,7 @@ async fn an_admitted_hub_relocate_resumes_after_restart(app: Application) {
         assert!(state.locks.held(&Key::new(ResourceKind::Node, node)));
     }
     assert_eq!(
-        db::get_role("target", "gateway")
+        db::get_role("target", LEGACY_HUB_ROLE)
             .await
             .unwrap()
             .unwrap()
@@ -1286,7 +1282,12 @@ async fn an_admitted_hub_relocate_resumes_after_restart(app: Application) {
     state.bus.release_held();
     let done = finished(&state, &op.id.to_string()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    assert!(db::get_role("source", "gateway").await.unwrap().is_none());
+    assert!(
+        db::get_role("source", LEGACY_HUB_ROLE)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[laravel::test(app = relocation_app::<true, false>)]

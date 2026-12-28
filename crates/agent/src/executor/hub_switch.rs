@@ -163,7 +163,7 @@ fn retire_with(
     let host = orbit_agent_vpn::host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)
         .map_err(vpn_failure)?;
     let mut out = run(&host).map_err(vpn_failure)?;
-    firewall::sync(&ctx.roles, None).map_err(vpn_failure)?;
+    firewall::sync(&ctx.roles, &firewall::Sent::Nothing).map_err(vpn_failure)?;
     out["operation_id"] = json!(order.operation_id);
     out["step_id"] = json!(order.step_id);
     Ok(out)

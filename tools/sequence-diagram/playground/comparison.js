@@ -13,7 +13,7 @@ export const ORBIT_TONES = [
 
 export const SEQUENCE_CLOSEUP_SOURCE = `sequenceDiagram
   %% lane A icon=terminal pill=caller tone=blue
-  %% lane B icon=gateway pill=target tone=green
+  %% lane B icon=hub pill=target tone=green
   %% lane C icon=server tone=gray
   %% lane D icon=server tone=amber
   participant A as Caller<br/>client

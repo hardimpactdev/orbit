@@ -316,8 +316,8 @@ mod tests {
             .app
             .post("/api/v1/realtime/auth")
             .with_ip(crate::api::tests::SERVING_IP)
-            .header("host", "gateway.orbit")
-            .header("origin", "http://gateway.orbit")
+            .header("host", "hub.orbit")
+            .header("origin", "http://hub.orbit")
             .header("sec-fetch-site", "same-origin")
             .await;
         let after = chrono::Utc::now().timestamp();
@@ -576,7 +576,7 @@ mod tests {
             .app
             .post("/api/v1/realtime/auth")
             .with_ip(crate::api::tests::SERVING_IP)
-            .header("host", "gateway.orbit")
+            .header("host", "hub.orbit")
             .header("origin", "https://other.example")
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);

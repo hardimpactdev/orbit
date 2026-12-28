@@ -7,7 +7,7 @@
       "sequenceDiagram",
       "  %% kind: decisions.conn_server_task_events",
       "  autonumber",
-      "  %% lane GW icon=gateway pill=decides tone=blue",
+      "  %% lane GW icon=hub pill=decides tone=blue",
       "  %% lane NATS icon=workflow pill=bus tone=green",
       "  %% lane Agent icon=server pill=relays tone=amber",
       "  %% lane Conn icon=terminal pill=instance tone=gray",

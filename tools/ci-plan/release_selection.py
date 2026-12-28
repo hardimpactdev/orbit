@@ -45,6 +45,7 @@ HUB = "hub-linux-x86_64"
 AGENT_LINUX = "agent-linux-x86_64"
 AGENT_DARWIN = "agent-darwin-arm64"
 DNS_LINUX = "dns-linux-x86_64"
+BUS_LINUX = "bus-linux-x86_64"
 CONN_SERVER_LINUX = "conn-server-linux-x86_64"
 CONN_SERVER_DARWIN = "conn-server-darwin-arm64"
 CONN_MACOS = "conn-darwin-arm64"
@@ -53,7 +54,8 @@ REMOTE_CONTROL = "remote-control-darwin-arm64"
 ORBIT_MACOS = "orbit-darwin-arm64"
 
 # Every shipped artifact, by stable ID. Hub is the Orbit Hub, DNS the hub's standalone private DNS
-# server (orbit-dns, Linux only), and Orbit the macOS menu-bar app (Orbit.app). The others are
+# server (orbit-dns, Linux only), bus the message bus (orbit-bus, Linux only), and Orbit the macOS menu-bar app
+# (Orbit.app). The others are
 # named after Orbit Agent, Conn Server and Conn (GPUI). Conn for iPhone still carries the older component name,
 # commander: the Hub's stored iOS pipeline finds its artifact by that prefix.
 COMPONENTS = {
@@ -61,6 +63,7 @@ COMPONENTS = {
     AGENT_LINUX: {"component": "agent", "platform": "linux-x86_64"},
     AGENT_DARWIN: {"component": "agent", "platform": "darwin-arm64"},
     DNS_LINUX: {"component": "dns", "platform": "linux-x86_64"},
+    BUS_LINUX: {"component": "bus", "platform": "linux-x86_64"},
     CONN_SERVER_LINUX: {"component": "conn-server", "platform": "linux-x86_64"},
     CONN_SERVER_DARWIN: {"component": "conn-server", "platform": "darwin-arm64"},
     CONN_MACOS: {"component": "conn", "platform": "darwin-arm64"},
@@ -76,12 +79,13 @@ LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
 LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"
 
 # plan.BINARIES -> artifacts. ci.yml builds orbit-agent for Linux (release-binaries) and macOS
-# (release-agent-darwin) from the same `agent_changed`, so both follow the agent. orbit-dns builds for
-# Linux only (release-binaries, `dns_changed`).
+# (release-agent-darwin) from the same `agent_changed`, so both follow the agent. orbit-dns and
+# orbit-bus build for Linux only (release-binaries, `dns_changed` and `bus_changed`).
 BINARY_ARTIFACTS = {
     "orbit-hub": (HUB,),
     "orbit-agent": (AGENT_LINUX, AGENT_DARWIN),
     "orbit-dns": (DNS_LINUX,),
+    "orbit-bus": (BUS_LINUX,),
 }
 assert set(BINARY_ARTIFACTS) == set(plan.BINARIES)
 
@@ -132,7 +136,7 @@ PACKAGING_TREES = {
 # The release workflows' build jobs (and everything above `jobs:`, such as `env:`).
 RELEASE_WORKFLOWS = {
     ".github/workflows/ci.yml": {
-        "release-binaries": (HUB, AGENT_LINUX, DNS_LINUX), "release-agent-darwin": (AGENT_DARWIN,)},
+        "release-binaries": (HUB, AGENT_LINUX, DNS_LINUX, BUS_LINUX), "release-agent-darwin": (AGENT_DARWIN,)},
     ".github/workflows/conn-server-release.yml": {"linux": (CONN_SERVER_LINUX,), "macos": (CONN_SERVER_DARWIN,)},
     ".github/workflows/apple-signing-inputs.yml": {
         "build-conn-server": (CONN_SERVER_DARWIN,),

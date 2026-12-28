@@ -1134,7 +1134,7 @@ class GitHubTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             run([denied])
 
-    def test_asset_names_accept_agent_darwin_and_reject_hub_and_dns_darwin(self):
+    def test_asset_names_accept_agent_darwin_and_reject_hub_dns_and_bus_darwin(self):
         sha = "a" * 40
         for name, platform in [
             (f"orbit-hub-{sha}-linux-x86_64", "linux-x86_64"),
@@ -1146,6 +1146,8 @@ class GitHubTests(unittest.TestCase):
             (f"orbit-agent-{sha}-darwin-arm64.zip.sha256", "darwin-arm64"),
             (f"orbit-dns-{sha}-linux-x86_64", "linux-x86_64"),
             (f"orbit-dns-{sha}-linux-x86_64.sha256", "linux-x86_64"),
+            (f"orbit-bus-{sha}-linux-x86_64", "linux-x86_64"),
+            (f"orbit-bus-{sha}-linux-x86_64.sha256", "linux-x86_64"),
         ]:
             with self.subTest(name):
                 self.assertEqual(github.ASSET.fullmatch(name)["platform"], platform)
@@ -1156,6 +1158,7 @@ class GitHubTests(unittest.TestCase):
             f"orbit-dns-{sha}-darwin-arm64",
             f"orbit-dns-{sha}-darwin-arm64.sha256",
             f"orbit-dns-{sha}-darwin-arm64.zip",
+            f"orbit-bus-{sha}-darwin-arm64",
         ]:
             with self.subTest(name):
                 self.assertIsNone(github.ASSET.fullmatch(name))

@@ -1273,7 +1273,7 @@ pub mod tests {
         /// A realtime subscriber with the same permissions as the HUD and Conn.
         pub async fn realtime(&self) -> async_nats::Client {
             let (token, _) = keys().mint_realtime_grant(
-                "gateway-host",
+                "hub-host",
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 "alt",
                 chrono::Utc::now().timestamp(),

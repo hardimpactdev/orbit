@@ -6,7 +6,7 @@
 //! `nats` node. A broker host never sees the seed. The only secret the payload carries is the leaf's private key, in a
 //! [`Secret`], whose `Debug` never shows it.
 //!
-//! `orbit-gateway nats-config` renders the same text through [`authorization`] and [`with_websocket`], so the Hub's own
+//! `orbit-hub nats-config` renders the same text through [`authorization`] and [`with_websocket`], so the Hub's own
 //! broker and a managed one get one configuration.
 
 use std::net::SocketAddr;
@@ -90,11 +90,12 @@ impl std::fmt::Debug for Secret {
 pub struct Authorization {
     /// The auth callout's issuer (an account public key, `A…`).
     pub issuer: String,
-    /// The Hub's user (a user public key, `U…`): `orbit-nats-user:gateway` before its rotation, and
+    /// The Hub's user (a user public key, `U…`): its former user before its rotation, and
     /// `orbit-nats-user:hub` from the moment the rotation begins. Every order names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub: Option<String>,
-    /// The Hub's former user `orbit-nats-user:gateway`, only while a rotation admits it beside [`Self::hub`].
+    /// The Hub's former user, only while a rotation admits it beside [`Self::hub`]. Its member keeps the name an Agent of
+    /// any release reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "gateway")]
     pub former: Option<String>,
@@ -190,8 +191,8 @@ pub fn authorization(keys: &Authorization) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed\n\
-         # stays in the Gateway's environment (ORBIT_NATS_SEED).\n\
+        "# Orbit NATS authorization, from `orbit-hub nats-config`. Public keys only; the seed\n\
+         # stays in the Hub's environment (ORBIT_NATS_SEED).\n\
          ping_interval: 20s\n\
          ping_max: 2\n\
          system_account: SYS\n\
@@ -213,7 +214,7 @@ pub fn authorization(keys: &Authorization) -> String {
              ]\n\
            }}\n\
          }}\n\
-         # The Gateway admits node nkeys and short-lived realtime WebSocket grants.\n\
+         # The Hub admits node nkeys and short-lived realtime WebSocket grants.\n\
          authorization {{ auth_callout {{ issuer: {issuer}, account: {ACCOUNT}, auth_users: [ {auth_users} ] }} }}\n"
     )
 }

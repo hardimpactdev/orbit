@@ -92,6 +92,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 transport_ports: Some(state.firewall_ports.transport()),
                 in_sync: Some(true),
                 wireguard_listen_port: None,
+                applied: None,
             }),
             reserved: [
                 ("caddy", "tool.package_role_owned"),
@@ -377,7 +378,7 @@ fn testing_with_darwin_verifier() -> Application {
         });
     })
     .with_config(|config, _| {
-        config.set(AssetOrigin::parse("https://gateway.orbit").expect("test origin"));
+        config.set(AssetOrigin::parse("https://hub.orbit").expect("test origin"));
     })
     .create()
 }
@@ -401,7 +402,7 @@ async fn darwin_agent_pin_fails_closed_without_verifier(app: Application) {
             "desired_version": DARWIN_COMMIT,
             "release": {
                 "url": format!(
-                    "https://gateway.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
+                    "https://hub.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
                 ),
                 "sha256": SHA,
                 "source": "orbit-agent",
@@ -521,7 +522,10 @@ async fn darwin_dispatch_rejects_missing_asset_origin_and_preserves_linux(app: A
     crate::operations::tools::write_held(&state, &linux_tool, "update", &linux_held)
         .await
         .unwrap();
-    assert_eq!(agent.runs().len(), 1);
+    // The Linux node's first report also brings its firewall up to date.
+    let mut tools = agent.runs();
+    tools.retain(|run| !run.kind.starts_with("firewall."));
+    assert_eq!(tools.len(), 1);
 }
 
 fn testing_with_darwin_verifier_and_agent() -> Application {
@@ -581,7 +585,7 @@ fn testing_with_darwin_verifier_and_agent() -> Application {
         });
     })
     .with_config(|config, _| {
-        config.set(AssetOrigin::parse("https://gateway.orbit").expect("test origin"));
+        config.set(AssetOrigin::parse("https://hub.orbit").expect("test origin"));
     })
     .create()
 }
@@ -687,8 +691,7 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
         .unwrap();
     db::enable_node_agent("mac2", "UMACKEY2").await.unwrap();
 
-    let download =
-        format!("https://gateway.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download");
+    let download = format!("https://hub.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download");
     let darwin_pin = |version: &str, query: &str, sha: &str, source: &str| {
         json!({"desired_version": version, "release":
             {"url": format!("{download}{query}"), "sha256": sha, "source": source}})
@@ -729,7 +732,7 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
             "sha256": SHA, "source": "orbit-agent"}}),
         json!({"desired_version": DARWIN_COMMIT, "release": {
             "url": format!(
-                "https://gateway.orbit/api/v1/hub/agent-assets/{OTHER_DARWIN_COMMIT}/download?platform=darwin-arm64"
+                "https://hub.orbit/api/v1/hub/agent-assets/{OTHER_DARWIN_COMMIT}/download?platform=darwin-arm64"
             ),
             "sha256": SHA, "source": "orbit-agent"}}),
     ] {
@@ -744,7 +747,7 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
         &uri,
         json!({"desired_version": OTHER_DARWIN_COMMIT, "release": {
             "url": format!(
-                "https://gateway.orbit/api/v1/hub/agent-assets/{OTHER_DARWIN_COMMIT}/download?platform=darwin-arm64"
+                "https://hub.orbit/api/v1/hub/agent-assets/{OTHER_DARWIN_COMMIT}/download?platform=darwin-arm64"
             ),
             "sha256": SHA, "source": "orbit-agent"}}),
     )
@@ -2118,7 +2121,7 @@ async fn node_and_manager_eligibility_refuses_unmanaged_and_unsupported_platform
     let mac_agent = agent_tool("mac").await;
     let darwin_release = json!({
         "url": format!(
-            "https://gateway.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
+            "https://hub.orbit/api/v1/hub/agent-assets/{DARWIN_COMMIT}/download?platform=darwin-arm64"
         ),
         "sha256": SHA,
         "source": "orbit-agent",

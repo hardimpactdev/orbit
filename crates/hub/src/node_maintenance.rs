@@ -319,6 +319,12 @@ async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> Job
         .map_err(db_err)?;
     let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref(), approved.as_ref());
     desired.runtimes = converge::runtimes_digest(node).await.map_err(db_err)?;
+    // The node's firewall can have changed since the maintenance read its record.
+    if let Some(node) = db::get_node(&node.name).await.map_err(db_err)? {
+        desired.firewall = node.firewall.wanted;
+        desired.firewall_stale = node.firewall.stale;
+        desired.firewall_conflict = node.firewall.conflict;
+    }
     let items = converge::items(
         &desired,
         newest.as_ref().map(|(report, _)| report),
@@ -485,7 +491,7 @@ mod tests {
     #[test]
     fn maintenance_serializes_each_node_and_keeps_pinned_tools_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("gateway.db");
+        let db_path = dir.path().join("hub.db");
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
         let agent = Agent::new(|kind, params| match kind {
             action::NODE_APT_UPGRADE => {
@@ -608,7 +614,7 @@ mod tests {
             }
             other => panic!("unexpected action {other}"),
         });
-        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             let s = state(&app).await;
@@ -858,7 +864,7 @@ mod tests {
             }
             other => panic!("unexpected action {other}"),
         });
-        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             let s = state(&app).await;
@@ -926,7 +932,7 @@ mod tests {
             }
             other => panic!("unexpected action {other}"),
         });
-        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             let s = state(&app).await;

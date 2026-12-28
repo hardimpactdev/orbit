@@ -12,6 +12,7 @@
 
 mod app_dev;
 mod app_prod;
+mod bus;
 mod database;
 mod dns;
 mod ingress;
@@ -47,6 +48,7 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
     &app_prod::AppProd,
     &database::Database,
     &nats::Nats,
+    &bus::Bus,
     &vpn::Vpn,
     &dns::Dns,
     &Hub,
@@ -89,8 +91,9 @@ pub(crate) trait Playbook: Sync {
     }
 
     /// Whether the role's one `node_roles` row moves from the source to the target at the cutover, instead of the
-    /// target holding its own `pending` row meanwhile: SQLite keeps a singleton such as `nats` on one row
-    /// (`node_roles_single_nats`). A continuation then names a source that no longer holds the role.
+    /// target holding its own `pending` row meanwhile: SQLite keeps a singleton such as `nats` or `bus` on one row
+    /// (`node_roles_single_nats`, `node_roles_single_bus`). A continuation then names a source that no longer holds the
+    /// role.
     fn moves_row(&self) -> bool {
         false
     }
@@ -171,13 +174,13 @@ pub(crate) trait Playbook: Sync {
     }
 }
 
-/// Hub (`gateway`) stays on its serving host: no new request moves it. A relocation admitted before Hub moves were
+/// The Hub's role stays on its serving host: no new request moves it. A relocation admitted before Hub moves were
 /// refused still finishes its handoff after a Hub restart instead of failing mid-cutover.
 struct Hub;
 
 impl Playbook for Hub {
     fn role(&self) -> &'static str {
-        "gateway"
+        orbit_proto::LEGACY_HUB_ROLE
     }
 
     fn admits(&self) -> bool {

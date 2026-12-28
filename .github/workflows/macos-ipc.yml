@@ -17,12 +17,12 @@ permissions:
 jobs:
   swift:
     name: Swift IPC and onboarding state
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-mini-vm` when
-    # `ORBIT_MINI_VM_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` when
+    # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
     # exact trust predicate from `ci.yml` `macos-agent`); hosted xcode-27 otherwise.
     runs-on: >-
       ${{
-      vars.ORBIT_MINI_VM_ENABLED == 'true'
+      vars.ORBIT_NICK_CI_ENABLED == 'true'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -86,7 +86,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173))
-      && 'orbit-mini-vm' || 'xcode-27'
+      && 'orbit-studio' || 'xcode-27'
       }}
     timeout-minutes: 10
     steps:
@@ -94,12 +94,12 @@ jobs:
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
         env:
-          ROUTE_MINI_VM_ENABLED: ${{ vars.ORBIT_MINI_VM_ENABLED == 'true' }}
+          ROUTE_NICK_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
         run: |
           set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          echo "orbit-mini-vm routing: flag=${ROUTE_MINI_VM_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
+          echo "orbit-studio routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::macos-ipc requires macOS 27 with the macOS 27 SDK"; exit 1; }
       - name: Reset self-hosted workspace
         if: runner.environment != 'github-hosted'

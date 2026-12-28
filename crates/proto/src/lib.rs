@@ -21,12 +21,12 @@ pub mod ingress;
 
 pub mod apt_repository;
 pub mod bulk;
+pub mod bus_role;
 pub mod cluster;
 pub mod conn;
 pub mod create_failure;
 pub mod dependencies;
 mod development_mail;
-pub mod dns_binary;
 pub mod docker;
 #[cfg(feature = "egress")]
 pub mod egress;
@@ -66,6 +66,7 @@ pub mod rpc;
 pub mod runtimes;
 pub mod scaleset;
 pub mod seal;
+pub mod server_binary;
 pub mod state;
 pub mod storage;
 pub mod tool_pins;
@@ -238,6 +239,10 @@ pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
 /// ([`HUB_KEY_PIN_CAPABILITY`]): the capability alone does not make a node ready.
 pub const BULK_LANE_CAPABILITY: &str = "bulk.lane";
 
+/// The agent keeps its firewall from the Hub's numbered snapshots ([`action::FIREWALL_APPLY`]) and reports the one it
+/// applied ([`firewall::FirewallState::applied`]). It refuses the orders that changed one rule at a time.
+pub const FIREWALL_SNAPSHOT_CAPABILITY: &str = "firewall.snapshot";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
 pub const CAPABILITIES: &[&str] = &[
@@ -245,6 +250,7 @@ pub const CAPABILITIES: &[&str] = &[
     PRESENT_NAMES_CAPABILITY,
     HUB_KEY_PIN_CAPABILITY,
     BULK_LANE_CAPABILITY,
+    FIREWALL_SNAPSHOT_CAPABILITY,
 ];
 
 /// The role of the Hub's own node.
@@ -253,6 +259,9 @@ pub const HUB_ROLE: &str = "hub";
 /// The name [`HUB_ROLE`] had before. Both names mean the one role: a Hub or an agent of either release accepts both
 /// until every fleet has moved to [`HUB_ROLE`], and a node holds the role under one of them.
 pub const LEGACY_HUB_ROLE: &str = "gateway";
+
+/// The role of the node that runs the fleet's message bus (`orbit-bus`).
+pub const BUS_ROLE: &str = "bus";
 
 pub const ROLES: &[&str] = &[
     HUB_ROLE,
@@ -266,6 +275,7 @@ pub const ROLES: &[&str] = &[
     "dns",
     "ingress",
     "nats",
+    BUS_ROLE,
 ];
 
 /// Whether `role` is one of [`ROLES`].
@@ -305,10 +315,10 @@ pub const ROLE_CONFLICT_PAIRS: &[(&str, &str)] = &[
     ("hub", "app-prod"),
     ("hub", "database"),
     ("hub", "ingress"),
-    ("gateway", "app-dev"),
-    ("gateway", "app-prod"),
-    ("gateway", "database"),
-    ("gateway", "ingress"),
+    (LEGACY_HUB_ROLE, "app-dev"),
+    (LEGACY_HUB_ROLE, "app-prod"),
+    (LEGACY_HUB_ROLE, "database"),
+    (LEGACY_HUB_ROLE, "ingress"),
     ("vpn", "database"),
     ("ingress", "app-dev"),
     ("ingress", "database"),
@@ -326,7 +336,8 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
 
 /// Roles that at most one node in the fleet may hold, ported from the PHP Orbit's `RoleRegistry`
 /// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
-/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker. `dns` owns the fleet's one private DNS
+/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker and `bus` the
+/// one message bus (`orbit-bus`) beside it. `dns` owns the fleet's one private DNS
 /// server (`orbit-dns`), which sits next to the `vpn` hub. `mail-dev` runs the fleet's one Mailpit, where every
 /// development Instance's mail goes. The Hub's role is one singleton under both of its names.
 pub const SINGLETON_ROLES: &[&str] = &[
@@ -337,6 +348,7 @@ pub const SINGLETON_ROLES: &[&str] = &[
     "websocket",
     "mail-dev",
     "nats",
+    BUS_ROLE,
 ];
 
 /// Whether `role` is a fleet-wide singleton role.
@@ -756,16 +768,11 @@ pub mod action {
     /// [`crate::state::NodeState::device_settings`]. The Hub sends it only to an agent that reports
     /// [`super::DEVICES_CONVERGE_CAPABILITY`].
     pub const DEVICES_CONVERGE: &str = "devices.converge";
-    /// Adds an allow or confirms that the node's floor already provides it.
-    /// Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
-    pub const FIREWALL_ALLOW: &str = "firewall.allow";
-    /// Adds a deny. Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
-    pub const FIREWALL_DENY: &str = "firewall.deny";
-    /// Removes a rule. Uses [`crate::firewall::Mutation<crate::firewall::IdentityInput>`].
-    pub const FIREWALL_REMOVE: &str = "firewall.remove";
-    /// Sets the node's Cluster LAN allow rules (WireGuard UDP from cluster peers, Caddy TCP from cluster Router).
-    /// Applies in every firewall mode, including `coexist`. Uses [`crate::firewall::ClusterLanRules`].
-    pub const FIREWALL_CLUSTER_LAN: &str = "firewall.cluster_lan";
+    /// Applies the complete, numbered firewall snapshot of a node. Uses [`crate::firewall::Apply`]. The Hub sends it, and
+    /// [`crate::firewall::SNAPSHOT_PARAM`] beside other orders, only to an agent that reports
+    /// [`super::FIREWALL_SNAPSHOT_CAPABILITY`]. A repeat of the applied snapshot succeeds and touches nothing; a lower
+    /// revision, or the same one with other content, is refused.
+    pub const FIREWALL_APPLY: &str = "firewall.apply";
     /// Params `{"manager", "package", "desired_version", "package_owned", "repository", "repository_packages"}`.
     /// Installs a Tool's package; refuses a present package Orbit does not own.
     pub const TOOL_INSTALL: &str = "tool.install";
@@ -985,10 +992,7 @@ pub mod action {
         CONN_SESSION_REVOKE,
         REMOTE_CONTROL_DROP_PEER,
         DEVICES_CONVERGE,
-        FIREWALL_ALLOW,
-        FIREWALL_DENY,
-        FIREWALL_REMOVE,
-        FIREWALL_CLUSTER_LAN,
+        FIREWALL_APPLY,
         TOOL_INSTALL,
         TOOL_UPDATE,
         TOOL_REMOVE,
@@ -1225,15 +1229,8 @@ pub mod stream {
     /// The durable consumer the Hub reads every receipt from.
     pub const HUB_RECEIPTS: &str = "hub-receipts";
 
-    /// The name [`HUB_RECEIPTS`] had before. A work queue takes one of the two at a time, so the Hub hands the receipts
-    /// over from one to the other and never holds both.
-    pub const LEGACY_HUB_RECEIPTS: &str = "gateway-receipts";
-
     /// The durable consumer the Hub reads Conn observations from.
     pub const HUB_CONN: &str = "hub-conn";
-
-    /// The name [`HUB_CONN`] had before. It goes once [`HUB_CONN`] replayed what it had not acknowledged.
-    pub const LEGACY_HUB_CONN: &str = "gateway-conn";
 
     /// Orders one agent runs at once, each on its own task. A long order (a database import) holds one slot.
     pub const ORDER_SLOTS: usize = 8;
@@ -1854,6 +1851,7 @@ mod tests {
         assert!(is_role("vpn"));
         assert!(is_role("dns"));
         assert!(is_role("nats"));
+        assert!(is_role("bus"));
         assert!(!is_role("relay"));
     }
 
@@ -1878,6 +1876,10 @@ mod tests {
                 "nats should share a node with {role}"
             );
             assert!(
+                !roles_conflict("bus", role),
+                "bus should share a node with {role}"
+            );
+            assert!(
                 !roles_conflict("mail-dev", role),
                 "mail-dev should share a node with {role}"
             );
@@ -1888,11 +1890,11 @@ mod tests {
             ("app-prod", "vpn"),
             ("app-dev", "database"),
             ("app-dev", "vpn"),
-            ("gateway", "vpn"),
-            ("gateway", "websocket"),
+            (LEGACY_HUB_ROLE, "vpn"),
+            (LEGACY_HUB_ROLE, "websocket"),
             ("ingress", "vpn"),
             ("dns", "vpn"),
-            ("dns", "gateway"),
+            ("dns", LEGACY_HUB_ROLE),
             ("hub", "vpn"),
             ("hub", "websocket"),
             ("hub", "dns"),
@@ -1905,16 +1907,16 @@ mod tests {
 
     #[test]
     fn the_hub_role_has_two_names_with_the_same_rules() {
-        assert_eq!(other_hub_role_name("hub"), Some("gateway"));
-        assert_eq!(other_hub_role_name("gateway"), Some("hub"));
-        assert!(roles_conflict("hub", "gateway"));
-        assert_eq!(ownership_name("gateway"), ownership_name("hub"));
+        assert_eq!(other_hub_role_name("hub"), Some(LEGACY_HUB_ROLE));
+        assert_eq!(other_hub_role_name(LEGACY_HUB_ROLE), Some("hub"));
+        assert!(roles_conflict("hub", LEGACY_HUB_ROLE));
+        assert_eq!(ownership_name(LEGACY_HUB_ROLE), ownership_name("hub"));
         assert_eq!(ownership_name("vpn"), "vpn");
         for &role in ROLES.iter().filter(|role| !is_hub_role(role)) {
             assert_eq!(other_hub_role_name(role), None, "{role}");
             assert_eq!(
                 roles_conflict("hub", role),
-                roles_conflict("gateway", role),
+                roles_conflict(LEGACY_HUB_ROLE, role),
                 "{role}"
             );
         }
@@ -1928,12 +1930,13 @@ mod tests {
         }
         for role in [
             "hub",
-            "gateway",
+            LEGACY_HUB_ROLE,
             "vpn",
             "dns",
             "websocket",
             "mail-dev",
             "nats",
+            "bus",
         ] {
             assert!(is_singleton_role(role), "{role} should be singleton");
         }
@@ -1954,13 +1957,14 @@ mod tests {
         assert!(!is_mutable_role("unknown"));
         for role in [
             "hub",
-            "gateway",
+            LEGACY_HUB_ROLE,
             "app-dev",
             "app-prod",
             "database",
             "websocket",
             "mail-dev",
             "ingress",
+            "bus",
         ] {
             assert!(is_mutable_role(role), "{role} should be mutable");
         }
@@ -2091,7 +2095,7 @@ mod canonical_path_tests {
             assert!(is_workspace_file(ok), "{ok}");
         }
         for bad in [
-            "/etc/orbit/gateway.env",
+            "/etc/orbit/hub.env",
             "/etc/orbit/agent.env",
             "/var/lib/orbit/processes/7/a.env",
             "/srv/workspace",

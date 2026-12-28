@@ -276,7 +276,9 @@ impl HubTarget {
         let bootstrap = PathBuf::from(format!("{}/agent.env", roles.etc()));
         let handoff = nats::Handoff::in_state_dir(&roles.state);
         let roles = roles.clone();
-        let mut target = Self::new(host, move || firewall::sync(&roles, None));
+        let mut target = Self::new(host, move || {
+            firewall::sync(&roles, &firewall::Sent::Nothing)
+        });
         target.bootstrap = Some(bootstrap);
         target.broker = Some((nats::Paths::default(), handoff));
         target

@@ -1,3 +1,4 @@
+import SafariServices
 import SwiftUI
 import UIKit
 
@@ -40,6 +41,8 @@ struct ThreadView: View {
     /// The open whose first frame was logged (`logFirstFrame`); a class, so body may set it.
     @State private var frameLogged = FrameLog()
     @State private var settled: Bool
+    /// The web page a tapped link opened over the thread.
+    @State private var webPage: WebPage?
     @State private var showingRename = false
     @State private var renameDraft = ""
     @State private var viewSize: CGSize = .zero
@@ -263,6 +266,9 @@ struct ThreadView: View {
                 .task { await loadOutline() }
             }
         }
+        .sheet(item: $webPage) { page in
+            SafariPage(url: page.url).ignoresSafeArea()
+        }
         .onChange(of: showsOutline) { _, visible in
             if !visible { markers.removeAll() }
         }
@@ -312,6 +318,12 @@ struct ThreadView: View {
         }
     }
 
+    /// Links in this thread's text: thread links (`conn://thread/…`, `orbit://thread/…`) and web
+    /// pages open in the app, other links go to the system.
+    private var openURL: OpenURLAction {
+        MessageActions(openLink: onOpenLink, openWebURL: { webPage = WebPage(url: $0) }).openURL
+    }
+
     /// The feed's rows, in the SwiftUI stack's order and spacing: 36 between items (lab
     /// `.m-feed-inner`), a paragraph gap under a "Worked for" row, 8 between the user's own
     /// consecutive messages.
@@ -319,9 +331,7 @@ struct ThreadView: View {
         let _ = BodyCount.tick("ThreadView.feed")
         var rows: [FeedRow] = []
         let linkProject: @MainActor (String) -> String? = { [store] in store.linkProjectTitle(threadId: $0) }
-        // Thread links in messages (`conn://thread/…`, `orbit://thread/…`)
-        // open in the app; other links go to the system.
-        let openURL = MessageActions(openLink: onOpenLink).openURL
+        let openURL = openURL
         // What a row draws from, beyond its id: the feed re-measures and redraws a row only when
         // this changes, so updates elsewhere (a clock tick, another row streaming, inbox churn)
         // leave it alone.
@@ -510,6 +520,8 @@ struct ThreadView: View {
             onModelChip: { showingModelPicker = true },
             onSendReply: { sendDraft() }
         )
+        // A pending question's text links as the feed's does.
+        .environment(\.openURL, openURL)
     }
 
     /// What the running turn does now, for the live row: a running tool, the subagents it waits on,
@@ -643,6 +655,21 @@ struct ThreadView: View {
         }
         return items
     }
+}
+
+/// A web page to show over the thread.
+private struct WebPage: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// Safari's own page view, with its Share and Open in Safari controls. It raises an exception for
+/// a URL that is not `http` or `https`; `MessageActions.route` sends only those.
+private struct SafariPage: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController { SFSafariViewController(url: url) }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
 
 /// SwiftUI turns off UIKit's edge pop when a screen supplies its own back button.

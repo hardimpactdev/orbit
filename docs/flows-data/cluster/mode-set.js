@@ -9,7 +9,7 @@
       "  %% kind: cluster.mode_set",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  %% lane R icon=server pill=router tone=green",
       "  %% lane M icon=server pill=members tone=amber",
       "  %% lane V icon=server pill=dns tone=purple",

@@ -328,7 +328,7 @@ async fn dns_health_private_route_transition_mismatch_is_not_verified(app: Appli
     }
     assert!(!state.node_states.record(again, later));
 
-    // An agent from before the Hub's name changed asks `gateway.orbit`: the same route, just as verified.
+    // An agent from before the Hub's name changed asks its former name: the same route, just as verified.
     let mut older = with(&[serving.as_str()]);
     older
         .dns_resolution
@@ -337,9 +337,9 @@ async fn dns_health_private_route_transition_mismatch_is_not_verified(app: Appli
         .private
         .as_mut()
         .unwrap()
-        .name = Some("gateway.orbit".into());
+        .name = Some(orbit_hub_core::vpn_zone::LEGACY_HUB_NAME.into());
     state.node_states.record(older, now);
     let route = read(&state).await["private_route"].clone();
     assert_eq!(read_of(&route), ("ok", &Value::Null));
-    assert_eq!(route["name"], "gateway.orbit");
+    assert_eq!(route["name"], orbit_hub_core::vpn_zone::LEGACY_HUB_NAME);
 }

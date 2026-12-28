@@ -20,9 +20,10 @@ DEPTH = 200
 KEYED_LOOKUPS = 5
 # The runtime binaries fleet/runtime.rs selects, then every binary this checkout publishes.
 BINARIES = ("orbit-hub", "orbit-agent")
-SUPPLEMENT_BINARIES = (*BINARIES, "orbit-dns")
+SUPPLEMENT_BINARIES = (*BINARIES, "orbit-dns", "orbit-bus")
 # The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
-SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",)}
+SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",),
+            "orbit-bus": ("",)}
 # GitHub workflow run statuses that mean a run has not finished yet.
 ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
 # Jobs in ci.yml that gate `Publish main builds` for Linux release binaries.
@@ -129,7 +130,7 @@ def current_releases(base, deadline):
 
 
 def all_releases(base, deadline):
-    """Run the current planner against HEAD for all builds-main binaries including orbit-dns."""
+    """Run the current planner against HEAD for all builds-main binaries including orbit-dns and orbit-bus."""
     changed = current_releases(base, deadline)
     return list(SUPPLEMENT_BINARIES) if changed is None else changed
 
@@ -296,7 +297,7 @@ def active_ancestor_builds(chain, candidates, deadline):
 
 
 def supplement_plan(chain, assets, plan_releases, plan_packages,
-                    hub_changed, agent_changed, dns_changed, deadline,
+                    hub_changed, agent_changed, dns_changed, bus_changed, deadline,
                     active_builds=None):
     """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale.
 
@@ -306,7 +307,7 @@ def supplement_plan(chain, assets, plan_releases, plan_packages,
     missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
     own_changed = set(plan_releases) | {
         binary
-        for binary, changed in zip(SUPPLEMENT_BINARIES, (hub_changed, agent_changed, dns_changed))
+        for binary, changed in zip(SUPPLEMENT_BINARIES, (hub_changed, agent_changed, dns_changed, bus_changed))
         if changed
     }
     candidates = {
@@ -340,12 +341,13 @@ def supplement_plan(chain, assets, plan_releases, plan_packages,
     new_hub = hub_changed or ("orbit-hub" in missing)
     new_agent = agent_changed or ("orbit-agent" in missing)
     new_dns = dns_changed or ("orbit-dns" in missing)
+    new_bus = bus_changed or ("orbit-bus" in missing)
     supplement_agent_base = ""
     if "orbit-agent" in missing and not agent_changed:
         idx = missing["orbit-agent"]
         if 0 < idx < len(chain):
             supplement_agent_base = chain[idx]
-    return ordered, packages, new_hub, new_agent, new_dns, supplement_agent_base
+    return ordered, packages, new_hub, new_agent, new_dns, new_bus, supplement_agent_base
 
 
 def published_assets():
@@ -405,6 +407,7 @@ def emit_supplement_plan():
     gw = os.environ.get("PLAN_HUB_CHANGED", "false") == "true"
     ag = os.environ.get("PLAN_AGENT_CHANGED", "false") == "true"
     dns = os.environ.get("PLAN_DNS_CHANGED", "false") == "true"
+    bus = os.environ.get("PLAN_BUS_CHANGED", "false") == "true"
     agent_base = ""
     if publishing.enabled("builds-main"):
         chain = subprocess.check_output(
@@ -425,8 +428,8 @@ def emit_supplement_plan():
                 packages.setdefault(b, plan.RELEASE_PACKAGES[b])
             gw, ag = True, True
         else:
-            ordered, packages, gw, ag, dns, agent_base = supplement_plan(
-                chain, assets, plan_releases, plan_packages, gw, ag, dns, time.monotonic() + 180,
+            ordered, packages, gw, ag, dns, bus, agent_base = supplement_plan(
+                chain, assets, plan_releases, plan_packages, gw, ag, dns, bus, time.monotonic() + 180,
                 active_builds=active_ancestor_builds,
             )
     else:
@@ -436,6 +439,7 @@ def emit_supplement_plan():
     print(f"hub_changed={'true' if gw else 'false'}")
     print(f"agent_changed={'true' if ag else 'false'}")
     print(f"dns_changed={'true' if dns else 'false'}")
+    print(f"bus_changed={'true' if bus else 'false'}")
     print(f"supplement_agent_base={agent_base}")
 
 

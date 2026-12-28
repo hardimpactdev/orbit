@@ -23,10 +23,7 @@ use sha2::{Digest, Sha256};
 use super::{ApiError, ApiResult, data};
 use crate::AppState;
 use crate::db::github::{self as gdb, App, Registration};
-use crate::github::{
-    self, Credentials, GitHubError,
-    user_auth::{LEGACY_OAUTH_CALLBACK_URL, OAUTH_CALLBACK_URL},
-};
+use crate::github::{self, Credentials, GitHubError, user_auth::OAUTH_CALLBACK_URL};
 
 mod actions_hints;
 mod deploy_events;
@@ -406,14 +403,12 @@ struct StateQuery {
     code: Option<String>,
 }
 
-/// The OAuth callback URLs the App accepts: at the address it is registered from, and at the Hub's private names, which
+/// The OAuth callback URLs the App accepts: at the address it is registered from, and at the Hub's private name, which
 /// `github:oauth:start` sends the browser back to whatever that address is.
 fn callback_urls(r: &Registration) -> Vec<String> {
     let mut urls = vec![format!("{}/api/v1/github/oauth/callback", r.hub_url)];
-    for url in [OAUTH_CALLBACK_URL, LEGACY_OAUTH_CALLBACK_URL] {
-        if !urls.iter().any(|known| known == url) {
-            urls.push(url.to_owned());
-        }
+    if urls[0] != OAUTH_CALLBACK_URL {
+        urls.push(OAUTH_CALLBACK_URL.to_owned());
     }
     urls
 }

@@ -306,8 +306,7 @@ fn the_hub_renews_due_intermediates_without_a_converge() {
     std::fs::create_dir_all(&dir).unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
-    let app =
-        crate::testing::file_builder(&dir.join("gateway.db"), &key, Arc::clone(&agent)).create();
+    let app = crate::testing::file_builder(&dir.join("hub.db"), &key, Arc::clone(&agent)).create();
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = (*app.resolve::<crate::AppState>().await).clone();
@@ -428,8 +427,7 @@ fn a_renewal_the_node_refuses_keeps_the_node_due() {
     std::fs::create_dir_all(&dir).unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = crate::bus::fake::Agent::new(|_, _| Err("caddy load failed".into()));
-    let app =
-        crate::testing::file_builder(&dir.join("gateway.db"), &key, Arc::clone(&agent)).create();
+    let app = crate::testing::file_builder(&dir.join("hub.db"), &key, Arc::clone(&agent)).create();
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = (*app.resolve::<crate::AppState>().await).clone();
@@ -721,4 +719,51 @@ fn a_bulk_certificate_names_one_principal_and_ends_with_the_root() {
         assert_eq!(end, not_after(&parse(&root_der).unwrap()).unwrap());
     }
     assert!(issue_bulk(&root, &Principal::Hub, "no key", TimeDelta::hours(1), now).is_err());
+}
+
+/// The bus server's certificate proves its principal and the addresses clients dial it at, never outlives the root, and
+/// comes with no key. A person's app has no certificate.
+#[test]
+fn a_bus_certificate_names_its_server_and_addresses_and_ends_with_the_root() {
+    use orbit_bus_proto::Principal;
+    use x509_parser::extensions::GeneralName;
+
+    let now = Utc::now();
+    let root = new_root(now).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let public = key.public_key_pem();
+    for id in ["beast".to_owned(), "n".repeat(63)] {
+        let principal = Principal::Bus(id);
+        let issue = |lifetime| {
+            issue_bus(&root, &principal, &["10.44.0.6"], &public, lifetime, now).unwrap()
+        };
+        let certificate = issue(TimeDelta::days(825));
+        assert!(!certificate.contains("PRIVATE KEY"));
+        let der = der_of(&certificate).unwrap();
+        let leaf = parse(&der).unwrap();
+        assert!(!leaf.is_ca());
+        let root_der = der_of(&root.certificate).unwrap();
+        let root_certificate = parse(&root_der).unwrap();
+        leaf.verify_signature(Some(root_certificate.public_key()))
+            .unwrap();
+        assert_eq!(
+            not_after(&leaf).unwrap().timestamp(),
+            now.timestamp() + 825 * 24 * 3600
+        );
+        let names = leaf.subject_alternative_name().unwrap().unwrap().value;
+        let own = principal.certificate_name().unwrap();
+        assert!(names.general_names.contains(&GeneralName::DNSName(&own)));
+        assert!(
+            names
+                .general_names
+                .contains(&GeneralName::IPAddress(&[10, 44, 0, 6]))
+        );
+        let der = der_of(&issue(TimeDelta::days(365_000))).unwrap();
+        let end = not_after(&parse(&der).unwrap()).unwrap();
+        assert_eq!(end, not_after(&root_certificate).unwrap());
+    }
+    let user = Principal::ConnUser("7".into());
+    let hour = TimeDelta::hours(1);
+    assert!(issue_bus(&root, &user, &[], &public, hour, now).is_err());
+    assert!(issue_bus(&root, &Principal::Hub, &[], "no key", hour, now).is_err());
 }

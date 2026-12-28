@@ -295,7 +295,7 @@ fn replace_release_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// Runs before the Hub listens. A helper of a retained release drops the original as soon as this Hub answers healthy,
 /// while the release can still be switched back. A second link holds that database until the release settles.
 pub(crate) async fn hold_original(database: &Path) -> Result<()> {
-    // As the swap plan names it: `gateway.db` may be a link.
+    // As the swap plan names it: the configured database may be a link.
     let database = &database.canonicalize()?;
     let folder = database
         .parent()
@@ -589,9 +589,9 @@ mod tests {
                 db::sql("INSERT INTO sample VALUES (1)")?
                     .statement()
                     .await?;
-                operations::record("gateway", "node.add", serde_json::json!({})).await?;
+                operations::record("hub", "node.add", serde_json::json!({})).await?;
                 let (old_op, _) = records::admit(
-                    "gateway",
+                    "hub",
                     Admission {
                         commit: SECOND,
                         trigger: Trigger::Deploy,
@@ -628,7 +628,7 @@ mod tests {
                 db::github::observe_webhook_events(77, Some(&["release".into()])).await?;
                 db::sql("UPDATE sample SET n = 2")?.statement().await?;
                 let (op, _) = records::admit(
-                    "gateway",
+                    "hub",
                     Admission {
                         commit: FIRST,
                         trigger: Trigger::Rollback,
@@ -736,7 +736,7 @@ mod tests {
                     previous: SECOND,
                     restore_from: Some(dir.path().join("backup")),
                 };
-                let (op, _) = records::admit("gateway", admission).await?;
+                let (op, _) = records::admit("hub", admission).await?;
                 let [original, held] = [original_path, held_path].map(|name| name(&path, op.id));
                 hold_original(&path).await.unwrap();
                 assert!(!held.exists(), "no restore reached the database");

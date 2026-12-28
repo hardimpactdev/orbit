@@ -902,8 +902,15 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
             let role = if prompt.starts_with("Independently review") {
                 assert!(prompt.contains(MOVED));
                 "mcp:review:reviewer"
+            } else if prompt.starts_with("Address the reviewer agent's blocking findings for ") {
+                assert!(prompt.contains(MOVED), "{prompt}");
+                assert!(
+                    !prompt.contains(&format!("fetched main at {BASE}")),
+                    "{prompt}"
+                );
+                "implementer"
             } else {
-                assert!(prompt.contains(BASE));
+                assert!(prompt.contains(BASE), "{prompt}");
                 "implementer"
             };
             assert!(!prompt.contains(READ_TOKEN));

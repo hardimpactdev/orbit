@@ -330,13 +330,13 @@ fn checks_that_only_orbit_names_go_through_the_link() {
     let f = Fixture::new("orbit");
     let mut with_check = input(true);
     with_check.dns.as_mut().unwrap().check = Some(Check {
-        private: "gateway.orbit".into(),
+        private: "hub.orbit".into(),
         public: "example.com".into(),
     });
     assert_eq!(apply(&f.host, &with_check).unwrap()["dns"]["checked"], true);
 
     with_check.dns.as_mut().unwrap().check = Some(Check {
-        private: "gateway.orbit".into(),
+        private: "hub.orbit".into(),
         public: "shop.test".into(),
     });
     assert_eq!(
@@ -344,12 +344,12 @@ fn checks_that_only_orbit_names_go_through_the_link() {
         "dns.public_on_link: shop.test"
     );
     with_check.dns.as_mut().unwrap().check = Some(Check {
-        private: "gateway.elsewhere".into(),
+        private: "hub.elsewhere".into(),
         public: "example.com".into(),
     });
     assert_eq!(
         apply(&f.host, &with_check).unwrap_err(),
-        "dns.private_not_on_link: gateway.elsewhere"
+        "dns.private_not_on_link: hub.elsewhere"
     );
 }
 
@@ -450,7 +450,7 @@ fn counts_only_usable_servers_off_the_link_as_an_uplink() {
 fn reads_the_link_of_a_query() {
     use super::super::peer_dns::parse_query_link;
     assert_eq!(
-        parse_query_link("gateway.orbit: 10.6.0.2                      -- link: orbit\n\n-- Information acquired via protocol DNS in 1.2ms.").as_deref(),
+        parse_query_link("hub.orbit: 10.6.0.2                      -- link: orbit\n\n-- Information acquired via protocol DNS in 1.2ms.").as_deref(),
         Some("orbit")
     );
     assert_eq!(parse_query_link("example.com: 192.0.2.1"), None);

@@ -80,7 +80,7 @@ async fn mcp(s: &TestState, method: &str, params: Value) -> Value {
     let res = s
         .app
         .request(Method::POST, "/mcp")
-        .header("host", "gateway.orbit:8443")
+        .header("host", "hub.orbit:8443")
         .json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .await;
     serde_json::from_str(&res.text()).unwrap()
@@ -132,7 +132,7 @@ async fn mcp_serves_the_family_but_never_takes_a_key(app: Application) {
         body["data"]["url"]
             .as_str()
             .unwrap()
-            .starts_with("http://gateway.orbit:8443/api/v1/github/app/register?state=")
+            .starts_with("http://hub.orbit:8443/api/v1/github/app/register?state=")
     );
     let (body, error) = tool(
         &s,
@@ -226,7 +226,7 @@ fn managed_webhook_targets_the_agentless_hub_serving_node() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(|_, _| Ok(json!({})));
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, agent.clone());
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, agent.clone());
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -264,7 +264,7 @@ fn managed_webhook_targets_the_agentless_hub_serving_node() {
     }));
 }
 
-const HUB_WITHOUT_ADDRESS: &str = "gateway";
+const HUB_WITHOUT_ADDRESS: &str = "hub";
 
 fn hub_without_address() -> Application {
     crate::app::testing_with(|state| state.serving_node = Some(HUB_WITHOUT_ADDRESS.into()))
@@ -334,7 +334,7 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
         }
         Ok(json!({}))
     });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, agent.clone());
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, agent.clone());
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -365,7 +365,7 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
         assert!(gdb::app().await.unwrap().unwrap().webhook_secret.is_none());
 
         let now = Utc::now();
-        db::set_role(SERVING_NODE, "gateway", "active", now)
+        db::set_role(SERVING_NODE, "hub", "active", now)
             .await
             .unwrap();
         webhook_ingress().await;
@@ -840,13 +840,13 @@ async fn webhook_catchup_caps_pages_and_redelivery_requests(app: Application) {
     }
 }
 
-/// GitHub exchanges a code only with the `redirect_uri` its flow started with: a flow from before the Hub's name changed
-/// finishes at the older callback, and a new one at `hub.orbit`.
+/// GitHub exchanges a code only with the `redirect_uri` its flow started with: a flow finishes with the callback stored
+/// with it, and one without a stored callback is refused before GitHub is asked.
 #[laravel::test(app = crate::app::testing)]
 async fn an_oauth_flow_finishes_with_the_callback_it_started_with(app: Application) {
     use crate::api::tests::SERVING_NODE;
     use crate::db::github_auth;
-    use crate::github::user_auth::{LEGACY_OAUTH_CALLBACK_URL, OAUTH_CALLBACK_URL, hash_state};
+    use crate::github::user_auth::{OAUTH_CALLBACK_URL, hash_state};
     use chrono::{TimeDelta, Utc};
 
     let s = state(&app).await;
@@ -854,20 +854,23 @@ async fn an_oauth_flow_finishes_with_the_callback_it_started_with(app: Applicati
     github_auth::set_app_oauth("Iv1.testclient", "secret-value-12345", now)
         .await
         .unwrap();
-    github_auth::insert_oauth_state(
-        &hash_state("older-flow"),
-        0,
-        SERVING_NODE,
-        "older-verifier",
-        LEGACY_OAUTH_CALLBACK_URL,
-        now + TimeDelta::minutes(10),
-        now,
-    )
-    .await
-    .unwrap();
-    // A Hub from before the column recorded no callback.
-    crate::db::sql("UPDATE github_oauth_states SET redirect_uri = NULL")
+    const STORED: &str = "https://hub.mesh/api/v1/github/oauth/callback";
+    for flow in ["stored-flow", "flow-without-callback"] {
+        github_auth::insert_oauth_state(
+            &hash_state(flow),
+            0,
+            SERVING_NODE,
+            "stored-verifier",
+            STORED,
+            now + TimeDelta::minutes(10),
+            now,
+        )
+        .await
+        .unwrap();
+    }
+    crate::db::sql("UPDATE github_oauth_states SET redirect_uri = NULL WHERE state_hash = ?1")
         .unwrap()
+        .bind(hash_state("flow-without-callback"))
         .statement()
         .await
         .unwrap();
@@ -886,10 +889,13 @@ async fn an_oauth_flow_finishes_with_the_callback_it_started_with(app: Applicati
         .unwrap()
         .0;
 
-    for (given, callback) in [
-        ("older-flow", LEGACY_OAUTH_CALLBACK_URL),
-        (newer, OAUTH_CALLBACK_URL),
-    ] {
+    let refused = s
+        .app
+        .get("/api/v1/github/oauth/callback?code=synthetic&state=flow-without-callback")
+        .await;
+    assert_ne!(refused.status(), StatusCode::OK, "{}", refused.text());
+
+    for (given, callback) in [("stored-flow", STORED), (newer, OAUTH_CALLBACK_URL)] {
         let http = client::fake()
             .with(
                 "github.com/login/oauth/access_token",

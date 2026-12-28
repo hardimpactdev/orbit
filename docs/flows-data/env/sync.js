@@ -9,7 +9,7 @@
       "  %% kind: instance.sync_environment",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=executes tone=blue",
+      "  %% lane GW icon=hub pill=executes tone=blue",
       "  %% lane B icon=workflow pill=bus tone=green",
       "  %% lane N icon=server pill=target tone=amber",
       "  participant C as HTTP / MCP<br/>API · MCP tools",

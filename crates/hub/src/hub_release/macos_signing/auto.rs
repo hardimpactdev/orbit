@@ -3251,7 +3251,7 @@ fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistValues, SignEr
 }
 
 /// Snapshot of `mini`'s presence state used to wake `automation::run` via
-/// `gateway.presence.changes()` only when `mini` itself changes (coming online, swapping, or
+/// `AppState.presence.changes()` only when `mini` itself changes (coming online, swapping, or
 /// restarting into a new Orbit Agent revision/digest) without polling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MiniPresenceSnapshot {
@@ -3262,7 +3262,7 @@ pub(crate) struct MiniPresenceSnapshot {
     pub swapping: bool,
 }
 
-/// Captures the configured/discovered signing node's current live presence posture from `gateway.presence`.
+/// Captures the configured/discovered signing node's current live presence posture from `AppState.presence`.
 #[must_use]
 pub(crate) fn snapshot_mini_presence(app_state: &AppState) -> MiniPresenceSnapshot {
     let Some(signing_node) = signing_node_hint(app_state) else {
@@ -3842,7 +3842,7 @@ pub(crate) enum ReconcileOutcome {
     /// `mini` is currently running a signing operation; wait for `MacosSigning` lock release.
     WaitForMiniSigning,
     /// `mini` is offline, swapping, or running an older Orbit Agent revision; wake on
-    /// `gateway.presence.changes()` when `mini`'s posture changes.
+    /// `AppState.presence.changes()` when `mini`'s posture changes.
     WaitForMiniPresence(MiniPresenceSnapshot),
     /// One or more candidates hit a deterministic pre-signing environmental refusal
     /// (`macos_signing.session_unavailable` or `macos_signing.identity_unavailable`) and scheduled

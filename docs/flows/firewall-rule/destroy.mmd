@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: firewall.remove
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane GW icon=hub pill=intent tone=blue
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Hub<br/>orbit-hub
@@ -18,43 +18,53 @@ sequenceDiagram
   %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks access to the Node.
   %% outcome: unknown-node | GW | 404 | not_found | No Node has this name.
   %% outcome: missing-rule | GW | 404 | firewall_rule.not_found | The Node has no rule with this ID.
+  %% outcome: snapshot-unsupported | GW | 409 | firewall_rule.snapshot_unsupported | The Node's agent takes no firewall snapshots.
   %% outcome: target-busy | GW | 409 | operation.target_busy | Another firewall Operation runs on this Node.
   %% outcome: unsupported-platform | GW | 422 | firewall_rule.platform_unsupported | The Node does not run Linux.
   %% outcome: internal | GW | 500 | internal | A database error prevents admission.
   %%> Requirements:
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
   %%> - the node has a rule with this id (`404 firewall_rule.not_found`); no order is sent otherwise
+  %%> - the node's agent takes firewall snapshots, once it reported what it can do (`409 firewall_rule.snapshot_unsupported`)
   %%> - no other firewall change runs on the node (`409 operation.target_busy`); the rule stays as it was
   %%> Result:
   %%> - the rule is recorded as `removing` and the `firewall.remove` Operation starts; nothing has happened on the node yet
   GW-->>C: 202 Accepted<br/>Operation ID
-  GW->>N: Send the order<br/>firewall.remove · NATS
+  Note over GW: Take the node's firewall queue<br/>Save the snapshot without the rule
+  %%> How:
+  %%> - as in `firewall-rule:create`: every other rule the node acknowledged stays, and the revision rises when the content changed
+  GW->>N: Send the order<br/>firewall.apply · NATS
   %%> Inputs:
-  %%> - `port`, `protocol`, `source`: the rule's identity
-  Note over N: Plan the table<br/>without the rule
+  %%> - `snapshot`: the node's complete firewall without the rule
+  Note over N: Compare the revision<br/>Plan the table
   %%> What it does:
-  %%> - drops the rule from the node's rules; a rule already gone changes nothing
-  %%> - renders the whole table again, so a line deleted on the node by hand is put right too; with no rule left, the table goes
+  %%> - refuses a lower revision, or the applied one with other content; a repeat of the applied snapshot changes nothing
+  %%> - renders the whole table again, so a line deleted on the node by hand is put right too; on a shared host the table goes with the last rule
   Note over N: Replace and check<br/>one netlink batch · read back
   alt removed or already gone
     %% outcome: removed | N | succeeded | removed | The Node removed the rule.
-    %% outcome: rule-absent | N | succeeded | rule_absent | The Node already had no stored rule with this identity.
+    %% outcome: rule-absent | N | succeeded | rule_absent | The Node held no such rule, for example because it refused to add it.
     N-->>GW: Receipt: removed<br/>or rule_absent
     Note over GW: Delete the record<br/>drift of the rest recorded
     %%> Result:
-    %%> - the record is deleted and the Operation succeeds with `outcome: removed`, or `rule_absent` when the table had lost it
+    %%> - the record is deleted and the Operation succeeds with `outcome: removed`, or `rule_absent` when the node never held it
   else refused or node offline
     %% outcome: offline | GW | failed | node.offline | The Node is offline, so the Hub sends no order.
+    %% outcome: revision-conflict | GW | failed | firewall_rule.revision_conflict | The Node holds a firewall this Hub never sent it.
     %% outcome: agent-failed | N | failed | firewall_rule.agent_failed | The agent gives no reply or no error code.
     %% outcome: invalid-input | N | failed | firewall_rule.input_invalid | The Node rejects the removal input.
     %% outcome: read-failed | N | failed | firewall_rule.read_failed | The Node cannot read its firewall state.
     %% outcome: apply-failed | N | failed | firewall_rule.apply_failed | The kernel refuses the table replacement.
     %% outcome: verify-failed | N | failed | firewall_rule.verify_failed | The replacement table differs from the plan.
-    %% outcome: store-failed | N | failed | firewall_rule.store_failed | The Node cannot load or save the rules file.
+    %% outcome: store-failed | N | failed | firewall_rule.store_failed | The Node cannot load or save its snapshot.
     N--xGW: Receipt: failed
+    GW->>N: Ask what it applied<br/>firewall.list
+    %%> - the revision and digest decide, also when the answer was lost: when they are the sent ones, the rule is gone and the Operation succeeds
+    %%> - when the node cannot be asked, also after a Hub restart, the rule stays `removing` and the Operation waits for the node's next report. The order is not sent again
+    %%> - a cancel before the order was sent ends the Operation `cancelled` and the rule `failed` with `operation.cancelled`; the node keeps the rule
     Note over GW: Rule failed<br/>error_code
     %%> Result:
-    %%> - the rule and its line stay; destroy it again after fixing the cause
+    %%> - the rule stays, on the node and in every later snapshot; destroy it again after fixing the cause
   end
   loop every 2 s until terminal
     C->>GW: operation:show<br/>GET /api/v1/operations/{id}

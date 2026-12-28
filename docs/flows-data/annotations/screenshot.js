@@ -9,7 +9,7 @@
       "  %% kind: annotation.screenshot",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=policy tone=blue",
+      "  %% lane G icon=hub pill=policy tone=blue",
       "  %% lane S icon=server pill=files tone=green",
       "  %% lane D icon=database pill=records tone=purple",
       "  participant C as HTTP<br/>calling node",

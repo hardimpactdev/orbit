@@ -28,8 +28,8 @@
 //! 6. Restart the Hub through `systemctl restart`. Startup reconnects every bus subsystem to the stored broker,
 //!    and the Operation resumes here. A Hub that stopped between the fence and step 5 finds the old broker closed
 //!    and dials the handoff's destination instead ([`crate::EffectiveBroker::resolve`]).
-//! 7. `hub_switch.confirm` on every agent, then a `gateway`-scoped `node.converge` on each managed `gateway` node, so its
-//!    firewall drops the legacy `nats-agent` and `nats-ws` ports now that the `nats` node owns them.
+//! 7. `hub_switch.confirm` on every agent, then a `node.converge` of the Hub's role on each managed node that holds
+//!    it, so its firewall drops the legacy `nats-agent` and `nats-ws` ports now that the `nats` node owns them.
 //! 8. `broker.retire` on the source (in-process on the local Hub): it stays masked for good.
 //!
 //! Nothing here ever starts the fenced source again: no step, rollback, deadline or restart sends or runs a start. The
@@ -81,9 +81,9 @@ const PREPARED: &str = "broker.switch_prepared";
 const EXECUTED: &str = "broker.switch_executed";
 const FENCED: &str = "broker.fenced";
 const ACCEPTED: &str = "broker.accepted";
-const RESTARTING: &str = "gateway.restarting";
+const RESTARTING: &str = "hub.restarting";
 const CONFIRMED: &str = "broker.switch_confirmed";
-const FIREWALL: &str = "gateway.firewall";
+const FIREWALL: &str = "hub.firewall";
 const RETIRED: &str = "broker.retired";
 
 impl Playbook for Nats {
@@ -607,7 +607,7 @@ async fn hub_firewall(m: &Movement) -> JobResult {
             &m.state,
             name,
             action::NODE_CONVERGE,
-            &format!("gateway-firewall-{i}"),
+            &format!("hub-firewall-{i}"),
             params,
         )
         .await

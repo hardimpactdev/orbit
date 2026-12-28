@@ -956,7 +956,7 @@ mod tests {
         let seed = nkeys::KeyPair::new_user().seed().unwrap();
         let mut req = IpcRequest {
             method: "enroll".into(),
-            params: json!({"node": "mac", "nats_url": "nats://gateway.orbit", "nats_seed": seed}),
+            params: json!({"node": "mac", "nats_url": "nats://hub.orbit", "nats_seed": seed}),
         };
         let key = config::nats_key_path(&state.state_dir);
         for user in [

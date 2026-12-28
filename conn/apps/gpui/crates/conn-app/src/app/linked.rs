@@ -280,10 +280,14 @@ pub(super) struct LinkedEnvironments {
     /// A work demand refresh is running; `demand_dirty` asks for one more after it.
     demand_refreshing: bool,
     demand_dirty: bool,
-    /// The General scratch project a linked environment made before its shell lists it.
-    opened_scratch: Option<(String, String)>,
+    /// The General scratch project each linked environment made, by environment, before its shell
+    /// lists it.
+    opened_scratch: HashMap<String, String>,
     /// The environment the chat and right panel were last pointed at; `None` is the primary one.
     chat_env: Option<String>,
+    /// The connection the chat was given for `chat_env`; `None` for the primary one, or while the
+    /// machine a draft waits for has none.
+    chat_connection: Option<Connection>,
     /// What each linked environment says it is (`EnvironmentMachineKind`), from its server config.
     machines: HashMap<String, String>,
     /// Each linked environment's provider and model catalog (`subscribeServerConfig`), which the
@@ -1115,11 +1119,9 @@ impl ConnMacApp {
         }
         self.linked
             .opened_scratch
-            .as_ref()
-            .filter(|(project, _)| {
-                project == project_id && self.shell.project(project_id).is_none()
-            })
-            .map(|(_, environment)| environment.as_str())
+            .iter()
+            .find(|(_, project)| *project == project_id && self.shell.project(project_id).is_none())
+            .map(|(environment, _)| environment.as_str())
     }
 
     /// Where the fleet's primary agent (orchestrator) Node is, as this app reaches it now.
@@ -1143,23 +1145,13 @@ impl ConnMacApp {
         }
     }
 
-    /// The linked environment new General threads start on: the fleet's primary agent Node, when
-    /// it is not the primary connection and its saved session is connected here. A reconnecting
-    /// agent falls back to the primary connection, since its requests would queue unanswered.
-    pub(super) fn general_environment(&self) -> Option<(String, Connection)> {
-        match self.agent_node() {
-            AgentNode::Linked(environment, connection) => Some((environment, connection)),
-            AgentNode::Unknown | AgentNode::Primary | AgentNode::Unavailable(_) => None,
-        }
-    }
-
-    /// Keeps a thread just launched in a linked project on that environment until its shell
-    /// lists it, so a follow-up sent in between goes to the same server.
-    pub(super) fn record_launched_thread(&mut self, thread_id: &str, project_id: &str) {
+    /// Keeps a thread just launched on linked `environment` there until its shell lists it, so a
+    /// follow-up sent in between goes to the same server.
+    pub(super) fn record_launched_thread(&mut self, thread_id: &str, environment: Option<&str>) {
         if self.shell.find_thread(thread_id).is_some() {
             return;
         }
-        if let Some(environment) = self.linked_environment_of_project(project_id) {
+        if let Some(environment) = environment {
             self.linked.opened_thread = Some(OpenedThread {
                 id: thread_id.to_owned(),
                 linked_environment: Some(environment.to_owned()),
@@ -1167,13 +1159,39 @@ impl ConnMacApp {
         }
     }
 
-    /// Remembers the General scratch project `environment` made, until its shell lists it.
+    /// Remembers the General scratch project `environment` made, until its shell lists it, and
+    /// with its saved shell for the next start.
     pub(super) fn record_linked_scratch(&mut self, project_id: String, environment: String) {
-        self.linked.opened_scratch = Some((project_id, environment));
+        if self
+            .linked
+            .shells
+            .set_scratch_project(&environment, &project_id)
+        {
+            self.linked.dirty.insert(environment.clone());
+        }
+        self.linked.opened_scratch.insert(environment, project_id);
+    }
+
+    /// The General project's folder of linked `environment`: as its server config says, or said
+    /// when its shell was saved.
+    pub(super) fn linked_scratch_root(&self, environment: &str) -> Option<&str> {
+        self.linked
+            .scratch_roots
+            .get(environment)
+            .map(String::as_str)
+            .or_else(|| self.linked.shells.scratch_root(environment))
+    }
+
+    /// Whether linked `environment`'s server has named its General project or that one's folder, now
+    /// or when its shell was saved.
+    pub(super) fn linked_scratch_known(&self, environment: &str) -> bool {
+        self.linked_scratch_root(environment).is_some()
+            || self.linked.shells.scratch_project(environment).is_some()
     }
 
     /// Classifies whether `project_id` is a General (scratch) project in linked `environment`,
-    /// using that environment's own shell and canonical project root.
+    /// using that environment's own shell: the General project it is known to have (also from its
+    /// saved copy, before its config arrives), or the canonical project root.
     pub(super) fn is_linked_scratch_project(
         &self,
         environment: &str,
@@ -1183,8 +1201,9 @@ impl ConnMacApp {
         if self
             .linked
             .opened_scratch
-            .as_ref()
-            .is_some_and(|(pid, env)| pid == project_id && env == environment)
+            .get(environment)
+            .is_some_and(|opened| opened == project_id)
+            || self.linked.shells.scratch_project(environment) == Some(project_id)
         {
             return true;
         }
@@ -1195,13 +1214,7 @@ impl ConnMacApp {
             .and_then(|shell| shell.project(project_id))
             .map(|project| project.workspace_root.as_str())
             .or(fallback_root);
-        match (
-            self.linked
-                .scratch_roots
-                .get(environment)
-                .map(String::as_str),
-            canonical_root,
-        ) {
+        match (self.linked_scratch_root(environment), canonical_root) {
             (Some(scratch), Some(root)) => {
                 scratch.trim_end_matches('/') == root.trim_end_matches('/')
             }
@@ -1351,7 +1364,7 @@ impl ConnMacApp {
     /// The scratch workspace root of the environment `project_id` lives on.
     pub(crate) fn scratch_root_for_project(&self, project_id: &str) -> Option<String> {
         match self.linked_environment_of_project(project_id) {
-            Some(environment) => self.linked.scratch_roots.get(environment).cloned(),
+            Some(environment) => self.linked_scratch_root(environment).map(str::to_owned),
             None => self.scratch_workspace_root.clone(),
         }
     }
@@ -1361,16 +1374,22 @@ impl ConnMacApp {
     /// (`projects.ensureScratch`). The agent runs in the scratch folder then, so Files, the
     /// terminal and the chat use it.
     pub(super) fn scratch_root_of_shown(&self, environment: Option<&str>) -> Option<String> {
-        let project_id = match (&self.layout.selected_thread_id, &self.draft) {
-            (Some(thread), _) => &self.shell.find_thread(thread)?.project_id,
-            (None, Some(draft)) => &draft.project_id,
+        let in_general = match (&self.layout.selected_thread_id, &self.draft) {
+            (Some(thread), _) => {
+                let project_id = &self.shell.find_thread(thread)?.project_id;
+                self.is_scratch_project_in_environment(environment, project_id, None)
+            }
+            (None, Some(draft)) => {
+                draft.machine.is_some()
+                    || self.is_scratch_project_in_environment(environment, &draft.project_id, None)
+            }
             (None, None) => return None,
         };
-        if !self.is_scratch_project_in_environment(environment, project_id, None) {
+        if !in_general {
             return None;
         }
         match environment {
-            Some(environment) => self.linked.scratch_roots.get(environment).cloned(),
+            Some(environment) => self.linked_scratch_root(environment).map(str::to_owned),
             None => self.scratch_workspace_root.clone(),
         }
     }
@@ -1396,12 +1415,10 @@ impl ConnMacApp {
         if let Some(thread_id) = self.layout.selected_thread_id.as_deref() {
             return self.connection_for_thread(thread_id);
         }
-        let project_id = self
-            .draft
-            .as_ref()
-            .map(|draft| draft.project_id.as_str())
-            .or(self.layout.selected_project_id.as_deref());
-        match project_id {
+        if let Some(draft) = &self.draft {
+            return self.connection_for_draft(draft);
+        }
+        match self.layout.selected_project_id.as_deref() {
             Some(project_id) => self.connection_for_project(project_id),
             None => self.connection.clone(),
         }
@@ -1467,12 +1484,10 @@ impl ConnMacApp {
                 .linked_environment_of_thread(thread_id)
                 .map(str::to_owned);
         }
-        let project_id = self
-            .draft
-            .as_ref()
-            .map(|draft| draft.project_id.as_str())
-            .or(self.layout.selected_project_id.as_deref())?;
-        self.linked_environment_of_project(project_id)
+        if let Some(draft) = &self.draft {
+            return self.linked_environment_of_draft(draft);
+        }
+        self.linked_environment_of_project(self.layout.selected_project_id.as_deref()?)
             .map(str::to_owned)
     }
 
@@ -1524,6 +1539,11 @@ impl ConnMacApp {
         }
     }
 
+    /// Whether the chat was last pointed at `environment` (`None`: the primary one).
+    pub(super) fn chat_shows_environment(&self, environment: Option<&str>) -> bool {
+        self.linked.chat_env.as_deref() == environment
+    }
+
     /// Hands [`Self::device_fleet`] to the right panel.
     pub(super) fn sync_device_fleet(&mut self, cx: &mut Context<'_, Self>) {
         let fleet = self.device_fleet();
@@ -1532,26 +1552,43 @@ impl ConnMacApp {
     }
 
     /// Points the chat and the right panel at the connection of what is open, when that moved to
-    /// another environment since the last call.
+    /// another environment since the last call, or that environment got another connection. A
+    /// draft on a machine without a connection yet has none here either, so nothing of the
+    /// server shown before (its models, its uploads) reaches the draft.
     pub(super) fn sync_chat_environment(&mut self, cx: &mut Context<'_, Self>) {
         let environment = self.context_environment();
-        if environment == self.linked.chat_env {
+        let connection = self.context_connection();
+        let linked = connection.clone().filter(|_| environment.is_some());
+        let machine_draft = self.layout.selected_thread_id.is_none()
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.machine.is_some() || d.home.is_some());
+        let same_connection = match (&self.linked.chat_connection, &linked) {
+            (Some(shown), Some(now)) => shown.same_connection(now),
+            (None, None) => true,
+            // Only a draft is taken off a connection that went away.
+            (Some(_), None) => !machine_draft,
+            (None, Some(_)) => false,
+        };
+        if environment == self.linked.chat_env && same_connection {
             return;
         }
-        let Some(connection) = self.context_connection() else {
+        if connection.is_none() && !machine_draft {
             return;
-        };
+        }
         let url = self
             .context_server_url(environment.as_deref())
             .map(str::to_owned);
         self.linked.chat_env = environment;
+        self.linked.chat_connection = linked;
         self.push_server_config(cx);
         self.chat.update(cx, |chat, cx| {
             chat.set_environment_key(url);
-            chat.set_connection(Some(connection.clone()), cx);
+            chat.set_connection(connection.clone(), cx);
         });
         self.right_panel
-            .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
+            .update(cx, |panel, cx| panel.set_connection(connection, cx));
         self.sync_device_fleet(cx);
     }
 
@@ -1621,6 +1658,17 @@ impl ConnMacApp {
             {
                 self.linked.dirty.insert(target);
                 changed = true;
+            }
+        }
+        // Its General project too: a shell listed again since its server named it lacks it.
+        for (target, root) in &self.linked.scratch_roots {
+            if self.linked.shells.set_scratch_root(target, Some(root)) {
+                self.linked.dirty.insert(target.clone());
+            }
+        }
+        for (target, project) in &self.linked.opened_scratch {
+            if self.linked.shells.set_scratch_project(target, project) {
+                self.linked.dirty.insert(target.clone());
             }
         }
         changed
@@ -2224,7 +2272,26 @@ impl ConnMacApp {
     #[cfg(test)]
     pub(crate) fn set_fleet_for_test(&mut self, fleet: conn_desktop::orbit::OrbitFleet) {
         self.orbit.fleet = fleet;
+        self.orbit.fleet_known = true;
         self.orbit.fleet_reads += 1;
+    }
+
+    /// Test helper: what is saved of a linked environment's shell between launches.
+    #[cfg(test)]
+    pub(crate) fn linked_snapshot_for_test(&self, environment_id: &str) -> Option<Vec<u8>> {
+        self.linked.shells.snapshot(environment_id)?.to_json().ok()
+    }
+
+    /// Test helper: lists a saved linked shell, as a launch does before its server answers.
+    #[cfg(test)]
+    pub(crate) fn restore_linked_snapshot_for_test(
+        &mut self,
+        bytes: &[u8],
+        cx: &mut Context<'_, Self>,
+    ) {
+        restore_saved_shell(bytes, &self.linked.settings, &mut self.linked.shells);
+        self.remerge_linked_shells();
+        cx.notify();
     }
 
     /// Test helper: the saved Orbit session IDs.
@@ -2449,7 +2516,7 @@ impl ConnMacApp {
         self.linked.set = None;
         self.linked.origins = Origins::default();
         self.linked.opened_thread = None;
-        self.linked.opened_scratch = None;
+        self.linked.opened_scratch.clear();
         self.linked.statuses.clear();
         self.connection_watch.forget_linked();
         self.linked.dirty.clear();
@@ -2460,6 +2527,8 @@ impl ConnMacApp {
             self.linked.shells.set_primary_configured_id(None);
             self.linked.revalidate_saved_shells(&files)
         } else {
+            // Which project is General was the server's word: it can be newer than the files.
+            let general = self.linked.shells.scratch_identities();
             self.linked.shells = LinkedShells::default();
             let mut read = 0;
             if let Some(store) = &self.linked.store {
@@ -2468,6 +2537,8 @@ impl ConnMacApp {
                     restore_saved_shell(&bytes, &self.linked.settings, &mut self.linked.shells);
                 }
             }
+            let newer = self.linked.shells.adopt_scratch_identities(general);
+            self.linked.dirty.extend(newer);
             LinkedReload {
                 full: true,
                 read,
@@ -2486,6 +2557,7 @@ impl ConnMacApp {
         self.linked.configs.clear();
         self.linked.scratch_roots.clear();
         self.linked.chat_env = None;
+        self.linked.chat_connection = None;
         reload
     }
 
@@ -2552,6 +2624,12 @@ impl ConnMacApp {
             wanted.insert(environment.to_owned());
         }
         let primary = self.primary_environment_id();
+        // The machine the open draft was put on.
+        if let Some(machine) = self.draft.as_ref().and_then(|d| d.machine.as_ref())
+            && machine.server_id != primary
+        {
+            wanted.insert(machine.server_id.clone());
+        }
         for thread in [
             &self.layout.selected_thread_id,
             &self.pending_restore_thread_id,
@@ -2678,6 +2756,7 @@ impl ConnMacApp {
             cx.notify();
         }
         self.sync_device_fleet(cx);
+        self.advance_draft_machine(cx);
     }
 
     /// Reconnects the saved environments the plan names. Each opens only once the Hub confirms
@@ -2977,6 +3056,7 @@ impl ConnMacApp {
             format!("Couldn’t connect to {label}: {error}"),
             cx,
         );
+        self.advance_draft_machine(cx);
         // Plan again once the wait is over; a fleet or profile refresh before then plans too,
         // and the planner holds the pairing back until the wait ends.
         let generation = self.connection_gen;
@@ -3079,6 +3159,61 @@ impl ConnMacApp {
         // A saved environment opens only with the held session the Hub confirms now.
         self.pair_linked(id.to_owned(), session.label, cx);
         Ok(())
+    }
+
+    /// Connects `environment_id` because the user put a draft on it: at once, even after a
+    /// failed attempt, and only when the planner wants that environment, so a link the user
+    /// turned off, or a machine Orbit no longer lists, is never contacted.
+    pub(super) fn connect_for_draft(&mut self, environment_id: &str, cx: &mut Context<'_, Self>) {
+        if environment_id == self.primary_environment_id()
+            || self.linked_connection(environment_id).is_some()
+            || self.linked.pairing.contains_key(environment_id)
+            || !self.can_pair_linked(environment_id)
+        {
+            return;
+        }
+        self.linked.pair_attempted_at_ms.remove(environment_id);
+        self.linked.pair_failures.remove(environment_id);
+        let saved: HashSet<String> = self.orbit.sessions.sessions.keys().cloned().collect();
+        let targets = self.linked_targets();
+        let plan = self.linked_plan(&targets, &self.primary_environment_id(), &saved, now_ms());
+        if plan
+            .pair
+            .iter()
+            .chain(&plan.connect)
+            .any(|id| id == environment_id)
+            && let Some(target) = targets.into_iter().find(|t| t.server_id == environment_id)
+        {
+            self.pair_linked(target.server_id, target.label, cx);
+        }
+    }
+
+    /// How a machine's own connection stands here, whatever Orbit says of it.
+    pub(super) fn connection_state(&self, environment_id: &str) -> crate::chat::MachineState {
+        use crate::chat::MachineState;
+        let primary = environment_id == self.primary_environment_id();
+        if !primary && !self.linked.settings.is_enabled(environment_id) {
+            return MachineState::TurnedOff;
+        }
+        if !primary && self.linked.pairing.contains_key(environment_id) {
+            return MachineState::Connecting;
+        }
+        let (status, held) = if primary {
+            (self.status.as_ref(), self.connection.is_some())
+        } else {
+            (
+                self.linked.statuses.get(environment_id),
+                self.linked_connection(environment_id).is_some(),
+            )
+        };
+        match status {
+            Some(ConnectionStatus::Connected) if held => MachineState::Ready,
+            Some(ConnectionStatus::Reconnecting { .. }) if held => MachineState::Offline,
+            Some(ConnectionStatus::Failed(_)) => MachineState::Failed,
+            _ if held => MachineState::Connecting,
+            _ if self.linked.pair_failures.contains_key(environment_id) => MachineState::Failed,
+            _ => MachineState::NotConnected,
+        }
     }
 
     fn can_pair_linked(&self, environment_id: &str) -> bool {
@@ -3263,6 +3398,7 @@ impl ConnMacApp {
             .flat_map(|(_, change)| change.threads_changed.iter().cloned())
             .collect();
         self.settle_linked_changes(changes, cx);
+        self.advance_draft_machine(cx);
         self.schedule_linked_shell_save(cx);
         // Counted from before the events applied: a server config naming a new environment id
         // merges again while it applies, and can move which descendants ask the open thread.
@@ -3755,6 +3891,14 @@ impl ConnMacApp {
                             .insert(environment_id.clone(), root.to_owned()),
                         None => self.linked.scratch_roots.remove(&environment_id),
                     };
+                    // Saved with the shell, for a start before this server answers.
+                    if self
+                        .linked
+                        .shells
+                        .set_scratch_root(&environment_id, config.scratch_workspace_root())
+                    {
+                        self.linked.dirty.insert(environment_id.clone());
+                    }
                     self.sync_environment_aliases();
                 }
                 // The composer and the right panel read the catalog of the open thread's
@@ -4074,6 +4218,42 @@ mod tests {
                     "the order reading every file gives"
                 );
                 assert_eq!(owner(&app.linked.shells), "changed");
+            });
+        });
+    }
+
+    /// The General project a server named last through a switch of the primary connection, which
+    /// reads the saved shells again and forgets the configs: from the file, and newer than it.
+    #[gpui_kit::test]
+    fn a_reset_keeps_which_linked_project_is_general(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().expect("config directory");
+        let store = LinkedStore::at(dir.path());
+        let save = |shells: &LinkedShells| {
+            let snapshot = shells.snapshot("mini").expect("a shell");
+            store
+                .save_shell("mini", &snapshot.to_json().expect("serializes"))
+                .expect("saved");
+        };
+        let mut running = LinkedShells::default();
+        running.ensure("mini", "mini");
+        running.restore("mini", shell_with_a_thread());
+        running.set_scratch_project("mini", "general-1");
+        save(&running);
+        let (_, app) = crate::ui_tests::mount_app(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.linked.store = Some(store.clone());
+                app.reset_linked_environments();
+                assert!(app.linked.configs.is_empty());
+                let general =
+                    |app: &ConnMacApp, id: &str| app.is_linked_scratch_project("mini", id, None);
+                assert!(general(app, "general-1"), "as the file says");
+
+                app.record_linked_scratch("general-2".to_owned(), "mini".to_owned());
+                app.reset_linked_environments();
+                assert!(general(app, "general-2"), "not written yet");
+                assert!(!general(app, "general-1"));
+                assert!(app.linked.dirty.contains("mini"), "still to be written");
             });
         });
     }
