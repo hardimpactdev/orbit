@@ -298,3 +298,71 @@ async fn a_refused_start_fails_the_scheduled_run_and_records_no_manual_one(app: 
     assert!(!error.contains(SECRET), "{error}");
     assert_eq!(sdb::open_hub_run("refused").await.unwrap(), None);
 }
+
+/// A due workflow is queued for whoever runs it. The Hub starts no Operation, and a restart leaves the run alone.
+#[laravel::test(app = app)]
+async fn a_due_workflow_waits_in_the_queue(app: Application) {
+    let s = state(&app).await;
+    let p = project().await;
+    let slot = at("2026-12-27T03:00:00Z");
+    for id in ["nightly", "gh"] {
+        let workflow = ProjectSchedule {
+            target_kind: TargetKind::Workflow,
+            spec: ProjectScheduleSpec::Workflow {
+                workflow: "upgrade".into(),
+                calendar: "hourly".into(),
+                timeout_seconds: 7200,
+                inputs: None,
+                publish_branch: Some("orbit/upgrade".into()),
+            },
+            ..schedule(p, id, None).await
+        };
+        sdb::delete_project_schedule(id).await.unwrap();
+        sdb::save_project_schedule(&workflow, slot).await.unwrap();
+    }
+    let due = async |id: &'static str| {
+        db::sql("UPDATE project_schedules SET next_run_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .bind(db::ts(slot))
+            .update()
+            .await
+            .unwrap();
+    };
+    due("nightly").await;
+    tokio::join!(tick(&s, slot), tick(&s, slot));
+    let run = runs("nightly").await.remove(0);
+    let waits = run.workflow.clone().unwrap();
+    assert_eq!(
+        (run.status.as_str(), run.scheduled_for),
+        ("queued", Some(slot))
+    );
+    assert_eq!(waits.lifecycle_phase, Phase::Queued);
+    assert_eq!(waits.queue_expires_at, Some(slot + TimeDelta::hours(2)));
+    assert_eq!(waits.publish_branch.as_deref(), Some("orbit/upgrade"));
+
+    recover(&s).await.unwrap();
+    assert_eq!(runs("nightly").await, std::slice::from_ref(&run));
+    tick(&s, slot + TimeDelta::hours(1)).await;
+    let later = runs("nightly").await;
+    assert_eq!(later.len(), 2);
+    assert_eq!(later[0].status, "skipped");
+    assert_eq!(later[0].error_code.as_deref(), Some("schedule.run_active"));
+    assert_eq!(later[1], run);
+
+    // The Project stopped using the GitHub App: the run ends and holds nothing up.
+    db::sql("UPDATE projects SET source_access = 'gh_cli'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    due("gh").await;
+    tick(&s, slot).await;
+    let refused = runs("gh").await.remove(0);
+    assert_eq!(refused.status, "failed");
+    let code = refused.error_code.as_deref();
+    assert_eq!(code, Some("tasks.github_app_required"));
+    assert_eq!(refused.workflow.unwrap().lifecycle_phase, Phase::Terminal);
+    assert_eq!(sdb::open_hub_run("gh").await.unwrap(), None);
+    assert_eq!(operation_count().await, 0);
+}

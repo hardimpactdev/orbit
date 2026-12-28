@@ -11,8 +11,12 @@
 //! the server node's in-bucket. No node can read another node's objects, make or change a bucket, or have stored bytes
 //! sent to a subject of its choosing.
 //!
-//! The relay's subject also takes a node's requests for bulk lane certificates and tickets ([`crate::bulk`]), for the
-//! artifacts of the Hub's file store ([`artifacts`]). No caller moves an artifact that way yet.
+//! These buckets carry what the bulk lane cannot yet: transfers with a node that is not ready for it
+//! ([`crate::bulk::carrier`]). The others move through the Hub's file store ([`artifacts`]) or between the two nodes. The
+//! relay's subject also takes a node's requests for the lane's certificates and tickets ([`crate::bulk`]).
+//!
+//! An uploaded seed archive waits in the file store until its create names the node ([`hand_over_seed`]). One that an
+//! earlier Hub release put into `<prefix>-seed-archives` is still handed over from there.
 
 pub mod artifacts;
 pub mod screenshots;
@@ -29,6 +33,8 @@ use orbit_proto::bulk::ObjectRequest;
 use orbit_proto::{github_credentials, object, subject};
 
 use crate::AppState;
+use crate::bulk::{Carrier, Kind};
+use crate::operations::JobError;
 
 /// An object nobody took leaves its bucket after a day (an abandoned transfer, a Hub that stopped mid-import).
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -43,7 +49,7 @@ const RELAY_CONCURRENCY: usize = 16;
 const WINDOW_CHUNKS: u32 = 16;
 const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
-/// `<prefix>-seed-archives`: the Hub's own bucket for uploaded seed archives. No node may use it.
+/// `<prefix>-seed-archives`: the Hub's own bucket for the seed archives an earlier Hub release took. No node may use it.
 pub fn seed_archive_bucket(prefix: &str) -> String {
     format!("{prefix}-seed-archives")
 }
@@ -75,23 +81,118 @@ pub async fn ensure_out_bucket(state: &AppState, node: &str) -> Result<(), Strin
         .map(drop)
 }
 
-/// Stores an upload in the Hub's seed archive bucket.
-pub async fn put_seed_archive(
-    state: &AppState,
-    name: &str,
-    data: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(), String> {
-    let source = seed_archive_bucket(&state.subject_prefix);
-    #[cfg(any(test, feature = "test-fixtures"))]
-    if let Some(agent) = state.bus.agent() {
-        let bytes = tokio::io::copy(data, &mut tokio::io::sink())
-            .await
-            .map_err(|error| error.to_string())?;
-        agent.object_moved(format!("{source}: {name} ({bytes} bytes)"));
-        return Ok(());
+/// Lets node `node` alone read the seed archive `name`, and answers what carries it there: what the node is ready for
+/// ([`crate::bulk::hub_carrier`]), or NATS for an archive that an earlier Hub release took and only the seed bucket holds.
+/// The upload stays for another create until [`discard_seed`].
+///
+/// # Errors
+/// As [`crate::bulk::hub_carrier`], though reading the seed bucket needs no address of the Hub's lane;
+/// `instance.seed_archive_missing` when there is no such archive or it could not be handed over. A node that pinned
+/// another Hub's key gets neither kind.
+pub async fn hand_over_seed(state: &AppState, node: &str, name: &str) -> Result<Carrier, JobError> {
+    let failed = |error: String| JobError::coded("instance.seed_archive_missing", error);
+    let file = match state.artifacts.open(Place::SeedArchives, name) {
+        Ok((file, _)) => file,
+        Err(error) if error.code() == Some(orbit_bulk::code::MISSING) => {
+            crate::bulk::carrier(state, &[node]).await?;
+            hand_over(state, Source::SeedArchives, node, name)
+                .await
+                .map_err(failed)?;
+            return Ok(Carrier::Nats);
+        }
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    let carrier = crate::bulk::hub_carrier(state, node).await?;
+    match carrier {
+        Carrier::Bulk => state
+            .artifacts
+            .link_seed(node, name)
+            .map_err(|e| failed(e.to_string()))?,
+        Carrier::Nats => {
+            let mut file = tokio::fs::File::from_std(file);
+            put_for_node(state, node, name, &mut file)
+                .await
+                .map_err(failed)?;
+        }
     }
-    let store = bucket(&state.nats, source).await?;
-    put(&store, name, data).await
+    Ok(carrier)
+}
+
+/// Removes the seed archive `name` once node `node` imported it. `carried` is what [`hand_over_seed`] answered; none when
+/// an earlier run of the create handed it over.
+pub async fn discard_seed(state: &AppState, carried: Option<Carrier>, node: &str, name: &str) {
+    let stored = state.artifacts.open(Place::SeedArchives, name).is_ok();
+    for place in [Place::In(node), Place::SeedArchives] {
+        discard(state, Carrier::Bulk, place, name).await;
+    }
+    if carried != Some(Carrier::Bulk) {
+        delete(state, Place::In(node), name).await;
+        if !stored {
+            delete(state, Place::SeedArchives, name).await;
+        }
+    }
+}
+
+/// Stores 1 to `limit` bytes of `data` as `name` for node `node` alone, where `carrier` reads it from.
+///
+/// # Errors
+/// `data` or the store failed. Nothing stays then.
+pub async fn stage_for_node(
+    state: &AppState,
+    carrier: Carrier,
+    node: &str,
+    name: &str,
+    kind: Kind,
+    data: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: u64,
+) -> Result<object::Written, String> {
+    match carrier {
+        Carrier::Nats => put_verified_for_node(state, node, name, data, limit).await,
+        Carrier::Bulk => state
+            .artifacts
+            .put(Place::In(node), name, kind, data, limit)
+            .await
+            .map(|stored| object::Written {
+                bytes: stored.bytes,
+                sha256: stored.sha256,
+            })
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Lets node `node` send the Hub one object `name` of at most `limit` bytes over `carrier`. With `write_once` the first
+/// upload over the bulk lane uses the name up; over NATS the node itself refuses a second one.
+///
+/// # Errors
+/// The bucket could not be made, or the name was used before.
+pub async fn expect_from_node(
+    state: &AppState,
+    carrier: Carrier,
+    node: &str,
+    name: &str,
+    kind: Kind,
+    limit: u64,
+    write_once: bool,
+) -> Result<(), String> {
+    match carrier {
+        Carrier::Nats => ensure_out_bucket(state, node).await,
+        Carrier::Bulk => state
+            .artifacts
+            .expect(node, name, kind, limit, write_once)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Removes object `name` from where `carrier` keeps `place`. A failure is only logged: it expires in a day.
+pub async fn discard(state: &AppState, carrier: Carrier, place: Place<'_>, name: &str) {
+    match carrier {
+        Carrier::Nats => delete(state, place, name).await,
+        Carrier::Bulk => {
+            if let Err(error) = state.artifacts.remove(place, name) {
+                tracing::warn!(%error, artifact = name, "an artifact stays until it expires");
+            }
+        }
+    }
 }
 
 /// Stores `data` as object `name` in node `node`'s in-bucket, in chunks the relay has sent to it.
@@ -390,6 +491,43 @@ pub async fn copy_export(
     Ok(())
 }
 
+/// [`take_verified_node_object`] for an object that `carrier` brought from node `node`.
+///
+/// # Errors
+/// As there.
+pub async fn take_verified(
+    state: &AppState,
+    carrier: Carrier,
+    node: &str,
+    name: &str,
+    expected: Expected<'_>,
+    limit: u64,
+) -> Result<Vec<u8>, TakeVerifiedError> {
+    if carrier == Carrier::Nats {
+        return take_verified_node_object(state, node, name, expected, limit).await;
+    }
+    let (bytes, stored) =
+        state
+            .artifacts
+            .take(node, name, limit)
+            .await
+            .map_err(|error| match error.code() {
+                Some(orbit_bulk::code::DIGEST_MISMATCH) => {
+                    TakeVerifiedError::Mismatch(error.to_string())
+                }
+                Some(orbit_bulk::code::TOO_LARGE) => TakeVerifiedError::Refused(error.to_string()),
+                _ => TakeVerifiedError::Unavailable(error.to_string()),
+            })?;
+    if stored.bytes != expected.bytes
+        || !crate::api::constant_time_eq(stored.sha256.as_bytes(), expected.sha256.as_bytes())
+    {
+        return Err(TakeVerifiedError::Mismatch(format!(
+            "artifact {name} of {node} did not match expected size/digest"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Whether `info` describes a whole, plain object `name` of the expected size and SHA-256.
 fn holds_expected(
     info: &jetstream::object_store::ObjectInfo,
@@ -634,6 +772,25 @@ pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
         Err(err) => {
             tracing::warn!(%err, object = name, "object delete failed; it expires in a day");
         }
+    }
+}
+
+/// [`delete`] for an object that may never have been there: it makes no bucket and writes nothing for an absent one.
+pub async fn delete_present(state: &AppState, place: Place<'_>, name: &str) {
+    let source = place.bucket(&state.subject_prefix);
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(agent) = state.bus.agent() {
+        if agent.has_object(&source, name) {
+            agent.delete_object(&source, name);
+            agent.object_moved(format!("{source} -> deleted: {name}"));
+        }
+        return;
+    }
+    let js = jetstream::new(state.nats.clone());
+    if let Ok(store) = js.get_object_store(&source).await
+        && store.info(name).await.is_ok_and(|info| !info.deleted)
+    {
+        drop_object(&store, name).await;
     }
 }
 
@@ -1306,6 +1463,37 @@ mod tests {
             assert_eq!(code, "bulk.unavailable");
         }
         assert_eq!(relay.live.violations(), Vec::<String>::new());
+    }
+
+    /// Through a real `nats-server`: a rollback that cannot know what carried its export removes the object where one is, and
+    /// makes no bucket where none is.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_deletion_of_what_may_be_absent_makes_no_bucket() {
+        let live = crate::nats_auth::tests::Live::start(&[]).await;
+        let mut state = AppState::offline().await;
+        state.nats = live.hub.clone();
+        let bucket_of = |place: Place<'_>| place.bucket(&state.subject_prefix);
+        let js = jetstream::new(live.hub.clone());
+
+        delete_present(&state, Place::Out("a"), "export-0001").await;
+        assert!(
+            js.get_object_store(bucket_of(Place::Out("a")))
+                .await
+                .is_err()
+        );
+
+        put_for_node(&state, "a", "export-0001", &mut &b"export"[..])
+            .await
+            .unwrap();
+        let store = js
+            .get_object_store(bucket_of(Place::In("a")))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            delete_present(&state, Place::In("a"), "export-0001").await;
+            assert!(store.get("export-0001").await.is_err());
+        }
     }
 
     /// The relay triggers a direct get only for an object the node may read, only within its caps and only to the

@@ -6490,6 +6490,9 @@ mod linux_placement;
 #[path = "tasks_schedule_tests.rs"]
 mod schedules;
 
+#[path = "tasks_workflow_run_tests.rs"]
+mod workflow_runs;
+
 #[path = "tasks_page_tests.rs"]
 mod page;
 

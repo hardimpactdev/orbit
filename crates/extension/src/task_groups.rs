@@ -92,6 +92,13 @@ pub trait TaskGroups: Send + Sync + 'static {
         run: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<i64>>>;
 
+    /// Whether a task names Instance `instance`, or reserved `name` for its own. Such an Instance is the task's.
+    fn names_instance<'a>(
+        &'a self,
+        name: &'a str,
+        instance: i64,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+
     /// How the task ended; `None` while it is open.
     fn ended(&self, task: i64) -> BoxFuture<'_, HostResult<Option<TaskEnd>>>;
 }

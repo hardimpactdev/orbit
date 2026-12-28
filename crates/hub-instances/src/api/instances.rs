@@ -26,6 +26,7 @@ pub mod replicas;
 mod resolve;
 #[cfg(test)]
 mod resolve_tests;
+pub mod schedule_runs;
 pub mod setup;
 pub use orbit_hub_projects::api::projects::setup_steps;
 pub use orbit_hub_projects::api::projects::teardown_steps;
@@ -35,7 +36,7 @@ use std::io::Read as _;
 
 use axum::{
     Json,
-    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    extract::{Extension, Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     response::Response,
 };
 use chrono::Utc;
@@ -80,6 +81,13 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.post("instance:exec", "/instances/{instance}/exec", exec::start);
     // A model runs commands in its own checkout; this route serves the Hub's own callers.
     route.http_only("instance:exec");
+    route.post(
+        "schedule-run:complete",
+        "/schedule-runs/{run}/complete",
+        schedule_runs::complete,
+    );
+    // Only what runs the workflow knows how it ended.
+    route.http_only("schedule-run:complete");
     route.post(
         "instance:mailpit:setup",
         "/instances/{instance}/mailpit/setup",
@@ -218,6 +226,8 @@ struct CreateBody {
     php_version: Option<Value>,
     bun_version: Option<Value>,
     stage: Option<Value>,
+    restricted: Option<Value>,
+    schedule_run_id: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -436,6 +446,89 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         runner: None,
         elsewhere: None,
     })
+}
+
+/// A create with `restricted: true`: a disposable task copy that the Hub places, on a branch named after it.
+struct CreateRestricted<'a> {
+    project: &'a str,
+    owner: RestrictedOwner<'a>,
+}
+
+enum RestrictedOwner<'a> {
+    /// The caller, who names it.
+    Caller(&'a str),
+    /// The run of a `workflow`, which it is named after.
+    Run(&'a str),
+}
+
+/// The restricted create `b` asks for; `None` for any other create.
+fn validate_restricted(b: &CreateBody) -> ApiResult<Option<CreateRestricted<'_>>> {
+    let mut e = Errors::default();
+    let restricted = match &b.restricted {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(restricted)) => *restricted,
+        Some(_) => {
+            e.add("restricted", "must be true or false");
+            false
+        }
+    };
+    let run = e.optional_str("schedule_run_id", &b.schedule_run_id);
+    if run.is_some_and(|run| uuid::Uuid::parse_str(run).is_err()) {
+        e.add("schedule_run_id", "must be the UUID of a run");
+    }
+    if !restricted {
+        if run.is_some() {
+            e.add("schedule_run_id", "needs restricted: true");
+        }
+        e.finish()?;
+        return Ok(None);
+    }
+    for (field, value) in [
+        ("node", &b.node),
+        ("branch", &b.branch),
+        ("root", &b.root),
+        ("domain", &b.domain),
+        ("seed_archive", &b.seed_archive),
+        ("databases", &b.databases),
+        ("php_version", &b.php_version),
+        ("bun_version", &b.bun_version),
+        ("stage", &b.stage),
+    ] {
+        if value.as_ref().is_some_and(|value| !value.is_null()) {
+            e.add(
+                field,
+                "must be left out: the Hub places a restricted Instance, on a branch named after it",
+            );
+        }
+    }
+    let project = e.required_str("project", &b.project);
+    let owner = if let Some(run) = run {
+        if b.name.as_ref().is_some_and(|name| !name.is_null()) {
+            e.add(
+                "name",
+                "must be left out: the Instance is named after its run",
+            );
+        }
+        RestrictedOwner::Run(run)
+    } else {
+        let name = e.required_str("name", &b.name);
+        if name.is_some_and(|name| !valid_name(name)) {
+            e.add(
+                "name",
+                "must be 1 to 63 lowercase letters, digits or inner hyphens",
+            );
+        } else if name.is_some_and(|name| {
+            matches!(name, DEFAULT | "production") || name.starts_with(schedule_runs::NAME_PREFIX)
+        }) {
+            e.add("name", "is reserved");
+        }
+        RestrictedOwner::Caller(name.unwrap_or_default())
+    };
+    e.finish()?;
+    Ok(Some(CreateRestricted {
+        project: project.expect("validated"),
+        owner,
+    }))
 }
 
 /// `default`, or the Project's default branch name, names the default (Orbit's `DefaultInstanceName`).
@@ -1270,11 +1363,59 @@ enum CreateOutcome {
 /// Instance/Operation (or retries a failed create on the same Instance) instead of failing with `instance.exists`.
 async fn create(
     state: Inject<AppState>,
+    Extension(caller): Extension<crate::access::Caller>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    let (_, operation) = create_instance(&state, validate_create(&body)?, None).await?;
+    let (_, operation) = match validate_restricted(&body)? {
+        Some(restricted) => create_restricted(&state, &caller, &restricted).await?,
+        None => create_instance(&state, validate_create(&body)?, None).await?,
+    };
     Ok(accepted(operation))
+}
+
+/// Starts the create of a restricted Linux Instance without guest credentials, for a caller with Hub authority.
+async fn create_restricted(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    c: &CreateRestricted<'_>,
+) -> ApiResult<(i64, db::Operation)> {
+    // The route asks for it too. This says that a wider route never widens this.
+    if !crate::access::has_hub_authority(state, &caller.node).await? {
+        return Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "node_access.required",
+            "A restricted Instance needs access to the Hub itself.",
+        ));
+    }
+    let project = pdb::get_project(c.project).await?.ok_or_else(|| {
+        ApiError::validation("project", format!("project {} not found", c.project))
+    })?;
+    let name = match c.owner {
+        RestrictedOwner::Run(run) => return schedule_runs::create(state, &project, run).await,
+        RestrictedOwner::Caller(name) => name,
+    };
+    // A create of the same name again is a retry, which only its own caller may make.
+    if let Some(existing) = idb::by_name(project.id, name).await? {
+        let tasks = laravel::resolve::<dyn orbit_extension::task_groups::TaskGroups>().await?;
+        if tasks.names_instance(name, existing.id).await?
+            || db::schedules::workflow::names_instance(None, project.id, name, existing.id).await?
+        {
+            return Err(ApiError::conflict(
+                "instance.placement_conflict",
+                "The name belongs to the Instance of a task or a run.",
+            ));
+        }
+    }
+    let clone = orbit_extension::RestrictedClone {
+        project: project.id,
+        name: name.to_owned(),
+        files: Vec::new(),
+        runner: None,
+        preview: false,
+        elsewhere: None,
+    };
+    clone_restricted(state, clone).await
 }
 
 pub async fn clone_restricted(
@@ -2045,6 +2186,9 @@ pub mod tests;
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod schedule_run_tests;
 
 #[cfg(test)]
 mod macos_runner_tests;

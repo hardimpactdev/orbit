@@ -14,6 +14,7 @@ description: "Start one run of a Project schedule on each of its Instances now."
 - **Concurrency**: With `concurrency: "forbid"`, an Instance whose earlier manual run is still `queued` or `running` gets a `skipped` run with `schedule.run_active` and the `operation_id` of the open run. With `allow`, the request waits up to 30 seconds for the Instance.
 - **Operations**: A Project schedule with `target_kind: "operation"` has one run, which ends as its Operation ends, and `unavailable` is empty. The run is `skipped` with `schedule.run_active` or `provider.check_running` while the same Operation runs, and names it in `operation_id`. A refused request records nothing.
 - **Tasks**: A Project schedule with `target_kind: "task"` has one run, which creates one automated [task](/concepts/tasks) in `todo` and names it in `task_id`. The run is `running` until the task ends. With `concurrency: "forbid"` it is `skipped` with `schedule.run_active` while an earlier task is open, and names that task. The same key answers the same run and creates no second task. A refused request records nothing.
+- **Workflows**: A Project schedule with `target_kind: "workflow"` has one run, which is `queued` and starts nothing. It waits until `queue_expires_at` for whoever runs the [workflow](/concepts/schedules#workflows-outside-orbit). With `concurrency: "forbid"` it is `skipped` with `schedule.run_active` while an earlier run is open, also while the Instance of that run is destroyed.
 - **Unavailable Instances**: An Instance that cannot run it now does not fail the request. It is named in `unavailable` with its `error_code`, and no run is recorded for it.
 
 | `error_code` | Meaning |
@@ -39,5 +40,7 @@ description: "Start one run of a Project schedule on each of its Instances now."
 | `409` | `extension.disabled`, `provider.check_project_ineligible` | For `provider.check`: Tasks is off, or the Project no longer reads Orbit's release repository through the GitHub App. |
 | `409` | `extension.disabled` | For a `task`: Tasks is off. |
 | `422` | `tasks.github_app_required`, `tasks.brief_invalid`, `validation_failed`, `validation.failed` | For a `task`: the Project or the stored `spec` no longer meets the rules of [`project:schedule:create`](/api/project-schedule/create). |
+| `409` | `workflow.publish_branch_default` | For a `workflow`: its `publish_branch` has become the Project's default branch. |
+| `422` | `tasks.github_app_required` | For a `workflow`: the Project reads its repository through the GitHub CLI. |
 | `422` | `validation.failed` | The key is invalid, or the body has an unknown field. |
 | `500` | `internal` | Internal database error. |

@@ -19,6 +19,7 @@ sequenceDiagram
   G->>D: Load Project and Project schedule<br/>projects · project_schedules
   %%> What it does:
   %%> - looks up the Project by `slug` and the Project schedule by `name` (`404 not_found` if either is absent)
+  %%> - refuses while a run of a `workflow` still has its Instance (`409 schedule.run_active`): the runs go with the Project schedule, and only the run leads to that Instance
   alt found
     G->>D: Delete Project schedule<br/>project_schedules
     %%> What it does:
@@ -30,7 +31,7 @@ sequenceDiagram
     D-->>G: Deleted
     G-->>C: 200 OK<br/>data (deleted record)
   else refused
-    G--xC: Error reply<br/>403 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 500
     %%> Errors:
-    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409 schedule.run_active`, or `500 internal`
   end

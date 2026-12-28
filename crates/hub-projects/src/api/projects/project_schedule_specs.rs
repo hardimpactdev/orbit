@@ -225,12 +225,12 @@ async fn project_schedules_default_on_create_and_keep_what_an_update_leaves_out(
     let (_, edited) = call(&s, Method::PUT, one, def(json!({"enabled": false}))).await;
     assert_eq!(state_of(&edited), json!(["command", false, "allow"]));
 
-    for (change, field) in [
-        (json!({"target_kind": "task"}), None),
-        (json!({"target_kind": "workflow"}), Some("target_kind")),
-        (json!({"target_kind": "cron"}), None),
-        (json!({"concurrency": "queue"}), None),
-        (json!({"enabled": "yes"}), None),
+    for change in [
+        json!({"target_kind": "task"}),
+        json!({"target_kind": "workflow"}),
+        json!({"target_kind": "cron"}),
+        json!({"concurrency": "queue"}),
+        json!({"enabled": "yes"}),
     ] {
         let mut other = change.clone();
         other["name"] = json!("other");
@@ -240,9 +240,6 @@ async fn project_schedules_default_on_create_and_keep_what_an_update_leaves_out(
         ] {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change}: {res}");
             assert_eq!(code(&res), "validation.failed", "{change}");
-            if let Some(field) = field {
-                assert!(res["error"]["details"][field].is_array(), "{res}");
-            }
         }
     }
     // A stored target is never changed, not even to one that is admitted.
@@ -267,6 +264,192 @@ async fn project_schedules_default_on_create_and_keep_what_an_update_leaves_out(
         let (status, res) = post(&s, &format!("{url}/none/{verb}"), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{verb}: {res}");
     }
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+fn workflow(change: Value) -> Value {
+    let mut body = json!({"name": "nightly", "target_kind": "workflow", "spec": {
+        "calendar": "daily", "workflow": "upgrade.php_8-5",
+    }});
+    for (key, value) in change.as_object().unwrap() {
+        body["spec"][key] = value.clone();
+    }
+    body
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_workflow_is_stored_encrypted_with_its_defaults(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let one = format!("{SCHEDULES}/nightly");
+    let (status, created) = post(&s, SCHEDULES, Some(workflow(json!({})))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["data"]["spec"],
+        json!({"calendar": "daily", "workflow": "upgrade.php_8-5", "timeout_seconds": 1800})
+    );
+    assert_eq!(created["data"]["environments"], json!([]));
+    assert!(created["data"]["next_run_at"].is_string(), "{created}");
+
+    // A credential has no place in the inputs. One that is there anyway shows in no list.
+    let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let full = workflow(json!({
+        "inputs": {"channel": "stable", "note": format!("token={token}")},
+        "publish_branch": "orbit/upgrade", "timeout_seconds": 60,
+    }));
+    let (status, updated) = call(&s, Method::PUT, &one, Some(full.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (_, shown) = call(&s, Method::GET, &one, None).await;
+    assert_eq!(shown["data"]["spec"], full["spec"]);
+    let (_, listed) = call(&s, Method::GET, SCHEDULES, None).await;
+    assert_eq!(listed["data"][0]["spec"]["inputs"]["channel"], "stable");
+    assert!(!listed.to_string().contains(token), "{listed}");
+    let raw: String = db::sql("SELECT spec FROM project_schedules")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    for text in ["upgrade", "stable", token] {
+        assert!(!raw.contains(text), "{text}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_workflow_that_cannot_run_is_refused_when_saved(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let (status, created) = post(&s, SCHEDULES, Some(workflow(json!({})))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let one = format!("{SCHEDULES}/nightly");
+    let long = "w".repeat(129);
+    for change in [
+        json!({"workflow": ""}),
+        json!({"workflow": "-upgrade"}),
+        json!({"workflow": "up grade"}),
+        json!({"workflow": format!("../{SECRET}")}),
+        json!({"workflow": long}),
+        json!({"workflow": null}),
+        json!({"calendar": "*:0/15"}),
+        json!({"timeout_seconds": 59}),
+        json!({"timeout_seconds": 86401}),
+        json!({"inputs": [SECRET]}),
+        json!({"inputs": {"text": SECRET.repeat(2000)}}),
+        // The Project's default branch.
+        json!({"publish_branch": "main"}),
+        json!({"publish_branch": format!("{SECRET}..x")}),
+        json!({"command": SECRET}),
+        json!({"operation": "provider.check"}),
+        json!({"title": "A task"}),
+    ] {
+        let mut other = workflow(change.clone());
+        other["name"] = json!("other");
+        for (status, res) in [
+            post(&s, SCHEDULES, Some(other)).await,
+            call(&s, Method::PUT, &one, Some(workflow(change.clone()))).await,
+        ] {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change}: {res}");
+            assert!(res["error"]["details"]["spec"].is_array(), "{res}");
+            assert!(!res.to_string().contains(SECRET), "{res}");
+        }
+    }
+    let mut placed = workflow(json!({}));
+    placed["name"] = json!("other");
+    placed["environments"] = json!(["development"]);
+    let (_, res) = post(&s, SCHEDULES, Some(placed)).await;
+    assert!(res["error"]["details"]["environments"].is_array(), "{res}");
+    // The other targets take no field of a workflow.
+    let command = json!({"name": "other", "environments": ["development"], "spec": {
+        "command": "true", "calendar": "daily", "timeout_seconds": 60, "inputs": {},
+    }});
+    let (status, res) = post(&s, SCHEDULES, Some(command)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+
+    db::sql("UPDATE projects SET source_access = 'gh_cli'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    let mut other = workflow(json!({}));
+    other["name"] = json!("other");
+    for (status, res) in [
+        post(&s, SCHEDULES, Some(other)).await,
+        call(&s, Method::PUT, &one, Some(workflow(json!({})))).await,
+        post(&s, &format!("{one}/run"), None).await,
+    ] {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(code(&res), "tasks.github_app_required");
+    }
+    let (_, runs) = call(&s, Method::GET, &format!("{one}/runs"), None).await;
+    assert_eq!(runs["data"], json!([]), "a refused request records none");
+}
+
+/// A Project that names no default branch has the one its default Instance follows.
+#[laravel::test(app = crate::app::testing)]
+async fn a_workflow_never_publishes_to_the_effective_default_branch(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let name_branch = async |branch: Option<&str>| {
+        db::sql("UPDATE projects SET default_branch = ?1")
+            .unwrap()
+            .bind(branch)
+            .update()
+            .await
+            .unwrap();
+    };
+    name_branch(None).await;
+    let one = format!("{SCHEDULES}/nightly");
+    let to = |branch: &str| Some(workflow(json!({"publish_branch": branch})));
+    let (status, res) = post(&s, SCHEDULES, to("main")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert!(res["error"]["details"]["spec"].is_array(), "{res}");
+    let (status, res) = post(&s, SCHEDULES, to("orbit/upgrade")).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+    let (status, res) = call(&s, Method::PUT, &one, to("main")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert!(res["error"]["details"]["spec"].is_array(), "{res}");
+    let (status, res) = call(&s, Method::PUT, &one, to("orbit/other")).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+
+    // The branch became the default after it was saved: no run is queued for it.
+    name_branch(Some("orbit/other")).await;
+    let (status, res) = post(&s, &format!("{one}/run"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "workflow.publish_branch_default");
+    let (_, runs) = call(&s, Method::GET, &format!("{one}/runs"), None).await;
+    assert_eq!(runs["data"], json!([]));
+}
+
+/// A request queues a run and starts nothing. Its key answers the same run, and `forbid` skips the next.
+#[laravel::test(app = crate::app::testing)]
+async fn a_workflow_run_by_hand_waits_for_its_workflow(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let spec = json!({"timeout_seconds": 600, "publish_branch": "orbit/upgrade"});
+    let (status, created) = post(&s, SCHEDULES, Some(workflow(spec))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let start = async |key: &str| {
+        let body = json!({"idempotency_key": key});
+        let (status, res) = post(&s, &format!("{SCHEDULES}/nightly/run"), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["data"]["runs"].as_array().unwrap().len(), 1, "{res}");
+        res["data"]["runs"][0].clone()
+    };
+    let first = start("one").await;
+    assert_eq!(first["status"], "queued");
+    assert_eq!(first["lifecycle_phase"], "queued");
+    assert_eq!(first["publish_branch"], "orbit/upgrade");
+    let at =
+        |field: &str| -> chrono::DateTime<Utc> { first[field].as_str().unwrap().parse().unwrap() };
+    assert_eq!(
+        at("queue_expires_at") - at("created_at"),
+        chrono::TimeDelta::seconds(600)
+    );
+    assert_eq!(start("one").await, first);
+    let second = start("two").await;
+    assert_eq!(second["status"], "skipped");
+    assert_eq!(second["lifecycle_phase"], "terminal");
+    assert_eq!(second["error_code"], "schedule.run_active");
     assert_eq!(crate::api::tests::operation_count().await, 0);
 }
 

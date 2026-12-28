@@ -64,6 +64,14 @@ impl Error {
         }
     }
 
+    /// Whether a ticket was refused, by this end or the other: nothing is wrong with the artifact, but nothing may move
+    /// ([`code::TICKET_REFUSALS`]).
+    #[must_use]
+    pub fn refuses_ticket(&self) -> bool {
+        self.code()
+            .is_some_and(|code| code::TICKET_REFUSALS.contains(&code))
+    }
+
     /// The refusal's code, when this is one.
     #[must_use]
     pub fn code(&self) -> Option<&str> {
@@ -103,6 +111,15 @@ pub mod code {
     pub const DIGEST_MISMATCH: &str = "bulk.digest_mismatch";
     /// The artifact is stored, or its write-once name was used before.
     pub const WRITE_ONCE: &str = "bulk.write_once";
+    /// The refusals of a ticket itself: its signature, its time, or who and what it is for.
+    pub const TICKET_REFUSALS: &[&str] = &[
+        TICKET_INVALID,
+        HUB_KEY_MISSING,
+        TICKET_EXPIRED,
+        WRONG_PEER,
+        WRONG_DIRECTION,
+        WRONG_ARTIFACT,
+    ];
     /// Every transfer slot, or the artifact itself, is in use. The one refusal worth trying again.
     pub const BUSY: &str = "bulk.busy";
 }

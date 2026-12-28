@@ -37,7 +37,7 @@ fn linux_agent(fail_first_create: bool, fail_destroy: bool) -> Arc<Agent> {
 }
 
 /// What a healthy Linux node answers.
-fn linux_answer(kind: &str, params: &Value) -> Value {
+pub(super) fn linux_answer(kind: &str, params: &Value) -> Value {
     let identity = json!({"container": "c".repeat(64), "inner": null});
     match kind {
         action::INSTANCE_REPLICA => match params["action"]["step"].as_str().unwrap() {

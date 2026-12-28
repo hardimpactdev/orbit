@@ -1,10 +1,14 @@
 //! `instance.transfer`: moves a development Instance's container to another app-dev node (Orbit's `instance:transfer`
-//! chart, with Swamp replaced by NATS; ported from `gw:families/instance/transfer.rs`'s step order).
+//! chart, with Swamp replaced by the bulk lane or NATS; ported from `gw:families/instance/transfer.rs`'s step order).
 //!
-//! 1. `instance.transfer_export` on the source: the container stops and its export goes into the source's out-bucket.
-//!    The Hub checks it and copies it into the destination's in-bucket ([`crate::objects`]): no node reads another
-//!    node's objects. The source's copy goes only once the copy is recorded; a resumed copy keeps a destination object
-//!    whose size and digest match the export.
+//! 0. The Hub chooses what carries the export ([`crate::bulk::peer_carrier`]) before anything stops: the bulk lane when
+//!    both nodes are ready for it, else NATS. A node that pinned another Hub's key fails the transfer here.
+//! 1. `instance.transfer_export` on the source: the container stops and its export is staged there, immutable. The
+//!    destination reads it from the source with the Hub's ticket ([`crate::bulk::deliver`]) and the source drops its
+//!    copy, so the bytes never pass through the Hub. Over NATS the export goes into the source's out-bucket instead: the
+//!    Hub checks it and copies it into the destination's in-bucket ([`crate::objects`]), as no node reads another node's
+//!    objects. The source's copy goes only once the copy is recorded; a resumed copy keeps a destination object whose
+//!    size and digest match the export.
 //! 2. `instance.transfer_import` on the destination: the export becomes a started container there.
 //! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL and `/etc/hosts`)
 //!    for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
@@ -75,6 +79,8 @@ use serde_json::{Map, Value, json};
 
 use orbit_proto::production::{ExposedService, ReleaseRole, SplitCutoverPhase};
 
+use crate::bulk::{Carrier, Kind, PeerArtifact};
+
 use super::{
     JobResult, attach, conn, current_operation, db_err, instances, load_step, power, record_step,
     require_online, scoped_step, send_step,
@@ -132,7 +138,7 @@ pub struct Plan {
     pub instance_id: i64,
     pub source: String,
     pub destination: String,
-    /// The export's object name in the nodes' buckets: the Operation id.
+    /// The export's name on the nodes and in their buckets: the Operation id.
     pub transfer: String,
     /// The container and address on the source, to record again after a failure.
     pub container: String,
@@ -389,6 +395,18 @@ async fn before_cutover<'a>(
     state: &'a AppState,
     plan: &'a Plan,
 ) -> Result<super::cluster_routes::RouteChanges<'a>, JobError> {
+    let receipt = load_step(STEP_EXPORT).await?;
+    // Only a job that ran before can have sent the export, and a split one only after the worker's quiesce.
+    let under_way = super::resumed()
+        && (plan.worker_node().is_none() || load_step(STEP_WORKER_QUIESCE).await?.is_some());
+    let asked = crate::bulk::peer_carrier(
+        state,
+        &plan.source,
+        &plan.destination,
+        receipt.as_ref(),
+        under_way,
+    )
+    .await?;
     let (i, p) = instances::load(plan.instance_id).await?;
     let id = json!(plan.instance_id);
     if let Some(port) = plan.conn_to {
@@ -416,34 +434,44 @@ async fn before_cutover<'a>(
         }
         _ => None,
     };
-    let exported = match load_step(STEP_EXPORT).await? {
+    let exported = match receipt {
         Some(done) => done,
         None => {
             require_online(state, &plan.source).await?;
             require_online(state, &plan.destination).await?;
-            crate::objects::ensure_out_bucket(state, &plan.source).await?;
+            let mut export = json!({"instance_id": id, "transfer": plan.transfer});
+            match asked.carrier {
+                Carrier::Nats => {
+                    crate::objects::ensure_out_bucket(state, &plan.source).await?;
+                    export["bucket"] = json!(orbit_proto::object::out_bucket(
+                        &state.subject_prefix,
+                        &plan.source
+                    ));
+                }
+                Carrier::Bulk => asked.name_lane(&mut export),
+            }
             let out = send_step(
                 state,
                 &plan.source,
                 action::INSTANCE_TRANSFER_EXPORT,
                 "export",
-                plan.split_web(plan.flavored(json!({"instance_id": id, "transfer": plan.transfer,
-                    "bucket": orbit_proto::object::out_bucket(&state.subject_prefix, &plan.source)}))),
+                plan.split_web(plan.flavored(export)),
             )
             .await?;
             record_step(STEP_EXPORT, &out).await?;
             out
         }
     };
-    if load_step(STEP_COPY).await?.is_none() {
-        let expected = crate::objects::Expected {
-            bytes: exported["bytes"]
-                .as_u64()
-                .ok_or("export: the answer has no bytes")?,
-            sha256: exported["sha256"]
-                .as_str()
-                .ok_or("export: the answer has no sha256")?,
-        };
+    // The answer decides: the export may be one that an earlier Hub release asked for, over NATS.
+    let carrier = crate::bulk::exported_over(&exported);
+    let bytes = exported["bytes"]
+        .as_u64()
+        .ok_or("export: the answer has no bytes")?;
+    let sha256 = exported["sha256"]
+        .as_str()
+        .ok_or("export: the answer has no sha256")?;
+    if carrier == Carrier::Nats && load_step(STEP_COPY).await?.is_none() {
+        let expected = crate::objects::Expected { bytes, sha256 };
         // The export stays in the source's out-bucket until the copy is recorded: a restart in between finds it, and
         // accepts a copy already in the destination's in-bucket once its size and digest match.
         crate::objects::copy_export(
@@ -466,18 +494,34 @@ async fn before_cutover<'a>(
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {
-            // The copy is recorded: the export leaves the source's out-bucket.
-            crate::objects::delete(
-                state,
-                crate::objects::Place::Out(&plan.source),
-                &plan.transfer,
-            )
-            .await;
+            let ticket = match carrier {
+                Carrier::Nats => {
+                    // The copy is recorded: the export leaves the source's out-bucket.
+                    let copied = crate::objects::Place::Out(&plan.source);
+                    crate::objects::delete(state, copied, &plan.transfer).await;
+                    None
+                }
+                Carrier::Bulk => {
+                    let artifact = PeerArtifact {
+                        kind: Kind::InstanceExport,
+                        name: &plan.transfer,
+                        sha256,
+                        bytes,
+                        source: &plan.source,
+                        dest: &plan.destination,
+                    };
+                    Some(crate::bulk::deliver(state, artifact, "instance.transfer").await?)
+                }
+            };
             // The destination writes its own bridge gateway into the container's egress, web and mail files, so it
             // needs the web server's folders.
             // `web` goes only for a Project that serves web: admission refused an agent that does not take it.
             let mut import = json!({"instance_id": id, "transfer": plan.transfer,
-                "sha256": exported["sha256"], "bytes": exported["bytes"]});
+                "sha256": sha256, "bytes": bytes});
+            if let Some(ticket) = ticket {
+                import[Carrier::PARAM] = json!(carrier);
+                import["ticket"] = json!(ticket);
+            }
             let web = super::instances::web(&i, &p);
             if let Some(release) = &plan.production {
                 import = plan.split_web(plan.flavored(import));
@@ -521,9 +565,11 @@ async fn before_cutover<'a>(
             )
             .await?;
             record_step(STEP_IMPORT, &out).await?;
-            // The destination imported the export: it leaves the destination's in-bucket.
-            let imported = crate::objects::Place::In(&plan.destination);
-            crate::objects::delete(state, imported, &plan.transfer).await;
+            // The destination dropped what the lane brought. A copy leaves its in-bucket.
+            if carrier == Carrier::Nats {
+                let imported = crate::objects::Place::In(&plan.destination);
+                crate::objects::delete(state, imported, &plan.transfer).await;
+            }
             out
         }
     };
@@ -1118,13 +1164,16 @@ async fn roll_back(
         }
         cluster.refresh().await?;
     }
-    // The export leaves both nodes' buckets.
-    let (destination, source) = (
-        crate::objects::Place::In(&plan.destination),
-        crate::objects::Place::Out(&plan.source),
-    );
-    crate::objects::delete(state, destination, &plan.transfer).await;
-    crate::objects::delete(state, source, &plan.transfer).await;
+    // The export leaves both nodes, or their buckets.
+    let receipt = load_step(STEP_EXPORT).await?;
+    crate::bulk::withdraw(
+        state,
+        &plan.source,
+        &plan.destination,
+        &plan.transfer,
+        receipt.as_ref(),
+    )
+    .await?;
     if imported && load_step(STEP_ROLLBACK_DESTROY).await?.is_none() {
         send_step(
             state,

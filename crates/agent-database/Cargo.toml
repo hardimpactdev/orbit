@@ -11,6 +11,7 @@ base64.workspace = true
 flate2 = "1"
 futures.workspace = true
 hmac.workspace = true
+orbit-bulk = { path = "../bulk" }
 orbit-docker = { path = "../docker" }
 orbit-host = { path = "../host" }
 orbit-proto = { path = "../proto" }

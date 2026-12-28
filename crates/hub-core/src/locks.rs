@@ -64,6 +64,8 @@ pub enum ResourceKind {
     Seed,
     /// A Schedule whose timer or service an Operation is changing.
     Schedule,
+    /// The run of a `workflow` Project schedule, while its Instance is being made or destroyed.
+    ScheduleRun,
     /// A node service Process a running Operation changes or attaches.
     Process,
     /// The production capacity check and reservation: one at a time, so two deploys never count the same free memory.

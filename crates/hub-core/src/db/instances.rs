@@ -628,6 +628,15 @@ pub async fn records(ids: &[i64], named: &[(i64, String)]) -> Result<Vec<TaskCop
     .collect()
 }
 
+/// The default branch of `project`: the one it names, else the one its default Instance follows. `None` while neither
+/// is known.
+pub async fn default_branch(project: &super::projects::Project) -> Result<Option<String>> {
+    if let Some(branch) = project.default_branch.as_ref().filter(|b| !b.is_empty()) {
+        return Ok(Some(branch.clone()));
+    }
+    Ok(by_name(project.id, DEFAULT).await?.and_then(|i| i.branch))
+}
+
 pub async fn by_name(project_id: i64, name: &str) -> Result<Option<Instance>> {
     match sql(concat!(
         "SELECT ",

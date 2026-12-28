@@ -19,7 +19,12 @@ const SHA256: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0
 fn moved(_node: &str, kind: &str, params: &Value) -> Result<Value, ActionError> {
     Ok(match kind {
         action::DATABASE_SERVER_TRANSFER_EXPORT => {
-            json!({"transfer": params["transfer"], "sha256": SHA256, "bytes": 4096})
+            let mut receipt =
+                json!({"transfer": params["transfer"], "sha256": SHA256, "bytes": 4096});
+            if params["carrier"] == "bulk" {
+                receipt["carrier"] = json!("bulk");
+            }
+            receipt
         }
         action::DATABASE_SERVER_TRANSFER_IMPORT | action::DATABASE_SERVER_TRANSFER_RESTORE => {
             json!({"addresses": [params["address"]], "bridge_address": null, "lan_address": null,
@@ -475,4 +480,236 @@ async fn a_failed_retire_keeps_the_moved_server(app: Application) {
     );
     let env = idb::get(instance).await.unwrap().unwrap().environment;
     assert_eq!(env["DB_HOST"], "10.0.0.6");
+}
+
+/// Between two ready nodes the archive moves over the bulk lane: offered, fetched and released before the import, with
+/// nothing in an object bucket and no ticket in the Hub's records.
+#[laravel::test(app = moving_app)]
+async fn a_transfer_between_ready_nodes_uses_the_bulk_lane(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    crate::bulk::test_ready(&s, &["db", "db2"]).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.hold_kind(action::DATABASE_SERVER_TRANSFER_IMPORT);
+    let (status, res) = start(&s, "db2").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    // The steps go once the Operation settles: read them while the import runs.
+    let steps: Option<String> = db::sql("SELECT group_concat(step || result) FROM operation_steps")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+    s.bus.release_held();
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        moves(&s)[..5],
+        [
+            pair("db", action::DATABASE_SERVER_TRANSFER_EXPORT),
+            pair("db", action::BULK_OFFER),
+            pair("db2", action::BULK_FETCH),
+            pair("db", action::BULK_RELEASE),
+            pair("db2", action::DATABASE_SERVER_TRANSFER_IMPORT),
+        ]
+    );
+    let runs = s.bus.agent().unwrap().runs();
+    assert_eq!(runs[0].params["carrier"], "bulk");
+    assert!(runs[0].params.get("bucket").is_none());
+    let ticket = runs[1].params["ticket"].as_str().unwrap();
+    for used in [&runs[2], &runs[4]] {
+        assert_eq!(used.params["ticket"], ticket);
+        assert_eq!(used.params["sha256"], SHA256);
+        assert_eq!(used.params["bytes"], 4096);
+    }
+    assert_eq!(runs[4].params["carrier"], "bulk");
+    assert!(s.bus.agent().unwrap().object_moves().is_empty());
+    let steps = steps.unwrap();
+    assert!(steps.contains("forward.bulk_export") && steps.contains("forward.fetched"));
+    assert!(!steps.contains(ticket) && !done.to_string().contains(ticket));
+}
+
+/// A failed import over the lane has both nodes drop the archive before the source starts again.
+#[laravel::test(app = import_failing_app)]
+async fn a_failed_bulk_import_releases_both_nodes(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    crate::bulk::test_ready(&s, &["db", "db2"]).await;
+    let done = transfer(&s).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        moves(&s)[5..],
+        [
+            pair("db2", action::BULK_RELEASE),
+            pair("db", action::BULK_RELEASE),
+            pair("db2", action::DATABASE_SERVER_TRANSFER_RETIRE),
+            pair("db", action::DATABASE_SERVER_TRANSFER_RESTORE),
+        ]
+    );
+    assert!(s.bus.agent().unwrap().object_moves().is_empty());
+    assert_eq!(server().await.node, "db");
+}
+
+/// An unpinned end takes the transfer over NATS; an end with another Hub's key ends it before the server stops.
+#[laravel::test(app = moving_app)]
+async fn a_conflicting_pin_stops_nothing_and_an_absent_one_falls_back(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    for (conflicting, fine) in [("db", "db2"), ("db2", "db")] {
+        crate::bulk::test_ready(&s, &[fine]).await;
+        crate::bulk::test_report(&s, conflicting, true, Some(&"A".repeat(43)));
+        let done = transfer(&s).await;
+        assert_eq!(done["error_code"], crate::bulk::PIN_MISMATCH, "{done}");
+        assert!(moves(&s).is_empty(), "{:?}", moves(&s));
+        assert!(agent.object_moves().is_empty());
+        let kept = server().await;
+        assert_eq!((kept.node.as_str(), kept.status.as_str()), ("db", "active"));
+    }
+    crate::bulk::test_ready(&s, &["db"]).await;
+    crate::bulk::test_report(&s, "db2", true, None);
+    let done = transfer(&s).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(!moves(&s).iter().any(|(_, kind)| kind.starts_with("bulk.")));
+    let objects = agent.object_moves().join("\n");
+    assert!(objects.contains("(kept): "), "{objects}");
+}
+
+/// The new Hub starts while an export that an earlier release asked for over NATS is still under way, is answered in the
+/// node's journal, or is recorded, though both nodes are ready for the lane by now. No record of that release tells the
+/// first two from a transfer that never began. The one export ends over NATS, and the archive leaves both buckets.
+#[laravel::test(app = moving_app)]
+async fn a_transfer_begun_over_nats_ends_over_nats(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    crate::bulk::test_ready(&s, &["db", "db2"]).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let server = server().await;
+    let kind = super::kind::SERVER_TRANSFER;
+    let export = action::DATABASE_SERVER_TRANSFER_EXPORT;
+    for (n, begun) in ["outstanding", "journaled", "recorded"]
+        .into_iter()
+        .enumerate()
+    {
+        let ends = [["db", "db2"], ["db2", "db"]][n % 2];
+        let plan = super::transfer::Plan {
+            server_id: server.id,
+            slug: "pg".into(),
+            driver: "pgsql".into(),
+            source: ends[0].into(),
+            destination: ends[1].into(),
+            address: ["10.0.0.6", "10.0.0.5"][n % 2].into(),
+            transfer: format!("former-transfer-{n}"),
+            previous: "active".into(),
+            instance_ids: Vec::new(),
+        };
+        let op = operations::record(&plan.source, kind, plan.input())
+            .await
+            .unwrap();
+        let order = format!("{}.database-server.transfer-export.0", op.id);
+        let answer = json!({"transfer": plan.transfer, "sha256": SHA256, "bytes": 4096});
+        let step = async |step: &str, result: &Value| {
+            db::put_operation_step(op.id, step, result, Utc::now())
+                .await
+                .unwrap();
+        };
+        step("forward.export_started", &json!({})).await;
+        let (runs, moves) = (agent.runs().len(), agent.object_moves().len());
+        match begun {
+            "outstanding" => {
+                agent.hold_kind(export);
+                let bucket = orbit_proto::object::out_bucket(&s.subject_prefix, ends[0]);
+                let params = json!({"driver": "pgsql", "slug": "pg", "transfer": plan.transfer,
+                    "bucket": bucket});
+                let (state, node) = ((*s).clone(), plan.source.clone());
+                let former = laravel::task::spawn(async move {
+                    operations::send_order(&state, &node, export, params, order).await
+                });
+                agent.wait_for_held_receipt().await;
+                former.abort();
+            }
+            "journaled" => agent.restore_receipt(
+                orbit_proto::Receipt {
+                    order,
+                    result: orbit_proto::ActionResult::success(op.id, answer.clone()),
+                },
+                export,
+            ),
+            _ => step("forward.export", &answer).await,
+        }
+        operations::resume(&s, |s, op| super::transfer::resume(s, op).map(Into::into))
+            .await
+            .unwrap();
+        if begun == "outstanding" {
+            agent.wait_for_held_receipt().await;
+            s.bus.release_held();
+        }
+        let done = finished(&s, &op.id.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{begun}: {done}");
+
+        let sent: Vec<_> = agent.runs().split_off(runs);
+        let kinds: Vec<_> = sent.iter().map(|r| r.kind.as_str()).collect();
+        let mut expected = vec![
+            action::DATABASE_SERVER_TRANSFER_IMPORT,
+            action::DATABASE_SERVER_TRANSFER_RETIRE,
+        ];
+        if begun == "outstanding" {
+            // The former Hub's order, the only one.
+            expected.insert(0, export);
+            assert!(sent[0].params["bucket"].is_string());
+        }
+        assert_eq!(kinds, expected, "{begun}");
+        let import = &sent[sent.len() - 2].params;
+        assert!(import.get("ticket").is_none() && import.get("carrier").is_none());
+        let p = &s.subject_prefix;
+        let (source, dest) = (
+            format!("{p}-out-{}", ends[0]),
+            format!("{p}-in-{}", ends[1]),
+        );
+        let name = &plan.transfer;
+        assert_eq!(
+            agent.object_moves()[moves..],
+            [
+                format!("{source} -> {dest} (kept): {name}"),
+                format!("{source} -> deleted: {name}"),
+                format!("{dest} -> deleted: {name}"),
+            ],
+            "{begun}"
+        );
+    }
+}
+
+/// A restarted Hub refuses a transfer whose destination could not read from the source before the server stops: no export
+/// step is recorded, so no release sent one.
+#[laravel::test(app = moving_app)]
+async fn a_resumed_transfer_without_a_path_stops_no_server(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    crate::bulk::test_ready(&s, &["db", "db2"]).await;
+    db::sql("UPDATE nodes SET host = '203.0.113.7', wireguard_ip = NULL, lan_ip = NULL WHERE name = 'db'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let plan = super::transfer::Plan {
+        server_id: server().await.id,
+        slug: "pg".into(),
+        driver: "pgsql".into(),
+        source: "db".into(),
+        destination: "db2".into(),
+        address: "10.0.0.6".into(),
+        transfer: "pathless-0".into(),
+        previous: "active".into(),
+        instance_ids: Vec::new(),
+    };
+    let op = operations::record("db", super::kind::SERVER_TRANSFER, plan.input())
+        .await
+        .unwrap();
+    operations::resume(&s, |s, op| super::transfer::resume(s, op).map(Into::into))
+        .await
+        .unwrap();
+    let done = finished(&s, &op.id.to_string()).await;
+    assert_eq!(done["error_code"], crate::bulk::NO_PATH, "{done}");
+    assert!(moves(&s).is_empty(), "{:?}", moves(&s));
+    assert_eq!(server().await.status, "active");
 }

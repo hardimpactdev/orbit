@@ -230,7 +230,8 @@
               "api/project-schedule/disable",
               "api/project-schedule/run",
               "api/project-schedule/runs",
-              "api/project-schedule/destroy"
+              "api/project-schedule/destroy",
+              "api/schedule-run/complete"
             ]
           },
           {

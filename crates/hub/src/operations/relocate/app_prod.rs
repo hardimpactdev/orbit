@@ -29,7 +29,7 @@ use crate::{
     db::{self, instances as idb},
     operations::{
         self, JobError, JobResult, current_operation, db_err, in_step_scope, load_step,
-        record_step, transfer,
+        record_step, run_part, transfer,
     },
 };
 
@@ -174,7 +174,9 @@ async fn move_instance(m: &Movement, id: i64) -> Result<(), JobError> {
         return Ok(());
     }
     let out = in_step_scope(&format!("i{id}"), async {
-        let plan = match load_step(PLAN).await? {
+        let recorded = load_step(PLAN).await?;
+        let planned = recorded.is_some();
+        let plan = match recorded {
             Some(input) => transfer::Plan::from_input(&input)
                 .ok_or_else(|| format!("invalid recorded transfer plan of Instance {id}"))?,
             None => {
@@ -215,7 +217,8 @@ async fn move_instance(m: &Movement, id: i64) -> Result<(), JobError> {
                 plan
             }
         };
-        transfer::transfer(m.state.clone(), plan).await
+        // A resumed relocation starts the transfers it plans only now for the first time.
+        run_part(planned, transfer::transfer(m.state.clone(), plan)).await
     })
     .await?;
     record_step(&done, &out).await?;

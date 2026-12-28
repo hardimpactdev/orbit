@@ -1,7 +1,6 @@
 //! `POST /seed-archives`: takes a seed archive, an Incus export of a container that becomes a Project's default
-//! (`seed_archive` on `POST /instances`), and keeps it in the Hub's own `<prefix>-seed-archives` bucket, which no
-//! node may read. The create copies it into its node's own bucket ([`crate::objects`]), where that node's agent reads
-//! it. The body is the archive itself; the answer is its name, SHA-256 and size. The archive leaves the store once a
+//! (`seed_archive` on `POST /instances`), and keeps it in the Hub's artifact store, where no node may read it. The create
+//! names the node, and hands the archive to that one alone ([`crate::objects::hand_over_seed`]). The body is the archive itself; the answer is its name, SHA-256 and size. The archive leaves the store once a
 //! create imported it, or after a day.
 
 use std::sync::{Arc, Mutex};
@@ -99,11 +98,16 @@ async fn upload(state: Inject<AppState>, body: Body) -> ApiResult<Response> {
     }
     let mut reader = (&prefix[..size]).chain(reader);
     let name = format!("seed-{}", uuid::Uuid::new_v4().simple());
-    if let Err(error) = crate::objects::put_seed_archive(&state, &name, &mut reader).await {
+    let place = crate::objects::Place::SeedArchives;
+    let kind = crate::bulk::Kind::SeedArchive;
+    let stored = state
+        .artifacts
+        .put(place, &name, kind, &mut reader, SEED_ARCHIVE_LIMIT);
+    if let Err(error) = stored.await {
         if tally.lock().expect("the tally lock is not poisoned").bytes > SEED_ARCHIVE_LIMIT {
             return Err(too_large());
         }
-        return Err(unavailable(&error));
+        return Err(unavailable(&error.to_string()));
     }
     let (sha256, bytes) = {
         let t = tally.lock().expect("the tally lock is not poisoned");

@@ -32,7 +32,7 @@
       "    G->>D: Record enabled: true<br/>project_schedules",
       "    %%> What it does:",
       "    %%> - commits before any timer changes, so new Instances and releases receive the Schedule again whatever becomes of the timers",
-      "    %%> - for an `operation` or a `task` that was disabled, sets `next_run_at` to its next calendar time. It has no Schedules, so `timers` is empty",
+      "    %%> - for an `operation`, a `task` or a `workflow` that was disabled, sets `next_run_at` to its next calendar time. It has no Schedules, so `timers` is empty",
       "    G->>D: Load active Schedules recorded from it<br/>schedules",
       "    loop each Schedule, side by side",
       "      Note over G: Admit as schedule:enable<br/>or skip with its refusal code",
