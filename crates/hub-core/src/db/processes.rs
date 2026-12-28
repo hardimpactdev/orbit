@@ -46,7 +46,18 @@ pub struct NewProcess {
     pub desired_state: String,
 }
 
+/// A stored spec as every caller reads it. A docker `command` stored as null, from when a create kept the members it was
+/// sent as null, means the image's own `CMD`, which a spec says by having no `command`. The next write stores it so.
+fn read_spec(runtime: &str, mut spec: Map<String, Value>) -> Map<String, Value> {
+    if runtime == "docker" && spec.get("command").is_some_and(Value::is_null) {
+        spec.remove("command");
+    }
+    spec
+}
+
 fn row(r: &Row) -> Result<Process> {
+    let runtime: String = r.try_get(5)?;
+    let spec = read_spec(&runtime, secret_map(r, 6)?);
     Ok(Process {
         id: r.try_get(0)?,
         node: r.try_get(1)?,
@@ -54,8 +65,8 @@ fn row(r: &Row) -> Result<Process> {
         project_process_id: r.try_get(3)?,
         project_copy: r.try_get::<i64>(12)? != 0,
         name: r.try_get(4)?,
-        runtime: r.try_get(5)?,
-        spec: secret_map(r, 6)?,
+        runtime,
+        spec,
         desired_state: r.try_get(7)?,
         status: r.try_get(8)?,
         runtime_status: r.try_get(9)?,

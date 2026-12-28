@@ -2135,3 +2135,71 @@ async fn an_extension_managed_container_refuses_a_command(app: Application) {
     }
     assert_eq!((stored_spec(id).await, operation_count().await), before);
 }
+
+/// The Process's spec as the database holds it, decrypted but not read as a [`db::processes::Process`].
+async fn persisted_spec(id: i64) -> Value {
+    let row = db::sql("SELECT spec FROM processes WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+    Value::Object(db::secret_map(&row, 0).unwrap())
+}
+
+/// A stored docker spec can hold `command: null`, from when a create kept the members it was sent as null. It means the
+/// same as no command everywhere, for an agent that runs no command too.
+#[laravel::test(app = with_online_agent)]
+async fn a_stored_null_docker_command_is_no_command(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    runs_commands(&s, "n1", false);
+    let agent = s.bus.agent().unwrap();
+    let make = async |name: &str| {
+        let spec = json!({"image": service_image("a"), "egress": [], "command": null});
+        let id = recorded_named(name, "docker", spec).await;
+        db::processes::set_state(id, "active", None, Some("running"), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(persisted_spec(id).await.get("command"), Some(&json!(null)));
+        id
+    };
+    let (kept, cleared) = (make("kept").await, make("cleared").await);
+
+    let (_, shown) = call(&s, Method::GET, &format!("{P}/{kept}"), None).await;
+    let (_, listed) = call(&s, Method::GET, P, None).await;
+    for process in [&shown["data"], &listed["data"][0], &listed["data"][1]] {
+        let config = process["runtime_config"].as_object().unwrap();
+        assert!(!config.contains_key("command"), "{process}");
+    }
+
+    // Metadata alone, or clearing what is already clear, contacts no node, and the null is gone from the record.
+    for (id, patch) in [
+        (kept, json!({"restart_on_deploy": false})),
+        (cleared, json!({"command": null})),
+    ] {
+        updates(&s, id, patch.clone()).await;
+        assert!(agent.runs().is_empty(), "{patch}: {:?}", agent.runs());
+        let spec = persisted_spec(id).await;
+        assert!(spec.get("command").is_none(), "{patch}: {spec}");
+    }
+
+    // A new image reaches a node whose agent runs no command, and carries none.
+    let upgraded = make("upgraded").await;
+    updates(&s, upgraded, json!({"image": service_image("b")})).await;
+    let runs = agent.runs();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].kind, orbit_proto::action::PROCESS_UPDATE);
+    assert_eq!(runs[0].params["image"], service_image("b"));
+    assert!(runs[0].params.get("command").is_none());
+    assert!(persisted_spec(upgraded).await.get("command").is_none());
+
+    // Only null means no command.
+    let refused = make("refused").await;
+    for bad in [json!([]), json!([""]), json!("serve"), json!([null])] {
+        let patch = Some(json!({"command": bad}));
+        let expected = (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed");
+        refuses(&s, refused, Method::PATCH, "", patch, expected).await;
+    }
+}
