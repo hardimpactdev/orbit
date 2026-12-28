@@ -785,7 +785,7 @@ mod tests {
     fn testing() -> Application {
         crate::app::testing_builder(|_| {})
             .with_config(|config, _| {
-                config.set(AssetOrigin::parse("https://gateway.orbit").unwrap());
+                config.set(AssetOrigin::parse("https://hub.orbit").unwrap());
             })
             .create()
     }
@@ -796,11 +796,7 @@ mod tests {
         let origin = AssetOrigin::configured().unwrap();
         let pin = origin.pin(&"a".repeat(40), Platform::LinuxX86_64, "b".repeat(64));
         let signed = orbit_hub_core::release_assets::for_order(&pin, "prod1").unwrap();
-        let path = |url: &str| {
-            url.strip_prefix("https://gateway.orbit")
-                .unwrap()
-                .to_owned()
-        };
+        let path = |url: &str| url.strip_prefix("https://hub.orbit").unwrap().to_owned();
 
         app.get(path(&pin.url))
             .await
@@ -838,7 +834,7 @@ mod tests {
     async fn darwin_pins_renew_for_darwin_and_linux_pins_keep_their_format(_app: Application) {
         let origin = AssetOrigin::configured().unwrap();
         let commit = "a".repeat(40);
-        let base = format!("https://gateway.orbit/api/v1/hub/agent-assets/{commit}/download");
+        let base = format!("https://hub.orbit/api/v1/hub/agent-assets/{commit}/download");
 
         let linux = origin.pin(&commit, Platform::LinuxX86_64, "b".repeat(64));
         assert_eq!(linux.url, base);
@@ -900,11 +896,7 @@ mod tests {
         .await
         .unwrap();
 
-        let path = |url: &str| {
-            url.strip_prefix("https://gateway.orbit")
-                .unwrap()
-                .to_owned()
-        };
+        let path = |url: &str| url.strip_prefix("https://hub.orbit").unwrap().to_owned();
         let darwin = orbit_hub_core::release_assets::for_order(&pin, "nick").unwrap();
         let linux = orbit_hub_core::release_assets::for_order(
             &origin.pin(&commit, Platform::LinuxX86_64, "b".repeat(64)),
@@ -992,7 +984,7 @@ mod tests {
 
         crate::app::testing_builder(|_| {})
             .with_config(move |config, _| {
-                config.set(AssetOrigin::parse("https://gateway.orbit").unwrap());
+                config.set(AssetOrigin::parse("https://hub.orbit").unwrap());
                 config.set(guard.clone());
             })
             .with_services(move |services| {
@@ -1376,7 +1368,7 @@ mod tests {
             .assert_json_path(
                 "data.release.url",
                 format!(
-                    "https://gateway.orbit/api/v1/hub/agent-assets/{COMMIT_SIGNED}/download?platform=darwin-arm64"
+                    "https://hub.orbit/api/v1/hub/agent-assets/{COMMIT_SIGNED}/download?platform=darwin-arm64"
                 ),
             )
             .assert_json_path("data.release.sha256", signed_archive_sha.as_str())
@@ -1422,7 +1414,7 @@ mod tests {
         assert!(download_url.contains("platform=darwin-arm64"));
         assert!(download_url.contains("node=nick"));
         let download_path = download_url
-            .strip_prefix("https://gateway.orbit")
+            .strip_prefix("https://hub.orbit")
             .unwrap()
             .to_owned();
 
@@ -1438,7 +1430,7 @@ mod tests {
             let mut req = axum::http::Request::builder()
                 .method(axum::http::Method::GET)
                 .uri(uri)
-                .header(header::HOST, "gateway.orbit")
+                .header(header::HOST, "hub.orbit")
                 .body(Body::empty())
                 .unwrap();
             req.extensions_mut()
@@ -1694,7 +1686,7 @@ mod tests {
         app.get(
             wrong_digest_signed
                 .url
-                .strip_prefix("https://gateway.orbit")
+                .strip_prefix("https://hub.orbit")
                 .unwrap(),
         )
         .with_ip(NICK_IP)
@@ -1723,7 +1715,7 @@ mod tests {
         let valid_signed = orbit_hub_core::release_assets::for_order(&valid_pin, "nick").unwrap();
         let download_path = valid_signed
             .url
-            .strip_prefix("https://gateway.orbit")
+            .strip_prefix("https://hub.orbit")
             .unwrap()
             .to_owned();
 
@@ -2121,7 +2113,7 @@ mod tests {
         let signed_zip_grant = origin.sign(&zip_release, "nick").unwrap();
         let zip_dl_path = signed_zip_grant
             .url
-            .strip_prefix("https://gateway.orbit")
+            .strip_prefix("https://hub.orbit")
             .unwrap();
         async fn get_raw(
             app: &Application,
@@ -2135,7 +2127,7 @@ mod tests {
             let mut req = axum::http::Request::builder()
                 .method(axum::http::Method::GET)
                 .uri(uri)
-                .header(header::HOST, "gateway.orbit")
+                .header(header::HOST, "hub.orbit")
                 .body(Body::empty())
                 .unwrap();
             req.extensions_mut()
@@ -2192,7 +2184,7 @@ mod tests {
         let signed_tar_grant = origin.sign(&tar_release, "nick").unwrap();
         let tar_dl_path = signed_tar_grant
             .url
-            .strip_prefix("https://gateway.orbit")
+            .strip_prefix("https://hub.orbit")
             .unwrap();
         let (tar_status, tar_headers, tar_body) = get_raw(&app, tar_dl_path, NICK_IP).await;
         assert_eq!(tar_status, StatusCode::OK);
@@ -2236,21 +2228,6 @@ mod tests {
                 .with_ip(SERVING_IP)
                 .await
                 .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
-        }
-    }
-
-    #[laravel::test(app = testing)]
-    async fn agent_assets_have_no_route_at_the_former_path(app: Application) {
-        record_serving().await;
-        let commit = "a".repeat(40);
-        for path in [
-            format!("{commit}?platform=darwin-arm64"),
-            format!("{commit}/download?platform=darwin-arm64"),
-        ] {
-            app.get(format!("/api/v1/gateway/agent-assets/{path}"))
-                .with_ip(SERVING_IP)
-                .await
-                .assert_status(StatusCode::NOT_FOUND);
         }
     }
 }

@@ -42,7 +42,7 @@ const DARWIN_NEXT_TARBALL_DIGEST: &str =
     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const DARWIN_NEXT_BINARY_DIGEST: &str =
     "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-const TEST_ASSET_ORIGIN: &str = "https://gateway.orbit";
+const TEST_ASSET_ORIGIN: &str = "https://hub.orbit";
 
 fn test_origin() -> orbit_hub_core::release_assets::AssetOrigin {
     orbit_hub_core::release_assets::AssetOrigin::parse(TEST_ASSET_ORIGIN)
@@ -506,12 +506,12 @@ async fn serving_host_always_ranks_last_for_every_role_combination(app: Applicat
     for roles in [
         &[][..],
         &["app-dev"][..],
-        &["gateway"][..],
-        &["gateway", "nats"][..],
+        &["hub"][..],
+        &["hub", "nats"][..],
         &["database", "vpn", "dns", "websocket"][..],
         &["app-prod"][..],
         &["ingress"][..],
-        &["gateway", "ingress"][..],
+        &["hub", "ingress"][..],
     ] {
         db::sql("DELETE FROM node_roles WHERE node = ?1")
             .unwrap()
@@ -557,7 +557,7 @@ async fn fleet_rollout_converges_serving_host_last_after_other_nodes_succeed(app
         .statement()
         .await
         .unwrap();
-    node(&app_state, serving, &["gateway"], true).await;
+    node(&app_state, serving, &["hub"], true).await;
     node(&app_state, "dev", &["app-dev"], true).await;
     node(&app_state, "prod", &["app-prod"], true).await;
 

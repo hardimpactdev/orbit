@@ -9,7 +9,7 @@
       "  %% kind: annotation.resolve_target",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=target tone=amber",
       "  participant C as Capture surface<br/>Chrome · Conn's browser · native app · Conn panel",
       "  participant G as Hub<br/>orbit-hub",

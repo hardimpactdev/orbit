@@ -120,7 +120,7 @@ fn with_agent(answer: Answer, test: impl AsyncFnOnce(TestState, Arc<Agent>)) {
     let dir = tempfile::tempdir().unwrap();
     let agent = Agent::new(answer);
     let app = crate::app::testing_on(
-        &dir.path().join("gateway.db"),
+        &dir.path().join("hub.db"),
         &Encrypter::generate_key(Cipher::Aes256Cbc),
         Arc::clone(&agent),
     );
@@ -876,7 +876,7 @@ fn removal_revokes_reachable_sessions_when_another_instance_is_asleep() {
 #[test]
 fn startup_revokes_the_session_of_an_interrupted_hold_without_a_new_request() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
     agent.hold_kind(action::CONN_SESSION_ISSUE);
@@ -1160,7 +1160,7 @@ fn with_hosts(answer: Answer, test: impl AsyncFnOnce(TestState, Arc<Agent>, Host
         }
     });
     let app = crate::app::testing_on(
-        &dir.path().join("gateway.db"),
+        &dir.path().join("hub.db"),
         &Encrypter::generate_key(Cipher::Aes256Cbc),
         Arc::clone(&agent),
     );

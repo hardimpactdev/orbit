@@ -231,7 +231,7 @@
     {"caller": "orbit-agent nested fleet (inner Hub)", "file": "crates/agent/src/executor/instance/fleet.rs", "method": "GET", "path": "/api/v1/gateway/status", "status": "retirement-candidate", "sites": 1}
   ],
   "conn_client": {
-    "about": "Every request Conn (Conn Desktop, iPhone and the shared conn-orbit core) makes or made that Hub does not serve, with its decision. `replaced` names the served operations that now do the work and the call site that uses them. `removal` names an owner and the impact, is not adopted, and Nick decides it. `excluded` is owned by another slice. `conn_server` ids belong to Conn Server (Station), which has its own retirements. `callers.py check` fails on a Conn gap call or an unsupported release 2214 id with no entry here.",
+    "about": "Every request Conn (Conn Desktop, iPhone and the shared conn-orbit core) makes or made that Hub does not serve, with its decision. `replaced` names the served operations that now do the work and the call site that uses them. `removal` names an owner and the impact, is not adopted, and Nick decides it. `excluded` is owned by another slice. `conn_server` ids belong to Conn Server, which has its own retirements. `callers.py check` fails on a Conn gap call or an unsupported release 2214 id with no entry here.",
     "clients": ["conn-orbit", "Desktop web toolbar", "Desktop nodes relay (Orbit dev panel)", "nodes-relay panel", "Desktop settings", "api.send panel capability", "api panel (bundled)", "linked-items panel (bundled)", "mcp panel (bundled)", "pull-request panel (bundled)"],
     "conn_server_clients": ["conn-server orbit_link", "conn-server thread_filings"],
     "excluded": [

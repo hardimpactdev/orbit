@@ -1855,7 +1855,7 @@ mod tests {
             vec![
                 prepared(&[], true),
                 prepared(&["nats"], true),
-                prepared(&["gateway"], true),
+                prepared(&["hub"], true),
             ],
             Some("n2"),
             None,
@@ -1878,7 +1878,7 @@ mod tests {
                 prepared(&[], true),
                 prepared(&[], true),
                 prepared(&["nats"], true),
-                prepared(&["gateway"], true),
+                prepared(&["hub"], true),
             ],
             Some("n3"),
             None,
@@ -1906,7 +1906,7 @@ mod tests {
     async fn serving_host_converges_alone_last_after_every_other_node() {
         let (results, events) = sequence_with_serving(
             vec![
-                prepared(&["gateway"], true),
+                prepared(&["hub"], true),
                 prepared(&["app-dev"], true),
                 prepared(&["app-prod"], true),
                 prepared(&["database"], false),
@@ -1952,7 +1952,7 @@ mod tests {
             vec![
                 prepared(&["app-dev"], true),
                 prepared(&["app-prod"], true),
-                prepared(&["gateway"], true),
+                prepared(&["hub"], true),
             ],
             Some("n2"),
             None,
@@ -1966,10 +1966,7 @@ mod tests {
 
         // Non-agent node fails role work: serving host is still held.
         let (results, events) = sequence_with_serving(
-            vec![
-                prepared(&["database"], false),
-                prepared(&["gateway"], false),
-            ],
+            vec![prepared(&["database"], false), prepared(&["hub"], false)],
             Some("n1"),
             None,
             Some(0),
@@ -1982,7 +1979,7 @@ mod tests {
 
         // Prior preparation failure on another node holds the serving host too.
         let (results, events) = sequence_with_serving(
-            vec![prepared(&[], false), prepared(&["gateway"], true)],
+            vec![prepared(&[], false), prepared(&["hub"], true)],
             Some("n1"),
             Some((
                 0,
@@ -1999,7 +1996,7 @@ mod tests {
 
         // Alone in the batch, the serving host runs normally.
         let (results, events) =
-            sequence_with_serving(vec![prepared(&["gateway"], true)], Some("n0"), None, None).await;
+            sequence_with_serving(vec![prepared(&["hub"], true)], Some("n0"), None, None).await;
         assert!(results[&0].is_ok());
         assert_eq!(events, ["start n0", "end n0"]);
     }

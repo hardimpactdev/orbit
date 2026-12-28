@@ -616,7 +616,7 @@ mod tests {
         let ctx = crate::executor::tests::ctx();
         let zone: orbit_agent_vpn::dns::Published = serde_json::from_value(json!({
             "listen": "127.0.0.1",
-            "zone": {"records": {"gateway.orbit": "10.6.0.2"}}
+            "zone": {"records": {"hub.orbit": "10.6.0.2"}}
         }))
         .unwrap();
         let file = orbit_agent_vpn::dns::ZoneFile::new(&ctx.roles.state);

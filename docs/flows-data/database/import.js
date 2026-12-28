@@ -9,7 +9,7 @@
       "  %% kind: database.import",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane O icon=database pill=stores tone=green",
       "  %% lane A icon=server pill=executes tone=amber",
       "  %% lane PG icon=database pill=target tone=purple",

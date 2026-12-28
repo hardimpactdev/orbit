@@ -21,7 +21,7 @@ async fn shown(app: &laravel::Application) -> Value {
 #[test]
 fn an_offline_nodes_since_survives_a_hub_restart_and_clears_when_it_returns() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     // Each Hub starts with no presence in memory, so only the database carries `since` over.
     let hub = || {

@@ -57,7 +57,7 @@ fn private_dns(f: &Fixture) -> (ZoneFile, std::path::PathBuf) {
     dns.apply(
         serde_json::from_value(json!({
             "listen": "10.6.0.1",
-            "zone": {"records": {"gateway.orbit": "10.6.0.2"}, "suffixes": {}, "requesters": {}, "overrides": {}},
+            "zone": {"records": {"hub.orbit": "10.6.0.2"}, "suffixes": {}, "requesters": {}, "overrides": {}},
         }))
         .unwrap(),
     )

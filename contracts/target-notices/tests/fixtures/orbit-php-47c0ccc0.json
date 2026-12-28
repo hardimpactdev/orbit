@@ -2,14 +2,14 @@
   "source": "hardimpactdev/orbit-php@47c0ccc0be4969cc8be485233dc0933660fa0cec",
   "published": [
     {
-      "from": "apps/gateway/tests/Feature/Domain/Engine/EngineBusTest.php: publishes the committed revocation envelope",
+      "from": "Hub application, tests/Feature/Domain/Engine/EngineBusTest.php: publishes the committed revocation envelope",
       "environment_id": "lab",
       "generation": 2,
       "subject": "orbit.conn.target.a51146d38077ff992eba84cf1d5e9b249073503eb74868699016153b031a38f7.2.revoked",
       "payload": "{\"environment_id\":\"lab\",\"generation\":2,\"revision\":7,\"edge_ids\":[11,12]}"
     },
     {
-      "from": "apps/gateway/tests/Feature/Extensions/Conn/ConnManagedRevocationTest.php: sends the same revocation to Reverb even when JetStream fails",
+      "from": "Hub application, tests/Feature/Extensions/Conn/ConnManagedRevocationTest.php: sends the same revocation to Reverb even when JetStream fails",
       "environment_id": "6f1c2e9a-3b4d-4c5e-8f60-718293a4b5c6",
       "generation": 1,
       "subject": "orbit.conn.target.b08d4262ec3f3e6939132aca9358a00b3ba385d0a4f208ecac71afe05f955c02.1.revoked",
@@ -37,7 +37,7 @@
     }
   ],
   "grant": {
-    "from": "apps/gateway/tests/Feature/Extensions/Conn/ConnManagedRevocationTest.php: binds realtime bus access to the serving peer, credential and generation; apps/gateway/app/Domain/Engine/NodeBusAccess.php",
+    "from": "Hub application, tests/Feature/Extensions/Conn/ConnManagedRevocationTest.php: binds realtime bus access to the serving peer, credential and generation; app/Domain/Engine/NodeBusAccess.php",
     "environment_id": "6f1c2e9a-3b4d-4c5e-8f60-718293a4b5c6",
     "generation": 1,
     "user": "conn-target:6f1c2e9a-3b4d-4c5e-8f60-718293a4b5c6:1",

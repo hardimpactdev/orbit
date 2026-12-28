@@ -209,7 +209,7 @@ pub fn host_policy_for(
     let mut transport = BTreeSet::new();
     for installed in installed_roles {
         match installed.as_str() {
-            role @ ("hub" | "gateway" | "nats") => {
+            role @ (orbit_proto::HUB_ROLE | orbit_proto::LEGACY_HUB_ROLE | "nats") => {
                 let broker = role == "nats" || !ports.broker_external;
                 for (label, port) in [
                     ("nats", Some(ports.nats)),
@@ -2130,11 +2130,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(&dir);
         fs::create_dir_all(settings.role_marks()).unwrap();
-        fs::write(
-            Path::new(&settings.role_marks()).join("gateway"),
-            "installed",
-        )
-        .unwrap();
+        fs::write(Path::new(&settings.role_marks()).join("hub"), "installed").unwrap();
         fs::create_dir(dir.path().join("firewall")).unwrap();
         let rules_path = dir.path().join("firewall/rules.json");
         let kernel = TestKernel::default();
@@ -2346,11 +2342,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(&dir);
         fs::create_dir_all(settings.role_marks()).unwrap();
-        fs::write(
-            Path::new(&settings.role_marks()).join("gateway"),
-            "installed",
-        )
-        .unwrap();
+        fs::write(Path::new(&settings.role_marks()).join("hub"), "installed").unwrap();
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
         assert!(
@@ -2383,7 +2375,7 @@ pub(crate) mod tests {
         let mark = |role: &str| {
             fs::write(Path::new(&settings.role_marks()).join(role), "installed").unwrap();
         };
-        mark("gateway");
+        mark(orbit_proto::LEGACY_HUB_ROLE);
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
         let labels = |ports: TransportPorts| {
@@ -2410,7 +2402,8 @@ pub(crate) mod tests {
         };
         assert_eq!(labels(cut_over), [("nats".to_owned(), 4252)]);
         // The role under its newer name opens the same ports.
-        fs::remove_file(Path::new(&settings.role_marks()).join("gateway")).unwrap();
+        fs::remove_file(Path::new(&settings.role_marks()).join(orbit_proto::LEGACY_HUB_ROLE))
+            .unwrap();
         mark("hub");
         assert_eq!(labels(test_ports()), all);
         assert_eq!(labels(cut_over), [("nats".to_owned(), 4252)]);
@@ -2424,9 +2417,10 @@ pub(crate) mod tests {
     #[test]
     fn removing_the_hub_role_after_an_interrupted_rename_closes_its_broker_ports() {
         use crate::executor::role;
+        use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
         use serde_json::json;
 
-        for (held, renamed) in [("gateway", "hub"), ("hub", "gateway")] {
+        for (held, renamed) in [(LEGACY_HUB_ROLE, HUB_ROLE), (HUB_ROLE, LEGACY_HUB_ROLE)] {
             let ctx = crate::executor::tests::ctx();
             let kernel = TestKernel::default();
             let ports = || {
@@ -2511,7 +2505,7 @@ Port invalid
         s.https_port = 443;
         let marks = s.role_marks();
         fs::create_dir_all(&marks).unwrap();
-        for r in ["gateway", "app-dev", "database", "vpn", "nats"] {
+        for r in ["hub", "app-dev", "database", "vpn", "nats"] {
             fs::write(format!("{marks}/{r}"), "digest").unwrap();
         }
 
@@ -2708,7 +2702,7 @@ Port invalid
         let mut s = settings(&dir);
         s.firewall_ports = Some(test_ports());
         fs::create_dir_all(s.role_marks()).unwrap();
-        for r in ["gateway", "ingress", "dns"] {
+        for r in ["hub", "ingress", "dns"] {
             fs::write(Path::new(&s.role_marks()).join(r), "installed").unwrap();
         }
         fs::write(
@@ -2769,7 +2763,7 @@ Port invalid
         let text = report.format_text();
         assert!(text.contains("# table: inet orbit_firewall"));
         assert!(text.contains("# mode: enforce (probed (no active external ufw))"));
-        assert!(text.contains("# roles: dns, gateway, ingress"));
+        assert!(text.contains("# roles: dns, hub, ingress"));
         assert!(text.contains("22/tcp (default)"));
         assert!(text.contains("2200/tcp ("));
         assert!(text.contains("2222/tcp ("));
@@ -2856,7 +2850,7 @@ Port invalid
         let agent_state = state.join("orbit/agent");
         fs::create_dir_all(etc.join("orbit")).unwrap();
         fs::create_dir_all(agent_state.join("roles")).unwrap();
-        fs::write(agent_state.join("roles/gateway"), "installed").unwrap();
+        fs::write(agent_state.join("roles/hub"), "installed").unwrap();
         fs::write(
             etc.join("orbit/agent.env"),
             "ORBIT_NATS_URL=nats://10.9.0.1:4222\n",
@@ -2966,7 +2960,7 @@ Port invalid
         let mut s = settings(&dir);
         s.firewall_ports = Some(test_ports());
         fs::create_dir_all(s.role_marks()).unwrap();
-        fs::write(Path::new(&s.role_marks()).join("gateway"), "installed").unwrap();
+        fs::write(Path::new(&s.role_marks()).join("hub"), "installed").unwrap();
 
         let ufw_active = || Ok(PolicyMode::Coexist);
         let ro_host = HostFirewall {

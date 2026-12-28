@@ -59,7 +59,7 @@ OPERATIONS_TXT = ("contract conn-me\nunsupported old-gap # GAP: called\nunsuppor
 def route(op_id, method, path, **extra):
     base = {"name": op_id.replace("-", ":"), "id": op_id, "method": method, "path": path, "tool": True,
             "extension": None, "peer": False, "audit": True, "test_only": False, "tool_input": False,
-            "admission": "peer", "access": "gateway", "idempotency": None}
+            "admission": "peer", "access": "hub", "idempotency": None}
     base.update(extra)
     return base
 
@@ -288,9 +288,9 @@ class Inventory(unittest.TestCase):
         "    return [\n"
         "        call(id='conn-me', path='/api/v1/conn/me', source='conn/x.rs:1', kind='hub-request',\n"
         "             status='supported', fixture='contracts/conn-me.json'),\n"
-        "        call(id='conn-me', path='/api/v1/conn/me', source='conn/gateway.rs:9', kind='allowlist',\n"
+        "        call(id='conn-me', path='/api/v1/conn/me', source='conn/hub.rs:9', kind='allowlist',\n"
         "             status='supported', client='conn-orbit allowlist'),\n"
-        "        call(id='node-list', path='/api/v1/nodes', source='conn/gateway.rs:10', kind='allowlist',\n"
+        "        call(id='node-list', path='/api/v1/nodes', source='conn/hub.rs:10', kind='allowlist',\n"
         "             status='supported', client='conn-orbit allowlist'),\n"
         "        call(id='node-destroy', path='/api/v1/nodes/{node}', source='crates/agent/src/a.rs:3',\n"
         "             kind='relative', status='supported', scope='local', client='agent', method='DELETE'),\n"
@@ -331,7 +331,7 @@ class Inventory(unittest.TestCase):
         health, server = ops["hub-health"]["use"], ops["server-show"]["use"]
         self.assertEqual((health["in_tree"], server["in_tree"]), ("none", "none"))
         self.assertEqual(health["outside_tree"], ["http without a peer: probe"])
-        self.assertEqual(server["outside_tree"], ["http: a WireGuard peer the router admits (access gateway)",
+        self.assertEqual(server["outside_tree"], ["http: a WireGuard peer the router admits (access hub)",
                                                   "mcp: a tool on /mcp",
                                                   "panel: an api.send panel may forward it (inventory panel_bridge)"])
         self.assertIn("no live telemetry", server["runtime"])

@@ -535,7 +535,7 @@ mod tests {
             Box::new(|s| s.name = "Bad".into()),
             Box::new(|s| s.environment_file = Some("../.env".into())),
             Box::new(|s| s.environment_file = Some("/srv/workspace/.env".into())),
-            Box::new(|s| s.environment_file = Some("/etc/orbit/gateway.env".into())),
+            Box::new(|s| s.environment_file = Some("/etc/orbit/hub.env".into())),
             Box::new(|s| s.instance_env = Some("/etc/orbit/instance.env".into())),
             Box::new(|s| {
                 s.placement = Placement::Container {
@@ -570,7 +570,7 @@ mod tests {
         };
         assert!(container("/srv/workspace/apps/web/.env").is_ok());
         for bad in [
-            "/etc/orbit/gateway.env",
+            "/etc/orbit/hub.env",
             "/etc/orbit/agent.env",
             "/etc/orbit/processes/9/abc.env",
             "/srv/workspace",

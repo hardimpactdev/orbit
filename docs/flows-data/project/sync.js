@@ -9,7 +9,7 @@
       "  %% kind: project.sync",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=policy tone=blue",
+      "  %% lane G icon=hub pill=policy tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  participant C as HTTP / MCP<br/>Conn client · MCP tools",
       "  participant G as Hub<br/>orbit-hub",

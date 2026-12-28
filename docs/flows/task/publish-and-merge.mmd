@@ -11,7 +11,7 @@ sequenceDiagram
   %% internal: `task_approval_carries` keeps each compared pair of an approved and a later head: the original review handoff, a digest of the objectives it assessed, task, pull request, exact heads, the bases of all three heads, target branch and tip, whether hosted CI of the new head is still to be verified, and the proof kind or refusal. A review handoff records its objectives digest and the base it compared with. The proof reads only Git objects the Hub fetches from GitHub into a private bare repository. The public contract is unchanged: the revision's `review` stage on `task:show` is `passed` with the origin in `detail`
   autonumber
   %% lane I icon=server pill=instance tone=amber
-  %% lane G icon=gateway pill=reacts tone=blue
+  %% lane G icon=hub pill=reacts tone=blue
   %% lane D icon=database pill=records tone=purple
   %% lane GH icon=cloud pill=external tone=teal
   participant I as Task Instance<br/>Conn Server · agents
@@ -328,7 +328,7 @@ sequenceDiagram
     end
     G-)G: Follow merge_commit_sha into the live release<br/>after the end · the task Instance is not kept for it
     %%> What it does:
-    %%> - each live release that settles is compared with the Project's merged tasks through GitHub's compare of the two commits: a `hub.release` for a Project on the Hub's release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`), never its default Instance; for any other Project a deploy or rollback of its production Instance, or of its default when it has none; a feature or task Instance never counts
+    %%> - each live release that settles is compared with the Project's merged tasks through GitHub's compare of the two commits: a `hub.release` for a Project on the Hub's release repository (`ORBIT_HUB_RELEASE_REPOSITORY`), never its default Instance; for any other Project a deploy or rollback of its production Instance, or of its default when it has none; a feature or task Instance never counts
     %%> - a verified release containing `merge_commit_sha` records `deployed_at`, `deploy_commit`, `deploy_release_id` (`hub_release:<id>` or `deployment:<id>`) and `deploy_outcome` `verified` on `task:show`; a recorded `deployed_at` or `untracked` outcome is never overwritten
     %%> - a Hub release verifies a merge once every Hub-managed runtime it needs is live: a merge that needs an Agent (alone, or beside a Hub or another runtime) waits for a succeeded fleet rollout whose Agent contains it, and one that needs `orbit-dns` waits for a rollout of a Hub that contains it. This also holds for the replay below. A merge that needs only the Hub (with or without another runtime) is verified when the Hub is
     %%> - what a merge needs comes from what the merge itself changed, which its push recorded for each of its commits on the `Linux deploy ready` check run, never from what builds-main still holds. A merge that changed only shipped runtimes the Hub does not deploy (Conn Server, Conn for Mac or iPhone, the Orbit macOS app, Remote Control, the pinned Chromium) is not deployed by a Hub release: once a verified Hub release covers `merge_commit_sha`, it records `deploy_outcome` `untracked` with null `deployed_at`, `deploy_commit` and `deploy_release_id`, and is never blamed on Hub failures or rollbacks. A merge whose record cannot be read waits until it can

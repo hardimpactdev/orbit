@@ -555,15 +555,15 @@ pub(crate) mod tests {
     fn role_add_and_remove_record_the_role() {
         // The Hub role installs nothing, so this runs no host steps.
         let ctx = ctx();
-        let res = dispatch(&ctx, &req_with("role.add", json!({"role": "gateway"})));
+        let res = dispatch(&ctx, &req_with("role.add", json!({"role": "hub"})));
         assert!(res.ok, "{res:?}");
-        assert_eq!(res.output["role"], "gateway");
+        assert_eq!(res.output["role"], "hub");
         assert_eq!(res.output["installed"], true);
         assert_eq!(res.output["steps"], json!([]));
-        let mark = format!("{}/gateway", ctx.roles.role_marks());
+        let mark = format!("{}/hub", ctx.roles.role_marks());
         assert!(std::path::Path::new(&mark).exists());
 
-        let res = dispatch(&ctx, &req_with("role.remove", json!({"role": "gateway"})));
+        let res = dispatch(&ctx, &req_with("role.remove", json!({"role": "hub"})));
         assert!(res.ok, "{res:?}");
         assert_eq!(res.output["removed"], true);
         assert_eq!(res.output["purged"], false);
@@ -576,7 +576,7 @@ pub(crate) mod tests {
         let ctx = ctx();
         let res = dispatch(
             &ctx,
-            &req_with("role.remove", json!({"role": "gateway", "purge": "yes"})),
+            &req_with("role.remove", json!({"role": "hub", "purge": "yes"})),
         );
         assert_eq!(res.error.as_deref(), Some("params.purge must be a boolean"));
     }
@@ -735,7 +735,7 @@ pub(crate) mod tests {
         );
         let zone = json!({
             "listen": "10.6.0.9", "lan": "192.168.6.10",
-            "zone": {"records": {"gateway.orbit": "10.6.0.2"}},
+            "zone": {"records": {"hub.orbit": "10.6.0.2"}},
         });
         let res = dispatch(&ctx, &req_with(action::DNS_CONVERGE, zone.clone()));
         assert_eq!(

@@ -434,7 +434,7 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     // Private DNS answers the serving host; public DNS failed on its own.
     let dns_resolution = json!({
         "private": {
-            "source": "peer_link", "resolver": "10.44.0.2:53", "name": "gateway.orbit",
+            "source": "peer_link", "resolver": "10.44.0.2:53", "name": "hub.orbit",
             "outcome": "resolved", "addresses": [SERVING_IP.to_string()],
             "observed_at": stamp
         },
@@ -1934,9 +1934,7 @@ async fn node_role_relocate_tool_refuses_hub_before_any_operation(app: Applicati
             .unwrap();
         crate::presence::test_heartbeat(name, now).await.unwrap();
     }
-    db::set_role("hub-src", "gateway", "active", now)
-        .await
-        .unwrap();
+    db::set_role("hub-src", "hub", "active", now).await.unwrap();
     let operations = || async {
         db::list_operations(&db::OperationFilter::default(), 100)
             .await
@@ -1971,7 +1969,7 @@ async fn node_role_relocate_tool_refuses_hub_before_any_operation(app: Applicati
         assert_eq!(agent.runs().len(), runs, "force {force}");
     }
     assert_eq!(
-        db::get_role("hub-src", "gateway")
+        db::get_role("hub-src", "hub")
             .await
             .unwrap()
             .unwrap()

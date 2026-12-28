@@ -139,7 +139,7 @@ async fn create_validates_the_body_and_target(app: Application) {
         (json!({"keep_alive": true}), "keep_alive"),
         // systemd reads it as root: a caller never names one.
         (
-            json!({"environment_file": "/etc/orbit/gateway.env"}),
+            json!({"environment_file": "/etc/orbit/hub.env"}),
             "environment_file",
         ),
     ];
@@ -1583,7 +1583,7 @@ async fn an_instance_process_update_keeps_its_environment_file(app: Application)
     let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     for file in [
-        json!("/etc/orbit/gateway.env"),
+        json!("/etc/orbit/hub.env"),
         json!("/etc/orbit/agent.env"),
         json!("/etc/orbit/processes/9/abc.env"),
         json!("/srv/workspace/config/other.env"),
@@ -1624,7 +1624,7 @@ async fn a_node_process_update_refuses_an_environment_file(app: Application) {
         &s,
         Method::PATCH,
         &format!("{P}/{id}"),
-        Some(json!({"environment_file": "/etc/orbit/gateway.env"})),
+        Some(json!({"environment_file": "/etc/orbit/hub.env"})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");

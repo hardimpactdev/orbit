@@ -11,7 +11,7 @@
       "  %% internal: `hub.instance_state` is read from the Hub's records only: the task's Instance binding, core's Instance record and the task's recorded wake request. A read takes no lock, starts no Operation and acquires no Conn session",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  %% lane I icon=workflow pill=core tone=green",
       "  %% lane T icon=server pill=instance tone=amber",

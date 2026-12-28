@@ -9,7 +9,7 @@
       "  %% kind: remote_control.token",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=target tone=amber",
       "  %% lane V icon=server pill=executes tone=green",
       "  participant C as HTTP<br/>API",

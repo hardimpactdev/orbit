@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn domains_are_lowercase_labels() {
-        for ok in ["orbit", "gateway.orbit", "app.example.com", "a-1.test"] {
+        for ok in ["orbit", "hub.orbit", "app.example.com", "a-1.test"] {
             assert!(valid_domain(ok), "{ok}");
         }
         for bad in [

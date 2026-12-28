@@ -223,7 +223,7 @@ async fn register_mini(
     if let Some(sha) = tool_sha {
         let release = tools::Release {
             url: format!(
-                "https://gateway.orbit/api/v1/hub/agent-assets/{sha}/download?platform=darwin-arm64"
+                "https://hub.orbit/api/v1/hub/agent-assets/{sha}/download?platform=darwin-arm64"
             ),
             sha256: "a".repeat(64),
             source: "orbit-agent".into(),
@@ -444,7 +444,7 @@ async fn recovers_missing_upload_from_retained_bytes_without_resigning_and_fails
             async move { Ok(write_staged_upstream(&dir)) }
         },
         || async { Ok(ExistingChromiumRelease::MissingRelease) },
-        |_, _| async { Err(ChromiumPublishError::Unavailable("502 bad gateway".into())) },
+        |_, _| async { Err(ChromiumPublishError::Unavailable("502 Bad Gateway".into())) },
         |_, _| async { panic!("must not verify public download after failed upload") },
     )
     .await
@@ -693,7 +693,7 @@ async fn guards_fresh_mini_readiness_without_spending_key_and_recovers_session_u
         .unwrap();
     let release = tools::Release {
         url: format!(
-            "https://gateway.orbit/api/v1/hub/agent-assets/{PIN_COMMIT}/download?platform=darwin-arm64"
+            "https://hub.orbit/api/v1/hub/agent-assets/{PIN_COMMIT}/download?platform=darwin-arm64"
         ),
         sha256: "b".repeat(64),
         source: "orbit-agent".into(),

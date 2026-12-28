@@ -176,7 +176,7 @@ async fn snapshot(state: &AppState) {
 async fn delivery_resend_after_hub_restart_on_first_connection() {
     use laravel::crypt::{Cipher, Encrypter};
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let (agent, mut calls) = agent();
     let app = testing::file_builder(&path, &key, agent.clone()).create();

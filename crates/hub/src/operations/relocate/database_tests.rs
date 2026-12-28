@@ -599,7 +599,7 @@ fn a_restart_between_two_server_transfers_resumes_with_the_next_server() {
     let dir =
         std::env::temp_dir().join(format!("orbit-relocate-database-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let path = dir.join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = agent(OK);
 

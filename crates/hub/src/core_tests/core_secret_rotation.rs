@@ -34,7 +34,7 @@ fn hub(path: &std::path::Path, key: &str, previous: Option<&str>) -> Application
 #[test]
 fn analytics_credentials_and_runtime_secrets_rotate_while_the_extension_is_disabled() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let old = Encrypter::generate_key(Cipher::Aes256Cbc);
     let new = Encrypter::generate_key(Cipher::Aes256Cbc);
     let values = [
@@ -96,7 +96,7 @@ fn analytics_credentials_and_runtime_secrets_rotate_while_the_extension_is_disab
 #[test]
 fn metrics_credentials_rotate_while_the_extension_is_disabled() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let old = Encrypter::generate_key(Cipher::Aes256Cbc);
     let new = Encrypter::generate_key(Cipher::Aes256Cbc);
     let values = ["fixture-admin", "fixture-password", "fixture-pending"];
@@ -148,7 +148,7 @@ fn metrics_credentials_rotate_while_the_extension_is_disabled() {
 #[test]
 fn vault_credentials_rotate_while_the_extension_is_disabled() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let old = Encrypter::generate_key(Cipher::Aes256Cbc);
     let new = Encrypter::generate_key(Cipher::Aes256Cbc);
     let values = [
@@ -194,7 +194,7 @@ fn vault_credentials_rotate_while_the_extension_is_disabled() {
 #[test]
 fn ai_router_credentials_rotate_while_the_extension_is_disabled() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let old = Encrypter::generate_key(Cipher::Aes256Cbc);
     let new = Encrypter::generate_key(Cipher::Aes256Cbc);
     let first = hub(&path, &old, None);
@@ -255,7 +255,7 @@ fn ai_router_credentials_rotate_while_the_extension_is_disabled() {
 #[test]
 fn documents_credentials_rotate_while_the_extension_is_disabled() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let old = Encrypter::generate_key(Cipher::Aes256Cbc);
     let new = Encrypter::generate_key(Cipher::Aes256Cbc);
     let first = hub(&path, &old, None);
@@ -322,7 +322,7 @@ async fn rotation_ciphertexts() -> Vec<String> {
 #[test]
 fn extension_key_rotation_covers_both_switch_states_and_rolls_back_on_bad_ciphertext() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let old = Encrypter::generate_key(Cipher::Aes256Cbc);
     let new = Encrypter::generate_key(Cipher::Aes256Cbc);
     let unknown = Encrypter::generate_key(Cipher::Aes256Cbc);

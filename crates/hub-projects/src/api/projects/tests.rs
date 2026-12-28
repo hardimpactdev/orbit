@@ -976,7 +976,7 @@ async fn nested_fleet_is_set_validated_and_held_by_nested_instances(app: Applica
         json!({"api": "http://10.232.2.11:8080", "nodes": []}),
         json!({"api": "http://10.232.2.11:8080", "nodes": ["a"], "checks": []}),
         json!({"api": "http://example.com:8080", "nodes": ["a"]}),
-        json!(["gateway"]),
+        json!(["hub"]),
     ] {
         let (status, body) = patch(&s, "orbit", json!({"nested_fleet": bad})).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");

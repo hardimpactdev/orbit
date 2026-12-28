@@ -15,6 +15,7 @@ use std::net::IpAddr;
 use std::num::NonZeroU16;
 
 use orbit_proto::firewall::{BULK_PEER_PORT, Report, TransportPorts};
+use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
 
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use serde::Serialize;
@@ -135,7 +136,7 @@ pub struct HubPorts {
     agent_nats: NonZeroU16,
     realtime: Option<NonZeroU16>,
     wireguard: NonZeroU16,
-    /// The broker runs apart from the Hub's host ([`crate::db::broker::BrokerOwner::External`]): `gateway` keeps
+    /// The broker runs apart from the Hub's host ([`crate::db::broker::BrokerOwner::External`]): the Hub's role keeps
     /// only the client `nats` port, and the `nats` node owns the agent and WebSocket ports.
     broker_external: bool,
     /// The TCP port the Hub serves its artifact store on. 0 is none.
@@ -330,15 +331,21 @@ pub fn protected(
         let tcp = |name, port| entry(name, Some(role), port, "tcp");
         if matches!(
             role,
-            "hub" | "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket" | "mail-dev"
+            HUB_ROLE
+                | LEGACY_HUB_ROLE
+                | "ingress"
+                | "app-dev"
+                | "app-prod"
+                | "websocket"
+                | "mail-dev"
         ) {
             out.extend([tcp("http", ports.http), tcp("https", ports.https)]);
         }
         match role {
-            "hub" | "gateway" => {
+            HUB_ROLE | LEGACY_HUB_ROLE => {
                 for (name, port) in [
                     ("nats", Some(hub.nats)),
-                    ("gateway-api", NonZeroU16::new(hub.api)),
+                    ("hub-api", NonZeroU16::new(hub.api)),
                     (
                         "nats-agent",
                         (!hub.broker_external).then_some(hub.agent_nats),
@@ -351,7 +358,7 @@ pub fn protected(
                     }
                 }
             }
-            // The broker owner: transport only, never `gateway-api` or application HTTP/HTTPS.
+            // The broker owner: transport only, never `hub-api` or application HTTP/HTTPS.
             "nats" => {
                 for (name, port) in [
                     ("nats", Some(hub.nats)),
@@ -657,12 +664,12 @@ mod tests {
             names
         };
         assert_eq!(
-            names(&["gateway"]),
+            names(&["hub"]),
             [
                 ("bulk-hub", "4461".to_owned()),
-                ("gateway-api", "8080".to_owned()),
                 ("http", "80".to_owned()),
                 ("https", "443".to_owned()),
+                ("hub-api", "8080".to_owned()),
                 ("nats", "4252".to_owned())
             ]
         );
@@ -675,7 +682,7 @@ mod tests {
                 ("nats-ws", "4254".to_owned())
             ]
         );
-        // An env-only Hub owns its broker: `gateway` keeps the ports.
+        // An env-only Hub owns its broker: `hub` keeps the ports.
         let hub = HubPorts::for_broker(
             "127.0.0.1:8080",
             &crate::state::EffectiveBroker::from_env_values(
@@ -868,7 +875,7 @@ mod tests {
     #[test]
     fn a_deny_never_covers_ssh_wireguard_nats_or_a_role_port() {
         let p = protected(
-            &["gateway".into(), "app-dev".into(), "database".into()],
+            &["hub".into(), "app-dev".into(), "database".into()],
             HubPorts::default(),
             NodePorts::default(),
             &[15432],
@@ -917,8 +924,8 @@ mod tests {
         for port in ["8080", "80", "443"] {
             assert_eq!(guard(&broker, port), None, "{port}");
         }
-        // Co-located with the Hub, each transport port stays protected once and `gateway` keeps it.
-        for roles in [["gateway", "nats"], ["nats", "gateway"]] {
+        // Co-located with the Hub, each transport port stays protected once and `hub` keeps it.
+        for roles in [["hub", "nats"], ["nats", "hub"]] {
             let roles: Vec<String> = roles.iter().map(|&r| r.to_owned()).collect();
             let both = protected(&roles, hub, NodePorts::default(), &[]);
             let mut ports: Vec<_> = both
@@ -928,28 +935,28 @@ mod tests {
                 .collect();
             ports.sort();
             assert_eq!(ports, ["4252", "4253", "4254", "443", "4461", "80", "8080"]);
-            let hub_only = protected(&["gateway".into()], hub, NodePorts::default(), &[]);
+            let hub_only = protected(&["hub".into()], hub, NodePorts::default(), &[]);
             for port in ["80", "443", "4252", "4253", "4254", "8080"] {
                 assert!(guard(&both, port).is_some(), "{port}");
                 assert!(guard(&hub_only, port).is_some(), "{port}");
             }
             assert_eq!(
                 both.iter()
-                    .find(|e| e.name == "gateway-api")
+                    .find(|e| e.name == "hub-api")
                     .unwrap()
                     .role
                     .as_deref(),
                 Some("hub")
             );
         }
-        // The role under its newer name protects the same ports.
+        // The role under its former name protects the same ports.
         let ports_of = |role: &str| {
             protected(&[role.to_owned()], hub, NodePorts::default(), &[])
                 .into_iter()
                 .map(|entry| (entry.name, entry.port, entry.protocol))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ports_of("hub"), ports_of("gateway"));
+        assert_eq!(ports_of(HUB_ROLE), ports_of(LEGACY_HUB_ROLE));
         // The node's SSH port from node:add and live Caddy ports from nodes.settings.
         let settings = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),
@@ -1069,7 +1076,7 @@ mod tests {
     #[test]
     fn hub_protects_caddy_ports_and_nodes_protect_local_wireguard_listen_port() {
         let gw = protected(
-            &["gateway".into()],
+            &["hub".into()],
             HubPorts::default(),
             NodePorts::default(),
             &[],
@@ -1084,7 +1091,7 @@ mod tests {
             assert_eq!(guard(&gw, port).map(|e| e.name), Some(want), "{port}");
         }
 
-        // Custom Caddy ports on `gateway` follow RoleSettings.
+        // Custom Caddy ports on `hub` follow RoleSettings.
         let custom = NodePorts::for_node(
             &json!({}),
             &orbit_proto::RoleSettings {
@@ -1093,12 +1100,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        let custom_gw = protected(&["gateway".into()], HubPorts::default(), custom, &[]);
+        let custom_gw = protected(&["hub".into()], HubPorts::default(), custom, &[]);
         assert_eq!(guard(&custom_gw, "8480").map(|e| e.name), Some("http"));
         assert_eq!(guard(&custom_gw, "8443").map(|e| e.name), Some("https"));
         assert_eq!(guard(&custom_gw, "443"), None);
 
-        // An ordinary node without `gateway` or web roles can still deny 80 and 443,
+        // An ordinary node without `hub` or web roles can still deny 80 and 443,
         // while its local WireGuard ListenPort is protected and deduplicated against the fleet port.
         let local_wg = NodePorts {
             wireguard: NonZeroU16::new(34106),

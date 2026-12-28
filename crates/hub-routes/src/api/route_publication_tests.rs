@@ -27,7 +27,7 @@ fn a_cloning_production_route_stays_off_other_converges() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -100,7 +100,7 @@ enum InterruptedChange {
 
 fn retry_interrupted_change(change: InterruptedChange) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
     let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
@@ -269,7 +269,7 @@ fn rollback_restores_the_dev_env_saved_for_wake() {
         }
         answer(kind, params)
     });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -307,7 +307,7 @@ fn a_domain_change_writes_the_new_app_url() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -370,7 +370,7 @@ fn a_failed_app_url_write_puts_the_route_back() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(failing_env_write);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -423,7 +423,7 @@ fn a_failed_update_restores_the_previous_app_url() {
         let dir = tempfile::tempdir().unwrap();
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
         let agent = Agent::new(failing_env_write);
-        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
             crate::app::migrate().await.unwrap();
             let s = state(&app).await;
@@ -480,7 +480,7 @@ fn a_route_rollback_writes_the_restored_app_url_back() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(failing_render);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -565,7 +565,7 @@ fn a_route_rollback_without_a_previous_app_url_removes_the_line() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(failing_render);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -659,7 +659,7 @@ fn a_production_route_rollback_without_a_previous_app_url_renders_no_line() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(failing_release_env);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -727,7 +727,7 @@ fn parallel_route_creates_run_side_by_side_and_the_node_serves_every_route() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -800,7 +800,7 @@ fn a_busy_route_refuses_only_its_own_operations() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -895,7 +895,7 @@ fn target_set_updates_new_target_domain_and_app_url() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -950,7 +950,7 @@ fn target_set_rolls_back_when_app_url_write_fails() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(failing_env_write);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -1000,7 +1000,7 @@ fn route_create_rolls_back_when_app_url_write_fails() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(failing_env_write);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -1059,7 +1059,7 @@ fn failed_route_create_for_active_instance_can_be_destroyed_and_recreated() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(fail_shop_converge);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -1172,7 +1172,7 @@ fn identical_route_create_restarts_failed_route_and_activates_it() {
 
     FAILING.store(true, Ordering::SeqCst);
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("gateway.db");
+    let db_path = dir.path().join("hub.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(maybe_fail);
 
@@ -1324,7 +1324,7 @@ fn different_route_create_after_failed_create_follows_orbit_rules() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -1445,7 +1445,7 @@ fn a_node_with_only_mail_dev_serves_private_routes_and_no_public_one() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -1501,7 +1501,7 @@ fn edge_cache_lifecycle_enables_purges_rotates_token_and_disables() {
         }
         answer(kind, params)
     });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;

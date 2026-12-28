@@ -10,7 +10,7 @@
       "  autonumber",
       "  %% lane I icon=terminal pill=caller tone=gray",
       "  %% lane H icon=server pill=forwards tone=green",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=records tone=amber",
       "  participant I as Linux Instance<br/>Conn Server",
       "  participant H as Its host<br/>Orbit-services door",

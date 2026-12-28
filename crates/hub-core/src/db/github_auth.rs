@@ -90,8 +90,8 @@ pub struct OAuthStateRecord {
     pub profile_id: i64,
     pub caller_node: String,
     pub pkce_verifier: Encrypted<String>,
-    /// The `redirect_uri` the flow started with; `None` for a flow a Hub from before the column started.
-    pub redirect_uri: Option<String>,
+    /// The `redirect_uri` the flow started with.
+    pub redirect_uri: String,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -406,6 +406,10 @@ pub async fn take_oauth_state(
             return Ok(None);
         };
         let expires_at = time(&row, 3)?;
+        // GitHub finishes a flow only with the callback it started with, so one without a recorded callback is over.
+        let Some(redirect_uri) = row.try_get(4)? else {
+            return Ok(None);
+        };
         if expires_at <= now {
             return Ok(None);
         }
@@ -413,7 +417,7 @@ pub async fn take_oauth_state(
             profile_id: row.try_get(0)?,
             caller_node: row.try_get(1)?,
             pkce_verifier: row.try_get(2)?,
-            redirect_uri: row.try_get(4)?,
+            redirect_uri,
             expires_at,
         }))
     })

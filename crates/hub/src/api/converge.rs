@@ -691,7 +691,7 @@ mod tests {
     async fn node_show_reports_stale_hub_transport_ports(app: Application) {
         let state = state(&app).await;
         // The broker owner is compared the same way as the Hub node.
-        for (name, role) in [("n1", "gateway"), ("n2", "nats")] {
+        for (name, role) in [("n1", "hub"), ("n2", "nats")] {
             node(name, &[(role, "active")]).await;
             crate::presence::test_heartbeat(name, Utc::now())
                 .await
@@ -1061,8 +1061,7 @@ mod tests {
         })
         .with_config(|config, _| {
             config.set(
-                orbit_hub_core::release_assets::AssetOrigin::parse("https://gateway.orbit")
-                    .unwrap(),
+                orbit_hub_core::release_assets::AssetOrigin::parse("https://hub.orbit").unwrap(),
             );
         })
         .with_services(move |services| {
@@ -1215,7 +1214,7 @@ mod tests {
         let url = new["dns"]["url"].as_str().unwrap();
         assert!(
             url.starts_with(&format!(
-                "https://gateway.orbit/api/v1/hub/agent-assets/{DNS_COMMIT}/download?binary=orbit-dns&node=hub&"
+                "https://hub.orbit/api/v1/hub/agent-assets/{DNS_COMMIT}/download?binary=orbit-dns&node=hub&"
             )),
             "{url}"
         );
@@ -1225,7 +1224,7 @@ mod tests {
     async fn changed_ports_send_node_configuration_without_reapplying_roles(app: Application) {
         use orbit_proto::action;
         let state = state(&app).await;
-        node("n1", &[("gateway", "active")]).await;
+        node("n1", &[("hub", "active")]).await;
         let agent = state.bus.agent().unwrap();
         db::record_seal_key("n1", &agent.seal_key("n1"))
             .await
@@ -1233,7 +1232,7 @@ mod tests {
         crate::presence::test_heartbeat("n1", Utc::now())
             .await
             .unwrap();
-        report(&state, "n1", &[("gateway", true)]).await;
+        report(&state, "n1", &[("hub", true)]).await;
         let mut observed = state.node_states.latest("n1").unwrap();
         observed
             .firewall
@@ -2907,7 +2906,7 @@ mod tests {
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
-    /// (`vpn`, `dns`, `gateway`, `websocket`, `mail-dev`, `nats`) while another node holds it (`db::other_role_holder`), with
+    /// (`vpn`, `dns`, `hub`, `websocket`, `mail-dev`, `nats`) while another node holds it (`db::other_role_holder`), with
     /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
@@ -3049,7 +3048,8 @@ mod tests {
         nats_fixture_is_refused().await;
         node("bystander", &[("app-dev", "active")]).await;
         // The Hub's role is one singleton under both of its names.
-        for (held, singleton) in [("vpn", "vpn"), ("gateway", "hub"), ("hub", "gateway")] {
+        let (hub, former) = (orbit_proto::HUB_ROLE, orbit_proto::LEGACY_HUB_ROLE);
+        for (held, singleton) in [("vpn", "vpn"), (former, hub), (hub, former)] {
             let (a, b) = (format!("{held}-a"), format!("{held}-b"));
             node(&a, &[(held, "failed")]).await;
             node(&b, &[(singleton, "failed")]).await;

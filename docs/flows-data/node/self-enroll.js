@@ -9,7 +9,7 @@
       "  %% kind: node.self-enroll",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  participant C as HTTP caller<br/>the WireGuard peer",
       "  participant GW as Hub<br/>orbit-hub",
       "  C->>GW: node:self-enroll<br/>POST /api/v1/nodes/whoami/enroll",

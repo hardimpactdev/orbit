@@ -1,5 +1,5 @@
 //! The `dns` playbook: moves the fleet's private DNS (`orbit-dns.service` and the zone it serves) from its source to
-//! another managed Linux node, and leaves the VPN hub, `gateway.orbit`, the NATS broker and Reverb where they are.
+//! another managed Linux node, and leaves the VPN hub, `hub.orbit`, the NATS broker and Reverb where they are.
 //!
 //! `dns` is protected from generic mutation ([`orbit_proto::IMMUTABLE_ROLES`]); this relocation is the one way to move
 //! it ([`Playbook::overrides_immutability`]), while `node:role:add` and `node:role:remove` keep refusing it. The role is

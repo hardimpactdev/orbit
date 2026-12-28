@@ -8,7 +8,7 @@
       "  %% command: node:maintenance:receipts",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  participant C as HTTP / MCP<br/>API · MCP tools",
       "  participant G as Hub<br/>orbit-hub",
       "  C->>G: node-maintenance-receipts<br/>GET /api/v1/nodes/{node}/maintenance/receipts",

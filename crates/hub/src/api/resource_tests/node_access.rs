@@ -1322,7 +1322,7 @@ async fn an_activity_names_the_calling_node(app: Application) {
     operator(&app, "nick", "10.44.0.6", "macos").await;
     grant(&app, SERVING_NODE, "nick").await;
     let caller: Option<String> = db::sql(
-        "SELECT caller_node FROM activities WHERE path = '/api/v1/nodes/gateway-host/access/nick' ORDER BY id DESC LIMIT 1",
+        "SELECT caller_node FROM activities WHERE path = '/api/v1/nodes/hub-host/access/nick' ORDER BY id DESC LIMIT 1",
     )
     .unwrap()
     .scalar::<Option<String>>()

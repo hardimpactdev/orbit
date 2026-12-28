@@ -9,7 +9,7 @@
       "  %% internal: `tasks.park_and_wake` names the tasks extension's own reactions that put a waiting task's task instance to sleep and wake it before work resumes; it is not a public API command, HTTP endpoint or MCP tool. It uses core's `instance.sleep` and `instance.wake` Operations (see `instance/sleep` and `instance/wake`) and adds no endpoint",
       "  autonumber",
       "  %% lane C icon=terminal pill=trigger tone=gray",
-      "  %% lane G icon=gateway pill=intent tone=blue",
+      "  %% lane G icon=hub pill=intent tone=blue",
       "  %% lane D icon=database pill=records tone=purple",
       "  %% lane I icon=workflow pill=core tone=green",
       "  %% lane T icon=server pill=instance tone=amber",

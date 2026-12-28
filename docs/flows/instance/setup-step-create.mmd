@@ -5,7 +5,7 @@ sequenceDiagram
   %% deviation: adds inputs field, one step-list limit (900 s a step, 3,600 s a list, no rebalance), returns 200 OK, and uses 422 validation.failed without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=intent tone=blue
+  %% lane G icon=hub pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Hub<br/>orbit-hub

@@ -7,7 +7,7 @@
       "sequenceDiagram",
       "  %% kind: node.role_converge",
       "  autonumber",
-      "  %% lane GW icon=gateway pill=intent tone=blue",
+      "  %% lane GW icon=hub pill=intent tone=blue",
       "  %% lane B icon=workflow pill=bus tone=green",
       "  %% lane N icon=server pill=target tone=amber",
       "  participant GW as Hub<br/>orbit-hub",

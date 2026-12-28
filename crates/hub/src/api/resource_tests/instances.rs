@@ -237,7 +237,7 @@ async fn clone_refuses_reserved_platform_hostnames_and_invalid_domains(app: Appl
     let candidate = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
     for reserved in [
         "gateway.orbit",
-        "Gateway.Orbit",
+        "Hub.Orbit",
         "metrics.orbit",
         "reverb.orbit",
         "analytics.orbit",
@@ -446,7 +446,7 @@ async fn create_refuses_reserved_platform_hostnames_and_invalid_domains(app: App
     project(&s, "shop", "laravel-app").await;
     for reserved in [
         "gateway.orbit",
-        "Gateway.Orbit",
+        "Hub.Orbit",
         "metrics.orbit",
         "reverb.orbit",
         "analytics.orbit",

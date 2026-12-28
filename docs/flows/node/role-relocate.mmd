@@ -151,7 +151,7 @@ sequenceDiagram
         G->>G: Store the destination as the broker, then restart through the Hub unit and resume on it
         Note over G: A Hub that stops before that dials the old broker while it answers, else the destination
         G->>G: Confirm every agent's switch
-        G->>G: Converge gateway firewalls without nats-agent and nats-ws
+        G->>G: Converge the Hub node's firewall without nats-agent and nats-ws
         alt fails after the cutover
           G-->>C: Operation fails with no rollback
           Note over T: A new request names the source with from and continues forward

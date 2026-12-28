@@ -8,7 +8,7 @@
       "  %% kind: macos.polar_release",
       "  autonumber",
       "  %% lane O icon=workflow pill=caller tone=gray",
-      "  %% lane G icon=gateway pill=control tone=blue",
+      "  %% lane G icon=hub pill=control tone=blue",
       "  %% lane H icon=database pill=checks tone=green",
       "  %% lane N icon=server pill=worker tone=amber",
       "  participant O as Hub release automation<br/>Adopted, enabled, unpaused loop",

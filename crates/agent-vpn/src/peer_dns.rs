@@ -28,7 +28,7 @@ pub struct Policy {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Check {
-    /// Must resolve through the WireGuard link, such as `gateway.orbit`.
+    /// Must resolve through the WireGuard link, such as `hub.orbit`.
     pub private: String,
     /// Must resolve, and not through the WireGuard link, such as `example.com`.
     pub public: String,

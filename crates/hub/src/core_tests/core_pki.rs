@@ -83,7 +83,7 @@ fn role_add_and_converge_deliver_the_pki_sealed() {
             _ => json!({}),
         })
     });
-    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = state(&app).await;
