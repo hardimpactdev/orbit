@@ -20,8 +20,16 @@ import Testing
     #expect(!AgentClient.trustsPeer(uid: 502, at: development, currentUID: 501))
 }
 
+/// Runs `work`, which blocks, on a thread of its own. Swift has only a few threads for all its tasks, about one per core: a
+/// few tests that block one each would leave none for the other side of their sockets, until the client gives up.
+private func blocking<Value: Sendable>(_ work: @escaping @Sendable () throws -> Value) async throws -> Value {
+    try await withCheckedThrowingContinuation { done in
+        Thread.detachNewThread { done.resume(with: Result(catching: work)) }
+    }
+}
+
 /// Runs `call` against a development socket that answers its one request with `answer`, and returns that request and what
-/// `call` returned.
+/// `call` returned. A client call that blocks goes through ``blocking(_:)``.
 private func exchange<Value: Sendable>(
     answer: String, call: @escaping @Sendable (AgentClient) async throws -> Value
 ) async throws -> (request: [String: Any], value: Value) {
@@ -48,12 +56,7 @@ private func exchange<Value: Sendable>(
     try #require(Darwin.listen(listener, 1) == 0)
 
     let call = Task.detached { try await call(AgentClient(socketPath: path)) }
-    // The wait blocks: on one of Swift's few concurrency threads it could keep the client from ever starting.
-    let request = try await withCheckedThrowingContinuation { served in
-        DispatchQueue.global().async {
-            served.resume(with: Result { try serveOne(listener: listener, answer: answer) })
-        }
-    }
+    let request = try await blocking { try serveOne(listener: listener, answer: answer) }
     let value = try await call.value
     return (try #require(try JSONSerialization.jsonObject(with: request) as? [String: Any]), value)
 }
@@ -80,8 +83,8 @@ private func serveOne(listener: Int32, answer: String) throws -> Data {
 }
 
 @Test func authenticatedDevelopmentSocketExchangesARequest() async throws {
-    let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"auto_maintain":true}}"#) {
-        try $0.setAutoMaintain(true)
+    let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"auto_maintain":true}}"#) { client in
+        try await blocking { try client.setAutoMaintain(true) }
     }
     #expect(json["method"] as? String == "settings.set_auto_maintain")
 }
@@ -94,8 +97,10 @@ func enrollmentForwardsTheHubKeyOnlyWhenTheHubNamesOne(key: String?) async throw
     let enrolled = try JSONDecoder().decode(SelfEnrollEnvelope.self, from: Data(answered.utf8))
     #expect(enrolled.data.hubPublicKey == key)
 
-    let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"enrolled":true,"node":"mac"}}"#) {
-        try $0.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: "someone")
+    let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"enrolled":true,"node":"mac"}}"#) { client in
+        try await blocking {
+            try client.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: "someone")
+        }
     }
     #expect(json["method"] as? String == "enroll")
     var expected = [
