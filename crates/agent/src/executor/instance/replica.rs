@@ -48,6 +48,12 @@ fn lan_error() -> ActionError {
         "Replication requires a direct private Ethernet route on both Nodes.",
     )
 }
+/// The size a volume or its snapshot names, in bytes. None when it names none.
+fn size_bytes(meta: &Value) -> Option<u64> {
+    meta["config"]["size"]
+        .as_str()
+        .and_then(orbit_incus::parse_size_bytes)
+}
 fn deadline(s: u64) -> Instant {
     Instant::now() + Duration::from_secs(s)
 }
@@ -215,7 +221,7 @@ impl Store {
     }
 
     fn source(&self, p: &Plan) -> Result<Identity, ActionError> {
-        self.identity(
+        let identity = self.identity(
             &super::container_name(p.instance_id),
             p.nested
                 .as_ref()
@@ -223,7 +229,34 @@ impl Store {
                 .as_deref(),
             &p.snapshot,
             true,
-        )
+        )?;
+        if let Some(fleet) = &p.nested {
+            self.seed_fits(p, fleet)?;
+        }
+        Ok(identity)
+    }
+
+    /// Every copy of the seed is made at the plan's size, and Incus would shrink the file system of a larger seed to it.
+    /// Only a ZFS pool sizes the inner volume, and a seed that names no size cannot be shown to be larger.
+    fn seed_fits(&self, p: &Plan, fleet: &nested_fleet::NestedFleet) -> Result<(), ActionError> {
+        if self.driver()? != "zfs" {
+            return Ok(());
+        }
+        let volume = nested_fleet::volume(p.instance_id);
+        let seed = self.read(Part::Inner, &volume, &p.snapshot)?;
+        let wanted = fleet.inner_size();
+        let limit = orbit_incus::parse_size_bytes(wanted).ok_or_else(invalid)?;
+        if size_bytes(&seed).is_some_and(|size| size > limit) {
+            let size = seed["config"]["size"].as_str().unwrap_or_default();
+            return Err(ActionError::coded(
+                "instance.replica_size",
+                format_args!(
+                    "The inner seed {volume}/{} is {size}, larger than the Project's nested_fleet.inner_size of {wanted}. An inner volume never shrinks: raise inner_size to at least the size of {volume}.",
+                    p.snapshot
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn driver(&self) -> Result<String, ActionError> {

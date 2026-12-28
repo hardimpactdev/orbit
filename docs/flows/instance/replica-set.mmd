@@ -37,6 +37,7 @@ sequenceDiagram
       %%> Require 40 GiB plus the inner volume alongside retained generations. For a nested replica use the smaller of the Project memory request and the destination's applied nested_memory_cap_gib, or the request alone when unset. Refuse missing RAM, a limit at or above host RAM or insufficient space (instance.replica_capacity). Refuse address conflicts. A stale settings report blocks admission (instance.nested_fleet_unavailable).
       T-->>G: When requested, report root refresh support and independently report nested volume refresh support
       N->>S: Identify the container snapshot and its attached inner snapshot when nested
+      %%> On a ZFS pool refuse an inner snapshot larger than the Project's nested_fleet.inner_size (instance.replica_size), here and at every later check of the source seed, before staging that seed. The error names both sizes. An inner volume never shrinks, so raise inner_size to at least the size of the default's inner volume. Sizes compare in bytes. A snapshot that names no size passes.
       G->>D: Record generation, source and destination for cleanup before allocating storage
       opt Destination supports root refresh
         G->>D: Claim the pair and record the destination root stage before allocation
@@ -50,6 +51,7 @@ sequenceDiagram
           G->>D: Track both persistent stages before allocation
           G->>S: Request a refresh for this destination and seed
           %%> When the source offers separate staging, track and prepare the inner volume during the container pull. Wait for both results and finish the container before requesting the sealed inner offer. Recheck the prepared volume before opening the relay.
+          %%> A default's inner volume smaller than nested_fleet.inner_size does not match until its next deployment grows it. The source logs both sizes and sends the snapshot instead.
           alt Source supports ZFS refresh and volume geometry matches
             S->>S: Refresh a private stage locally without holding up deployment
             %%> On either Node refuse foreign or attached stages and replace incompatible owned stages. Mark the stage incomplete and remove any snapshot with the requested name before refresh. Resume a compatible incomplete source. Rebuild once if listing or pruning its snapshots or refreshing it fails, or on any local refresh GUID mismatch.
@@ -94,7 +96,7 @@ sequenceDiagram
         G->>D: Retain the current and previous verified generations
       else Offline, failed, incomplete or superseded
         G->>D: Fail only this Operation and keep previous verified data
-        %%> instance.replica_stale, instance.replica_invalid, instance.replica_lan, instance.default_seed_unpaired, node or Incus error. Only the current enabled generation can become ready. Enabling again retries at once.
+        %%> instance.replica_stale, instance.replica_invalid, instance.replica_lan, instance.replica_size, instance.default_seed_unpaired, node or Incus error. Only the current enabled generation can become ready. Enabling again retries at once.
         opt Retry without an operator
           G->>D: Start one new generation for the current seed when no refresh of this destination runs
           %%> At every Hub start for any failure, including operation.interrupted. When the source or destination comes online, finishes a blocking Node Operation or Hub release, or the destination's report shows its settings applied when its previous report did not (a converge receipt does not count), only after node.offline, operation.timed_out, operation.interrupted, instance.nested_fleet_unavailable or a missed deployment; a Node-signal retry that timed out again waits for a start or deployment. The next successful deployment also starts one. Skipped while either Node is offline, the destination is ineligible, the seed is in flight, or a Hub release or Node lifecycle/converge Operation holds either peer. Never for a disabled or ready replica or an older seed, and never on a timer.

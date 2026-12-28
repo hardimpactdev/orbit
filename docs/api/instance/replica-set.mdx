@@ -63,6 +63,8 @@ When both agents support ZFS refresh, the source refreshes a private inner volum
 
 Allow space for one private inner volume on each node per nested replica and a temporary container on the source. A snapshot-only transfer also needs a temporary inner volume on the source. The destination copies the selected snapshot into the new generation. The destination needs space for a 40 GiB root plus the configured inner volume alongside current and previous generations. Local copies can share unchanged blocks on copy-on-write pools.
 
+On a ZFS pool, the inner snapshot must not be larger than the Project's `nested_fleet.inner_size`. If it is, the Operation fails with `instance.replica_size` before the source copies anything, and the error names both sizes. Orbit never shrinks an inner volume. [Update the Project](/api/project/update) with an `inner_size` at least as large as the default's inner volume, then retry. If `inner_size` is larger than the volume, replicas use snapshot transfers until the next default deployment grows it.
+
 A missing or changing source, a partial transfer or a failed verification prevents new copies there. Orbit never redirects a create to a different node.
 
 A failed refresh runs again by itself, for the default's current seed only, and never while another refresh of that destination runs:

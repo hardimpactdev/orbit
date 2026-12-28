@@ -812,6 +812,62 @@ fn refresh_root_checks_the_pair_and_cleanup_removes_only_the_container() {
 }
 
 #[test]
+fn a_seed_larger_than_the_plan_is_refused_before_any_write() {
+    let fake = orbit_incus::fake::Fake::new();
+    let mut p = plan();
+    let (store, _) = source_pair(&fake, &p);
+    let seed = store.path(Part::Inner, "inner-1", &p.snapshot);
+    let pool = |driver: &str| {
+        fake.insert(
+            "/1.0/storage-pools/pool",
+            json!({"name":"pool","driver":driver,"config":{}}),
+        );
+    };
+    let mut case = |driver: &str, size: Option<&str>, inner_size: &str| {
+        pool(driver);
+        let mut snapshot = fake.doc(&seed).unwrap();
+        snapshot["config"] = size.map_or(json!({}), |size| json!({"size":size}));
+        fake.insert(&seed, snapshot);
+        p.nested.as_mut().unwrap().inner_size = Some(inner_size.into());
+        p.clone()
+    };
+    for (driver, size, inner_size) in [
+        ("zfs", Some("60GiB"), "60GiB"),
+        ("zfs", Some("64424509440"), "60GiB"),
+        ("zfs", Some("61440MiB"), "60GiB"),
+        ("zfs", Some("30GiB"), "60GiB"),
+        ("zfs", None, "30GiB"),
+        ("btrfs", Some("60GiB"), "30GiB"),
+    ] {
+        let p = case(driver, size, inner_size);
+        let identity = store.source(&p).unwrap();
+        assert!(
+            store.hold_source(&p, &identity).is_ok(),
+            "{driver} {size:?} {inner_size}"
+        );
+    }
+
+    // One byte over is refused too, at the check of the seed and at each path that would copy it.
+    for (size, inner_size) in [("60GiB", "30GiB"), ("64424509441", "60GiB")] {
+        // The identity of the same seed, as an inspection under a plan that fits it answered.
+        let identity = store.source(&case("zfs", Some(size), "64GiB")).unwrap();
+        let p = case("zfs", Some(size), inner_size);
+        let refresh = Some(InnerTransfer::ZfsRefresh);
+        for error in [
+            store.source(&p).unwrap_err(),
+            store.hold_source(&p, &identity).err().unwrap(),
+            store.stage_root(&p, &identity, None).unwrap_err(),
+            store.stage_root(&p, &identity, refresh).unwrap_err(),
+        ] {
+            assert_eq!(error.code(), "instance.replica_size");
+            assert!(error.message().contains(size), "{error:?}");
+            assert!(error.message().contains(inner_size), "{error:?}");
+        }
+    }
+    assert!(fake.calls().iter().all(|c| c.method == "GET"));
+}
+
+#[test]
 fn snapshot_only_root_stages_the_inner_seed_eagerly() {
     let fake = orbit_incus::fake::Fake::new();
     let p = plan();
