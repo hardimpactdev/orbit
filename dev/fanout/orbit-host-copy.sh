@@ -18,7 +18,7 @@
 #   4. The inner volume: a new Incus volume per base snapshot, a ZFS clone of the holding snapshot, pointed at by inner-pool.
 #   5. (The fence of upstream and the GitHub token timer is in the base already: orbit-base.sh seed pushed it.)
 #   6. Beast's bridge address rebound to the host's in the container (when different) and fanout-inner-proxy.service DNATs
-#      10.232.2.1:3128 to the host's proxy; the inner `base` snapshots retaken; a reboot (never an nftables restart: it flushes
+#      10.232.2.1:3128 to the host's proxy; the inner guests stopped cleanly; a reboot (never an nftables restart: it flushes
 #      Incus's NAT); egress checked; one full node.converge of the inner nodes (fanout-fleet converge).
 #   7. Readiness (a healthy inner Hub), then orbit-base.sh snapshot on the host.
 #
@@ -208,13 +208,13 @@ for g in "$@"; do
     echo "$(echo $files | wc -w) files"'"'"' rebind "$old" "$new" </dev/null | sed "s/^/  $g: /"
 done'
 rebind_inner() {
-  say "rebinding $BEAST_BRIDGE to $INNER_PROXY (the container's own fleet address) in the inner fleet, then retaking its base snapshots"
+  say "rebinding $BEAST_BRIDGE to $INNER_PROXY (the container's own fleet address) in the inner fleet"
   # shellcheck disable=SC2086 # one word per guest
   inc_on "$HOST" exec "$NAME" -- sh -c "$INNER_REBIND" rebind "${BEAST_BRIDGE//./\\.}" "$INNER_PROXY" $INNER_GUESTS || die "the inner rebind in $HOST's $NAME failed"
   on_fanout "hub_proxy_ensure $NAME"
   # No service restarts in place: restarting nftables in the container flushes the ruleset, Incus's NAT for the inner bridge
-  # with it. The inner base is retaken with the guests stopped, then the container reboots and comes up as a clone would.
-  on_fanout "inner_retake_base $NAME"
+  # with it. The guests stop first, then the container reboots and comes up as a clone would.
+  on_fanout "inner_stop_guests $NAME" || die "the inner guests in $HOST's $NAME did not stop; $NAME keeps running"
   # A loaded host can miss the clean shutdown window; the guests are already stopped, so a forced stop loses nothing.
   inc_on "$HOST" stop "$NAME" --timeout 90 || inc_on "$HOST" stop "$NAME" --force || die "$HOST's $NAME did not stop"
   start_destination_base
@@ -223,8 +223,8 @@ rebind_inner() {
     || die "the inner gateway in $HOST's $NAME cannot reach api.github.com through its proxy after the rebind"
   say "the inner gateway reaches https://api.github.com through $INNER_PROXY:3128 (to $bridge_ip:3128)"
   # The rebind edits files, not what the inner nodes' Incus holds (the Instance profile's proxy, the Instance image). One
-  # full node.converge renders those for this host, as orbit-base.sh refresh does on Beast; the snapshot step then retakes
-  # the inner base, so every clone of this copy starts converged.
+  # full node.converge renders those for this host, as orbit-base.sh refresh does on Beast, before the snapshot
+  # step, so every clone of this copy starts converged.
   on_fanout "tooling_push $NAME && fleet_converge $NAME"
 }
 
@@ -407,7 +407,7 @@ for _ in $(seq 1 60); do inc_on "$HOST" exec "$NAME" -- systemctl is-system-runn
 rebind_outer
 inc_on "$HOST" exec "$NAME" -- runuser -u agent -- bash -lc 'git ls-remote https://github.com/hardimpactdev/orbit.git HEAD >/dev/null' || die "$HOST's $NAME has no egress through $bridge_ip:3128"
 
-# 8. Readiness, the inner rebind (with its inner base retake and reboot), then the host's base snapshot.
+# 8. Readiness, the inner rebind (with its reboot), then the host's base snapshot.
 on_fanout "wait_fleet $NAME"
 rebind_inner
 on "$HOST" "FANOUT_HOST=$HOST ~/$REMOTE_DIR/orbit-base.sh $KEEP_ARGS snapshot" | grep -v '^  '

@@ -41,15 +41,15 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
 
 | Script | What it does |
 | --- | --- |
-| `orbit-base.sh seed\|refresh\|snapshot\|status\|prune` | Beast: seed `orbit-base` once (fresh `inner-orbit-base` btrfs volume + fresh Ubuntu 26.04 inner guests); refresh = sizes, `hub.env`, `main`'s head, container-local Rust toolchain, runtime build, health + Fleet Root CA trust, fleet join, full converge, inner `base` snapshots, snapshot |
+| `orbit-base.sh seed\|refresh\|snapshot\|status\|prune` | Beast: seed `orbit-base` once (fresh `inner-orbit-base` btrfs volume + fresh Ubuntu 26.04 inner guests); refresh = sizes, `hub.env`, `main`'s head, container-local Rust toolchain, runtime build, health + Fleet Root CA trust, fleet join, full converge, snapshot |
 | `fanout-fleet.py join\|agents\|converge\|check\|attest` | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined; `agents` puts the Hub's agent on each node and waits for it online; `converge` runs one full `node.converge` of both nodes and fails when it fails; `check` prints one line per node and fails on a node whose staged agent differs from the Hub's or on a failed attestation; `attest [--json] [node...]` hashes `/proc/<MainPID>/exe` of `orbit-hub.service` and each node's `orbit-agent.service` against the staged builds (exit 10 stale running binary, 12 unobservable, such as `MainPID` 0: an infrastructure failure) |
 | `orbit-runtime-refresh` | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/orbit-runtime` and `/srv/orbit-agent`, switch `current`, restart NATS and the Hub |
 | `inner-setup.sh [limits]` | In a base (`/root/inner-setup.sh`): create the `inner` btrfs pool, `oe-nested`, and missing Ubuntu 26.04 guests + bootstrap `gateway` units; `limits` sets the existing guests' CPU, memory and swap to its table |
 | `orbit-host-copy.sh <shark\|sabre>` | From the Mac: copy or refresh `orbit-base` on Shark or Sabre with `zfs send` to the LAN address, incremental; rebind outer bridge IP (when different) and inner DNAT, then one full converge of the inner nodes before snapshotting |
 | `orbit-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | Relay a built runtime to a clone on a host that never builds (Sabre) |
-| `orbit-clone.sh create\|refresh\|runtime\|reset\|check\|destroy\|list\|capacity` | Clones of the newest `orbit-base` snapshot, on the host |
+| `orbit-clone.sh create\|refresh\|runtime\|check\|destroy\|list\|capacity` | Clones of the newest `orbit-base` snapshot, on the host |
 | `fanout-build.sh <host> --clone <name>\|--sync <dir> -- <cargo args>` | `cargo` under the host's cargo slots and the guard; `--sync` builds a local checkout in `~/orbit-builds/<task>` on the host |
-| `fanout-proof.sh --host <host> <clone> <label> -- <command>` | A proof in the foreground: guard, stale-runtime refusal, running-binary attestation after any reset (exit 10 stale, 12 unobservable), log and record with the attestation on the Mac (`~/orbit-proofs`) |
+| `fanout-proof.sh --host <host> <clone> <label> -- <command>` | A proof in the foreground: guard, stale-runtime refusal, running-binary attestation immediately before the command (exit 10 stale, 12 unobservable), log and record with the attestation on the Mac (`~/orbit-proofs`) |
 | `fanout-x.sh --host <host> <clone> -- <command>` | Run a command in a clone as `agent` (or `--root`) |
 | `fanout-guard.sh <host>` | `ok` or `pause`: memory floor, swap growth, load, free disk floor, `/tmp` tmpfs cap |
 | `fanout-prune.sh [--dry-run\|--quiet]` | Safe LRU + age pruner for `~/cargo-target`, `~/orbit-builds` targets/mirrors, and dead `/tmp/*-target` dirs |
@@ -67,7 +67,7 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
   LRU cap, 6h max age), `~/orbit-builds` (20 GB cap, 24h mirror age) and dead `/tmp/*-target` dirs bounded without touching active builds.
 - **Tests:** `bash dev/fanout/tests/hosts.test.sh`, `bash dev/fanout/tests/inner.test.sh`,
   `bash dev/fanout/tests/hub-proxy.test.sh`, `bash dev/fanout/tests/disk-guard.test.sh`,
-  `bash dev/fanout/tests/host-copy.test.sh`, and `bash dev/fanout/tests/fleet.test.sh`.
+  `bash dev/fanout/tests/host-copy.test.sh`, `bash dev/fanout/tests/proof.test.sh`, and `bash dev/fanout/tests/fleet.test.sh`.
 - **Builds:** at most `MIG_CARGO_SLOTS` cargo slots per host. Sabre never builds: build on Beast or Shark, then
   `orbit-host-copy.sh --runtime`.
 - **LAN only:** every script reaches a host by its LAN address from one table in `fanout-common.sh` (Beast 192.168.6.20, Shark
@@ -99,6 +99,14 @@ ssh -n 192.168.6.20 '~/orbit-fanout/orbit-clone.sh destroy orbit-<work>'
 
 Clone names: lowercase, 3-42 characters, not `instance-*` or `mig-*`. A clone of an older base warns; `create --replace` rebuilds
 it from the newest base and keeps its address.
+
+A proof that needs a clean inner fleet runs in a fresh, disposable clone. Nothing resets a used one:
+
+```
+ssh -n 192.168.6.20 '~/orbit-fanout/orbit-clone.sh create --replace orbit-<work>'
+dev/fanout/fanout-proof.sh --host beast orbit-<work> <label> -- <command>
+ssh -n 192.168.6.20 '~/orbit-fanout/orbit-clone.sh destroy orbit-<work>'
+```
 
 ## How an agent reaches a clone
 

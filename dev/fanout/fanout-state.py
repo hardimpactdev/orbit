@@ -5,7 +5,7 @@ Two JSON files in the state folder (default /var/lib/orbit-migration/orbit on ea
 
   base.json    the base snapshots, newest last:
                {"base": "orbit-base", "newest": "<snapshot>", "snapshots": [{"name", "orbit_sha", "orbit_branch", "created",
-                "runtime_id", "runtime_commit", "tooling", "inner_base", "health", "source"}, ...]}
+                "runtime_id", "runtime_commit", "tooling", "health", "source"}, ...]}
   clones.json  the clones that orbit-clone.sh made: {"clones": {"<name>": {"address", "base", "snapshot", "created"}}}
 
 The shell scripts hold the host lock for base changes and clone admission. Registry updates also take <state>/clones.lock.
@@ -82,7 +82,7 @@ def write_manifest(state, data):
     save(manifest_path(state), data)
 
 
-EXTRAS = ("runtime_id", "runtime_commit", "tooling", "inner_base", "health", "source")
+EXTRAS = ("runtime_id", "runtime_commit", "tooling", "health", "source")
 
 
 def cmd_manifest_add(state, base, name, orbit_sha, orbit_branch, created, extras=None):
@@ -140,8 +140,6 @@ def idle_problems(row, orbit_head, tooling):
         problems.append("no tooling digest recorded")
     elif row.get("tooling") != tooling:
         problems.append("the fan-out scripts changed")
-    if not row.get("inner_base"):
-        problems.append("no inner base recorded")
     if not row.get("runtime_id"):
         problems.append("no runtime recorded")
     if row.get("health") != "ok":

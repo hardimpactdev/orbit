@@ -766,82 +766,16 @@ fleet_attest() { # fleet_attest <ct> [node...]
   cx "$ct" "$FLEET_TOOL" attest --json "$@"
 }
 
-# The inner guests' Instance pools (inner-setup.sh): custom volumes on the inner pool, outside the guests' root disks, so a
-# guest snapshot does not hold them. Each gets its own `base` snapshot beside the guests', or a reset leaves the containers
-# of the last proof on the pool while the restored Hub and Incus have forgotten them.
-inner_pool_volumes() { cx "$1" incus storage volume list inner type=custom -f csv -c n; }
+# Stops every inner guest that is not stopped. A failed list or a guest that does not stop fails it, so a caller never forces
+# the container down under running guests. Incus's own output stays out of the error: it can quote a guest's configuration.
+# shellcheck disable=SC2016 # expanded in the container
+INNER_STOP_SH='states=$(incus list -c ns -f csv 2>/dev/null) || { echo "cannot list the inner guests (incus exit $?)" >&2; exit 1; }
+guests=$(printf "%s\n" "$states" | awk -F, '"'"'NF && $2 != "STOPPED" { print $1 }'"'"') || exit 1
+[ -n "$guests" ] || exit 0
+incus stop --timeout "$1" $guests >/dev/null 2>&1 || { echo "cannot stop all of" $guests "(incus exit $?)" >&2; exit 1; }'
 
 inner_stop_guests() { # inner_stop_guests <ct>
-  # shellcheck disable=SC2016
-  cx "$1" sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 != "STOPPED" { print $1 }'"'"' | xargs -r incus stop --timeout 90' \
-    || die "cannot stop the inner guests in $1"
-}
-
-# The pools' `base` snapshots, retaken. The guests must be stopped.
-inner_pool_snapshot() { # inner_pool_snapshot <ct>
-  local ct=$1 vol vols
-  vols=$(inner_pool_volumes "$ct") || die "cannot list the inner pool volumes in $ct"
-  for vol in $vols; do
-    if cx "$ct" incus storage volume snapshot show inner "$vol" base >/dev/null 2>&1; then
-      cx "$ct" incus storage volume snapshot delete inner "$vol" base || die "cannot delete the old base of $vol in $ct"
-    fi
-    cx "$ct" incus storage volume snapshot create inner "$vol" base || die "cannot take base of $vol in $ct"
-  done
-}
-
-# A clone of a base taken before the pools had `base` snapshots: take them now, while the clone is still its base.
-inner_pool_base_ensure() { # inner_pool_base_ensure <ct>
-  local ct=$1 vol vols missing=0
-  vols=$(inner_pool_volumes "$ct") || die "cannot list the inner pool volumes in $ct"
-  for vol in $vols; do cx "$ct" incus storage volume snapshot show inner "$vol" base >/dev/null 2>&1 || missing=1; done
-  [ "$missing" = 1 ] || return 0
-  inner_stop_guests "$ct"
-  inner_pool_snapshot "$ct"
-  inner_start "$ct"
-  say "inner pool base taken in $ct: ${vols//$'\n'/ }"
-}
-
-# The inner guests' `base` snapshots: what a proof's --reset restores. Taken with the guests stopped.
-inner_retake_base() { # inner_retake_base <ct>
-  local ct=$1 guest states running=()
-  if [ "$DRY_RUN" = 1 ]; then say "dry run: would stop ${INNER_GUESTS[*]} in $ct and retake their base snapshots"; return 0; fi
-  states=$(cx "$ct" incus list -c ns -f csv) || die "cannot list the inner guests in $ct"
-  for guest in "${INNER_GUESTS[@]}"; do
-    grep -q "^$guest," <<<"$states" || die "no inner guest $guest in $ct"
-    grep -qx "$guest,RUNNING" <<<"$states" && running+=("$guest")
-  done
-  [ "${#running[@]}" -eq 0 ] || cx "$ct" incus stop --timeout 90 "${running[@]}" || die "cannot stop the inner guests in $ct"
-  for guest in "${INNER_GUESTS[@]}"; do
-    if cx "$ct" incus snapshot show "$guest" base >/dev/null 2>&1; then
-      cx "$ct" incus snapshot delete "$guest" base || die "cannot delete the old base of $guest in $ct"
-    fi
-    cx "$ct" incus snapshot create "$guest" base || die "cannot take base of $guest in $ct"
-  done
-  inner_pool_snapshot "$ct"
-  INNER_BASE_AT=$(now_utc)
-  say "inner base retaken in $ct: ${INNER_GUESTS[*]} (stopped)"
-}
-
-inner_start() { # inner_start <ct>
-  local ct=$1
-  # shellcheck disable=SC2016 # awk's fields, in the container
-  cx "$ct" sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 == "STOPPED" { print $1 }'"'"' | xargs -r incus start' \
-    || die "cannot start the inner guests in $ct"
-}
-
-# Restores the inner guests to their `base` snapshots and starts them: a clean inner fleet for a proof.
-inner_reset() { # inner_reset <ct>
-  local ct=$1 guest vol vols
-  cx "$ct" incus snapshot show gateway base >/dev/null 2>&1 || die "$ct has no inner base snapshots (orbit-base.sh refresh takes them)"
-  vols=$(inner_pool_volumes "$ct") || die "cannot list the inner pool volumes in $ct"
-  inner_stop_guests "$ct"
-  for guest in "${INNER_GUESTS[@]}"; do cx "$ct" incus snapshot restore "$guest" base || die "cannot restore $guest/base in $ct"; done
-  for vol in $vols; do
-    cx "$ct" incus storage volume snapshot restore inner "$vol" base \
-      || die "cannot restore $vol/base in $ct (orbit-clone.sh create takes it on a clone of an older base)"
-  done
-  inner_start "$ct"
-  say "inner fleet in $ct reset to its base snapshots"
+  cx "$1" sh -c "$INNER_STOP_SH" stop 90 || die "cannot stop the inner guests in $1"
 }
 
 # The scripts' EXIT trap: runs EXIT_HOOK <exit-code> (when a script set one), and keeps the exit code.
@@ -873,8 +807,7 @@ stop_clean() {
   local ct=$1
   [ "$(status_of "$ct")" = FROZEN ] && run inc resume "$ct"
   if [ "$(status_of "$ct")" = RUNNING ]; then
-    # shellcheck disable=SC2016
-    run inc exec --force-noninteractive "$ct" -- sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 != "STOPPED" { print $1 }'"'"' | xargs -r incus stop --timeout 120'
+    run inc exec --force-noninteractive "$ct" -- sh -c "$INNER_STOP_SH" stop 120 || die "cannot stop the inner guests in $ct"
     run inc stop "$ct" --timeout 180
   fi
   [ "$DRY_RUN" = 1 ] || [ "$(status_of "$ct")" = STOPPED ] || die "$ct is $(status_of "$ct") after the stop, not STOPPED"
