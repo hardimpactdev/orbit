@@ -231,7 +231,8 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         port: NonZeroU16::new(51820).unwrap(),
     };
 
-    let first = sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy, public], None).unwrap();
+    let first =
+        sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy, public], Stale::Delete, None).unwrap();
     assert!(first.changed);
     assert_eq!(first.diagnostics, Vec::<String>::new());
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
@@ -248,18 +249,31 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
 
     // Repeating is a no-op.
     assert!(
-        !sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy], None)
+        !sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy], Stale::Delete, None)
             .unwrap()
             .changed
     );
 
-    // Replacing removes only stale orbit-cluster-lan rules and keeps unrelated rules intact.
+    // Kept, the former rules stay beside the new one, and nothing is deleted.
     let wg_new = ClusterLanAllow {
         source: Ipv4Addr::new(192, 168, 6, 41),
         ..wg
     };
+    let calls = || fs::read_to_string(dir.join("calls")).unwrap();
     assert!(
-        sync_cluster_lan_with(&ufw, "orbit", &[wg_new], None)
+        sync_cluster_lan_with(&ufw, "orbit", &[wg_new], Stale::Keep, None)
+            .unwrap()
+            .changed
+    );
+    let rules = fs::read_to_string(dir.join("rules")).unwrap();
+    for kept in ["192.168.6.40", "8443", "192.168.6.41"] {
+        assert!(rules.contains(kept), "{kept}: {rules}");
+    }
+    assert!(!calls().contains("delete"), "{}", calls());
+
+    // Replacing removes only stale orbit-cluster-lan rules and keeps unrelated rules intact.
+    assert!(
+        sync_cluster_lan_with(&ufw, "orbit", &[wg_new], Stale::Delete, None)
             .unwrap()
             .changed
     );
@@ -272,7 +286,7 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
 
     // Clearing removes the remaining orbit-cluster-lan rule only.
     assert!(
-        sync_cluster_lan_with(&ufw, "orbit", &[], None)
+        sync_cluster_lan_with(&ufw, "orbit", &[], Stale::Delete, None)
             .unwrap()
             .changed
     );
@@ -328,6 +342,7 @@ fn cluster_lan_ufw_sync_preserves_matching_operator_allow_and_deny_rules() {
             iface_scoped_peer,
             fresh_peer,
         ],
+        Stale::Delete,
         None,
     )
     .unwrap();
@@ -374,7 +389,7 @@ fn cluster_lan_ufw_sync_preserves_matching_operator_allow_and_deny_rules() {
     );
 
     // Cleanup removes only Orbit-tagged rules and leaves both operator allow and deny rules untouched.
-    let cleanup = sync_cluster_lan_with(&ufw, "orbit", &[], None).unwrap();
+    let cleanup = sync_cluster_lan_with(&ufw, "orbit", &[], Stale::Delete, None).unwrap();
     assert!(cleanup.changed);
     assert_eq!(cleanup.diagnostics, Vec::<String>::new());
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
@@ -461,7 +476,8 @@ fn cluster_lan_ufw_sync_ends_by_its_deadline() {
     let started = Instant::now();
     let sync = |left| {
         let until = Some(Instant::now() + left);
-        sync_cluster_lan_with(ufw.to_str().unwrap(), "orbit", &peers, until).unwrap_err()
+        sync_cluster_lan_with(ufw.to_str().unwrap(), "orbit", &peers, Stale::Delete, until)
+            .unwrap_err()
     };
     let error = sync(Duration::from_secs(1));
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");

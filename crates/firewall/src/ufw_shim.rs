@@ -118,9 +118,20 @@ pub struct ClusterLanSync {
     pub diagnostics: Vec<String>,
 }
 
-/// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, adding missing rules and deleting only stale
-/// rules tagged for `prefix`. Never touches or takes over rules Orbit did not create: an existing unowned matching
-/// allow is left as-is, and an existing unowned matching deny/reject is left as-is and reported in `diagnostics`.
+/// What becomes of Orbit's own Cluster LAN rules that are no longer wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Stale {
+    /// They stay beside the new ones, so that going back to them takes no work.
+    Keep,
+    /// They go, once the new ones are there.
+    Delete,
+}
+
+/// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, adding missing rules and then, as `stale` says,
+/// deleting only stale rules tagged for `prefix`. Never touches or takes over rules Orbit did not create: an existing
+/// unowned matching allow is left as-is, and an existing unowned matching deny/reject is left as-is and reported in
+/// `diagnostics`.
 ///
 /// All its commands together end by `until`. Without it each has its own limit.
 ///
@@ -129,9 +140,10 @@ pub struct ClusterLanSync {
 pub fn sync_cluster_lan(
     prefix: &str,
     allows: &[ClusterLanAllow],
+    stale: Stale,
     until: Option<Instant>,
 ) -> Result<ClusterLanSync, String> {
-    sync_cluster_lan_with(UFW, prefix, allows, until).map_err(|err| err.to_string())
+    sync_cluster_lan_with(UFW, prefix, allows, stale, until).map_err(|err| err.to_string())
 }
 
 fn cluster_lan_comment(prefix: &str, allow: ClusterLanAllow) -> String {
@@ -291,6 +303,7 @@ pub fn sync_cluster_lan_with(
     ufw: &str,
     prefix: &str,
     allows: &[ClusterLanAllow],
+    stale: Stale,
     until: Option<Instant>,
 ) -> io::Result<ClusterLanSync> {
     let run = |args: &[&str]| {
@@ -313,6 +326,9 @@ pub fn sync_cluster_lan_with(
         .copied()
         .filter(|allow| allow.source.is_private())
         .collect();
+    if desired.is_empty() && stale == Stale::Keep {
+        return Ok(ClusterLanSync::default());
+    }
     if !desired.is_empty() && !run(&["status"])?.map_or(Ok(false), |text| active(&text))? {
         return Ok(ClusterLanSync::default());
     }
@@ -329,29 +345,6 @@ pub fn sync_cluster_lan_with(
         }
     }
     let mut out = ClusterLanSync::default();
-    for stale in owned.difference(&desired) {
-        let source = stale.source.to_string();
-        let port = stale.port.to_string();
-        let comment = cluster_lan_comment(prefix, *stale);
-        let args = [
-            "--force",
-            "delete",
-            "allow",
-            "in",
-            "proto",
-            stale.protocol.as_str(),
-            "from",
-            &source,
-            "to",
-            "any",
-            "port",
-            &port,
-            "comment",
-            &comment,
-        ];
-        run(&args)?.ok_or(io::ErrorKind::NotFound)?;
-        out.changed = true;
-    }
     for rule in desired.difference(&owned) {
         let matching: Vec<UnownedRule> = unowned
             .iter()
@@ -380,6 +373,32 @@ pub fn sync_cluster_lan_with(
         let port = rule.port.to_string();
         let comment = cluster_lan_comment(prefix, *rule);
         let args = [
+            "allow",
+            "in",
+            "proto",
+            rule.protocol.as_str(),
+            "from",
+            &source,
+            "to",
+            "any",
+            "port",
+            &port,
+            "comment",
+            &comment,
+        ];
+        run(&args)?.ok_or(io::ErrorKind::NotFound)?;
+        out.changed = true;
+    }
+    if stale == Stale::Keep {
+        return Ok(out);
+    }
+    for rule in owned.difference(&desired) {
+        let source = rule.source.to_string();
+        let port = rule.port.to_string();
+        let comment = cluster_lan_comment(prefix, *rule);
+        let args = [
+            "--force",
+            "delete",
             "allow",
             "in",
             "proto",

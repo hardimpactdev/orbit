@@ -11,6 +11,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Facts {
     mode: PolicyMode,
+    /// The Hub's role is one fact under either of its names ([`orbit_proto::ownership_name`]): renamed, it is the same.
     roles: BTreeSet<String>,
     ssh_ports: Vec<u16>,
     http_port: u16,
@@ -64,6 +65,7 @@ impl Part<'_> {
         match self {
             Self::All => node.clone(),
             Self::Role(name) => {
+                let name = orbit_proto::ownership_name(name);
                 let mut others = Facts {
                     roles: reverted.roles.clone(),
                     ..confirmed.clone()
@@ -111,7 +113,8 @@ impl Facts {
         }
         let interface = effective.wireguard_interface();
         let roles: BTreeSet<_> = role::installed_roles(&effective.role_marks())
-            .into_iter()
+            .iter()
+            .map(|role| orbit_proto::ownership_name(role).to_owned())
             .collect();
         let holds = |role: &str| roles.contains(role);
         let hub = holds("vpn");
@@ -279,7 +282,7 @@ impl Facts {
         let mut transport = BTreeSet::new();
         for role in &self.roles {
             match role.as_str() {
-                role @ (orbit_proto::HUB_ROLE | orbit_proto::LEGACY_HUB_ROLE | "nats") => {
+                role @ (orbit_proto::HUB_ROLE | "nats") => {
                     let broker = role == "nats" || !ports.broker_external;
                     for (label, port) in [
                         ("nats", Some(ports.nats)),

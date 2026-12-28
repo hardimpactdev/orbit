@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use orbit_firewall::nft::Ruleset;
-use orbit_firewall::ufw_shim::ClusterLanSync;
+use orbit_firewall::ufw_shim::{ClusterLanSync, Stale};
 use orbit_proto::firewall::ClusterLanProtocol;
 
 use super::super::tests::{TestKernel, lan, only, rule, settings, snapshot, test_ports};
@@ -191,25 +191,35 @@ fn a_candidate_is_recorded_before_the_kernel_changes() {
     assert_eq!(kernel.ruleset(), before);
 }
 
-/// What the node keeps in `ufw`, by the state folder of the test that asks.
+/// What the node keeps in `ufw`, by the name prefix of the test that asks.
 static UFW: Mutex<BTreeMap<String, Vec<ClusterLanAllow>>> = Mutex::new(BTreeMap::new());
+
+/// `ufw` with [`UFW`] as its rules.
+fn in_memory(
+    prefix: &str,
+    allows: &[ClusterLanAllow],
+    stale: Stale,
+    _: Option<std::time::Instant>,
+) -> Result<ClusterLanSync, String> {
+    let mut ufw = UFW.lock().unwrap();
+    let held = ufw.entry(prefix.to_owned()).or_default();
+    let before = held.clone();
+    if stale == Stale::Delete {
+        held.retain(|rule| allows.contains(rule));
+    }
+    for allow in allows {
+        if !held.contains(allow) {
+            held.push(*allow);
+        }
+    }
+    Ok(ClusterLanSync {
+        changed: *held != before,
+        diagnostics: Vec::new(),
+    })
+}
 
 #[test]
 fn a_revert_and_a_restart_on_a_shared_host_restore_the_cluster_lan_rules_in_ufw() {
-    fn sync(
-        prefix: &str,
-        allows: &[ClusterLanAllow],
-        _: Option<std::time::Instant>,
-    ) -> Result<ClusterLanSync, String> {
-        let before = UFW
-            .lock()
-            .unwrap()
-            .insert(prefix.to_owned(), allows.to_vec());
-        Ok(ClusterLanSync {
-            changed: before.as_deref() != Some(allows),
-            diagnostics: Vec::new(),
-        })
-    }
     for killed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut roles = settings(&dir);
@@ -219,19 +229,21 @@ fn a_revert_and_a_restart_on_a_shared_host_restore_the_cluster_lan_rules_in_ufw(
             vec![lan(40, ClusterLanProtocol::Udp, 51820)],
             vec![lan(41, ClusterLanProtocol::Udp, 51820)],
         );
-        let (answers, waiting) = (Arc::new(AtomicUsize::new(0)), newer.clone());
+        // Until the Hub answers, both are there.
+        let both = [former.clone(), newer.clone()].concat();
+        let answers = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&answers);
         let prefix = roles.prefix.clone();
         let kernel = TestKernel::confirmed_by(move |applied| {
             if count.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Ok(());
             }
-            assert_eq!(UFW.lock().unwrap()[&prefix], waiting);
+            assert_eq!(UFW.lock().unwrap()[&prefix], both);
             assert!(!killed, "the agent is killed");
             no_answer(applied)
         });
         let mut host = kernel.host(&roles);
-        host.sync_ufw_cluster_lan = sync;
+        host.sync_ufw_cluster_lan = in_memory;
         host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
         host.apply_snapshot(&only(snapshot(1, Vec::new(), former.clone())))
             .unwrap();
@@ -511,6 +523,86 @@ fn a_failed_removal_of_the_broker_beside_the_hub_counts_as_a_change() {
     }
 }
 
+/// The Hub's role gets its other name with a snapshot that is refused once, comes with it again, and is then removed.
+#[test]
+fn a_renamed_hub_role_is_one_fact_and_leaves_with_its_removal() {
+    let names = [orbit_proto::HUB_ROLE, orbit_proto::LEGACY_HUB_ROLE];
+    for (from, to, removed) in [
+        (names[1], names[0], names[0]),
+        (names[0], names[1], names[1]),
+        // An order can name the role as the node no longer does.
+        (names[1], names[0], names[1]),
+        (names[0], names[1], names[0]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        fs::create_dir_all(roles.role_marks()).unwrap();
+        let mut held = mark(&roles, from);
+        let reachable = Arc::new(AtomicBool::new(false));
+        let hub = Arc::clone(&reachable);
+        let kernel = TestKernel::confirmed_by(move |applied| {
+            if hub.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                no_answer(applied)
+            }
+        });
+        let host = enforced(&kernel, &roles);
+        let broker = || {
+            let table = kernel.ruleset();
+            let floor =
+                |rule: &&orbit_firewall::nft::Rule| rule.comment.starts_with("floor:role-nats");
+            table.rules.iter().filter(floor).count()
+        };
+        let confirmed = || host.held().unwrap().rendered.unwrap().facts;
+        let (before, facts, opened) = (kernel.ruleset(), confirmed(), broker());
+        assert!(opened > 0);
+
+        let peers = vec![lan(40, ClusterLanProtocol::Udp, 51820)];
+        let next = snapshot(2, vec![deny(1, "5432")], peers);
+        let sent = Sent::Snapshot(Box::new(next.clone()));
+        let rename = |held: &mut PathBuf| {
+            ordering(&host, || {
+                let renamed = held.with_file_name(to);
+                if held.exists() {
+                    fs::rename(&*held, &renamed).unwrap();
+                }
+                *held = renamed;
+                host.configure(&sent, None, Part::Role(to))
+                    .map_err(store_failure)
+            })
+        };
+        let refused = rename(&mut held).unwrap_err();
+        assert_eq!(refused.code(), "firewall.unconfirmed", "{refused}");
+        assert_eq!((kernel.ruleset(), confirmed()), (before, facts.clone()));
+
+        reachable.store(true, Ordering::SeqCst);
+        rename(&mut held).unwrap();
+        assert_eq!(kernel.applied(&roles), Some(next.applied()));
+        assert_eq!((broker(), confirmed()), (opened, facts));
+        assert_eq!(standing(&host), None);
+
+        ordering(&host, || {
+            fs::remove_file(&held).unwrap();
+            host.configure(&Sent::Nothing, None, Part::Role(removed))
+                .map_err(store_failure)
+        })
+        .unwrap();
+        reachable.store(false, Ordering::SeqCst);
+        for reboot in [false, true] {
+            if reboot {
+                kernel.reboot();
+                host.restore(|| panic!("the mode is known")).unwrap();
+            }
+            host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+            assert_eq!(broker(), 0, "{from} to {to}, reboot: {reboot}");
+            let facts = json!(confirmed());
+            assert_eq!(facts["roles"], json!([]), "{from} to {to}");
+            assert_eq!(standing(&host), None);
+        }
+    }
+}
+
 /// A step or order that changes its own part of the facts leaves a failed role order as it was.
 #[test]
 fn a_new_listener_does_not_bring_in_the_roles_of_a_failed_order() {
@@ -542,16 +634,17 @@ fn a_new_listener_does_not_bring_in_the_roles_of_a_failed_order() {
 #[test]
 fn slow_ufw_work_leaves_less_time_for_the_hub_and_never_more_for_the_candidate() {
     static UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let in_time: SyncUfw = |_, allows, until| {
-        if !allows.is_empty() {
+    let in_time: SyncUfw = |_, _, stale, until| {
+        if stale == Stale::Keep {
             *UNTIL.lock().unwrap() = Some(until.expect("a candidate has a deadline"));
         }
         Ok(ClusterLanSync::default())
     };
-    let too_slow: SyncUfw = |_, allows, until| match (allows.is_empty(), until) {
-        (false, Some(_)) => Err("ufw did not finish in time".into()),
-        (true, _) => Ok(ClusterLanSync::default()),
-        other => panic!("{other:?}"),
+    let too_slow: SyncUfw = |_, _, stale, _| {
+        if stale == Stale::Keep {
+            return Err("ufw did not finish in time".into());
+        }
+        Ok(ClusterLanSync::default())
     };
     for (sync, confirms) in [(in_time, true), (too_slow, false)] {
         let dir = tempfile::tempdir().unwrap();
@@ -974,7 +1067,7 @@ fn a_restore_that_fails_is_tried_again_until_it_works() {
     let roles = settings(&dir);
     let kernel = TestKernel::confirmed_by(no_answer);
     let mut host = kernel.host(&roles);
-    host.sync_ufw_cluster_lan = |_, allows, _| {
+    host.sync_ufw_cluster_lan = |_, allows, _, _| {
         if allows.is_empty() && !HELD.lock().unwrap().is_empty() && STUCK.load(Ordering::SeqCst) {
             return Err("ufw is stuck".into());
         }
@@ -999,6 +1092,49 @@ fn a_restore_that_fails_is_tried_again_until_it_works() {
     host.repair(|| Some(PolicyMode::Coexist)).unwrap();
     assert!(HELD.lock().unwrap().is_empty());
     assert!(!look().repairs_itself());
+}
+
+/// The Hub confirmed the change, and `ufw` does not delete the rule it no longer needs.
+#[test]
+fn a_confirmed_change_stays_when_ufw_is_slow_to_drop_the_former_rules() {
+    static STUCK: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let mut roles = settings(&dir);
+    roles.prefix = "slow-trim".into();
+    let in_ufw = || UFW.lock().unwrap()[&roles.prefix].clone();
+    let kernel = TestKernel::confirmed_by(|_| Ok(()));
+    let mut host = kernel.host(&roles);
+    host.sync_ufw_cluster_lan = |prefix, allows, stale, until| {
+        if stale == Stale::Delete && STUCK.load(Ordering::SeqCst) {
+            return Err("ufw is stuck".into());
+        }
+        in_memory(prefix, allows, stale, until)
+    };
+    host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+    let (former, newer) = (
+        lan(40, ClusterLanProtocol::Udp, 51820),
+        lan(41, ClusterLanProtocol::Udp, 51820),
+    );
+    host.apply_snapshot(&only(snapshot(1, Vec::new(), vec![former])))
+        .unwrap();
+    STUCK.store(true, Ordering::SeqCst);
+    let next = snapshot(2, Vec::new(), vec![newer]);
+    let answer = host.apply_snapshot(&only(next.clone())).unwrap();
+    assert!(answer.to_string().contains("ufw is stuck"), "{answer}");
+    assert_eq!(kernel.applied(&roles), Some(next.applied()));
+    let table = kernel.ruleset();
+    assert_eq!(in_ufw(), [former, newer]);
+
+    // It shows until a repair, here after a restart, has finished it. The confirmed table stays all along.
+    let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
+    assert!(look().repairs_itself() && look().needs_reconcile());
+    host.repair(|| Some(PolicyMode::Coexist)).unwrap_err();
+    kernel.reboot();
+    STUCK.store(false, Ordering::SeqCst);
+    host.restore(|| panic!("the mode is known")).unwrap();
+    assert_eq!((kernel.ruleset(), in_ufw()), (table, vec![newer]));
+    assert_eq!(kernel.applied(&roles), Some(next.applied()));
+    assert!(!look().repairs_itself() && !look().needs_reconcile());
 }
 
 /// Only what an order changed counts as tried with it.
@@ -1057,7 +1193,8 @@ fn a_save_that_was_cut_off_keeps_the_confirmed_policy() {
     assert_eq!(host.load().unwrap().revision, 0);
 }
 
-/// The whole window with a real `ufw` program that hangs once, after it took the new rule.
+/// The whole window with a real `ufw` program: it hangs once after it took the new rule, and then it is so slow that it
+/// finishes nothing, neither in the window nor afterwards.
 #[test]
 #[ignore = "waits in real time for a program that hangs"]
 fn a_hanging_ufw_keeps_no_candidate_past_its_time_and_gives_its_rules_back() {
@@ -1069,6 +1206,7 @@ fn a_hanging_ufw_keeps_no_candidate_past_its_time_and_gives_its_rules_back() {
     let script = format!(
         r#"#!/bin/sh
 cd {} || exit 1
+[ ! -e slow ] || exec sleep 60
 case "$1" in
 status) echo "Status: active" ;;
 show) cat rules ;;
@@ -1087,11 +1225,12 @@ esac
 
     let kernel = TestKernel::confirmed_by(|_| Ok(()));
     let mut host = kernel.host(&roles);
-    host.sync_ufw_cluster_lan = |prefix, allows, until| {
+    let real: SyncUfw = |prefix, allows, stale, until| {
         let ufw = PROGRAM.get().unwrap();
-        orbit_firewall::ufw_shim::sync_cluster_lan_with(ufw, prefix, allows, until)
+        orbit_firewall::ufw_shim::sync_cluster_lan_with(ufw, prefix, allows, stale, until)
             .map_err(|error| error.to_string())
     };
+    host.sync_ufw_cluster_lan = real;
     host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
     let peers = |last| vec![lan(last, ClusterLanProtocol::Udp, 51820)];
     host.apply_snapshot(&only(snapshot(1, Vec::new(), peers(40))))
@@ -1111,8 +1250,45 @@ esac
     assert!(!path("hang").exists(), "it did hang");
     assert!(took >= host.limit, "{took:?}");
     assert!(took < host.limit + Duration::from_secs(2), "{took:?}");
-    assert_eq!((kernel.ruleset(), rules()), (table, before));
+    assert_eq!(kernel.ruleset(), table);
+    assert_eq!(rules(), before);
     assert_eq!(kernel.applied(&roles).unwrap().revision, 1);
+
+    // The confirmed rule was never gone, so bringing it back needs nothing of `ufw`.
+    fs::write(path("slow"), "").unwrap();
+    let revision = |host: &HostFirewall<'_, &TestKernel>| host.held().unwrap().revision;
+    std::thread::scope(|scope| {
+        let started = std::time::Instant::now();
+        let change = scope.spawn(|| {
+            let mut host = kernel.host(&roles);
+            host.sync_ufw_cluster_lan = real;
+            host.limit = Duration::from_secs(2);
+            host.apply_snapshot(&only(snapshot(2, Vec::new(), peers(41))))
+        });
+        let mut back = None;
+        while !change.is_finished() {
+            assert_eq!(rules(), before);
+            if kernel.ruleset() == table {
+                back = back.or_else(|| {
+                    let after = started.elapsed();
+                    (after > Duration::from_secs(1)).then_some(after)
+                });
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let back = back.expect("the kernel's table is back before `ufw` answers");
+        assert!(back < Duration::from_secs(3), "{back:?}");
+        assert!(started.elapsed() < Duration::from_secs(2 + 8 + 2));
+        let error = change.join().unwrap().unwrap_err();
+        assert_eq!(error.code(), "firewall.unconfirmed", "{error}");
+    });
+    assert_eq!(
+        (kernel.ruleset(), rules(), revision(&host)),
+        (table, before, 1)
+    );
+    fs::remove_file(path("slow")).unwrap();
+    host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+
     // The same change goes through once nothing hangs, and leaves the rule that is not Orbit's.
     host.limit = super::LIMIT;
     host.apply_snapshot(&only(snapshot(2, Vec::new(), peers(41))))

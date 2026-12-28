@@ -246,6 +246,24 @@ fn a_shared_host_refuses_with_the_ufw_command_to_use() {
 #[test]
 #[ignore = "requires root, ip and nft, and makes disposable network namespaces"]
 fn a_profile_that_sshd_does_not_read_never_opens_its_port() {
+    only_the_included_profile_opens(
+        "Include sshd_config.d/site-*.conf\n",
+        "sshd_config.d/site-a.conf",
+        "sshd_config.d/alternate.conf",
+    );
+}
+
+#[test]
+#[ignore = "requires root, ip and nft, and makes disposable network namespaces"]
+fn a_profile_that_sshd_reads_by_an_escaped_name_opens_its_port() {
+    only_the_included_profile_opens(
+        "Include sshd_config.d/site\\ active.conf\n",
+        "sshd_config.d/site active.conf",
+        "sshd_config.d/site other.conf",
+    );
+}
+
+fn only_the_included_profile_opens(include: &str, active: &str, sibling: &str) {
     use std::process::{Command, Stdio};
     let run = |program: &str, args: &[&str]| {
         let status = Command::new(program).args(args).status().unwrap();
@@ -301,12 +319,9 @@ fn a_profile_that_sshd_does_not_read_never_opens_its_port() {
     let etc_ssh = dir.path().join("etc_ssh");
     fs::create_dir_all(etc_ssh.join("sshd_config.d")).unwrap();
     for (name, text) in [
-        ("sshd_config", "Include sshd_config.d/site-*.conf\n"),
-        ("sshd_config.d/site-a.conf", "ListenAddress 0.0.0.0:2222\n"),
-        (
-            "sshd_config.d/alternate.conf",
-            "ListenAddress 0.0.0.0:8080\n",
-        ),
+        ("sshd_config", include),
+        (active, "ListenAddress 0.0.0.0:2222\n"),
+        (sibling, "ListenAddress 0.0.0.0:8080\n"),
     ] {
         fs::write(etc_ssh.join(name), text).unwrap();
     }

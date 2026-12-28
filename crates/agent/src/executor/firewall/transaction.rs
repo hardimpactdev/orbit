@@ -7,9 +7,12 @@
 //! A table that differs is a candidate. It is recorded before the kernel changes ([`Candidates`]), loaded, and saved
 //! once the node reached the Hub over a new connection ([`super::confirm`]). Without that the confirmed table comes back,
 //! by the same process or by the next one that starts. The time for all of it starts before the kernel changes, so work
-//! on `ufw` leaves less of it for the Hub. Two kinds of change need no confirmation: temporary grants and database
-//! listeners, which are kept in files of their own, and what a step that moves the node's own transport needs
-//! ([`HostFirewall::moving`]), since the path to the Hub may not exist then.
+//! on `ufw` leaves less of it for the Hub. Orbit's confirmed rules in `ufw` stay there until the Hub answered, beside
+//! those of the candidate: however slow `ufw` is, going back never waits for it to add one.
+//!
+//! Two kinds of change need no confirmation: temporary grants and database listeners, which are kept in files of their
+//! own, and what a step that moves the node's own transport needs ([`HostFirewall::moving`]), since the path to the Hub
+//! may not exist then.
 //!
 //! Each order changes its own part ([`Part`]). Facts of the node that were put back stay on record, each for itself, so no
 //! other order, no other change of the node and no repair brings them in by the way.
@@ -24,7 +27,8 @@ use super::*;
 /// What was tried since the node's facts were last confirmed, in `firewall/candidates.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Candidates {
-    /// The table that is loaded, recorded before the kernel changed.
+    /// The table that is loaded, recorded before the kernel changed. It stays on record until `ufw` holds the rules of
+    /// the confirmed policy alone, whichever table that is.
     waiting: Option<Waiting>,
     /// The confirmed facts, with those of the node in their place that were put back. Without any there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,7 +45,7 @@ pub(super) struct Candidates {
 struct Waiting {
     /// Its mode: a candidate for a shared host also changes Orbit's own `ufw` rules.
     mode: PolicyMode,
-    /// Its identity: a crash after it was saved leaves the confirmed table on record as one that waits.
+    /// Its identity: once it was saved, the confirmed table is on record as one that waits.
     table: Option<String>,
     /// What counts as put back once it is.
     tried: Facts,
@@ -57,8 +61,9 @@ impl Candidates {
     }
 }
 
-/// How long after its time a candidate may stay in `ufw`. The kernel's table goes first and at once, and what `ufw` has
-/// not given back by then is on record for the next repair.
+/// How long after its time `ufw` has to delete the rules that nothing confirmed needs: the candidate's after it was put
+/// back, or the former ones after it was kept. The kernel's table goes first and at once, and what `ufw` still holds by
+/// then is on record for the next repair.
 const GIVE_BACK: Duration = Duration::from_secs(8);
 
 /// The error of a table that was not kept.
@@ -177,8 +182,9 @@ impl<N: Copy> HostFirewall<'_, N> {
 }
 
 impl<N: Observer + Copy> HostFirewall<'_, N> {
-    /// What the node confirmed last. A candidate that a crash or a restart cut off is put back first. A node without a
-    /// confirmed policy takes the one its facts give once its mode is known: there is nothing to go back to yet.
+    /// What the node confirmed last. A candidate that a crash or a restart cut off is put back first, and `ufw` finishes
+    /// what it did not in time. A node without a confirmed policy takes the one its facts give once its mode is known:
+    /// there is nothing to go back to yet.
     pub(super) fn settled(&self, probed: Option<PolicyMode>) -> Result<Stored, String> {
         let mut held = self.load()?;
         if held.rendered.is_none() {
@@ -192,8 +198,8 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if let Some(waiting) = self.candidates()?.waiting {
             if waiting.table != held.table() {
                 tracing::warn!("a firewall change was cut off before the Hub confirmed it");
-                self.put_back(&held, waiting.mode, None)?;
             }
+            self.put_back(&held, waiting.mode, None)?;
             self.record(|candidates| {
                 candidates.waiting = None;
                 candidates.reverted = Some(waiting.tried);
@@ -204,16 +210,28 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
 
     /// Loads the confirmed table, and saves it.
     pub(super) fn hold(&self, stored: &Stored) -> Result<Loaded, String> {
-        let loaded = self.load_table(stored, None)?;
+        let loaded = self.load_confirmed(stored, None)?;
         self.keep(stored)?;
         Ok(loaded)
     }
 
-    /// Makes `stored` the kernel's table and, on a shared host, its Cluster LAN rules Orbit's own in `ufw`, which has
-    /// until `until` for it. Answers whether anything changed, and what `ufw` had to say.
-    pub(super) fn load_table(
+    /// Makes the confirmed policy `stored` the kernel's table and, on a shared host, its Cluster LAN rules the only ones
+    /// of Orbit's in `ufw`.
+    pub(super) fn load_confirmed(
         &self,
         stored: &Stored,
+        until: Option<Instant>,
+    ) -> Result<Loaded, String> {
+        self.load_table(stored, Stale::Delete, until)
+    }
+
+    /// Makes `stored` the kernel's table and, on a shared host, adds its Cluster LAN rules to `ufw`, which has until
+    /// `until` for it. Orbit's other rules there are `stale`. Answers whether anything changed, and what `ufw` had to
+    /// say.
+    fn load_table(
+        &self,
+        stored: &Stored,
+        stale: Stale,
         until: Option<Instant>,
     ) -> Result<Loaded, String> {
         let mut changed = self
@@ -222,7 +240,8 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             .map_err(|error| error.to_string())?;
         let mut diagnostics = Vec::new();
         if stored.mode == Some(PolicyMode::Coexist) {
-            let ufw = (self.sync_ufw_cluster_lan)(&self.roles.prefix, &stored.cluster_lan, until)?;
+            let ufw =
+                (self.sync_ufw_cluster_lan)(&self.roles.prefix, &stored.cluster_lan, stale, until)?;
             for diagnostic in &ufw.diagnostics {
                 tracing::warn!("{diagnostic}");
             }
@@ -240,9 +259,10 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         mode: PolicyMode,
         until: Option<Instant>,
     ) -> Result<(), String> {
-        self.load_table(confirmed, until)?;
+        self.load_confirmed(confirmed, until)?;
         if mode == PolicyMode::Coexist && confirmed.mode != Some(PolicyMode::Coexist) {
-            (self.sync_ufw_cluster_lan)(&self.roles.prefix, &confirmed.cluster_lan, until)?;
+            let allows = &confirmed.cluster_lan;
+            (self.sync_ufw_cluster_lan)(&self.roles.prefix, allows, Stale::Delete, until)?;
         }
         self.keep(confirmed)
     }
@@ -337,12 +357,14 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             });
         })?;
         let until = Instant::now() + self.limit;
-        let loaded = self.load_table(next, Some(until)).map_err(|error| {
-            if Instant::now() < until {
-                return error;
-            }
-            unconfirmed(error)
-        });
+        let loaded = self
+            .load_table(next, Stale::Keep, Some(until))
+            .map_err(|error| {
+                if Instant::now() < until {
+                    return error;
+                }
+                unconfirmed(error)
+            });
         let kept = loaded.and_then(|loaded| {
             (self.confirm)(applied, until).map_err(unconfirmed)?;
             if Instant::now() >= until {
@@ -351,15 +373,25 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             self.keep(next)?;
             Ok(loaded)
         });
+        let over = Some(until + GIVE_BACK);
         let (kept, settled) = match kept {
-            Ok(loaded) => (Ok(loaded), true),
+            // The change is confirmed and saved, whatever `ufw` does about the rules it no longer needs.
+            Ok((changed, mut diagnostics)) => match self.load_confirmed(next, over) {
+                Ok((trimmed, _)) => (Ok((changed || trimmed, diagnostics)), true),
+                Err(error) => {
+                    tracing::warn!(%error, "former Cluster LAN rules can still be in ufw");
+                    diagnostics.push(format!(
+                        "former Cluster LAN rules can still be in ufw until the next repair: {error}"
+                    ));
+                    (Ok((changed, diagnostics)), false)
+                }
+            },
             Err(error) => {
-                let (error, restored) =
-                    self.failed(confirmed, next, error, Some(until + GIVE_BACK));
+                let (error, restored) = self.failed(confirmed, next, error, over);
                 (Err(error), restored)
             }
         };
-        // What could not be put back stays on record, and the next change or repair settles it.
+        // What `ufw` did not finish stays on record, and the next change or repair settles it.
         let recorded = self.record(|candidates| {
             if settled {
                 candidates.waiting = None;
@@ -431,7 +463,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         }
         // Before its first snapshot the node has nothing the Hub could confirm.
         if settled.is_none() || confirmed.revision == 0 {
-            return self.load_table(&confirmed, None).map(drop);
+            return self.load_confirmed(&confirmed, None).map(drop);
         }
         self.change(&Sent::Nothing, mode, Part::New).map(drop)
     }
@@ -461,7 +493,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             let tried = Part::Tunnel.tried(&node, &reverted);
             // Recorded first, so that a step that fails halfway puts back what it loaded.
             let (_, _, next, _) = moved.insert((turn, confirmed, next, tried));
-            self.load_table(next, None).map(drop)
+            self.load_confirmed(next, None).map(drop)
         });
         let Some((_turn, confirmed, next, tried)) = moved else {
             return done;

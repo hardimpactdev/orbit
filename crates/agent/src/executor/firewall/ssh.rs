@@ -1,7 +1,9 @@
 //! The TCP ports `sshd` listens on for others, read from its configuration as `sshd` reads it: `sshd_config`, and only
 //! the files that one includes. A file beside them that nothing includes says nothing about SSH.
 
+use std::ffi::{CStr, CString, OsStr};
 use std::net::IpAddr;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 use super::*;
 
@@ -22,30 +24,65 @@ enum Directive {
     Match,
 }
 
-/// The words of a line as `sshd` splits it: at blanks and at the `=` after the keyword, with quotes kept together, up to
-/// a comment.
-fn words(line: &str) -> Vec<String> {
+/// The words of a line as `sshd` splits it: the keyword up to a blank or one `=`, then the arguments up to a comment.
+/// None for a line that it refuses, since a quote never ends.
+fn words(line: &str) -> Option<Vec<String>> {
+    const BLANK: [char; 4] = [' ', '\t', '\r', '\n'];
+    let line = line
+        .trim_start_matches(BLANK)
+        .trim_end_matches(|c| BLANK.contains(&c) || c == '\u{c}');
+    if line.starts_with('#') {
+        return Some(Vec::new());
+    }
+    let (keyword, rest) = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?,
+        None => line.split_at(
+            line.find(|c| BLANK.contains(&c) || c == '=')
+                .unwrap_or(line.len()),
+        ),
+    };
+    let rest = rest.trim_start_matches(BLANK);
+    let rest = rest.strip_prefix('=').unwrap_or(rest);
+    let mut words = vec![keyword.to_owned()];
+    words.extend(arguments(rest)?);
+    Some(words)
+}
+
+/// OpenSSH's `argv_split`: words end at a blank outside quotes. Quotes group anywhere in a word and are not part of it. A
+/// backslash takes a quote, another backslash and, outside quotes, a blank as they are, and stands for itself before
+/// anything else.
+fn arguments(text: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
-    let mut rest = line.trim_start();
-    while let Some(first) = rest.chars().next() {
+    let mut chars = text.chars().peekable();
+    while let Some(&first) = chars.peek() {
+        if matches!(first, ' ' | '\t') {
+            chars.next();
+            continue;
+        }
         if first == '#' {
             break;
         }
-        let (word, after) = if matches!(first, '"' | '\'') {
-            rest[1..].split_once(first).unwrap_or((&rest[1..], ""))
-        } else {
-            let end = rest
-                .find(|c: char| c.is_whitespace() || (c == '=' && words.is_empty()))
-                .unwrap_or(rest.len());
-            rest.split_at(end)
-        };
-        words.push(word.to_owned());
-        rest = after.trim_start();
-        if words.len() == 1 {
-            rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        let mut word = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next_if(|&c| quote.is_some() || !matches!(c, ' ' | '\t')) {
+            match (c, quote) {
+                ('\\', _) => {
+                    let escaped = chars.next_if(|&next| {
+                        matches!(next, '\'' | '"' | '\\') || (next == ' ' && quote.is_none())
+                    });
+                    word.push(escaped.unwrap_or(c));
+                }
+                ('\'' | '"', None) => quote = Some(c),
+                (_, Some(open)) if c == open => quote = None,
+                _ => word.push(c),
+            }
         }
+        if quote.is_some() {
+            return None;
+        }
+        words.push(word);
     }
-    words
+    Some(words)
 }
 
 fn port(text: &str) -> Option<u16> {
@@ -53,7 +90,7 @@ fn port(text: &str) -> Option<u16> {
 }
 
 fn directive(line: &str) -> Option<Directive> {
-    let words = words(line);
+    let words = words(line)?;
     let (keyword, values) = words.split_first()?;
     match keyword.to_ascii_lowercase().as_str() {
         "port" => port(values.first()?).map(Directive::Port),
@@ -85,78 +122,29 @@ fn listen(address: &str) -> Option<Option<u16>> {
     own.map_or(Some(None), |own| port(own).map(Some))
 }
 
-/// Whether `name` matches `pattern` as `sshd` matches it: `*` stands for any text, `?` for one character and `[...]` for
-/// one of its characters.
-fn matches(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern, name) {
-        ([], []) => true,
-        ([b'*', rest @ ..], _) => {
-            matches(rest, name) || (!name.is_empty() && matches(pattern, &name[1..]))
-        }
-        ([b'?', rest @ ..], [_, name @ ..]) => matches(rest, name),
-        ([b'[', class @ ..], [one, name @ ..]) => match one_of(class, *one) {
-            Some((found, rest)) => found && matches(rest, name),
-            None => *one == b'[' && matches(class, name),
-        },
-        ([a, rest @ ..], [b, name @ ..]) => a == b && matches(rest, name),
-        _ => false,
-    }
-}
-
-/// Whether the class that starts after its `[` holds `one`, and what follows it. None when it never ends.
-fn one_of(class: &[u8], one: u8) -> Option<(bool, &[u8])> {
-    let (negated, class) = match class {
-        [b'!' | b'^', class @ ..] => (true, class),
-        class => (false, class),
-    };
-    // A `]` that comes first is one of the characters.
-    let end = 1 + class.iter().skip(1).position(|&byte| byte == b']')?;
-    let (mut set, rest) = (&class[..end], &class[end + 1..]);
-    let mut found = false;
-    while let [first, after @ ..] = set {
-        if let [b'-', last, after @ ..] = after {
-            found |= (*first..=*last).contains(&one);
-            set = after;
-        } else {
-            found |= *first == one;
-            set = after;
-        }
-    }
-    Some((found != negated, rest))
-}
-
-/// The files an `Include` names, relative to `etc_ssh`, in the order `sshd` reads them.
+/// The files an `Include` names, relative to `etc_ssh`, in the order `sshd` reads them. It expands them with `glob(3)`,
+/// and so does this.
 fn included(etc_ssh: &Path, pattern: &str) -> Vec<PathBuf> {
-    let mut found = vec![if pattern.starts_with('/') {
-        PathBuf::from("/")
-    } else {
-        etc_ssh.to_owned()
-    }];
-    for part in pattern.split('/').filter(|part| !part.is_empty()) {
-        if !part.contains(['*', '?', '[']) {
-            found.iter_mut().for_each(|path| path.push(part));
-            continue;
-        }
-        found = found
-            .iter()
-            .filter_map(|folder| fs::read_dir(folder).ok())
-            .flat_map(|entries| {
-                let mut paths: Vec<_> = entries
-                    .flatten()
-                    .filter(|entry| {
-                        let name = entry.file_name();
-                        let name = name.as_encoded_bytes();
-                        // As in a shell, a hidden file has to be named.
-                        !name.starts_with(b".") && matches(part.as_bytes(), name)
-                    })
-                    .map(|entry| entry.path())
-                    .collect();
-                paths.sort();
-                paths
+    let Ok(pattern) = CString::new(etc_ssh.join(pattern).into_os_string().into_vec()) else {
+        return Vec::new();
+    };
+    // SAFETY: `glob_t` is a C struct of counts and pointers, for which zero is the state `glob` starts from.
+    let mut found: libc::glob_t = unsafe { std::mem::zeroed() };
+    // SAFETY: the pattern ends with a zero byte, there is no callback, and `found` lives until `globfree`.
+    let paths = if unsafe { libc::glob(pattern.as_ptr(), 0, None, &raw mut found) } == 0 {
+        (0..found.gl_pathc)
+            .map(|at| {
+                // SAFETY: after success `gl_pathv` holds `gl_pathc` strings that end with a zero byte.
+                let path = unsafe { CStr::from_ptr(*found.gl_pathv.add(at)) };
+                PathBuf::from(OsStr::from_bytes(path.to_bytes()))
             })
-            .collect();
-    }
-    found
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // SAFETY: `glob` filled `found`, also when it failed, and nothing borrows from it any more.
+    unsafe { libc::globfree(&raw mut found) };
+    paths
 }
 
 /// What one read of the configuration found.
@@ -191,8 +179,9 @@ impl Found {
         if depth > INCLUDES || !self.read.insert(path.clone()) {
             return Ok(());
         }
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
+        // A comment can be in any encoding.
+        let text = match fs::read(&path) {
+            Ok(text) => String::from_utf8_lossy(&text).into_owned(),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return on_err(&path, err),
         };
@@ -215,7 +204,7 @@ impl Found {
                 // An address of the loopback is one all the same: `sshd` then listens on no other by itself.
                 None => {
                     self.addresses |= words(line)
-                        .first()
+                        .and_then(|words| words.into_iter().next())
                         .is_some_and(|word| word.eq_ignore_ascii_case("listenaddress"));
                 }
             }

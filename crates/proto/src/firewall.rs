@@ -270,7 +270,7 @@ pub struct FirewallState {
 pub enum Unconfirmed {
     /// The agent has yet to try it.
     Untried,
-    /// It is loaded and waits for the Hub.
+    /// It is loaded and waits for the Hub, or `ufw` still has to drop the rules of the one that was not kept.
     Waiting,
     /// It was tried, and the confirmed table is back. The agent tries it again only when an order asks for it.
     Reverted,
