@@ -19148,82 +19148,6 @@
         }
       }
     },
-    "/api/v1/ai-router/task-guard": {
-      "post": {
-        "operationId": "ai-router-task-guard",
-        "summary": "Write, replace, or remove a development Instance's task model guard",
-        "description": "Starts an ai_router.task_guard Operation. An update replaces the policy and keeps the number of admitted requests. Instance teardown removes the guard and its usage.",
-        "tags": [
-          "Extensions"
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/IdempotencyKey"
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "instance_id"
-                ],
-                "properties": {
-                  "instance_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "The task's development Instance ID."
-                  },
-                  "allowed_models": {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 256
-                    },
-                    "maxItems": 128,
-                    "description": "Required for writes. Exact model IDs without whitespace or control characters. An empty list denies all models. Omit for removal."
-                  },
-                  "max_requests": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ],
-                    "minimum": 0,
-                    "description": "Optional lifetime limit on admitted model calls. Discovery does not count. Null or omission means unlimited. Omit for removal."
-                  },
-                  "remove": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Remove the guard and its usage. Repeating removal is safe."
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "202": {
-            "description": "The ai_router.task_guard Operation was started."
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "description": "The extension is disabled, the Hub has no serving node, or the Instance cannot be guarded."
-          },
-          "422": {
-            "description": "The guard input is invalid."
-          }
-        }
-      }
-    },
     "/api/v1/ai-router/accounts/{account}/enable": {
       "post": {
         "operationId": "ai-router-account-enable",
@@ -26757,7 +26681,7 @@
                           },
                           "turns": {
                             "type": "array",
-                            "description": "The selection each relay request to this agent froze, oldest first. A request is frozen once sent: its replay sends the same selection. Only a request the Conn Server or the task Instance's model guard refused (`refused`) takes the role's next choice. Never rewritten by a later change.",
+                            "description": "The selection each relay request to this agent froze, oldest first. A request is frozen once sent: its replay sends the same selection. Only a request the Conn Server refused (`refused`) takes the role's next choice. Never rewritten by a later change.",
                             "items": {
                               "type": "object",
                               "required": [
@@ -26787,7 +26711,7 @@
                                     "accepted",
                                     "refused"
                                   ],
-                                  "description": "`pending`: sent, the answer is not known yet or was lost. `accepted`: the Conn Server accepted it. `refused`: the Conn Server refused its model or effort, or the task Instance's model guard did."
+                                  "description": "`pending`: sent, the answer is not known yet or was lost. `accepted`: the Conn Server accepted it. `refused`: the Conn Server refused its model or effort."
                                 },
                                 "created_at": {
                                   "type": "string"
@@ -26993,7 +26917,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Hub starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. Send `guidance` to steer one more repair round of a parked task. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Hub resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Hub startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. The Hub checks the current todo contract on every first start, retry and release, and again when binding the Instance and saving the first turn. Brief verdicts are optional. A capacity or dependency wait alone leaves the task editable until provisioning reserves it. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed and installs receipt tooling. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Hub starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. Send `guidance` to steer one more repair round of a parked task. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Hub resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Hub startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. The Hub checks the current todo contract on every first start, retry and release, and again when binding the Instance and saving the first turn. Brief verdicts are optional. A capacity or dependency wait alone leaves the task editable until provisioning reserves it. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -27007,24 +26931,6 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "allowed_models": {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 256
-                    },
-                    "maxItems": 128,
-                    "description": "Exact model IDs without whitespace or control characters. Omit or send an empty list to deny all models until a guard is configured."
-                  },
-                  "max_requests": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ],
-                    "minimum": 0,
-                    "description": "Lifetime limit on admitted model calls. Discovery does not count. Null or omission means unlimited."
-                  },
                   "guidance": {
                     "type": "string",
                     "minLength": 1,
@@ -27296,7 +27202,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Cancels a task and removes its Instance and model guard. A task whose pull request merged is refused with `409 tasks.not_cancellable`, also while its cleanup failed: use `task:complete`. A merge recorded while a cancel runs wins, and the task ends `completed`. Task, subtask, handoff and agent history remains available. Orbit captures agent history at park and refreshes it before removing an awake Instance. Repeat to retry cleanup or confirm a prior cancellation. Orbit reads the pull request first, makes the task's work safe next, and only then closes the pull request and removes the Instance: a cancellation that is held or fails before that leaves both as they were. It reads the unsaved work through the Conn Server on the Instance (`GET /api/orbit/work`), and once more after the pull request closed. The Instance is removed only when the task checkout is reported and clean and no other checkout holds work. When the only work at risk is commits on the checked-out task branch that were never published, the Hub exports them as a Git bundle, proves that it restores onto the repository's default branch, stores it and goes on: the Operation's result lists it under `recovery_bundles`, and `task:recovery-bundle` downloads it. Orbit never pushes those commits. A bundle is at most 16 MiB; one that cannot be exported, proven or stored holds the cancellation. Uncommitted, untracked or stashed work, commits on another branch, another branch or a detached `HEAD` checked out, a checkout that is not a repository or could not be read, a truncated or unknown answer, a missing task checkout, or a persistent read failure keeps the Instance: the Operation fails with `409 tasks.unsaved_work` and the task is flagged `needs_attention` `unsaved_work` with what was found. Orbit never commits, pushes or discards that work, and nothing repeats a held cancellation by itself. Each request may wake a sleeping task Instance once for this check, and requests while it wakes share that wake, within 60 seconds, without holding the task: the Operation fails with `409 tasks.instance_waking`, and the cancellation runs again on its own once the wake ends. After a safety wake, the resumed step retries failed reads for up to 30 seconds. It checks the first response immediately. A wake that fails or times out keeps the Instance as unknown work; only another request wakes it again. Reading the task never wakes it. Send `force: true` to remove the Instance without the check.",
+        "description": "Cancels a task and removes its Instance. A task whose pull request merged is refused with `409 tasks.not_cancellable`, also while its cleanup failed: use `task:complete`. A merge recorded while a cancel runs wins, and the task ends `completed`. Task, subtask, handoff and agent history remains available. Orbit captures agent history at park and refreshes it before removing an awake Instance. Repeat to retry cleanup or confirm a prior cancellation. Orbit reads the pull request first, makes the task's work safe next, and only then closes the pull request and removes the Instance: a cancellation that is held or fails before that leaves both as they were. It reads the unsaved work through the Conn Server on the Instance (`GET /api/orbit/work`), and once more after the pull request closed. The Instance is removed only when the task checkout is reported and clean and no other checkout holds work. When the only work at risk is commits on the checked-out task branch that were never published, the Hub exports them as a Git bundle, proves that it restores onto the repository's default branch, stores it and goes on: the Operation's result lists it under `recovery_bundles`, and `task:recovery-bundle` downloads it. Orbit never pushes those commits. A bundle is at most 16 MiB; one that cannot be exported, proven or stored holds the cancellation. Uncommitted, untracked or stashed work, commits on another branch, another branch or a detached `HEAD` checked out, a checkout that is not a repository or could not be read, a truncated or unknown answer, a missing task checkout, or a persistent read failure keeps the Instance: the Operation fails with `409 tasks.unsaved_work` and the task is flagged `needs_attention` `unsaved_work` with what was found. Orbit never commits, pushes or discards that work, and nothing repeats a held cancellation by itself. Each request may wake a sleeping task Instance once for this check, and requests while it wakes share that wake, within 60 seconds, without holding the task: the Operation fails with `409 tasks.instance_waking`, and the cancellation runs again on its own once the wake ends. After a safety wake, the resumed step retries failed reads for up to 30 seconds. It checks the first response immediately. A wake that fails or times out keeps the Instance as unknown work; only another request wakes it again. Reading the task never wakes it. Send `force: true` to remove the Instance without the check.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -27379,7 +27285,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Completes a task whose pull request merged and removes its Instance and model guard. Under the task lock Orbit requires a confirmed merge: the merge it recorded from GitHub's merged webhook (`merged_at`), or a live GitHub read of the pull request the task published that shows it merged into the Project's default branch. Orbit never takes a closed pull request for a merged one. A merge confirmed live is recorded with its merge commit before the teardown starts, as the webhook records it. An open or closed-unmerged pull request, one merged into another branch, or a task with no published pull request is refused with `409 tasks.not_merged`; GitHub that cannot be read is refused with `503 github.unavailable`. Nothing is published and the task is not archived. A task flagged `cleanup_failed` is retried here and keeps its `merged_at` and merge commit. Task, subtask, handoff and agent history remains available, captured at park and refreshed before removing an awake Instance. A failed or partial capture preserves earlier history. Repeat to retry cleanup or confirm a prior completion. Orbit completes a parked task without requesting a wake, claiming a slot or checking unsaved work. It clears a queued completion and releases its slot. Core may wake Linux for Project teardown steps or nested fleets without a task slot. A Mac VM with Project teardown steps still needs a safety wake. For that VM and for busy or awake Instances, Orbit checks unsaved work through the Conn Server on the Instance (`GET /api/orbit/work`). When checked, the Instance is removed only when the task checkout is reported and clean and no other checkout holds work. Uncommitted, untracked, unpushed or stashed work, a checkout that is not a repository or could not be read, a truncated or unknown answer, a missing task checkout, or a persistent read failure keeps the Instance: the Operation fails with `409 tasks.unsaved_work` and the task is flagged `needs_attention` `unsaved_work` with what was found. Orbit never commits, pushes, uploads or discards that work. Orbit waits for a running wake. If needed, Orbit requests one safety wake for this check, within 60 seconds, without holding the task: the Operation fails with `409 tasks.instance_waking`, and the verb runs again on its own once the wake ends. After a safety wake, the resumed step retries failed reads for up to 30 seconds. It checks the first response immediately. A wake that fails or times out keeps the Instance as unknown work, and no retry wakes it again for the same verb. Reading the task never wakes it. Send `force: true` to remove the Instance without the check.",
+        "description": "Completes a task whose pull request merged and removes its Instance. Under the task lock Orbit requires a confirmed merge: the merge it recorded from GitHub's merged webhook (`merged_at`), or a live GitHub read of the pull request the task published that shows it merged into the Project's default branch. Orbit never takes a closed pull request for a merged one. A merge confirmed live is recorded with its merge commit before the teardown starts, as the webhook records it. An open or closed-unmerged pull request, one merged into another branch, or a task with no published pull request is refused with `409 tasks.not_merged`; GitHub that cannot be read is refused with `503 github.unavailable`. Nothing is published and the task is not archived. A task flagged `cleanup_failed` is retried here and keeps its `merged_at` and merge commit. Task, subtask, handoff and agent history remains available, captured at park and refreshed before removing an awake Instance. A failed or partial capture preserves earlier history. Repeat to retry cleanup or confirm a prior completion. Orbit completes a parked task without requesting a wake, claiming a slot or checking unsaved work. It clears a queued completion and releases its slot. Core may wake Linux for Project teardown steps or nested fleets without a task slot. A Mac VM with Project teardown steps still needs a safety wake. For that VM and for busy or awake Instances, Orbit checks unsaved work through the Conn Server on the Instance (`GET /api/orbit/work`). When checked, the Instance is removed only when the task checkout is reported and clean and no other checkout holds work. Uncommitted, untracked, unpushed or stashed work, a checkout that is not a repository or could not be read, a truncated or unknown answer, a missing task checkout, or a persistent read failure keeps the Instance: the Operation fails with `409 tasks.unsaved_work` and the task is flagged `needs_attention` `unsaved_work` with what was found. Orbit never commits, pushes, uploads or discards that work. Orbit waits for a running wake. If needed, Orbit requests one safety wake for this check, within 60 seconds, without holding the task: the Operation fails with `409 tasks.instance_waking`, and the verb runs again on its own once the wake ends. After a safety wake, the resumed step retries failed reads for up to 30 seconds. It checks the first response immediately. A wake that fails or times out keeps the Instance as unknown work, and no retry wakes it again for the same verb. Reading the task never wakes it. Send `force: true` to remove the Instance without the check.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -28026,7 +27932,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Stores the provider instance, model and optional effort a top-level task's role runs. The role's next relay request uses it: a new agent launches with it, and an agent with a conversation is reconfigured before its next prompt. A request already sent keeps the selection it was sent with, also when it is replayed; earlier turns keep the selection they ran. Allowed until the task ends, also after the first turn. An identical selection answers its current record unchanged; any other change needs the current `expected_revision`. The call does not change the task Instance's model guard: the next relay request lets the guard take the new model. Hub does not check what the Conn Server offers: an unavailable model or effort fails that turn with `turn_failed` attention (`model_refused` or `effort_refused`), with no fallback.",
+        "description": "Stores the provider instance, model and optional effort a top-level task's role runs. The role's next relay request uses it: a new agent launches with it, and an agent with a conversation is reconfigured before its next prompt. A request already sent keeps the selection it was sent with, also when it is replayed; earlier turns keep the selection they ran. Allowed until the task ends, also after the first turn. An identical selection answers its current record unchanged; any other change needs the current `expected_revision`. Hub does not check what the Conn Server offers: an unavailable model or effort fails that turn with `turn_failed` attention (`model_refused` or `effort_refused`), with no fallback.",
         "requestBody": {
           "required": true,
           "content": {
@@ -28110,7 +28016,7 @@
             }
           },
           "422": {
-            "description": "Invalid fields (`validation_failed`), or the task Instance's model guard has a fixed allowlist without the model (`tasks.model_not_allowed`): the task started with `allowed_models`, or its guard was written before its origin was recorded.",
+            "description": "Invalid fields (`validation_failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -33609,7 +33515,7 @@
           },
           "ai_router_direct_ready": {
             "type": "boolean",
-            "description": "Whether the online node sends its Instances' model requests straight to the AI router: it holds its own router key and a router to use it with. False while the node is offline, after it lost its connection until its agent reports again, on a node that forwards no models, and from an agent that uses the Hub's relay."
+            "description": "Whether the online node sends its Instances' model requests straight to the AI router: it holds its own router key and a router to use it with. False while the node is offline, after it lost its connection until its agent reports again, on a node that forwards no models, and until the node has its router key."
           },
           "reboot_required": {
             "type": [

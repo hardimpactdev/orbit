@@ -1,5 +1,5 @@
-//! Bridge-side model, annotation and device forwarding, a node's own access to the AI router, and the Hub's typed guard
-//! protocol.
+//! Bridge-side model, annotation and device forwarding, a node's own access to the AI router, and the guard messages the
+//! Hub still answers for agents of the previous release.
 
 mod access;
 mod credential;
@@ -38,23 +38,18 @@ pub use files::{
     conn_settings_path, conn_userdata_dir, is_instance_container, is_orbit_placeholder,
     is_placeholder_for, model_files, reconcile_conn_settings, without_obsolete_codex_provider,
 };
-pub use http::{
-    BridgeState, Forwarder, PeerIdentity, PeerLookup, container_environment, request_headers,
-    response_headers,
-};
+pub use http::{BridgeState, Forwarder, PeerIdentity, PeerLookup, container_environment};
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
 pub use task_guard::{
-    TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest, TaskGuards, task_guard_subject,
+    TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest, task_guard_subject,
 };
 pub use watch::{
-    Connection, PermissionRefresh, connection_options, follow, follow_access, track_connection,
+    Connection, PermissionRefresh, connection_options, follow_access, track_connection,
 };
 
 /// Fixed port on the private Instance bridge gateway.
 pub const PORT: u16 = 8319;
-/// Prefix of the internal Hub HTTP route that injects the `CLIProxyAPI` credential.
-pub const RELAY_PATH: &str = "/__orbit/ai-router";
 /// Authentication header set only by the node forwarder.
 pub const NODE_PROOF: &str = "x-orbit-model-forwarder";
 
@@ -114,19 +109,7 @@ pub struct Guards {
     pub guarded: BTreeSet<String>,
 }
 
-impl Guards {
-    fn allows(&self, container: &str, model: &str) -> bool {
-        self.models
-            .get(container)
-            .is_none_or(|allowed| allowed.contains(model))
-    }
-
-    fn tagged(&self, container: &str) -> bool {
-        self.guarded.contains(container)
-    }
-}
-
-/// Bootstrap reply. The relay origin and policy contain no upstream credential.
+/// The bootstrap reply for an agent of the previous release. The origin and policy contain no upstream credential.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     /// The Hub serves Instance credential requests for this node.
@@ -150,20 +133,6 @@ fn signature(seed: &str, container: &str) -> Hmac<Sha256> {
 pub fn placeholder(seed: &str, container: &str) -> String {
     let tag = URL_SAFE_NO_PAD.encode(signature(seed, container).finalize().into_bytes());
     format!("{container}.{tag}")
-}
-
-fn authenticate<'a>(seed: &str, token: &'a str) -> Option<&'a str> {
-    let (container, tag) = token.rsplit_once('.')?;
-    if container.is_empty()
-        || !container
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-    {
-        return None;
-    }
-    let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
-    signature(seed, container).verify_slice(&tag).ok()?;
-    Some(container)
 }
 
 fn proof_message(prefix: &str, node: &str) -> String {
@@ -225,16 +194,15 @@ fn annotation_route(method: &Method, uri: &Uri) -> bool {
     )
 }
 
-/// The model request forms accepted by both the node and the relay.
-#[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Route<'a> {
+/// The model request forms a node accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
     /// OpenAI-style model discovery.
     Models,
     /// Inference and token counting with the model in the JSON body.
     JsonModel,
     /// Gemini inference and token counting with the model in the path.
-    Gemini(&'a str),
+    Gemini,
 }
 
 /// Codex asks for its catalogue with one `client_version=<major>.<minor>.<patch>` query.
@@ -251,7 +219,7 @@ fn codex_catalogue_query(query: &str) -> bool {
 }
 
 /// Admits exact model API paths and queries, including Claude Code's fixed beta query and Codex's catalogue query.
-pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
+fn route(method: &Method, uri: &Uri) -> Option<Route> {
     match (method, uri.path(), uri.query()) {
         (&Method::GET, "/v1/models", None) => Some(Route::Models),
         (&Method::GET, "/v1/models", Some(query)) if codex_catalogue_query(query) => {
@@ -276,25 +244,22 @@ pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
             {
                 return None;
             }
-            Some(Route::Gemini(model))
+            Some(Route::Gemini)
         }
         _ => None,
     }
 }
 
-/// Puts the client key `key` of the AI router into `headers`, where the API behind `route` at `uri` reads it.
-///
-/// # Errors
-///
-/// Returns an error if the key does not fit a header.
-pub fn authorize(
+/// Puts the client key `key` of the AI router into `headers`, where the API behind `route` at `uri` reads it. Fails if the
+/// key does not fit a header.
+fn authorize(
     headers: &mut HeaderMap,
-    route: &Route<'_>,
+    route: Route,
     uri: &Uri,
     key: &str,
 ) -> Result<(), InvalidHeaderValue> {
     let own = match route {
-        Route::Gemini(_) => Some("x-goog-api-key"),
+        Route::Gemini => Some("x-goog-api-key"),
         Route::JsonModel if uri.path().starts_with("/v1/messages") => Some("x-api-key"),
         Route::Models | Route::JsonModel => None,
     };

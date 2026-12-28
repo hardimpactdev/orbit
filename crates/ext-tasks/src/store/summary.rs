@@ -207,7 +207,7 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
              WHERE s.slot_taken_at IS NULL AND s.queued_at IS NOT NULL AND s.start_requested_at IS NOT NULL
                AND s.instance_id IS NULL AND s.waiting_code IN (?2, ?3)
          )
-         SELECT s.name, s.instance_id, s.waiting_code, s.waiting_message, s.waiting_since, s.start_policy,
+         SELECT s.name, s.instance_id, s.waiting_code, s.waiting_message, s.waiting_since,
                 s.start_requested_at IS NOT NULL, s.host, s.slot_taken_at IS NOT NULL, s.start_requested_at,
                 s.reserved, s.task_id, p.position, i.wake_requested_at IS NOT NULL, i.wake_operation_id
          FROM task_starts s LEFT JOIN positions p ON p.task_id = s.task_id
@@ -220,12 +220,12 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
     .select()
     .await?;
     for row in rows {
-        let summary = page.tasks.entry(row.try_get(11)?).or_default();
+        let summary = page.tasks.entry(row.try_get(10)?).or_default();
         summary.start = Some(start_row(&row)?);
-        summary.position = row.try_get(12)?;
+        summary.position = row.try_get(11)?;
         summary.wake = crate::wake::WakeRecord {
-            requested: row.try_get(13)?,
-            operation: row.try_get(14)?,
+            requested: row.try_get(12)?,
+            operation: row.try_get(13)?,
         };
     }
 

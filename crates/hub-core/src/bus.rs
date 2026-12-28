@@ -1195,6 +1195,12 @@ pub mod fake {
                 .public()
         }
 
+        /// Opens what the Hub sealed to `node`, for a test that runs another part of that node itself.
+        pub fn open_sealed(&self, node: &str, sealed: &str) -> Option<Vec<u8>> {
+            let keys = self.keys.lock().expect("fake agent lock poisoned");
+            keys.get(node)?.open_sealed(sealed).ok()
+        }
+
         /// Holds every receipt, or (false) none.
         pub fn hold(&self, hold: bool) {
             self.hold.store(hold, Ordering::SeqCst);

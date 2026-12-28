@@ -4,21 +4,24 @@
 //!   repeated fetch returns the same one, also after the node's NATS key changes;
 //! - a revocation is durable: repeated fetches and checks see it; siblings and `default` keep working;
 //! - an Instance destroy revokes its credential through the extension's teardown;
-//! - a restricted task Instance or an Instance with a task guard is tagged guarded; an unrestricted development or
-//!   feature Instance without a guard is untagged and keeps every model;
+//! - no Instance is tagged as guarded, not even a restricted task Instance or one an earlier Hub guarded, and an agent of
+//!   the previous release hears so in every message;
 //! - production Instances and other nodes' Instances get no credential.
 //!
 //! The offline tests call the authenticated request handler with the Hub host. The live tests need a
 //! `nats-server`: run them with `ORBIT_TEST_NATS_SERVER` set and `--ignored`.
 
+use std::time::Duration;
+
 use chrono::Utc;
+use futures::StreamExt as _;
 use laravel::{Application, crypt::Encrypted, model::FillValue};
 use nkeys::KeyPair;
 use orbit_ai_forwarder::{
     CredentialClient, CredentialDecision, CredentialRequest, InstanceCredential,
 };
 use orbit_extension::Host;
-use orbit_hub_core::testing::CredentialFixture;
+use orbit_hub_core::{node_requests::NodeRequests, testing::CredentialFixture};
 
 use crate::{db, nats_auth::tests::Live};
 
@@ -273,7 +276,7 @@ async fn live_nats_ai_router_credentials_are_random_per_instance_and_revocation_
 
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_ai_router_credentials_tag_guarded_containers_and_allow_unguarded_ones() {
+async fn live_nats_ai_router_credentials_are_never_guarded_and_never_for_production() {
     let (live, app, keys) = hub().await;
     app.scope(async || {
         let ([node, _], (default, task, guarded)) = fleet(&live, &keys).await;
@@ -288,31 +291,27 @@ async fn live_nats_ai_router_credentials_tag_guarded_containers_and_allow_unguar
             guarded,
         )
         .await;
-
-        // An unrestricted development or feature Instance without a guard is untagged: every model stays open to it.
-        let (default_key, tagged) = issued(&node, default).await;
-        assert!(!tagged);
-        assert_eq!(
-            node.check(&default_key).await,
-            CredentialDecision::Verified {
-                instance_id: default,
-                guarded: false
-            }
-        );
-        // A restricted task Instance and an Instance with a written guard are tagged by the Hub.
-        for id in [task, guarded] {
+        for id in [default, task, guarded] {
             let (key, tagged) = issued(&node, id).await;
-            assert!(tagged, "Instance {id}");
+            assert!(!tagged, "Instance {id}");
+            // As an earlier Hub recorded it.
+            exec(
+                "UPDATE ai_router_instance_credentials SET guarded = 1 WHERE instance_id = ?1",
+                id,
+            )
+            .await;
+            assert_eq!(issued(&node, id).await, (key.clone(), false));
             assert_eq!(
                 node.check(&key).await,
                 CredentialDecision::Verified {
                     instance_id: id,
-                    guarded: true
+                    guarded: false
                 }
             );
         }
 
         // A production Instance never gets a credential.
+        let (default_key, _) = issued(&node, default).await;
         exec(
             "UPDATE instances SET kind = 'production' WHERE id = ?1",
             default,
@@ -326,6 +325,106 @@ async fn live_nats_ai_router_credentials_tag_guarded_containers_and_allow_unguar
             node.check(&default_key).await,
             CredentialDecision::InstanceDenied
         );
+    })
+    .await;
+}
+
+/// What a Hub at `437e9493` holds `guarded` against before each task turn (its `InstanceCredentials::ready`): it refuses
+/// the turn with `ai_router.credential_mismatch` when they differ, and never retries.
+async fn as_the_previous_hub_checks(id: i64) -> (bool, bool) {
+    let row = db::sql(
+        "SELECT guarded,
+                EXISTS (SELECT 1 FROM instance_restricted_guests WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM ai_router_guarded_instances WHERE instance_id = ?1)
+         FROM ai_router_instance_credentials WHERE instance_id = ?1",
+    )
+    .unwrap()
+    .bind(id)
+    .select_one()
+    .await
+    .unwrap()
+    .unwrap();
+    (row.try_get(0).unwrap(), row.try_get(1).unwrap())
+}
+
+/// A rollback stops this Hub first. It then answers no node any more, and the previous Hub finds each record as it
+/// expects it, so a task this Hub started goes on without a repair or another credential.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_stopping_hub_hands_its_credentials_back_to_the_previous_release() {
+    let (live, app, keys) = hub().await;
+    app.scope(async || {
+        let ([node, _], (default, task, marked)) = fleet(&live, &keys).await;
+        enable_models().await;
+        db::instances::restrict_guest(task).await.unwrap();
+        exec(
+            "INSERT INTO ai_router_guarded_instances (instance_id) VALUES (?1)",
+            marked,
+        )
+        .await;
+        let held = [
+            issued(&node, default).await,
+            issued(&node, task).await,
+            issued(&node, marked).await,
+        ];
+        // An unrestricted Instance an earlier Hub tagged for a guard that is gone.
+        exec(
+            "UPDATE ai_router_instance_credentials SET guarded = 1 WHERE instance_id = ?1",
+            default,
+        )
+        .await;
+        assert_eq!(as_the_previous_hub_checks(default).await, (true, false));
+        for id in [task, marked] {
+            assert_eq!(as_the_previous_hub_checks(id).await, (false, true));
+        }
+
+        let fixture = app.resolve::<CredentialFixture>().await;
+        let host = app.resolve::<dyn Host>().await;
+        // The process under test answers on a prefix of its own, beside the application's responder.
+        let subject = orbit_ai_forwarder::credential_subject("stopping", "*");
+        let requests = NodeRequests::subscribe(&live.hub, subject).await.unwrap();
+        live.hub.flush().await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let stopped = Box::pin(async move { drop(stopped.await) });
+        let inbox = format!("{}.fetch", orbit_proto::subject::inbox(NODE));
+        let mut answers = live.hub.subscribe(inbox.clone()).await.unwrap();
+        let mut ask = async || {
+            let subject = orbit_ai_forwarder::credential_subject("stopping", NODE);
+            let request = serde_json::to_vec(&CredentialRequest::Fetch { instance_id: task });
+            let request = request.unwrap().into();
+            let sent = live
+                .hub
+                .publish_with_reply(subject, inbox.clone(), request)
+                .await;
+            sent.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), answers.next())
+                .await
+                .ok()?
+        };
+        let ((), ()) = tokio::join!((fixture.serve)(&*host, requests, stopped), async {
+            let answer = ask().await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<CredentialDecision>(&answer.payload).unwrap(),
+                CredentialDecision::Issued {
+                    instance_id: task,
+                    credential: held[1].0.clone(),
+                    guarded: false,
+                }
+            );
+            assert_eq!(as_the_previous_hub_checks(task).await, (false, true));
+            stop.send(()).unwrap();
+        });
+        let nobody = ask().await.unwrap().status;
+        assert_eq!(nobody, Some(async_nats::StatusCode::NO_RESPONDERS));
+        assert_eq!(as_the_previous_hub_checks(default).await, (false, false));
+        for id in [task, marked] {
+            assert_eq!(as_the_previous_hub_checks(id).await, (true, true));
+        }
+        // The same credentials, and still no guard for an agent, should this Hub come back.
+        for (id, held) in [default, task, marked].into_iter().zip(held) {
+            assert_eq!(issued(&node, id).await, held);
+            assert!(!held.1);
+        }
     })
     .await;
 }
@@ -373,10 +472,10 @@ async fn mac_credential_api_fetch_offline(app: Application) {
     let CredentialDecision::Issued {
         credential,
         instance_id,
-        guarded: true,
+        guarded: false,
     } = first
     else {
-        panic!("expected a guarded VM credential")
+        panic!("expected a VM credential")
     };
     assert_eq!(instance_id, id);
     assert_eq!(credential.instance_id(), Some(id));
@@ -434,7 +533,7 @@ async fn mac_credential_api_verify_offline(app: Application) {
     ));
     let unissued = CredentialDecision::Unissued {
         instance_id: id,
-        guarded: true,
+        guarded: false,
     };
     assert_eq!(verify(&placeholder).await, unissued);
     assert_eq!(
@@ -446,7 +545,7 @@ async fn mac_credential_api_verify_offline(app: Application) {
     assert_eq!(verify(&placeholder).await, CredentialDecision::Unknown);
     let verified = CredentialDecision::Verified {
         instance_id: id,
-        guarded: true,
+        guarded: false,
     };
     assert_eq!(verify(&first).await, verified);
     let fixture = app.resolve::<CredentialFixture>().await;

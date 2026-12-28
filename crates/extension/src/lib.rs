@@ -479,10 +479,6 @@ pub trait Extension: Send + Sync + 'static {
         None
     }
 
-    /// Registers private data-plane routes for authenticated app-dev nodes.
-    /// These routes are outside the operator API and are responsible for checking their extension switch.
-    fn node_routes(&self, _router: &mut laravel::routing::Router) {}
-
     /// Event types available on the fleet and profile subjects, respectively.
     fn live_event_types(&self) -> live::EventTypes {
         live::EventTypes::default()
@@ -565,6 +561,13 @@ pub trait Extension: Send + Sync + 'static {
     /// Checks extension-owned records before a `generic` Project becomes a repository Project, in the
     /// `project:update` transaction. Runs even while disabled. Returning a refusal rolls the transaction back.
     fn converting_project(&self, _project_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Runs once an Instance's destroy is committed, before any step of it, and once a failed or cancelled
+    /// destroy left the Instance's record. The record tells which. Runs outside the SQLite transaction, even while
+    /// disabled, and to its end: a cancel request does not stop its waits.
+    fn instance_removal_changed(&self, _instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

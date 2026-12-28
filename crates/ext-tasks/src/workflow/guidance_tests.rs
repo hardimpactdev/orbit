@@ -278,14 +278,11 @@ async fn guidance_survives_a_conflict_round_that_replaces_the_review(_app: Appli
 /// Everything a refused start must leave as it was.
 async fn state(fake: &Fake, task: i64) -> Value {
     let row = tasks::find(task).await.unwrap();
-    let binding = tasks_store::start_record(task).await.unwrap();
     let retry = retries::get(task, RetryKind::Wake).await.unwrap();
     json!({
         "status": row.status,
         "attention": row.attention.map(|a| (a.reason.as_str().to_owned(), a.message)),
         "workflow": store::workflow(task).await.unwrap(),
-        "start_policy": binding.and_then(|binding| binding.start_policy),
-        "applied_policy": tasks_store::applied_policy(task).await.unwrap(),
         "retry": retry.map(|retry| (retry.attempts, retry.last_error)),
         "wake": tasks_store::wake_requested(task).await.unwrap(),
         "operations": fake.operation_inputs().len(),
@@ -313,10 +310,6 @@ async fn refused(fake: &Arc<Fake>, task: i64, guidance: &str) {
 #[laravel::test(app = app)]
 async fn guidance_repeated_while_the_instance_wakes_is_added_once(_app: Application) {
     let group = at_review_limit().await;
-    let guard = r#"{"allowed_models":["claude-opus-5-5"],"max_requests":7}"#;
-    tasks_store::set_applied_policy(group.id, Some(guard))
-        .await
-        .unwrap();
     let fake = fake("asleep").await;
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
@@ -335,14 +328,6 @@ async fn guidance_repeated_while_the_instance_wakes_is_added_once(_app: Applicat
     assert_eq!(sent.len(), 1);
     assert!(sent[0].contains("Finding 2."), "{}", sent[0]);
     assert_eq!(count(&sent[0], GUIDANCE), 1, "{}", sent[0]);
-    // Guidance alone rewrites neither the guard nor its request limit.
-    assert_eq!(
-        tasks_store::applied_policy(group.id)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(guard)
-    );
 }
 
 #[laravel::test(app = app)]
@@ -398,11 +383,8 @@ async fn guidance_no_unsent_implementer_turn_can_use_is_refused_without_a_trace(
 }
 
 #[laravel::test(app = app)]
-async fn guidance_on_a_todo_task_keeps_its_retry_and_kept_start_policy(_app: Application) {
+async fn guidance_on_a_todo_task_keeps_its_retry(_app: Application) {
     let task = super::durable_start_tests::task("todo", NAME).await;
-    tasks_store::restore_start_policy(task, r#"{"max_requests":7}"#)
-        .await
-        .unwrap();
     tasks_store::sql("UPDATE task_instances SET start_requested_at = NULL WHERE task_id = ?1")
         .unwrap()
         .bind(task)
@@ -411,10 +393,6 @@ async fn guidance_on_a_todo_task_keeps_its_retry_and_kept_start_policy(_app: App
         .unwrap();
     let fake = fake("awake").await;
     refused(&fake, task, GUIDANCE).await;
-    assert_eq!(
-        state(&fake, task).await["start_policy"],
-        r#"{"max_requests":7}"#
-    );
     assert_eq!(fake.clone_calls(), 0);
     assert_ne!(
         tasks_store::start_record(task)

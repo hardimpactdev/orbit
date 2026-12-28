@@ -130,7 +130,7 @@ pub(super) async fn setup(
     if moves {
         router_keys::leave(&*host, previous.as_ref(), save).await?;
     } else if let Some(new) = &new_client_key {
-        let saved = router_keys::succeed_relay(&*host, &present, new, save).await;
+        let saved = router_keys::succeed_own(&*host, &present, new, save).await;
         if saved.is_err() {
             // The router can have the key of the setup that was not saved.
             node_access::refresh_keys(access.clone(), host.clone());

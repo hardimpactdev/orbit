@@ -1,0 +1,14 @@
+{
+  "version": {
+    "hub": "00000000-0000-0000-0000-000000000001",
+    "revision": 2
+  },
+  "change": {
+    "change": "issued",
+    "instance_id": 7,
+    "credential": {
+      "digest": "a9NxFufTZpIguJA5OiibyKB9D34GKMdsxIUQAii7uA4",
+      "guarded": true
+    }
+  }
+}

@@ -243,7 +243,7 @@ pub struct AgentState {
     /// The public half of the node's seal key (base64 X25519).
     pub seal_key: String,
     /// Whether the node sends its Instances' model requests straight to the AI router now: it holds its own router key and
-    /// a router to use it with. False from an agent that does not report it, which uses the Hub's relay.
+    /// a router to use it with. False from an agent that does not report it.
     #[serde(default)]
     pub ai_router_direct_ready: bool,
     /// The Hub's ed25519 public key the agent pinned, unpadded base64url ([`crate::Heartbeat::hub_public_key`]).

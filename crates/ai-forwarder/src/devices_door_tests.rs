@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use super::*;
-use crate::{devices::Devices, http::BridgeState};
+use crate::devices::Devices;
 
 const NODES: &str = "/api/v1/devices/nodes";
 const MINI: &str = "/api/v1/devices/nodes/mini";
@@ -34,7 +34,7 @@ struct Mac {
     spent: Mutex<HashSet<String>>,
     connections: std::sync::atomic::AtomicUsize,
     /// While true, no screenshot gets its answer.
-    slow: watch::Sender<bool>,
+    slow: tokio::sync::watch::Sender<bool>,
     /// Answers any frame with `done`, whatever it asked.
     confused: std::sync::atomic::AtomicBool,
 }
@@ -169,10 +169,9 @@ struct Fleet {
 }
 
 impl Fleet {
-    /// The Linux door with model forwarding off, for [`SIBLING_A`]. No task policy exists: it must not matter.
+    /// The Linux door with model forwarding off, for [`SIBLING_A`].
     async fn start() -> Self {
         let records = Arc::new(Hub::default());
-        records.tag(SIBLING_A, None);
         let key = records.key(SIBLING_A);
         let (policy, mac) = (Arc::new(Policy::default()), Arc::new(Mac::default()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -188,27 +187,18 @@ impl Fleet {
         let origin = hub(Arc::clone(&policy)).await;
         let sender = Arc::new(Mutex::new(format!("instance-{SIBLING_A}")));
         let owner = Arc::clone(&sender);
-        let mut forwarder = Forwarder::with(
-            Authentication::Issued(Arc::<Hub>::clone(&records)),
-            "",
-            watch::channel(None).1,
-            Arc::<Hub>::clone(&records),
-        )
+        let mut forwarder = Forwarder::new(Arc::clone(&records), Arc::clone(&records), move || {
+            Box::pin(std::future::ready(Some(BridgeState {
+                models: false,
+                origin: Some(origin),
+                proof: PROOF.into(),
+            })))
+        })
         .unwrap()
         .with_peer_identity(move |_| {
             let owner = owner.lock().unwrap().clone();
             Box::pin(async move { PeerIdentity::Container(owner) })
         });
-        forwarder.bridge = Some(Arc::new(move || {
-            Box::pin(async move {
-                Some(BridgeState {
-                    models: false,
-                    guards: None,
-                    origin: Some(origin),
-                    proof: PROOF.into(),
-                })
-            })
-        }));
         forwarder.devices = Some(Devices::for_relay(relay.port()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let door = listener.local_addr().unwrap();

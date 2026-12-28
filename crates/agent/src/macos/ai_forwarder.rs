@@ -2,12 +2,11 @@
 //!
 //! Model and annotation requests share one identity. The Instance credential is checked
 //! after the bridge peer resolves to that same live clone: a model request against the
-//! node's own copy of the active credentials once the node holds a router key
-//! ([`orbit_ai_forwarder::Access`]), everything else by the Hub. A first-start placeholder
-//! also needs an explicit unissued decision on every request. The snapshot contains no
-//! credentials and can only shrink.
+//! node's own copy of the active credentials ([`orbit_ai_forwarder::Access`]), an annotation
+//! request by the Hub. A first-start placeholder also needs an explicit unissued decision on
+//! every request. The list of first-start clones contains no credentials and can only shrink.
 //!
-//! With a router key, model requests go straight to the AI router. The agent keeps the key
+//! Model requests go straight to the AI router with the node's own key. The agent keeps the key
 //! in memory and follows its access state also without a clone, so the first clone finds it.
 //!
 //! Create registers the address before installing model.env. A restart lists
@@ -21,8 +20,7 @@
 //! The agent publishes ownership before admitting a guest and keeps both in-process listeners available
 //! until a PID-specific probe confirms handover. Only shared-network guests can use the services.
 //!
-//! While a clone exists, failed guard subscriptions retry after a short delay. Reconnects and clone registrations
-//! wake retries immediately. The state sync's wake only checks the listener. Repeated failures warn once.
+//! The state sync's wake only checks the listener.
 //!
 //! macOS needs no `pf` rule for this: `pf` is disabled by default and Orbit installs no anchor, so the clone's
 //! connection to the bridge address reaches the listener out of the box. A host that enables `pf` with a default
@@ -39,14 +37,12 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use anyhow::Context as _;
 use orbit_ai_forwarder::codex_config as codex_config_for;
 use orbit_ai_forwarder::{
-    Access, CredentialClient, CredentialDecision, CredentialVerifier, Forwarder,
-    InstanceCredential, PORT, PeerIdentity, Pending, TaskGuardClient, Upstream, Upstreams,
-    container_environment, is_placeholder_for, placeholder,
+    Access, BridgeState, CredentialClient, CredentialDecision, CredentialVerifier, Forwarder,
+    InstanceCredential, PORT, PeerIdentity, Pending, Upstream, Upstreams, container_environment,
+    is_placeholder_for, placeholder,
 };
 #[cfg(target_os = "macos")]
-use orbit_ai_forwarder::{
-    PermissionRefresh, connection_options, follow, follow_access, node_proof,
-};
+use orbit_ai_forwarder::{PermissionRefresh, connection_options, follow_access, node_proof};
 #[cfg(target_os = "macos")]
 use orbit_proto::seal::SealKey;
 #[cfg(target_os = "macos")]
@@ -86,15 +82,13 @@ impl PlaceholderCandidates {
 
 type Address = Arc<OnceLock<IpAddr>>;
 
-/// The Instances that exist on this node, a counter that moves whenever one is registered, and one that moves on
-/// every wake (a registration included).
+/// The Instances that exist on this node, and a counter that moves on every wake (a registration included).
 #[derive(Debug)]
 pub(crate) struct Clones {
     live: Mutex<BTreeMap<u64, Address>>,
     owners: Mutex<Option<Owners>>,
     legacy: Mutex<Option<PlaceholderCandidates>>,
     resolving: tokio::sync::Mutex<()>,
-    registrations: watch::Sender<u64>,
     wakes: watch::Sender<u64>,
 }
 
@@ -173,7 +167,6 @@ impl Clones {
             owners: Mutex::new(None),
             legacy: Mutex::new(None),
             resolving: tokio::sync::Mutex::new(()),
-            registrations: watch::channel(0).0,
             wakes: watch::channel(0).0,
         }
     }
@@ -263,18 +256,12 @@ impl Clones {
         }
         self.live().insert(instance_id, slot);
         self.changed();
-        self.registrations.send_modify(|count| *count += 1);
         self.wake();
     }
 
-    /// Recheck the services listener without restarting the guard follower.
+    /// Recheck the services listener.
     pub(crate) fn wake(&self) {
         self.wakes.send_modify(|count| *count += 1);
-    }
-
-    /// Whether the Hub's guards are worth following: only a clone's model requests need them.
-    fn follows_guards(&self) -> bool {
-        !self.live().is_empty()
     }
 
     /// Retire the address even if a concurrent status lookup is still in flight.
@@ -354,34 +341,8 @@ impl Clones {
         self.live().keys().any(|&id| identity(id) == name)
     }
 
-    fn registrations(&self) -> watch::Receiver<u64> {
-        self.registrations.subscribe()
-    }
-
     pub(super) fn wakes(&self) -> watch::Receiver<u64> {
         self.wakes.subscribe()
-    }
-}
-
-/// Warns about a failure once per change: the same failure again is only logged at debug level until it changes or a
-/// run succeeds.
-#[derive(Debug, Default)]
-struct WarnOnce {
-    last: Option<String>,
-}
-
-impl WarnOnce {
-    /// Whether `failure` is new and deserves a warning.
-    fn first(&mut self, failure: &str) -> bool {
-        if self.last.as_deref() == Some(failure) {
-            return false;
-        }
-        self.last = Some(failure.to_owned());
-        true
-    }
-
-    fn clear(&mut self) {
-        self.last = None;
     }
 }
 
@@ -624,51 +585,35 @@ pub(crate) struct Settings {
     pub(crate) subject_prefix: String,
 }
 
-/// Follows the Hub's guards and serves the bridge for as long as the agent runs.
+/// The in-process services door, which covers the bridge while the standalone one is not up. It holds the agent's own
+/// memory, so it needs no checks socket. The peer lookup already requires the clone's address.
+fn in_process(
+    credentials: impl CredentialVerifier + 'static,
+    upstreams: MacUpstreams,
+    policies: &Path,
+    proof: &str,
+) -> anyhow::Result<Forwarder> {
+    let access = Arc::clone(&upstreams.access);
+    let (policies, proof) = (policies.to_owned(), proof.to_owned());
+    Forwarder::new(credentials, upstreams, move || {
+        let (heard, policies, proof) = (access.origin(), policies.clone(), proof.clone());
+        Box::pin(async move {
+            Some(BridgeState {
+                models: true,
+                origin: crate::proxy_checks::hub_origin(heard, &policies).await,
+                proof,
+            })
+        })
+    })
+}
+
+/// Follows the node's access to the AI router and serves the bridge for as long as the agent runs.
 ///
-/// Only the agent holds the NATS credentials used to follow guards and verify requests.
+/// Only the agent holds the NATS credentials used to follow it and to verify requests.
 #[cfg(target_os = "macos")]
 pub(crate) async fn run(settings: Settings) {
     if let Err(error) = supervise(settings, &CLONES).await {
         tracing::error!(%error, "model forwarder stopped");
-    }
-}
-
-/// A Hub restart can leave NATS connected with no responder for the initial snapshot.
-async fn retry_guards<F: Future<Output = anyhow::Result<()>>>(
-    clones: &Clones,
-    mut connection: orbit_ai_forwarder::Connection,
-    mut subscribe: impl FnMut() -> F,
-) {
-    let mut registered = clones.registrations();
-    let mut warned = WarnOnce::default();
-    loop {
-        if !clones.follows_guards() {
-            if registered.changed().await.is_err() {
-                return;
-            }
-            continue;
-        }
-        // Only events during this attempt or its backoff should shorten the delay.
-        connection.mark_unchanged();
-        registered.mark_unchanged();
-        let result = subscribe().await;
-        match &result {
-            Ok(()) => warned.clear(),
-            Err(error) => {
-                let error = error.to_string();
-                if warned.first(&error) {
-                    tracing::warn!(%error, "model guards stopped, retrying");
-                } else {
-                    tracing::debug!(%error, "model guards stopped again");
-                }
-            }
-        }
-        tokio::select! {
-            changed = connection.changed() => if changed.is_err() { return },
-            changed = registered.changed() => if changed.is_err() { return },
-            () = tokio::time::sleep(std::time::Duration::from_secs(2)), if result.is_err() => {}
-        }
     }
 }
 
@@ -691,7 +636,6 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
         .await
         .context("connect the model forwarder to NATS")?;
     refresh.attach(&client);
-    let (current, snapshot) = watch::channel(None);
 
     let policy_connection = connection.clone();
     let policy = |directory| {
@@ -703,15 +647,6 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
             directory,
         )
     };
-    let guards = retry_guards(clones, connection.clone(), || {
-        follow(
-            &client,
-            &settings.subject_prefix,
-            &settings.node,
-            connection.clone(),
-            current.clone(),
-        )
-    });
     let open = |sealed: &str| crate::credentials::open_text(&settings.seal, sealed);
     let access = follow_access(
         &client,
@@ -735,33 +670,30 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
         hub: CredentialClient::new(client.clone(), &settings.subject_prefix, &settings.node),
         clones: Arc::clone(clones),
     };
-    let tasks = || TaskGuardClient::new(client.clone(), &settings.subject_prefix, &settings.node);
-    let fallback = || {
+    let fallback = |policies: &Path| {
         Ok(
-            Forwarder::issued(credentials(), &proof, snapshot.clone(), tasks())?
-                .with_direct(upstreams())?
-                .with_peer_identity(peer_resolver(
-                    Arc::clone(clones),
-                    Arc::clone(&settings.address),
-                )),
+            in_process(credentials(), upstreams(), policies, &proof)?.with_peer_identity(
+                peer_resolver(Arc::clone(clones), Arc::clone(&settings.address)),
+            ),
         )
     };
     let read = Arc::clone(&settings.address);
-    let checks = crate::proxy_checks::Checks {
-        credentials: credentials(),
-        tasks: tasks(),
-        upstreams: upstreams(),
-        guards: snapshot.clone(),
-        active: move || {
-            let address = Arc::clone(&read);
-            async move { clones.resolve_missing(move |id| address(id)).await }
-        },
+    let checks = |listener, policies| {
+        let checks = crate::proxy_checks::Checks {
+            credentials: credentials(),
+            upstreams: upstreams(),
+            origin: crate::proxy_checks::origin(Arc::clone(&ACCESS), policies),
+            active: move || {
+                let address = Arc::clone(&read);
+                async move { clones.resolve_missing(move |id| address(id)).await }
+            },
+        };
+        checks.serve(listener)
     };
     tokio::select! {
-        () = guards => anyhow::bail!("the model guard follower ended"),
         result = access => result.context("the model access follower ended"),
         () = ready => anyhow::bail!("the model access state ended"),
-        result = super::proxy_job::manage(&settings.state, clones, &proof, |listener| checks.serve(listener), policy, fallback) => result,
+        result = super::proxy_job::manage(&settings.state, clones, &proof, checks, policy, fallback) => result,
     }
 }
 
@@ -846,7 +778,7 @@ mod tests {
         assert_eq!(error.phase(), Some("model"));
         assert!(!host.has_vm("orbit-task-7"));
         assert!(host.copies.borrow().is_empty());
-        assert!(!clones.follows_guards());
+        assert!(!clones.admits("instance-7"));
     }
 
     fn inventory() -> FakeHost {
@@ -918,8 +850,25 @@ mod tests {
         }
     }
 
-    // Exercise both real HTTP entry points. With no policy snapshot, an authenticated
-    // request reaches the guard/relay check without contacting an upstream.
+    /// The node's copy of the Hub's record, reduced to the same answer, without a router key.
+    struct Node(Arc<Clones>, fn() -> CredentialDecision);
+    impl Upstreams for Node {
+        fn upstream<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, Upstream> {
+            Box::pin(async {
+                let hub = MacCredentials {
+                    hub: Hub(self.1),
+                    clones: Arc::clone(&self.0),
+                };
+                match hub.verify(key).await {
+                    CredentialDecision::Verified { .. } => Upstream::Unrouted,
+                    decision => Upstream::Refused(decision),
+                }
+            })
+        }
+    }
+
+    // Exercise both real HTTP entry points. Without a router key or a Hub address, an
+    // authenticated request stops there without contacting an upstream.
     async fn request(
         clones: &Arc<Clones>,
         key: &str,
@@ -939,19 +888,19 @@ mod tests {
         code: &str,
     ) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let client = async_nats::ConnectOptions::new()
-            .retry_on_initial_connect()
-            .connect("nats://127.0.0.1:1")
-            .await
-            .unwrap();
-        let forwarder = Forwarder::issued(
+        let forwarder = Forwarder::new(
             MacCredentials {
                 hub: Hub(decision),
                 clones: Arc::clone(clones),
             },
-            "proof",
-            watch::channel(None).1,
-            TaskGuardClient::new(client, "test", "node"),
+            Node(Arc::clone(clones), decision),
+            || {
+                Box::pin(std::future::ready(Some(BridgeState {
+                    models: true,
+                    origin: None,
+                    proof: "proof".into(),
+                })))
+            },
         )
         .unwrap();
         let resolve = peer_resolver(Arc::clone(clones), Arc::new(|_| None));
@@ -966,7 +915,7 @@ mod tests {
             guest.read_to_string(&mut response).await.unwrap();
             let expected = if code == "authenticated" {
                 if path == "/v1/models" {
-                    "model_guards_unavailable"
+                    "model_router_unavailable"
                 } else {
                     "model_relay_unavailable"
                 }
@@ -1050,6 +999,7 @@ mod tests {
                 hub: uuid::Uuid::nil(),
                 revision,
             },
+            origin: None,
             router: Some(orbit_ai_forwarder::SealedRouter {
                 url: "https://router.test".into(),
                 sealed_key: "synthetic".into(),
@@ -1078,7 +1028,7 @@ mod tests {
     fn mac_credential_ends_before_the_destroy_runs_and_stays_ended_when_it_fails() {
         let (access, clones) = (Access::default(), Clones::new());
         let key = InstanceCredential::new(KEY.into());
-        let admitted = || matches!(access.upstream(&key, |_| false), Upstream::Direct { .. });
+        let admitted = || matches!(access.upstream(&key, |_| false), Upstream::Direct(_));
         let refused =
             || access.upstream(&key, |_| false) == Upstream::Refused(CredentialDecision::Revoked);
         assert!(access.replace(access_state(1), &open));
@@ -1117,18 +1067,69 @@ mod tests {
         };
         let legacy = InstanceCredential::new(placeholder(SEED, "instance-7"));
         let forged = InstanceCredential::new(placeholder("other seed", "instance-7"));
-        assert_eq!(node.upstream(&legacy).await, Upstream::Relay);
+        assert_eq!(
+            node.upstream(&legacy).await,
+            Upstream::Refused(CredentialDecision::Unavailable)
+        );
         let mut state = access_state(1);
         state.credentials.clear();
         state.unissued.insert(7, true);
         node.access.replace(state, &open);
         let answer = node.upstream(&legacy).await;
-        assert!(matches!(answer, Upstream::Direct { guarded: true, .. }));
+        assert!(matches!(answer, Upstream::Direct(_)));
         let unknown = Upstream::Refused(CredentialDecision::Unknown);
         assert_eq!(node.upstream(&forged).await, unknown);
         // The Hub issued a credential since.
         node.access.replace(access_state(2), &open);
         assert_eq!(node.upstream(&legacy).await, unknown);
+    }
+
+    /// The in-process door of a Mac that just started, beside a Hub at `437e9493`: its recorded documents name no origin
+    /// and tag the clone as guarded. A Hub that names its origin wins over the internet policy.
+    #[tokio::test]
+    async fn mac_cold_start_beside_the_previous_hub_keeps_direct_models_and_annotations() {
+        use crate::proxy_checks::testing::{self, Site, annotation, model};
+
+        let (router, hub, next) = (
+            Site::start().await,
+            Site::start().await,
+            Site::start().await,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let policy = json!({"revision": 1, "origin": hub.address, "instances": {}});
+        std::fs::write(dir.path().join("egress.json"), policy.to_string()).unwrap();
+        let clones = Arc::new(Clones::new());
+        clones.register(7, Some(IP));
+        let access = Arc::<Access>::default();
+        let state = testing::previous_state(router.address);
+        assert!(state.origin.is_none());
+        assert!(access.replace(state, &testing::open));
+
+        let credentials = MacCredentials {
+            hub: Hub(verified),
+            clones: Arc::clone(&clones),
+        };
+        let upstreams = MacUpstreams {
+            access: Arc::clone(&access),
+            clones: Arc::clone(&clones),
+        };
+        let resolve = peer_resolver(Arc::clone(&clones), Arc::new(|_| None));
+        let door = in_process(credentials, upstreams, dir.path(), "signed")
+            .unwrap()
+            .with_peer_identity(move |_| resolve(IP));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(door.serve(listener, |_| true));
+
+        model(address, 'A', &router).await;
+        annotation(address, 'A', &hub, "signed").await;
+        assert!(access.apply(testing::previous_issued(), &testing::open));
+        model(address, 'B', &router).await;
+
+        let mut upgraded = testing::previous_state(router.address);
+        upgraded.origin = Some(next.address);
+        access.replace(upgraded, &testing::open);
+        annotation(address, 'A', &next, "signed").await;
     }
 
     #[tokio::test]
@@ -1367,11 +1368,8 @@ mod tests {
         clones
             .restore(dir.path(), &FakeHost::default(), seed, |_| unissued())
             .unwrap();
-        let mut registered = clones.registrations();
         let env = admit_in(&clones, 7, None, issued).unwrap();
         assert!(clones.admits("instance-7"));
-        assert!(registered.has_changed().unwrap());
-        registered.mark_unchanged();
         let token = KEY;
         let key = placeholder(SEED, "instance-7");
         assert!(!env.contains(&key));
@@ -1462,147 +1460,18 @@ mod tests {
         assert!(clones.admits("instance-7"));
     }
 
-    /// A wake (such as the 30 s state sync) checks the listener only: the guard follower is not restarted.
     #[test]
-    fn waking_moves_only_the_wake_counter_without_admitting_anyone() {
+    fn a_wake_or_a_registration_moves_the_counter_the_listener_waits_on() {
         let clones = Clones::new();
-        let woken = clones.wakes();
-        let registered = clones.registrations();
+        let mut woken = clones.wakes();
         clones.wake();
         assert!(woken.has_changed().unwrap());
-        assert!(!registered.has_changed().unwrap());
         assert!(!clones.admits("instance-7"));
-    }
-
-    #[test]
-    fn registering_moves_both_counters_the_forwarder_waits_on() {
-        let clones = Clones::new();
-        let mut registered = clones.registrations();
-        let mut woken = clones.wakes();
-        assert!(!registered.has_changed().unwrap());
+        woken.mark_unchanged();
         clones.register(7, None);
-        assert!(registered.has_changed().unwrap());
         assert!(woken.has_changed().unwrap());
-        registered.mark_unchanged();
         woken.mark_unchanged();
         clones.revoke(7);
-        assert!(!registered.has_changed().unwrap());
         assert!(!woken.has_changed().unwrap());
-    }
-
-    // The warning subscriber is thread-local, but tracing caches callsite interest
-    // process-wide. A concurrent first retry without a subscriber can disable
-    // the warning while the throttling test is recording events.
-    static GUARD_RETRY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    #[tokio::test(start_paused = true)]
-    async fn guard_retry_recovers_after_transient_error_while_clone_exists() {
-        let _guard = GUARD_RETRY.lock().await;
-        let clones = Clones::new();
-        clones.register(7, None);
-        let (_connection, connected) = watch::channel((1, true));
-        let attempts = std::cell::Cell::new(0);
-        let guards = retry_guards(&clones, connected, || async {
-            attempts.set(attempts.get() + 1);
-            if attempts.get() == 1 {
-                anyhow::bail!("no responders");
-            }
-            Ok(())
-        });
-        tokio::pin!(guards);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert_eq!(attempts.get(), 1);
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert_eq!(attempts.get(), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn guard_retry_stays_idle_without_clones() {
-        let _guard = GUARD_RETRY.lock().await;
-        let clones = Clones::new();
-        let (connection, connected) = watch::channel((1, true));
-        let attempts = std::cell::Cell::new(0);
-        let guards = retry_guards(&clones, connected, || async {
-            attempts.set(attempts.get() + 1);
-            anyhow::bail!("request timed out")
-        });
-        tokio::pin!(guards);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert_eq!(attempts.get(), 0);
-        clones.register(7, None);
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert_eq!(attempts.get(), 1);
-        clones.revoke(7);
-        tokio::time::advance(std::time::Duration::from_secs(60)).await;
-        assert!(futures::poll!(&mut guards).is_pending());
-        connection.send_replace((3, true));
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert_eq!(attempts.get(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn guard_retry_keeps_warn_once_throttling() {
-        use tracing_subscriber::prelude::*;
-
-        struct Warnings(tokio::sync::mpsc::UnboundedSender<()>);
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                if *event.metadata().level() == tracing::Level::WARN {
-                    self.0.send(()).unwrap();
-                }
-            }
-        }
-
-        let _guard = GUARD_RETRY.lock().await;
-        let (tx, mut warnings) = tokio::sync::mpsc::unbounded_channel();
-        let _subscriber =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(Warnings(tx)));
-        let clones = Clones::new();
-        clones.register(7, None);
-        let (connection, connected) = watch::channel((1, true));
-        let mut errors = ["no responders", "no responders", "request timed out"].into_iter();
-        let guards = retry_guards(&clones, connected, || {
-            std::future::ready(Err(anyhow::anyhow!(errors.next().unwrap())))
-        });
-        tokio::pin!(guards);
-        assert!(futures::poll!(&mut guards).is_pending());
-        warnings.try_recv().unwrap();
-        connection.send_replace((3, true));
-        assert!(futures::poll!(&mut guards).is_pending());
-        assert!(warnings.is_empty());
-        clones.register(8, None);
-        assert!(futures::poll!(&mut guards).is_pending());
-        warnings.try_recv().unwrap();
-        assert!(warnings.is_empty());
-    }
-
-    /// An idle node follows no guards; the first clone starts the follower and the last one leaving idles it again.
-    #[test]
-    fn guards_are_followed_only_while_a_clone_exists() {
-        let clones = Clones::new();
-        assert!(!clones.follows_guards());
-        clones.wake();
-        assert!(!clones.follows_guards());
-        clones.register(7, None);
-        assert!(clones.follows_guards());
-        clones.revoke(7);
-        assert!(!clones.follows_guards());
-    }
-
-    #[test]
-    fn a_repeated_failure_warns_once_per_change() {
-        let mut warned = WarnOnce::default();
-        assert!(warned.first("request timed out"));
-        assert!(!warned.first("request timed out"));
-        assert!(!warned.first("request timed out"));
-        assert!(warned.first("no responders"));
-        assert!(warned.first("request timed out"));
-        warned.clear();
-        assert!(warned.first("request timed out"));
     }
 }

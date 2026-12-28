@@ -6,7 +6,7 @@
 //!   default, else the Hub default, else the built-in default. That request freezes it in `task_agent_turns`; an earlier turn is never
 //!   rewritten.
 //!
-//! Hub stores the configured key and resolves families only for policy and launch. The Conn Server
+//! Hub stores the configured key and resolves families only to start a task and to send a request. The Conn Server
 //! translates the neutral effort for its driver and refuses a model or effort it does not offer (`tasks.model_refused`,
 //! `tasks.effort_refused`), which the task shows as `turn_failed`.
 
@@ -256,7 +256,7 @@ pub(crate) async fn effective(
     project_selection(project, role).await
 }
 
-/// The models a task's roles run, without repeats, for its start policy.
+/// The models a task's roles run, without repeats. Fails while one cannot be resolved.
 pub(crate) async fn required_models(
     host: &dyn Host,
     task: i64,
@@ -343,16 +343,7 @@ pub(crate) fn role(segment: &str) -> HostResult<Role> {
 /// `task:model-set`: stores a top-level task's selection for one role, for its next relay request. The caller holds
 /// the task lock. An identical selection answers its current record unchanged; any other change needs the current
 /// revision, so a stale edit never overwrites a newer one.
-///
-/// A task whose Instance runs under a fixed allowlist (a requested `allowed_models`, or a guard of unknown origin)
-/// refuses a model outside it (`tasks.model_not_allowed`). The guard itself is reconciled with the next relay request.
-pub(crate) async fn set(
-    host: &dyn Host,
-    task: i64,
-    role: Role,
-    input: SetInput,
-) -> HostResult<Value> {
-    crate::lifecycle::policy_allows(host, task, &input.selection).await?;
+pub(crate) async fn set(task: i64, role: Role, input: SetInput) -> HostResult<Value> {
     tasks::transaction(async {
         let (value, _, changed) = save(task, role, input).await?;
         if changed {
@@ -579,8 +570,7 @@ pub(crate) enum TurnState {
     Pending,
     /// The Conn Server accepted it.
     Accepted,
-    /// The Conn Server positively refused its model or effort, or the task Instance's guard did; a new choice may
-    /// correct it.
+    /// The Conn Server positively refused its model or effort; a new choice may correct it.
     Refused,
 }
 
@@ -605,7 +595,7 @@ impl TurnState {
     }
 }
 
-/// A single dispatch decision shared by the guard and relay.
+/// A single dispatch decision.
 #[derive(Debug)]
 pub(crate) struct Frozen {
     pub(crate) target: TaskTurnTarget,

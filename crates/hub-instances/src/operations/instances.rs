@@ -1745,6 +1745,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                 .await;
             log_failed_destroy(id, e.code(), &phases);
             failed.map_err(db_err)?;
+            crate::extensions::instance_removal_changed(id).await;
             Err(e)
         }
     }

@@ -2095,7 +2095,13 @@ pub async fn destroy_instance(state: &AppState, id: i64) -> ApiResult<Option<db:
     })
     .await?;
     if let Some(op) = &operation {
+        // Nothing may reach a model through the Instance from here on, however long the destroy waits or its Routes take
+        // to go. A caller that hangs up stops neither.
+        let access_ended = laravel::task::spawn(crate::extensions::instance_removal_changed(id));
         operations::run(state, op.clone(), move |s| async move {
+            if let Err(error) = access_ended.await {
+                tracing::error!(%error, instance_id = id, "Instance removal hooks stopped");
+            }
             ops::destroy(s, id).await
         });
     }

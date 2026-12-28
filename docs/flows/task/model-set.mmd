@@ -22,11 +22,6 @@ sequenceDiagram
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`), because a subtask has no agents of its own
   %%> - the task has not ended (`409 tasks.ended`); a task in any other status takes the change, including one past its first turn
   %%> - no other start, turn, finish, cancel, complete or model change holds the task (`409 extension.busy`), so two calls at the same moment never both run
-  opt task Instance has a requested or unknown-origin guard
-    Note over G: Check the concrete ID against the fixed allowlist
-    %%> For a family, check the current effective ID for its provider in the Hub catalog. An explicit ID needs no lookup. This check neither changes the guard nor freezes a turn.
-    %%> Refuse an unlisted ID with `422 tasks.model_not_allowed`. Never widen the list or pick another release to fit it.
-  end
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422
   else accepted
@@ -47,13 +42,13 @@ sequenceDiagram
       %%> What it does:
       %%> - inserts the task's selection for the role at revision `1`; when the task already has one, updates the provider instance, the model and the effort together, adds `1` to the revision and sets `updated_at`
       %%> - an omitted or `null` `effort` saves no effort, so the Conn Server uses the model's own default and no effort option is sent
-      %%> - the edit writes no guard and reserves no release. A changed reviewer also triggers a recheck of a requested Backlog start after commit.
+      %%> - the edit reserves no release. A changed reviewer also triggers a recheck of a requested Backlog start after commit.
       G-->>C: 200 OK<br/>task_id · role · provider_instance_id · model · effort · source task · revision · updated_at
     end
   end
   opt later task start
-    Note over G: Resolve both roles before calculating the guard
-    %%> For each role use the task override, then Project, Hub and built-in defaults. A requested `allowed_models` must include both concrete IDs or start fails with `422 validation_failed`.
+    Note over G: Resolve both roles before making the copy
+    %%> For each role use the task override, then Project, Hub and built-in defaults. A family without a usable release fails the start with `422 validation_failed`.
   end
   opt later turn request
     alt replay of a pending or accepted request
@@ -71,9 +66,7 @@ sequenceDiagram
       end
     end
     opt frozen request needs dispatch
-      Note over G: Check the guard against the frozen ID
-      %%> A default guard can add the ID while keeping its other models, request limit and count. A fixed guard blocks an unlisted ID before dispatch (`turn_failed` with `model_not_allowed`).
-      Note over G: Once allowed and credentials are ready,<br/>launch or configure with that same ID
+      Note over G: Once credentials are ready,<br/>launch or configure with that same ID
       %%> Conn Server checks the exact model and maps effort to its advertised option. A model or effort refusal reports `turn_failed` with `model_refused` or `effort_refused`.
     end
   end

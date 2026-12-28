@@ -62,7 +62,7 @@
       "  end",
       "  G->>A: Send the first turn<br/>as task/start",
       "  %%> What it does:",
-      "  %%> - writes the task's model guard to the Instance first. Without one AI Router refuses it every model",
+      "  %%> - goes out only while the Instance holds its own active AI Router credential, as every turn does. Without one AI Router refuses it every model",
       "  %%> - a turn that does not go out waits with its task, which needs attention, and is tried again as every turn is. A Hub that stops in between sends it when it starts",
       "  Note over G: The task repairs, is reviewed and publishes<br/>as every automated task",
       "  %%> What it does:",

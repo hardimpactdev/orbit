@@ -1510,7 +1510,7 @@ pub struct Heartbeat {
     /// gets and seals every order's params to it.
     pub seal_key: String,
     /// Whether the node sends its Instances' model requests straight to the AI router now: it holds its own router key and
-    /// a router to use it with. False from an agent that does not report it, which uses the Hub's relay.
+    /// a router to use it with. False from an agent that does not report it.
     #[serde(default)]
     pub ai_router_direct_ready: bool,
     /// The Hub's ed25519 public key the agent pinned ([`bulk::HUB_KEY_VAR`]), unpadded base64url. `None` when it has

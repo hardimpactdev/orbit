@@ -683,8 +683,6 @@ pub(crate) struct TaskInstance {
     pub requested_at: Option<DateTime<Utc>>,
     /// A requested start that waits for the Project's default to refresh its seed.
     pub waiting: Option<Waiting>,
-    /// The start policy of the waiting start, as its validated request body.
-    pub start_policy: Option<String>,
     /// The Mac selected at admission. Queued starts have no host.
     pub host: Option<String>,
     /// Whether the task's Instance holds one of the host's slots.
@@ -706,7 +704,7 @@ pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
 /// Read the request wherever it is in its lifecycle, including before reservation.
 pub(crate) async fn start_record(task: i64) -> Result<Option<TaskInstance>> {
     sql(
-        "SELECT name, instance_id, waiting_code, waiting_message, waiting_since, start_policy,
+        "SELECT name, instance_id, waiting_code, waiting_message, waiting_since,
             start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held, start_requested_at, reserved
          FROM task_starts WHERE task_id = ?1 ORDER BY reserved DESC LIMIT 1",
     )?
@@ -729,22 +727,21 @@ fn start_row(r: &SqlRow) -> Result<TaskInstance> {
         _ => None,
     };
     Ok(TaskInstance {
-        reserved: r.try_get::<i64>(10)? != 0,
+        reserved: r.try_get::<i64>(9)? != 0,
         name: r.try_get(0)?,
         instance_id: r.try_get(1)?,
         waiting,
-        start_policy: r.try_get(5)?,
-        requested: r.try_get::<i64>(6)? != 0,
-        requested_at: opt_time(r, 9)?,
-        host: r.try_get(7)?,
-        slot_held: r.try_get::<i64>(8)? != 0,
+        requested: r.try_get::<i64>(5)? != 0,
+        requested_at: opt_time(r, 8)?,
+        host: r.try_get(6)?,
+        slot_held: r.try_get::<i64>(7)? != 0,
     })
 }
 
-/// Transfer the request, including its original FIFO time and policy, in the caller's transaction.
+/// Transfer the request, including its original FIFO time, in the caller's transaction.
 pub(crate) async fn reserve_queued(task: i64) -> Result<()> {
-    sql("INSERT INTO task_instances (task_id, name, start_requested_at, start_policy, waiting_code, waiting_message, waiting_since, queued_at)
-         SELECT task_id, name, start_requested_at, start_policy, waiting_code, waiting_message, waiting_since, queued_at
+    sql("INSERT INTO task_instances (task_id, name, start_requested_at, waiting_code, waiting_message, waiting_since, queued_at)
+         SELECT task_id, name, start_requested_at, waiting_code, waiting_message, waiting_since, queued_at
          FROM task_start_queue WHERE task_id = ?1")?
         .bind(task).statement().await?;
     dequeue(task).await
@@ -760,8 +757,8 @@ pub(crate) async fn dequeue(task: i64) -> Result<()> {
 
 /// Only a fenced admission that made no copy can return the request to the editable queue.
 pub(crate) async fn return_to_queue(task: i64) -> Result<()> {
-    let transferred = sql("INSERT INTO task_start_queue
-         SELECT task_id, name, start_requested_at, start_policy, waiting_code, waiting_message, waiting_since, queued_at
+    let transferred = sql("INSERT INTO task_start_queue (task_id, name, start_requested_at, waiting_code, waiting_message, waiting_since, queued_at)
+         SELECT task_id, name, start_requested_at, waiting_code, waiting_message, waiting_since, queued_at
          FROM task_instances WHERE task_id = ?1 AND instance_id IS NULL AND slot_taken_at IS NULL")?
         .bind(task).update().await?;
     if transferred > 0 {
@@ -1062,23 +1059,16 @@ pub(crate) async fn requested_wakes() -> Result<Vec<(i64, bool)>> {
 }
 
 /// Records that a requested start waits, keeping the first time it began to wait.
-pub(crate) async fn wait(
-    task: i64,
-    code: &str,
-    message: &str,
-    start_policy: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<()> {
+pub(crate) async fn wait(task: i64, code: &str, message: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE task_instances SET waiting_code = ?2, waiting_message = ?3,
-            waiting_since = COALESCE(waiting_since, ?4), start_policy = ?5
+            waiting_since = COALESCE(waiting_since, ?4)
          WHERE task_id = ?1",
     )?
     .bind(task)
     .bind(code)
     .bind(message)
     .bind(ts(now))
-    .bind(start_policy)
     .statement()
     .await?;
     Ok(())
@@ -1090,7 +1080,6 @@ pub(crate) async fn wait_linux_capacity(
     task: i64,
     code: &str,
     message: &str,
-    start_policy: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let now = ts(now);
@@ -1100,14 +1089,12 @@ pub(crate) async fn wait_linux_capacity(
              waiting_code = ?2,
              waiting_message = ?3,
              waiting_since = COALESCE(waiting_since, ?4),
-             queued_at = COALESCE(queued_at, ?4),
-             start_policy = ?5
+             queued_at = COALESCE(queued_at, ?4)
          WHERE task_id = ?1")?
     .bind(task)
     .bind(code)
     .bind(message)
     .bind(&now)
-    .bind(start_policy)
     .statement()
     .await?;
     Ok(())
@@ -1133,7 +1120,7 @@ pub(crate) async fn clear_wait(task: i64) -> Result<bool> {
         > 0)
 }
 
-/// Keep the fenced start and its policy while abandoning an obsolete Mac queue or slot.
+/// Keep the fenced start while abandoning an obsolete Mac queue or slot.
 pub(crate) async fn clear_vm_placement(task: i64) -> Result<()> {
     sql("UPDATE task_instances
          SET host = NULL, slot_taken_at = NULL, queued_at = NULL,
@@ -1152,7 +1139,6 @@ pub(crate) async fn park_start(
     task: i64,
     code: &str,
     message: &str,
-    start_policy: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Option<String>> {
     let freed = sql(
@@ -1164,39 +1150,29 @@ pub(crate) async fn park_start(
     .flatten();
     let now = ts(now);
     if sql("UPDATE task_start_queue SET queued_at = NULL, waiting_code = ?2, waiting_message = ?3,
-            waiting_since = CASE WHEN waiting_code IS ?2 THEN COALESCE(waiting_since, ?4) ELSE ?4 END,
-            start_policy = COALESCE(?5, start_policy) WHERE task_id = ?1")?
-        .bind(task).bind(code).bind(message).bind(&now).bind(start_policy).update().await? > 0 {
+            waiting_since = CASE WHEN waiting_code IS ?2 THEN COALESCE(waiting_since, ?4) ELSE ?4 END
+            WHERE task_id = ?1")?
+        .bind(task).bind(code).bind(message).bind(&now).update().await? > 0 {
         return Ok(None);
     }
     sql("UPDATE task_instances
          SET host = NULL, slot_taken_at = NULL, queued_at = NULL,
              waiting_code = ?2, waiting_message = ?3,
              waiting_since = CASE WHEN waiting_code IS ?2 THEN COALESCE(waiting_since, ?4) ELSE ?4 END,
-             start_policy = COALESCE(?5, start_policy),
              start_requested_at = COALESCE(start_requested_at, ?4)
          WHERE task_id = ?1 AND instance_id IS NULL")?
     .bind(task)
     .bind(code)
     .bind(message)
     .bind(&now)
-    .bind(start_policy)
     .statement()
     .await?;
     Ok(freed)
 }
 
-/// What ending a start's request does with its requested start policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StartPolicy {
-    /// An automatic retry resumes the start with it (`crate::retries`).
-    Keep,
-    Clear,
-}
-
 /// Ends a start's request and any wait, and its place in the Mac FIFO. Returns whether it was waiting. A held slot
 /// stays: [`give_back_slot`] returns it once no VM can exist.
-pub(crate) async fn end_request(task: i64, policy: StartPolicy) -> Result<bool> {
+pub(crate) async fn end_request(task: i64) -> Result<bool> {
     if sql("DELETE FROM task_start_queue WHERE task_id = ?1")?
         .bind(task)
         .update()
@@ -1207,40 +1183,12 @@ pub(crate) async fn end_request(task: i64, policy: StartPolicy) -> Result<bool> 
     }
     Ok(sql("UPDATE task_instances
             SET start_requested_at = NULL, waiting_code = NULL, waiting_message = NULL, waiting_since = NULL,
-                start_policy = CASE WHEN ?2 THEN start_policy END, queued_at = NULL
+                queued_at = NULL
             WHERE task_id = ?1 AND (start_requested_at IS NOT NULL OR waiting_code IS NOT NULL OR queued_at IS NOT NULL)")?
     .bind(task)
-    .bind(policy == StartPolicy::Keep)
     .update()
     .await?
         > 0)
-}
-
-/// Gives a start an automatic retry requested again the start policy its failed attempt kept, unless it has one.
-pub(crate) async fn restore_start_policy(task: i64, policy: &str) -> Result<()> {
-    sql(
-        "UPDATE task_start_queue SET start_policy = COALESCE(start_policy, ?2) WHERE task_id = ?1",
-    )?
-    .bind(task)
-    .bind(policy)
-    .statement()
-    .await?;
-    sql("UPDATE task_instances SET start_policy = COALESCE(start_policy, ?2) WHERE task_id = ?1")?
-        .bind(task)
-        .bind(policy)
-        .statement()
-        .await?;
-    Ok(())
-}
-
-/// Drops the start policy an ended request kept for its automatic retry; a waiting start keeps its own.
-pub(crate) async fn drop_kept_start_policy(task: i64) -> Result<()> {
-    sql("UPDATE task_instances SET start_policy = NULL
-         WHERE task_id = ?1 AND start_requested_at IS NULL AND instance_id IS NULL")?
-    .bind(task)
-    .statement()
-    .await?;
-    Ok(())
 }
 
 /// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all,
@@ -1322,26 +1270,6 @@ pub(crate) async fn stranded() -> Result<Vec<i64>> {
     .collect()
 }
 
-/// The requested start policy the task Instance's model guard was written from; `None` is the default policy.
-pub(crate) async fn applied_policy(task: i64) -> Result<Option<String>> {
-    Ok(sql(
-        "SELECT applied_policy FROM task_instances WHERE task_id = ?1 AND instance_id IS NOT NULL",
-    )?
-    .bind(task)
-    .scalar::<Option<String>>()
-    .await?
-    .flatten())
-}
-
-pub(crate) async fn set_applied_policy(task: i64, policy: Option<&str>) -> Result<()> {
-    sql("UPDATE task_instances SET applied_policy = ?2 WHERE task_id = ?1")?
-        .bind(task)
-        .bind(policy)
-        .statement()
-        .await?;
-    Ok(())
-}
-
 /// Records what the task's copy actually started from, in the caller's fenced transaction. A value the copy did not
 /// report keeps the one recorded before, so a replayed start never erases it.
 pub(crate) async fn record_actual_base(
@@ -1379,7 +1307,7 @@ pub(crate) async fn actual_base(task: i64) -> Result<(Option<String>, Option<Str
 pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE task_instances SET instance_id = ?2, start_requested_at = NULL, waiting_code = NULL,
-            waiting_message = NULL, waiting_since = NULL, start_policy = NULL,
+            waiting_message = NULL, waiting_since = NULL,
             queued_at = CASE WHEN host IS NULL THEN NULL ELSE queued_at END
          WHERE task_id = ?1",
     )?
@@ -1902,14 +1830,13 @@ pub(crate) async fn requeue(
     task: i64,
     code: &str,
     message: &str,
-    start_policy: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql("UPDATE task_instances SET host = NULL, slot_taken_at = NULL WHERE task_id = ?1")?
         .bind(task)
         .statement()
         .await?;
-    wait(task, code, message, start_policy, now).await
+    wait(task, code, message, now).await
 }
 
 /// Leaves the Mac FIFO and gives a held slot back, as a failure that waiting cannot fix does: the start's request

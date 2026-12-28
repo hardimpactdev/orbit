@@ -85,7 +85,7 @@ impl Facts {
 
     pub fn agent_state(&self) -> orbit_proto::state::AgentState {
         let install = install_record(&self.state);
-        // Until the swap has settled, the services door can still be the previous version's, which knows only the relay.
+        // Until the swap has settled, the services door can still be the previous version's, which reads other answers.
         let settled = install
             .as_ref()
             .is_none_or(|record| record.outcome != InstallOutcome::Swapping);

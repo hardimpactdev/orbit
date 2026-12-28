@@ -381,8 +381,7 @@ async fn the_starting_commit_must_hold_each_same_project_blocker_merge(_app: App
             .unwrap()
             .contains(&id)
     );
-    // A newer seed that holds the merge: the next copy-admission signal clones once more and passes the check. Here the
-    // copy then fails at the model guard (no NATS), after the blocker check let it through.
+    // A newer seed that holds the merge: the next copy-admission signal clones once more and passes the check.
     *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
         facts.starting_commit = Some(HEAD.into());
     }));
@@ -398,15 +397,9 @@ async fn the_starting_commit_must_hold_each_same_project_blocker_merge(_app: App
         "the starting commit is the merge itself"
     );
     let shown = tasks::show(id).await.unwrap();
-    assert_ne!(shown["start_waiting"]["code"], BASE_BEHIND, "{shown}");
-    assert_eq!(shown["attention"]["reason"], "start_failed", "{shown}");
-    assert!(
-        shown["attention"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("NATS"),
-        "{shown}"
-    );
+    assert_eq!(shown["start_waiting"], Value::Null, "{shown}");
+    assert_eq!(shown["status"], "running", "{shown}");
+    assert_eq!(shown["attention"], Value::Null, "{shown}");
 }
 
 #[laravel::test(app = app)]
@@ -433,7 +426,8 @@ async fn queued_task_edit_reserved_unverified_blocker_ends_resumed_and_manual_st
                 .await
                 .unwrap();
         } else {
-            crate::retries::record_start(id, "temporary failure", None, Some("{}"))
+            let kind = crate::retries::RetryKind::Start;
+            crate::retries::record(id, kind, "temporary failure", None)
                 .await
                 .unwrap();
             released(&host(&fake), blocker).await;

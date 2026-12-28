@@ -244,12 +244,15 @@ async fn rows() -> i64 {
     .unwrap()
 }
 
-/// The task starts bound, with its first turn saved, so no start of its own ever looks for a copy or makes one.
+/// The task starts bound, with its first turn saved, so no start of its own ever looks for a copy or makes one. As every
+/// turn, that one goes out only once the Instance holds its AI Router credential.
 #[laravel::test(app = wake_tests::app)]
 async fn a_prepared_task_is_bound_to_its_instance_with_its_first_turn(_app: Application) {
     projects().await;
     let fake = wake_tests::fake("awake").await;
     prepares(&fake, |_| {});
+    let setup = sql("INSERT INTO ai_router_setups (id, client_key) VALUES (1, 'sealed')").unwrap();
+    setup.statement().await.unwrap();
     let task = tasks::transaction(create_prepared(1, "run-1", repair(), &prepared()))
         .await
         .unwrap();
@@ -269,7 +272,7 @@ async fn a_prepared_task_is_bound_to_its_instance_with_its_first_turn(_app: Appl
         store::actual_base(task).await.unwrap(),
         (Some(wake_tests::BASE.into()), None)
     );
-    // AI Router cannot be reached here, so the guard is still owed and the turn waits for its automatic retry.
+    // Its node has not fetched a credential yet, so the turn waits for its automatic retry.
     let state = sql("SELECT state FROM task_workflows WHERE task_id = ?1")
         .unwrap()
         .bind(task)
@@ -278,10 +281,11 @@ async fn a_prepared_task_is_bound_to_its_instance_with_its_first_turn(_app: Appl
         .unwrap()
         .unwrap();
     assert!(state.contains("Implement the requested work."), "{state}");
-    assert_eq!(
-        store::applied_policy(task).await.unwrap().as_deref(),
-        Some("unwritten")
-    );
+    let attention = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(attention.reason, crate::model::AttentionReason::TurnFailed);
+    let message = attention.message.unwrap();
+    assert!(message.starts_with("credential_missing "), "{message}");
+    assert!(!fake.calls().contains(&"task_turn"));
     let retries = sql("SELECT count(*) FROM task_retries WHERE task_id = ?1").unwrap();
     assert_eq!(retries.bind(task).scalar::<i64>().await.unwrap(), Some(1));
 
@@ -298,6 +302,14 @@ async fn a_prepared_task_is_bound_to_its_instance_with_its_first_turn(_app: Appl
     for call in ["instance_clone", "instance_destroy"] {
         assert!(!fake.calls().contains(&call), "{call}");
     }
+
+    let host = fake.host();
+    orbit_ext_ai_router::InstanceCredentials::fetch(&*host, "dev", wake_tests::INSTANCE)
+        .await
+        .unwrap();
+    crate::workflow::resume(&host, task).await.unwrap();
+    assert!(fake.calls().contains(&"task_turn"));
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
 
     // The Instance has its task now.
     let again = tasks::transaction(create_prepared(1, "run-2", repair(), &prepared())).await;

@@ -694,12 +694,6 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
         ),
         (Method::GET, AI_ROUTER_PATH, "ai-router-status", json!({})),
         (
-            Method::POST,
-            "/api/v1/ai-router/task-guard",
-            "ai-router-task-guard",
-            json!({"instance_id": 1, "allowed_models": []}),
-        ),
-        (
             Method::GET,
             "/api/v1/ai-router/providers",
             "ai-router-provider-list",
@@ -745,6 +739,16 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
     assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
     let listed = mcp(&s, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
+    // Neither the task guard nor the Hub's own model relay is served any more, whatever the switch says.
+    assert!(!tools.iter().any(|t| t["name"] == "ai-router-task-guard"));
+    for (method, path) in [
+        (Method::POST, "/api/v1/ai-router/task-guard"),
+        (Method::GET, "/__orbit/ai-router/v1/models"),
+        (Method::POST, "/__orbit/ai-router/v1/messages"),
+    ] {
+        let (status, _) = call(&s, method, path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
     let schema = &tools
         .iter()
         .find(|t| t["name"] == "ai-router-setup")
@@ -760,7 +764,6 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
         ("ai-router-provider-list", json!([])),
         ("ai-router-provider-show", json!(["provider"])),
         ("ai-router-model-list", json!([])),
-        ("ai-router-task-guard", json!(["instance_id"])),
         ("ai-router-account-enable", json!(["account"])),
         ("ai-router-account-disable", json!(["account"])),
     ] {

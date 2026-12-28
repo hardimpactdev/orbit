@@ -312,9 +312,9 @@ sequenceDiagram
       %%> - wait for a running wake or request one safety wake if needed. Retry a failed read after wake for up to 30 seconds
       %%> - unsaved, unknown or unreadable work or a failed wake keeps the Instance and flags `unsaved_work`. Use `task:complete` with `force: true` to skip the check. A merged task refuses `task:cancel`
     end
-    G->>I: Once cleared, destroy the task Instance and model guard<br/>instance.destroy
+    G->>I: Once cleared, destroy the task Instance<br/>instance.destroy
     %%> What it does:
-    %%> - reads usage and refreshes history for every agent of an awake Instance, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it
+    %%> - reads usage and refreshes history for every agent of an awake Instance, then destroys the Instance; core's destroy removes the task's AI Router key
     alt Instance destroyed
       I-->>G: Instance gone
       G->>D: Mark completed<br/>ended_at · workflow stopped · reservation and any held slot released

@@ -204,56 +204,22 @@ pub(crate) async fn record(
     error: &str,
     node: Option<&str>,
 ) -> HostResult<()> {
-    upsert(task, kind, error, node, None).await
-}
-
-/// [`record`] for a resumed start, with the requested start policy its retry resumes with.
-pub(crate) async fn record_start(
-    task: i64,
-    error: &str,
-    node: Option<&str>,
-    policy: Option<&str>,
-) -> HostResult<()> {
-    upsert(task, RetryKind::Start, error, node, policy).await
-}
-
-async fn upsert(
-    task: i64,
-    kind: RetryKind,
-    error: &str,
-    node: Option<&str>,
-    policy: Option<&str>,
-) -> HostResult<()> {
     let next = Utc::now() + kind.policy().backoff(0);
     store::sql(
-        "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, node, start_policy)
-         VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)
+        "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, node)
+         VALUES (?1, ?2, 0, ?3, ?4, ?5)
          ON CONFLICT (task_id, kind) DO UPDATE SET
-             last_error = excluded.last_error, node = COALESCE(excluded.node, task_retries.node),
-             start_policy = COALESCE(excluded.start_policy, task_retries.start_policy)",
+             last_error = excluded.last_error, node = COALESCE(excluded.node, task_retries.node)",
     )?
     .bind(task)
     .bind(kind.as_str())
     .bind(store::ts(next))
     .bind(error)
     .bind(node)
-    .bind(policy)
     .statement()
     .await
     .map_err(crate::database_error)?;
     Ok(())
-}
-
-/// The requested start policy `task`'s start retry resumes with.
-pub(crate) async fn start_policy(task: i64) -> HostResult<Option<String>> {
-    Ok(
-        store::sql("SELECT start_policy FROM task_retries WHERE task_id = ?1 AND kind = 'start'")?
-            .bind(task)
-            .scalar::<Option<String>>()
-            .await
-            .map_err(crate::database_error)?
-            .flatten(),
-    )
 }
 
 /// Drops every retry of `task`: a manual verb, a step that succeeded or the task's end. The streak of failed turns stays:
@@ -279,10 +245,6 @@ async fn delete(task: i64, kind: RetryKind) -> HostResult<()> {
         .statement()
         .await
         .map_err(crate::database_error)?;
-    // A start that no longer retries resumes with no policy its failed attempt kept.
-    if kind == RetryKind::Start {
-        store::drop_kept_start_policy(task).await?;
-    }
     Ok(())
 }
 

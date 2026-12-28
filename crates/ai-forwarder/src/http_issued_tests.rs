@@ -1,14 +1,13 @@
 //! A Linux forwarder that admits Hub-issued per-Instance credentials, end to end over loopback against a fake Hub with
-//! the Hub's record semantics (`crates/ext-ai-router/src/credentials.rs`) and a fake relay:
+//! the Hub's record semantics (`crates/ext-ai-router/src/credentials.rs`), a node that copies it and a fake AI router:
 //! - `default` and two siblings each reach models with their own credential;
 //! - a sibling presenting another's credential is refused by the live peer binding (`403 model_key_mismatch`);
 //! - a revoked sibling stays refused after the forwarder restarts and after a wake's fetch, while the other sibling and
 //!   `default` keep working; only an explicit reissue restores access, with a new credential;
-//! - a seed placeholder no longer admits anything on Linux;
-//! - a guarded container without its policy is refused, while an unrestricted one without a policy keeps every model.
+//! - a seed placeholder no longer admits anything on Linux.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -21,14 +20,13 @@ use sha2::{Digest as _, Sha256};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
-    sync::watch,
     task::JoinHandle,
 };
 
-use super::{Authentication, Forwarder, PeerIdentity};
+use super::{BridgeState, Forwarder, PeerIdentity};
 use crate::{
-    CredentialDecision, CredentialVerifier, Guards, InstanceCredential, Pending, Snapshot,
-    TaskGuardDecision, TaskGuards,
+    CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Router, RouterKey,
+    Upstream, Upstreams,
 };
 
 const DEFAULT: i64 = 1;
@@ -39,15 +37,15 @@ const SIBLING_B: i64 = 3;
 struct Record {
     credential: Option<String>,
     revoked: bool,
-    guarded: bool,
 }
 
-/// The Hub's credential record and task guards, in memory.
+/// The Hub's credential record, in memory.
 #[derive(Default)]
 struct Hub {
     records: Mutex<BTreeMap<i64, Record>>,
-    policies: Mutex<BTreeMap<i64, BTreeSet<String>>>,
     issued: Mutex<u64>,
+    /// Where the node sends an admitted model request.
+    router: Mutex<String>,
 }
 
 impl Hub {
@@ -72,7 +70,7 @@ impl Hub {
         CredentialDecision::Issued {
             instance_id: id,
             credential: InstanceCredential::new(credential),
-            guarded: record.guarded,
+            guarded: false,
         }
     }
 
@@ -99,75 +97,46 @@ impl Hub {
         credential
     }
 
-    fn tag(&self, id: i64, policy: Option<&[&str]>) {
-        self.records.lock().unwrap().entry(id).or_default().guarded = true;
-        if let Some(models) = policy {
-            self.policies
-                .lock()
-                .unwrap()
-                .insert(id, models.iter().map(|m| (*m).to_owned()).collect());
+    fn decide(&self, credential: &InstanceCredential) -> CredentialDecision {
+        let records = self.records.lock().unwrap();
+        let record = credential
+            .instance_id()
+            .and_then(|id| Some((id, records.get(&id)?)));
+        match record {
+            Some((_, record)) if record.revoked => CredentialDecision::Revoked,
+            Some((id, record)) if record.credential.as_deref() == Some(credential.expose()) => {
+                CredentialDecision::Verified {
+                    instance_id: id,
+                    guarded: false,
+                }
+            }
+            _ => CredentialDecision::Unknown,
         }
     }
 }
 
-impl CredentialVerifier for Hub {
+impl CredentialVerifier for Arc<Hub> {
     fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
-        let decision = (|| {
-            let id = credential.instance_id()?;
-            let records = self.records.lock().unwrap();
-            let record = records.get(&id)?;
-            Some(if record.revoked {
-                CredentialDecision::Revoked
-            } else if record.credential.as_deref() == Some(credential.expose()) {
-                CredentialDecision::Verified {
-                    instance_id: id,
-                    guarded: record.guarded,
-                }
-            } else {
-                CredentialDecision::Unknown
-            })
-        })()
-        .unwrap_or(CredentialDecision::Unknown);
-        Box::pin(async move { decision })
+        Box::pin(std::future::ready(self.decide(credential)))
     }
 }
 
-impl TaskGuards for Hub {
-    /// As the Hub's task guard check: a guarded Instance is admitted by its policy, and one whose policy is missing is
-    /// unavailable, never open; an untagged Instance keeps every model.
-    fn check<'a>(
-        &'a self,
-        container: &'a str,
-        model: Option<&'a str>,
-    ) -> Pending<'a, TaskGuardDecision> {
-        let id: i64 = container
-            .strip_prefix("instance-")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let guarded = self
-            .records
-            .lock()
-            .unwrap()
-            .get(&id)
-            .is_some_and(|r| r.guarded);
-        let policy = self.policies.lock().unwrap().get(&id).cloned();
-        let decision = if guarded {
-            match (policy, model) {
-                (None, _) => TaskGuardDecision::Unavailable,
-                (Some(models), None) => TaskGuardDecision::Filter { models },
-                (Some(models), Some(model)) if models.contains(model) => TaskGuardDecision::Allow,
-                (Some(_), Some(_)) => TaskGuardDecision::ModelDenied,
-            }
-        } else {
-            TaskGuardDecision::Allow
+/// The node, whose own copy always equals the Hub's record.
+impl Upstreams for Arc<Hub> {
+    fn upstream<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, Upstream> {
+        let upstream = match self.decide(credential) {
+            CredentialDecision::Verified { .. } => Upstream::Direct(Router {
+                url: self.router.lock().unwrap().clone(),
+                key: RouterKey::new("node-key".into()),
+            }),
+            decision => Upstream::Refused(decision),
         };
-        Box::pin(async move { decision })
+        Box::pin(std::future::ready(upstream))
     }
 }
 
-/// The relay: answers inference with `ok` and discovery with two models.
-async fn relay() -> SocketAddr {
+/// The AI router: answers inference with `ok` and discovery with two models.
+async fn router() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(orbit_http1_server::serve(
@@ -199,28 +168,25 @@ async fn relay() -> SocketAddr {
 struct Bridge {
     hub: Arc<Hub>,
     sender: Arc<Mutex<String>>,
-    snapshot: watch::Sender<Option<Snapshot>>,
+    origin: Arc<Mutex<Option<SocketAddr>>>,
     address: SocketAddr,
     serving: JoinHandle<std::io::Result<()>>,
 }
 
 impl Bridge {
-    async fn start(hub: Arc<Hub>, guards: Guards) -> Self {
-        Self::at_origin(hub, guards, relay().await).await
+    async fn start(hub: Arc<Hub>) -> Self {
+        Self::at_origin(hub, None).await
     }
 
-    async fn at_origin(hub: Arc<Hub>, guards: Guards, origin: SocketAddr) -> Self {
-        let (snapshot, current) = watch::channel(Some(Snapshot {
-            hub_credentials: true,
-            origin: Some(origin),
-            guards,
-        }));
+    async fn at_origin(hub: Arc<Hub>, origin: Option<SocketAddr>) -> Self {
+        *hub.router.lock().unwrap() = format!("http://{}", router().await);
+        let origin = Arc::new(Mutex::new(origin));
         let sender = Arc::new(Mutex::new(String::new()));
-        let (address, serving) = serve(&hub, &sender, current).await;
+        let (address, serving) = serve(&hub, &sender, &origin).await;
         Self {
             hub,
             sender,
-            snapshot,
+            origin,
             address,
             serving,
         }
@@ -229,7 +195,7 @@ impl Bridge {
     /// Stops the forwarder and starts a new one with nothing remembered: only the Hub's record carries over.
     async fn restart(&mut self) {
         self.serving.abort();
-        let (address, serving) = serve(&self.hub, &self.sender, self.snapshot.subscribe()).await;
+        let (address, serving) = serve(&self.hub, &self.sender, &self.origin).await;
         self.address = address;
         self.serving = serving;
     }
@@ -271,19 +237,24 @@ impl Bridge {
 async fn serve(
     hub: &Arc<Hub>,
     sender: &Arc<Mutex<String>>,
-    snapshot: watch::Receiver<Option<Snapshot>>,
+    origin: &Arc<Mutex<Option<SocketAddr>>>,
 ) -> (SocketAddr, JoinHandle<std::io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let sender = Arc::clone(sender);
-    let verifier: Arc<dyn CredentialVerifier> = Arc::<Hub>::clone(hub);
-    let guards: Arc<dyn TaskGuards> = Arc::<Hub>::clone(hub);
-    let forwarder = Forwarder::with(Authentication::Issued(verifier), "proof", snapshot, guards)
-        .unwrap()
-        .with_peer_identity(move |_| {
-            let owner = sender.lock().unwrap().clone();
-            Box::pin(async move { PeerIdentity::Container(owner) })
-        });
+    let (sender, origin) = (Arc::clone(sender), Arc::clone(origin));
+    let forwarder = Forwarder::new(Arc::clone(hub), Arc::clone(hub), move || {
+        let origin = *origin.lock().unwrap();
+        Box::pin(std::future::ready(Some(BridgeState {
+            models: true,
+            origin,
+            proof: "proof".into(),
+        })))
+    })
+    .unwrap()
+    .with_peer_identity(move |_| {
+        let owner = sender.lock().unwrap().clone();
+        Box::pin(async move { PeerIdentity::Container(owner) })
+    });
     (address, tokio::spawn(forwarder.serve(listener, |_| true)))
 }
 
@@ -303,7 +274,7 @@ fn refused(answer: &(u16, String), status: u16, expected: &str) {
 async fn a_revoked_sibling_stays_refused_across_restart_and_wake_while_default_and_its_sibling_work()
  {
     let hub = Arc::new(Hub::default());
-    let mut bridge = Bridge::start(Arc::clone(&hub), Guards::default()).await;
+    let mut bridge = Bridge::start(Arc::clone(&hub)).await;
     let default = hub.key(DEFAULT);
     let a = hub.key(SIBLING_A);
     let b = hub.key(SIBLING_B);
@@ -358,69 +329,6 @@ async fn a_revoked_sibling_stays_refused_across_restart_and_wake_while_default_a
     ok(&bridge.infer(DEFAULT, &default).await);
 }
 
-#[tokio::test]
-async fn a_guarded_container_without_its_policy_is_refused_and_an_unrestricted_one_keeps_every_model()
- {
-    let hub = Arc::new(Hub::default());
-    let default = hub.key(DEFAULT);
-    let a = hub.key(SIBLING_A);
-    let b = hub.key(SIBLING_B);
-    hub.tag(SIBLING_A, None);
-    hub.tag(SIBLING_B, Some(&["grok"]));
-    let bridge = Bridge::start(Arc::clone(&hub), Guards::default()).await;
-
-    // Unrestricted `default` has no policy and keeps every model.
-    ok(&bridge.infer(DEFAULT, &default).await);
-    let listed = bridge.send(DEFAULT, &default, "/v1/models").await;
-    ok(&listed);
-    assert!(
-        listed.1.contains("grok") && listed.1.contains("claude-x"),
-        "{}",
-        listed.1
-    );
-
-    // Guarded without a policy: nothing is known, so nothing is admitted.
-    refused(
-        &bridge.infer(SIBLING_A, &a).await,
-        503,
-        "model_guards_unavailable",
-    );
-    refused(
-        &bridge.send(SIBLING_A, &a, "/v1/models").await,
-        503,
-        "model_guards_unavailable",
-    );
-
-    // Guarded with a policy: only its models.
-    refused(&bridge.infer(SIBLING_B, &b).await, 403, "model_not_allowed");
-    let listed = bridge.send(SIBLING_B, &b, "/v1/models").await;
-    ok(&listed);
-    assert!(
-        listed.1.contains("grok") && !listed.1.contains("claude-x"),
-        "{}",
-        listed.1
-    );
-
-    // A guard tag the Hub publishes in the node's snapshot holds too: a tagged container never sees an unfiltered
-    // list, even when its task guard answers as if it had none.
-    let origin = bridge.snapshot.borrow().as_ref().unwrap().origin;
-    bridge.snapshot.send_replace(Some(Snapshot {
-        hub_credentials: true,
-        origin,
-        guards: Guards {
-            revision: 2,
-            guarded: BTreeSet::from(["instance-1".to_owned()]),
-            ..Guards::default()
-        },
-    }));
-    refused(
-        &bridge.send(DEFAULT, &default, "/v1/models").await,
-        503,
-        "model_guards_unavailable",
-    );
-    ok(&bridge.send(SIBLING_B, &b, "/v1/models").await);
-}
-
 #[path = "annotation_door_tests.rs"]
 mod annotation_door;
 
@@ -465,16 +373,12 @@ async fn proxy_identity_refusal_logs_peer_claim_and_reason_without_credential() 
     .unwrap();
     for (identity, status, _) in &cases {
         let identity = identity.clone();
-        let forwarder =
-            Forwarder::bridge(Hub::default(), Hub::default(), || Box::pin(async { None }))
-                .unwrap()
-                .with_peer_identity(move |_| Box::pin(std::future::ready(identity.clone())));
+        let hub = Arc::<Hub>::default();
+        let forwarder = Forwarder::new(Arc::clone(&hub), hub, || Box::pin(async { None }))
+            .unwrap()
+            .with_peer_identity(move |_| Box::pin(std::future::ready(identity.clone())));
         let refused = forwarder
-            .authenticate(
-                &headers,
-                "10.1.0.4".parse().unwrap(),
-                super::Purpose::Models,
-            )
+            .claimant(&headers, "10.1.0.4".parse().unwrap())
             .await
             .err()
             .unwrap();

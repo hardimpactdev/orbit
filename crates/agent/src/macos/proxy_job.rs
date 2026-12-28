@@ -16,7 +16,7 @@ use orbit_agent_tools::agent_install::{
     launchd::{PROXY_DRAIN_WAIT, ProxyInstall, ProxyJob},
     swap,
 };
-use orbit_ai_forwarder::{BridgeState, Forwarder, PORT, PeerIdentity};
+use orbit_ai_forwarder::{Forwarder, PORT, PeerIdentity};
 use orbit_atomic_file::Publish;
 use orbit_proxy::identity::{self, Identity};
 use tokio::{
@@ -239,26 +239,19 @@ fn internet(dir: &Path, listen: SocketAddrV4) -> orbit_proxy::Config {
 fn services(dir: &Path) -> anyhow::Result<Forwarder> {
     read_proof(dir)?;
     let agent = Agent(dir.join(CHECKS));
-    let upstreams = agent.clone();
     let owners = dir.to_owned();
     let dir = dir.to_owned();
-    Ok(Forwarder::bridge(agent.clone(), agent.clone(), move || {
+    Ok(Forwarder::new(agent.clone(), agent.clone(), move || {
         let (agent, dir) = (agent.clone(), dir.clone());
         Box::pin(async move {
-            let (models, guards) = agent.state().await?;
+            let policies = dir.clone();
             let proof = tokio::task::spawn_blocking(move || read_proof(&dir))
                 .await
                 .ok()?
                 .ok()?;
-            Some(BridgeState {
-                models,
-                guards,
-                origin: None,
-                proof,
-            })
+            agent.bridge_state(&policies, proof).await
         })
     })?
-    .with_direct(upstreams)?
     .with_peer_identity(move |peer| {
         let dir = owners.clone();
         Box::pin(async move { owner(&dir, peer).await })
@@ -383,7 +376,7 @@ struct Local {
 }
 
 impl Local {
-    fn cover(&mut self, dir: &Path, fallback: &impl Fn() -> anyhow::Result<Forwarder>) {
+    fn cover(&mut self, dir: &Path, fallback: &impl Fn(&Path) -> anyhow::Result<Forwarder>) {
         if bridge_up() {
             self.start(DOORS, dir, fallback, Arc::new(orbit_proxy::SystemDialer));
         } else {
@@ -395,7 +388,7 @@ impl Local {
         &mut self,
         doors: Doors,
         dir: &Path,
-        fallback: &impl Fn() -> anyhow::Result<Forwarder>,
+        fallback: &impl Fn(&Path) -> anyhow::Result<Forwarder>,
         dialer: Arc<dyn orbit_proxy::Dialer>,
     ) {
         maintain(&mut self.internet, doors.internet.into(), |listener| {
@@ -408,7 +401,7 @@ impl Local {
             ))
         });
         maintain(&mut self.services, doors.services, |listener| {
-            Ok(fallback()?.serve(listener, clone_peer))
+            Ok(fallback(dir)?.serve(listener, clone_peer))
         });
     }
 }
@@ -481,7 +474,7 @@ async fn supervise(
     clones: &Clones,
     dir: &Path,
     serving: &mut Local,
-    fallback: &impl Fn() -> anyhow::Result<Forwarder>,
+    fallback: &impl Fn(&Path) -> anyhow::Result<Forwarder>,
 ) -> anyhow::Result<()> {
     let mut wakes = clones.wakes();
     let check = job.clone();
@@ -537,9 +530,9 @@ pub(super) async fn manage<F, P>(
     state: &Path,
     clones: &Clones,
     proof: &str,
-    checks: impl FnOnce(UnixListener) -> F,
+    checks: impl FnOnce(UnixListener, PathBuf) -> F,
     policy: impl FnOnce(PathBuf) -> P,
-    fallback: impl Fn() -> anyhow::Result<Forwarder>,
+    fallback: impl Fn(&Path) -> anyhow::Result<Forwarder>,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = anyhow::Result<()>>,
@@ -560,7 +553,7 @@ where
             let job = Arc::new(job);
             let result = match storage.checks(proof) {
                 Ok(listener) => tokio::select! {
-                    result = checks(listener) => result,
+                    result = checks(listener, dir.to_owned()) => result,
                     result = supervise(job.clone(), clones, dir, &mut serving, &fallback) => result,
                 },
                 Err(error) => Err(error),

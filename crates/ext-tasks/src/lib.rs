@@ -1005,7 +1005,7 @@ async fn model_set_route(
     let Json(body) = body.map_err(|e| validation(e.body_text()))?;
     let input = roles::SetInput::parse(&body)?;
     let _lock = host.try_lock(SLUG, &task.to_string())?;
-    Ok(data(roles::set(&*host, task, role, input).await?))
+    Ok(data(roles::set(task, role, input).await?))
 }
 
 async fn resolve_conflicts_route(
@@ -1514,21 +1514,15 @@ mod tests {
         let t2 = t1 + chrono::Duration::seconds(5);
         let third = t1 + chrono::Duration::seconds(10);
 
-        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "full", None, t1)
+        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "full", t1)
             .await
             .unwrap();
-        store::wait_linux_capacity(b, INSTANCE_TASK_CAPACITY_REACHED, "full", None, t2)
+        store::wait_linux_capacity(b, INSTANCE_TASK_CAPACITY_REACHED, "full", t2)
             .await
             .unwrap();
-        store::wait(
-            seed_wait,
-            "instance.default_seed_in_flight",
-            "seed",
-            None,
-            t1,
-        )
-        .await
-        .unwrap();
+        store::wait(seed_wait, "instance.default_seed_in_flight", "seed", t1)
+            .await
+            .unwrap();
 
         assert_eq!(store::linux_queued_starts().await.unwrap(), vec![a, b]);
         assert!(store::has_linux_queued_starts().await.unwrap());
@@ -1549,7 +1543,7 @@ mod tests {
                 .scalar()
                 .await
                 .unwrap();
-        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", None, third)
+        store::wait_linux_capacity(a, INSTANCE_TASK_CAPACITY_REACHED, "still full", third)
             .await
             .unwrap();
         let after_a: Option<String> =
@@ -1709,7 +1703,7 @@ mod tests {
                 .unwrap()
         };
         let before = queued_at(b).await;
-        store::requeue(b, "instance.vm_limit_reached", "full", None, now)
+        store::requeue(b, "instance.vm_limit_reached", "full", now)
             .await
             .unwrap();
         assert_eq!(queued_at(b).await, before);

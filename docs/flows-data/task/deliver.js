@@ -16,7 +16,7 @@
       "  participant G as Hub<br/>tasks extension",
       "  participant D as Database<br/>task records",
       "  participant I as Task Instance<br/>Conn Server · agents",
-      "  G->>D: Apply the model guard, bind the Instance and save the turn<br/>running · task context · Project policy v1",
+      "  G->>D: Bind the Instance and save the turn<br/>running · task context · Project policy v1",
       "  %%> What it does:",
       "  %%> - Each new role prompt gets fixed rules. Only reviewer rules depend on the Project slug and check configuration. The digest covers only those rules. Keep Project instructions, Recall, Documents, task input and redacted check observations outside the policy. A resend keeps the saved prompt.",
       "  %%> - Resolve each role from task, Project, Hub, then built-in defaults. Freeze the concrete model, provider instance and effort for the request. Before dispatch check the guard and, on configured Linux app-dev nodes, the Instance's own active AI Router credential.",

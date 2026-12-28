@@ -2,12 +2,12 @@
 //! and the digests of its Instances' active credentials. The Hub sends it as one [`AccessState`] and then as ordered
 //! [`AccessUpdate`]s ([`crate::follow_access`]). [`Access`] holds it in memory only.
 //!
-//! A node without a router key asks the Hub about each credential and sends the request through the Hub's relay
-//! ([`crate::RELAY_PATH`]). A node with one decides here, and a credential it refuses never reaches the relay.
+//! A node without a router key serves no model request, and the Hub relays none for it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    net::SocketAddr,
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -72,7 +72,8 @@ pub struct AccessVersion {
 pub struct HeldCredential {
     /// The [`InstanceCredential::digest`].
     pub digest: String,
-    /// The Hub tagged the container as guarded: it never sees an unfiltered model list.
+    /// Always false from this Hub. An agent of the previous release does not decode a credential without it.
+    #[serde(default)]
     pub guarded: bool,
 }
 
@@ -81,14 +82,18 @@ pub struct HeldCredential {
 pub struct AccessState {
     /// Orders the state against the updates.
     pub version: AccessVersion,
+    /// The Hub's private HTTP origin, for the annotation and device routes. A Hub of the previous release does not send
+    /// it.
+    #[serde(default)]
+    pub origin: Option<SocketAddr>,
     /// The AI router with the node's key.
     pub router: Option<SealedRouter>,
     /// The node should have a router key and has none yet. The Hub sends it when it exists.
     pub router_pending: bool,
     /// Every active credential, by Instance.
     pub credentials: BTreeMap<i64, HeldCredential>,
-    /// Instances of a macOS node that never got a credential, with their guard tag: clones from before the Hub issued
-    /// them.
+    /// Instances of a macOS node that never got a credential: clones from before the Hub issued them. The value is false
+    /// from this Hub, and no node reads it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unissued: BTreeMap<i64, bool>,
     /// Every development Instance the Hub records on this node, whatever its state.
@@ -121,7 +126,7 @@ pub enum AccessChange {
         /// The new credential.
         credential: HeldCredential,
     },
-    /// An Instance got or lost its guard tag.
+    /// An Instance got or lost its guard tag. Only a Hub of the previous release sends it, and it changes nothing.
     Tagged {
         /// The Instance.
         instance_id: i64,
@@ -141,16 +146,11 @@ pub enum AccessChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Upstream {
-    /// The node has no router key yet: the Hub verifies the credential and relays the request.
-    Relay,
-    /// The node admitted the credential and sends the request to the AI router itself.
-    Direct {
-        /// The router and the node's key.
-        router: Router,
-        /// The Hub tagged the container as guarded.
-        guarded: bool,
-    },
-    /// The node refused the credential, or could not tell. The request ends here and never reaches the Hub's relay.
+    /// The node admitted the credential and sends the request to the AI router itself, with its own key.
+    Direct(Router),
+    /// The node admitted the credential and has no router key yet.
+    Unrouted,
+    /// The node refused the credential, or could not tell.
     Refused(CredentialDecision),
 }
 
@@ -163,6 +163,7 @@ pub trait Upstreams: Send + Sync {
 #[derive(Default)]
 struct State {
     version: Option<AccessVersion>,
+    origin: Option<SocketAddr>,
     router: Option<Router>,
     credentials: BTreeMap<i64, HeldCredential>,
     unissued: BTreeMap<i64, bool>,
@@ -235,6 +236,7 @@ impl Access {
         self.change(|state| {
             let complete = router.is_some() || !expected;
             state.version = Some(next.version);
+            state.origin = next.origin;
             state.router = router;
             state.credentials = next.credentials;
             state.unissued = next.unissued;
@@ -270,17 +272,7 @@ impl Access {
                     state.credentials.insert(instance_id, credential);
                     true
                 }
-                AccessChange::Tagged {
-                    instance_id,
-                    guarded,
-                } => {
-                    if let Some(credential) = state.credentials.get_mut(&instance_id) {
-                        credential.guarded = guarded;
-                    } else if let Some(tag) = state.unissued.get_mut(&instance_id) {
-                        *tag = guarded;
-                    }
-                    true
-                }
+                AccessChange::Tagged { .. } => true,
                 AccessChange::Revoked { instance_id } => {
                     state.unissued.remove(&instance_id);
                     state.credentials.remove(&instance_id);
@@ -313,6 +305,11 @@ impl Access {
         self.state().evicted.remove(&instance_id);
     }
 
+    /// The Hub's private HTTP origin, when the Hub said it.
+    pub fn origin(&self) -> Option<SocketAddr> {
+        self.state().origin
+    }
+
     /// Where a request that presents `credential` goes. `placeholder` tells whether the credential is the one a clone got
     /// before the Hub issued any; it counts only while the Hub lists that Instance as never issued.
     pub fn upstream(
@@ -321,27 +318,29 @@ impl Access {
         placeholder: impl FnOnce(i64) -> bool,
     ) -> Upstream {
         let state = self.state();
-        let id = credential.instance_id();
-        if id.is_some_and(|id| state.evicted.contains(&id)) {
-            return Upstream::Refused(CredentialDecision::Revoked);
-        }
-        let Some(router) = &state.router else {
-            return Upstream::Relay;
-        };
-        let Some(id) = id else {
+        let Some(id) = credential.instance_id() else {
             return Upstream::Refused(CredentialDecision::Unknown);
         };
-        // Digests of random secrets: the time this comparison takes says nothing about a secret.
-        let guarded = match (state.credentials.get(&id), state.unissued.get(&id)) {
-            (Some(held), _) if held.digest == credential.digest() => held.guarded,
-            (None, Some(&guarded)) if placeholder(id) => guarded,
-            (None, None) => return Upstream::Refused(CredentialDecision::Revoked),
-            _ => return Upstream::Refused(CredentialDecision::Unknown),
-        };
-        Upstream::Direct {
-            router: router.clone(),
-            guarded,
+        if state.evicted.contains(&id) {
+            return Upstream::Refused(CredentialDecision::Revoked);
         }
+        // The agent just started, or lost its connection, and with it the word on every credential.
+        if state.version.is_none() {
+            return Upstream::Refused(CredentialDecision::Unavailable);
+        }
+        // Digests of random secrets: the time this comparison takes says nothing about a secret.
+        match state.credentials.get(&id) {
+            Some(held) if held.digest == credential.digest() => {}
+            None if !state.unissued.contains_key(&id) => {
+                return Upstream::Refused(CredentialDecision::Revoked);
+            }
+            None if placeholder(id) => {}
+            _ => return Upstream::Refused(CredentialDecision::Unknown),
+        }
+        state
+            .router
+            .clone()
+            .map_or(Upstream::Unrouted, Upstream::Direct)
     }
 
     /// Whether the node holds a router key and a router to use it with. Each change notifies.
@@ -365,6 +364,9 @@ pub(crate) mod tests {
     use super::*;
 
     const HUB: Uuid = Uuid::from_u128(1);
+    /// What a Hub at `437e9493` serialized: no `origin`, and `guarded` for a task Instance.
+    const PREVIOUS_STATE: &str = include_str!("../testdata/437e9493/access-state.json");
+    const PREVIOUS_ISSUED: &str = include_str!("../testdata/437e9493/access-issued.json");
 
     pub(crate) fn key(id: i64, letter: char) -> InstanceCredential {
         InstanceCredential::new(format!("instance-{id}.{}", letter.to_string().repeat(43)))
@@ -392,6 +394,7 @@ pub(crate) mod tests {
         let ids = credentials.iter().map(|key| key.instance_id().unwrap());
         AccessState {
             version: AccessVersion { hub: HUB, revision },
+            origin: None,
             router: Some(sealed("https://router.test", "node-secret")),
             router_pending: false,
             credentials: ids
@@ -424,7 +427,7 @@ pub(crate) mod tests {
     #[track_caller]
     fn admitted(access: &Access, key: &InstanceCredential) {
         let answer = ask(access, key);
-        assert!(matches!(answer, Upstream::Direct { .. }), "{answer:?}");
+        assert!(matches!(answer, Upstream::Direct(_)), "{answer:?}");
     }
 
     #[track_caller]
@@ -434,10 +437,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_credential_is_admitted_only_while_the_node_holds_it() {
-        use CredentialDecision::{Revoked, Unknown};
+        use CredentialDecision::{Revoked, Unavailable, Unknown};
         let access = Access::default();
         let (first, second) = (key(7, 'A'), key(7, 'B'));
-        assert_eq!(ask(&access, &first), Upstream::Relay);
+        refused(&access, &first, Unavailable);
         assert!(access.replace(state(5, &[&first]), &open));
         admitted(&access, &first);
         refused(&access, &second, Unknown);
@@ -477,7 +480,7 @@ pub(crate) mod tests {
         access.forget();
         assert!(!*ready.borrow_and_update(), "no router key is loaded");
         for key in [&rotated, &revoked, &kept] {
-            assert_eq!(ask(&access, key), Upstream::Relay, "the Hub decides");
+            refused(&access, key, CredentialDecision::Unavailable);
         }
         // An update that arrives before the complete state belongs to nothing.
         assert!(!access.apply(update(2, issued(&revoked)), &open));
@@ -488,22 +491,21 @@ pub(crate) mod tests {
         assert!(*ready.borrow_and_update());
         refused(&access, &rotated, CredentialDecision::Unknown);
         refused(&access, &revoked, CredentialDecision::Revoked);
-        let Upstream::Direct { router, .. } = ask(&access, &kept) else {
+        let Upstream::Direct(router) = ask(&access, &kept) else {
             panic!("the kept credential is active");
         };
         assert_eq!(router.key.expose(), "rotated-secret");
     }
 
-    /// Neither an update nor a whole state that the Hub sent before it knew of the destroy admits the Instance again, and
-    /// without a router key the request does not go to the Hub's relay either.
+    /// Neither an update nor a whole state that the Hub sent before it knew of the destroy admits the Instance again.
     #[test]
     fn a_destroyed_instance_stays_refused_whatever_arrives_late() {
-        use CredentialDecision::Revoked;
+        use CredentialDecision::{Revoked, Unavailable};
         let access = Access::default();
         let (gone, sibling) = (key(7, 'A'), key(8, 'A'));
         access.evict(7);
         refused(&access, &gone, Revoked);
-        assert_eq!(ask(&access, &sibling), Upstream::Relay);
+        refused(&access, &sibling, Unavailable);
         access.replace(state(1, &[&gone, &sibling]), &open);
         refused(&access, &gone, Revoked);
         assert!(access.apply(update(2, issued(&gone)), &open));
@@ -586,28 +588,66 @@ pub(crate) mod tests {
         let key = key(7, 'A');
         access.replace(state(1, &[&key]), &open);
         let answer = ask(&access, &key);
-        assert!(matches!(&answer, Upstream::Direct { router, .. }
+        assert!(matches!(&answer, Upstream::Direct(router)
             if router.key.expose() == "node-secret" && router.url == "https://router.test"));
         assert!(!format!("{answer:?} {access:?}").contains("node-secret"));
     }
 
+    /// A revoked credential is refused as such whether or not the node has its router key.
     #[test]
-    fn a_guard_tag_follows_the_hub() {
+    fn a_node_without_a_router_key_admits_the_credential_and_names_no_router() {
         let access = Access::default();
-        let key = key(7, 'A');
-        access.replace(state(1, &[&key]), &open);
-        let tag = |guarded| AccessChange::Tagged {
+        let mut waiting = state(1, &[&key(7, 'A')]);
+        waiting.router = None;
+        waiting.router_pending = true;
+        assert!(!access.replace(waiting, &open));
+        assert_eq!(ask(&access, &key(7, 'A')), Upstream::Unrouted);
+        refused(&access, &key(7, 'B'), CredentialDecision::Unknown);
+        refused(&access, &key(8, 'A'), CredentialDecision::Revoked);
+    }
+
+    /// The exact documents a Hub at `437e9493` sends, for a task Instance it tags as guarded. It names no origin.
+    #[test]
+    fn the_previous_hubs_state_and_issue_keep_direct_routing() {
+        let access = Access::default();
+        let state: AccessState = serde_json::from_str(PREVIOUS_STATE).unwrap();
+        assert!(access.replace(state, &open), "nothing is missing");
+        assert_eq!(access.origin(), None);
+        admitted(&access, &key(7, 'A'));
+        let issued: AccessUpdate = serde_json::from_str(PREVIOUS_ISSUED).unwrap();
+        assert!(access.apply(issued, &open));
+        refused(&access, &key(7, 'A'), CredentialDecision::Unknown);
+        admitted(&access, &key(7, 'B'));
+        // It also sends guard tags, which change nothing here.
+        let tag = AccessChange::Tagged {
             instance_id: 7,
-            guarded,
+            guarded: true,
         };
-        for (revision, expected) in [(2, true), (3, false)] {
-            assert!(access.apply(update(revision, tag(expected)), &open));
-            let answer = ask(&access, &key);
-            assert!(
-                matches!(answer, Upstream::Direct { guarded, .. } if guarded == expected),
-                "{answer:?}"
-            );
-        }
+        assert!(access.apply(update(3, tag), &open));
+        admitted(&access, &key(7, 'B'));
+    }
+
+    /// Both are what an agent at `437e9493` decodes, where `guarded` has no default.
+    #[test]
+    fn a_credential_always_says_that_it_is_not_guarded() {
+        let sent = serde_json::to_value(state(1, &[&key(7, 'A')])).unwrap();
+        assert_eq!(sent["credentials"]["7"]["guarded"], false);
+        let sent = serde_json::to_value(update(2, issued(&key(7, 'A')))).unwrap();
+        assert_eq!(sent["change"]["credential"]["guarded"], false);
+        // The next Hub drops it.
+        let next: HeldCredential = serde_json::from_str(r#"{"digest":"d"}"#).unwrap();
+        assert!(!next.guarded);
+    }
+
+    #[test]
+    fn the_hubs_origin_comes_and_goes_with_its_state() {
+        let access = Access::default();
+        let mut named = state(1, &[]);
+        named.origin = Some("10.44.0.1:8080".parse().unwrap());
+        access.replace(named.clone(), &open);
+        assert_eq!(access.origin(), named.origin);
+        access.forget();
+        assert_eq!(access.origin(), None);
     }
 
     #[test]
@@ -619,7 +659,7 @@ pub(crate) mod tests {
         access.replace(mac, &open);
         refused(&access, &placeholder, CredentialDecision::Unknown);
         let answer = access.upstream(&placeholder, |id| id == 7);
-        assert!(matches!(answer, Upstream::Direct { guarded: true, .. }));
+        assert!(matches!(answer, Upstream::Direct(_)));
         assert!(access.apply(update(2, issued(&key(7, 'B'))), &open));
         assert_eq!(
             access.upstream(&placeholder, |_| true),

@@ -142,9 +142,24 @@ impl<S: Stream<Item = Message> + Unpin> NodeRequests<S> {
         F: Future<Output = Result<(), E>>,
         E: std::fmt::Display,
     {
+        self.serve_until(concurrency, std::future::pending(), handler)
+            .await;
+    }
+
+    /// [`Self::serve`], which takes no further request once `stop` is ready and returns when every one it took is answered.
+    pub async fn serve_until<F, E>(
+        &mut self,
+        concurrency: usize,
+        stop: impl Future<Output = ()>,
+        handler: impl Fn(NodeRequest) -> F,
+    ) where
+        F: Future<Output = Result<(), E>>,
+        E: std::fmt::Display,
+    {
         let endpoint = self.pattern.clone();
         let endpoint = endpoint.as_str();
         self.requests()
+            .take_until(stop)
             .for_each_concurrent(concurrency.max(1), |request| {
                 let result = handler(request);
                 async move {

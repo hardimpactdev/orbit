@@ -1835,8 +1835,7 @@ mod tests {
         }
     }
 
-    /// The Hub's model relay may only go once every node that forwards models shows `true` here, so nothing but a live
-    /// report counts.
+    /// Nothing else sends a node's model requests, so nothing but a live report counts.
     #[laravel::test(app = crate::app::testing)]
     async fn a_node_shows_whether_it_reaches_the_ai_router_itself(app: Application) {
         let state = state(&app).await;

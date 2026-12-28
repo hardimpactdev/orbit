@@ -2000,13 +2000,7 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
     // task:start on a waiting task: admitted again, same place, no reservation or copy.
     let name = super::queued_name(&moved).await;
     let queued_at = queued_at_col(&moved).await;
-    let (st, body) = call(
-        &s,
-        Method::POST,
-        &format!("{T}/{moved}/start"),
-        Some(json!({"max_requests": 7})),
-    )
-    .await;
+    let (st, body) = call(&s, Method::POST, &format!("{T}/{moved}/start"), None).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
     let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
     assert_eq!(done.status, orbit_extension::OperationStatus::Succeeded);
@@ -2134,8 +2128,8 @@ async fn a_resumed_start_whose_copy_holds_the_last_slot_replays_it_before_the_qu
     add_default(project, "beast").await;
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
 
-    // The copy is made and takes the slot; the start ends before the task records it (this Hub has no AI Router
-    // guard), and the restart finds the request still open.
+    // The copy is made and takes the slot. The restart came before the task recorded it, so it finds the request still
+    // open and nothing bound.
     let host = app.resolve::<dyn orbit_extension::Host>().await;
     let cut = todo_task(&s, project).await;
     let (st, body) = call(&s, Method::POST, &format!("{T}/{cut}/start"), None).await;
@@ -2149,18 +2143,24 @@ async fn a_resumed_start_whose_copy_holds_the_last_slot_replays_it_before_the_qu
         .unwrap();
     assert_eq!(
         first.status,
-        orbit_extension::OperationStatus::Failed,
+        orbit_extension::OperationStatus::Succeeded,
         "{first:?}"
     );
     let copy = task_copy(project, &cut).await.expect("core made the copy");
     assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
-    db::sql("UPDATE task_instances SET start_requested_at = ?2 WHERE task_id = ?1")
-        .unwrap()
-        .bind(cut.as_i64().unwrap())
-        .bind(db::ts(Utc::now()))
-        .statement()
-        .await
-        .unwrap();
+    for statement in [
+        "DELETE FROM task_workflows WHERE task_id = ?1",
+        "UPDATE tasks SET status = 'todo', started_at = NULL WHERE id = ?1",
+        "UPDATE task_instances SET instance_id = NULL, start_requested_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE task_id = ?1",
+    ] {
+        db::sql(statement)
+            .unwrap()
+            .bind(cut.as_i64().unwrap())
+            .statement()
+            .await
+            .unwrap();
+    }
     let waiter = todo_task(&s, project).await;
     let op = begin_start(&app, &s, &waiter).await;
     assert_eq!(
@@ -2175,12 +2175,13 @@ async fn a_resumed_start_whose_copy_holds_the_last_slot_replays_it_before_the_qu
         .wait_operation(resumed.id, std::time::Duration::from_secs(30))
         .await
         .unwrap();
-    // It reached its copy again (and the missing guard again), never the queue.
+    // It reached its copy again, never the queue.
     assert_eq!(
-        resumed.error_code.as_deref(),
-        Some("ai_router.guards_unavailable"),
+        resumed.status,
+        orbit_extension::OperationStatus::Succeeded,
         "{resumed:?}"
     );
+    assert_eq!(show(&s, &cut).await["instance_id"], copy.id);
     settle_linux_wakeups(&app).await;
     let queued = db::sql("SELECT queued_at IS NOT NULL FROM task_instances WHERE task_id = ?1")
         .unwrap()
@@ -2782,10 +2783,10 @@ mod start_failover_respects_placement {
             .wait_operation(resumed.id, std::time::Duration::from_secs(30))
             .await
             .unwrap();
-        // It got its copy, and this Hub has no AI Router guard to start a turn with.
+        // It got its copy, and the task runs on it.
         assert_eq!(
-            resumed.error_code.as_deref(),
-            Some("ai_router.guards_unavailable"),
+            resumed.status,
+            orbit_extension::OperationStatus::Succeeded,
             "{resumed:?}"
         );
         let made = task_copy(full.failing, &full.task).await.unwrap();

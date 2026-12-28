@@ -225,7 +225,7 @@ async fn a_repair_task_goes_on_in_the_prepared_instance_until_it_ends() {
             assert_eq!(reply["data"]["status"], "running");
             assert!(!reply.to_string().contains(SECRET), "{reply}");
             let task = reply["data"]["task_id"].as_i64().unwrap();
-            // The first turn was tried. Its guard needs NATS, which this Hub has not, so the turn waits for its retry.
+            // The first turn was tried. Conn needs NATS, which this Hub has not, so the turn waits for its retry.
             task_settled(&fixture.app, task).await;
 
             let shown = show(&s, &json!(task)).await;
@@ -248,9 +248,6 @@ async fn a_repair_task_goes_on_in_the_prepared_instance_until_it_ends() {
             );
             let turn = one("SELECT state FROM task_workflows WHERE task_id = ?1").await;
             assert!(turn.unwrap().contains("Implement the requested work."));
-            // No turn goes out before the guard is there: AI Router would refuse the agent every model.
-            let guard = "SELECT applied_policy FROM task_instances WHERE task_id = ?1";
-            assert_eq!(one(guard).await.as_deref(), Some("unwritten"));
 
             // Asked again, also with other evidence, it answers the same task.
             assert_eq!(handed(&s, &id, &"c".repeat(40)).await, task);
@@ -464,38 +461,6 @@ async fn a_boot_ends_the_runs_whose_repair_task_ended() {
                     "{name}: the scheduler destroys nothing"
                 );
             }
-        })
-        .await;
-}
-
-/// The guard that a normal start writes before it binds its copy is there before the first turn of a prepared one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_a_repair_turn_goes_out_behind_its_model_guard() {
-    let live = crate::nats_auth::tests::Live::start(&[]).await;
-    let fixture = hub(Some(live.hub.clone())).await;
-    fixture
-        .app
-        .scope(async || {
-            let s = fixture.fleet().await;
-            s.bus.setup().await.unwrap();
-            let (id, instance, head) = fixture.worked(&s, "upgrade").await;
-            orbit_ai_forwarder::GuardStore::open(s.nats.clone(), &s.subject_prefix)
-                .await
-                .unwrap();
-            let task = handed(&s, &id, &head).await;
-            task_settled(&fixture.app, task).await;
-            let guard = "SELECT applied_policy FROM task_instances WHERE task_id = ?1";
-            assert_eq!(text(guard, task).await.as_deref(), Some("default"));
-            let store = async_nats::jetstream::new(s.nats.clone())
-                .get_key_value(orbit_ai_forwarder::bucket(&s.subject_prefix))
-                .await
-                .unwrap();
-            let key = format!("task.instance-{instance}");
-            let entry: Value =
-                serde_json::from_slice(&store.get(key).await.unwrap().unwrap()).unwrap();
-            let models = entry["guard"]["allowed_models"].as_array().unwrap();
-            assert!(!models.is_empty(), "{entry}");
         })
         .await;
 }

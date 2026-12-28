@@ -1,4 +1,5 @@
 pub use crate::db::instances::tests::{instance, project};
+use crate::node_requests::NodeRequests;
 use crate::{
     AppState,
     db::{self, instances as idb},
@@ -24,6 +25,8 @@ use std::ops::Deref;
 pub struct CredentialFixture {
     pub answer: for<'a> fn(&'a dyn Host, &'a str, &'a [u8]) -> BoxFuture<'a, CredentialDecision>,
     pub reissue: fn(&dyn Host, i64) -> BoxFuture<'_, HostResult<()>>,
+    /// The credential responder of one Hub process, from its subscription until it stopped.
+    pub serve: for<'a> fn(&'a dyn Host, NodeRequests, BoxFuture<'static, ()>) -> BoxFuture<'a, ()>,
 }
 
 /// What the Hub gives a node for its own access to the AI router, for tests without a NATS server.

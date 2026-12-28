@@ -11,12 +11,11 @@
 //!   the same request ID, to `pending` and then `accepted`;
 //! - two tasks that reuse one request UUID keep their own rows, selections and acceptance;
 //! - a Conn Server's model or effort refusal stays a visible `turn_failed` with no fallback;
-//! - refusals change nothing, and `task:start` with `allowed_models` must cover the effective models;
-//! - the model guard: an edit never writes it; an unknown-origin or requested allowlist refuses a model outside it; an
-//!   inherited Project change reaches a default-origin guard only at the next dispatch, as allowlist ∪ {frozen model};
-//!   a requested or unknown-origin allowlist without the frozen model fails the turn visibly. The tests that need the
-//!   live JetStream guard store are `#[ignore]`d `live_nats_*`; run them with `ORBIT_TEST_NATS_SERVER` set to a
-//!   `nats-server` binary and `--ignored`.
+//! - refusals change nothing, and `task:start` takes no model policy;
+//! - a guard an earlier Hub wrote for the task's Instance limits neither an edit nor a dispatch.
+//!
+//! The test on a live JetStream catalog is `#[ignore]`d; run it with `ORBIT_TEST_NATS_SERVER` set to a `nats-server` binary
+//! and `--ignored`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
@@ -190,7 +189,7 @@ fn app(conn: Arc<FakeConn>) -> Application {
     app_on(conn, None)
 }
 
-/// The same Hub on a live NATS server (and so its real JetStream guard store) when `nats` is given.
+/// The same Hub on a live NATS server (and so its real JetStream catalog) when `nats` is given.
 fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application {
     crate::app::testing_builder(move |state| {
         if let Some(nats) = &nats {
@@ -396,70 +395,6 @@ async fn overrides(task: &Value) -> i64 {
         .await
         .unwrap()
         .unwrap()
-}
-
-/// Marks the task's Instance as guarded, as `ai_router.task_guard` leaves it, and records where its guard came from:
-/// `Some("default")`, the requested start's JSON, or `None` for a task started before the origin was recorded.
-async fn guarded(task: &Value, instance: u64, origin: Option<&str>) {
-    db::sql("INSERT OR IGNORE INTO ai_router_guarded_instances (instance_id) VALUES (?1)")
-        .unwrap()
-        .bind(i64::try_from(instance).unwrap())
-        .statement()
-        .await
-        .unwrap();
-    db::sql("UPDATE task_instances SET applied_policy = ?2 WHERE task_id = ?1")
-        .unwrap()
-        .bind(task.as_i64().unwrap())
-        .bind(origin.map(str::to_owned))
-        .statement()
-        .await
-        .unwrap();
-}
-
-type Kv = async_nats::jetstream::kv::Store;
-
-/// The Hub's live JetStream guard store.
-async fn guard_store(s: &TestState) -> Kv {
-    orbit_ai_forwarder::GuardStore::open(s.nats.clone(), &s.subject_prefix)
-        .await
-        .unwrap();
-    async_nats::jetstream::new(s.nats.clone())
-        .get_key_value(orbit_ai_forwarder::bucket(&s.subject_prefix))
-        .await
-        .unwrap()
-}
-
-fn guard_key(instance: u64) -> String {
-    format!("task.instance-{instance}")
-}
-
-/// A guard entry: its sorted allowlist, quota and admitted request count.
-fn guard_entry(models: &[&str], max_requests: Option<u64>, requests: u64) -> Value {
-    let mut models = models.to_vec();
-    models.sort_unstable();
-    json!({"guard": {"allowed_models": models, "max_requests": max_requests}, "requests": requests})
-}
-
-async fn put_guard(kv: &Kv, instance: u64, entry: &Value) {
-    kv.put(
-        guard_key(instance),
-        serde_json::to_vec(entry).unwrap().into(),
-    )
-    .await
-    .unwrap();
-}
-
-/// The guard entry of `instance` and its KV revision (any write, even of the same bytes, raises it).
-async fn read_guard(kv: &Kv, instance: u64) -> (Value, u64) {
-    let entry = kv
-        .entry(guard_key(instance))
-        .await
-        .unwrap()
-        .expect("a guard entry");
-    (
-        serde_json::from_slice(&entry.value).unwrap(),
-        entry.revision,
-    )
 }
 
 /// The task's own active restricted copy on [`NODE`], as provisioning leaves it.
@@ -1364,54 +1299,29 @@ async fn refusals_change_nothing() {
     .await;
 }
 
-/// There is no set-time policy check: `task:start` with `allowed_models` must cover the task's effective models, so a
-/// model set before the start counts and the policy refuses a start that leaves it out.
+/// A body that still names a model policy is refused before the start clears or reserves anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn start_allowed_models_must_include_the_models_set_for_the_task() {
+async fn a_start_takes_no_model_policy() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
         let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
-        copy(project, task.as_i64().unwrap()).await;
-        set(
-            &s,
-            &task,
-            "implementer",
-            body("codex-work", "gpt-x", Some("high"), 0),
-        )
-        .await;
-
-        let (status, reply) = begin(
-            &app,
-            &s,
-            &task,
-            Some(json!({"allowed_models": ["claude-opus-5-5"]})),
-        )
-        .await;
-        assert_eq!(
-            (status, code(&reply)),
-            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
-            "{reply}"
-        );
-        assert!(
-            reply.to_string().contains("gpt-x"),
-            "the refusal names the effective model: {reply}"
-        );
+        for policy in [
+            json!({"allowed_models": ["claude-opus-5-5"]}),
+            json!({"max_requests": 7}),
+        ] {
+            let (status, reply) = begin(&app, &s, &task, Some(policy)).await;
+            assert_eq!(
+                (status, code(&reply)),
+                (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+                "{reply}"
+            );
+        }
         assert!(conn.received().is_empty());
         assert_eq!(show(&s, &task).await["status"], "todo");
-
-        // With the model included the start passes the policy check and is accepted. Its provisioning writes the model
-        // guard to the live JetStream store, which only the `live_nats` tests have, so it is not awaited here.
-        let allowed = json!({"allowed_models": ["claude-opus-5-5", "gpt-x"]});
-        let (status, reply) = call(
-            &s,
-            Method::POST,
-            &format!("{T}/{task}/start"),
-            Some(allowed),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        started(&app, &s, project, &task).await;
+        assert_eq!(conn.last()["target"]["model"], builtin("implementer"));
     })
     .await;
 }
@@ -1641,63 +1551,7 @@ async fn two_tasks_reusing_one_request_id_keep_their_own_rows_selections_and_acc
     .await;
 }
 
-/// A task edit never writes the model guard at edit time. A guarded Instance of default origin with no guard store
-/// reachable in-process would fail every guard write with 503, so each edit here proves none was tried: a task's own
-/// choice, a changed choice, a Project default and the other role.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_task_edit_never_writes_the_model_guard_at_edit_time() {
-    let conn = Arc::new(FakeConn::default());
-    let app = app(Arc::clone(&conn));
-    app.scope(async || {
-        let (s, project) = hub(&app).await;
-        let task = todo(&s, project, "Fix").await;
-        let instance = started(&app, &s, project, &task).await;
-        // The running task's Instance carries a default-origin guard (a dispatch would need the live store).
-        guarded(&task, instance, Some("default")).await;
-
-        let first = set(&s, &task, "implementer", body("codex-work", "gpt-x", Some("high"), 0)).await;
-        assert_eq!(first["revision"], 1);
-        let second = set(&s, &task, "implementer", body("codex-alt", "gemini-3-pro-high", None, 1)).await;
-        assert_eq!(second["revision"], 2);
-        set(&s, &task, "reviewer", body("codex-work", "gpt-5.5", Some("low"), 0)).await;
-        let (status, reply) = call(&s, Method::PATCH, "/api/v1/projects/shop", Some(json!({"task_models": {
-            "implementer": {"provider_instance_id": "codex-work", "model": "gpt-5.5", "effort": "low"},
-        }}))).await;
-        assert_eq!(status, StatusCode::OK, "{reply}");
-        assert_eq!(overrides(&task).await, 2);
-    })
-    .await;
-}
-
-/// A guard whose origin is unknown (a task started before the origin was recorded) that cannot be read is never
-/// widened: the edit is not accepted and nothing is saved.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_origin_guard_that_cannot_be_read_refuses_the_edit_and_saves_nothing() {
-    let conn = Arc::new(FakeConn::default());
-    let app = app(Arc::clone(&conn));
-    app.scope(async || {
-        let (s, project) = hub(&app).await;
-        let task = todo(&s, project, "Fix").await;
-        let instance = started(&app, &s, project, &task).await;
-        guarded(&task, instance, None).await;
-
-        let (status, reply) = put(
-            &s,
-            &task,
-            "implementer",
-            body("codex-work", "gpt-x", Some("high"), 0),
-        )
-        .await;
-        assert!(
-            !status.is_success(),
-            "the live allowlist is unreadable, so the edit fails closed: {status} {reply}"
-        );
-        assert_eq!(overrides(&task).await, 0, "nothing was saved");
-    })
-    .await;
-}
-
-/// Boots the live NATS server and the Hub on it, with the guard store ready.
+/// Boots the live NATS server and the Hub on it.
 async fn live(conn: &Arc<FakeConn>) -> (crate::nats_auth::tests::Live, Application) {
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     let app = app_on(Arc::clone(conn), Some(live.hub.clone()));
@@ -1728,407 +1582,52 @@ fn chosen(instance: &str, model: &str, effort: &str) -> Value {
     json!({"provider_instance_id": instance, "model": model, "effort": effort})
 }
 
-/// A task that started with a requested allowlist refuses a model outside it (`tasks.model_not_allowed`), and neither
-/// a refusal nor an accepted edit writes the guard: its allowlist, quota, request count and KV revision stay.
+/// An earlier Hub started the task with one allowed model. A task's own choice and a Project default outside it are saved
+/// and dispatched all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_a_requested_allowlist_refuses_a_model_outside_it_and_an_edit_never_writes_the_guard()
- {
+async fn an_earlier_hubs_guard_limits_neither_an_edit_nor_a_dispatch() {
     let conn = Arc::new(FakeConn::default());
-    let (_live, app) = live(&conn).await;
+    let app = app(Arc::clone(&conn));
     app.scope(async || {
-        let (s, project) = live_hub(&app).await;
+        let (s, project) = hub(&app).await;
         let task = todo(&s, project, "Fix").await;
-        let instance = copy(project, task.as_i64().unwrap()).await;
-        let models = ["claude-opus-5-5", "gpt-5.5"];
-        let (status, reply) = begin(
-            &app,
-            &s,
-            &task,
-            Some(json!({"allowed_models": models, "max_requests": 6})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
-        let kv = guard_store(&s).await;
-        assert_eq!(
-            read_guard(&kv, instance).await.0,
-            guard_entry(&models, Some(6), 0)
-        );
-        // Two requests were admitted so far.
-        put_guard(&kv, instance, &guard_entry(&models, Some(6), 2)).await;
-        let before = read_guard(&kv, instance).await;
-
-        let (status, reply) = put(
-            &s,
-            &task,
-            "implementer",
-            body("codex-work", "gpt-x", Some("high"), 0),
-        )
-        .await;
-        assert_eq!(
-            (status, code(&reply)),
-            (StatusCode::UNPROCESSABLE_ENTITY, "tasks.model_not_allowed"),
-            "{reply}"
-        );
-        assert_eq!(overrides(&task).await, 0, "the refused edit saved nothing");
-        assert_eq!(
-            read_guard(&kv, instance).await,
-            before,
-            "the refusal left the guard alone"
-        );
-
-        // A model inside the allowlist is accepted, and the edit still does not touch the guard.
-        set(
-            &s,
-            &task,
-            "implementer",
-            body("codex-work", "gpt-5.5", Some("low"), 0),
-        )
-        .await;
-        set(
-            &s,
-            &task,
-            "reviewer",
-            body("codex-work", "gpt-5.5", Some("high"), 0),
-        )
-        .await;
-        assert_eq!(
-            read_guard(&kv, instance).await,
-            before,
-            "an edit writes nothing"
-        );
-
-        // Its dispatch needs no change either: the frozen model is inside the allowlist.
-        assert_eq!(
-            deliver(&app, &conn, instance, C1).await.status,
-            db::Status::Succeeded
-        );
-        assert_eq!(
-            conn.last()["target"]["model"],
-            sel("codex-work", "gpt-5.5", Some("high"))
-        );
-        assert_eq!(read_guard(&kv, instance).await, before);
-    })
-    .await;
-}
-
-/// A task started before the guard's origin was recorded (`applied_policy` NULL) holds an explicit allowlist and a
-/// quota. A model outside the live allowlist is refused, nothing about the guard changes, and a model inside is
-/// accepted without a write.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_an_unknown_origin_guard_refuses_a_model_outside_its_live_allowlist() {
-    let conn = Arc::new(FakeConn::default());
-    let (_live, app) = live(&conn).await;
-    app.scope(async || {
-        let (s, project) = live_hub(&app).await;
-        let task = todo(&s, project, "Fix").await;
-        let instance = copy(project, task.as_i64().unwrap()).await;
-        let kv = guard_store(&s).await;
-        let entry = guard_entry(&["claude-opus-5-5"], Some(7), 3);
-        put_guard(&kv, instance, &entry).await;
-        guarded(&task, instance, None).await;
-        let (status, reply) = begin(&app, &s, &task, None).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
-        let before = read_guard(&kv, instance).await;
-        assert_eq!(before.0, entry);
-
-        let (status, reply) = put(
-            &s,
-            &task,
-            "implementer",
-            body("codex-work", "gpt-x", Some("high"), 0),
-        )
-        .await;
-        assert_eq!(
-            (status, code(&reply)),
-            (StatusCode::UNPROCESSABLE_ENTITY, "tasks.model_not_allowed"),
-            "{reply}"
-        );
-        assert_eq!(overrides(&task).await, 0);
-        assert_eq!(
-            read_guard(&kv, instance).await,
-            before,
-            "its allowlist, max_requests, count and revision stay"
-        );
-
-        let inside = set(
-            &s,
-            &task,
-            "implementer",
-            body("claudeAgent", "claude-opus-5-5", Some("low"), 0),
-        )
-        .await;
-        assert_eq!(inside["model"], "claude-opus-5-5");
-        assert_eq!(
-            read_guard(&kv, instance).await,
-            before,
-            "an accepted edit writes nothing either"
-        );
-        let applied = db::sql("SELECT applied_policy FROM task_instances WHERE task_id = ?1")
-            .unwrap()
-            .bind(task.as_i64().unwrap())
-            .scalar::<Option<String>>()
-            .await
-            .unwrap()
-            .flatten();
-        assert_eq!(applied, None, "the unknown origin stays unknown");
-    })
-    .await;
-}
-
-/// A guard of unknown origin whose entry is missing: the Instance is marked guarded and NATS answers, but the store
-/// has no entry for it. The allowlist cannot be known, so the edit is refused as unavailable and nothing is saved.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_an_unknown_origin_guard_whose_entry_is_missing_refuses_the_edit_and_saves_nothing()
- {
-    let conn = Arc::new(FakeConn::default());
-    let (_live, app) = live(&conn).await;
-    app.scope(async || {
-        let (s, project) = live_hub(&app).await;
-        let task = todo(&s, project, "Fix").await;
-        let instance = copy(project, task.as_i64().unwrap()).await;
-        // The guard store is reachable; it simply holds no entry for this Instance.
-        let _kv = guard_store(&s).await;
-        guarded(&task, instance, None).await;
-
-        let (status, reply) = put(
-            &s,
-            &task,
-            "implementer",
-            body("codex-work", "gpt-x", Some("high"), 0),
-        )
-        .await;
-        assert_eq!(
-            (status, code(&reply)),
+        let instance = started(&app, &s, project, &task).await;
+        for (statement, id) in [
             (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ai_router.guards_unavailable"
+                "INSERT INTO ai_router_guarded_instances (instance_id) VALUES (?1)",
+                i64::try_from(instance).unwrap(),
             ),
-            "{reply}"
-        );
-        assert_eq!(overrides(&task).await, 0);
-    })
-    .await;
-}
+            (
+                r#"UPDATE task_instances SET applied_policy = '{"allowed_models":["claude-opus-5-5"],"max_requests":0}'
+                   WHERE task_id = ?1"#,
+                task.as_i64().unwrap(),
+            ),
+        ] {
+            db::sql(statement).unwrap().bind(id).statement().await.unwrap();
+        }
 
-/// An inherited Project `task_models` change (and a task edit) reaches a default-origin guard only at the next
-/// dispatch of that role, as live allowlist ∪ {frozen model}: the ongoing turn's model stays allowed and the quota and
-/// the request count are kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_a_project_change_reaches_a_default_guard_only_at_the_next_dispatch_as_a_union() {
-    let conn = Arc::new(FakeConn::default());
-    let (_live, app) = live(&conn).await;
-    app.scope(async || {
-        let (s, project) = live_hub(&app).await;
-        let task = todo(&s, project, "Fix").await;
-        let instance = copy(project, task.as_i64().unwrap()).await;
-        let kv = guard_store(&s).await;
-        put_guard(
-            &kv,
-            instance,
-            &guard_entry(&["claude-opus-5-5"], Some(4), 2),
-        )
-        .await;
-        guarded(&task, instance, Some("default")).await;
-        let (status, reply) = begin(&app, &s, &task, None).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
-        let before = read_guard(&kv, instance).await;
-        assert_eq!(before.0, guard_entry(&["claude-opus-5-5"], Some(4), 2));
-        assert_eq!(conn.last()["target"]["model"], builtin("implementer"));
-
-        // The Project default changes: the guard is untouched until the implementer's next dispatch.
+        set(&s, &task, "reviewer", body("codex-work", "gpt-x", Some("high"), 0)).await;
         project_models(
             &s,
             json!({"implementer": chosen("codex-work", "gpt-5.5", "low")}),
         )
         .await;
         assert_eq!(
-            read_guard(&kv, instance).await,
-            before,
-            "a Project change writes nothing"
-        );
-        assert_eq!(
             deliver(&app, &conn, instance, C1).await.status,
             db::Status::Succeeded
         );
-        assert_eq!(conn.last()["target"]["model"], builtin("reviewer"));
         assert_eq!(
-            read_guard(&kv, instance).await,
-            before,
-            "the reviewer's frozen model is allowed already"
+            conn.last()["target"]["model"],
+            sel("codex-work", "gpt-x", Some("high"))
         );
         conn.finish(instance, &conn.last(), rejection(C1)).await;
-        let next = conn.last();
-        assert_eq!(next["target"]["type"], "configure", "{next}");
         assert_eq!(
-            next["target"]["model"],
+            conn.last()["target"]["model"],
             sel("codex-work", "gpt-5.5", Some("low"))
         );
-        let after = read_guard(&kv, instance).await;
-        assert_eq!(
-            after.0,
-            guard_entry(&["claude-opus-5-5", "gpt-5.5"], Some(4), 2),
-            "live allowlist ∪ the frozen model; max_requests and the request count are kept"
-        );
-        assert!(after.1 > before.1);
-
-        // A task's own edit reaches the guard the same way: at its next dispatch only.
-        set(
-            &s,
-            &task,
-            "implementer",
-            body("codex-alt", "gpt-6.2-sol", None, 0),
-        )
-        .await;
-        assert_eq!(
-            read_guard(&kv, instance).await,
-            after,
-            "an edit writes nothing"
-        );
-        assert_eq!(
-            deliver(&app, &conn, instance, C2).await.status,
-            db::Status::Succeeded
-        );
-        assert_eq!(read_guard(&kv, instance).await, after);
-        conn.finish(instance, &conn.last(), progress(C2)).await;
-        assert_eq!(
-            conn.last()["target"]["model"],
-            sel("codex-alt", "gpt-6.2-sol", None)
-        );
-        assert_eq!(
-            read_guard(&kv, instance).await.0,
-            guard_entry(&["claude-opus-5-5", "gpt-5.5", "gpt-6.2-sol"], Some(4), 2),
-            "earlier models stay allowed for their ongoing turns"
-        );
+        assert_eq!(show(&s, &task).await["needs_attention"], false);
     })
     .await;
-}
-
-/// How the guard of the task Instance came about, for a guard that lacks the frozen model.
-#[derive(Clone, Copy, Debug)]
-enum Origin {
-    /// `task:start` with a requested `allowed_models`.
-    Requested,
-    /// A task started before the origin was recorded.
-    Unknown,
-}
-
-/// A guard that does not hold the frozen model and may not be widened (requested or unknown origin) fails the turn
-/// visibly at dispatch: `turn_failed` with `model_not_allowed`, nothing is sent, no fallback model, and the guard stays.
-/// The user's own choice of an allowed model then recovers the turn.
-async fn a_guard_without_the_frozen_model_fails_the_turn_visibly(origin: Origin) {
-    let conn = Arc::new(FakeConn::default());
-    let (_live, app) = live(&conn).await;
-    app.scope(async || {
-        let (s, project) = live_hub(&app).await;
-        let task = todo(&s, project, "Fix").await;
-        let instance = copy(project, task.as_i64().unwrap()).await;
-        let kv = guard_store(&s).await;
-        let start = match origin {
-            Origin::Requested => {
-                Some(json!({"allowed_models": ["claude-opus-5-5"], "max_requests": 6}))
-            }
-            Origin::Unknown => {
-                put_guard(
-                    &kv,
-                    instance,
-                    &guard_entry(&["claude-opus-5-5"], Some(6), 0),
-                )
-                .await;
-                guarded(&task, instance, None).await;
-                None
-            }
-        };
-        let (status, reply) = begin(&app, &s, &task, start).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{origin:?}: {reply}");
-        put_guard(
-            &kv,
-            instance,
-            &guard_entry(&["claude-opus-5-5"], Some(6), 2),
-        )
-        .await;
-        let before = read_guard(&kv, instance).await;
-
-        // The Project default moves the implementer to a model the guard does not hold.
-        project_models(
-            &s,
-            json!({"implementer": chosen("codex-work", "gpt-5.5", "low")}),
-        )
-        .await;
-        assert_eq!(
-            deliver(&app, &conn, instance, C1).await.status,
-            db::Status::Succeeded
-        );
-        let sent = conn.received().len();
-        let accepted = conn.deliveries().len();
-        conn.finish(instance, &conn.last(), rejection(C1)).await;
-
-        let shown = show(&s, &task).await;
-        assert_eq!(shown["needs_attention"], true, "{origin:?}: {shown}");
-        assert_eq!(
-            shown["attention"]["reason"], "turn_failed",
-            "{origin:?}: {shown}"
-        );
-        assert!(
-            shown["attention"]["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("model_not_allowed"),
-            "{origin:?}: {shown}"
-        );
-        assert_eq!(
-            conn.received().len(),
-            sent,
-            "{origin:?}: no request was sent"
-        );
-        assert_eq!(
-            conn.deliveries().len(),
-            accepted,
-            "{origin:?}: no fallback turn ran"
-        );
-        assert_eq!(
-            read_guard(&kv, instance).await,
-            before,
-            "{origin:?}: the guard was not widened"
-        );
-
-        // The user picks an allowed model for the task; the retried turn runs it.
-        set(
-            &s,
-            &task,
-            "implementer",
-            body("claudeAgent", "claude-opus-5-5", Some("medium"), 0),
-        )
-        .await;
-        crate::extensions::settle_background().await;
-        let (status, reply) = begin(&app, &s, &task, None).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{origin:?}: {reply}");
-        assert_eq!(
-            show(&s, &task).await["needs_attention"],
-            false,
-            "{origin:?}"
-        );
-        assert_eq!(conn.deliveries().len(), accepted + 1, "{origin:?}");
-        assert_eq!(read_guard(&kv, instance).await, before, "{origin:?}");
-    })
-    .await;
-}
-
-/// A requested allowlist lacking the frozen model fails that turn visibly, with no fallback.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_a_requested_allowlist_without_the_frozen_model_fails_the_turn_visibly() {
-    a_guard_without_the_frozen_model_fails_the_turn_visibly(Origin::Requested).await;
-}
-
-/// An unknown-origin allowlist lacking the frozen model fails that turn visibly, with no fallback.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_an_unknown_origin_allowlist_without_the_frozen_model_fails_the_turn_visibly() {
-    a_guard_without_the_frozen_model_fails_the_turn_visibly(Origin::Unknown).await;
 }
 
 const HUB_MODELS: &str = "/api/v1/task-models";
@@ -2312,15 +1811,13 @@ async fn task_family_settings_validate_keys_without_freezing_a_release() {
         .await;
         assert_eq!(saved["model"], "astra");
         assert_eq!(saved["source"], "task");
-        let (status, reply) = begin(
-            &app,
-            &s,
-            &task,
-            Some(json!({"allowed_models":["astra","claude-opus-5-5"]})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
-        assert!(reply.to_string().contains("catalog"));
+        // Without a catalog the family names no model, so a start stops before it makes a copy.
+        let other = todo(&s, project, "Unresolved family").await;
+        set(&s, &other, "implementer", body("codex", "astra", None, 0)).await;
+        let (status, reply) = call(&s, Method::POST, &format!("{T}/{other}/start"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let failed = lifecycle_done(&app, &reply["data"], "tasks.provision").await;
+        assert!(failed.error.unwrap().contains("catalog"));
         assert_eq!(conn.received(), Vec::<Value>::new());
 
         set(
@@ -2341,7 +1838,7 @@ async fn task_family_settings_validate_keys_without_freezing_a_release() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion() {
+async fn task_family_live_nats_models_follow_the_catalog_and_a_frozen_request_does_not() {
     let conn = Arc::new(FakeConn::default());
     let (_live, app) = live(&conn).await;
     app.scope(async || {
@@ -2371,31 +1868,20 @@ async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion(
         };
         publish("gpt-6.3-astra").await;
         project_models(&s, json!({"implementer": chosen("codex", "astra", "high")})).await;
-        let task = todo(&s, project, "Family guard").await;
+        let task = todo(&s, project, "Family models").await;
         set(&s, &task, "reviewer", body("claudeAgent", "opus", None, 0)).await;
         let instance = copy(project, task.as_i64().unwrap()).await;
-        let invalid = json!({"allowed_models":["astra","claude-opus-5-5"]});
-        let (status, reply) = begin(&app, &s, &task, Some(invalid)).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
-        assert!(reply.to_string().contains("gpt-6.3-astra"));
-        assert_eq!(conn.received(), Vec::<Value>::new());
-
-        let (status, reply) = begin(&app, &s, &task, Some(json!({"max_requests":6}))).await;
+        let (status, reply) = begin(&app, &s, &task, None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
-        let kv = guard_store(&s).await;
         let initial = ["gpt-6.3-astra", "claude-opus-5-5"];
-        assert_eq!(read_guard(&kv, instance).await.0, guard_entry(&initial, Some(6), 0));
         let launch = sel("codex", initial[0], Some("high"));
         assert_eq!(conn.last()["target"]["model"], launch);
-        put_guard(&kv, instance, &guard_entry(&initial, Some(6), 2)).await;
 
-        // The accepted implementer is still calling 6.3. Changing the quota
-        // after promotion must keep that release and the consumed requests.
+        // The accepted implementer is still calling 6.3. A start after the promotion sends nothing again.
         publish("gpt-6.10-astra").await;
-        let (status, reply) = begin(&app, &s, &task, Some(json!({"max_requests":9}))).await;
+        let (status, reply) = begin(&app, &s, &task, None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
         assert_eq!(conn.received().len(), 1);
-        assert_eq!(read_guard(&kv, instance).await.0, guard_entry(&initial, Some(9), 2));
         assert_eq!(deliver(&app, &conn, instance, C1).await.status, db::Status::Succeeded);
         assert_eq!(conn.last()["target"]["model"], sel("claudeAgent", initial[1], None));
 
@@ -2405,9 +1891,6 @@ async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion(
         let next = conn.last();
         assert_eq!(next["target"]["type"], "configure");
         assert_eq!(next["target"]["model"], sel("codex", "gpt-6.10-astra", Some("high")));
-        let promoted = next["target"]["model"]["model"].as_str().unwrap();
-        let guard = read_guard(&kv, instance).await;
-        assert_eq!(guard.0, guard_entry(&[initial[0], initial[1], promoted], Some(9), 2));
         let request = next["request_id"].as_str().unwrap();
         let pending = "codex/gpt-6.10-astra/high/pending";
         assert_eq!(row(request).await.as_deref(), Some(pending));
@@ -2423,14 +1906,12 @@ async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion(
             assert_eq!(conn.received().len(), before + 1);
             assert_eq!(conn.received().last(), Some(&next));
             assert_eq!(row(request).await.as_deref(), Some(pending));
-            assert_eq!(read_guard(&kv, instance).await, guard);
         }
         let (status, reply) = begin(&app, &s, &task, None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
         assert_eq!(conn.received().last(), Some(&next));
         assert_eq!(conn.deliveries().len(), 3);
         assert_eq!(row(request).await.as_deref(), Some("codex/gpt-6.10-astra/high/accepted"));
-        assert_eq!(read_guard(&kv, instance).await, guard);
         assert_eq!(
             history(&agent(&s, &task, "implementer").await),
             [launch, next["target"]["model"].clone()]

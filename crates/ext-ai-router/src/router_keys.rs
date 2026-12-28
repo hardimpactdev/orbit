@@ -5,9 +5,9 @@
 //! without a node until the router has deleted it, so an unreachable router delays the deletion and never the node's
 //! removal. The same holds for a router the Hub leaves: its keys stay recorded with the way to reach it.
 //!
-//! The Hub's own client key, which the relay sends for every node without a key of its own, is its operator's. The Hub lists
+//! The Hub's own client key is its operator's. The Hub lists
 //! it only when a node key closes a router that was open to everyone, or when the setup replaces a listed one
-//! ([`succeed_relay`]). It never puts back one that is missing: it may be revoked.
+//! ([`succeed_own`]). It never puts back one that is missing: it may be revoked.
 
 use std::collections::BTreeMap;
 
@@ -161,8 +161,8 @@ pub(crate) async fn reconcile(host: &dyn Host) -> HostResult<Settled> {
     })
 }
 
-/// The client key the Hub's relay sends to the present router.
-async fn relay_key(host: &dyn Host) -> HostResult<Option<Secret>> {
+/// The Hub's own client key at the present router.
+async fn own_key(host: &dyn Host) -> HostResult<Option<Secret>> {
     let row = host
         .database()?
         .query("SELECT client_key FROM ai_router_setups WHERE id = 1 AND client_key IS NOT NULL")
@@ -191,9 +191,9 @@ async fn settle(host: &dyn Host) -> HostResult<Vec<String>> {
         return Ok(Vec::new());
     }
     let config = load_config(host).await?.ok_or_else(unavailable)?;
-    let relay = relay_key(host).await?;
+    let own = own_key(host).await?;
     let secrets = |rows: &[Row]| rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>();
-    change(&config, &secrets(&held), &secrets(&ended), relay.as_ref()).await?;
+    change(&config, &secrets(&held), &secrets(&ended), own.as_ref()).await?;
     let db = host.database()?;
     for row in ended {
         db.query("DELETE FROM ai_router_node_keys WHERE id = ?1 AND node IS NULL")
@@ -291,12 +291,12 @@ pub(crate) async fn end_left(host: &dyn Host) -> HostResult<()> {
             Secret::new(key.into_inner()),
         ));
     }
-    // The Hub can be back at one of them, with a newer management key and its relay.
-    let mut relay = None;
+    // The Hub can be back at one of them, with a newer management key and its own client key.
+    let mut own = None;
     if let Some(present) = load_config(host).await?
         && let Some(left) = routers.get_mut(router_origin(&present.url))
     {
-        relay = relay_key(host)
+        own = own_key(host)
             .await?
             .map(|key| (router_origin(&present.url).to_owned(), key));
         left.config = present;
@@ -304,10 +304,10 @@ pub(crate) async fn end_left(host: &dyn Host) -> HostResult<()> {
     let mut result = Ok(());
     for (origin, left) in routers {
         let keys: Vec<Secret> = left.keys.iter().map(|(_, key)| key.clone()).collect();
-        let relay = relay
+        let own = own
             .as_ref()
             .and_then(|(at, key)| (*at == origin).then_some(key));
-        if let Err(error) = change(&left.config, &[], &keys, relay).await {
+        if let Err(error) = change(&left.config, &[], &keys, own).await {
             result = Err(error);
             continue;
         }
@@ -323,19 +323,19 @@ pub(crate) async fn end_left(host: &dyn Host) -> HostResult<()> {
 }
 
 /// Runs `replace`, which saves a setup for the present router with the client key `new`. Where the router lists the client
-/// key it replaces, the router takes `new` first, so the relay goes on. The present key stays listed: the operator can have
+/// key it replaces, the router takes `new` first, so the Hub always has one that works. The present key stays listed: the operator can have
 /// given it to others.
 ///
 /// Until the setup is saved, `new` is recorded as a key that ended. So whatever stops this half way, the next
 /// [`reconcile`] deletes it at the router. A router that does not answer refuses the setup, which then changed nothing.
-pub(crate) async fn succeed_relay(
+pub(crate) async fn succeed_own(
     host: &dyn Host,
     config: &Config,
     new: &Secret,
     replace: impl Future<Output = HostResult<()>> + Send,
 ) -> HostResult<()> {
     let _lock = host.lock(crate::SLUG, LOCK_KEY).await?;
-    let Some(old) = relay_key(host)
+    let Some(old) = own_key(host)
         .await?
         .filter(|old| old.expose() != new.expose())
     else {
@@ -344,7 +344,7 @@ pub(crate) async fn succeed_relay(
     let failed = |error: FetchError| {
         tracing::warn!(
             ?error,
-            "the relay's new client key could not be listed at CLIProxyAPI"
+            "the Hub's new client key could not be listed at CLIProxyAPI"
         );
         unavailable()
     };
@@ -396,11 +396,11 @@ async fn change(
     config: &Config,
     add: &[Secret],
     remove: &[Secret],
-    relay: Option<&Secret>,
+    own: Option<&Secret>,
 ) -> HostResult<()> {
     let changed = async {
         Management::new(config)?
-            .change_client_keys(add, remove, relay)
+            .change_client_keys(add, remove, own)
             .await
     };
     changed.await.map_err(|error: FetchError| {
