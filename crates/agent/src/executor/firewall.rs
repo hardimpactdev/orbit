@@ -32,7 +32,7 @@ use orbit_firewall::policy::{
 };
 use orbit_firewall::rules::{self, FirewallRule};
 use orbit_firewall::store::{Admission, Firewall};
-use orbit_firewall::ufw_shim::{ClusterLanChange, ClusterLanStep, ClusterLanSync};
+use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
 use orbit_proto::ActionError;
 use orbit_proto::firewall::{
     Applied, Apply, BUS_PORT, ClusterLanAllow, Digest, EmergencyOpen, FirewallState, Report,
@@ -344,13 +344,8 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 }
 
 /// Syncs Orbit's own Cluster LAN rules in `ufw` ([`orbit_firewall::ufw_shim::sync_cluster_lan`]).
-type SyncUfw = fn(
-    &str,
-    &[ClusterLanAllow],
-    ClusterLanStep,
-    Option<Instant>,
-    &std::sync::Mutex<ClusterLanChange>,
-) -> Result<ClusterLanSync, String>;
+type SyncUfw =
+    fn(&str, &[ClusterLanAllow], ClusterLanStep, Option<Instant>) -> Result<ClusterLanSync, String>;
 
 /// Joins the node's persisted configuration with its rules and netlink table.
 struct HostFirewall<'a, N> {
@@ -365,6 +360,8 @@ struct HostFirewall<'a, N> {
     confirm: &'a (dyn Fn(Applied, Instant) -> Result<(), String> + Sync),
     /// How long a changed table may be loaded without that ([`orbit_proto::firewall::confirm::LIMIT`]).
     limit: std::time::Duration,
+    /// How long `ufw` has for its part once the Hub answered ([`transaction::SETTLE`]).
+    settle: std::time::Duration,
 }
 
 impl<'a, N> HostFirewall<'a, N> {
@@ -379,6 +376,7 @@ impl<'a, N> HostFirewall<'a, N> {
             sync_ufw_cluster_lan: orbit_firewall::ufw_shim::sync_cluster_lan,
             confirm: &confirm::ask,
             limit: orbit_proto::firewall::confirm::LIMIT,
+            settle: transaction::SETTLE,
             wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
                 .config(),
             etc_ssh: PathBuf::from("/etc/ssh"),
@@ -982,13 +980,15 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             sync_ufw_cluster_lan: self.sync_ufw_cluster_lan,
             confirm: self.confirm,
             limit: self.limit,
+            settle: self.settle,
         };
         let load = |host: &Self| {
             let confirmed = host.settled(mode)?;
             if confirmed.mode.is_none() {
                 return host.wait_for_mode(&confirmed);
             }
-            host.hold(&confirmed).map(|(changed, _)| changed)
+            // Rules that `ufw` does not delete must not keep the agent from starting: it reports them and goes on.
+            host.hold(&confirmed).map(|loaded| loaded.changed)
         };
         let changed = load(&base)?;
         if install()? {
@@ -1049,7 +1049,8 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if !confirmed.is_older_than(&input.snapshot)? {
             // It is not applied while `ufw` still holds rules that it takes away.
             if self.applied(&confirmed).map_err(store_failure)? != confirmed.applied() {
-                self.load_confirmed(&confirmed).map_err(store_failure)?;
+                let loaded = self.load_confirmed(&confirmed).map_err(store_failure)?;
+                finished(loaded.unfinished)?;
             }
             return Ok(answer(&confirmed, false));
         }
@@ -1088,14 +1089,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         } = self
             .change(&sent, None, Part::Nothing)
             .map_err(store_failure)?;
-        if let Some(error) = unfinished {
-            return Err(ActionError::coded(
-                "firewall.apply_failed",
-                format_args!(
-                    "the Hub confirmed the firewall, and ufw still admits addresses that it takes away until the next repair: {error}"
-                ),
-            ));
-        }
+        finished(unfinished)?;
         let mut out = answer(&self.held().map_err(store_failure)?, changed);
         if !diagnostics.is_empty() {
             out["diagnostics"] = json!(diagnostics);
@@ -1379,6 +1373,16 @@ fn failure(error: orbit_firewall::Failure) -> ActionError {
 }
 
 /// An error whose text starts with its `firewall.*` code. One without is a failed apply.
+/// Refuses to call a snapshot applied while `ufw` still holds rules that it takes away, which are `unfinished`.
+fn finished(unfinished: Option<String>) -> Result<(), ActionError> {
+    unfinished.map_or(Ok(()), |error| {
+        Err(ActionError::coded(
+            "firewall.apply_failed",
+            format_args!("the Hub confirmed the firewall, and ufw still admits addresses that it takes away until a repair deletes them: {error}"),
+        ))
+    })
+}
+
 fn store_failure(error: String) -> ActionError {
     let code = error
         .split(':')
@@ -1915,9 +1919,10 @@ pub(crate) mod tests {
                 roles,
                 netfilter: self,
                 process_ports_ready: |_| false,
-                sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
+                sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
                 confirm: &*self.confirm,
                 limit: orbit_proto::firewall::confirm::LIMIT,
+                settle: transaction::SETTLE,
                 wg_config: self
                     .wg_config
                     .clone()
@@ -3098,9 +3103,10 @@ pub(crate) mod tests {
             etc_ssh: etc_ssh.clone(),
             ssh_port_env: Some(2223),
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
+            settle: transaction::SETTLE,
         };
         let (report, rendered) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -3160,9 +3166,10 @@ pub(crate) mod tests {
             etc_ssh: dir.path().join("etc_ssh"),
             ssh_port_env: None,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
+            settle: transaction::SETTLE,
         };
         let (report, rendered) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -3237,9 +3244,10 @@ pub(crate) mod tests {
             etc_ssh: root.path().join("etc_ssh"),
             ssh_port_env,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
+            settle: transaction::SETTLE,
         };
         let (report, _) = ro_host.render(None, || Ok(PolicyMode::Enforce)).unwrap();
         assert_eq!(
@@ -3324,9 +3332,10 @@ pub(crate) mod tests {
             etc_ssh: dir.path().join("etc_ssh"),
             ssh_port_env: None,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
+            settle: transaction::SETTLE,
         };
 
         // Without --mode on a ufw-active fixture: coexist mode, no table with 0 operator rules.
@@ -3446,9 +3455,10 @@ pub(crate) mod tests {
             etc_ssh: root.path().join("etc_ssh"),
             ssh_port_env,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
+            settle: transaction::SETTLE,
         };
         let err = ro_host
             .render(None, || Ok(PolicyMode::Enforce))
@@ -3503,7 +3513,6 @@ pub(crate) mod tests {
             allows: &[ClusterLanAllow],
             _: ClusterLanStep,
             _: Option<Instant>,
-            _: &std::sync::Mutex<ClusterLanChange>,
         ) -> Result<ClusterLanSync, String> {
             UFW_CALLS
                 .lock()
@@ -3702,7 +3711,7 @@ pub(crate) mod tests {
         host.apply_snapshot(&only(first.clone())).unwrap();
         let held = kernel.ruleset();
         // The external firewall refuses the new peer after the kernel took the table.
-        host.sync_ufw_cluster_lan = |_, allows, _, _, _| {
+        host.sync_ufw_cluster_lan = |_, allows, _, _| {
             if allows.is_empty() {
                 Ok(Default::default())
             } else {
@@ -3837,7 +3846,7 @@ pub(crate) mod tests {
             assert_eq!(table_of_an_earlier_agent(&host), current, "{mode:?}");
 
             // A snapshot that is not applied leaves that agent the former table too.
-            host.sync_ufw_cluster_lan = |_, _, step, _, _| match step {
+            host.sync_ufw_cluster_lan = |_, _, step, _| match step {
                 ClusterLanStep::Add => Err("ufw refused".into()),
                 _ => Ok(Default::default()),
             };
