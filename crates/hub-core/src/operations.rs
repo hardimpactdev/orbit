@@ -229,11 +229,14 @@ pub fn action_timeout(kind: &str) -> Duration {
             ACTION_TIMEOUT + confirm::TURN + confirm::LIMIT
         }
         // They change the firewall without a confirmation, after the change ahead of them.
-        action::HUB_SWITCH_EXECUTE
-        | action::HUB_SWITCH_CONFIRM
+        action::HUB_SWITCH_CONFIRM
         | action::HUB_SWITCH_ROLLBACK
         | action::VPN_HUB_FENCE
-        | action::VPN_HUB_RETIRE => ACTION_TIMEOUT + confirm::TURN,
+        | action::VPN_HUB_RETIRE
+        | action::BULK_OFFER
+        | action::BULK_RELEASE => ACTION_TIMEOUT + confirm::TURN,
+        // A switch that cannot be applied changes it again on its way back.
+        action::HUB_SWITCH_EXECUTE => ACTION_TIMEOUT + confirm::TURN * 2,
         _ => ACTION_TIMEOUT,
     }
 }
@@ -1686,6 +1689,17 @@ mod tests {
             action::VPN_HUB_FENCE,
             action::VPN_HUB_RETIRE,
             action::INCUS_PEER_TRUST_ENSURE,
+            action::BULK_OFFER,
+            action::BULK_RELEASE,
+            // Every other order that admits a peer or a database listener.
+            action::BULK_FETCH,
+            action::INSTANCE_REPLICA,
+            action::INSTANCE_SPLIT_WORKER_PREPARE,
+            action::INSTANCE_SPLIT_WEB_DEPLOY,
+            action::INSTANCE_DESTROY,
+            action::PROCESS_CREATE,
+            action::DATABASE_SERVER_CREATE,
+            action::DATABASE_SERVER_DESTROY,
         ] {
             assert!(budget(kind) >= confirm::TURN + ACTION_TIMEOUT, "{kind}");
         }

@@ -259,6 +259,7 @@ sequenceDiagram
         Note over N: Record and load the changed table<br/>the confirmed one stays saved
         %%> What it does:
         %%> - records the table as pending before the kernel changes, so a crash, restart or reboot from here on loads the confirmed policy
+        %%> - the 20 seconds start with the load and include the Cluster LAN rules in `ufw` on a shared host
         N->>GW: Ask to confirm the revision<br/>new connection · orbit.agent.{node}.firewall_confirm
         %%> What it does:
         %%> - connects again to the broker the node uses now and sends a fresh nonce with the snapshot's revision and digest; the open connection of the agent does not count, and the new one has a name of its own that never counts for presence
@@ -269,7 +270,7 @@ sequenceDiagram
           Note over N: Load the confirmed table again<br/>firewall.unconfirmed
           %%> Failure:
           %%> - the converge fails, and the node keeps the confirmed policy, also after a reboot; on a shared host the confirmed Cluster LAN rules in `ufw` come back too
-          %%> - the node reports the drift `firewall.unconfirmed` while its own roles or ports still ask for another table
+          %%> - the node reports the drift `firewall.unconfirmed` while its own roles or ports still ask for another table. It does not try them again by itself; the next converge does
         end
       end
       Note over N: Reclaim Linux runtime downloads under the role lock

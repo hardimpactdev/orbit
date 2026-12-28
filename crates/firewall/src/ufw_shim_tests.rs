@@ -231,7 +231,7 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         port: NonZeroU16::new(51820).unwrap(),
     };
 
-    let first = sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy, public]).unwrap();
+    let first = sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy, public], None).unwrap();
     assert!(first.changed);
     assert_eq!(first.diagnostics, Vec::<String>::new());
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
@@ -248,7 +248,7 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
 
     // Repeating is a no-op.
     assert!(
-        !sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy])
+        !sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy], None)
             .unwrap()
             .changed
     );
@@ -259,7 +259,7 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         ..wg
     };
     assert!(
-        sync_cluster_lan_with(&ufw, "orbit", &[wg_new])
+        sync_cluster_lan_with(&ufw, "orbit", &[wg_new], None)
             .unwrap()
             .changed
     );
@@ -271,7 +271,11 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
     assert!(rules.contains("192.168.6.41"));
 
     // Clearing removes the remaining orbit-cluster-lan rule only.
-    assert!(sync_cluster_lan_with(&ufw, "orbit", &[]).unwrap().changed);
+    assert!(
+        sync_cluster_lan_with(&ufw, "orbit", &[], None)
+            .unwrap()
+            .changed
+    );
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
     assert!(!rules.contains("orbit-cluster-lan:"));
     assert!(rules.contains("ufw allow 22/tcp comment 'host-ssh'"));
@@ -324,6 +328,7 @@ fn cluster_lan_ufw_sync_preserves_matching_operator_allow_and_deny_rules() {
             iface_scoped_peer,
             fresh_peer,
         ],
+        None,
     )
     .unwrap();
     assert!(sync.changed);
@@ -369,7 +374,7 @@ fn cluster_lan_ufw_sync_preserves_matching_operator_allow_and_deny_rules() {
     );
 
     // Cleanup removes only Orbit-tagged rules and leaves both operator allow and deny rules untouched.
-    let cleanup = sync_cluster_lan_with(&ufw, "orbit", &[]).unwrap();
+    let cleanup = sync_cluster_lan_with(&ufw, "orbit", &[], None).unwrap();
     assert!(cleanup.changed);
     assert_eq!(cleanup.diagnostics, Vec::<String>::new());
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
@@ -434,4 +439,41 @@ END"#,
     let stuck = read("exec sleep 30").unwrap_err();
     assert_eq!(stuck.kind(), io::ErrorKind::TimedOut);
     fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+/// Each command alone would end in time. Together they may not take longer than the caller has.
+#[test]
+fn cluster_lan_ufw_sync_ends_by_its_deadline() {
+    let _fixture = FIXTURE_LOCK.lock().unwrap();
+    let dir = temp_dir("deadline");
+    let ufw = dir.join("ufw");
+    fs::write(
+        &ufw,
+        "#!/bin/sh\necho \"$*\" >> \"$0.log\"\ncase $1 in status) echo 'Status: active';; show) ;; *) exec sleep 30;; esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&ufw, fs::Permissions::from_mode(0o755)).unwrap();
+    let peers = [40, 41].map(|last| ClusterLanAllow {
+        source: Ipv4Addr::new(192, 168, 6, last),
+        protocol: ClusterLanProtocol::Udp,
+        port: NonZeroU16::new(51820).unwrap(),
+    });
+    let started = Instant::now();
+    let sync = |left| {
+        let until = Some(Instant::now() + left);
+        sync_cluster_lan_with(ufw.to_str().unwrap(), "orbit", &peers, until).unwrap_err()
+    };
+    let error = sync(Duration::from_secs(1));
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let log = || fs::read_to_string(dir.join("ufw.log")).unwrap();
+    assert_eq!(
+        log().lines().count(),
+        3,
+        "it starts no further command: {}",
+        log()
+    );
+    assert_eq!(sync(Duration::ZERO).kind(), io::ErrorKind::TimedOut);
+    assert_eq!(log().lines().count(), 3);
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -491,3 +491,49 @@ fn a_ticket_refusal_is_told_by_its_code_alone() {
         assert_eq!(ticket_refusal(text), None, "{text}");
     }
 }
+
+fn with_agent() -> laravel::Application {
+    crate::testing::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"artifact": "transfer-0001"})));
+        state.bus = Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// The source waits up to a minute for its turn on the firewall before it can admit the destination, or shut it out again.
+#[laravel::test(app = with_agent)]
+async fn a_grant_that_waits_for_its_turn_is_not_given_up(app: laravel::Application) {
+    let state = crate::testing::state(&app).await;
+    node("a", "10.6.0.2", None).await;
+    let agent = state.bus.agent().unwrap();
+    db::record_seal_key("a", &agent.seal_key("a"))
+        .await
+        .unwrap();
+    for kind in [action::BULK_OFFER, action::BULK_RELEASE] {
+        agent.hold_kind(kind);
+        let hub = AppState::clone(&state);
+        let sent = laravel::task::spawn(async move {
+            crate::operations::send_order_receipt_outcome(
+                &hub,
+                "a",
+                kind,
+                json!({}),
+                format!("test-{kind}"),
+            )
+            .await
+        });
+        agent.wait_for_held_receipt().await;
+        tokio::time::pause();
+        tokio::time::advance(orbit_proto::firewall::confirm::TURN + Duration::from_secs(10)).await;
+        tokio::time::resume();
+        assert!(!sent.is_finished(), "{kind}");
+        agent.hold(false);
+        state.bus.release_held();
+        let outcome = sent.await.unwrap().unwrap();
+        assert!(
+            matches!(outcome, crate::operations::OrderReceiptOutcome::Receipt(receipt) if receipt.ok),
+            "{kind}"
+        );
+    }
+}

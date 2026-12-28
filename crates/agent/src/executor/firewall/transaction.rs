@@ -6,44 +6,63 @@
 //!
 //! A table that differs is a candidate. It is recorded before the kernel changes ([`Candidates`]), loaded, and saved
 //! once the node reached the Hub over a new connection ([`super::confirm`]). Without that the confirmed table comes back,
-//! by the same process or by the next one that starts. Two kinds of change need no confirmation: temporary grants and
-//! database listeners, which are kept in files of their own, and what a step that moves the node's own transport needs
+//! by the same process or by the next one that starts. The time for all of it starts before the kernel changes, so work
+//! on `ufw` leaves less of it for the Hub. Two kinds of change need no confirmation: temporary grants and database
+//! listeners, which are kept in files of their own, and what a step that moves the node's own transport needs
 //! ([`HostFirewall::moving`]), since the path to the Hub may not exist then.
+//!
+//! Each order changes its own part ([`Part`]). Facts of the node that were put back stay on record by what they ask of
+//! the table ([`Facts::identity`]), so no other order and no repair brings them in by the way.
 //!
 //! Every writer takes its turn through one lock file, the console's emergency commands included. Reading takes no lock.
 
+use std::time::{Duration, Instant};
+
+use super::facts::{Moved, Part};
 use super::*;
 
-/// Whether a candidate the Hub did not confirm before is tried again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Attempt {
-    /// An order asks for it.
-    Always,
-    /// The agent acts by itself: it tries each candidate once.
-    Once,
-}
-
-/// The candidates since the last confirmation, in `firewall/candidates.json`.
+/// What was tried since the node's facts were last confirmed, in `firewall/candidates.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Candidates {
-    /// The one that is loaded, recorded before the kernel changed.
+    /// The table that is loaded, recorded before the kernel changed.
     waiting: Option<Waiting>,
-    /// The tables that were tried and put back.
+    /// The facts that were put back, each by its identity. Only an order about the node tries them again.
     reverted: BTreeSet<String>,
+    /// An order changes the node's roles step by step. It says what they asked for before, and one that was cut off
+    /// leaves this behind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ordering: Option<String>,
+    /// The confirmed policy is being saved, in more than one file. `rules.json` comes last and alone counts until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) keeping: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Waiting {
-    table: String,
     /// Its mode: a candidate for a shared host also changes Orbit's own `ufw` rules.
     mode: PolicyMode,
+    /// The node's facts, when the table follows a change of them.
+    facts: Option<String>,
 }
-
-pub(super) const UNCONFIRMED: &str = "firewall.unconfirmed";
 
 /// The error of a table that was not kept.
 pub(super) fn unconfirmed(why: impl std::fmt::Display) -> String {
-    format!("{UNCONFIRMED}: the last confirmed firewall stays loaded: {why}")
+    format!("firewall.unconfirmed: the last confirmed firewall stays loaded: {why}")
+}
+
+/// `content` rendered on `facts`.
+pub(super) fn render(mut content: Stored, facts: Facts, moved: Option<Moved>) -> Stored {
+    let mut policy = facts.policy(content.transport_ports, moved);
+    policy.cluster_lan_allows.clone_from(&content.cluster_lan);
+    content.mode = Some(facts.mode());
+    content.rendered = Some(Rendered {
+        protected_wireguard_ports: std::mem::take(&mut policy.protected_wireguard_ports),
+        policy,
+        digest: content.digest(),
+        facts,
+        moved,
+    });
+    content
 }
 
 type Loaded = (bool, Vec<String>);
@@ -53,20 +72,19 @@ impl<N: Copy> HostFirewall<'_, N> {
         Path::new(&self.roles.state).join("firewall/candidates.json")
     }
 
-    fn candidates(&self) -> Result<Candidates, String> {
+    pub(super) fn candidates(&self) -> Result<Candidates, String> {
         read_json(&self.candidates_path()).map(Option::unwrap_or_default)
     }
 
-    /// `content` rendered with what the node's own facts say now.
-    pub(super) fn rendered(&self, mut content: Stored, mode: PolicyMode) -> Stored {
-        content.mode = Some(mode);
-        let mut policy = self.facts(mode, &content);
-        content.rendered = Some(Rendered {
-            protected_wireguard_ports: std::mem::take(&mut policy.protected_wireguard_ports),
-            policy,
-            digest: content.digest(),
-        });
-        content
+    /// Changes the record of candidates, and writes it only then.
+    pub(super) fn record(&self, change: impl FnOnce(&mut Candidates)) -> Result<(), String> {
+        let before = self.candidates()?;
+        let mut after = before.clone();
+        change(&mut after);
+        if after == before {
+            return Ok(());
+        }
+        write_json(&self.candidates_path(), &after)
     }
 
     /// The table of the confirmed policy with the grants and the emergency opening the node holds now. A node whose mode
@@ -93,10 +111,12 @@ impl<N: Copy> HostFirewall<'_, N> {
         if candidates.waiting.is_some() {
             return Some(Unconfirmed::Waiting);
         }
-        let wanted = self.rendered(held.clone(), mode).table();
-        if wanted == held.table() {
+        let node = self.facts(mode);
+        let identity = node.identity();
+        let moved = held.rendered.as_ref().and_then(|rendered| rendered.moved);
+        if render(held.clone(), node, moved).table() == held.table() {
             None
-        } else if wanted.is_some_and(|table| candidates.reverted.contains(&table)) {
+        } else if candidates.reverted.contains(&identity) {
             Some(Unconfirmed::Reverted)
         } else {
             Some(Unconfirmed::Untried)
@@ -104,7 +124,7 @@ impl<N: Copy> HostFirewall<'_, N> {
     }
 
     /// This change's turn: no other one runs, in this process or another, until the answer is dropped.
-    pub(super) fn turn(&self, wait: std::time::Duration) -> Result<orbit_host::FileLock, String> {
+    pub(super) fn turn(&self, wait: Duration) -> Result<orbit_host::FileLock, String> {
         let folder = Path::new(&self.roles.state).join("firewall");
         std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
             .create(&folder)
@@ -134,36 +154,41 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
                 return Ok(held);
             };
             held.transport_ports = held.transport_ports.or(self.roles.firewall_ports);
-            held = self.rendered(held, mode);
+            held = render(held, self.facts(mode), None);
             self.hold(&held)?;
         }
-        let mut candidates = self.candidates()?;
-        if let Some(waiting) = candidates.waiting.take() {
+        if let Some(waiting) = self.candidates()?.waiting {
             tracing::warn!("a firewall change was cut off before the Hub confirmed it");
             self.put_back(&held, waiting.mode)?;
-            candidates.reverted.insert(waiting.table);
-            write_json(&self.candidates_path(), &candidates)?;
+            self.record(|candidates| {
+                candidates.waiting = None;
+                candidates.reverted.extend(waiting.facts);
+            })?;
         }
         Ok(held)
     }
 
     /// Loads the confirmed table, and saves it.
     pub(super) fn hold(&self, stored: &Stored) -> Result<Loaded, String> {
-        let loaded = self.load_table(stored)?;
+        let loaded = self.load_table(stored, None)?;
         self.keep(stored)?;
         Ok(loaded)
     }
 
-    /// Makes `stored` the kernel's table and, on a shared host, its Cluster LAN rules Orbit's own in `ufw`. Answers
-    /// whether anything changed, and what `ufw` had to say.
-    pub(super) fn load_table(&self, stored: &Stored) -> Result<Loaded, String> {
+    /// Makes `stored` the kernel's table and, on a shared host, its Cluster LAN rules Orbit's own in `ufw`, which has
+    /// until `until` for it. Answers whether anything changed, and what `ufw` had to say.
+    pub(super) fn load_table(
+        &self,
+        stored: &Stored,
+        until: Option<Instant>,
+    ) -> Result<Loaded, String> {
         let mut changed = self
             .confirmed_firewall(stored)
             .sync()
             .map_err(|error| error.to_string())?;
         let mut diagnostics = Vec::new();
         if stored.mode == Some(PolicyMode::Coexist) {
-            let ufw = (self.sync_ufw_cluster_lan)(&self.roles.prefix, &stored.cluster_lan)?;
+            let ufw = (self.sync_ufw_cluster_lan)(&self.roles.prefix, &stored.cluster_lan, until)?;
             for diagnostic in &ufw.diagnostics {
                 tracing::warn!("{diagnostic}");
             }
@@ -173,11 +198,12 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         Ok((changed, diagnostics))
     }
 
-    /// Brings the `confirmed` table and files back after a candidate of `mode`.
+    /// Brings the `confirmed` table and files back after a candidate of `mode`: the kernel's table first, since `ufw` can
+    /// take its time.
     fn put_back(&self, confirmed: &Stored, mode: PolicyMode) -> Result<(), String> {
-        self.load_table(confirmed)?;
+        self.load_table(confirmed, None)?;
         if mode == PolicyMode::Coexist && confirmed.mode != Some(PolicyMode::Coexist) {
-            (self.sync_ufw_cluster_lan)(&self.roles.prefix, &confirmed.cluster_lan)?;
+            (self.sync_ufw_cluster_lan)(&self.roles.prefix, &confirmed.cluster_lan, None)?;
         }
         self.keep(confirmed)
     }
@@ -196,42 +222,64 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         Ok(next)
     }
 
-    /// Projects the node's firewall as `sent`, `mode` and the node's facts change it.
+    /// Changes the node's firewall as `sent`, `mode` and `part` of the node's facts say.
     pub(super) fn change(
         &self,
         sent: &Sent,
         mode: Option<PolicyMode>,
-        attempt: Attempt,
-    ) -> Result<bool, String> {
+        part: Part,
+    ) -> Result<Loaded, String> {
         let confirmed = self.settled(mode)?;
         let next = self
             .content(&confirmed, sent)
             .map_err(|error| error.to_string())?;
-        let Some(mode) = mode.or(confirmed.mode) else {
+        let Some(held) = &confirmed.rendered else {
             if *sent != Sent::Nothing {
                 return Err("firewall.mode_unknown: cannot apply new transport ports".into());
             }
-            return self.wait_for_mode(&next);
+            return Ok((self.wait_for_mode(&next)?, Vec::new()));
         };
+        let node = self.facts(mode.unwrap_or(held.facts.mode()));
+        let facts = part.of(&node, &held.facts);
         // Docker can keep its LAN listeners across a firewall mode change.
-        if mode == PolicyMode::Coexist
+        if facts.mode() == PolicyMode::Coexist
             && confirmed.mode != Some(PolicyMode::Coexist)
             && !self.lan_databases()?.is_empty()
         {
             return Err("firewall.lan_databases_active: remove managed database LAN binds before switching to coexistence".into());
         }
-        let next = self.rendered(next, mode);
-        let tried = || -> Result<bool, String> {
-            let reverted = self.candidates()?.reverted;
-            Ok(next.table().is_some_and(|table| reverted.contains(&table)))
+        // Newer content names the transport ports itself.
+        let moved = held.moved.filter(|_| !newer(&next, &confirmed));
+        let tried = if facts.identity() == held.facts.identity() {
+            None
+        } else if self
+            .candidates()?
+            .reverted
+            .contains(&part.of(&held.facts, &node).identity())
+        {
+            // The rest of the node was put back before, and stays so beside this part.
+            Some(node.identity())
+        } else {
+            Some(facts.identity())
         };
-        if attempt == Attempt::Once && next.table() != confirmed.table() && tried()? {
-            self.load_table(&confirmed)?;
-            return Err(unconfirmed(
-                "the Hub did not confirm this change before; converge the node to try it again",
-            ));
-        }
-        self.transact(&confirmed, &next).map(|(changed, _)| changed)
+        let loaded = self.transact(&confirmed, &render(next, facts, moved), tried)?;
+        self.settle_facts(part, &held.facts, &node)?;
+        Ok(loaded)
+    }
+
+    /// After `part` of the node's facts was confirmed in place of the one in `former`: facts that were put back stay so
+    /// beside it.
+    fn settle_facts(&self, part: Part, former: &Facts, node: &Facts) -> Result<(), String> {
+        self.record(|candidates| {
+            if part == Part::Whole {
+                candidates.reverted.clear();
+            } else if candidates
+                .reverted
+                .contains(&part.of(former, node).identity())
+            {
+                candidates.reverted.insert(node.identity());
+            }
+        })
     }
 
     /// Without a mode, a node with no table gets the coexistence one, and one with a table keeps it.
@@ -249,53 +297,120 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
 
     /// Loads the table of `next` and keeps it once the Hub confirmed it. It is kept whole or not at all: when a part
     /// fails, the table and the files of `confirmed` come back, so the revision the node reports is always the one its
-    /// table comes from. A table equal to the confirmed one needs no confirmation.
-    pub(super) fn transact(&self, confirmed: &Stored, next: &Stored) -> Result<Loaded, String> {
-        let candidate = next.table().filter(|_| next.table() != confirmed.table());
-        let Some(table) = candidate else {
+    /// table comes from. A table equal to the confirmed one needs no confirmation. `facts` names the node's facts when
+    /// the table follows a change of them.
+    pub(super) fn transact(
+        &self,
+        confirmed: &Stored,
+        next: &Stored,
+        facts: Option<String>,
+    ) -> Result<Loaded, String> {
+        if next.table() == confirmed.table() {
             return self
                 .hold(next)
-                .map_err(|error| self.failed(confirmed, next, error));
-        };
-        let mut candidates = self.candidates()?;
+                .map_err(|error| self.failed(confirmed, next, error).0);
+        }
         let Some(applied) = next.applied() else {
-            candidates.reverted.insert(table);
-            write_json(&self.candidates_path(), &candidates)?;
             return Err(unconfirmed(
                 "the Hub confirms a snapshot, and this node has yet to receive one",
             ));
         };
-        candidates.waiting = Some(Waiting {
-            table: table.clone(),
-            mode: next.mode.unwrap_or_default(),
+        self.record(|candidates| {
+            candidates.waiting = Some(Waiting {
+                mode: next.mode.unwrap_or_default(),
+                facts: facts.clone(),
+            });
+        })?;
+        let until = Instant::now() + orbit_proto::firewall::confirm::LIMIT;
+        let loaded = self.load_table(next, Some(until)).map_err(|error| {
+            if Instant::now() < until {
+                return error;
+            }
+            unconfirmed(error)
         });
-        write_json(&self.candidates_path(), &candidates)?;
-        let kept = self.load_table(next).and_then(|loaded| {
-            (self.confirm)(applied).map_err(unconfirmed)?;
+        let kept = loaded.and_then(|loaded| {
+            (self.confirm)(applied, until).map_err(unconfirmed)?;
             self.keep(next)?;
             Ok(loaded)
         });
-        let (outcome, candidates) = match kept {
-            Ok(loaded) => (Ok(loaded), Candidates::default()),
+        let (kept, settled) = match kept {
+            Ok(loaded) => (Ok(loaded), true),
             Err(error) => {
-                candidates.waiting = None;
-                candidates.reverted.insert(table);
-                (Err(self.failed(confirmed, next, error)), candidates)
+                let (error, restored) = self.failed(confirmed, next, error);
+                (Err(error), restored)
             }
         };
-        // The table and its files are settled by now. A record left behind is settled by the next change.
-        if let Err(error) = write_json(&self.candidates_path(), &candidates) {
+        // What could not be put back stays on record, and the next change or repair settles it.
+        let recorded = self.record(|candidates| {
+            if settled {
+                candidates.waiting = None;
+            }
+            if kept.is_err() {
+                candidates.reverted.extend(facts);
+            }
+        });
+        if let Err(error) = recorded {
             tracing::warn!(%error, "cannot record how the firewall change ended");
         }
-        outcome
+        kept
     }
 
-    /// Puts `confirmed` back after `next` failed with `error`.
-    fn failed(&self, confirmed: &Stored, next: &Stored, error: String) -> String {
+    /// Puts `confirmed` back after `next` failed with `error`. Answers the whole error, and whether that worked.
+    fn failed(&self, confirmed: &Stored, next: &Stored, error: String) -> (String, bool) {
         match self.put_back(confirmed, next.mode.unwrap_or_default()) {
-            Ok(()) => error,
-            Err(restore) => format!("{error}; restore: {restore}"),
+            Ok(()) => (error, true),
+            Err(restore) => (format!("{error}; restore: {restore}"), false),
         }
+    }
+
+    /// Marks the start of an order that changes the node's roles, under the role lock.
+    pub(super) fn begin_order(&self) -> Result<(), String> {
+        let _turn = self.turn(confirm::TURN)?;
+        let held = self.settled(None)?;
+        let before = self.facts(held.mode.unwrap_or_default()).identity();
+        self.record(|candidates| candidates.ordering = Some(before))
+    }
+
+    /// Ends it, still under that lock. What a failed one changed about the node is put back as far as the firewall goes,
+    /// wherever it failed: only an order about the node brings it in.
+    pub(super) fn end_order(&self, failed: bool) -> Result<(), String> {
+        let _turn = self.turn(confirm::TURN)?;
+        self.settle_order(&self.settled(None)?, failed)
+    }
+
+    fn settle_order(&self, held: &Stored, failed: bool) -> Result<(), String> {
+        let node = self.facts(held.mode.unwrap_or_default()).identity();
+        let confirmed = held.rendered.as_ref().map(|held| held.facts.identity());
+        self.record(|candidates| {
+            let before = candidates.ordering.take();
+            if failed
+                && before.is_some_and(|before| before != node)
+                && confirmed != Some(node.clone())
+            {
+                candidates.reverted.insert(node);
+            }
+        })
+    }
+
+    /// The agent's own upkeep: loads the confirmed table when the kernel holds another, and tries what the node's facts
+    /// ask for once.
+    pub(super) fn upkeep(&self, mode: Option<PolicyMode>) -> Result<(), String> {
+        let confirmed = self.settled(mode)?;
+        let Some(held) = &confirmed.rendered else {
+            return self.wait_for_mode(&confirmed).map(drop);
+        };
+        // While a role order runs the facts are half changed, and it brings them in itself.
+        let settled = role::try_lock(self.roles)?;
+        if settled.is_some() {
+            self.settle_order(&confirmed, true)?;
+        }
+        let node = self.facts(mode.unwrap_or(held.facts.mode()));
+        let reverted = self.candidates()?.reverted.contains(&node.identity());
+        // Before its first snapshot the node has nothing the Hub could confirm.
+        if settled.is_none() || reverted || confirmed.revision == 0 {
+            return self.load_table(&confirmed, None).map(drop);
+        }
+        self.change(&Sent::Nothing, mode, Part::Whole).map(drop)
     }
 
     /// Runs a `step` that moves the node's own transport: a hub switch, or a new `WireGuard` listener. The path to the
@@ -314,38 +429,57 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             let content = self
                 .content(&confirmed, sent)
                 .map_err(|error| error.to_string())?;
-            if confirmed.mode.is_none() {
+            let Some(held) = &confirmed.rendered else {
                 return self.wait_for_mode(&confirmed).map(drop);
-            }
-            let next = self.with_transport_of(&confirmed, &content);
+            };
+            let node = self.facts(held.facts.mode());
+            let next = with_transport(&confirmed, held, &content, &node);
+            let former = held.facts.clone();
             // Recorded first, so that a step that fails halfway puts back what it loaded.
-            let (_, _, next) = moved.insert((turn, confirmed, next));
-            self.load_table(next).map(drop)
+            let (_, _, next, ..) = moved.insert((turn, confirmed, next, former, node));
+            self.load_table(next, None).map(drop)
         });
-        match (done, moved) {
-            (Ok(done), Some((_turn, confirmed, next))) => self
-                .keep(&next)
-                .map(|()| done)
-                .map_err(|error| self.failed(&confirmed, &next, error)),
-            (Err(error), Some((_turn, confirmed, next))) => {
-                Err(self.failed(&confirmed, &next, error))
-            }
-            (done, None) => done,
-        }
+        let Some((_turn, confirmed, next, former, node)) = moved else {
+            return done;
+        };
+        done.and_then(|done| {
+            self.keep(&next)?;
+            self.settle_facts(Part::Tunnel, &former, &node)?;
+            Ok(done)
+        })
+        .map_err(|error| self.failed(&confirmed, &next, error).0)
     }
+}
 
-    /// The confirmed policy with the `WireGuard` interface and listeners, and so the forwarding between its peers, that
-    /// `content` and the node's facts give.
-    fn with_transport_of(&self, confirmed: &Stored, content: &Stored) -> Stored {
-        let mut next = confirmed.clone();
-        if let Some(rendered) = &mut next.rendered
-            && rendered.policy.mode == PolicyMode::Enforce
-        {
-            let facts = self.facts(PolicyMode::Enforce, content);
-            rendered.policy.wireguard_interface = facts.wireguard_interface;
-            rendered.policy.wireguard_ports = facts.wireguard_ports;
-            rendered.protected_wireguard_ports = facts.protected_wireguard_ports;
-        }
-        next
+/// Whether an order brought `content` in place of the `confirmed` one.
+fn newer(content: &Stored, confirmed: &Stored) -> bool {
+    content.revision != confirmed.revision || content.transport_ports != confirmed.transport_ports
+}
+
+/// The `confirmed` policy with the `WireGuard` interface and listeners, and so the forwarding between its peers, that
+/// `content` and the `node` give. The port that `content` names stays on record beside the snapshot the node still holds.
+fn with_transport(confirmed: &Stored, held: &Rendered, content: &Stored, node: &Facts) -> Stored {
+    let facts = Part::Tunnel.of(node, &held.facts);
+    let moved = if newer(content, confirmed) {
+        content.transport_ports.map(|ports| Moved {
+            wireguard: ports.wireguard,
+        })
+    } else {
+        held.moved
+    };
+    let transport = facts.policy(confirmed.transport_ports, moved);
+    Stored {
+        rendered: Some(Rendered {
+            policy: HostPolicy {
+                wireguard_interface: transport.wireguard_interface,
+                wireguard_ports: transport.wireguard_ports,
+                ..held.policy.clone()
+            },
+            protected_wireguard_ports: transport.protected_wireguard_ports,
+            digest: held.digest,
+            facts,
+            moved,
+        }),
+        ..confirmed.clone()
     }
 }

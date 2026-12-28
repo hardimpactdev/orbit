@@ -309,6 +309,9 @@ pub async fn fail(id: i64, code: &str) -> Result<()> {
     set_status(id, status::FAILED, Some(code), Utc::now()).await
 }
 
+/// How many revisions back a node may still hold one and have it confirmed. It misses as many changes in a row before.
+const FORMER_REVISIONS: i64 = 100;
+
 /// Gives `node` the number `wanted`, and saves the rule change it carries out.
 pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Result<()> {
     let revision = i64::try_from(wanted.revision)
@@ -327,6 +330,11 @@ pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Res
         .bind(node)
         .statement()
         .await?;
+        sql("DELETE FROM firewall_revisions WHERE node = ?1 AND revision < ?2")?
+            .bind(node)
+            .bind(revision.saturating_sub(FORMER_REVISIONS))
+            .delete()
+            .await?;
         sql(
             "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
                  firewall_conflict = 0

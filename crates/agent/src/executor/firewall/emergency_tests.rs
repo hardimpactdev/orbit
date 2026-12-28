@@ -53,11 +53,17 @@ fn an_opening_covers_the_ports_sshd_listens_on_and_shows_in_the_nodes_state() {
     let confirmed = kernel.ruleset();
     // sshd moved, and no Hub confirmed the table that follows it.
     fs::create_dir_all(&host.etc_ssh).unwrap();
-    fs::write(host.etc_ssh.join("sshd_config"), "Port 2222\n").unwrap();
+    let config = "ListenAddress 0.0.0.0:2222\nListenAddress [::]:2222\n";
+    fs::write(host.etc_ssh.join("sshd_config"), config).unwrap();
     let state = || host.observe(enforce).unwrap().unwrap();
     assert_eq!(state().emergency_open, None);
 
     let record = host.emergency_open(60, enforce).unwrap();
+    assert!(
+        record.text().contains("SSH (TCP 22, 2222)"),
+        "{}",
+        record.text()
+    );
     let (keys, left) = open(&kernel);
     let mut interface = b"orbit".to_vec();
     interface.resize(16, 0);
@@ -189,7 +195,7 @@ fn a_shared_host_refuses_with_the_ufw_command_to_use() {
     // The table still follows UFW after someone switched it off, and the other way round.
     refused(enforce);
     kernel.configure(&roles, Some(test_ports())).unwrap();
-    host.configure(&Sent::Nothing, || Some(PolicyMode::Enforce))
+    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::Whole)
         .unwrap();
     refused(|| Ok(PolicyMode::Coexist));
     host.emergency_open(60, enforce).unwrap();

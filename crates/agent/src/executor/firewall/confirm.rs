@@ -2,7 +2,7 @@
 //! agent already has proves nothing: an open one survives a table that lets no new one through.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use orbit_proto::firewall::Applied;
@@ -33,11 +33,11 @@ pub(crate) fn through(config: &crate::Config) {
     HUB.get_or_init(|| Hub::of(config));
 }
 
-/// Answers once the Hub confirmed `applied`, or why it did not within [`LIMIT`].
-pub(super) fn ask(applied: Applied) -> Result<(), String> {
+/// Answers once the Hub confirmed `applied`, or why it did not by `until`.
+pub(super) fn ask(applied: Applied, until: Instant) -> Result<(), String> {
     HUB.get()
         .ok_or("this process does not know its Hub")?
-        .ask(applied, LIMIT)
+        .ask(applied, until.saturating_duration_since(Instant::now()))
 }
 
 impl Hub {
@@ -54,11 +54,14 @@ impl Hub {
     /// Runs on a thread and runtime of its own: firewall changes come from blocking and from async callers.
     fn ask(&self, applied: Applied, limit: Duration) -> Result<(), String> {
         let ask = || {
-            tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .context("start a runtime")?
-                .block_on(self.confirmed(applied, limit))
+                .context("start a runtime")?;
+            let confirmed = runtime.block_on(self.confirmed(applied, limit));
+            // A name lookup that still runs must not hold up what follows a missed limit.
+            runtime.shutdown_background();
+            confirmed
         };
         std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -84,8 +87,8 @@ impl Hub {
         });
         tried.await.map_err(|_| {
             last.context(format!(
-                "the Hub did not confirm it over a new connection within {} seconds",
-                limit.as_secs()
+                "the Hub did not confirm it over a new connection within {} seconds of the change",
+                LIMIT.as_secs()
             ))
         })
     }

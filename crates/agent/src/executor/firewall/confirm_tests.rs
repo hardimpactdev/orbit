@@ -27,8 +27,12 @@ fn enforced<'a>(
     host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
     let first = snapshot(1, vec![deny(1, "5432")], Vec::new());
     let (mode, held) = host.configured().unwrap();
-    host.hold(&host.rendered(held.with(&first).unwrap(), mode))
-        .unwrap();
+    host.hold(&transaction::render(
+        held.with(&first).unwrap(),
+        host.facts(mode),
+        None,
+    ))
+    .unwrap();
     host
 }
 
@@ -100,7 +104,7 @@ fn a_table_equal_to_the_confirmed_one_needs_no_confirmation() {
     let again = snapshot(5, vec![deny(1, "5432")], Vec::new());
     host.apply_snapshot(&only(again.clone())).unwrap();
     assert_eq!(kernel.applied(&roles), Some(again.applied()));
-    host.configure(&Sent::Nothing, || Some(PolicyMode::Enforce))
+    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::Whole)
         .unwrap();
     // A table that someone else changed or took away is the confirmed one again, with no Hub.
     let before = kernel.ruleset();
@@ -124,7 +128,9 @@ fn failed_role_removal_and_changed_ssh_port_stay_reverted_after_a_reboot() {
     fs::remove_file(role).unwrap();
     fs::create_dir_all(&host.etc_ssh).unwrap();
     fs::write(host.etc_ssh.join("sshd_config"), "Port 2222\n").unwrap();
-    let error = host.configure(&Sent::Nothing, || None).unwrap_err();
+    let error = host
+        .configure(&Sent::Nothing, None, Part::Whole)
+        .unwrap_err();
     assert!(error.starts_with("firewall.unconfirmed: "), "{error}");
     assert_eq!(kernel.ruleset(), before);
 
@@ -132,7 +138,7 @@ fn failed_role_removal_and_changed_ssh_port_stay_reverted_after_a_reboot() {
         kernel.reboot();
         host.restore(|| panic!("the mode is known")).unwrap();
         assert_eq!(kernel.ruleset(), before);
-        host.repair(|| Some(PolicyMode::Enforce)).unwrap_err();
+        host.repair(|| Some(PolicyMode::Enforce)).unwrap();
         assert_eq!(kernel.ruleset(), before);
         assert_eq!(standing(&host), Some(Unconfirmed::Reverted));
     }
@@ -179,6 +185,7 @@ fn a_candidate_is_recorded_before_the_kernel_changes() {
     let before = kernel.ruleset();
     // Without the record the kernel stays as it is.
     let candidates = dir.path().join("firewall/candidates.json");
+    fs::remove_file(&candidates).unwrap();
     fs::create_dir(&candidates).unwrap();
     let next = only(snapshot(2, vec![deny(2, "25")], Vec::new()));
     let error = host.apply_snapshot(&next).unwrap_err();
@@ -191,7 +198,11 @@ static UFW: Mutex<BTreeMap<String, Vec<ClusterLanAllow>>> = Mutex::new(BTreeMap:
 
 #[test]
 fn a_revert_and_a_restart_on_a_shared_host_restore_the_cluster_lan_rules_in_ufw() {
-    fn sync(prefix: &str, allows: &[ClusterLanAllow]) -> Result<ClusterLanSync, String> {
+    fn sync(
+        prefix: &str,
+        allows: &[ClusterLanAllow],
+        _: Option<std::time::Instant>,
+    ) -> Result<ClusterLanSync, String> {
         let before = UFW
             .lock()
             .unwrap()
@@ -247,26 +258,29 @@ fn an_unrelated_change_in_the_same_snapshot_still_needs_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let roles = settings(&dir);
     TestKernel::install_vpn(&roles);
-    let kernel = TestKernel::confirmed_by(no_answer);
+    let reachable = Arc::new(AtomicBool::new(false));
+    let hub = Arc::clone(&reachable);
+    let kernel = TestKernel::confirmed_by(move |applied| {
+        if hub.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            no_answer(applied)
+        }
+    });
     let host = enforced(&kernel, &roles);
     let listens = |port: u16| {
         let text = orbit_firewall::format::ruleset(&kernel.ruleset());
         text.contains(&format!("udp dport {port} counter accept"))
     };
+    let held = kernel.applied(&roles);
     assert!(listens(51821));
     let ports = TransportPorts {
         nats: NonZeroU16::new(4299).unwrap(),
         wireguard: NonZeroU16::new(51900),
         ..test_ports()
     };
-    let sent = Sent::Snapshot(Box::new(Snapshot::new(
-        2,
-        vec![deny(1, "5432"), deny(2, "25")],
-        ports,
-        Vec::new(),
-    )));
-    // The node's roles changed too, and are no part of the step either.
-    mark(&roles, "ingress");
+    let next = Snapshot::new(2, vec![deny(1, "5432"), deny(2, "25")], ports, Vec::new());
+    let sent = Sent::Snapshot(Box::new(next.clone()));
     host.moving(&sent, |open| {
         fs::write(&host.wg_config, "[Interface]\nListenPort = 51900\n").unwrap();
         open()?;
@@ -275,19 +289,179 @@ fn an_unrelated_change_in_the_same_snapshot_still_needs_confirmation() {
     })
     .unwrap();
     let after = kernel.ruleset();
-    assert!(!listens(51821));
-    assert!(!opens(&after, "orbit:rule-2") && !opens(&after, "floor:role-https"));
-    assert_eq!(kernel.applied(&roles).unwrap().revision, 1);
-    assert!(
-        host.configure(&sent, || None)
-            .unwrap_err()
-            .starts_with("firewall.unconfirmed")
-    );
-    // The listener is confirmed and survives both the revert and a reboot.
-    assert_eq!(kernel.ruleset(), after);
-    kernel.reboot();
-    host.restore(|| panic!("the mode is known")).unwrap();
-    assert_eq!(kernel.ruleset(), after);
+    assert!(!listens(51821) && !opens(&after, "orbit:rule-2"));
+    let refused = host.configure(&sent, None, Part::Nothing).unwrap_err();
+    assert!(refused.starts_with("firewall.unconfirmed"), "{refused}");
+
+    // The listener is confirmed, and the rest stays the last complete snapshot, whoever answers from here on.
+    reachable.store(true, Ordering::SeqCst);
+    for reboot in [false, true] {
+        if reboot {
+            kernel.reboot();
+            host.restore(|| panic!("the mode is known")).unwrap();
+        }
+        assert_eq!(standing(&host), None);
+        host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+        host.configure(&Sent::Nothing, None, Part::Whole).unwrap();
+        assert_eq!(kernel.ruleset(), after, "after a reboot: {reboot}");
+        assert_eq!(kernel.applied(&roles), held);
+    }
+    host.apply_snapshot(&only(next.clone())).unwrap();
+    assert_eq!(kernel.applied(&roles), Some(next.applied()));
+    assert!(opens(&kernel.ruleset(), "orbit:rule-2") && listens(51900) && !listens(51821));
+    // From now on the snapshot's own port counts again.
+    let later = TransportPorts {
+        wireguard: NonZeroU16::new(51901),
+        ..ports
+    };
+    host.apply_snapshot(&only(Snapshot::new(3, Vec::new(), later, Vec::new())))
+        .unwrap();
+    assert!(listens(51901));
+}
+
+/// An order about the node's roles, as [`RoleOrder`] frames it.
+fn ordering<T>(
+    host: &HostFirewall<'_, &TestKernel>,
+    order: impl FnOnce() -> Result<T, ActionError>,
+) -> Result<T, ActionError> {
+    host.begin_order().map_err(store_failure)?;
+    let done = order();
+    host.end_order(done.is_err()).map_err(store_failure)?;
+    done
+}
+
+/// A role order is refused, cut off while it waits, cut off before it reached the firewall, or fails before that.
+#[test]
+fn a_failed_role_order_with_another_snapshot_waits_for_a_converge() {
+    for how in ["refused", "killed", "killed early", "failed early"] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        fs::create_dir_all(roles.role_marks()).unwrap();
+        let role = mark(&roles, "ingress");
+        let reachable = Arc::new(AtomicBool::new(false));
+        let hub = Arc::clone(&reachable);
+        let kernel = TestKernel::confirmed_by(move |applied| {
+            if hub.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            assert_ne!(how, "killed", "the agent is killed");
+            no_answer(applied)
+        });
+        let host = enforced(&kernel, &roles);
+        let before = kernel.ruleset();
+        let peers = vec![lan(40, ClusterLanProtocol::Udp, 51820)];
+        let next = snapshot(2, vec![deny(1, "5432")], peers);
+        let sent = Sent::Snapshot(Box::new(next.clone()));
+        let order = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = role::lock(&roles).unwrap();
+            ordering(&host, || {
+                fs::remove_file(&role).unwrap();
+                // The observer looks while the order is half way. The facts are not settled yet.
+                reachable.store(true, Ordering::SeqCst);
+                host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+                assert_eq!(kernel.ruleset(), before, "{how}");
+                reachable.store(false, Ordering::SeqCst);
+                match how {
+                    "killed early" => panic!("the agent is killed"),
+                    "failed early" => Err("a step failed".into()),
+                    _ => host
+                        .configure(&sent, None, Part::Whole)
+                        .map_err(store_failure),
+                }
+            })
+        }));
+        assert_eq!(order.is_err(), how.starts_with("killed"), "{how}");
+        assert!(order.is_err() || order.unwrap().is_err());
+
+        // The Hub answers again, and nobody converges the node.
+        reachable.store(true, Ordering::SeqCst);
+        if how.starts_with("killed") {
+            host.restore(|| panic!("the mode is known")).unwrap();
+        }
+        for reboot in [false, true] {
+            if reboot {
+                kernel.reboot();
+                host.restore(|| panic!("the mode is known")).unwrap();
+            }
+            for _ in 0..3 {
+                host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+                assert_eq!(kernel.ruleset(), before, "{how}");
+                assert_eq!(standing(&host), Some(Unconfirmed::Reverted), "{how}");
+            }
+        }
+        // The Hub catches the node up with the snapshot. That is no order about its roles.
+        host.apply_snapshot(&only(next.clone())).unwrap();
+        host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+        let table = kernel.ruleset();
+        assert!(opens(&table, "floor:cluster-lan") && opens(&table, "floor:role-https"));
+        assert_eq!(standing(&host), Some(Unconfirmed::Reverted), "{how}");
+
+        host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::Whole)
+            .unwrap();
+        assert!(!opens(&kernel.ruleset(), "floor:role-https"));
+        assert_eq!(standing(&host), None);
+    }
+}
+
+/// A step or order that changes its own part of the facts leaves a failed role order as it was.
+#[test]
+fn a_new_listener_does_not_bring_in_the_roles_of_a_failed_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    TestKernel::install_vpn(&roles);
+    let role = mark(&roles, "ingress");
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    ordering(&host, || -> Result<(), ActionError> {
+        fs::remove_file(&role).unwrap();
+        Err("a step failed".into())
+    })
+    .unwrap_err();
+    host.moving(&Sent::Nothing, |open| {
+        fs::write(&host.wg_config, "[Interface]\nListenPort = 51900\n").unwrap();
+        open()
+    })
+    .unwrap();
+    host.configure(&Sent::Nothing, None, Part::Dns).unwrap();
+    host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+    let text = orbit_firewall::format::ruleset(&kernel.ruleset());
+    assert!(text.contains("udp dport 51900 counter accept"), "{text}");
+    assert!(opens(&kernel.ruleset(), "floor:role-https"));
+    assert_eq!(standing(&host), Some(Unconfirmed::Reverted));
+}
+
+/// The 20 seconds start before the kernel changes, and `ufw` works within them.
+#[test]
+fn slow_ufw_work_leaves_less_time_for_the_hub_and_never_more_for_the_candidate() {
+    static UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let in_time: SyncUfw = |_, allows, until| {
+        if !allows.is_empty() {
+            *UNTIL.lock().unwrap() = Some(until.expect("a candidate has a deadline"));
+        }
+        Ok(ClusterLanSync::default())
+    };
+    let too_slow: SyncUfw = |_, allows, until| match (allows.is_empty(), until) {
+        (false, Some(_)) => Err("ufw did not finish in time".into()),
+        (true, None) => Ok(ClusterLanSync::default()),
+        other => panic!("{other:?}"),
+    };
+    for (sync, confirms) in [(in_time, true), (too_slow, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let kernel = TestKernel::confirmed_until(move |_, until| {
+            assert!(confirms, "there is no time left to ask");
+            assert_eq!(*UNTIL.lock().unwrap(), Some(until), "one deadline for both");
+            assert!(until <= std::time::Instant::now() + super::LIMIT);
+            Ok(())
+        });
+        let mut host = kernel.host(&roles);
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        host.sync_ufw_cluster_lan = sync;
+        let peers = vec![lan(40, ClusterLanProtocol::Udp, 51820)];
+        let answer = host.apply_snapshot(&only(snapshot(1, Vec::new(), peers)));
+        assert_eq!(answer.is_ok(), confirms, "{answer:?}");
+        assert_eq!(kernel.table.borrow().is_some(), confirms);
+    }
 }
 
 #[test]
@@ -429,7 +603,7 @@ fn a_rejected_local_candidate_is_not_retried_in_a_loop() {
     tick();
     assert_eq!((kernel.ruleset(), tries()), (before.clone(), 1));
     // Work that only needs the confirmed table goes on with it.
-    host.follow().unwrap();
+    host.reload().unwrap();
     assert_eq!((kernel.ruleset(), tries()), (before, 1));
 
     // Another fact is another candidate.
@@ -438,7 +612,7 @@ fn a_rejected_local_candidate_is_not_retried_in_a_loop() {
     assert_eq!(tries(), 2);
     // A converge tries the rejected one again.
     reachable.store(true, Ordering::SeqCst);
-    host.configure(&Sent::Nothing, || Some(PolicyMode::Enforce))
+    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::Whole)
         .unwrap();
     assert_eq!(tries(), 3);
     assert_eq!(standing(&host), None);
@@ -568,7 +742,7 @@ async fn live_nats_an_already_open_connection_does_not_confirm() {
 
     path.takes.store(false, Ordering::SeqCst);
     let refused = tokio::task::block_in_place(|| hub.ask(applied, limit));
-    assert!(refused.unwrap_err().contains("within 2 seconds"));
+    assert!(refused.unwrap_err().contains("the Hub did not confirm it"));
     // The agent's own connection asks the same question and is answered all the while.
     let request = super::Request::fresh(applied);
     let answer = open
@@ -617,4 +791,131 @@ async fn live_nats_an_answer_about_another_nonce_node_revision_or_digest_does_no
         answering.abort();
         let _ = answering.await;
     }
+}
+
+/// Through the real dispatch and receipt, on a node that has nothing the Hub could confirm.
+#[test]
+#[ignore = "requires root in a disposable network namespace"]
+fn role_orders_answer_with_the_firewalls_own_code() {
+    use orbit_proto::{ActionRequest, action};
+    let ctx = crate::executor::tests::ctx();
+    let run = |kind: &str, params: Value| {
+        let request = ActionRequest {
+            id: uuid::Uuid::new_v4(),
+            kind: kind.into(),
+            params,
+        };
+        crate::executor::dispatch(&ctx, &request)
+    };
+    let hub = json!({"role": "hub"});
+    restore(&ctx.roles).unwrap();
+    let added = run(action::ROLE_ADD, hub.clone());
+    assert_eq!(added.error_code.as_deref(), Some("firewall.unconfirmed"));
+    // The table a node starts with is the confirmed one. Here it has the role, which then goes.
+    fs::remove_dir_all(Path::new(&ctx.roles.state).join("firewall")).unwrap();
+    fs::remove_file(Path::new(&ctx.roles.state).join("firewall.json")).unwrap();
+    restore(&ctx.roles).unwrap();
+    let removed = run(action::ROLE_REMOVE, hub);
+    assert_eq!(removed.error_code.as_deref(), Some("firewall.unconfirmed"));
+    fs::remove_dir_all(&ctx.roles.state).unwrap();
+}
+
+#[test]
+fn a_step_keeps_the_firewalls_code_and_no_other() {
+    let busy = "firewall.busy: another firewall change is still running";
+    assert_eq!(step_failure(busy.into()).code(), "firewall.busy");
+    let other = step_failure("vpn.hub_start_failed: synthetic".into());
+    assert_eq!(other.code(), orbit_proto::ACTION_FAILED);
+}
+
+/// `ufw` takes the candidate's rule and does not give it back at once.
+#[test]
+fn a_restore_that_fails_is_tried_again_until_it_works() {
+    static STUCK: AtomicBool = AtomicBool::new(true);
+    static HELD: Mutex<Vec<ClusterLanAllow>> = Mutex::new(Vec::new());
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::confirmed_by(no_answer);
+    let mut host = kernel.host(&roles);
+    host.sync_ufw_cluster_lan = |_, allows, _| {
+        if allows.is_empty() && !HELD.lock().unwrap().is_empty() && STUCK.load(Ordering::SeqCst) {
+            return Err("ufw is stuck".into());
+        }
+        *HELD.lock().unwrap() = allows.to_vec();
+        Ok(ClusterLanSync::default())
+    };
+    host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+    let peers = vec![lan(40, ClusterLanProtocol::Udp, 51820)];
+    let error = host
+        .apply_snapshot(&only(snapshot(1, Vec::new(), peers)))
+        .unwrap_err();
+    assert_eq!(error.code(), "firewall.unconfirmed");
+    assert!(error.to_string().contains("restore: ufw is stuck"));
+    assert!(
+        kernel.table.borrow().is_none(),
+        "the kernel's table is back"
+    );
+    let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
+    assert!(look().repairs_itself());
+    host.repair(|| Some(PolicyMode::Coexist)).unwrap_err();
+    STUCK.store(false, Ordering::SeqCst);
+    host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+    assert!(HELD.lock().unwrap().is_empty());
+    assert!(!look().repairs_itself());
+}
+
+/// Only what an order changed counts as tried with it.
+#[test]
+fn an_unrelated_failed_order_leaves_a_changed_ssh_port_its_own_try() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    fs::create_dir_all(&host.etc_ssh).unwrap();
+    fs::write(host.etc_ssh.join("sshd_config"), "Port 2222\n").unwrap();
+    ordering(&host, || Err::<(), _>("a step failed".into())).unwrap_err();
+    assert_eq!(standing(&host), Some(Unconfirmed::Untried));
+    host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+    assert_eq!(standing(&host), None);
+    let text = orbit_firewall::format::ruleset(&kernel.ruleset());
+    assert!(text.contains("tcp dport 2222 counter accept"), "{text}");
+}
+
+/// The files for an earlier agent are written before the policy. A crash between them is no such agent's edit.
+#[test]
+fn a_save_that_was_cut_off_keeps_the_confirmed_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    let (before, held) = (kernel.ruleset(), host.held().unwrap());
+    // A role that no Hub confirmed, and a disk that fails before the last file.
+    mark(&roles, "ingress");
+    let peers = vec![lan(40, ClusterLanProtocol::Udp, 51820)];
+    let next = Stored {
+        cluster_lan: peers,
+        ..held.clone()
+    };
+    let rules = host.stored_path();
+    let saved = fs::read(&rules).unwrap();
+    fs::remove_file(&rules).unwrap();
+    fs::create_dir(&rules).unwrap();
+    host.keep(&next).unwrap_err();
+    fs::remove_dir(&rules).unwrap();
+    fs::write(&rules, saved).unwrap();
+
+    kernel.reboot();
+    host.restore(|| panic!("the mode is known")).unwrap();
+    assert_eq!(
+        (kernel.ruleset(), host.held().unwrap()),
+        (before, held.clone())
+    );
+    // The other files follow it again, and an earlier agent's edit counts as before.
+    assert_eq!(host.load().unwrap(), held);
+    fs::write(
+        dir.path().join("cluster-lan-allows.json"),
+        json!(next.cluster_lan).to_string(),
+    )
+    .unwrap();
+    assert_eq!(host.load().unwrap().revision, 0);
 }

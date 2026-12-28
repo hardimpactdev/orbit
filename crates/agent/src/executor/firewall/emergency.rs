@@ -25,6 +25,18 @@ pub(super) struct Record {
 }
 
 impl Record {
+    /// What the console prints about it.
+    fn text(&self) -> String {
+        let ports = csv(self.ssh_ports.iter().map(u16::to_string));
+        let interface = self.interface.as_deref().unwrap_or("(none)");
+        format!(
+            "SSH (TCP {ports}) is open from anywhere, and everything that arrives on WireGuard ({interface}), until {}.\n\
+             It closes by itself. Run `orbit-agent firewall emergency-close` to end it earlier.\n",
+            self.until
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        )
+    }
+
     /// What is left of it at `now`. A clock that is behind the opening cannot tell, so nothing is.
     fn left(self, now: DateTime<Utc>) -> Option<Opening> {
         let left = (self.until - now).to_std().ok()?;
@@ -161,15 +173,7 @@ pub(crate) fn command(minutes: Option<u8>) -> Result<String, String> {
         });
     };
     let record = host.emergency_open(minutes, probe_mode)?;
-    let ports = csv(record.ssh_ports.iter().map(u16::to_string));
-    let interface = record.interface.as_deref().unwrap_or("(none)");
-    Ok(format!(
-        "SSH (TCP {ports}) is open from anywhere, and everything that arrives on WireGuard ({interface}), until {}.\n\
-         It closes by itself. Run `orbit-agent firewall emergency-close` to end it earlier.\n",
-        record
-            .until
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    ))
+    Ok(record.text())
 }
 
 #[cfg(test)]

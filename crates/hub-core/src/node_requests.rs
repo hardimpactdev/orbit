@@ -472,13 +472,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer("a", applied(3, 4253)).await, Some(true));
+        // A node this far behind has to take a newer one first.
+        crate::db::firewall::number("a", applied(150, 4255), None)
+            .await
+            .unwrap();
+        assert_eq!(answer("a", applied(4, 4254)).await, None);
+        assert_eq!(answer("a", applied(150, 4255)).await, Some(true));
         // Nor does a node that is no longer enrolled.
         crate::db::sql("UPDATE nodes SET nats_key = NULL WHERE name = 'a'")
             .unwrap()
             .update()
             .await
             .unwrap();
-        assert_eq!(answer("a", applied(2, 4252)).await, None);
+        assert_eq!(answer("a", applied(150, 4255)).await, None);
     }
 
     fn invalid_requests() -> Vec<Message> {

@@ -55,7 +55,7 @@ pub(crate) fn disable(ctx: &Context) -> Result<(), String> {
 }
 
 fn sync_bridge(s: &Settings) -> Result<bool, String> {
-    firewall::follow(s)?;
+    firewall::reload(s)?;
     let Some(gateway) = access::bridge_gateway(s)? else {
         return Ok(false);
     };
