@@ -8,9 +8,10 @@
 //!   verified bundle pins, and accepts only Conn's Developer ID signature. A development
 //!   host takes `--channel dev` and exactly [`conn_web::PINNED_CEF_ARCHIVE_SHA256`]. Either way
 //!   the `HELLO` is built from those verified values, never from the command line.
-//! - **Install** ([`prepare_runtime`]). Without `--install-if-missing` a missing runtime stops
-//!   the host before it prints anything on stdout. With it, the host installs the runtime first
-//!   and reports progress on stdout as `DOWNLOADING <0..=100>` lines, each flushed, never
+//! - **Install** ([`prepare_runtime`]). The installed runtime is checked as Chromium's start
+//!   checks it, so a cached slot that start would refuse counts as not installed. Without
+//!   `--install-if-missing` a missing or invalid runtime stops the host before it prints
+//!   anything on stdout. With it, the host installs or replaces the runtime first and reports progress on stdout as `DOWNLOADING <0..=100>` lines, each flushed, never
 //!   repeating or going back, before its `READY <socket>` line. A failed install exits
 //!   non-zero without `READY`.
 
@@ -73,10 +74,14 @@ pub fn host_identity(
 
 /// The pinned CEF runtime, as [`prepare_runtime`] checks and installs it.
 pub trait RuntimeInstaller {
-    /// Whether the pinned runtime is installed.
-    fn is_installed(&self) -> bool;
+    /// Checks the installed runtime exactly as Chromium's start will, without downloading.
+    ///
+    /// # Errors
+    ///
+    /// Why Chromium could not start from it: nothing is installed, or it does not verify.
+    fn verify_installed(&self) -> Result<(), String>;
 
-    /// Downloads, verifies and unpacks the pinned runtime, reporting progress in percent.
+    /// Downloads, verifies and unpacks the pinned runtime, replacing an invalid one, reporting progress in percent.
     ///
     /// # Errors
     ///
@@ -84,26 +89,25 @@ pub trait RuntimeInstaller {
     fn ensure_installed(&self, progress: &mut dyn FnMut(u8)) -> Result<(), String>;
 }
 
-/// Makes sure the pinned runtime is installed before Chromium starts, writing each new progress
+/// Makes sure Chromium can start from the installed runtime, writing each new progress
 /// value to `out` as a flushed `DOWNLOADING <pct>` line (rising only, at most 100).
 ///
 /// # Errors
 ///
-/// The runtime is missing and `install_if_missing` is off, the install failed, or it finished
-/// without the runtime in place.
+/// The runtime is missing or invalid and `install_if_missing` is off, the install failed, or it
+/// finished without a valid runtime in place.
 pub fn prepare_runtime(
     installer: &dyn RuntimeInstaller,
     install_if_missing: bool,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    if installer.is_installed() {
+    let Err(why) = installer.verify_installed() else {
         return Ok(());
-    }
+    };
     if !install_if_missing {
-        return Err(
-            "the pinned CEF runtime is not installed (pass --install-if-missing to install it)"
-                .into(),
-        );
+        return Err(format!(
+            "the pinned CEF runtime is not usable: {why} (pass --install-if-missing to install it)"
+        ));
     }
     let mut last: Option<u8> = None;
     let mut write_error = None;
@@ -120,10 +124,9 @@ pub fn prepare_runtime(
     if let Some(err) = write_error {
         return Err(format!("reporting install progress: {err}"));
     }
-    if !installer.is_installed() {
-        return Err("the CEF runtime install finished but the runtime is not in place".into());
-    }
-    Ok(())
+    installer.verify_installed().map_err(|why| {
+        format!("the CEF runtime install finished but the runtime is not usable: {why}")
+    })
 }
 
 #[cfg(test)]
@@ -176,18 +179,21 @@ mod tests {
         }
     }
 
+    const MISSING: &str = "CEF runtime is not installed";
+
     /// An installer that reports `steps` and then succeeds or fails.
     struct Fake {
-        installed: Cell<bool>,
+        /// What is wrong with the runtime in place; `None` once it verifies.
+        invalid: Cell<Option<&'static str>>,
         steps: Vec<u8>,
         result: Result<(), String>,
         installs: Cell<u32>,
     }
 
     impl Fake {
-        fn new(installed: bool, steps: &[u8], result: Result<(), String>) -> Self {
+        fn new(invalid: Option<&'static str>, steps: &[u8], result: Result<(), String>) -> Self {
             Self {
-                installed: Cell::new(installed),
+                invalid: Cell::new(invalid),
                 steps: steps.to_vec(),
                 result,
                 installs: Cell::new(0),
@@ -196,8 +202,8 @@ mod tests {
     }
 
     impl RuntimeInstaller for Fake {
-        fn is_installed(&self) -> bool {
-            self.installed.get()
+        fn verify_installed(&self) -> Result<(), String> {
+            self.invalid.get().map_or(Ok(()), |why| Err(why.into()))
         }
 
         fn ensure_installed(&self, progress: &mut dyn FnMut(u8)) -> Result<(), String> {
@@ -206,7 +212,7 @@ mod tests {
                 progress(*step);
             }
             if self.result.is_ok() {
-                self.installed.set(true);
+                self.invalid.set(None);
             }
             self.result.clone()
         }
@@ -219,25 +225,45 @@ mod tests {
     }
 
     #[test]
-    fn an_installed_runtime_needs_nothing() {
-        let fake = Fake::new(true, &[], Ok(()));
+    fn a_valid_runtime_needs_nothing() {
+        let fake = Fake::new(None, &[0, 100], Ok(()));
         assert_eq!(run(&fake, false), (Ok(()), String::new()));
         assert_eq!(run(&fake, true), (Ok(()), String::new()));
         assert_eq!(fake.installs.get(), 0);
     }
 
     #[test]
-    fn a_missing_runtime_fails_closed_without_the_flag() {
-        let fake = Fake::new(false, &[0, 100], Ok(()));
-        let (result, out) = run(&fake, false);
-        assert!(result.is_err());
-        assert_eq!(out, "", "nothing on stdout");
-        assert_eq!(fake.installs.get(), 0, "no download without the flag");
+    fn an_unusable_runtime_fails_closed_without_the_flag() {
+        for why in [MISSING, "Info.plist was modified", "file digest mismatch"] {
+            let fake = Fake::new(Some(why), &[0, 100], Ok(()));
+            let (result, out) = run(&fake, false);
+            let err = result.expect_err("refused");
+            assert!(err.contains(why), "{err}");
+            assert!(err.contains("--install-if-missing"), "{err}");
+            assert_eq!(out, "", "nothing on stdout");
+            assert_eq!(fake.installs.get(), 0, "no download without the flag");
+        }
+    }
+
+    #[test]
+    fn an_unusable_runtime_is_installed_once_with_the_flag() {
+        for why in [MISSING, "Info.plist was modified", "file digest mismatch"] {
+            let fake = Fake::new(Some(why), &[0, 100], Ok(()));
+            assert_eq!(
+                run(&fake, true),
+                (Ok(()), "DOWNLOADING 0\nDOWNLOADING 100\n".into()),
+                "{why}"
+            );
+            assert_eq!(fake.installs.get(), 1, "{why}");
+            // The next start finds it valid.
+            assert_eq!(run(&fake, true), (Ok(()), String::new()), "{why}");
+            assert_eq!(fake.installs.get(), 1, "{why}");
+        }
     }
 
     #[test]
     fn progress_lines_rise_without_repeats() {
-        let fake = Fake::new(false, &[0, 0, 5, 5, 3, 40, 101, 100, 100], Ok(()));
+        let fake = Fake::new(Some(MISSING), &[0, 0, 5, 5, 3, 40, 101, 100, 100], Ok(()));
         let (result, out) = run(&fake, true);
         assert_eq!(result, Ok(()));
         assert_eq!(
@@ -248,15 +274,15 @@ mod tests {
 
     #[test]
     fn a_failed_install_is_an_error() {
-        let fake = Fake::new(false, &[0, 10], Err("network".into()));
+        let fake = Fake::new(Some(MISSING), &[0, 10], Err("network".into()));
         let (result, out) = run(&fake, true);
         assert_eq!(result, Err("network".into()));
         assert_eq!(out, "DOWNLOADING 0\nDOWNLOADING 10\n");
         // An install that claims success with nothing in place is an error too.
         struct Liar;
         impl RuntimeInstaller for Liar {
-            fn is_installed(&self) -> bool {
-                false
+            fn verify_installed(&self) -> Result<(), String> {
+                Err(MISSING.into())
             }
             fn ensure_installed(&self, progress: &mut dyn FnMut(u8)) -> Result<(), String> {
                 progress(100);

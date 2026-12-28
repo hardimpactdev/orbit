@@ -31,7 +31,7 @@
 //!   once the host holds `host.lock`, private to this user, never through a symlink, and only
 //!   ever written with sanitized lines (no URLs, payloads or secrets). A file the host refuses,
 //!   or cannot open, leaves the host running without a log. Its `stderr` is never redirected
-//!   there.
+//!   there. Once the log is open, a failure before `READY` adds one `startup_failed` line.
 //!
 //! - **Identity.** The host resolves its own runtime mode first (a bundle whose official markers
 //!   do not verify exits with status 2). An official host needs `--channel release` and the
@@ -42,8 +42,9 @@
 //! - `cef` runs real Chromium from the pinned CEF runtime (`CONN_GPUI_CEF_DIR` overrides where
 //!   it is installed). `--profile-dir` is required: the host never falls back to a live user
 //!   profile. `--test-hooks` enables the private `ConnHost` CDP domain the live suite uses.
-//!   A missing runtime stops the host unless `--install-if-missing` is given; then it installs
-//!   the runtime first, printing flushed `DOWNLOADING <0..=100>` lines before `READY`.
+//!   A missing or invalid runtime stops the host unless `--install-if-missing` is given; then it
+//!   installs or replaces the runtime first, printing flushed `DOWNLOADING <0..=100>` lines
+//!   before `READY`.
 //!
 //! - `--staging-lock-fd` names the shared `staging.lock` descriptor Conn handed over when it
 //!   launched this host from its staged copy. The host adopts it before anything else
@@ -96,7 +97,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(target_os = "macos")]
 mod macos {
     use conn_cef_host::chromium::{CefBackend, CefOptions};
-    use conn_cef_host::daemon::{self, DaemonConfig};
+    use conn_cef_host::daemon::{self, DaemonConfig, Exit};
     use conn_cef_host::launch::{self, RuntimeInstaller};
     use conn_cef_host::lifelog::HostLog;
     use conn_cef_host::stub::StubBackend;
@@ -104,7 +105,7 @@ mod macos {
     use conn_web::host_process;
     use conn_web::host_staging::AdoptedStagingLock;
     use conn_web::ipc::{self, HostLock, IpcError};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io::Write as _;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -113,8 +114,10 @@ mod macos {
     struct CefInstaller;
 
     impl RuntimeInstaller for CefInstaller {
-        fn is_installed(&self) -> bool {
-            WebRuntime::global().is_installed()
+        fn verify_installed(&self) -> Result<(), String> {
+            WebRuntime::global()
+                .verify_installed()
+                .map_err(|err| err.to_string())
         }
 
         fn ensure_installed(&self, progress: &mut dyn FnMut(u8)) -> Result<(), String> {
@@ -214,7 +217,9 @@ mod macos {
         config.terminate_requested = host_process::sigterm_received;
         let socket_dir = socket_dir.unwrap_or_else(ipc::default_socket_dir);
         let socket = socket_dir.join(ipc::SOCKET_FILE);
+        let is_ready = Cell::new(false);
         let ready = || {
+            is_ready.set(true);
             println!("READY {}", socket.display());
             let _ = std::io::stdout().flush();
             // The launcher may close its ends now: later output must not fail.
@@ -268,46 +273,61 @@ mod macos {
             ms(config.disconnect_grace),
             ms(config.idle_exit)
         ));
-        let stopped = match profile_dir {
+        let cef = profile_dir.map(|profile_dir| CefOptions {
+            profile_dir,
+            test_hooks,
+        });
+        let served = serve(&config, &host_lock, cef.as_ref(), install_if_missing, ready);
+        if let Err(why) = &served
+            && !is_ready.get()
+        {
+            config.log.startup_failed(why);
+        }
+        // Only now may another host take the directory, and find the profile free.
+        drop(host_lock);
+        // Only now may a Conn replace the staged copy this host ran from.
+        drop(staging_lock);
+        let exit = served?;
+        eprintln!("conn-cef-host: exiting ({exit:?})");
+        Ok(())
+    }
+
+    /// Runs the daemon on Chromium (`cef`) or the stub backend until it stops. When this returns,
+    /// the backend is shut down and the browser profile released.
+    fn serve(
+        config: &DaemonConfig,
+        host_lock: &HostLock,
+        cef: Option<&CefOptions>,
+        install_if_missing: bool,
+        ready: impl FnOnce(),
+    ) -> Result<Exit, String> {
+        let result = match cef {
             None => {
                 host_process::install_sigterm_flag().map_err(|err| format!("SIGTERM: {err}"))?;
-                let stopped = daemon::run(&config, &host_lock, StubBackend::new(), ready);
+                let stopped = daemon::run(config, host_lock, StubBackend::new(), ready);
                 drop(stopped.backend);
                 stopped.result
             }
-            Some(profile_dir) => {
+            Some(options) => {
                 launch::prepare_runtime(
                     &CefInstaller,
                     install_if_missing,
                     &mut std::io::stdout().lock(),
                 )?;
                 // A start that fails shuts Chromium down and releases the profile itself.
-                let backend = CefBackend::start(&CefOptions {
-                    profile_dir,
-                    test_hooks,
-                })
-                .map_err(|err| err.to_string())?;
+                let backend = CefBackend::start(options).map_err(|err| err.to_string())?;
                 // After Chromium's start, so its own handler does not replace this one.
-                let flag = host_process::install_sigterm_flag();
-                let stopped = match flag {
-                    Ok(()) => daemon::run(&config, &host_lock, backend, ready),
-                    Err(err) => {
-                        backend.shutdown(&config.log);
-                        return Err(format!("SIGTERM: {err}").into());
-                    }
-                };
+                if let Err(err) = host_process::install_sigterm_flag() {
+                    backend.shutdown(&config.log);
+                    return Err(format!("SIGTERM: {err}"));
+                }
+                let stopped = daemon::run(config, host_lock, backend, ready);
                 // The socket is gone; now Chromium, which releases the profile when it is done.
                 stopped.backend.shutdown(&config.log);
                 stopped.result
             }
         };
-        // Only now may another host take the directory, and find the profile free.
-        drop(host_lock);
-        // Only now may a Conn replace the staged copy this host ran from.
-        drop(staging_lock);
-        let exit = stopped.map_err(|err| err.to_string())?;
-        eprintln!("conn-cef-host: exiting ({exit:?})");
-        Ok(())
+        result.map_err(|err| err.to_string())
     }
 
     /// A timer flag's value in milliseconds; `0` turns the timer off.

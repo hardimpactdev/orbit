@@ -22,6 +22,7 @@ mod clock;
 #[cfg(any(all(target_os = "macos", feature = "cef"), test))]
 mod context_menu;
 pub mod devtools;
+pub mod diagnostics;
 #[cfg(feature = "cef")]
 mod download;
 mod frame;
@@ -456,7 +457,8 @@ impl WebRuntime {
         }
     }
 
-    /// Returns `true` if the pinned CEF framework is already installed on disk.
+    /// Returns `true` if the pinned CEF framework is already installed on disk: a fast, offline
+    /// check. [`WebRuntime::verify_installed`] decides whether it will start.
     #[must_use]
     pub fn is_installed(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -487,6 +489,30 @@ impl WebRuntime {
         #[cfg(not(target_os = "macos"))]
         {
             false
+        }
+    }
+
+    /// Checks the installed CEF runtime exactly as [`WebRuntime::start`] does before it loads
+    /// the framework: in an official build the cached slot's full integrity and signatures, in
+    /// a development build the pinned install. Never downloads.
+    ///
+    /// A start right after this one succeeded reuses its result. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WebError::NotInstalled`] when nothing is installed, [`WebError::Integrity`]
+    /// when what is installed does not verify, or [`WebError::Unsupported`] on non-macOS
+    /// targets.
+    pub fn verify_installed(&self) -> Result<(), WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            mac::host::verify_installed()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(WebError::Unsupported(
+                "enable the `cef` feature on macOS to use conn-web",
+            ))
         }
     }
 

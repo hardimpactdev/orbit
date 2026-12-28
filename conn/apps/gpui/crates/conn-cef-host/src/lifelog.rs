@@ -6,7 +6,8 @@
 //!   helper processes never reach this file. Only the lines written here do.
 //! - **Nothing private.** Lines carry pids, connection and page numbers, enum labels and error
 //!   categories ([`ipc_error_summary`]), never URLs, script or CDP payloads, headers, cookies or
-//!   tokens.
+//!   tokens. The one free text, why a host stopped before `READY`
+//!   ([`HostLog::startup_failed`]), is sanitized and bounded first.
 //! - **Opening** ([`HostLog::open`]): after the host took its socket directory's lock, so two
 //!   starting hosts never truncate each other's file. The file is opened close-on-exec (Chromium's
 //!   processes never inherit it), never through a symlink, without blocking on a FIFO, appending,
@@ -103,6 +104,15 @@ impl HostLog {
         line.push('\n');
         let mut file = file;
         let _ = file.write_all(line.as_bytes());
+    }
+
+    /// Records why the host stops before `READY`: one `startup_failed` line, with `why` reduced
+    /// by [`conn_web::diagnostics::failure_reason`].
+    pub fn startup_failed(&self, why: &str) {
+        self.line(format_args!(
+            "startup_failed reason={}",
+            conn_web::diagnostics::failure_reason(why)
+        ));
     }
 
     /// The open descriptor, for tests of its flags.
@@ -217,6 +227,30 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn a_startup_failure_is_one_sanitized_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cef-host.log");
+        let log = HostLog::open(&path).expect("open");
+        log.startup_failed(
+            "start CEF:\u{1b}[31m fetch https://user:hunter2@example.test/?sig=hunter2 failed, \
+             access_token=hunter2\nCookie: a=hunter2\r\n{\"script\":\"hunter2()\"}",
+        );
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(
+            text.ends_with(
+                "Z startup_failed reason=start CEF:[31m fetch [url] failed, [redacted]\n"
+            ),
+            "{text:?}"
+        );
+        assert!(!text.trim_end().contains(char::is_control), "{text:?}");
+        log.startup_failed(&"long ".repeat(1000));
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.lines().all(|line| line.len() < 300), "{text:?}");
     }
 
     #[test]

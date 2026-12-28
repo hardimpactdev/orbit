@@ -610,6 +610,24 @@ fn a_shutdown_during_a_start_cancels_it() {
 }
 
 #[test]
+fn a_host_that_fails_before_ready_leaves_its_reason_in_the_state() {
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    let want = "exited before READY (exit status: 2): Info.plist was modified";
+    let err = runtime
+        .start(Box::new(|_, _| {
+            Err(crate::host_client::tests::failed_launch(
+                "echo 'conn-cef-host: Info.plist was modified' >&2; exit 2",
+            ))
+        }))
+        .expect_err("failed");
+    assert!(err.to_string().ends_with(want), "{err}");
+    match runtime.state() {
+        WebRuntimeState::Failed(why) => assert!(why.ends_with(want), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn conn_mac_launch_disables_idle_exit_and_keeps_a_stable_socket() {
     if std::env::var_os(crate::host_client::HOST_BIN_ENV).is_some() {
         // The override names another host; the sibling below would not be the one found.
