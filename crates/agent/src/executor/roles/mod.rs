@@ -9,6 +9,7 @@ pub mod access;
 pub(crate) mod ai_forwarder;
 mod app_dev;
 mod app_prod;
+pub mod bus;
 pub mod caddy;
 pub mod check;
 pub mod database;
@@ -24,6 +25,7 @@ pub use orbit_agent::pins;
 mod prerequisites;
 pub(crate) mod runner;
 pub mod runtime;
+mod server;
 pub mod varnish;
 pub mod websocket;
 pub mod zram_swap;
@@ -857,6 +859,8 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "dns" => dns::install(s),
         // The fleet's broker from the Hub's sealed config, adopted in place when one already runs.
         "nats" => nats::install(s),
+        // `<prefix>-bus.service`; `bus::apply` starts it, never the step runner.
+        "bus" => bus::install(s),
         // The Hub's node runs the Hub from its own bootstrap; its role, under either of its names, installs nothing.
         _ => return Vec::new(),
     };
@@ -911,6 +915,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
         "database" => database::uninstall(s, purge),
         "websocket" => websocket::uninstall(s),
         "dns" => dns::uninstall(s),
+        "bus" => bus::uninstall(s),
         // A node's own Mailpit from before the fleet's, before the bridge it listens on.
         "app-dev" => mailpit::uninstall_own(s, remaining.iter().any(|r| r == mailpit::ROLE)),
         mailpit::ROLE => mailpit::uninstall_fleet(
@@ -1410,6 +1415,10 @@ pub(crate) mod tests {
         assert!(
             packages("nats", &s).is_empty(),
             "the broker comes from its pinned release, not apt"
+        );
+        assert!(
+            packages("bus", &s).is_empty(),
+            "the message bus comes from its pinned build, not apt"
         );
         assert!(packages("hub", &s).is_empty());
     }

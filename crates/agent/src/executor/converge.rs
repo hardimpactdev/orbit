@@ -84,10 +84,13 @@ struct Params {
     fleet_root_ca: Option<String>,
     /// The verified `orbit-dns` build for the `dns` role owner ([`roles::dns::activate`]).
     #[serde(default)]
-    dns: Option<orbit_proto::dns_binary::DnsBinaryPin>,
+    dns: Option<orbit_proto::server_binary::BinaryPin>,
     /// The broker config the Hub sends with a converge that includes the `nats` role ([`role::parse_broker`]).
     #[serde(default)]
     nats: Option<Value>,
+    /// The build and config of the message bus, with a converge that includes the `bus` role ([`role::parse_bus`]).
+    #[serde(default)]
+    bus: Option<Value>,
     /// The active `mail-dev` holder's SMTP listener. An `app-dev` node switches to it
     /// ([`super::instance::mail_target::switch`]); without one, its development mail stays as it is.
     #[serde(default)]
@@ -96,7 +99,8 @@ struct Params {
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
-/// "dns"?: {commit, sha256, url}, "nats"?: broker config, "mail_target"?: {address, port}, "hub_public_key"?: base64url}`.
+/// "dns"?: {commit, sha256, url}, "nats"?: broker config, "bus"?: {release?, server},
+/// "mail_target"?: {address, port}, "hub_public_key"?: base64url}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     super::bulk::pin_hub_key(ctx, params)?;
     converge_with_post_app_dev(
@@ -205,6 +209,10 @@ pub(super) fn converge_with_hooks(
         Some(nats) => role::parse_broker(&json!({ "nats": nats }))?,
         None => None,
     };
+    let bus = match &p.bus {
+        Some(bus) => role::parse_bus(&json!({ "bus": bus }))?,
+        None => None,
+    };
     let fleet_root_ca = p
         .fleet_root_ca
         .as_deref()
@@ -275,7 +283,9 @@ pub(super) fn converge_with_hooks(
         if let Some(role) = before.roles.get_mut(name) {
             role.drift.retain(|d| d != RUNTIME_PARTS_DRIFT);
         }
-        if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
+        // The bus role itself knows whether the ordered build and config are the ones it runs.
+        let ordered = name == orbit_proto::BUS_ROLE && bus.is_some();
+        if !p.full && !ordered && before.roles.get(name).is_some_and(|r| r.in_sync()) {
             if name == "app-dev" {
                 if let Some(pin) = &p.conn_server
                     && s.read_persisted_conn_server().as_ref() != Some(&pin.identity)
@@ -299,6 +309,8 @@ pub(super) fn converge_with_hooks(
                 }
                 report
             })
+        } else if name == orbit_proto::BUS_ROLE {
+            roles::bus::apply(&plan_settings, bus.as_ref(), &steps)
         } else {
             apply_role(&plan_settings, name, &steps, &mut run)
         };

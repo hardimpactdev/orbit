@@ -24,20 +24,19 @@
 //! again. Neither outcome counts as verified.
 
 use std::{
-    collections::BTreeSet,
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
 use orbit_agent_vpn::dns::{PORT, Published, ZoneFile};
-use orbit_proto::{ActionError, dns_binary::DnsBinaryPin};
+use orbit_proto::{ActionError, server_binary::BinaryPin};
 use orbit_vpn_zone::Zone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Owned, Settings, Step, check, render};
+use super::{Owned, Settings, Step, check, render, server::Build};
 
 const UNIT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -52,8 +51,6 @@ const EXIT_TIMEOUT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
-/// The largest `orbit-dns` build accepted.
-const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 
 /// `<prefix>-dns.service`.
 pub fn unit_name(prefix: &str) -> String {
@@ -76,7 +73,7 @@ pub fn current(s: &Settings) -> String {
 
 /// The binary the unit runs, through [`current`].
 pub fn binary(s: &Settings) -> String {
-    format!("{}/{}", current(s), orbit_proto::dns_binary::BINARY)
+    format!("{}/{}", current(s), orbit_proto::server_binary::DNS)
 }
 
 /// The zone file the service answers from: the agent's own `vpn/dns.json`.
@@ -171,7 +168,7 @@ impl Outcome {
 pub trait Service {
     /// Downloads, checks and links the pinned build and writes the unit; answers whether anything changed. Nothing that
     /// serves changes before this succeeds.
-    fn stage(&mut self, pin: &DnsBinaryPin) -> Result<bool, String>;
+    fn stage(&mut self, pin: &BinaryPin) -> Result<bool, String>;
     /// Whether a build is staged: the unit file is written and the linked build is there.
     fn staged(&mut self) -> bool;
     /// Enables the unit and (re)starts it.
@@ -200,7 +197,7 @@ pub trait Service {
 pub fn activate(
     service: &mut impl Service,
     file: &ZoneFile,
-    pin: Option<&DnsBinaryPin>,
+    pin: Option<&BinaryPin>,
 ) -> Result<(Outcome, bool), String> {
     let Some(pin) = pin else {
         return Ok((
@@ -262,7 +259,7 @@ fn revert(service: &mut impl Service, cause: &str) -> String {
 /// The install's error, or the mark could not be written.
 pub fn apply(
     s: &Settings,
-    pin: Option<&DnsBinaryPin>,
+    pin: Option<&BinaryPin>,
     steps: &[Step],
 ) -> Result<(Vec<Value>, Vec<String>), ActionError> {
     let (outcome, started) = activate(&mut SystemService::new(s), &ZoneFile::new(&s.state), pin)
@@ -389,104 +386,44 @@ pub fn retire(
 }
 
 /// The real service: systemd, the Hub's download grant and `/proc`.
-pub struct SystemService {
-    unit: String,
-    unit_file: String,
-    unit_content: String,
-    versions: PathBuf,
-    current: PathBuf,
-    /// Where [`Self::current`] pointed before [`Service::stage`] moved it, for [`Service::revert`].
-    previous: Option<Option<PathBuf>>,
-}
+pub struct SystemService(Build);
 
 impl SystemService {
     pub fn new(s: &Settings) -> Self {
-        Self {
-            unit: unit(s),
-            unit_file: check::unit_file(&unit(s)),
-            unit_content: render_unit(s),
-            versions: PathBuf::from(versions(s)),
-            current: PathBuf::from(current(s)),
-            previous: None,
-        }
+        Self(Build::new(
+            orbit_proto::server_binary::DNS,
+            unit(s),
+            render_unit(s),
+            versions(s),
+        ))
     }
 }
 
 impl Service for SystemService {
-    fn stage(&mut self, pin: &DnsBinaryPin) -> Result<bool, String> {
-        let folder = self.versions.join(&pin.commit);
-        let binary = folder.join(orbit_proto::dns_binary::BINARY);
-        let mut changed = stage_binary(pin, &self.versions, &binary)?;
-        let version = super::runner::command(&[&binary.to_string_lossy(), "--version"])
-            .map_err(|e| format!("orbit-dns --version: {e}"))?;
-        if !version
-            .trim_start()
-            .starts_with(orbit_proto::dns_binary::BINARY)
-        {
-            return Err(format!("orbit-dns --version answered {:?}", version.trim()));
-        }
-        let target = PathBuf::from(&pin.commit);
-        let linked = fs::read_link(&self.current).ok();
-        if linked.as_deref() != Some(target.as_path()) {
-            relink(&self.current, &target)?;
-            self.previous = Some(linked);
-            changed = true;
-        }
-        if fs::read(&self.unit_file).ok().as_deref() != Some(self.unit_content.as_bytes()) {
-            let mode = orbit_host::FileMode {
-                owner: None,
-                mode: 0o644,
-            };
-            orbit_host::file_publish(
-                Path::new(&self.unit_file),
-                self.unit_content.as_bytes(),
-                mode,
-            )
-            .map_err(|e| format!("write {}: {e}", self.unit_file))?;
-            systemctl(&["daemon-reload"])?;
-            changed = true;
-        }
-        Ok(changed)
+    fn stage(&mut self, pin: &BinaryPin) -> Result<bool, String> {
+        self.0.stage(pin)
     }
 
     fn start(&mut self) -> Result<(), String> {
-        systemctl(&["enable", "--", &self.unit])?;
-        systemctl(&["restart", "--", &self.unit])
+        self.0.start()
     }
 
     fn staged(&mut self) -> bool {
-        Path::new(&self.unit_file).exists()
-            && self.current.join(orbit_proto::dns_binary::BINARY).is_file()
+        self.0.staged()
     }
 
     fn revert(&mut self) -> Result<bool, String> {
-        match self.previous.take() {
-            Some(Some(target)) => {
-                relink(&self.current, &target)?;
-                systemctl(&["restart", "--", &self.unit]).map(|()| true)
-            }
-            Some(None) => {
-                let stopped = systemctl(&["disable", "--now", "--", &self.unit]);
-                match fs::remove_file(&self.current) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("remove {}: {e}", self.current.display())),
-                }
-                stopped.map(|()| false)
-            }
-            None => systemctl(&["disable", "--now", "--", &self.unit]).map(|()| false),
-        }
+        self.0.revert()
     }
 
     fn serving(&mut self) -> bool {
-        systemctl(&["is-active", "--quiet", "--", &self.unit]).is_ok()
-            && unit_owns_port(&self.unit, PORT)
+        self.0.active() && self.0.owns_port(PORT, true)
     }
 
     fn verify(&mut self, published: &Published, previous: Option<&Zone>) -> Result<(), String> {
         let deadline = Instant::now() + VERIFY_TIMEOUT;
         loop {
-            let attempt = if unit_owns_port(&self.unit, PORT) {
+            let attempt = if self.0.owns_port(PORT, true) {
                 published.listeners().into_iter().try_for_each(|address| {
                     orbit_agent_vpn::dns::verify_answers(
                         SocketAddr::new(address, PORT),
@@ -496,7 +433,7 @@ impl Service for SystemService {
                     )
                 })
             } else {
-                Err(format!("{} does not own port {PORT}", self.unit))
+                Err(format!("{} does not own port {PORT}", self.0.unit()))
             };
             match attempt {
                 Ok(()) => return Ok(()),
@@ -507,153 +444,12 @@ impl Service for SystemService {
     }
 
     fn retire(&mut self) -> Result<(), String> {
-        if !Path::new(&self.unit_file).exists() {
-            // Never installed, or already removed by an earlier retirement.
-            return Ok(());
-        }
-        systemctl(&["disable", "--now", "--", &self.unit])
+        self.0.retire()
     }
 
     fn exited(&mut self) -> bool {
-        let pid = super::runner::command(&[
-            "systemctl",
-            "show",
-            "-p",
-            "MainPID",
-            "--value",
-            "--",
-            &self.unit,
-        ]);
-        let no_process = pid.map_or(true, |pid| {
-            pid.trim().parse::<u32>().is_ok_and(|pid| pid == 0)
-        });
-        no_process && systemctl(&["is-active", "--quiet", "--", &self.unit]).is_err()
+        self.0.exited()
     }
-}
-
-/// Downloads the pinned build to `binary` unless it is there with the pinned digest; answers whether it downloaded.
-/// Errors never carry the grant URL.
-fn stage_binary(pin: &DnsBinaryPin, versions: &Path, binary: &Path) -> Result<bool, String> {
-    use orbit_agent_tools::agent_install::runtime::sha256_file;
-    use orbit_host::download::{Download, Transport};
-    use std::os::unix::fs::PermissionsExt;
-
-    if sha256_file(binary).is_ok_and(|found| found == pin.sha256) {
-        return Ok(false);
-    }
-    fs::create_dir_all(versions).map_err(|e| format!("create {}: {e}", versions.display()))?;
-    let part = versions.join(format!(".download-{}", uuid::Uuid::new_v4()));
-    let result = (|| {
-        orbit_host::download::fetch(
-            &Download {
-                url: &pin.url,
-                timeout: Duration::from_secs(300),
-                max_bytes: MAX_BINARY_BYTES,
-                transport: Transport::Https,
-            },
-            &part,
-        )
-        .map_err(|e| {
-            format!(
-                "download orbit-dns: {}",
-                orbit_redact::redact_credentials(&e)
-            )
-        })?;
-        let found = sha256_file(&part).map_err(|e| format!("read orbit-dns: {e}"))?;
-        if found != pin.sha256 {
-            return Err("downloaded orbit-dns checksum mismatch".to_owned());
-        }
-        fs::set_permissions(&part, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("set orbit-dns mode: {e}"))?;
-        let folder = binary.parent().ok_or("orbit-dns binary has no folder")?;
-        fs::create_dir_all(folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
-        fs::rename(&part, binary).map_err(|e| format!("publish orbit-dns: {e}"))?;
-        Ok(true)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    result
-}
-
-/// Points `link` at `target` through a new link and a rename, so it never goes missing.
-fn relink(link: &Path, target: &Path) -> Result<(), String> {
-    let folder = link.parent().ok_or("link has no folder")?;
-    let next = folder.join(format!(".current-{}", uuid::Uuid::new_v4()));
-    std::os::unix::fs::symlink(target, &next)
-        .and_then(|()| fs::rename(&next, link))
-        .map_err(|e| {
-            let _ = fs::remove_file(&next);
-            format!("link {}: {e}", link.display())
-        })
-}
-
-fn systemctl(args: &[&str]) -> Result<(), String> {
-    let mut argv = vec!["systemctl"];
-    argv.extend_from_slice(args);
-    super::runner::command(&argv).map(drop)
-}
-
-/// Whether the main process of `unit` holds a TCP listener and a UDP socket on `port`.
-fn unit_owns_port(unit: &str, port: u16) -> bool {
-    let Ok(pid) =
-        super::runner::command(&["systemctl", "show", "-p", "MainPID", "--value", "--", unit])
-    else {
-        return false;
-    };
-    let Ok(pid) = pid.trim().parse::<u32>() else {
-        return false;
-    };
-    if pid == 0 {
-        return false;
-    }
-    let sockets = socket_inodes(Path::new(&format!("/proc/{pid}/fd")));
-    let table =
-        |name: &str| fs::read_to_string(format!("/proc/{pid}/net/{name}")).unwrap_or_default();
-    owns_port(
-        &sockets,
-        &[table("tcp"), table("tcp6")],
-        &[table("udp"), table("udp6")],
-        port,
-    )
-}
-
-/// The inodes of the sockets in a process's `fd` folder (`socket:[<inode>]` links).
-fn socket_inodes(fds: &Path) -> BTreeSet<u64> {
-    let Ok(entries) = fs::read_dir(fds) else {
-        return BTreeSet::new();
-    };
-    entries
-        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-        .filter_map(|target| {
-            target
-                .to_str()?
-                .strip_prefix("socket:[")?
-                .strip_suffix(']')?
-                .parse()
-                .ok()
-        })
-        .collect()
-}
-
-/// Whether `sockets` holds a TCP listener on `port` in `tcp` tables and a UDP socket on it in `udp` tables, read in
-/// `/proc/net/{tcp,tcp6,udp,udp6}` form.
-fn owns_port(sockets: &BTreeSet<u64>, tcp: &[String], udp: &[String], port: u16) -> bool {
-    let held = |tables: &[String], listen_only: bool| {
-        tables
-            .iter()
-            .flat_map(|table| table.lines().skip(1))
-            .filter_map(|line| {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                let local_port = fields.get(1)?.rsplit_once(':')?.1;
-                let local_port = u16::from_str_radix(local_port, 16).ok()?;
-                let state = *fields.get(3)?;
-                let inode: u64 = fields.get(9)?.parse().ok()?;
-                (local_port == port && (!listen_only || state == "0A")).then_some(inode)
-            })
-            .any(|inode| sockets.contains(&inode))
-    };
-    held(tcp, true) && held(udp, false)
 }
 
 #[cfg(test)]

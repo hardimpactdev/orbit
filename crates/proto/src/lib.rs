@@ -21,12 +21,12 @@ pub mod ingress;
 
 pub mod apt_repository;
 pub mod bulk;
+pub mod bus_role;
 pub mod cluster;
 pub mod conn;
 pub mod create_failure;
 pub mod dependencies;
 mod development_mail;
-pub mod dns_binary;
 pub mod docker;
 #[cfg(feature = "egress")]
 pub mod egress;
@@ -66,6 +66,7 @@ pub mod rpc;
 pub mod runtimes;
 pub mod scaleset;
 pub mod seal;
+pub mod server_binary;
 pub mod state;
 pub mod storage;
 pub mod tool_pins;
@@ -254,6 +255,9 @@ pub const HUB_ROLE: &str = "hub";
 /// until every fleet has moved to [`HUB_ROLE`], and a node holds the role under one of them.
 pub const LEGACY_HUB_ROLE: &str = "gateway";
 
+/// The role of the node that runs the fleet's message bus (`orbit-bus`).
+pub const BUS_ROLE: &str = "bus";
+
 pub const ROLES: &[&str] = &[
     HUB_ROLE,
     LEGACY_HUB_ROLE,
@@ -266,6 +270,7 @@ pub const ROLES: &[&str] = &[
     "dns",
     "ingress",
     "nats",
+    BUS_ROLE,
 ];
 
 /// Whether `role` is one of [`ROLES`].
@@ -326,7 +331,8 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
 
 /// Roles that at most one node in the fleet may hold, ported from the PHP Orbit's `RoleRegistry`
 /// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
-/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker. `dns` owns the fleet's one private DNS
+/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker and `bus` the
+/// one message bus (`orbit-bus`) beside it. `dns` owns the fleet's one private DNS
 /// server (`orbit-dns`), which sits next to the `vpn` hub. `mail-dev` runs the fleet's one Mailpit, where every
 /// development Instance's mail goes. The Hub's role is one singleton under both of its names.
 pub const SINGLETON_ROLES: &[&str] = &[
@@ -337,6 +343,7 @@ pub const SINGLETON_ROLES: &[&str] = &[
     "websocket",
     "mail-dev",
     "nats",
+    BUS_ROLE,
 ];
 
 /// Whether `role` is a fleet-wide singleton role.
@@ -1847,6 +1854,7 @@ mod tests {
         assert!(is_role("vpn"));
         assert!(is_role("dns"));
         assert!(is_role("nats"));
+        assert!(is_role("bus"));
         assert!(!is_role("relay"));
     }
 
@@ -1869,6 +1877,10 @@ mod tests {
             assert!(
                 !roles_conflict("nats", role),
                 "nats should share a node with {role}"
+            );
+            assert!(
+                !roles_conflict("bus", role),
+                "bus should share a node with {role}"
             );
             assert!(
                 !roles_conflict("mail-dev", role),
@@ -1927,6 +1939,7 @@ mod tests {
             "websocket",
             "mail-dev",
             "nats",
+            "bus",
         ] {
             assert!(is_singleton_role(role), "{role} should be singleton");
         }
@@ -1954,6 +1967,7 @@ mod tests {
             "websocket",
             "mail-dev",
             "ingress",
+            "bus",
         ] {
             assert!(is_mutable_role(role), "{role} should be mutable");
         }

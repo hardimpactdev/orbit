@@ -2,7 +2,7 @@
 title: "node:role:relocate"
 sidebarTitle: "node:role:relocate"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/roles/{role}/relocate"
-description: "Move a websocket, ingress, app-dev, app-prod, database, vpn or dns role to another Node."
+description: "Move a websocket, ingress, app-dev, app-prod, database, bus, vpn or dns role to another Node."
 ---
 
 Move a role to another Node. Orbit activates the destination before it retires the source.
@@ -21,6 +21,7 @@ The MCP tool is `node-role-relocate`. Set `force` to `true`. Give the source Nod
 | `app-dev` | Every development Instance on the source, one at a time. Production Instances stay, also when the source holds `app-prod`. |
 | `app-prod` | The web release of every production Instance the source serves, one at a time. A split Instance keeps its worker Node. |
 | `database` | Every database server on the source, PostgreSQL, MySQL and Valkey alike, one at a time with its data. |
+| `bus` | The message bus, `orbit-bus.service`. It keeps nothing, so nothing is copied. |
 | `vpn` | The WireGuard hub. The destination becomes the hub at its own WireGuard address, and every managed peer moves to it. The source keeps its `dns` role and resolver. |
 | `dns` | The private DNS server, `orbit-dns.service`, and the zone it answers. Every managed peer resolves private names at the destination. The VPN hub stays where it is. |
 
@@ -123,6 +124,38 @@ If a step before the transaction fails (such as `dns.handover_incomplete`), Orbi
 
 The VPN hub, `hub.orbit`, the serving host and the NATS broker don't change.
 
+## Move the message bus
+
+The message bus keeps nothing, so Orbit copies nothing. It refuses the move with no Operation when:
+
+- The destination has no address in the WireGuard network (`422 validation.failed`), or its Orbit Agent doesn't know the role yet (`409 bus.agent_unsupported`).
+- Orbit holds no verified `orbit-bus` build for the destination (`409 bus.pin_missing`).
+- The source runs no Orbit Agent and isn't the Hub's own Node (`422 role.relocate_agentless_remote`).
+
+1. The destination installs `orbit-bus.service` with a certificate for its own WireGuard address, and answers once the server listens on `4470/udp`.
+2. One transaction moves the role to the destination. Two Nodes never hold it.
+3. The source stops its `orbit-bus.service`.
+
+If the first step fails, Orbit takes the bus off the destination again and the source never notices. If the last one fails, the destination keeps the role. Send the same request again, with the source in `from`, to stop the old bus.
+
+### A bus beside the Hub
+
+A Hub whose own Node has no Orbit Agent runs the bus from a file. As the Hub's user, with the Hub's environment, print a config into a file only root can read:
+
+```bash
+orbit-hub bus-config
+```
+
+The output holds the server's private key. The command makes the Fleet Root CA when there is none, never upgrades the database, and records the Hub's Node as the `bus` Node. It refuses when another Node holds the role, or when the Hub's Node runs an Orbit Agent: use [`node:role:add`](/api/node/role-add) there. Point `ORBIT_BUS_CONFIG` in `orbit-bus.service` at the file.
+
+When the bus moves away, the Hub stops and disables that unit itself. It doesn't run as root, so its host must allow its user that one command, in a file such as `/etc/sudoers.d/orbit-bus`. `bus.source_not_stopped` says why it failed:
+
+```text
+orbit-hub ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now orbit-bus.service
+```
+
+Don't let the Hub's unit name `orbit-bus.service` in `Wants=` or `Requires=`: a restart of the Hub would start the old bus again. `After=` is enough.
+
 ## Track the Operation
 
 Use [`operation:show`](/api/operation/show) with the returned ID. Wait for `poll_after_seconds` between requests. Orbit holds both Nodes through the handoff and resumes an unfinished relocation after a Hub restart. This includes a `hub` relocation that Orbit admitted before it stopped accepting new ones: it finishes instead of failing.
@@ -153,6 +186,7 @@ Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the sam
 | `409` | `database.node_offline` | `database`: the source or destination is offline. |
 | `409` | `database.server_port_in_use` | `database`: the destination already publishes a server's port. |
 | `409` | `instance.lifecycle_busy` | `database`: an Instance attached to a server runs an Operation. |
+| `409` | `bus.agent_unsupported`, `bus.pin_missing` | `bus`: the destination's Orbit Agent doesn't know the role yet, or Orbit has no verified `orbit-bus` build for the destination. |
 | `409` | `vpn.imported_peers_present` | `vpn`: the VPN has imported peers that are not Orbit Nodes. |
 | `409` | `vpn.unmanaged_peers_present` | `vpn`: a Node without a managed Linux Orbit Agent, such as an operator device, is a hub peer. |
 | `409` | `vpn.hub_missing`, `vpn.hub_ambiguous`, `vpn.hub_address_mismatch`, `vpn.hub_address_invalid` | `vpn`: the VPN isn't converged, or its settings don't name the source as the one active hub at its address. |

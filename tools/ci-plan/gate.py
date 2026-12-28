@@ -1,7 +1,8 @@
 """The CI verdicts: every selected check job succeeded, and nothing else ran.
 
     python3 tools/ci-plan/gate.py --checks  # Checks verdict: reads NEEDS, SELECTED, PROVED, EVENT
-    python3 tools/ci-plan/gate.py           # Required checks: also HUB_CHANGED, AGENT_CHANGED, DNS_CHANGED, PUBLISH
+    python3 tools/ci-plan/gate.py           # Required checks: also HUB_CHANGED, AGENT_CHANGED, DNS_CHANGED,
+                                            # BUS_CHANGED, PUBLISH
 
 NEEDS is `toJSON(needs)` of the judging job. A selected job must report `success`; a failed,
 cancelled, skipped or absent selected job fails the gate. A job that was not selected must report
@@ -32,6 +33,7 @@ ATTEMPT_RE = re.compile(r"^[1-9][0-9]*$")
 
 
 def verdict(needs, selected, *, proved, event, hub_changed=False, agent_changed=False, dns_changed=False,
+            bus_changed=False,
             publish=None,
             ref=MAIN_REF, repo=CANONICAL_REPOSITORY,
             apple_sign_conn_server=False, apple_sign_agent=False, apple_sign_conn=False,
@@ -76,7 +78,7 @@ def verdict(needs, selected, *, proved, event, hub_changed=False, agent_changed=
 
     if publish is not True and publish is not False:
         problems.append(f"the plan's publish switch is not true or false: {publish!r}")
-    publishing = (event == "push" and ref == MAIN_REF and (hub_changed or agent_changed or dns_changed)
+    publishing = (event == "push" and ref == MAIN_REF and (hub_changed or agent_changed or dns_changed or bus_changed)
                   and publish is True)
     for job in RELEASE_JOBS:
         state = result(job)
@@ -170,6 +172,7 @@ def main(argv=None):
         hub_changed=os.environ.get("HUB_CHANGED") == "true",
         agent_changed=os.environ.get("AGENT_CHANGED") == "true",
         dns_changed=os.environ.get("DNS_CHANGED") == "true",
+        bus_changed=os.environ.get("BUS_CHANGED") == "true",
         publish={"true": True, "false": False}.get(os.environ.get("PUBLISH", "")),
         apple_sign_conn_server=os.environ.get("APPLE_SIGN_CONN_SERVER") == "true",
         apple_sign_agent=os.environ.get("APPLE_SIGN_AGENT") == "true",

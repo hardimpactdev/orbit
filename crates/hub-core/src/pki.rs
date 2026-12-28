@@ -301,6 +301,55 @@ pub fn issue_bulk(
     lifetime: TimeDelta,
     now: DateTime<Utc>,
 ) -> Result<String, Error> {
+    let names = vec![principal.dns_name()];
+    issue_principal(
+        root,
+        &format!("bulk {principal}"),
+        names,
+        public_key,
+        lifetime,
+        now,
+    )
+}
+
+/// A leaf certificate for a principal of the message bus under the Fleet Root CA, over the public key it holds (a PEM
+/// `PUBLIC KEY`). `others` are the names it holds besides its own: for a bus server every address clients dial it at.
+///
+/// # Errors
+/// The principal proves itself without a certificate, or the certificate could not be made.
+pub fn issue_bus(
+    root: &Authority,
+    principal: &orbit_bus_proto::Principal,
+    others: &[&str],
+    public_key: &str,
+    lifetime: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<String, Error> {
+    let own = principal
+        .certificate_name()
+        .ok_or_else(|| failed(format_args!("{principal} has no certificate")))?;
+    let names = std::iter::once(own)
+        .chain(others.iter().map(|&other| other.to_owned()))
+        .collect();
+    issue_principal(
+        root,
+        &format!("bus {principal}"),
+        names,
+        public_key,
+        lifetime,
+        now,
+    )
+}
+
+/// A leaf that proves a principal to both ends of a connection, over the public key it holds (a PEM `PUBLIC KEY`).
+fn issue_principal(
+    root: &Authority,
+    common: &str,
+    names: Vec<String>,
+    public_key: &str,
+    lifetime: TimeDelta,
+    now: DateTime<Utc>,
+) -> Result<String, Error> {
     let public_key =
         rcgen::SubjectPublicKeyInfo::from_pem(public_key).map_err(|e| Error::Key(e.to_string()))?;
     let usages = vec![
@@ -308,8 +357,7 @@ pub fn issue_bulk(
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
     // A common name holds at most 64 characters, and nothing reads it.
-    let common: String = format!("bulk {principal}").chars().take(64).collect();
-    let names = vec![principal.dns_name()];
+    let common: String = common.chars().take(64).collect();
     sign_leaf(root, &common, names, usages, &public_key, lifetime, now)
 }
 

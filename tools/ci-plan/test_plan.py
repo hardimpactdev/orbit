@@ -444,6 +444,23 @@ class PlannerTests(unittest.TestCase):
                     self.assertEqual(out["nats_packages"], "")
                     self.assertEqual([s["id"] for s in rust_shards(result.packages, [], False)], ["crates"])
 
+    def test_orbit_bus_releases_on_its_own(self):
+        from unittest.mock import patch
+        with patch.dict(NAMES, {"orbit-bus": "crates/orbit-bus"}), patch.dict(EDGES, {"orbit-bus": []}):
+            workspace = self.make_workspace(self.root / "bus")
+        for path, releases in (
+            ("crates/orbit-bus/src/broker.rs", ["orbit-bus"]),
+            ("crates/orbit-bus/tests/bus/binary.rs", []),
+            ("crates/hub/src/main.rs", ["orbit-hub"]),
+        ):
+            with self.subTest(path=path):
+                result = plan(workspace, None, {path})
+                out = result.outputs()
+                self.assertEqual(result.releases, releases)
+                self.assertEqual(out["bus_changed"], "orbit-bus" in releases)
+                self.assertFalse(out["dns_changed"])
+                self.assertNotIn("orbit-bus", out["nats_packages"].split())
+
     def test_the_change_that_introduces_a_binary_compares_nothing_with_base(self):
         base = self.make_workspace(self.root / "base")
         current = self.dns_workspace("head-dns")

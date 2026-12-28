@@ -57,7 +57,7 @@ use crate::{
     },
     vpn::{self, DnsDestination},
 };
-use orbit_proto::action;
+use orbit_proto::{action, server_binary::Server};
 
 pub(super) struct Dns;
 
@@ -253,8 +253,8 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
             ));
         }
     }
-    let pin = match a.state.hooks.dns_pin {
-        Some(pin) => pin(a.state, &target.name).await,
+    let pin = match a.state.hooks.server_pin {
+        Some(pin) => pin(a.state, Server::Dns, &target.name).await,
         None => None,
     };
     if pin.is_none() {

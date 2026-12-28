@@ -31,8 +31,8 @@ use orbit_firewall::policy::{
 use orbit_firewall::rules::{self, FirewallRule, Verdict};
 use orbit_firewall::store::{Firewall, RULES_FILE};
 use orbit_proto::firewall::{
-    ClusterLanAllow, ClusterLanRules, FirewallState, IdentityInput, Mutation, Report, RuleInput,
-    TransportPorts,
+    BUS_PORT, ClusterLanAllow, ClusterLanRules, FirewallState, IdentityInput, Mutation, Report,
+    RuleInput, TransportPorts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -193,6 +193,11 @@ pub fn host_policy_for(
     } else {
         Vec::new()
     };
+    // The fleet reaches the bus over WireGuard alone, whatever an operator's rules say.
+    let bus_port = installed_roles
+        .iter()
+        .any(|role| role == orbit_proto::BUS_ROLE)
+        .then(|| ports.bus.unwrap_or(BUS_PORT).get());
     if installed_roles.iter().any(|role| role == "app-dev") {
         bridge_input_ports.push(orbit_ai_forwarder::PORT);
         // The mail listener on this node itself: its own Mailpit until it switches, and the fleet's when it
@@ -255,6 +260,7 @@ pub fn host_policy_for(
         wireguard_interface,
         wireguard_ports,
         protected_wireguard_ports,
+        bus_port,
         incus_bridge,
         bridge_input_ports,
         role_ports,
@@ -604,6 +610,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             wireguard: ports.wireguard,
             broker_external: false,
             bulk: None,
+            bus: None,
         }))
     }
 
@@ -2243,7 +2250,45 @@ pub(crate) mod tests {
             wireguard: NonZeroU16::new(51821),
             broker_external: false,
             bulk: None,
+            bus: None,
         }
+    }
+
+    /// Every role but `bus` leaves the bus's port to the floor's default drop, and `bus` opens it to nobody outside the
+    /// fleet's network. The broker's ports stay as they are beside it.
+    #[test]
+    fn only_the_bus_role_opens_the_message_bus_and_only_on_wireguard() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        fs::create_dir_all(settings.role_marks()).unwrap();
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        let policy = |bus| {
+            let ports = TransportPorts {
+                bus,
+                ..test_ports()
+            };
+            host.firewall(PolicyMode::Enforce, Some(ports)).policy
+        };
+        let mark = Path::new(&settings.role_marks()).join("bus");
+        for other in ["hub", "nats", "vpn", "dns"] {
+            fs::write(mark.with_file_name(other), "digest").unwrap();
+        }
+        let before = policy(Some(BUS_PORT));
+        assert_eq!(before.bus_port, None);
+        fs::write(mark, "digest").unwrap();
+        assert_eq!(policy(NonZeroU16::new(4471)).bus_port, Some(4471));
+        // A Hub from before the message bus names no port: the default counts.
+        assert_eq!(policy(None).bus_port, Some(4470));
+        assert_eq!(policy(None).role_ports, before.role_ports);
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        let text = orbit_firewall::format::ruleset(&kernel.ruleset());
+        let rules: Vec<_> = text.lines().filter(|l| l.contains("floor:bus")).collect();
+        let [rule] = rules[..] else {
+            panic!("expected one rule, found {rules:?}")
+        };
+        assert!(rule.contains("iifname") && rule.contains("orbit"), "{rule}");
+        assert!(rule.contains("udp dport 4470"), "{rule}");
     }
 
     #[test]

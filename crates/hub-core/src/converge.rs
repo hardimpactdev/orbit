@@ -1708,7 +1708,12 @@ pub struct Plan {
 /// Tool update that would bring a newer agent. The Hub sends such a role only to an agent whose report lists it
 /// in `known_roles` (every agent built with the role in [`orbit_proto::ROLES`] does), or that already reports it
 /// installed.
-pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["mail-dev", "dns", orbit_proto::HUB_ROLE];
+pub const AGENT_ANNOUNCED_ROLES: &[&str] = &[
+    "mail-dev",
+    "dns",
+    orbit_proto::HUB_ROLE,
+    orbit_proto::BUS_ROLE,
+];
 
 /// A Tool to load and send in the node's converge order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

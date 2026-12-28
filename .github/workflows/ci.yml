@@ -101,6 +101,7 @@ jobs:
       hub_changed: ${{ steps.release_plan.outputs.hub_changed }}
       agent_changed: ${{ steps.release_plan.outputs.agent_changed }}
       dns_changed: ${{ steps.release_plan.outputs.dns_changed }}
+      bus_changed: ${{ steps.release_plan.outputs.bus_changed }}
       apple_sign_conn_server: ${{ steps.apple_signing_plan.outputs.apple_sign_conn_server }}
       apple_sign_agent: ${{ steps.apple_signing_plan.outputs.apple_sign_agent }}
       apple_sign_conn: ${{ steps.apple_signing_plan.outputs.apple_sign_conn }}
@@ -244,6 +245,7 @@ jobs:
           PLAN_HUB_CHANGED: ${{ steps.plan.outputs.hub_changed }}
           PLAN_AGENT_CHANGED: ${{ steps.plan.outputs.agent_changed }}
           PLAN_DNS_CHANGED: ${{ steps.plan.outputs.dns_changed }}
+          PLAN_BUS_CHANGED: ${{ steps.plan.outputs.bus_changed }}
         run: |
           set -euo pipefail
           # On canonical main pushes, supplement the push plan with any builds-main binary that is
@@ -256,8 +258,8 @@ jobs:
             tools/ci-plan/image-cargo.sh python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
             exit
           fi
-          printf 'releases=%s\nrelease_packages=%s\nhub_changed=%s\nagent_changed=%s\ndns_changed=%s\nsupplement_agent_base=\n' \
-            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_HUB_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
+          printf 'releases=%s\nrelease_packages=%s\nhub_changed=%s\nagent_changed=%s\ndns_changed=%s\nbus_changed=%s\nsupplement_agent_base=\n' \
+            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_HUB_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" "$PLAN_BUS_CHANGED" | tee -a "$GITHUB_OUTPUT"
       - name: Plan Apple signing inputs
         id: apple_signing_plan
         env:
@@ -1037,7 +1039,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success'
-      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
+      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true')
       && needs.plan.outputs.publish == 'true'
     # Dedicated isolated main-only release builder on Beast (`orbit-linux-release`, Ubuntu 24.04 /
     # GLIBC 2.39, never shared with PR jobs); falls back to hosted `ubuntu-24.04` otherwise.
@@ -1184,6 +1186,7 @@ jobs:
           RELEASE_PACKAGES: ${{ needs.plan.outputs.release_packages }}
           ORBIT_HUB_BUILD_COMMIT: ${{ github.sha }}
           ORBIT_DNS_BUILD_COMMIT: ${{ github.sha }}
+          ORBIT_BUS_BUILD_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -1192,7 +1195,7 @@ jobs:
           cargo_args=()
           for binary in "${binaries[@]}"; do
             case "$binary" in
-              orbit-hub|orbit-agent|orbit-dns)
+              orbit-hub|orbit-agent|orbit-dns|orbit-bus)
                 package=$(jq -er --arg binary "$binary" '.[$binary] | strings | select(length > 0)' <<<"$RELEASE_PACKAGES")
                 cargo_args+=(-p "$package" --bin "$binary")
                 ;;
@@ -1219,10 +1222,10 @@ jobs:
                 ./assets/orbit-hub --version | grep -Fx "orbit-hub $GITHUB_SHA"
                 rm assets/orbit-hub
                 ;;
-              orbit-dns)
-                cp "$target_dir/release/orbit-dns" assets/orbit-dns
-                ./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"
-                mv assets/orbit-dns "assets/$asset"
+              orbit-dns|orbit-bus)
+                cp "$target_dir/release/$binary" "assets/$binary"
+                "./assets/$binary" --version | grep -Fx "$binary $GITHUB_SHA"
+                mv "assets/$binary" "assets/$asset"
                 ;;
               orbit-agent)
                 asset="$asset.tar.gz"
@@ -1557,7 +1560,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success' && needs.verdict.result == 'success'
-      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
+      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true')
       && needs.plan.outputs.publish == 'true'
       && needs.release-binaries.result == 'success'
       && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')
@@ -1684,6 +1687,7 @@ jobs:
           HUB_CHANGED: ${{ needs.plan.outputs.hub_changed }}
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
           DNS_CHANGED: ${{ needs.plan.outputs.dns_changed }}
+          BUS_CHANGED: ${{ needs.plan.outputs.bus_changed }}
           PUBLISH: ${{ needs.plan.outputs.publish }}
           APPLE_SIGN_CONN_SERVER: ${{ needs.plan.outputs.apple_sign_conn_server }}
           APPLE_SIGN_AGENT: ${{ needs.plan.outputs.apple_sign_agent }}
@@ -1774,7 +1778,7 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           VERDICT_RESULT: ${{ needs.verdict.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
-          PUBLISH_WANTED: ${{ needs.plan.outputs.publish == 'true' && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true') }}
+          PUBLISH_WANTED: ${{ needs.plan.outputs.publish == 'true' && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true') }}
         run: |
           set -euo pipefail
           echo "plan=$PLAN_RESULT verdict=$VERDICT_RESULT publish=$PUBLISH_RESULT wanted=$PUBLISH_WANTED"

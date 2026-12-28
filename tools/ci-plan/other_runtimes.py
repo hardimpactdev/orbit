@@ -6,9 +6,9 @@ Prints `push_commits=[{"sha", "releases", "other_runtimes"}, ...]`: one entry fo
 (exclusive) to HEAD, oldest first. A push has one, a merge-queue batch one per pull request, and each entry compares its
 commit with its own first parent, so no pull request answers for another one of its batch.
 
-- `releases`: the Hub, Orbit Agent and orbit-dns builds it changes, by plan.py.
+- `releases`: the Hub, Orbit Agent, orbit-dns and orbit-bus builds it changes, by plan.py.
 - `other_runtimes`: the shipped runtimes it changes that the Hub does not deploy. These are the artifact IDs of
-  release_selection.py without those of the three builds above, plus the pinned Chromium runtime. A change that ships
+  release_selection.py without those of the four builds above, plus the pinned Chromium runtime. A change that ships
   nothing, such as docs or tests, has none. Whatever cannot be placed adds `uncertain`.
 
 A commit whose plan fails needs everything: it never passes for one that needs nothing. `linux-deploy-ready` in ci.yml
