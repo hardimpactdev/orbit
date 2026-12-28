@@ -1165,6 +1165,45 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
         .unwrap();
     assert_eq!(current(&s, default).await["touchless_share"], 0.0);
 
+    // A Hub-released Project waits for each merge's deploy unless a pure non-Hub merge recorded `untracked`, which
+    // settles touchless immediately with no deploy wait and zero failed or settled deploys.
+    let hub_release = project(&s, "hub-release").await;
+    let identity = crate::hub_release::service()
+        .await
+        .unwrap()
+        .source
+        .identity();
+    db::sql(
+        "UPDATE projects SET source_access = 'github_app', repository_identity = ?2 WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(hub_release)
+    .bind(identity)
+    .statement()
+    .await
+    .unwrap();
+    let untracked = merged(hub_release).await;
+    assert_eq!(
+        current(&s, hub_release).await["touchless_share"],
+        Value::Null
+    );
+    db::sql("UPDATE tasks SET deploy_outcome = 'untracked' WHERE id = ?1")
+        .unwrap()
+        .bind(untracked)
+        .statement()
+        .await
+        .unwrap();
+    let untracked_numbers = current(&s, hub_release).await;
+    assert_eq!(
+        (
+            &untracked_numbers["touchless_share"],
+            &untracked_numbers["deploy_wait_ms"],
+            &untracked_numbers["failed_deploys"],
+            &untracked_numbers["settled_deploys"],
+        ),
+        (&json!(1.0), &Value::Null, &json!(0), &json!(0))
+    );
+
     // No Instance: judged at once. An operator verb in the very millisecond the task became ready touches it.
     let plain = project(&s, "plain").await;
     let untouched = merged(plain).await;

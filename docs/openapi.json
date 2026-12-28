@@ -41853,9 +41853,10 @@
               "verified",
               "failed",
               "rolled_back",
+              "untracked",
               null
             ],
-            "description": "What became of `merge_commit_sha` in the live release: `verified` (with `deployed_at`), `failed` (a release that brought it failed; `deployed_at` stays null) or `rolled_back` (a rollback took it out of service; `deployed_at` is cleared). A later verified release containing it verifies it again. Null until a release settles, and always for a task without `merge_commit_sha`."
+            "description": "What became of `merge_commit_sha` in the live release: `verified` (with `deployed_at`), `failed` (a release that brought it failed; `deployed_at` stays null), `rolled_back` (a rollback took it out of service; `deployed_at` is cleared) or `untracked` (the merge changed only runtimes the Hub does not deploy; `deployed_at`, `deploy_commit` and `deploy_release_id` stay null). A later verified release containing a failed or rolled-back commit verifies it again. Null until a release settles, and always for a task without `merge_commit_sha`."
           },
           "evidence": {
             "$ref": "#/components/schemas/TaskEvidence",
@@ -46713,9 +46714,10 @@
               "verified",
               "failed",
               "rolled_back",
+              "untracked",
               null
             ],
-            "description": "What became of `merge_commit_sha` in the live release: `verified` (with `deployed_at`), `failed` (a release that brought it failed; `deployed_at` stays null) or `rolled_back` (a rollback took it out of service; `deployed_at` is cleared). A later verified release containing it verifies it again. Null until a release settles, and always for a task without `merge_commit_sha`."
+            "description": "What became of `merge_commit_sha` in the live release: `verified` (with `deployed_at`), `failed` (a release that brought it failed; `deployed_at` stays null), `rolled_back` (a rollback took it out of service; `deployed_at` is cleared) or `untracked` (the merge changed only runtimes the Hub does not deploy; `deployed_at`, `deploy_commit` and `deploy_release_id` stay null). A later verified release containing a failed or rolled-back commit verifies it again. Null until a release settles, and always for a task without `merge_commit_sha`."
           },
           "needs_attention": {
             "type": "boolean"

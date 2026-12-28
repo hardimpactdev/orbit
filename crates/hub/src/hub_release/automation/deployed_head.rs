@@ -7,8 +7,9 @@
 //!
 //! So the serving release is reported as verified again: whenever the fleet's rollout moved on, and at the newest main
 //! commit it covers ([`deployed_through`](crate::github::release::Settings::deployed_through)). The Tasks extension
-//! decides per merge, and never credits one that changed a runtime the Hub does not deploy, such as the Conn Server or an
-//! Apple app, alone or beside a Hub or Agent. It does the same for the release itself ([`awaited_rollouts`](super::awaited_rollouts)).
+//! decides per merge: a merge that needs Hub, Agent or `orbit-dns` (with or without another runtime) verifies once
+//! those Hub-managed runtimes roll out, while a merge that changed only a runtime the Hub does not deploy is recorded
+//! `untracked` ([`awaited_rollouts`](super::awaited_rollouts)).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -230,6 +231,8 @@ mod tests {
     /// The fleet runs `rolled out` commits that hold the merge, or not. The Hub itself is not asked about.
     #[laravel::test(app = crate::app::testing)]
     async fn a_merge_waits_for_the_fleet_unless_it_is_known_not_to_need_it(_app: Application) {
+        use super::super::AwaitedRollouts;
+
         let agent = Needs {
             agent: true,
             ..Needs::default()
@@ -243,34 +246,95 @@ mod tests {
             dns: true,
             ..Needs::default()
         };
+        let pure_other = Needs {
+            other: true,
+            ..Needs::default()
+        };
         // Which of the rolled-out commits contain the merge.
-        let deployed = async |needs, holding: &[&str]| {
-            super::super::awaited_rollouts(needs)
-                .await
-                .unwrap()
-                .is_some_and(|awaited| awaited.iter().all(|sha| holding.contains(&sha.as_str())))
+        let deployed = async |needs, holding: &[&str]| match super::super::awaited_rollouts(needs)
+            .await
+            .unwrap()
+        {
+            AwaitedRollouts::Commits(awaited) => {
+                awaited.iter().all(|sha| holding.contains(&sha.as_str()))
+            }
+            AwaitedRollouts::Waiting | AwaitedRollouts::Untracked => false,
         };
         // A new Hub serves; the fleet never converged, or last did for commits from before the merge.
         for ran in [(None, None), (Some(HUB), Some(AGENT))] {
             fleet_ran(ran.0, ran.1).await;
             assert!(deployed(Some(hub_only), &[]).await);
             assert!(deployed(Some(Needs::default()), &[]).await);
-            for waits in [Some(agent), Some(both), Some(dns), None] {
+            // Mixed Hub + other verifies on the Hub alone, without waiting on the fleet.
+            assert!(
+                deployed(
+                    Some(Needs {
+                        other: true,
+                        ..hub_only
+                    }),
+                    &[]
+                )
+                .await
+            );
+            for waits in [
+                Some(agent),
+                Some(both),
+                Some(dns),
+                Some(Needs {
+                    other: true,
+                    ..agent
+                }),
+                Some(Needs {
+                    other: true,
+                    ..both
+                }),
+                Some(Needs { other: true, ..dns }),
+                None,
+            ] {
                 assert!(!deployed(waits, &[]).await, "{waits:?} on {ran:?}");
             }
+            // A pure non-Hub merge is always Untracked, and an unknown plan always Waits.
+            assert_eq!(
+                super::super::awaited_rollouts(Some(pure_other))
+                    .await
+                    .unwrap(),
+                AwaitedRollouts::Untracked,
+                "pure other on {ran:?}"
+            );
+            assert_eq!(
+                super::super::awaited_rollouts(None).await.unwrap(),
+                AwaitedRollouts::Waiting,
+                "unknown on {ran:?}"
+            );
         }
         assert!(deployed(Some(agent), &[AGENT]).await);
         assert!(deployed(Some(both), &[AGENT]).await);
         assert!(deployed(Some(dns), &[HUB]).await);
         assert!(!deployed(Some(dns), &[AGENT]).await);
-        // No Hub or fleet rollout shows that another runtime shipped, and an unknown need may be one.
-        for needs in [Needs::default(), hub_only, agent, both] {
-            let mixed = Needs {
-                other: true,
-                ..needs
-            };
-            assert!(!deployed(Some(mixed), &[AGENT, HUB]).await, "{mixed:?}");
-        }
+        // Mixed Hub-managed + other merges verify once their required Hub-managed fleet rollouts contain them.
+        assert!(
+            deployed(
+                Some(Needs {
+                    other: true,
+                    ..agent
+                }),
+                &[AGENT]
+            )
+            .await
+        );
+        assert!(
+            deployed(
+                Some(Needs {
+                    other: true,
+                    ..both
+                }),
+                &[AGENT]
+            )
+            .await
+        );
+        assert!(deployed(Some(Needs { other: true, ..dns }), &[HUB]).await);
+        assert!(!deployed(Some(Needs { other: true, ..dns }), &[AGENT]).await);
+        assert!(!deployed(Some(pure_other), &[AGENT, HUB]).await);
         assert!(!deployed(None, &[AGENT, HUB]).await);
     }
 

@@ -111,7 +111,7 @@ pub mod task_publication;
 pub mod task_pull_requests;
 use serde_json::{Map, Value, json};
 
-pub use deployment::{DeploymentOutcome, DeploymentSettled, DeploymentSource};
+pub use deployment::{DeploymentOutcome, DeploymentSettled, DeploymentSource, HubReleaseRollout};
 pub use host::{
     AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
     CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,

@@ -958,13 +958,15 @@ pub trait Host: Transactions {
     /// release is the Hub itself, so a `hub.release`, not their default Instance, deploys their commits.
     fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
     /// Whether the fleet runs everything besides the Hub that merged commit `commit` of Project `project`, on the Hub's
-    /// release repository, needs: its Agent build, and what a node converge brings. Always `false` for a commit that
-    /// changed a runtime the Hub does not deploy, and for one whose needs cannot be read.
+    /// release repository, needs: its Agent build, and what a node converge brings. Returns
+    /// [`crate::HubReleaseRollout::Untracked`] when the commit changed only runtimes the Hub does not deploy, and
+    /// [`crate::HubReleaseRollout::Waiting`] when a Hub-managed rollout is still pending or the commit's needs cannot
+    /// be read.
     fn hub_release_rolled_out<'a>(
         &'a self,
         project: i64,
         commit: &'a str,
-    ) -> BoxFuture<'a, HostResult<bool>>;
+    ) -> BoxFuture<'a, HostResult<crate::HubReleaseRollout>>;
     /// The settled live releases a reader replays after a restart, per source (the Hub, and each Project's live
     /// Instance; see [`crate::DeploymentSource`]) in the order they settled: its latest verified deploy, every rollback
     /// after it, and the latest failed deploy after it.

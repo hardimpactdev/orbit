@@ -957,3 +957,185 @@ async fn a_hub_release_verifies_agent_merges_only_once_the_fleet_runs_them(_app:
     assert_eq!(state.outcome.as_deref(), Some("verified"));
     assert_eq!(state.release_id.as_deref(), Some("hub_release:7"));
 }
+
+/// A pure non-Hub merge (such as Conn or an Apple app only) records terminal `deploy_outcome = untracked` with null
+/// `deployed_at`, `deploy_commit` and `deploy_release_id` once a verified Hub release covers it, while a mixed merge
+/// verifies normally. Subsequent releases skip the untracked task without re-reading GitHub.
+#[laravel::test(app = app)]
+async fn a_pure_non_hub_merge_records_untracked_and_stays_excluded_from_later_releases(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.release_projects.lock().unwrap() = vec![1];
+    let pure_other = merged_task(Some(MERGE)).await;
+    let mixed_hub = merged_task(Some(OLDER)).await;
+    knows(
+        &fake,
+        &[
+            (MERGE, RELEASE, true),
+            (OLDER, RELEASE, true),
+            (MERGE, LATER, true),
+            (MERGE, BASELINE, false),
+        ],
+    );
+    fake.untracked.lock().unwrap().insert(MERGE.to_owned());
+
+    let verified = event(
+        DeploymentSource::HubRelease,
+        "hub_release:7",
+        DeploymentOutcome::Verified,
+        Some(RELEASE),
+        Some(BASELINE),
+    );
+    settle(&host, &verified).await;
+
+    let other_state = deploy_state(pure_other).await;
+    assert_eq!(other_state.outcome.as_deref(), Some("untracked"));
+    assert_eq!(other_state.deployed_at, None);
+    assert_eq!(other_state.commit, None);
+    assert_eq!(other_state.release_id, None);
+
+    let hub_state = deploy_state(mixed_hub).await;
+    assert_eq!(hub_state.outcome.as_deref(), Some("verified"));
+    assert!(hub_state.deployed_at.is_some());
+    assert_eq!(hub_state.commit.as_deref(), Some(RELEASE));
+    assert_eq!(hub_state.release_id.as_deref(), Some("hub_release:7"));
+
+    // Later verified releases and rollbacks exclude the untracked task in SQL and never overwrite it.
+    let ancestry_before = fake.ancestry_reads.load(Ordering::SeqCst);
+    let rollout_before = fake.rollout_reads.load(Ordering::SeqCst);
+    settle(
+        &host,
+        &event(
+            DeploymentSource::HubRelease,
+            "hub_release:8",
+            DeploymentOutcome::Verified,
+            Some(LATER),
+            Some(RELEASE),
+        ),
+    )
+    .await;
+    assert_eq!(
+        fake.ancestry_reads.load(Ordering::SeqCst),
+        ancestry_before,
+        "untracked task must not trigger ancestry compares on later verified releases"
+    );
+    assert_eq!(
+        fake.rollout_reads.load(Ordering::SeqCst),
+        rollout_before,
+        "untracked task must not trigger rollout reads on later verified releases"
+    );
+
+    // Even a rollback over RELEASE leaves the untracked task untouched.
+    settle(
+        &host,
+        &event(
+            DeploymentSource::HubRelease,
+            "hub_release:9",
+            DeploymentOutcome::RolledBack,
+            Some(BASELINE),
+            Some(RELEASE),
+        ),
+    )
+    .await;
+    let after_rollback = deploy_state(pure_other).await;
+    assert_eq!(after_rollback.outcome.as_deref(), Some("untracked"));
+    assert_eq!(after_rollback.deployed_at, None);
+    assert_eq!(after_rollback.commit, None);
+    assert_eq!(after_rollback.release_id, None);
+}
+
+/// Hub release failures and rollbacks skip pure non-Hub (`Untracked`) commits, while still blaming `Waiting` Hub
+/// commits and without calling `hub_release_rolled_out` for commits outside the affected range.
+#[laravel::test(app = app)]
+async fn a_hub_failure_or_rollback_skips_untracked_merges_but_still_blames_waiting_ones(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.release_projects.lock().unwrap() = vec![1];
+    let waiting_hub = merged_task(Some(MERGE)).await;
+    let pure_other = merged_task(Some(OLDER)).await;
+    let already_serving = merged_task(Some(BASELINE)).await;
+    knows(
+        &fake,
+        &[
+            (MERGE, RELEASE, true),
+            (MERGE, BASELINE, false),
+            (OLDER, RELEASE, true),
+            (OLDER, BASELINE, false),
+            (BASELINE, RELEASE, true),
+            (OLDER, LATER, true),
+        ],
+    );
+    fake.not_rolled_out.lock().unwrap().insert(MERGE.to_owned());
+    fake.untracked
+        .lock()
+        .unwrap()
+        .extend([OLDER.to_owned(), BASELINE.to_owned()]);
+
+    settle(
+        &host,
+        &event(
+            DeploymentSource::HubRelease,
+            "hub_release:20",
+            DeploymentOutcome::Failed,
+            Some(RELEASE),
+            Some(BASELINE),
+        ),
+    )
+    .await;
+
+    let failed_state = deploy_state(waiting_hub).await;
+    assert_eq!(failed_state.outcome.as_deref(), Some("failed"));
+    assert_eq!(failed_state.commit.as_deref(), Some(RELEASE));
+    assert_eq!(failed_state.release_id.as_deref(), Some("hub_release:20"));
+    assert_eq!(failed_state.deployed_at, None);
+
+    assert_eq!(deploy_state(pure_other).await.outcome, None);
+    assert_eq!(deploy_state(already_serving).await.outcome, None);
+    // `already_serving` is in BASELINE, so `not_in` rejects it before `hub_release_rolled_out` is called.
+    assert_eq!(
+        fake.rollout_reads.load(Ordering::SeqCst),
+        2,
+        "only commits in (BASELINE..RELEASE] should query hub_release_rolled_out"
+    );
+
+    // A Hub rollback over RELEASE also blames the Waiting Hub commit and skips the pure non-Hub commit.
+    settle(
+        &host,
+        &event(
+            DeploymentSource::HubRelease,
+            "hub_release:21",
+            DeploymentOutcome::RolledBack,
+            Some(BASELINE),
+            Some(RELEASE),
+        ),
+    )
+    .await;
+    let rolled_back = deploy_state(waiting_hub).await;
+    assert_eq!(rolled_back.outcome.as_deref(), Some("rolled_back"));
+    assert_eq!(rolled_back.commit.as_deref(), Some(RELEASE));
+    assert_eq!(rolled_back.release_id.as_deref(), Some("hub_release:21"));
+    assert_eq!(rolled_back.deployed_at, None);
+    assert_eq!(deploy_state(pure_other).await.outcome, None);
+
+    // A later verified Hub release covering `pure_other` marks it `untracked` with null release metadata.
+    settle(
+        &host,
+        &event(
+            DeploymentSource::HubRelease,
+            "hub_release:22",
+            DeploymentOutcome::Verified,
+            Some(LATER),
+            Some(BASELINE),
+        ),
+    )
+    .await;
+    let settled_other = deploy_state(pure_other).await;
+    assert_eq!(settled_other.outcome.as_deref(), Some("untracked"));
+    assert_eq!(settled_other.deployed_at, None);
+    assert_eq!(settled_other.commit, None);
+    assert_eq!(settled_other.release_id, None);
+}

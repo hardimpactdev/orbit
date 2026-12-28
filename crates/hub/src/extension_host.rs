@@ -418,7 +418,7 @@ impl Resources for HubResources {
         &'a self,
         project: i64,
         commit: &'a str,
-    ) -> BoxFuture<'a, HostResult<bool>> {
+    ) -> BoxFuture<'a, HostResult<orbit_extension::HubReleaseRollout>> {
         Box::pin(async move {
             outside_transaction()?;
             let release = crate::hub_release::service().await.map_err(db_error)?;
@@ -432,18 +432,24 @@ impl Resources for HubResources {
                 tracing::debug!(%error, commit, "could not read what a merge needs deployed");
                 None
             });
-            let awaited = crate::hub_release::automation::awaited_rollouts(needs)
+            let awaited = match crate::hub_release::automation::awaited_rollouts(needs)
                 .await
-                .map_err(db_error)?;
-            let Some(awaited) = awaited else {
-                return Ok(false);
+                .map_err(db_error)?
+            {
+                crate::hub_release::automation::AwaitedRollouts::Commits(awaited) => awaited,
+                crate::hub_release::automation::AwaitedRollouts::Waiting => {
+                    return Ok(orbit_extension::HubReleaseRollout::Waiting);
+                }
+                crate::hub_release::automation::AwaitedRollouts::Untracked => {
+                    return Ok(orbit_extension::HubReleaseRollout::Untracked);
+                }
             };
             for rollout in &awaited {
                 if self.commit_is_ancestor(project, commit, rollout).await? != Some(true) {
-                    return Ok(false);
+                    return Ok(orbit_extension::HubReleaseRollout::Waiting);
                 }
             }
-            Ok(true)
+            Ok(orbit_extension::HubReleaseRollout::RolledOut)
         })
     }
 

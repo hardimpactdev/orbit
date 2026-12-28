@@ -748,6 +748,7 @@ async fn rows(
                        CASE WHEN t.merged_at IS NULL THEN NULL
                             WHEN t.deployed_at IS NOT NULL THEN 'verified'
                             WHEN t.deploy_outcome IN ('failed', 'rolled_back') THEN 'failed'
+                            WHEN t.deploy_outcome = 'untracked' THEN 'untracked'
                             WHEN t.project_id IN (SELECT value FROM json_each(?4))
                                  OR EXISTS (SELECT 1 FROM instances i
                                             WHERE i.project_id = t.project_id AND i.auto_deploy = 1
