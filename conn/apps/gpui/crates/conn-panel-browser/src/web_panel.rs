@@ -1792,10 +1792,14 @@ impl WebPanelHost {
     fn surface_event(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
         match event {
             SurfaceEvent::UserInput { typed } => {
-                if *typed {
-                    self.page_use.type_text();
+                let first = if *typed {
+                    self.page_use.type_text()
                 } else {
-                    self.page_use.touch();
+                    self.page_use.touch()
+                };
+                if first {
+                    // The tab becomes this Mac's.
+                    cx.emit(WebPanelEvent::AddressChanged);
                 }
                 self.notify_nodes_input(cx);
             }
@@ -3021,6 +3025,18 @@ impl WebPanelHost {
                 self.live_tools = None;
             }
         }
+    }
+
+    /// An agent clicked, typed or navigated in the page through its desktop tab, which the page
+    /// itself does not tell apart from its own scripts.
+    pub fn used_by_agent(&mut self) {
+        self.page_use.touch();
+    }
+
+    /// Whether the user or an agent here used the page.
+    #[must_use]
+    pub fn is_used(&self) -> bool {
+        self.page_use.is_used()
     }
 
     /// Whether closing this panel could lose typed text or stop a call it is running.

@@ -9,18 +9,23 @@
 //! - A change made elsewhere never shows another thread, opens the shown panel or takes the
 //!   keyboard. It starts no shell and closes no page that holds typed text.
 //! - A page that only followed another Mac says nothing about where it ended up until someone uses
-//!   it here, so redirects and late callbacks never travel back.
-//! - Tabs belong to one profile. Binding another one puts its tabs in place and keeps these.
+//!   it here, so redirects and late callbacks never travel back. A page used on both Macs tells
+//!   only what changed in it here.
+//! - Tabs and their pages belong to one profile. Binding another one puts its own in place and keeps
+//!   these.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use conn_desktop::orbit::{
     OrbitProfileClient, OrbitProfileSettings, ProfileError, ProfileResult, ThreadTabsMerge,
     ThreadTabsSync,
 };
-use conn_state::thread_tabs::{Destination, ThreadTabs};
-use conn_state::{PanelOwner, PanelSurface, RightPanelTab, RightPanelTabs, ThreadPanels};
+use conn_panel_browser::page_use::PageNote;
+use conn_state::thread_tabs::{Destination, TabId, ThreadTabs};
+use conn_state::{
+    BrowserTabId, PanelOwner, PanelSurface, RightPanelTab, RightPanelTabs, ThreadPanels,
+};
 use gpui_kit::{Context, Task};
 
 use super::ConnMacApp;
@@ -49,6 +54,13 @@ pub(super) struct TabSync {
     pub(super) sync: ThreadTabsSync,
     /// The other profiles' tabs.
     pub(super) others: BTreeMap<i64, ProfileTabs>,
+    /// The first profile this Mac bound. Its add-on pages keep the keys they had before.
+    pub(super) first_profile: Option<i64>,
+    /// What each browser page showed when it was last looked at. Only what changed since is a
+    /// change made here: another Mac's title stands over a page that still shows its own.
+    noted: HashMap<BrowserTabId, PageNote>,
+    /// Browser tabs whose title another Mac changed last.
+    retitled: HashSet<(PanelOwner, TabId)>,
     /// The profile's settings as last read or written. Nothing is shared before they were read.
     latest: Option<OrbitProfileSettings>,
     /// A read that waits for the push that runs, or for an update handover to end.
@@ -67,13 +79,20 @@ impl TabSync {
     pub(super) fn restore(
         &mut self,
         profile: Option<i64>,
+        first_profile: Option<i64>,
         sync: ThreadTabsSync,
         others: BTreeMap<i64, ProfileTabs>,
     ) {
+        self.first_profile = first_profile.or(profile);
         self.profile = profile;
         self.sync = sync;
         self.others = others;
         self.latest = None;
+    }
+
+    /// What tells the bound profile's add-on pages from the other profiles'.
+    pub(super) fn page_scope(&self) -> Option<i64> {
+        self.profile.filter(|_| self.profile != self.first_profile)
     }
 
     /// Keeps `read` until it can be applied, unless a newer one of that profile waits already.
@@ -85,6 +104,36 @@ impl TabSync {
         if !older {
             self.waiting = Some(read);
         }
+    }
+}
+
+impl TabSync {
+    /// What browser tab `id` of thread `owner` has to say, its page showing `note`: where the page
+    /// went and its title, when someone moved it here since it was last looked at.
+    fn note(
+        &mut self,
+        owner: &PanelOwner,
+        id: &TabId,
+        browser: BrowserTabId,
+        note: Option<PageNote>,
+    ) -> Option<(Option<Destination>, Option<String>)> {
+        let Some(note) = note else {
+            self.noted.remove(&browser);
+            return None;
+        };
+        let last = self.noted.insert(browser, note.clone());
+        let same = last.as_ref().is_some_and(|last| {
+            (&last.url, &last.title, last.asked) == (&note.url, &note.title, note.asked)
+        });
+        if same {
+            return None;
+        }
+        // The page's own title is news again, unless this is just the first look at it.
+        if note.used || last.is_some_and(|last| last.title != note.title) {
+            self.retitled.remove(&(owner.clone(), id.clone()));
+        }
+        note.used
+            .then(|| (Destination::url(&note.url), Some(note.title)))
     }
 }
 
@@ -123,47 +172,87 @@ impl ConnMacApp {
         sync.restored(&self.local_tabs())
     }
 
-    /// Records where the pages this Mac moved are now, in every thread.
+    /// Records where the pages this Mac moved are now, in every thread. A page someone used here for
+    /// the first time is also this Mac's to host for agents from now on.
     pub(super) fn note_pages(&mut self, cx: &mut Context<'_, Self>) {
         let panel = self.right_panel.read(cx);
-        for (owner, surface, id) in self.thread_panels.all_tabs(&self.right_panel_tabs) {
-            let (destination, title) = match &surface {
+        let mut newly_used = false;
+        let tabs = self.thread_panels.all_tabs(&self.right_panel_tabs);
+        for (owner, surface, id) in tabs {
+            let place = match &surface {
                 PanelSurface::Browser(browser) => {
-                    let Some((url, title)) = panel.own_page(*browser, cx) else {
-                        continue;
-                    };
-                    (Destination::url(&url), Some(title))
+                    let note = panel.page_note(*browser, cx);
+                    self.tab_sync.note(&owner, &id, *browser, note)
                 }
-                PanelSurface::Kind(RightPanelTab::Addon(addon)) => {
-                    let Some(route) = panel.own_route(&owner, addon, cx) else {
-                        continue;
-                    };
-                    (Destination::route(&route), None)
-                }
-                PanelSurface::Kind(RightPanelTab::Terminal) => {
-                    (Destination::terminal(DEFAULT_TERMINAL_ID), None)
-                }
-                _ => continue,
+                PanelSurface::Kind(RightPanelTab::Addon(addon)) => panel
+                    .own_route(&owner, addon, cx)
+                    .map(|route| (Destination::route(&route), None)),
+                _ => None,
             };
+            let used = panel.page_is_used(&owner, &surface, cx);
             let tabs = self
                 .thread_panels
                 .tabs_mut(&owner, &mut self.right_panel_tabs);
             let Some(tabs) = tabs else {
                 continue;
             };
-            if surface.kind() == RightPanelTab::Terminal {
-                // The terminal another Mac opened keeps the name it came with.
-                if tabs.arrived(&id) {
-                    continue;
-                }
-            } else {
+            if used && tabs.arrived(&id) {
                 tabs.mark_used(&id);
+                newly_used = true;
             }
-            tabs.navigate(&id, destination);
-            if let Some(title) = title {
-                tabs.rename(&id, &title);
+            if surface == PanelSurface::Kind(RightPanelTab::Terminal)
+                && !tabs.arrived(&id)
+                && tabs.destination(&id).is_none()
+            {
+                tabs.navigate(&id, Destination::terminal(DEFAULT_TERMINAL_ID));
+            }
+            if let Some((destination, title)) = place {
+                tabs.navigate(&id, destination);
+                if let Some(title) = title {
+                    tabs.rename(&id, &title);
+                }
             }
         }
+        if newly_used {
+            self.sync_preview_host(cx);
+        }
+    }
+
+    /// The Pull requests tab of thread `owner` went to `shown` here, or to its inbox. An agent that
+    /// opens a pull request in a thread without that tab opens it, as in the thread that shows.
+    pub(super) fn note_pull_request(
+        &mut self,
+        owner: &PanelOwner,
+        shown: Option<Destination>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
+        let is_shown = self.thread_panels.owner() == Some(owner);
+        let tabs = self.thread_panels.tabs(owner, &self.right_panel_tabs);
+        if !is_shown && shown.is_some() && tabs.is_none_or(|tabs| tabs.id_of(&surface).is_none()) {
+            self.thread_panels.prepare(
+                owner,
+                RightPanelTab::PullRequests,
+                &mut self.right_panel_tabs,
+            );
+        }
+        self.right_panel
+            .update(cx, |panel, _| panel.forget_waiting(owner, &surface));
+        let tabs = self
+            .thread_panels
+            .tabs_mut(owner, &mut self.right_panel_tabs);
+        if let Some(tabs) = tabs
+            && let Some(id) = tabs.id_of(&surface).cloned()
+        {
+            tabs.navigate(&id, shown);
+            self.save_thread_panels(cx);
+        }
+    }
+
+    /// Whether another Mac named browser tab `id` of thread `owner` last.
+    pub(super) fn retitled(&self, owner: &PanelOwner, id: &TabId) -> bool {
+        let tab = (owner.clone(), id.clone());
+        self.tab_sync.retitled.contains(&tab)
     }
 
     /// Records where the shown thread's `surface` went, for a surface that has no page to ask.
@@ -183,34 +272,30 @@ impl ConnMacApp {
         }
     }
 
-    /// The browser the user sees is theirs now, wherever its tab was opened. A terminal waits for
-    /// more than a look: opening it starts a shell.
-    pub(super) fn use_shown_tab(&mut self) {
-        let tabs = &mut self.right_panel_tabs;
-        if self.layout.right_panel_open
-            && tabs.active().map(PanelSurface::kind) != Some(RightPanelTab::Terminal)
-            && let Some(id) = tabs.active_id().cloned()
-        {
-            tabs.mark_used(&id);
-        }
-    }
-
-    /// Whether another Mac opened `surface` of thread `owner` and nobody used it here yet. Agents
-    /// drive the page on the Mac that has it.
-    pub(super) fn tab_only_arrived(&self, owner: &PanelOwner, surface: &PanelSurface) -> bool {
+    /// Whether agents drive the page of `surface` in thread `owner` here: not one that nobody used
+    /// here yet, which another Mac has, nor one that is closed everywhere else.
+    pub(super) fn hosts_tab(&self, owner: &PanelOwner, surface: &PanelSurface) -> bool {
         self.thread_panels
             .tabs(owner, &self.right_panel_tabs)
-            .is_some_and(|tabs| tabs.id_of(surface).is_some_and(|id| tabs.arrived(id)))
+            .is_some_and(|tabs| {
+                tabs.id_of(surface)
+                    .is_some_and(|id| !tabs.arrived(id) && !tabs.kept(id))
+            })
     }
 
     /// What showing the shown thread's terminal may do.
     pub(super) fn terminal_start(&self) -> TerminalStart {
         let tabs = &self.right_panel_tabs;
         let terminal = PanelSurface::Kind(RightPanelTab::Terminal);
-        let Some(id) = tabs.id_of(&terminal).filter(|id| tabs.arrived(id)) else {
+        let Some(id) = tabs.id_of(&terminal) else {
             return TerminalStart::Start;
         };
+        if tabs.terminal_asked() && !tabs.arrived(id) {
+            return TerminalStart::Start;
+        }
         match tabs.destination(id) {
+            // One of ours that was not shared yet: it is the only terminal this app opens.
+            None if !tabs.arrived(id) => TerminalStart::Join,
             Some(Destination::Terminal { terminal_id })
                 if terminal_id.as_str() == DEFAULT_TERMINAL_ID =>
             {
@@ -281,6 +366,10 @@ impl ConnMacApp {
             return;
         }
         self.tab_sync.pushing = true;
+        // Saved while the push runs: its answer may be lost, and this app may not see it.
+        self.tab_sync.sync = sync.sending(&local, &latest);
+        self.save_adopted_panels(cx);
+        let sync = self.tab_sync.sync.clone();
         let scripted = client.is_some();
         let push = async move {
             let client = match client {
@@ -315,7 +404,7 @@ impl ConnMacApp {
         self.tab_sync.pushing = false;
         let mut retry = false;
         match outcome {
-            // A lost answer is as good as a push that never ran: the next one sends the same.
+            // Those tabs went aside with what was being sent; their next merge finds out.
             _ if self.tab_sync.profile != Some(profile) => {}
             Ok((settings, merge, sent)) => {
                 self.tab_sync.latest = Some(settings);
@@ -437,15 +526,20 @@ impl ConnMacApp {
                 })
         };
         let tabs = self.thread_panels.tabs(&owner, &self.right_panel_tabs);
-        let left: Vec<(PanelSurface, Destination)> = tabs
+        let left: Vec<(PanelSurface, Option<Destination>)> = tabs
             .into_iter()
             .flat_map(|tabs| {
                 let moved = adopted.navigated.iter();
                 moved.filter_map(|id| {
-                    Some((tabs.surface(id)?.clone(), tabs.destination(id)?.clone()))
+                    Some((tabs.surface(id)?.clone(), tabs.destination(id).cloned()))
                 })
             })
             .collect();
+        let retitled = adopted
+            .retitled
+            .iter()
+            .map(|id| (owner.clone(), id.clone()));
+        self.tab_sync.retitled.extend(retitled);
         let shown_tabs = shown.then(|| self.right_panel_tabs.clone());
         panel.update(cx, |panel, cx| {
             if let Some(tabs) = shown_tabs {
@@ -455,7 +549,7 @@ impl ConnMacApp {
                 panel.close_followed(&owner, surface, cx);
             }
             for (surface, destination) in &left {
-                panel.follow(&owner, surface, destination, cx);
+                panel.follow(&owner, surface, destination.as_ref(), cx);
             }
         });
         if shown && !adopted.closed.is_empty() && self.right_panel_tabs.tabs().is_empty() {
@@ -479,21 +573,23 @@ impl ConnMacApp {
             })
             .collect();
         self.right_panel.update(cx, |panel, cx| {
-            panel.forget_all_waiting();
             for (owner, surface, destination) in &left {
-                panel.follow(owner, surface, destination, cx);
+                panel.follow(owner, surface, Some(destination), cx);
             }
         });
     }
 
-    /// Puts profile `profile`'s tabs in place. The first profile takes the tabs this Mac has.
-    fn show_profile(&mut self, profile: i64, cx: &mut Context<'_, Self>) {
-        let Some(old) = self.tab_sync.profile.replace(profile) else {
-            return;
-        };
-        if old == profile {
-            return;
+    /// Puts profile `profile`'s tabs and their pages in place. The first profile takes the tabs this
+    /// Mac has. Whether another profile's were in place.
+    pub(super) fn show_profile(&mut self, profile: i64, cx: &mut Context<'_, Self>) -> bool {
+        if !may_sync() || self.tab_sync.profile == Some(profile) {
+            return false;
         }
+        self.note_pages(cx);
+        let Some(old) = self.tab_sync.profile.replace(profile) else {
+            self.tab_sync.first_profile = Some(profile);
+            return false;
+        };
         let mut shown = self.shown_thread_panel();
         self.thread_panels.switch(None, &mut shown);
         let mut next = self.tab_sync.others.remove(&profile).unwrap_or_default();
@@ -507,11 +603,19 @@ impl ConnMacApp {
         self.tab_sync.scheduled = None;
         self.right_panel_tabs = RightPanelTabs::default();
         self.layout.right_panel_open = false;
-        self.follow_restored_tabs(cx);
+        let scope = self.tab_sync.page_scope();
+        let known = self
+            .right_panel
+            .update(cx, |panel, cx| panel.show_profile(old, profile, scope, cx));
+        if !known {
+            // This profile's tabs come from the saved file, or are none.
+            self.follow_restored_tabs(cx);
+        }
         self.sync_chat(cx);
         self.sync_browser_visibility(cx);
         self.save_adopted_panels(cx);
         cx.notify();
+        true
     }
 
     /// Shares through `client` instead of the live Hub.
@@ -527,6 +631,13 @@ impl ConnMacApp {
             shared.environment_id.as_str() == owner.environment
                 && shared.thread_id.as_str() == owner.thread
         })
+    }
+
+    /// The titles the strip draws for the shown thread's browser tabs.
+    #[cfg(test)]
+    pub(crate) fn strip_titles_for_test(&self, cx: &gpui_kit::App) -> Vec<String> {
+        let titles = self.browser_tab_titles(cx).into_iter();
+        titles.map(|(_, title)| title).collect()
     }
 
     /// The tabs of thread `owner`, shown or parked.

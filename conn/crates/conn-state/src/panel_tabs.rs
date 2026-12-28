@@ -38,6 +38,9 @@ pub struct RightPanelTabs {
     /// Tabs another device closed that stay here for their unsaved work ([`Self::adopt`]). They
     /// are closed everywhere else, so they are neither shared nor saved.
     kept: Vec<TabId>,
+    /// The user or an agent here asked for the terminal since the app started, and no other device
+    /// chose it since ([`Self::terminal_asked`]).
+    terminal_asked: bool,
 }
 
 /// The part of a tab other devices may see.
@@ -95,8 +98,11 @@ pub struct ClosedTab {
 /// What [`RightPanelTabs::adopt`] changed that the caller must act on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdoptedTabs {
-    /// Tabs that now point somewhere else ([`RightPanelTabs::destination`]), new ones included.
+    /// Tabs that now point somewhere else ([`RightPanelTabs::destination`]), new ones included. The
+    /// Pull requests tab without a destination is at its inbox.
     pub navigated: Vec<TabId>,
+    /// Tabs whose title another device changed, new ones included.
+    pub retitled: Vec<TabId>,
     /// Tabs another device closed. The caller closes their browsers.
     pub closed: Vec<PanelSurface>,
 }
@@ -162,6 +168,43 @@ impl RightPanelTabs {
         self.arrived.retain(|arrived| arrived != id);
     }
 
+    /// Whether tab `id` is closed everywhere else and stays here only for its unsaved work.
+    #[must_use]
+    pub fn kept(&self, id: &TabId) -> bool {
+        self.kept.contains(id)
+    }
+
+    /// Tab `id` closed everywhere, except here where closing it would lose work. The next
+    /// [`Self::share`] says so.
+    pub fn keep(&mut self, id: &TabId) {
+        if self.index_of_id(id).is_some() && !self.kept(id) {
+            self.kept.push(id.clone());
+            self.mark_used(id);
+            self.emptied = self.tabs.len() == self.kept.len();
+        }
+    }
+
+    /// Whether showing the terminal may start its shell: someone here asked for it. A terminal that
+    /// came from another device, from a restart or from another device's selection is only joined.
+    #[must_use]
+    pub fn terminal_asked(&self) -> bool {
+        self.terminal_asked
+    }
+
+    /// These tabs come back after a restart, which asks for nothing.
+    pub fn forget_terminal_request(&mut self) {
+        self.terminal_asked = false;
+    }
+
+    /// The user asked for this thread's shell here, whoever opened its tab.
+    pub fn ask_for_terminal(&mut self) {
+        let terminal = PanelSurface::Kind(RightPanelTab::Terminal);
+        if let Some(id) = self.id_of(&terminal).cloned() {
+            self.mark_used(&id);
+        }
+        self.terminal_asked = true;
+    }
+
     fn index_of_id(&self, id: &TabId) -> Option<usize> {
         self.views.iter().position(|view| view.id == *id)
     }
@@ -201,6 +244,20 @@ impl RightPanelTabs {
             .index_of(&surface)
             .unwrap_or_else(|| self.append(surface));
         self.show(index);
+        self.use_shown();
+    }
+
+    /// The tab that shows was chosen here. A terminal another device opened takes more than a look:
+    /// [`Self::open`] and [`Self::ask_for_terminal`] start a shell.
+    fn use_shown(&mut self) {
+        let Some(id) = self.active.clone() else {
+            return;
+        };
+        if self.surface(&id) == Some(&PanelSurface::Kind(RightPanelTab::Terminal)) {
+            self.terminal_asked = !self.arrived(&id);
+        } else {
+            self.mark_used(&id);
+        }
     }
 
     /// Shows tab `id`. `false` when it is not open.
@@ -208,6 +265,7 @@ impl RightPanelTabs {
         let index = self.index_of_id(id);
         if let Some(index) = index {
             self.show(index);
+            self.use_shown();
         }
         index.is_some()
     }
@@ -312,8 +370,8 @@ impl RightPanelTabs {
             PanelSurface::Kind(tab)
         };
         self.activate(surface.clone());
-        if let Some(id) = self.active.clone() {
-            self.mark_used(&id);
+        if surface == PanelSurface::Kind(RightPanelTab::Terminal) {
+            self.ask_for_terminal();
         }
         surface
     }
@@ -332,8 +390,10 @@ impl RightPanelTabs {
     fn close_at(&mut self, index: usize) -> Option<ClosedTab> {
         let surface = self.tabs.remove(index);
         let view = self.views.remove(index);
-        if let PanelSurface::Browser(id) = surface {
-            self.browser_recency.retain(|shown| *shown != id);
+        match surface {
+            PanelSurface::Browser(id) => self.browser_recency.retain(|shown| *shown != id),
+            PanelSurface::Kind(RightPanelTab::Terminal) => self.terminal_asked = false,
+            _ => {}
         }
         self.mark_used(&view.id);
         // Other devices know a kept tab is closed already.
@@ -429,8 +489,12 @@ impl RightPanelTabs {
             }
             self.kept.retain(|id| *id != tab.id);
             let moved = known.as_ref().map(|(_, view)| &view.destination) != Some(&tab.destination);
-            if moved && tab.destination.is_some() {
+            let to_inbox = tab.kind == TabKind::PullRequests && known.is_some();
+            if moved && (tab.destination.is_some() || to_inbox) {
                 adopted.navigated.push(tab.id.clone());
+            }
+            if known.as_ref().map(|(_, view)| &view.title) != Some(&tab.title) {
+                adopted.retitled.push(tab.id.clone());
             }
             let file = tab.destination.as_ref().and_then(file_surface);
             let surface = file.or(known.map(|(surface, _)| surface));
@@ -473,6 +537,9 @@ impl RightPanelTabs {
             match selected.and_then(|id| self.index_of_id(&id)) {
                 Some(index) => self.show(index),
                 None => self.active = None,
+            }
+            if self.active() == Some(&PanelSurface::Kind(RightPanelTab::Terminal)) {
+                self.terminal_asked = false;
             }
         }
         adopted
@@ -1043,6 +1110,48 @@ impl SavedThreadPanels {
     #[must_use]
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Takes over a file from before tabs were shared: a browser tab's shared form gets the address
+    /// it was saved with, when that is safe to share. Later files say themselves where a tab points,
+    /// and why one points nowhere.
+    pub fn name_browser_pages(&mut self) {
+        for thread in &mut self.threads {
+            let is_browser = |saved: &SavedSurface| matches!(saved, SavedSurface::Browser { .. });
+            if !thread.tabs.iter().any(is_browser) {
+                continue;
+            }
+            let owner = &thread.owner;
+            let ids = EnvironmentId::new(&owner.environment).zip(ThreadId::new(&owner.thread));
+            let Some((environment_id, thread_id)) = ids else {
+                continue;
+            };
+            let shared = thread.shared.get_or_insert_with(|| ThreadTabs {
+                environment_id,
+                thread_id,
+                tabs: Vec::new(),
+                selected: None,
+                closed: Vec::new(),
+            });
+            let mut known = shared.tabs.iter_mut();
+            let mut added = Vec::new();
+            for saved in &thread.tabs {
+                let SavedSurface::Browser { url } = saved else {
+                    continue;
+                };
+                let page = url.as_deref().and_then(Destination::url);
+                match known.find(|tab| tab.kind == TabKind::Browser) {
+                    Some(tab) => tab.destination = tab.destination.take().or(page),
+                    None => added.push(Tab {
+                        id: TabId::from_random(uuid::Uuid::new_v4().as_u128()),
+                        kind: TabKind::Browser,
+                        title: None,
+                        destination: page,
+                    }),
+                }
+            }
+            shared.tabs.extend(added);
+        }
     }
 
     /// Reads a saved file of this format; `None` for anything else, which the caller sets aside.

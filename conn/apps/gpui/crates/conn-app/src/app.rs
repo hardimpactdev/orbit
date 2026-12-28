@@ -1120,12 +1120,12 @@ impl ConnMacApp {
                 }
                 crate::panels::RightPanelEvent::CloseTaskAgent => app.close_task_agent(cx),
                 crate::panels::RightPanelEvent::BrowserTitleChanged => {
+                    app.note_pages(cx);
                     app.share_title_soon(cx);
                     cx.notify();
                 }
-                crate::panels::RightPanelEvent::PullRequestShown(shown) => {
-                    let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
-                    app.note_destination(&surface, shown.clone(), cx);
+                crate::panels::RightPanelEvent::PullRequestShown { owner, shown } => {
+                    app.note_pull_request(owner, shown.clone(), cx);
                 }
                 // A page navigates rarely; the save writes only when the layout changed.
                 crate::panels::RightPanelEvent::BrowserAddressChanged => {

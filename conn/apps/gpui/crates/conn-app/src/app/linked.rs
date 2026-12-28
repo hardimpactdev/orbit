@@ -29,7 +29,9 @@ use conn_state::environments::{LinkedShellSnapshot, LinkedShells, Origins};
 use gpui_kit::Context;
 
 use super::ConnMacApp;
-use crate::panels::terminal_target::{SessionKey, TerminalFolder, TerminalTarget, runs_on_server};
+use crate::panels::terminal_target::{
+    SessionKey, TerminalFolder, TerminalStart, TerminalTarget, runs_on_server,
+};
 
 /// How often a linked shell is written at most: the file is megabytes.
 pub(super) const SHELL_SAVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -1449,7 +1451,12 @@ impl ConnMacApp {
             folder,
             label,
             remote,
-            start: self.terminal_start(),
+            start: if remote {
+                self.terminal_start()
+            } else {
+                // The offline demo has no server, so nothing to join and no other Mac.
+                TerminalStart::Start
+            },
         }
     }
 

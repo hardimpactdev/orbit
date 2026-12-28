@@ -48,12 +48,15 @@ The core that lets Macs share a thread's right-panel tabs is `crates/conn-state`
 `apps/gpui/crates/conn-app/src/app/tab_sync.rs` shares the tabs of every thread, whether the user or an agent changed them and whether the thread shows or not.
 
 - **What stays local:** the thread on screen, keyboard focus, whether the panel is open, its width, and the page itself. A thread that had no tabs here opens its panel with the new ones when the user next shows it.
-- **Following is not using:** a page that only went where another Mac moved it, or came back after a restart, does not share where it ended up. Its redirects, sign-in screens and late callbacks stay local until someone uses the page here. Until then agents also keep driving it on the Mac that has it.
-- **Terminals:** a Terminal tab from another Mac joins the shell that runs on the thread's server. When there is none it says so. Only **Restart**, the `+` menu or the terminal drawer starts one.
-- **Unsaved text:** when another Mac closes or moves on a page that holds typed text here, the page stays. A closed tab then belongs to this Mac alone and is gone after a restart.
+- **Following is not using:** a page that only went where another Mac moved it, or came back after a restart, does not share where it ended up. Its redirects, sign-in screens and late callbacks stay local until someone uses the page here. Until then agents also keep driving it on the Mac that has it, even while it shows on both.
+- **Only changes are news:** a page used on both Macs shares its address or title when that changes there. The strip shows whichever title changed last, so two Macs with different unread counts do not answer each other.
+- **Agent closes:** `conn_preview_close` closes a Browser or add-on tab on every Mac, whether its thread shows or not.
+- **Pull requests:** the tab goes to a pull request or back to its inbox with the page's own controls and with an agent's successful tool call. Only the last place counts for a Mac that shows it later.
+- **Terminals:** a Terminal tab from another Mac, from another Mac's selection or from a restart joins the shell that runs on the thread's server. When there is none it says so. Only asking for it on this Mac starts one: **Restart**, the `+` menu, the terminal drawer, or selecting a Terminal tab that was opened here.
+- **Unsaved text:** when another Mac closes or moves on a page that holds typed text here, the page stays. A closed tab then belongs to this Mac alone and is gone after a restart. A moved one comes back where the other Mac took it.
 - **Unavailable targets:** a tab whose add-on is missing, or whose address or path could not be shared, keeps its place and shows nothing. It works again once the target is there. An add-on's route is applied below the address this Mac has registered for it.
-- **Each profile has its own tabs:** binding another profile puts its tabs in place and keeps the current ones for when it is bound again. The first profile a Mac binds takes the tabs it already had.
-- **Saved together:** `thread-panels.json` holds the tabs and what they last shared, so changes made offline survive a restart.
+- **Each profile has its own tabs and add-on pages:** binding another profile puts its own in place and keeps the current ones for when it is bound again. The first profile a Mac binds takes the tabs it already had.
+- **Saved together:** `thread-panels.json` holds the tabs and what they last shared, so changes made offline survive a restart. A push is noted there before it goes out: when its answer is lost, the next read shows whether the Hub took it, and a tab closed since does not come back. Tabs saved before they were shared bring their safe addresses along.
 - **`localhost` is each Mac's own:** a tab at a loopback address loads that address on the Mac that shows it.
 
 ## Realtime invalidation via Orbit NATS WSS

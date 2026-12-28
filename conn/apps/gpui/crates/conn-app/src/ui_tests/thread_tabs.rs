@@ -23,6 +23,8 @@ use crate::app::ConnMacApp;
 use crate::panels::BrowserPanelHandle;
 use crate::panels::terminal_target::TerminalStart;
 
+mod pages;
+
 /// The thread both Macs share: on nick's own server, which studio reaches as a linked one.
 const THREAD: &str = "thread-mini";
 const NICK: &str = "nick";
@@ -72,9 +74,11 @@ impl Hub {
         let radar = json!({
             "id": RADAR, "driver": "orbit", "name": "Radar", "url": "https://radar.test/app/"
         });
+        let pulls = crate::panels::addons::PULL_REQUEST_ADDON_ID;
+        let pulls = crate::panels::addons::hosted_panel_row_for_test(pulls);
         let mut settings = json!({
             "workspaces": [],
-            "panels": {"schema": 2, "items": [radar]},
+            "panels": {"schema": 2, "items": [radar, pulls]},
         });
         if let Some(tabs) = &profile.tabs {
             settings[SECTION] = tabs.clone();
@@ -120,12 +124,20 @@ impl Hub {
 struct Link {
     hub: Arc<Hub>,
     online: AtomicBool,
+    /// The Hub takes the next write, and its answer is lost with the connection.
+    drops_answer: AtomicBool,
 }
 
 impl HubTransport for Link {
     fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+        let writes = request.method != HubMethod::Get;
         let answer = if self.online.load(Ordering::SeqCst) {
             let (status, body) = self.hub.answer(&request);
+            if writes && self.drops_answer.swap(false, Ordering::SeqCst) {
+                self.online.store(false, Ordering::SeqCst);
+                let lost = HubError::Network("the answer was lost".to_owned());
+                return Box::pin(async move { Err(lost) });
+            }
             Ok(HubResponse {
                 status,
                 body: body.to_string(),
@@ -141,6 +153,8 @@ struct Mac {
     window: AnyWindowHandle,
     app: Entity<ConnMacApp>,
     link: Arc<Link>,
+    /// Its own server is the one the shared thread runs on.
+    on_nick: bool,
 }
 
 impl Mac {
@@ -148,8 +162,14 @@ impl Mac {
         let link = Arc::new(Link {
             hub: Arc::clone(hub),
             online: AtomicBool::new(true),
+            drops_answer: AtomicBool::new(false),
         });
-        Self { window, app, link }
+        Self {
+            window,
+            app,
+            link,
+            on_nick: false,
+        }
     }
 
     fn update<R>(
@@ -246,6 +266,58 @@ impl Mac {
         })
     }
 
+    /// Quits this Mac's app and starts it again from what it saved in `folder`.
+    fn restart(self, cx: &mut TestAppContext, folder: &std::path::Path) -> Self {
+        let path = folder.join("thread-panels.json");
+        self.update(cx, |app, cx| {
+            let file = path.clone();
+            app.save_thread_panels_as_for_test(file, cx);
+        });
+        let shown = self.selected_thread(cx);
+        let online = self.link.online.load(Ordering::SeqCst);
+        let (hub, on_nick) = (Arc::clone(&self.link.hub), self.on_nick);
+        let (window, app) = if on_nick {
+            mount_app(cx)
+        } else {
+            mount_two_thread_app(cx)
+        };
+        let mut mac = Self::new(window, app, &hub);
+        mac.on_nick = on_nick;
+        mac.go_online(online);
+        mac.start(cx, Some(path), shown);
+        mac
+    }
+
+    /// Starts the app on its own server, with the saved panels of `path`, showing `thread`.
+    fn start(
+        &self,
+        cx: &mut TestAppContext,
+        path: Option<std::path::PathBuf>,
+        thread: Option<String>,
+    ) {
+        let client = self.client();
+        let on_nick = self.on_nick;
+        self.update(cx, |app, cx| {
+            app.run_terminals_on_servers_for_test();
+            if let Some(path) = path {
+                app.set_thread_panels_path_for_test(path, cx);
+            }
+            let mut shell = linked_mini_shell("/work/mini", "Shared thread");
+            if on_nick {
+                shell.synchronized = true;
+                app.set_shell(shell, cx);
+                app.learn_primary_environment_for_test(NICK, cx);
+            } else {
+                app.add_linked_shell_for_test(NICK, "nick", shell, cx);
+                app.learn_primary_environment_for_test("studio", cx);
+            }
+            if let Some(thread) = thread {
+                app.select_thread(thread, cx);
+            }
+            app.set_tab_client_for_test(client);
+        });
+    }
+
     fn selected_thread(&self, cx: &mut TestAppContext) -> Option<String> {
         cx.read(|cx| self.app.read(cx).layout().selected_thread_id.clone())
     }
@@ -265,27 +337,13 @@ fn thread() -> PanelOwner {
 /// Nick shows the shared thread and studio another one. Neither has read a profile yet.
 fn two_macs(cx: &mut TestAppContext) -> (Arc<Hub>, Mac, Mac) {
     let hub = Arc::new(Hub::default());
-    let shell = || linked_mini_shell("/work/mini", "Shared thread");
     let (window, app) = mount_app(cx);
-    let nick = Mac::new(window, app, &hub);
-    nick.update(cx, |app, cx| {
-        app.run_terminals_on_servers_for_test();
-        let mut shell = shell();
-        shell.synchronized = true;
-        app.set_shell(shell, cx);
-        app.learn_primary_environment_for_test(NICK, cx);
-        app.select_thread(THREAD, cx);
-        app.set_tab_client_for_test(nick.client());
-    });
+    let mut nick = Mac::new(window, app, &hub);
+    nick.on_nick = true;
+    nick.start(cx, None, Some(THREAD.to_owned()));
     let (window, app) = mount_two_thread_app(cx);
     let studio = Mac::new(window, app, &hub);
-    studio.update(cx, |app, cx| {
-        app.run_terminals_on_servers_for_test();
-        app.add_linked_shell_for_test(NICK, "nick", shell(), cx);
-        app.learn_primary_environment_for_test("studio", cx);
-        app.select_thread(OTHER, cx);
-        app.set_tab_client_for_test(studio.client());
-    });
+    studio.start(cx, None, Some(OTHER.to_owned()));
     (hub, nick, studio)
 }
 
@@ -624,7 +682,19 @@ fn synced_tabs_do_not_execute_or_discard(cx: &mut TestAppContext) {
     let secret = nick.active_browser(cx);
     let page = nick.page(cx, secret);
     let address = format!("https://trapkast.test/reset?token={MARKER}");
-    cx.update(|cx| page.update(cx, |page, cx| page.navigate(address.as_str(), cx)));
+    let traced = conn_web::capture_trace_for_test(|| {
+        cx.update(|cx| page.update(cx, |page, cx| page.navigate(address.as_str(), cx)));
+    });
+    assert!(
+        traced
+            .iter()
+            .any(|line| line.contains("navigate scheme=https"))
+    );
+    assert!(
+        traced
+            .iter()
+            .all(|line| !line.contains("trapkast") && !marked(line))
+    );
     settle(cx);
     studio.hear(cx);
     assert!(locked(&hub.patches).iter().all(|patch| !marked(patch)));
@@ -798,22 +868,8 @@ fn thread_tabs_reconnect_merges_without_echo(cx: &mut TestAppContext) {
 
     // Nick quits offline and starts again: its edits are still to be shared.
     let file = tempfile::tempdir().expect("a folder");
-    let path = file.path().join("thread-panels.json");
-    nick.update(cx, |app, cx| {
-        app.set_thread_panels_path_for_test(path.clone(), cx);
-        app.save_thread_panels_for_test(cx);
-    });
-    let (window, app) = mount_app(cx);
-    let nick = Mac::new(window, app, &hub);
-    nick.update(cx, |app, cx| {
-        let mut shell = linked_mini_shell("/work/mini", "Shared thread");
-        shell.synchronized = true;
-        app.set_thread_panels_path_for_test(path, cx);
-        app.set_shell(shell, cx);
-        app.learn_primary_environment_for_test(NICK, cx);
-        app.select_thread(THREAD, cx);
-        app.set_tab_client_for_test(nick.client());
-    });
+    let nick = nick.restart(cx, file.path());
+    nick.go_online(true);
     let diff = PanelSurface::Kind(RightPanelTab::Diff);
     assert!(!nick.tabs(cx, &owner).contains(&diff));
 

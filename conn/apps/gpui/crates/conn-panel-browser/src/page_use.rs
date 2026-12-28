@@ -24,15 +24,17 @@ impl PageUse {
     }
 
     /// The user or an agent here used the page. One left behind stays that way until its next
-    /// document: more typing in it does not move the tab back.
-    pub(crate) fn touch(&mut self) {
+    /// document: more typing in it does not move the tab back. Whether this is the page's first use.
+    pub(crate) fn touch(&mut self) -> bool {
+        let first = !self.used && !self.left_behind;
         self.used = !self.left_behind;
+        first
     }
 
-    /// The user typed into the page.
-    pub(crate) fn type_text(&mut self) {
-        self.touch();
+    /// The user typed into the page. Whether this is the page's first use.
+    pub(crate) fn type_text(&mut self) -> bool {
         self.typed = true;
+        self.touch()
     }
 
     /// The page shows the address another Mac moved the tab to.
@@ -60,11 +62,32 @@ impl PageUse {
         self.used
     }
 
+    /// Whether another Mac moved the tab on and this page stayed for its typed text.
+    #[must_use]
+    pub(crate) fn is_left_behind(self) -> bool {
+        self.left_behind
+    }
+
     /// Whether closing the page or loading another address in it could lose typed text.
     #[must_use]
     pub(crate) fn is_unsaved(self) -> bool {
         self.typed
     }
+}
+
+/// What a browser tab's page shows, for the tabs shared with other Macs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageNote {
+    /// The page's address, or the one it was asked to load.
+    pub url: String,
+    /// The page's title, else its host.
+    pub title: String,
+    /// How many addresses the user or an agent asked this tab for. Asking for the one it shows
+    /// already is a move too.
+    pub asked: u32,
+    /// The user or an agent here used the page. One that only followed another Mac, or came back
+    /// after a restart, has nothing to say about where it is.
+    pub used: bool,
 }
 
 /// Whether two addresses are the same one, however each is written.

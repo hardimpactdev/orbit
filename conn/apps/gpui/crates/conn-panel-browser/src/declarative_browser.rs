@@ -809,7 +809,7 @@ impl DeclarativeBrowserPanel {
                 continue;
             };
             let page = entry.browser.read(cx);
-            let (url, title) = (page.page_url(), page.tab_title());
+            let (url, title) = (page.saved_url(), page.tab_title());
             drop(entry);
             self.queue_surface_url(&sid, url, Navigation::Restore);
             self.parked_titles.insert(sid, title);

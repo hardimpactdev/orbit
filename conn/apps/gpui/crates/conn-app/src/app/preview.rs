@@ -113,7 +113,7 @@ impl ConnMacApp {
             .into_iter()
             // A draft has no thread on the server yet.
             .filter(|(owner, _)| self.shell.find_thread(&owner.thread).is_some())
-            .filter(|(owner, id)| !self.tab_only_arrived(owner, &PanelSurface::Browser(*id)))
+            .filter(|(owner, id)| self.hosts_tab(owner, &PanelSurface::Browser(*id)))
             .map(|(owner, id)| {
                 let (url, title) = panel.browser_tab_facts(id, cx);
                 DesiredTab {
@@ -219,42 +219,60 @@ impl ConnMacApp {
             .filter(|(owner, _)| self.shell.find_thread(&owner.thread).is_some())
             .filter(|(owner, id)| {
                 let surface = PanelSurface::Kind(conn_state::RightPanelTab::Addon(id.clone()));
-                !self.tab_only_arrived(owner, &surface)
+                self.hosts_tab(owner, &surface)
             })
             .collect()
     }
 
+    /// An agent closed `record`, the server's record of a Browser or add-on tab of thread `owner`:
+    /// the tab closes here and on the user's other Macs, whether the thread shows or not. A tab with
+    /// unsaved work stays on this Mac alone.
     pub(crate) fn close_panel_record(
         &mut self,
         owner: &PanelOwner,
         record: &str,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some((_, addon)) = self
-            .preview_panel_tabs()
-            .into_iter()
-            .find(|(candidate, addon)| {
-                candidate == owner
-                    && self.preview_host.panel_record_matches(
-                        panel_tab_id(owner, addon),
-                        owner,
-                        record,
-                    )
+        let browser = self
+            .preview_host
+            .browser_tab_of(&owner.environment, record)
+            .filter(|id| self.preview_host.panel_record_matches(*id, owner, record));
+        let surface = browser.map(PanelSurface::Browser).or_else(|| {
+            let tabs = self.preview_panel_tabs().into_iter();
+            let mut tabs = tabs.filter(|(candidate, _)| candidate == owner);
+            tabs.find(|(_, addon)| {
+                let tab = panel_tab_id(owner, addon);
+                self.preview_host.panel_record_matches(tab, owner, record)
             })
-        else {
+            .map(|(_, addon)| PanelSurface::Kind(conn_state::RightPanelTab::Addon(addon)))
+        });
+        let Some(surface) = surface else {
             return;
         };
-        let tab = conn_state::RightPanelTab::Addon(addon);
-        let surface = conn_state::PanelSurface::Kind(tab.clone());
-        if self.thread_panels.owner() == Some(owner) {
+        let unsaved = self
+            .right_panel
+            .read(cx)
+            .has_unsaved_work(owner, &surface, cx);
+        if unsaved {
+            let tabs = self
+                .thread_panels
+                .tabs_mut(owner, &mut self.right_panel_tabs);
+            if let Some(tabs) = tabs
+                && let Some(id) = tabs.id_of(&surface).cloned()
+            {
+                tabs.keep(&id);
+            }
+        } else if self.thread_panels.owner() == Some(owner) {
             self.close_right_panel_tab(&surface, cx);
+            return;
         } else {
             self.thread_panels.close_parked_tab(owner, &surface);
             self.right_panel
-                .update(cx, |panel, cx| panel.drop_parked_web_panel(owner, &tab, cx));
-            self.save_thread_panels(cx);
-            self.sync_preview_host(cx);
+                .update(cx, |panel, cx| panel.close_followed(owner, &surface, cx));
         }
+        self.save_thread_panels(cx);
+        self.sync_preview_host(cx);
+        cx.notify();
     }
 
     /// The connections the host registers tabs through: the primary server's and each linked
@@ -423,8 +441,18 @@ impl ConnMacApp {
         navigated_url: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
-        // A web panel reports its own loads.
         if is_panel_tab(id) {
+            // The page reports its own loads. That an agent moved it, only this tells.
+            let tab = self
+                .preview_panel_tabs()
+                .into_iter()
+                .find(|(owner, addon)| panel_tab_id(owner, addon) == id);
+            if let Some((owner, addon)) = tab {
+                self.right_panel.update(cx, |panel, cx| {
+                    panel.addon_used_by_agent(&owner, &addon, cx);
+                });
+                self.save_thread_panels(cx);
+            }
             return;
         }
         self.right_panel.update(cx, |panel, cx| {
@@ -458,6 +486,12 @@ impl ConnMacApp {
         cx: &mut Context<'_, Self>,
     ) {
         self.navigate_preview_tab(id, url.to_owned(), window, cx);
+    }
+
+    /// The handles agents drive this app's pages through.
+    #[cfg(test)]
+    pub(crate) fn preview_handles_for_test(&self) -> std::sync::Arc<crate::preview_host::Handles> {
+        self.preview_host.handles()
     }
 
     /// Gives the preview host these environments instead of the app's own connections.

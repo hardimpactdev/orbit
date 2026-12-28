@@ -509,12 +509,15 @@ impl ConnMacApp {
                 let profile_id = result.node.profile.as_ref().map(|profile| profile.id);
                 let profile_was_known = self.orbit.panel_profile_known();
                 let settings = result.settings.clone();
+                let settings_profile = settings.as_ref().map(|settings| settings.profile_id);
                 let effects =
                     self.orbit
                         .apply_fetch(result, self.tokens.appearance, allow_theme_adopt);
                 self.orbit_tasks.set_orbit_profile_id(profile_id);
                 self.sync_linked_environments(cx);
-                if effects.panels_changed || !profile_was_known {
+                // Before the add-ons change: each profile's pages belong to its own registrations.
+                let switched = settings_profile.is_some_and(|id| self.show_profile(id, cx));
+                if effects.panels_changed || !profile_was_known || switched {
                     self.reload_panel_addons(cx);
                 }
                 // After the add-ons, which decide what a tab may show here.

@@ -31,8 +31,10 @@ import {
   buildFixFailingChecksPrompt,
   buildFixReviewThreadsPrompt,
   isSafeExternalUrl,
+  pageMovedAction,
   parsePullRequestUrl,
   resolveThreadPullRequestTarget,
+  shownPullRequest,
   summarizeChecks,
 } from "@/lib/prLogic";
 import type {
@@ -702,7 +704,7 @@ export function App() {
             setExplicitTargetSynced(next);
           }
           setViewModeSynced("detail");
-          return { ok: true, viewMode: "detail", repository, number };
+          return { ok: true, viewMode: "detail", repository, number, host };
         },
       },
       {
@@ -760,7 +762,8 @@ export function App() {
         inputSchema: { type: "object", properties: {} },
         execute: async () => {
           setViewModeSynced("detail");
-          return { ok: true, viewMode: "detail", activeTab: stateRef.current.activeTab };
+          const { activeTab, target } = stateRef.current;
+          return { ok: true, viewMode: "detail", activeTab, ...shownPullRequest(target) };
         },
       },
       {
@@ -827,7 +830,7 @@ export function App() {
           }
           setViewModeSynced("detail");
           setActiveTabSynced(tab);
-          return { ok: true, activeTab: tab };
+          return { ok: true, activeTab: tab, ...shownPullRequest(stateRef.current.target) };
         },
       },
       {
@@ -871,9 +874,18 @@ export function App() {
     });
   }, []);
 
+  // The page itself has moved already; a Conn that cannot take the report loses nothing here.
+  const reportPageMoved = useCallback((next: ResolvedPullRequestTarget | null) => {
+    const activeBridge = stateRef.current.bridge;
+    const action = pageMovedAction(next);
+    if (!action || !activeBridge || !bridgeCapabilities(activeBridge).hostActions) return;
+    void dispatchHostAction(activeBridge, action).catch(() => {});
+  }, []);
+
   const handleBackToInbox = useCallback(() => {
     setViewModeSynced("inbox");
-  }, [setViewModeSynced]);
+    reportPageMoved(null);
+  }, [reportPageMoved, setViewModeSynced]);
 
   const handleOpenFromInbox = useCallback(
     (next: ResolvedPullRequestTarget) => {
@@ -884,8 +896,15 @@ export function App() {
       setExplicitTargetSynced(next);
       setViewModeSynced("detail");
       setActiveTabSynced("description");
+      reportPageMoved(next);
     },
-    [clearPerPrState, setActiveTabSynced, setExplicitTargetSynced, setViewModeSynced],
+    [
+      clearPerPrState,
+      reportPageMoved,
+      setActiveTabSynced,
+      setExplicitTargetSynced,
+      setViewModeSynced,
+    ],
   );
 
   const handleRunAction = useCallback(

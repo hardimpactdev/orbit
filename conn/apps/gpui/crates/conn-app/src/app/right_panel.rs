@@ -337,14 +337,9 @@ impl ConnMacApp {
         self.terminal_drawer_open = !self.terminal_drawer_open;
         let terminal = self.right_panel.read(cx).terminal_entity();
         if self.terminal_drawer_open {
-            let tab = PanelSurface::Kind(RightPanelTab::Terminal);
-            if let Some(id) = self.right_panel_tabs.id_of(&tab).cloned()
-                && self.right_panel_tabs.arrived(&id)
-            {
-                // The user asks for a shell here, whoever opened the tab.
-                self.right_panel_tabs.mark_used(&id);
-                self.sync_chat(cx);
-            }
+            // The user asks for a shell here, whoever opened the thread's Terminal tab.
+            self.right_panel_tabs.ask_for_terminal();
+            self.sync_chat(cx);
             terminal.update(cx, |terminal, cx| {
                 terminal.ensure_started(cx);
                 terminal.focus(window, cx);
@@ -837,20 +832,29 @@ impl ConnMacApp {
             .file_path()
             .and_then(|path| conn_state::thread_tabs::Destination::file(path, line));
         if place.is_some() {
+            if let Some(owner) = self.thread_panels.owner().cloned() {
+                // The line asked for here replaces one that still waited.
+                self.right_panel
+                    .update(cx, |panel, _| panel.forget_waiting(&owner, surface));
+            }
             self.note_destination(surface, place, cx);
         }
     }
 
-    /// The shown thread's browser tab titles. A tab without a page here has the title it was left
-    /// with, on this Mac or another one.
+    /// The shown thread's browser tab titles: whichever changed last, the title of the page here or
+    /// the one another Mac gave the tab. A tab without a page here has the title it was left with.
     pub(super) fn browser_tab_titles(&self, cx: &App) -> Vec<(conn_state::BrowserTabId, String)> {
         let panel = self.right_panel.read(cx);
         let tabs = &self.right_panel_tabs;
         let mut titles = panel.browser_titles(tabs.browser_ids(), cx);
         for (id, title) in &mut titles {
-            if !panel.browser_is_live(*id, cx)
-                && let Some(shared) = tabs.id_of(&PanelSurface::Browser(*id))
-                && let Some(shared) = tabs.title(shared)
+            let Some(tab) = tabs.id_of(&PanelSurface::Browser(*id)) else {
+                continue;
+            };
+            let owner = self.thread_panels.owner();
+            let elsewhere = owner.is_some_and(|owner| self.retitled(owner, tab));
+            if (elsewhere || !panel.browser_is_live(*id, cx))
+                && let Some(shared) = tabs.title(tab)
             {
                 shared.clone_into(title);
             }
@@ -1098,9 +1102,11 @@ impl ConnMacApp {
             }
             self.save_thread_panels(cx);
             cx.notify();
-        } else if closed.activated.is_some() {
+        } else if closed.activated.is_some() && self.layout.right_panel_open {
             self.show_right_panel_surface(cx);
         } else {
+            // Behind the shown tab, or closed by an agent while the panel is: it stays closed.
+            self.sync_chat(cx);
             self.save_thread_panels(cx);
             cx.notify();
         }

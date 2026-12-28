@@ -43,6 +43,9 @@ struct PanelsFile {
     sharing: SavedSharing,
 }
 
+/// The key every file since tabs were shared has.
+const SHARING_KEY: &str = "tabsSync";
+
 /// The part of the file an older build leaves out: the tabs then join their profile again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -50,6 +53,9 @@ struct SavedSharing {
     /// The Orbit profile the panels belong to.
     #[serde(skip_serializing_if = "Option::is_none")]
     tabs_profile: Option<i64>,
+    /// The first profile this Mac bound ([`super::tab_sync::TabSync::first_profile`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_profile: Option<i64>,
     tabs_sync: ThreadTabsSync,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     other_profiles: Vec<SavedProfile>,
@@ -85,6 +91,11 @@ impl PanelsFile {
             panels: SavedThreadPanels::from_json(json)?,
             sharing: serde_json::from_str(json).unwrap_or_default(),
         };
+        let older = serde_json::from_str::<serde_json::Value>(json)
+            .is_ok_and(|file| file.get(SHARING_KEY).is_none());
+        if older {
+            file.panels.name_browser_pages();
+        }
         normalize_retired_panel_tabs(&mut file.panels);
         for other in &mut file.sharing.other_profiles {
             normalize_retired_panel_tabs(&mut other.panels);
@@ -177,7 +188,12 @@ impl ConnMacApp {
             }
         });
         let sync = self.restored_sync(saved.tabs_sync);
-        self.tab_sync.restore(saved.tabs_profile, sync, others);
+        let first = saved.first_profile;
+        self.tab_sync
+            .restore(saved.tabs_profile, first, sync, others);
+        let scope = self.tab_sync.page_scope();
+        self.right_panel
+            .update(cx, |panel, _| panel.set_page_scope(scope));
         self.follow_restored_tabs(cx);
     }
 
@@ -262,7 +278,7 @@ impl ConnMacApp {
     fn current_thread_panels(&self, cx: &gpui_kit::App) -> PanelsFile {
         let shown = self.shown_thread_panel();
         let panel = self.right_panel.read(cx);
-        let address = |id| panel.browser_address(id, cx);
+        let address = |id| panel.saved_address(id, cx);
         let mut panels = self.thread_panels.save(&shown, address);
         panels.primary_environment = self.primary_environment.clone();
         let others = self.tab_sync.others.iter();
@@ -277,6 +293,7 @@ impl ConnMacApp {
             panels,
             sharing: SavedSharing {
                 tabs_profile: self.tab_sync.profile,
+                first_profile: self.tab_sync.first_profile,
                 tabs_sync: self.tab_sync.sync.clone(),
                 other_profiles,
             },
@@ -431,6 +448,17 @@ impl ConnMacApp {
     ) {
         self.panel_saves.path = Some(path);
         self.restore_thread_panels(cx);
+    }
+
+    /// Saves to `path` from now on, starting with the tabs as they are.
+    #[cfg(test)]
+    pub(crate) fn save_thread_panels_as_for_test(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.panel_saves.path = Some(path);
+        self.flush_thread_panels(cx);
     }
 
     /// Writes now instead of after the delay; `run_until_parked` finishes the write.

@@ -557,6 +557,40 @@ impl ConnMacApp {
         window: &mut gpui_kit::Window,
         cx: &mut Context<'_, Self>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
+        let id = crate::panels::addons::resolve_addon_id(addon_id, &self.panel_addons);
+        let moves = id == crate::panels::addons::PULL_REQUEST_ADDON_ID;
+        let args = moves.then(|| tool_args.clone());
+        let call = self.run_addon_tool(owner, addon_id, tool_name, tool_args, window, cx)?;
+        let Some(args) = args else {
+            return Ok(call);
+        };
+        // Where the Pull requests page went is known once the call succeeded.
+        let (owner, tool) = (owner.clone(), tool_name.to_owned());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let outcome = call
+                .await
+                .unwrap_or_else(|_| Err("Panel tool call cancelled.".into()));
+            if let Ok(answer) = &outcome
+                && let Some(shown) = pull_request_shown_by(&tool, &args, answer)
+            {
+                let _ = this.update(cx, |app, cx| app.note_pull_request(&owner, shown, cx));
+            }
+            let _ = tx.send(outcome);
+        })
+        .detach();
+        Ok(rx)
+    }
+
+    fn run_addon_tool(
+        &mut self,
+        owner: &PanelOwner,
+        addon_id: &str,
+        tool_name: &str,
+        tool_args: serde_json::Value,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
         let target = self.owner_panel_target(owner, addon_id)?;
         let tab =
             self.validate_addon_for_tool(owner, addon_id, tool_name, target.has_project, cx)?;
@@ -592,12 +626,6 @@ impl ConnMacApp {
                 tab.clone()
             };
             self.select_right_panel_tab(display_tab, cx);
-            if canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID
-                && let Some(shown) = pull_request_shown_by(tool_name, &tool_args)
-            {
-                let surface = PanelSurface::Kind(conn_state::RightPanelTab::PullRequests);
-                self.note_destination(&surface, shown, cx);
-            }
         }
         let is_pr_transition_tool = shown
             && canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID
@@ -1031,7 +1059,7 @@ impl ConnMacApp {
                     &thread.project_id,
                     linked_env.is_none() && self.primary_confirmed,
                 ),
-                owner_key: format!("{}:{}", owner.environment, owner.thread),
+                owner_key: crate::panels::page_owner_key(owner, self.tab_sync.page_scope()),
                 environment_id: Some(owner.environment.clone()),
                 thread_id: Some(owner.thread.clone()),
                 project_id,
@@ -1124,14 +1152,15 @@ impl ConnMacApp {
             let Some((owner_key, addon_id)) = key.split_once('\u{1f}') else {
                 continue;
             };
-            let Some((environment, thread)) = owner_key.split_once(':') else {
+            let Some((owner, scope)) = crate::panels::owner_of_page_key(owner_key) else {
                 continue;
             };
             if conn_panel_browser::panel_session::PanelSessions::recorded(&key, cx).is_none() {
                 continue;
             }
-            let owner = PanelOwner::new(environment, thread);
-            let Ok(target) = self.owner_panel_target(&owner, addon_id) else {
+            // A page of another profile waits for that profile, or expires.
+            let target = self.owner_panel_target(&owner, addon_id);
+            let Some(target) = target.ok().filter(|_| scope == self.tab_sync.page_scope()) else {
                 remaining.insert(key);
                 continue;
             };
@@ -1173,24 +1202,35 @@ impl ConnMacApp {
     }
 }
 
-/// Where agent tool `tool` takes the Pull requests tab: a pull request, or `Some(None)` for its
-/// inbox. `None` for a tool that goes nowhere.
+/// Where agent tool `tool` took the Pull requests page: a pull request, or `Some(None)` for its
+/// inbox. `None` when it went nowhere, or `answer` does not say where. The page names the pull
+/// request it shows; one from before it did leaves the arguments to tell.
 fn pull_request_shown_by(
     tool: &str,
     args: &serde_json::Value,
+    answer: &serde_json::Value,
 ) -> Option<Option<conn_state::thread_tabs::Destination>> {
+    let field = |name: &str| {
+        let given = (tool == "open_pull_request")
+            .then(|| args.get(name))
+            .flatten();
+        answer.get(name).or(given)
+    };
+    let text = |name: &str| field(name).and_then(serde_json::Value::as_str);
     match tool {
         "open_inbox" => Some(None),
-        "open_pull_request" => {
-            let text = |name: &str| args.get(name).and_then(serde_json::Value::as_str);
-            Some(
-                text("host")
-                    .zip(text("repository"))
-                    .and_then(|(host, repository)| {
-                        let number = args.get("number")?.as_u64()?;
-                        conn_state::thread_tabs::Destination::pull_request(host, repository, number)
-                    }),
-            )
+        "open_pull_request" | "open_detail" | "switch_tab" => {
+            let host = text("host").map(str::to_owned).or_else(|| {
+                let url = url::Url::parse(text("url")?).ok()?;
+                let host = url.host_str()?;
+                Some(
+                    url.port()
+                        .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
+                )
+            })?;
+            let number = field("number")?.as_u64()?;
+            let repository = text("repository")?;
+            conn_state::thread_tabs::Destination::pull_request(&host, repository, number).map(Some)
         }
         _ => None,
     }

@@ -363,6 +363,7 @@ pub(crate) fn apply_restored_right_panel(panel: &mut ThreadPanel, saved: &SavedR
             panel.tabs.open(other.clone());
         }
     }
+    panel.tabs.forget_terminal_request();
 }
 
 /// Usable rectangle of one attached display in GPUI display-local coordinates.
