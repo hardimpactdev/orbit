@@ -256,18 +256,6 @@ pub fn install_mode(
             _ => {}
         }
     }
-    if mode == Mode::Vm {
-        // launchd reads these again at login. Neither old job may reclaim the socket.
-        for label in ["com.nckrtl.remote-control", "com.nckrtl.conn-screen"] {
-            bootout(label)?;
-            let path = agents.join(format!("{label}.plist"));
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
-            }
-        }
-    }
     let mut loaded = Vec::new();
     // The helper first: the service dials it only for a viewer, but it should be there by then.
     for (label, plist) in [(HELPER_LABEL, helper_plist), (SERVICE_LABEL, service_plist)] {
@@ -380,13 +368,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn host_install_keeps_tasks_and_pins_both_socket_paths() {
+    fn host_install_keeps_other_agents_and_pins_both_socket_paths() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let agents = home.join("Library/LaunchAgents");
         std::fs::create_dir_all(&agents).unwrap();
-        let old = agents.join("com.nckrtl.conn-screen.plist");
-        std::fs::write(&old, "untouched").unwrap();
+        let other = agents.join("com.example.other.plist");
+        std::fs::write(&other, "untouched").unwrap();
         let app = fake_app(root.path());
         let calls = RefCell::new(Vec::new());
         let install = || {
@@ -422,8 +410,8 @@ pub(crate) mod tests {
                 .count(),
             4
         );
-        assert!(calls.borrow().iter().all(|s| !s.contains("com.nckrtl")));
-        assert_eq!(std::fs::read_to_string(old).unwrap(), "untouched");
+        assert!(calls.borrow().iter().all(|s| !s.contains("com.example")));
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "untouched");
         assert!(!home.join(".conn").exists());
         let plist = |label| std::fs::read_to_string(agents.join(format!("{label}.plist"))).unwrap();
         assert!(plist(SERVICE_LABEL).contains("<string>--host</string>"));
@@ -545,8 +533,6 @@ pub(crate) mod tests {
         assert_eq!(
             calls,
             vec![
-                "bootout gui/501/com.nckrtl.remote-control".to_owned(),
-                "bootout gui/501/com.nckrtl.conn-screen".to_owned(),
                 "bootout gui/501/dev.hardimpact.orbit.remote-control.helper".to_owned(),
                 format!(
                     "bootstrap gui/501 {}",
@@ -593,60 +579,6 @@ pub(crate) mod tests {
             "a VM's missing switch stays off"
         );
         assert!(!home.join(".conn").exists());
-    }
-
-    #[test]
-    fn upgrade_retires_legacy_jobs_before_bootstrap_and_can_repeat() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        let agents = home.join("Library/LaunchAgents");
-        std::fs::create_dir_all(&agents).unwrap();
-        let app = fake_app(root.path());
-        let legacy = ["com.nckrtl.remote-control", "com.nckrtl.conn-screen"];
-        for label in legacy {
-            std::fs::write(agents.join(format!("{label}.plist")), "old").unwrap();
-        }
-        for _ in 0..2 {
-            let calls = RefCell::new(Vec::new());
-            install(&app, &home, 501, |args| {
-                if args[0] == "bootstrap" {
-                    for label in legacy {
-                        assert!(!agents.join(format!("{label}.plist")).try_exists().unwrap());
-                        assert!(calls.borrow().contains(&format!("bootout gui/501/{label}")));
-                    }
-                }
-                calls.borrow_mut().push(args.join(" "));
-                Ok(true)
-            })
-            .unwrap();
-            let calls = calls.into_inner();
-            let loads: Vec<_> = calls
-                .iter()
-                .filter(|c| c.starts_with("bootstrap "))
-                .collect();
-            assert_eq!(loads.len(), 2);
-            assert!(loads[0].ends_with("/dev.hardimpact.orbit.remote-control.helper.plist"));
-            assert!(loads[1].ends_with("/dev.hardimpact.orbit.remote-control.plist"));
-        }
-    }
-
-    #[test]
-    fn failed_legacy_cleanup_prevents_bootstrap() {
-        let root = tempfile::tempdir().unwrap();
-        let app = fake_app(root.path());
-        let blocked = root
-            .path()
-            .join("Library/LaunchAgents/com.nckrtl.conn-screen.plist");
-        std::fs::create_dir_all(&blocked).unwrap();
-        let err = install(&app, root.path(), 501, |args| {
-            assert_eq!(args[0], "bootout");
-            Ok(true)
-        })
-        .unwrap_err();
-        assert!(
-            err.contains("cannot remove") && err.contains("com.nckrtl.conn-screen.plist"),
-            "{err}"
-        );
     }
 
     #[test]

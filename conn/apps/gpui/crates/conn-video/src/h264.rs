@@ -1148,7 +1148,7 @@ mod tests {
     }
 
     /// Real 16x16 solid-blue HEVC Main `hvcC` record and 4-byte length-prefixed HVCC keyframe
-    /// emitted by macOS VideoToolbox (ConnScreen's HEVC encoder settings).
+    /// emitted by macOS VideoToolbox (the Remote Control helper's HEVC encoder settings).
     #[cfg(target_os = "macos")]
     fn blue_hevc_fixture() -> (Vec<u8>, Vec<u8>) {
         let hvcc = vec![

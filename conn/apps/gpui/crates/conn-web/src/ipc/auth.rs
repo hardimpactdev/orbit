@@ -15,7 +15,7 @@
 //!      with a valid ad-hoc signature of an exact identifier. They use their own socket namespace
 //!      ([`super::default_socket_dir`]), so they never meet a release host.
 //! 4. `SecCodeCheckValidity` compares the running peer with its executable on disk, so it refuses
-//!    an older Commander still running after `/Applications/Conn.app` was replaced. When it
+//!    an older Conn still running after `/Applications/Conn.app` was replaced. When it
 //!    refuses a peer, the same requirement is checked once more against what the kernel says the
 //!    peer runs (`csops_audittoken`: status flags, validation category, Team ID, identifier and
 //!    code directory hash; [`evaluate_csops_facts`]). Anything missing or different fails closed
@@ -440,7 +440,7 @@ fn check_developer_id(
 /// what the kernel says the peer runs ([`CsopsFacts`], [`evaluate_csops_facts`]).
 ///
 /// `SecCodeCheckValidity` checks a running process against its executable on disk. When
-/// `/Applications/Conn.app` is replaced while an older Commander runs, that check fails
+/// `/Applications/Conn.app` is replaced while an older Conn runs, that check fails
 /// for the older process although the code it runs is exactly as signed: the kernel validated
 /// every page it ran against its own code directory, and knows its status, validation category,
 /// Team ID, identifier and code directory hash. Those decide here, failing closed on anything

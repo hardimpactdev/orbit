@@ -75,7 +75,6 @@ final class ConnSpikeUITests: XCTestCase {
             throw XCTSkip("Set CONN_TEST_TASK_HUB to a Hub holding the seeded server's session")
         }
         let screensDir = env["CONN_SCREENS_DIR"]
-        let themeSuffix = env["CONN_SCREEN_SUFFIX"] ?? ""
         let expectedThreadTitle = env["CONN_THREAD_TITLE"] ?? "Inspect main.rs and greeting"
         let expectedReplySnippet = env["CONN_REPLY_SNIPPET"] ?? "main.rs"
         let runMutations = env["CONN_SKIP_MUTATIONS"] != "1"
@@ -94,14 +93,14 @@ final class ConnSpikeUITests: XCTestCase {
         let threadRow = app.staticTexts[expectedThreadTitle].firstMatch
         XCTAssertTrue(threadRow.waitForExistence(timeout: 15), "Seeded thread should appear in home list")
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-        saveScreenshot(named: "home\(themeSuffix)", dir: screensDir)
+        saveScreenshot(named: "home", dir: screensDir)
 
         // 2b. Search mode
         let searchButton = app.workspaceSegment("Search").firstMatch
         if searchButton.waitForExistence(timeout: 5) {
             searchButton.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            saveScreenshot(named: "search\(themeSuffix)", dir: screensDir)
+            saveScreenshot(named: "search", dir: screensDir)
             let cancelSearch = app.buttons["workspace.cancelSearch"].firstMatch
             if cancelSearch.waitForExistence(timeout: 5) {
                 cancelSearch.tap()
@@ -119,12 +118,12 @@ final class ConnSpikeUITests: XCTestCase {
                 "The Tasks tab should show tasks, an empty lane or why it cannot read them"
             )
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            saveScreenshot(named: "tasks\(themeSuffix)", dir: screensDir)
+            saveScreenshot(named: "tasks", dir: screensDir)
             let laneMenu = app.buttons["tasks.laneMenu"].firstMatch
             if laneMenu.waitForExistence(timeout: 5) {
                 laneMenu.tap()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.8))
-                saveScreenshot(named: "tasks-lanes\(themeSuffix)", dir: screensDir)
+                saveScreenshot(named: "tasks-lanes", dir: screensDir)
                 // Close the menu without picking a lane.
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.55)).tap()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.5))
@@ -136,7 +135,7 @@ final class ConnSpikeUITests: XCTestCase {
         if prsTab.waitForExistence(timeout: 5) {
             prsTab.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            saveScreenshot(named: "prs\(themeSuffix)", dir: screensDir)
+            saveScreenshot(named: "prs", dir: screensDir)
         }
 
         // Return to Threads tab
@@ -151,7 +150,7 @@ final class ConnSpikeUITests: XCTestCase {
         if settingsButton.waitForExistence(timeout: 5) {
             settingsButton.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-            saveScreenshot(named: "settings\(themeSuffix)", dir: screensDir)
+            saveScreenshot(named: "settings", dir: screensDir)
             let closeSettings = app.buttons["settings.closeButton"].firstMatch
             if closeSettings.waitForExistence(timeout: 5) {
                 closeSettings.tap()
@@ -166,14 +165,14 @@ final class ConnSpikeUITests: XCTestCase {
         let replyText = app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", expectedReplySnippet)).firstMatch
         XCTAssertTrue(replyText.waitForExistence(timeout: 15), "Thread timeline should render existing assistant reply")
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-        saveScreenshot(named: "thread\(themeSuffix)", dir: screensDir)
+        saveScreenshot(named: "thread", dir: screensDir)
 
         // 3b. Thread ellipsis menu
         let moreButton = app.buttons["thread.moreButton"].firstMatch
         if moreButton.waitForExistence(timeout: 5) {
             moreButton.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            saveScreenshot(named: "thread-menu\(themeSuffix)", dir: screensDir)
+            saveScreenshot(named: "thread-menu", dir: screensDir)
             // Dismiss menu by tapping center of screen
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.4))
@@ -216,7 +215,7 @@ final class ConnSpikeUITests: XCTestCase {
             XCTAssertTrue(newThreadButton.waitForExistence(timeout: 5))
             newThreadButton.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-            saveScreenshot(named: "new-chat\(themeSuffix)", dir: screensDir)
+            saveScreenshot(named: "new-chat", dir: screensDir)
 
             let promptField = app.textViews["Ask anything"].exists
                 ? app.textViews["Ask anything"]
@@ -238,7 +237,7 @@ final class ConnSpikeUITests: XCTestCase {
             if newThreadButton.waitForExistence(timeout: 5) {
                 newThreadButton.tap()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-                saveScreenshot(named: "new-chat\(themeSuffix)", dir: screensDir)
+                saveScreenshot(named: "new-chat", dir: screensDir)
             }
         }
     }
@@ -910,7 +909,6 @@ final class ConnSpikeUITests: XCTestCase {
             throw XCTSkip("Set CONN_TEST_TASK_HUB and CONN_QUESTION_THREAD_TITLE")
         }
         let screensDir = env["CONN_SCREENS_DIR"]
-        let suffix = env["CONN_SCREEN_SUFFIX"] ?? ""
         switch env["CONN_APPEARANCE"] {
         case "dark": XCUIDevice.shared.appearance = .dark
         case "light": XCUIDevice.shared.appearance = .light
@@ -928,7 +926,7 @@ final class ConnSpikeUITests: XCTestCase {
             .matching(NSPredicate(format: "identifier BEGINSWITH 'thread.question.'")).firstMatch
         XCTAssertTrue(panel.waitForExistence(timeout: 15), "The question panel should open above the composer")
         RunLoop.current.run(until: Date().addingTimeInterval(0.8))
-        saveScreenshot(named: "question-1\(suffix)", dir: screensDir)
+        saveScreenshot(named: "question-1", dir: screensDir)
         guard env["CONN_QUESTION_ANSWER"] == "1" else { return }
 
         // Step 1: a single-choice pick moves on by itself.
@@ -938,7 +936,7 @@ final class ConnSpikeUITests: XCTestCase {
         clippy.tap()
         app.buttons["question.option.tests"].firstMatch.tap()
         RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-        saveScreenshot(named: "question-2\(suffix)", dir: screensDir)
+        saveScreenshot(named: "question-2", dir: screensDir)
         app.buttons["question.next"].firstMatch.tap()
 
         // Step 3: the composer's text is the answer; it shows as "Your answer" while typed.
@@ -951,7 +949,7 @@ final class ConnSpikeUITests: XCTestCase {
         composer.typeText("conn/cache-store")
         XCTAssertTrue(app.staticTexts["Your answer"].firstMatch.waitForExistence(timeout: 5), "Typed text shows as the answer")
         RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-        saveScreenshot(named: "question-3\(suffix)", dir: screensDir)
+        saveScreenshot(named: "question-3", dir: screensDir)
         app.buttons["Send"].firstMatch.tap()
 
         // The answers reach the agent: the panel goes and the agent's reply names them.
@@ -959,7 +957,7 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(reply.waitForExistence(timeout: 20), "The agent should reply with the answers")
         XCTAssertFalse(panel.exists, "The panel should close once answered")
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-        saveScreenshot(named: "question-answered\(suffix)", dir: screensDir)
+        saveScreenshot(named: "question-answered", dir: screensDir)
     }
 
     /// Fidelity capture: walks the same screens in this app (`CONN_FIDELITY_APP=swift`) or the Expo
@@ -975,6 +973,8 @@ final class ConnSpikeUITests: XCTestCase {
         guard let source = env[expo ? "CONN_EXPO_PAIRING_URL" : "CONN_TEST_TASK_HUB"] else {
             throw XCTSkip(expo ? "Set CONN_EXPO_PAIRING_URL" : "Set CONN_TEST_TASK_HUB")
         }
+        let expoBundle = env["CONN_EXPO_BUNDLE"] ?? ""
+        if expo, expoBundle.isEmpty { throw XCTSkip("Set CONN_EXPO_BUNDLE to the Expo app's bundle ID") }
         switch env["CONN_APPEARANCE"] {
         case "dark": XCUIDevice.shared.appearance = .dark
         case "light": XCUIDevice.shared.appearance = .light
@@ -1039,7 +1039,7 @@ final class ConnSpikeUITests: XCTestCase {
 
         let app: XCUIApplication
         if expo {
-            app = XCUIApplication(bundleIdentifier: env["CONN_EXPO_BUNDLE"] ?? "com.nckrtl.conn")
+            app = XCUIApplication(bundleIdentifier: expoBundle)
             app.terminate()
             app.launch()
             settle(4)
@@ -1183,7 +1183,6 @@ final class ConnSpikeUITests: XCTestCase {
     func testOrbitLaunchFailureOffersOnlyTryAgain() throws {
         let env = ProcessInfo.processInfo.environment
         let screensDir = env["CONN_SCREENS_DIR"]
-        let suffix = env["CONN_SCREEN_SUFFIX"] ?? ""
         let app = XCUIApplication()
         app.launchArguments = ["--reset-session", "--test-unreachable-hub"]
         app.launch()
@@ -1194,7 +1193,7 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertFalse(app.buttons["orbit.manualButton"].exists, "manual pairing is removed")
         app.buttons["orbit.retryButton"].tap()
         XCTAssertTrue(error.waitForExistence(timeout: 15))
-        saveScreenshot(named: "orbit-failed\(suffix)", dir: screensDir)
+        saveScreenshot(named: "orbit-failed", dir: screensDir)
     }
 
     /// Writes the running app's accessibility tree to `CONN_DUMP_PATH` (layout debugging).

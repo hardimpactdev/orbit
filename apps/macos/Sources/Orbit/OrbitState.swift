@@ -242,11 +242,10 @@ final class OrbitState {
         }
     }
 
-    /// Paths that show an installed Orbit Agent, under its current or its earlier LaunchDaemon label.
+    /// Paths that show an installed Orbit Agent.
     nonisolated static let agentPaths = [
         "/opt/orbit-agent/current/bin/orbit-agent",
         "/Library/LaunchDaemons/dev.hardimpact.orbit.agent.plist",
-        "/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist",
     ]
 
     nonisolated static func agentInstalled(

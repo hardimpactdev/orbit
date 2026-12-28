@@ -17,7 +17,7 @@ Scope & security invariants:
 - Zero product helpers, zero `conn-app` binary, zero per-Conn-version or per-Conn-commit
   metadata, zero entitlements on any of the 4 signed targets, and macOS Library Validation
   kept enabled under Apple Developer ID Application team `9SVJ4SYB9B`.
-- Conn release signing remains disabled (`commander_app_signing_enabled: false`) until
+- Conn release signing remains disabled (`conn_app_signing_enabled: false`) until
   packaged same-team macOS guest proof passes. No signing, no execution of downloaded binaries,
   and no public distribution happen here.
 
@@ -1442,7 +1442,7 @@ def build_contract(
             "secure_timestamp": True,
             "library_validation_intact": True,
             "entitlements": [],
-            "commander_app_signing_enabled": CONN_MAC_APP_SIGNING_ENABLED,
+            "conn_app_signing_enabled": CONN_MAC_APP_SIGNING_ENABLED,
             "production_rollout_gate": PRODUCTION_ROLLOUT_GATE,
             "delivery_mode": "separate_cef_runtime_once_per_cef_version_and_arch",
         },

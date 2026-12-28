@@ -577,7 +577,7 @@ for profile in debug release; do
         fail "$profile: $round install did not put the app at $dest"
       fi
     done
-    for foreign in com.nckrtl.conn.dev com.example.other none file link; do
+    for foreign in com.example.other none file link; do
       rm -rf "$dest" "$repo/kept" "$repo/cargo.log"
       case "$foreign" in
         file) echo mine > "$dest" ;;
@@ -716,12 +716,12 @@ fi
 # `--unsigned-release --zip <path>` without `--out`: writes only the ZIP, no default unsigned dir.
 repo="$(setup "unsigned-zip-only")"
 if ! run_unsigned "$repo" --unsigned-release --version "1.2.3" --commit "$SAMPLE_COMMIT" \
-  --zip "$repo/artifacts/commander.zip"; then
+  --zip "$repo/artifacts/conn.zip"; then
   fail "unsigned-zip-only: failed: $(cat "$repo/out.log")"
 else
   [[ ! -e "$repo/apps/gpui/target/release/unsigned" ]] \
     || fail "unsigned-zip-only: unexpectedly created default unsigned dir"
-  verify_unsigned_conn_mac_zip "$repo/artifacts/commander.zip" "1.2.3" "$SAMPLE_COMMIT" \
+  verify_unsigned_conn_mac_zip "$repo/artifacts/conn.zip" "1.2.3" "$SAMPLE_COMMIT" \
     || fail "unsigned-zip-only: ZIP failed macos.app_sign contract verification"
 fi
 

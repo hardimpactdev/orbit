@@ -6819,7 +6819,7 @@ mod tests {
     #[test]
     fn verifies_helper_free_conn_server_and_rejects_mixed_conn_host_signatures() {
         let controls = RunControls::default();
-        for id in ["dev.hardimpact.conn.server", "com.nckrtl.conn-server"] {
+        for id in ["dev.hardimpact.conn.server", "com.example.conn-server"] {
             let tmp = tempfile::tempdir().unwrap();
             let (zip, sha) =
                 build_conn_server_zip(id, "1.0.0", COMMIT_V1, Some("AppIcon"), Some(b"icns"), None);
@@ -6873,7 +6873,7 @@ mod tests {
         let env = test_env(&tmp);
         let spec = resolve_install_spec(&env, &order).unwrap();
         verify_bundle_against_order(&path, &order, &spec, &verifier, &controls).unwrap();
-        *verifier.bundle_id_override.lock().unwrap() = Some("com.nckrtl.conn.cef-host".into());
+        *verifier.bundle_id_override.lock().unwrap() = Some("com.example.conn.cef-host".into());
         assert!(verify_bundle_against_order(&path, &order, &spec, &verifier, &controls).is_err());
     }
 
@@ -7162,7 +7162,7 @@ mod tests {
     async fn conn_server_restart_requested_and_done_kickstarts_running_job() {
         for (label, managed) in [
             ("dev.hardimpact.conn.server", true),
-            ("com.nckrtl.conn-server", false),
+            ("com.example.conn-server", false),
         ] {
             let (fetcher, server, orders) =
                 spawn_conn_server_archives(&[("0.8.1", COMMIT_V1, "v1.zip")]).await;
@@ -8199,7 +8199,7 @@ executable = "conn-old"
             Some(sample_cef_binding()),
             "old.zip",
         );
-        order.expected_bundle_id = "com.nckrtl.conn".into();
+        order.expected_bundle_id = "com.example.conn".into();
         let err = run_with_deps(
             &env,
             &fetcher,
@@ -8249,8 +8249,8 @@ executable = "conn-old"
             writer.finish().unwrap();
         }
         for (case, bytes) in [
-            ("Commander.app", zip("Commander.app")),
-            ("Conn GPUI.app", zip("Conn GPUI.app")),
+            ("Conn Old.app", zip("Conn Old.app")),
+            ("Conn Preview.app", zip("Conn Preview.app")),
             ("Conn Dev.app", zip("Conn Dev.app")),
             ("conn.app", zip("conn.app")),
             ("Conn Server.app", zip("Conn Server.app")),

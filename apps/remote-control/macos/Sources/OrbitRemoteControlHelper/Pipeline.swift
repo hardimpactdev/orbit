@@ -80,7 +80,7 @@ struct FrameGuard<Frame> {
     }
 }
 
-/// Per-second stream metrics logged to stderr (`factory-portal.log`).
+/// Per-second stream metrics logged to stderr (`orbit-remote-control-helper.log`).
 struct StreamMetrics {
     private(set) var framesOut = 0
     private(set) var encodeMs: [Double] = []

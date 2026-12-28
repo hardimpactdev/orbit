@@ -406,7 +406,7 @@ fn a_systemd_unit_names_the_program_account_and_environment() {
 fn host_discovery_reads_only_the_current_launchd_label() {
     let dir = tempfile::tempdir().unwrap();
     for name in [
-        "com.nckrtl.conn-server",
+        "com.example.conn-server",
         "dev.hardimpact.conn.server-reload",
         "com.example",
     ] {

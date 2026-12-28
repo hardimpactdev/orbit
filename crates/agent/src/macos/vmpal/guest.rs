@@ -543,7 +543,7 @@ mod tests {
         let agents = home.path().join("Library/LaunchAgents");
         std::fs::create_dir_all(&agents).unwrap();
         assert_eq!(provider_launch_agent(home.path()), None);
-        std::fs::write(agents.join("com.nckrtl.conn-server.plist"), "").unwrap();
+        std::fs::write(agents.join("com.example.conn-server.plist"), "").unwrap();
         assert_eq!(provider_launch_agent(home.path()), None);
         let plist = agents.join("dev.hardimpact.conn.server.plist");
         std::fs::write(&plist, "").unwrap();

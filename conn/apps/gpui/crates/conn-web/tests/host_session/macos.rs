@@ -128,7 +128,7 @@ const TESTS: &[(&str, fn())] = &[
         idle_recovery_skips_the_departing_hosts_final_hello,
     ),
     (
-        "racing_commanders_share_one_host",
+        "racing_conn_mac_share_one_host",
         racing_conn_mac_share_one_host,
     ),
     (

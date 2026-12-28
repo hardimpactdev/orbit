@@ -194,7 +194,7 @@ const SCENARIOS: &[(&str, Scenario)] = &[
         an_any_https_template_never_reaches_http_or_blob_documents,
     ),
     (
-        "a_staged_host_spawns_renderers_after_commander_is_deleted",
+        "a_staged_host_spawns_renderers_after_conn_mac_is_deleted",
         a_staged_host_spawns_renderers_after_conn_mac_is_deleted,
     ),
     (
@@ -5108,7 +5108,7 @@ fn a_staged_host_spawns_renderers_after_conn_mac_is_deleted(session: &mut Sessio
         .expect("renderer pid on site A");
 
     // Conn's bundle goes away entirely.
-    let moved = apps.join("Commander-old.app");
+    let moved = apps.join("Conn-old.app");
     std::fs::rename(apps.join("Conn.app"), &moved).expect("rename Conn.app");
     std::fs::remove_dir_all(&moved).expect("delete Conn.app");
     assert!(!source.exists(), "the source bundle is gone");

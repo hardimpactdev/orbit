@@ -20,10 +20,6 @@ pub(crate) const RUNTIME_BUNDLE_NAME: &str = "Conn Web.bundle";
 
 /// Separate runtime pseudo-bundle identifier for `Conn Web.bundle`.
 const OFFICIAL_WEB_BUNDLE_ID: &str = "dev.hardimpact.conn.web";
-/// The identifier `Commander.app` wrote into the same cache slot. Its slots stay valid, so an
-/// upgrade reuses the installed runtime offline, and never replaces it under a Conn whose
-/// host still runs from it.
-const CONN_MAC_WEB_BUNDLE_ID: &str = "com.nckrtl.conn.web";
 
 /// Cache manifest schema version.
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -2185,10 +2181,7 @@ fn verify_slot_contents(
 
     // Verify `Conn Web.bundle/Contents/Info.plist` matches exact expected content.
     let actual_web_plist = fs::read_to_string(slot_dir.join(&web_plist_rel))?;
-    if ![OFFICIAL_WEB_BUNDLE_ID, CONN_MAC_WEB_BUNDLE_ID]
-        .into_iter()
-        .any(|id| actual_web_plist == official_runtime_bundle_plist(id))
-    {
+    if actual_web_plist != official_runtime_bundle_plist(OFFICIAL_WEB_BUNDLE_ID) {
         return Err(WebError::Integrity(
             "Conn Web.bundle/Contents/Info.plist was modified".into(),
         ));
@@ -2765,8 +2758,6 @@ mod tests {
         assert!(
             fs::read_to_string(&web_plist)?.contains("<string>dev.hardimpact.conn.web</string>")
         );
-        verify()?;
-        written_by("com.nckrtl.conn.web")?;
         verify()?;
         written_by("com.example.web")?;
         assert!(verify().is_err(), "a foreign identifier is refused");

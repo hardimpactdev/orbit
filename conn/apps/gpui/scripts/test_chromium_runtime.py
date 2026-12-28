@@ -424,7 +424,7 @@ class TestProductionCefPinAndContract(unittest.TestCase):
         self.assertEqual(policy["trusted_team_id"], "9SVJ4SYB9B")
         self.assertTrue(policy["library_validation_intact"])
         self.assertEqual(policy["entitlements"], [])
-        self.assertFalse(policy["commander_app_signing_enabled"])
+        self.assertFalse(policy["conn_app_signing_enabled"])
 
         wire = contract["wire_inputs"]
         self.assertFalse(wire["depends_on_conn_app"])

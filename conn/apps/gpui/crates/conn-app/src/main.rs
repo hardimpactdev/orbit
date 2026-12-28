@@ -2,7 +2,6 @@
 
 pub(crate) use conn_ui::a11y;
 mod app;
-mod app_transition;
 #[cfg(feature = "automation")]
 mod automation;
 #[cfg(all(target_os = "macos", feature = "badge-bench"))]
@@ -36,6 +35,7 @@ mod session_state;
 pub(crate) use conn_settings_ui as settings;
 mod shell;
 mod sidebar;
+mod state_owner;
 mod stderr_log;
 pub(crate) use conn_assets::superhero;
 pub(crate) use conn_panel_terminal::settings as terminal_settings;
@@ -225,7 +225,7 @@ fn main() {
     let running_bundle = update_check::RunningBundle::detect_at_launch();
     if guest.is_none() {
         // Before any state is read: the app's other bundles write the same files.
-        app_transition::own_the_state();
+        state_owner::own_the_state();
     }
     if conn_client::perf::enabled()
         && let Some(started) = process_start_epoch_ms()
