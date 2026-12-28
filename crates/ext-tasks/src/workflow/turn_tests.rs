@@ -176,6 +176,22 @@ async fn observed_failure(activity: Option<ThreadActivity>) -> (i64, Arc<Fake>) 
     (task, fake)
 }
 
+/// The delivery went on to its reviewer, whom the publication prompts in the background, and the implementer got no other
+/// prompt than its first.
+async fn assert_only_reviewed(fake: &Fake) {
+    let reviewed = async {
+        while prompts(fake).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let reviewed = tokio::time::timeout(Duration::from_secs(10), reviewed).await;
+    let prompts = prompts(fake);
+    reviewed.unwrap_or_else(|_| panic!("no reviewer was prompted: {prompts:?}"));
+    let review = format!("Independently review checked commit {HEAD}.");
+    let to_reviewer: Vec<_> = prompts.iter().map(|text| text.contains(&review)).collect();
+    assert_eq!(to_reviewer, [false, true], "{prompts:?}");
+}
+
 fn failed_run() -> ThreadActivity {
     run_answer("run-1", "failed", Some(TurnFailureReason::ServerError))
 }
@@ -240,7 +256,7 @@ async fn turn_failure_reconciles_real_state_takes_a_valid_receipt(_app: Applicat
         observe(fake.host(), &event).await.unwrap();
     }
     assert_delivered(task, &fake).await;
-    assert_eq!(prompts(&fake).len(), 1);
+    assert_only_reviewed(&fake).await;
     assert_eq!(streak(task).await, None);
 }
 
@@ -439,7 +455,7 @@ async fn turn_failure_reconciles_real_state_settles_a_run_a_restart_continued(_a
             .unwrap()
     );
     assert_delivered(task, &fake).await;
-    assert_eq!(prompts(&fake).len(), 1);
+    assert_only_reviewed(&fake).await;
 }
 
 #[laravel::test(app = app)]
@@ -493,7 +509,7 @@ async fn turn_failure_reconciles_real_state_takes_a_receipt_before_a_hard_stop(_
     settled.instance_id = u64::try_from(INSTANCE).unwrap();
     observe(Arc::clone(&host), &settled).await.unwrap();
     assert_delivered(task, &fake).await;
-    assert_eq!(prompts(&fake).len(), 1);
+    assert_only_reviewed(&fake).await;
     let (reason, outcome, retries, at, recovered) = history(task, "run-1").await.unwrap();
     assert_eq!(
         (reason.as_str(), outcome.as_str()),
@@ -525,7 +541,7 @@ async fn turn_failure_reconciles_real_state_waits_for_an_unreadable_receipt(_app
         .await
         .unwrap();
     assert_delivered(task, &fake).await;
-    assert_eq!(prompts(&fake).len(), 1);
+    assert_only_reviewed(&fake).await;
 }
 
 /// The task checkout at [`HEAD`] with `pending` not committed.
@@ -603,7 +619,7 @@ async fn turn_failure_beside_an_unreadable_checkout_waits_for_its_handoff(_app: 
         .await
         .unwrap();
     assert_delivered(task, &fake).await;
-    assert_eq!(prompts(&fake).len(), 1);
+    assert_only_reviewed(&fake).await;
 }
 
 /// Orbit learns of a failure an hour late: the wait for its receipt still starts at the first look, both before the retry
@@ -654,7 +670,7 @@ async fn turn_failure_reconciles_real_state_takes_a_cut_off_runs_receipt_past_a_
             .unwrap()
     );
     assert_delivered(task, &fake).await;
-    assert_eq!(prompts(&fake).len(), 1);
+    assert_only_reviewed(&fake).await;
 }
 
 /// The receipts are read again before a due retry goes out. One that cannot be read spends nothing, and a valid one
@@ -674,7 +690,7 @@ async fn turn_failure_reconciles_real_state_reads_the_receipt_again_before_dispa
     receipt_reads(&fake, valid_delivery());
     crate::retries::tick_at(&host, next).await.unwrap();
     assert_delivered(task, &fake).await;
-    assert_eq!(prompts(&fake).len(), 1);
+    assert_only_reviewed(&fake).await;
     assert_eq!(streak(task).await, None);
 }
 
