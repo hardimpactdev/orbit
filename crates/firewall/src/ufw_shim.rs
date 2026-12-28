@@ -24,7 +24,7 @@ const UFW: &str = "ufw";
 const UFW_LIMIT: Duration = Duration::from_secs(60);
 /// The bound of one `ufw` call of a change that can still be taken back: one that takes longer hangs.
 const CHANGE_LIMIT: Duration = Duration::from_secs(4);
-/// How many rules a change adds or deletes before it knows how long the way back takes for one.
+/// How many rules a change adds before it knows how long the way back takes for one.
 const GUESSED: usize = 2;
 /// The most output kept from one `ufw` call; `show added` lists a host's rules.
 const UFW_OUTPUT: usize = 1024 * 1024;
@@ -133,16 +133,16 @@ pub enum ClusterLanStep {
     Replace,
     /// Adds those that are missing, beside Orbit's other ones, which it names.
     Add,
-    /// Deletes them. They are Orbit's own, as [`Self::Add`] named them: it reads nothing.
+    /// Deletes them. They are Orbit's own, as [`Self::Add`] named them: it reads nothing. There is no way back from it.
     Delete,
     /// Goes back to the confirmed rules: adds those that are missing, then deletes what the change added. It is given no
     /// rules and reads nothing.
     Undo,
 }
 
-/// What [`ClusterLanStep::Add`] and [`ClusterLanStep::Delete`] did in `ufw`, and how long its commands took. They start
-/// none that [`ClusterLanStep::Undo`] could not take back in time with all others. How long that takes is measured: a step
-/// with more than [`GUESSED`] rules takes one back and makes it again before it goes on.
+/// What [`ClusterLanStep::Add`] did in `ufw`, and how long its commands took. It starts none that
+/// [`ClusterLanStep::Undo`] could not take back in time with all others. How long that takes is measured: with more than
+/// [`GUESSED`] rules it takes one back and adds it again before it goes on.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct ClusterLanChange {
@@ -153,8 +153,7 @@ pub struct ClusterLanChange {
     /// The rules that are to be deleted for that. One is in here before the command that adds it starts: a command that is
     /// cut off may have done its work.
     pub added: Vec<ClusterLanAllow>,
-    /// The confirmed rules that are to be added for that: those the change deleted, by the same rule, and those that were
-    /// missing before.
+    /// The confirmed rules that are to be added for that: they were missing before.
     pub missing: Vec<ClusterLanAllow>,
     /// The longest time an `allow`, a `delete` and any command took.
     allow: Option<Sample>,
@@ -557,7 +556,7 @@ impl Ufw<'_> {
 
     /// Whether what it does now can still be taken back.
     fn can_be_undone(&self) -> bool {
-        matches!(self.step, ClusterLanStep::Add | ClusterLanStep::Delete)
+        self.step == ClusterLanStep::Add
     }
 
     fn run(&self, args: &[&str]) -> io::Result<Option<String>> {
@@ -595,7 +594,7 @@ impl Ufw<'_> {
         let measures = self.can_be_undone() && rules.len() > GUESSED;
         for (at, rule) in rules.enumerate() {
             if self.can_be_undone() {
-                self.record(verb, rule)?;
+                self.record(rule)?;
             }
             self.edit(verb, rule)?;
             if measures && at + 1 == GUESSED && self.change().sample(verb.back()).is_none() {
@@ -638,19 +637,19 @@ impl Ufw<'_> {
         Ok(())
     }
 
-    /// Puts on record what taking `verb` back for `rule` needs, unless there is no time to do that afterwards.
-    fn record(&self, verb: Verb, rule: ClusterLanAllow) -> io::Result<()> {
+    /// Puts `rule` on record before it is added, unless there is no time to take that back afterwards. A confirmed rule
+    /// that was missing is on record already, and stays.
+    fn record(&self, rule: ClusterLanAllow) -> io::Result<()> {
         let mut change = self.change();
-        let before = change.clone();
-        match (verb, change.confirmed.contains(&rule)) {
-            (Verb::Allow, false) => change.added.push(rule),
-            (Verb::Delete, true) => change.missing.push(rule),
-            // A confirmed rule that was missing is on record already, and any other one that goes needs no way back.
-            (Verb::Allow, true) | (Verb::Delete, false) => {}
+        let new = !change.confirmed.contains(&rule);
+        if new {
+            change.added.push(rule);
         }
         drop(change);
-        self.spare(verb).map(drop).inspect_err(|_| {
-            *self.change() = before;
+        self.spare(Verb::Allow).map(drop).inspect_err(|_| {
+            if new {
+                self.change().added.pop();
+            }
         })
     }
 

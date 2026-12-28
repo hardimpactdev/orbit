@@ -1007,7 +1007,9 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         self.load_confirmed(&confirmed).map(drop)
     }
 
-    /// Carries out what an order `sent`, with `part` of the node's facts.
+    /// Carries out what an order `sent`, with `part` of the node's facts. The order is about something else than the
+    /// snapshot, so rules that `ufw` still has to delete do not fail it: the node reports that it did not apply the
+    /// snapshot yet, and goes on with its next repair.
     fn configure(
         &self,
         sent: &Sent,
@@ -1032,7 +1034,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         repaired
     }
 
-    /// `firewall.apply`: applies a newer snapshot. A repeat of the applied one touches nothing.
+    /// `firewall.apply`: applies a newer snapshot. A repeat of the applied one changes nothing.
     fn apply_snapshot(&self, input: &Apply) -> Result<Value, ActionError> {
         let _turn = self.turn(confirm::TURN).map_err(store_failure)?;
         let (mode, confirmed) = self.configured().map_err(store_failure)?;
@@ -1045,6 +1047,10 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             })
         };
         if !confirmed.is_older_than(&input.snapshot)? {
+            // It is not applied while `ufw` still holds rules that it takes away.
+            if self.applied(&confirmed).map_err(store_failure)? != confirmed.applied() {
+                self.load_confirmed(&confirmed).map_err(store_failure)?;
+            }
             return Ok(answer(&confirmed, false));
         }
         if let Some(id) = input.adds {
@@ -1075,9 +1081,21 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         }
         // On the facts the Hub confirmed: what a failed order left of the node's roles is no part of this one.
         let sent = Sent::Snapshot(Box::new(input.snapshot.clone()));
-        let (changed, diagnostics) = self
+        let transaction::Changed {
+            changed,
+            diagnostics,
+            unfinished,
+        } = self
             .change(&sent, None, Part::Nothing)
             .map_err(store_failure)?;
+        if let Some(error) = unfinished {
+            return Err(ActionError::coded(
+                "firewall.apply_failed",
+                format_args!(
+                    "the Hub confirmed the firewall, and ufw still admits addresses that it takes away until the next repair: {error}"
+                ),
+            ));
+        }
         let mut out = answer(&self.held().map_err(store_failure)?, changed);
         if !diagnostics.is_empty() {
             out["diagnostics"] = json!(diagnostics);
@@ -1128,7 +1146,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             transport_ports: stored.transport_ports,
             in_sync: live.map(|live| live.in_sync),
             wireguard_listen_port: self.local_wireguard_port(),
-            applied: stored.applied(),
+            applied: self.applied(&stored)?,
             unconfirmed: self.standing(&stored, detected.unwrap_or(mode)),
             emergency_open,
         }))
@@ -1139,7 +1157,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
     fn list(&self) -> Result<Report, String> {
         let stored = self.held()?;
         self.confirmed_firewall(&stored)
-            .list(stored.applied())
+            .list(self.applied(&stored)?)
             .map_err(|error| error.to_string())
     }
 
@@ -3820,11 +3838,7 @@ pub(crate) mod tests {
 
             // A snapshot that is not applied leaves that agent the former table too.
             host.sync_ufw_cluster_lan = |_, _, step, _, _| match step {
-                ClusterLanStep::Add => Ok(ClusterLanSync {
-                    stale: vec![lan(41, ClusterLanProtocol::Udp, 51820)],
-                    ..Default::default()
-                }),
-                ClusterLanStep::Delete => Err("ufw refused".into()),
+                ClusterLanStep::Add => Err("ufw refused".into()),
                 _ => Ok(Default::default()),
             };
             if mode == PolicyMode::Coexist {

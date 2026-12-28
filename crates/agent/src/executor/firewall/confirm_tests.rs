@@ -217,12 +217,10 @@ fn in_memory(
             held.extend(&change.added);
         }
         ClusterLanStep::Delete => {
-            change.missing.extend(asked);
             *held = other;
         }
         _ => {
             held.retain(|rule| !change.added.contains(rule));
-            held.extend(&change.missing);
         }
     }
     sync.changed = *held != before;
@@ -1185,16 +1183,16 @@ fn a_restore_that_fails_is_tried_again_until_it_works() {
     assert!(!look().repairs_itself());
 }
 
-/// Every `ufw` step can outlast the window, with an answer that comes late or with none.
+/// Adding to `ufw` can outlast the window, with an answer that comes late or with none.
 #[test]
 fn a_ufw_step_that_outlasts_the_window_never_keeps_the_candidate() {
-    static SLOW: Mutex<Option<(ClusterLanStep, bool)>> = Mutex::new(None);
+    static SLOW: Mutex<Option<bool>> = Mutex::new(None);
     let slow: SyncUfw = |prefix, allows, step, until, change| {
         let done = in_memory(prefix, allows, step, until, change);
         let slow = *SLOW.lock().unwrap();
-        match slow.filter(|(slow, _)| *slow == step) {
+        match slow.filter(|_| step == ClusterLanStep::Add) {
             None => done,
-            Some((_, answers)) => {
+            Some(answers) => {
                 let until = until.expect("a candidate has a deadline");
                 std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
                 if answers {
@@ -1205,12 +1203,7 @@ fn a_ufw_step_that_outlasts_the_window_never_keeps_the_candidate() {
             }
         }
     };
-    for (step, answers) in [
-        (ClusterLanStep::Add, true),
-        (ClusterLanStep::Add, false),
-        (ClusterLanStep::Delete, true),
-        (ClusterLanStep::Delete, false),
-    ] {
+    for answers in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let mut roles = settings(&dir);
         roles.prefix = "outlast".into();
@@ -1229,61 +1222,58 @@ fn a_ufw_step_that_outlasts_the_window_never_keeps_the_candidate() {
             .unwrap();
         let before = (kernel.ruleset(), in_ufw(), host.held().unwrap());
 
-        *SLOW.lock().unwrap() = Some((step, answers));
+        *SLOW.lock().unwrap() = Some(answers);
         host.limit = Duration::from_secs(1);
         let next = only(snapshot(2, Vec::new(), vec![router(21, 443)]));
         let error = host.apply_snapshot(&next).unwrap_err();
-        assert_eq!(error.code(), "firewall.unconfirmed", "{step:?}: {error}");
-        let questions = 1 + usize::from(step == ClusterLanStep::Delete);
-        assert_eq!(asked.load(Ordering::SeqCst), questions, "{step:?}");
+        assert_eq!(error.code(), "firewall.unconfirmed", "{error}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "no time is left to ask");
         let after = || (kernel.ruleset(), in_ufw(), host.held().unwrap());
-        assert_eq!(after(), before, "{step:?}, answers: {answers}");
+        assert_eq!(after(), before, "answers: {answers}");
         host.restore(|| panic!("the mode is known")).unwrap();
-        assert_eq!(after(), before, "{step:?}, answers: {answers}, restarted");
+        assert_eq!(after(), before, "answers: {answers}, restarted");
     }
 }
 
 /// A killed `ufw` can be stuck in the kernel. The confirmed table comes back without it.
 #[test]
 fn a_ufw_that_does_not_end_never_holds_the_candidate() {
-    /// The step that is stuck, and those that wait in it.
-    static STUCK: Mutex<Option<ClusterLanStep>> = Mutex::new(None);
+    /// Whether adding is stuck, and those that wait in it.
+    static STUCK: Mutex<bool> = Mutex::new(false);
     static FREED: std::sync::Condvar = std::sync::Condvar::new();
-    for stuck in [ClusterLanStep::Add, ClusterLanStep::Delete] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut roles = settings(&dir);
-        roles.prefix = "stuck".into();
-        let kernel = TestKernel::confirmed_by(|_| Ok(()));
-        let mut host = kernel.host(&roles);
-        host.sync_ufw_cluster_lan = |prefix, allows, step, until, change| {
-            let done = in_memory(prefix, allows, step, until, change);
-            let held = STUCK.lock().unwrap();
-            drop(
-                FREED
-                    .wait_while(held, |stuck| *stuck == Some(step))
-                    .unwrap(),
-            );
-            done
-        };
-        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
-        host.apply_snapshot(&only(snapshot(1, Vec::new(), vec![router(20, 443)])))
-            .unwrap();
-        let state = || {
-            let ufw = UFW.lock().unwrap()[&roles.prefix].clone();
-            (kernel.ruleset(), ufw, host.held().unwrap())
-        };
-        let before = state();
-        *STUCK.lock().unwrap() = Some(stuck);
-        let mut slow = kernel.host(&roles);
-        slow.sync_ufw_cluster_lan = host.sync_ufw_cluster_lan;
-        slow.limit = Duration::from_secs(1);
-        let next = only(snapshot(2, Vec::new(), vec![router(21, 443)]));
-        let error = slow.apply_snapshot(&next).unwrap_err();
-        assert_eq!(error.code(), "firewall.unconfirmed", "{stuck:?}: {error}");
-        assert_eq!(state(), before, "{stuck:?} is still stuck");
-        *STUCK.lock().unwrap() = None;
-        FREED.notify_all();
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut roles = settings(&dir);
+    roles.prefix = "stuck".into();
+    let kernel = TestKernel::confirmed_by(|_| Ok(()));
+    let mut host = kernel.host(&roles);
+    host.sync_ufw_cluster_lan = |prefix, allows, step, until, change| {
+        let done = in_memory(prefix, allows, step, until, change);
+        let held = STUCK.lock().unwrap();
+        drop(
+            FREED
+                .wait_while(held, |stuck| *stuck && step == ClusterLanStep::Add)
+                .unwrap(),
+        );
+        done
+    };
+    host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+    host.apply_snapshot(&only(snapshot(1, Vec::new(), vec![router(20, 443)])))
+        .unwrap();
+    let state = || {
+        let ufw = UFW.lock().unwrap()[&roles.prefix].clone();
+        (kernel.ruleset(), ufw, host.held().unwrap())
+    };
+    let before = state();
+    *STUCK.lock().unwrap() = true;
+    let mut slow = kernel.host(&roles);
+    slow.sync_ufw_cluster_lan = host.sync_ufw_cluster_lan;
+    slow.limit = Duration::from_secs(1);
+    let next = only(snapshot(2, Vec::new(), vec![router(21, 443)]));
+    let error = slow.apply_snapshot(&next).unwrap_err();
+    assert_eq!(error.code(), "firewall.unconfirmed", "{error}");
+    assert_eq!(state(), before, "it is still stuck");
+    *STUCK.lock().unwrap() = false;
+    FREED.notify_all();
 }
 
 /// The whole time as it is on a node, with a `ufw` that is slow at every single command: whenever the change fails, `ufw`
@@ -1334,7 +1324,7 @@ fn a_ufw_at_any_pace_has_the_confirmed_rules_back_in_time() {
     let ends: Vec<_> = ends.iter().collect();
     println!("{ends:?}");
     for (when, pace, applied, _) in ends {
-        let fits = pace.parse::<f64>().unwrap() <= 2.0;
+        let fits = pace.parse::<f64>().unwrap() <= 3.0;
         assert_eq!(applied, fits, "{when} {pace}");
     }
 }
@@ -1349,7 +1339,20 @@ struct Case {
     /// What `load` of the [`Program`] holds.
     load: Option<&'static str>,
     answers: bool,
-    applied: bool,
+    ends: Ends,
+}
+
+/// How a change ended when the order did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    /// It is applied.
+    Applied,
+    /// It is confirmed and saved. `ufw` has yet to delete what it takes away, and the node does not call it applied.
+    Cleaning,
+    /// All is as before.
+    Reverted,
+    /// The same, but `ufw` has yet to delete what the change added.
+    RevertedLate,
 }
 
 impl Case {
@@ -1360,8 +1363,11 @@ impl Case {
         let mut roles = settings(&dir);
         roles.prefix = format!("many-{name}");
         let ufw = Program::new(&roles.prefix);
+        let answered = Arc::new(Mutex::new(None));
+        let at = Arc::clone(&answered);
         let kernel = TestKernel::confirmed_until(move |applied, until| {
             if answers || applied.revision == 1 {
+                *at.lock().unwrap() = Some(std::time::Instant::now());
                 return Ok(());
             }
             std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
@@ -1376,7 +1382,7 @@ impl Case {
         };
         let first = snapshot(1, Vec::new(), peers(101, case.peers.0));
         host.apply_snapshot(&only(first)).unwrap();
-        let (table, rules) = (kernel.ruleset(), ufw.rules());
+        let (table, rules) = (kernel.table.borrow().clone(), ufw.rules());
         assert_eq!(rules.len(), 1 + usize::from(case.peers.0));
         for (command, cost) in [
             ("status", case.costs[0]),
@@ -1395,27 +1401,59 @@ impl Case {
         let answer = host.apply_snapshot(&only(next.clone()));
         let took = started.elapsed();
         println!("{name}: {took:?} {answer:?}");
-        assert_eq!(answer.is_ok(), case.applied, "{name}: {answer:?}");
-        let now = ufw.rules();
+        assert_eq!(
+            answer.is_ok(),
+            case.ends == Ends::Applied,
+            "{name}: {answer:?}"
+        );
+        assert!(took < Duration::from_secs(30), "{name}: {took:?}");
+        let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
+        let (now, state) = (ufw.rules(), look());
         assert!(now.contains(Program::FOREIGN), "{name}");
-        if case.applied {
-            assert!(took < super::LIMIT, "{name}: {took:?}");
-            assert_eq!(kernel.applied(&roles), Some(next.applied()), "{name}");
-            assert_eq!(now.len(), 1 + usize::from(case.peers.1), "{name}");
-            assert!(rules.intersection(&now).eq([Program::FOREIGN]), "{name}");
-        } else {
-            assert!(took < Duration::from_secs(30), "{name}: {took:?}");
-            assert_eq!(kernel.applied(&roles).unwrap().revision, 1, "{name}");
-            assert_eq!(kernel.ruleset(), table, "{name}");
-            assert_eq!(now, rules, "{name}");
+        let is_kept = matches!(case.ends, Ends::Applied | Ends::Cleaning);
+        let saved = if is_kept { 2 } else { 1 };
+        assert_eq!(host.held().unwrap().revision, saved, "{name}");
+        assert_eq!(*kernel.table.borrow() == table, !is_kept, "{name}");
+        if is_kept {
+            let window = answered.lock().unwrap().unwrap().duration_since(started);
+            assert!(window < super::LIMIT, "{name}: {window:?}");
         }
-        let state = host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
-        assert!(!state.repairs_itself(), "{name}: {state:?}");
+        let applied = if case.ends == Ends::Applied { 2 } else { 1 };
+        assert_eq!(state.applied.unwrap().revision, applied, "{name}");
+        let (former, new) = (usize::from(case.peers.0), usize::from(case.peers.1));
+        match case.ends {
+            Ends::Applied => {
+                assert!(took < super::LIMIT, "{name}: {took:?}");
+                assert_eq!(now.len(), 1 + new, "{name}");
+                assert!(rules.intersection(&now).eq([Program::FOREIGN]), "{name}");
+            }
+            Ends::Cleaning => {
+                assert_eq!(now.difference(&rules).count(), new, "{name}");
+                assert!(now.len() < 1 + former + new, "{name}: some are gone");
+            }
+            Ends::Reverted => assert_eq!(now, rules, "{name}"),
+            Ends::RevertedLate => assert!(now.is_superset(&rules), "{name}: {now:?}"),
+        }
+        let is_done = matches!(case.ends, Ends::Applied | Ends::Reverted);
+        assert_eq!(state.repairs_itself(), !is_done, "{name}: {state:?}");
+        // The next repair finishes what is left, here once `ufw` is fast again.
+        for cost in ["cost-status", "cost-show", "cost-allow", "cost---force"] {
+            fs::remove_file(ufw.path(cost)).unwrap();
+        }
+        let _ = fs::remove_file(ufw.path("load"));
+        host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+        assert_eq!(look().applied.unwrap().revision, saved, "{name}");
+        assert_eq!(
+            ufw.rules().len(),
+            1 + if is_kept { new } else { former },
+            "{name}"
+        );
+        assert!(!look().repairs_itself(), "{name}");
     }
 }
 
-/// Many Cluster LAN peers change on a busy host, with the real limits. Either all of it is kept in time, or `ufw` has
-/// exactly the confirmed rules again within 30 seconds, and no repair has anything left to do.
+/// Many Cluster LAN peers change on a busy host, with the real limits. Once the Hub answered, all
+/// of it is kept. Without that, the confirmed table and every confirmed rule are there within 30 seconds.
 #[test]
 #[ignore = "waits in real time for a slow program"]
 fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
@@ -1426,7 +1464,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             costs: ["0.5", "0.5", "0.5"],
             load: None,
             answers: true,
-            applied: true,
+            ends: Ends::Applied,
         },
         Case {
             name: "ten-replaced",
@@ -1434,7 +1472,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             costs: ["0.5", "0.5", "0.5"],
             load: None,
             answers: true,
-            applied: true,
+            ends: Ends::Applied,
         },
         Case {
             name: "sixteen-leave",
@@ -1442,7 +1480,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             costs: ["0.9", "0.9", "0.26"],
             load: None,
             answers: true,
-            applied: true,
+            ends: Ends::Applied,
         },
         // It has to stop while it adds.
         Case {
@@ -1451,16 +1489,15 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             costs: ["0.9", "0.9", "0.26"],
             load: None,
             answers: true,
-            applied: false,
+            ends: Ends::Reverted,
         },
-        // It has to stop while it deletes.
         Case {
             name: "sixteen-become-eight",
             peers: (16, 8),
             costs: ["0.9", "0.9", "0.26"],
             load: None,
             answers: true,
-            applied: false,
+            ends: Ends::Applied,
         },
         // The Hub never answers, and what was added takes longer to delete than its last 8 seconds.
         Case {
@@ -1469,16 +1506,16 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             costs: ["0.5", "0.5", "0.9"],
             load: None,
             answers: false,
-            applied: false,
+            ends: Ends::Reverted,
         },
-        // Nothing before the first deletion, or the first `allow`, tells how slow the way back is.
+        // Nothing before the first deletion tells how slow the way back is.
         Case {
             name: "slow-deletions",
             peers: (16, 16),
             costs: ["0.1", "0.26", "0.9"],
             load: None,
             answers: false,
-            applied: false,
+            ends: Ends::Reverted,
         },
         Case {
             name: "slow-allows",
@@ -1486,7 +1523,16 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
             costs: ["0.1", "2", "0.1"],
             load: None,
             answers: true,
-            applied: false,
+            ends: Ends::Applied,
+        },
+        // The Hub confirmed it, and deleting takes longer than the order has.
+        Case {
+            name: "slow-cleaning",
+            peers: (16, 2),
+            costs: ["0.5", "0.5", "2.5"],
+            load: None,
+            answers: true,
+            ends: Ends::Cleaning,
         },
     ];
     std::thread::scope(|scope| {
@@ -1496,7 +1542,7 @@ fn many_peers_on_a_slow_ufw_are_all_replaced_or_none_is() {
     });
 }
 
-/// The host gets busier in the middle of a change, so what `ufw` needed for the way back at first says too little.
+/// The host gets busier in the middle of a change, or only when it is taken back.
 #[test]
 #[ignore = "waits in real time for a slow program"]
 fn a_ufw_that_slows_down_halfway_has_the_confirmed_rules_back_in_time() {
@@ -1508,7 +1554,7 @@ fn a_ufw_that_slows_down_halfway_has_the_confirmed_rules_back_in_time() {
             costs: none,
             load: Some("5 0.5 1.2"),
             answers: true,
-            applied: false,
+            ends: Ends::Applied,
         },
         Case {
             name: "busier-while-adding",
@@ -1516,7 +1562,16 @@ fn a_ufw_that_slows_down_halfway_has_the_confirmed_rules_back_in_time() {
             costs: none,
             load: Some("7 0.3 0.9"),
             answers: false,
-            applied: false,
+            ends: Ends::Reverted,
+        },
+        // Nothing foretells this one. The confirmed rules were never gone, and the table does not wait.
+        Case {
+            name: "busier-going-back",
+            peers: (16, 16),
+            costs: none,
+            load: Some("20 0.3 1.2"),
+            answers: false,
+            ends: Ends::RevertedLate,
         },
     ];
     std::thread::scope(|scope| {
@@ -1529,66 +1584,128 @@ fn a_ufw_that_slows_down_halfway_has_the_confirmed_rules_back_in_time() {
 /// A Cluster Router gets another LAN address, the Hub confirms it, and `ufw` does not delete an allow of the former one.
 #[test]
 fn a_router_whose_former_address_stays_in_ufw_is_not_applied() {
-    for refused in ["192.168.6.20:tcp:443", "-cluster-lan:"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut roles = settings(&dir);
-        roles.prefix = "router".into();
-        let ufw = Program::new(&roles.prefix);
-        let asked = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&asked);
-        let kernel = TestKernel::confirmed_by(move |_| {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        });
-        let mut host = kernel.host(&roles);
-        host.sync_ufw_cluster_lan = Program::sync;
-        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
-        let at = |last| vec![router(last, 80), router(last, 443)];
-        host.apply_snapshot(&only(snapshot(1, Vec::new(), at(20))))
-            .unwrap();
-        let (table, rules) = (kernel.ruleset(), ufw.rules());
-        let admits = |address: &str| {
-            let rules = ufw.rules();
-            rules.iter().filter(|rule| rule.contains(address)).count()
-        };
-        assert_eq!((rules.len(), admits("from 192.168.6.20 ")), (3, 2));
+    let dir = tempfile::tempdir().unwrap();
+    let mut roles = settings(&dir);
+    roles.prefix = "router".into();
+    let ufw = Program::new(&roles.prefix);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let kernel = TestKernel::confirmed_by(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let mut host = kernel.host(&roles);
+    host.sync_ufw_cluster_lan = Program::sync;
+    fs::create_dir_all(roles.role_marks()).unwrap();
+    host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+    let at = |last| vec![router(last, 80), router(last, 443)];
+    let first = snapshot(1, Vec::new(), at(20));
+    host.apply_snapshot(&only(first.clone())).unwrap();
+    let admits = |last: u8| {
+        let from = format!("from 192.168.6.{last} ");
+        ufw.rules()
+            .iter()
+            .filter(|rule| rule.contains(&from))
+            .count()
+    };
+    let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
+    assert_eq!((admits(20), admits(21)), (2, 0));
 
-        fs::write(ufw.path("refuse"), refused).unwrap();
-        let next = snapshot(2, Vec::new(), at(21));
+    fs::write(ufw.path("refuse"), "192.168.6.20:tcp:443").unwrap();
+    let next = snapshot(2, Vec::new(), at(21));
+    // The Hub sends it again, and the agent restarts. As long as the former address is admitted it is not applied.
+    let not_applied = || {
+        let state = look();
+        assert_eq!(state.applied, Some(first.applied()));
+        assert_eq!(host.list().unwrap().applied, Some(first.applied()));
+        assert!(state.needs_reconcile() && state.repairs_itself());
+        assert_eq!((admits(20), admits(21)), (1, 2));
+        assert!(ufw.rules().contains(Program::FOREIGN));
+    };
+    for _ in 0..2 {
         let error = host.apply_snapshot(&only(next.clone())).unwrap_err();
         assert_eq!(error.code(), "firewall.apply_failed", "{error}");
-        assert_eq!(asked.load(Ordering::SeqCst), 2, "the Hub did confirm it");
-        assert_eq!(kernel.applied(&roles).unwrap().revision, 1);
-        assert_eq!(kernel.ruleset(), table);
-        let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
-        if refused.starts_with('-') {
-            // `ufw` does not give the new address back either: that stays on record until it does.
-            assert!(error.to_string().contains("restore: "), "{error}");
-            assert!(look().repairs_itself());
-            host.repair(|| Some(PolicyMode::Coexist)).unwrap_err();
-            fs::remove_file(ufw.path("refuse")).unwrap();
-            host.repair(|| Some(PolicyMode::Coexist)).unwrap();
-        }
-        // The allow that was already gone is back, and the new address has none.
-        assert_eq!(ufw.rules(), rules);
-        assert!(!look().repairs_itself());
-        kernel.reboot();
-        host.restore(|| panic!("the mode is known")).unwrap();
-        assert_eq!((kernel.ruleset(), ufw.rules()), (table, rules.clone()));
-
-        let _ = fs::remove_file(ufw.path("refuse"));
-        host.apply_snapshot(&only(next.clone())).unwrap();
-        for restarted in [false, true] {
-            if restarted {
-                kernel.reboot();
-                host.restore(|| panic!("the mode is known")).unwrap();
-            }
-            assert_eq!(kernel.applied(&roles), Some(next.applied()));
-            assert_eq!(admits("from 192.168.6.20 "), 0);
-            assert_eq!(admits("from 192.168.6.21 "), 2);
-            assert!(ufw.rules().contains(Program::FOREIGN));
-        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the Hub confirmed it once");
+        not_applied();
     }
+    let table = kernel.ruleset();
+    kernel.reboot();
+    host.restore(|| panic!("the mode is known")).unwrap_err();
+    assert_eq!(kernel.ruleset(), table, "the table does not wait for `ufw`");
+    not_applied();
+    // An order about a role is not held up, and does not hide it.
+    ordering(&host, || {
+        mark(&roles, "ingress");
+        Ok(())
+    })
+    .unwrap();
+    not_applied();
+    // Another change that the Hub does not confirm leaves it as it is, and one that it does takes it along.
+    let refused = HostFirewall {
+        confirm: &|applied, _| no_answer(applied),
+        ..kernel.host(&roles)
+    };
+    let refused = HostFirewall {
+        sync_ufw_cluster_lan: Program::sync,
+        ..refused
+    };
+    let third = snapshot(3, Vec::new(), at(22));
+    let error = refused.apply_snapshot(&only(third)).unwrap_err();
+    assert_eq!(error.code(), "firewall.unconfirmed", "{error}");
+    not_applied();
+
+    fs::remove_file(ufw.path("refuse")).unwrap();
+    host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+    for restarted in [false, true] {
+        if restarted {
+            kernel.reboot();
+            host.restore(|| panic!("the mode is known")).unwrap();
+        }
+        let state = look();
+        assert_eq!(state.applied, Some(next.applied()));
+        assert!(!state.needs_reconcile() && !state.repairs_itself());
+        assert_eq!((admits(20), admits(21)), (0, 2));
+        assert!(ufw.rules().contains(Program::FOREIGN));
+        let again = host.apply_snapshot(&only(next.clone())).unwrap();
+        assert_eq!(again["revision"], 2);
+    }
+    let back = snapshot(4, Vec::new(), at(20));
+    host.apply_snapshot(&only(back.clone())).unwrap();
+    assert_eq!(look().applied, Some(back.applied()));
+    assert_eq!((admits(20), admits(21)), (2, 0));
+}
+
+/// A role order brings a snapshot along. What `ufw` still has to delete neither fails it nor hides behind it.
+#[test]
+fn a_role_order_succeeds_while_ufw_still_deletes_and_the_snapshot_is_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut roles = settings(&dir);
+    roles.prefix = "role-cleaning".into();
+    let ufw = Program::new(&roles.prefix);
+    let kernel = TestKernel::confirmed_by(|_| Ok(()));
+    let mut host = kernel.host(&roles);
+    host.sync_ufw_cluster_lan = Program::sync;
+    fs::create_dir_all(roles.role_marks()).unwrap();
+    host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+    let first = snapshot(1, Vec::new(), vec![router(20, 443)]);
+    host.apply_snapshot(&only(first.clone())).unwrap();
+    fs::write(ufw.path("refuse"), "-cluster-lan:").unwrap();
+    let next = snapshot(2, Vec::new(), vec![router(21, 443)]);
+    let sent = Sent::Snapshot(Box::new(next.clone()));
+    ordering(&host, || {
+        mark(&roles, "ingress");
+        host.configure(&sent, None, Part::Role("ingress"))
+            .map_err(store_failure)
+    })
+    .unwrap();
+    let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
+    assert_eq!(look().applied, Some(first.applied()));
+    assert_eq!(look().unconfirmed, Some(Unconfirmed::Waiting));
+    fs::remove_file(ufw.path("refuse")).unwrap();
+    host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+    assert_eq!(look().applied, Some(next.applied()));
+    assert_eq!(look().unconfirmed, None);
+    assert_eq!(ufw.rules().len(), 2);
 }
 
 /// Only what an order changed counts as tried with it.

@@ -290,14 +290,13 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         assert!(text("rules").contains(kept), "{kept}: {}", text("rules"));
     }
     assert!(!text("calls").contains("delete"), "{}", text("calls"));
-    // Those are deleted without another look, and so is everything taken back.
+    // What it added is taken back without another look, and so are the others deleted once that is for good.
+    assert!(step(&[], ClusterLanStep::Undo).changed);
+    assert_eq!(text("rules"), before);
+    assert_eq!(text("calls").lines().count(), 1, "{}", text("calls"));
     assert!(step(&added.stale, ClusterLanStep::Delete).changed);
     assert!(!text("rules").contains("192.168.6.40") && !text("rules").contains("8443"));
     assert_eq!(text("calls").lines().count(), 2, "{}", text("calls"));
-    assert!(step(&[], ClusterLanStep::Undo).changed);
-    let sorted = |text: String| text.lines().map(str::to_owned).collect::<BTreeSet<_>>();
-    assert_eq!(sorted(text("rules")), sorted(before));
-    assert_eq!(text("calls").lines().count(), 3, "{}", text("calls"));
 
     // Replacing removes only stale orbit-cluster-lan rules and keeps unrelated rules intact.
     assert!(
@@ -587,7 +586,7 @@ fn the_real_ufw_takes_every_step_and_keeps_its_other_rules() {
     let former = rules();
     assert_eq!(former.len(), foreign.len() + 2);
 
-    // Taken back after a deletion that got only half way, and with rules on the ledger whose command changed nothing.
+    // Taken back with rules on the ledger whose command changed nothing.
     let change = Mutex::new(ClusterLanChange {
         confirmed: router(20).to_vec(),
         ..ClusterLanChange::default()
@@ -595,7 +594,6 @@ fn the_real_ufw_takes_every_step_and_keeps_its_other_rules() {
     let added = sync(&router(21), ClusterLanStep::Add, &change);
     assert_eq!(added.stale, router(20));
     assert_eq!(rules().len(), foreign.len() + 4);
-    sync(&added.stale[..1], ClusterLanStep::Delete, &change);
     change.lock().unwrap().missing.push(added.stale[1]);
     change.lock().unwrap().added.push(router(22)[0]);
     sync(&[], ClusterLanStep::Undo, &change);
@@ -694,19 +692,18 @@ fn a_change_keeps_the_time_that_taking_it_back_needs() {
     // It starts nothing that it could not take back.
     let change = Mutex::new(ClusterLanChange {
         any: Duration::from_millis(900),
-        ..ClusterLanChange::new(rules(2), start + Duration::from_secs(2))
+        ..ClusterLanChange::new(Vec::new(), start + Duration::from_secs(2))
     });
-    let refused = sync_cluster_lan_with(
-        "/none",
-        "orbit",
-        &rules(2),
-        ClusterLanStep::Delete,
-        None,
-        &change,
-    )
-    .unwrap_err();
+    let ufw = Ufw {
+        program: "/none",
+        prefix: "orbit",
+        step: ClusterLanStep::Add,
+        until: None,
+        change: &change,
+    };
+    let refused = ufw.edit_all(Verb::Allow, rules(2).into_iter()).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
-    assert_eq!(change.lock().unwrap().missing, Vec::new());
+    assert_eq!(change.lock().unwrap().added, Vec::new());
 }
 
 /// A change that never saw the way back runs it once. A confirmed rule that was missing before is there afterwards, also
@@ -747,9 +744,7 @@ fn a_change_measures_the_way_back_and_goes_back_to_the_confirmed_rules() {
     let stale = sync(&next, ClusterLanStep::Add, &change).stale;
     assert_eq!(stale, confirmed[..2]);
     assert_eq!(deletions(), [false, false, true, false, false, false]);
-    sync(&stale, ClusterLanStep::Delete, &change);
-    assert_eq!(deletions(), [true, true], "both are measured");
-    assert_eq!(rules().len(), 1 + next.len());
+    assert_eq!(rules().len(), 1 + 2 + next.len());
     sync(&[], ClusterLanStep::Undo, &change);
     assert_eq!(rules(), before);
     fs::remove_dir_all(dir).unwrap();

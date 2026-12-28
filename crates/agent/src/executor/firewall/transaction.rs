@@ -7,13 +7,16 @@
 //! A table that differs is a candidate. It is recorded before the kernel changes ([`Candidates`]), loaded, and saved
 //! once the node reached the Hub over a new connection ([`super::confirm`]). Without that the confirmed table comes back,
 //! by the same process or by the next one that starts. The time for all of it starts before the kernel changes, so work
-//! on `ufw` leaves less of it for the Hub. `ufw` gets the candidate's rules beside Orbit's confirmed ones, which go once
-//! the Hub answered and before the change is saved: without an answer there is none to bring back, and an address that
-//! the change takes away has lost its access when it counts as applied.
+//! on `ufw` leaves less of it for the Hub.
 //!
-//! What the change did in `ufw` is on a ledger ([`ClusterLanChange`]). No command starts, and no answer is waited for,
-//! unless all of that can still be taken back in time at the pace `ufw` showed for it. The kernel's table never waits for a
-//! `ufw` that does not end.
+//! On a shared host the change only adds to `ufw` until the Hub answered: Orbit's confirmed rules stay there beside the
+//! new ones, so going back never waits for a slow `ufw` to bring one of them back. What it added is on a ledger
+//! ([`ClusterLanChange`]). No command starts, and no answer is waited for, unless all of that can still be taken back in
+//! time at the pace `ufw` showed for it. The kernel's table never waits for a `ufw` that does not end.
+//!
+//! With the answer the new policy is the confirmed one and is saved. Only then do the rules it takes away leave `ufw`.
+//! Until they have, the node reports the former snapshot as the applied one ([`Cleaning`]): an address that lost its
+//! access must not keep it under the new one. The order that brought the snapshot fails, and the next repair goes on.
 //!
 //! Two kinds of change need no confirmation: temporary grants and database listeners, which are kept in files of their
 //! own, and what a step that moves the node's own transport needs ([`HostFirewall::moving`]), since the path to the Hub
@@ -37,6 +40,9 @@ use super::*;
 pub(super) struct Candidates {
     /// The table that is loaded, recorded before the kernel changed.
     waiting: Option<Waiting>,
+    /// The confirmed policy takes rules away that `ufw` may still hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleaning: Option<Cleaning>,
     /// The confirmed facts, with those of the node in their place that were put back. Without any there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reverted: Option<Facts>,
@@ -56,6 +62,12 @@ struct Waiting {
     table: Option<String>,
     /// What counts as put back once it is.
     tried: Facts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Cleaning {
+    /// The last snapshot whose rules `ufw` held alone.
+    former: Option<Applied>,
 }
 
 impl Candidates {
@@ -101,6 +113,26 @@ pub(super) fn render(mut content: Stored, facts: Facts, moved: Option<Moved>) ->
 
 type Loaded = (bool, Vec<String>);
 
+/// A change that is confirmed and saved.
+#[derive(Debug, Default)]
+pub(super) struct Changed {
+    pub changed: bool,
+    /// What `ufw` had to say.
+    pub diagnostics: Vec<String>,
+    /// Why `ufw` may still hold rules that the change takes away.
+    pub unfinished: Option<String>,
+}
+
+impl From<Loaded> for Changed {
+    fn from((changed, diagnostics): Loaded) -> Self {
+        Self {
+            changed,
+            diagnostics,
+            unfinished: None,
+        }
+    }
+}
+
 impl<N: Copy> HostFirewall<'_, N> {
     fn candidates_path(&self) -> PathBuf {
         Path::new(&self.roles.state).join("firewall/candidates.json")
@@ -142,7 +174,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             tracing::warn!(%error, "cannot read the firewall candidates");
             Candidates::default()
         });
-        if candidates.waiting.is_some() {
+        if candidates.waiting.is_some() || candidates.cleaning.is_some() {
             return Some(Unconfirmed::Waiting);
         }
         let node = self.facts(mode);
@@ -159,6 +191,14 @@ impl<N: Copy> HostFirewall<'_, N> {
         } else {
             Some(Unconfirmed::Untried)
         }
+    }
+
+    /// The snapshot the node says it applied: that of the confirmed policy once `ufw` holds no rule it takes away.
+    pub(super) fn applied(&self, held: &Stored) -> Result<Option<Applied>, String> {
+        Ok(match self.candidates()?.cleaning {
+            Some(cleaning) => cleaning.former,
+            None => held.applied(),
+        })
     }
 
     /// Whether a fact that was put back changed since, so that it has to be forgotten.
@@ -231,6 +271,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
     /// of Orbit's in `ufw`.
     pub(super) fn load_confirmed(&self, stored: &Stored) -> Result<Loaded, String> {
         let loaded = self.load_table(stored, ClusterLanStep::Replace, None, &Arc::default())?;
+        self.record(|candidates| candidates.cleaning = None)?;
         Ok((loaded.changed, loaded.diagnostics))
     }
 
@@ -332,7 +373,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         sent: &Sent,
         mode: Option<PolicyMode>,
         part: Part<'_>,
-    ) -> Result<Loaded, String> {
+    ) -> Result<Changed, String> {
         let confirmed = self.settled(mode)?;
         let next = self
             .content(&confirmed, sent)
@@ -341,7 +382,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             if *sent != Sent::Nothing {
                 return Err("firewall.mode_unknown: cannot apply new transport ports".into());
             }
-            return Ok((self.wait_for_mode(&next)?, Vec::new()));
+            return Ok((self.wait_for_mode(&next)?, Vec::new()).into());
         };
         let node = self.facts(mode.unwrap_or(held.facts.mode()));
         let reverted = self.candidates()?.put_back(&node, &held.facts);
@@ -372,22 +413,21 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         Ok(changed)
     }
 
-    /// Loads the table of `next` and keeps it once the Hub confirmed it. It is kept whole or not at all: when a part
-    /// fails, the table and the files of `confirmed` come back, so the revision the node reports is always the one its
-    /// table comes from. A table equal to the confirmed one needs no confirmation. `tried` is what counts as put back
-    /// afterwards.
+    /// Loads the table of `next` and keeps it once the Hub confirmed it. Before that it is kept whole or not at all: when
+    /// a part fails, the table and the files of `confirmed` come back. A table equal to the confirmed one needs no
+    /// confirmation. `tried` is what counts as put back afterwards.
     pub(super) fn transact(
         &self,
         confirmed: &Stored,
         next: &Stored,
         tried: Facts,
-    ) -> Result<Loaded, String> {
+    ) -> Result<Changed, String> {
         if next.table() == confirmed.table() {
             let loaded = self
                 .hold(next)
                 .map_err(|error| self.failed(confirmed, next, error))?;
             self.record(|candidates| candidates.reverted = Some(tried))?;
-            return Ok(loaded);
+            return Ok(loaded.into());
         }
         let Some(applied) = next.applied() else {
             return Err(unconfirmed(
@@ -411,6 +451,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             ))
         };
         let back = until + GIVE_BACK;
+        let cleaning = self.candidates()?.cleaning;
         let held = match confirmed.mode {
             Some(PolicyMode::Coexist) => confirmed.cluster_lan.clone(),
             _ => Vec::new(),
@@ -428,19 +469,15 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             if Instant::now() >= answer_by {
                 return Err(unconfirmed("the Hub's answer came too late"));
             }
-            // What the change takes away loses its access before the change counts.
+            let former = self.applied(confirmed)?;
             if !loaded.stale.is_empty() {
-                let step = ClusterLanStep::Delete;
-                in_time(self.ufw(&loaded.stale, step, Some(until), &change))?;
+                self.record(|candidates| candidates.cleaning = Some(Cleaning { former }))?;
             }
             self.keep(next)?;
-            Ok((
-                loaded.changed || !loaded.stale.is_empty(),
-                loaded.diagnostics,
-            ))
+            Ok(loaded)
         });
         let (kept, settled) = match kept {
-            Ok(loaded) => (Ok(loaded), true),
+            Ok(loaded) => (Ok(self.clean(loaded, back, &change)), true),
             Err(error) => match self.take_back(confirmed, &change, back + OVERRUN) {
                 Ok(()) => (Err(error), true),
                 Err(restore) => (Err(format!("{error}; restore: {restore}")), false),
@@ -451,12 +488,38 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             if settled {
                 candidates.waiting = None;
             }
+            match &kept {
+                Ok(changed) if changed.unfinished.is_none() => candidates.cleaning = None,
+                Ok(_) => {}
+                Err(_) => candidates.cleaning = cleaning,
+            }
             candidates.reverted = Some(tried);
         });
         if let Err(error) = recorded {
             tracing::warn!(%error, "cannot record how the firewall change ended");
         }
         kept
+    }
+
+    /// Deletes the rules from `ufw` that the change, now saved, takes away.
+    fn clean(
+        &self,
+        loaded: ClusterLanSync,
+        until: Instant,
+        change: &Arc<Mutex<ClusterLanChange>>,
+    ) -> Changed {
+        let mut changed = Changed {
+            changed: loaded.changed || !loaded.stale.is_empty(),
+            diagnostics: loaded.diagnostics,
+            unfinished: None,
+        };
+        if !loaded.stale.is_empty()
+            && let Err(error) = self.ufw(&loaded.stale, ClusterLanStep::Delete, Some(until), change)
+        {
+            tracing::warn!(%error, "ufw still admits addresses that the confirmed firewall takes away");
+            changed.unfinished = Some(error);
+        }
+        changed
     }
 
     /// Puts `confirmed` back after `next` failed with `error`, and answers the whole error.
