@@ -1939,14 +1939,43 @@ mod credential_check_tests {
 
     const SECRET: &str = "AIza-synthetic-secret-7f3a";
 
-    /// A stub `agy`: writes its pid, answers `initialize`, then answers `authenticate` with
+    /// How a stub records a value for its test: `record <file> <value>` writes beside the file
+    /// and renames it into place. A plain `>` makes the file before it writes to it, so a test
+    /// that sees the file could read it empty; a renamed file is whole as soon as it is there.
+    const RECORD: &str = r#"record() { printf '%s' "$2" > "$1.new" && mv "$1.new" "$1"; }"#;
+
+    /// How long a test waits for what a stub records. A stub that never records it fails the
+    /// test instead of hanging it.
+    const RECORDED_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// What a stub recorded at `path` ([`RECORD`]), once it is there.
+    async fn recorded(path: &Path) -> String {
+        placed(path).await;
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// Waits until `path` is in place, within [`RECORDED_WITHIN`].
+    async fn placed(path: &Path) {
+        let waited = std::time::Instant::now();
+        while !path.exists() {
+            assert!(
+                waited.elapsed() < RECORDED_WITHIN,
+                "{} is not there after {RECORDED_WITHIN:?}",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A stub `agy`: records its pid, answers `initialize`, then answers `authenticate` with
     /// `authenticate` (a shell line) or never.
     fn stub(root: &Path, authenticate: &str) -> PathBuf {
         let path = root.join("bin").join("agy");
         std::fs::create_dir_all(root.join("bin")).unwrap();
         let script = format!(
             r#"#!/bin/sh
-echo $$ > '{pid}'
+{RECORD}
+record '{pid}' "$$"
 while IFS= read -r line; do
   id=${{line##*,\"id\":}}
   id=${{id%%[,\}}]*}}
@@ -2167,6 +2196,9 @@ done
 
     /// [`session_stub`]; without `reply` the agent stores the session and never answers
     /// `session/new`. `.meta` comes last and whole (a rename), as a test waits for it.
+    ///
+    /// It records its pid, its goal socket and its app-data folder ([`RECORD`]), `app-data`
+    /// last: a test that finds `app-data` finds the other two as well.
     fn session_stub_replying(root: &Path, session_id: &str, reply: bool) -> PathBuf {
         let reply = if reply {
             format!(
@@ -2179,15 +2211,16 @@ done
         std::fs::create_dir_all(root.join("bin")).unwrap();
         let script = format!(
             r#"#!/bin/sh
-echo $$ > '{pid}'
+{RECORD}
 app=antigravity-acp
 prev=
 for arg in "$@"; do
   [ "$prev" = --app-data-dir ] && app="$arg"
   prev="$arg"
 done
-printf '%s' "$CONN_ANTIGRAVITY_GOAL_SOCKET" > '{goal_socket}'
-printf '%s' "$app" > '{app_data}'
+record '{pid}' "$$"
+record '{goal_socket}' "$CONN_ANTIGRAVITY_GOAL_SOCKET"
+record '{app_data}' "$app"
 while IFS= read -r line; do
   id=${{line##*,\"id\":}}
   id=${{id%%[,\}}]*}}
@@ -2296,13 +2329,8 @@ done
             .await
             .unwrap()
             .unwrap();
-        while !root.join("app-data").exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            std::fs::read_to_string(root.join("app-data")).unwrap(),
-            slot.relative
-        );
+        // The test sends the stub nothing, so the stub's last record is the sign that it runs.
+        assert_eq!(recorded(&root.join("app-data")).await, slot.relative);
         assert!(
             slot.dir
                 .join("acp_token.json")
@@ -2340,21 +2368,12 @@ done
         let root = fresh("cancel-session");
         let provider = provider(&root, &session_stub_replying(&root, SESSION, false));
         // The agent stores the session in its disposable app-data folder.
-        let (profile, recorded) = (provider.dirs.profile.clone(), root.join("app-data"));
+        let (profile, app_data) = (provider.dirs.profile.clone(), root.join("app-data"));
         let error = provider
             .credential_check(CredentialCheck {
                 abort: Box::pin(async move {
-                    loop {
-                        let stored = std::fs::read_to_string(&recorded).ok().map(|app| {
-                            profile
-                                .join(app)
-                                .join(format!("conversations/{SESSION}.meta"))
-                        });
-                        if stored.is_some_and(|meta| meta.exists()) {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
+                    let stored = profile.join(recorded(&app_data).await);
+                    placed(&stored.join(format!("conversations/{SESSION}.meta"))).await;
                 }),
                 on_step: Box::new(|_| {}),
             })
