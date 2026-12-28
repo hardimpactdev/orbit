@@ -1,0 +1,625 @@
+//! Orders on both transports: a real message bus with a node on it, beside the fake agent on NATS.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use chrono::Utc;
+use ed25519_dalek::VerifyingKey;
+use laravel::Application;
+use orbit_bus_client::client::Serving;
+use orbit_bus_client::{Client, Credentials};
+use orbit_bus_proto::{Refusal, code, fleet, order};
+use orbit_proto::node_key::{Certify, NodeKey};
+use orbit_proto::rpc::{self, Call as _, CancelOrder, CancelOrderReply};
+use orbit_proto::{ActionResult, action};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use super::*;
+use crate::bus::{Bus, fake::Agent};
+use crate::live_bus::LiveBus;
+use crate::presence::{self, ConnId, Presence};
+use crate::{bus_link, db};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const SECRET: &str = "synthetic-hunter2";
+
+fn app() -> Application {
+    crate::testing::testing_with(|state| {
+        let agent = Agent::new(|_, _| Ok(json!({"over": "nats"})));
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// A node whose agent is connected over NATS.
+async fn node(state: &AppState, name: &str, address: &str) {
+    db::insert_node(name, name, &[], Utc::now()).await.unwrap();
+    db::access::set_address(name, Some(address)).await.unwrap();
+    db::set_nats_key(name, name).await.unwrap();
+    let key = state.bus.agent().unwrap().seal_key(name);
+    db::record_seal_key(name, &key).await.unwrap();
+    presence::test_connect(state, name, ConnId::new("test", 1), Utc::now()).await;
+}
+
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    let ended = tokio::time::timeout(LIMIT, future).await;
+    ended.unwrap_or_else(|_| panic!("{what} takes too long"))
+}
+
+async fn until(what: &str, mut reached: impl FnMut() -> bool) {
+    within(what, async {
+        while !reached() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+async fn reached_over(state: &AppState, node: &str, transport: Transport) {
+    until("the move", || {
+        state.presence.transport(node) == Some(transport)
+    })
+    .await;
+}
+
+/// The bus of the fleet, on the node `a`, and the Hub on it.
+async fn live_bus(state: &AppState) -> LiveBus {
+    node(state, "a", "10.44.0.21").await;
+    let mut bus = LiveBus::down(state, "10.44.0.21").await;
+    db::set_role("a", orbit_proto::BUS_ROLE, "active", Utc::now())
+        .await
+        .unwrap();
+    bus.start().await;
+    laravel::task::spawn(bus_link::follow(state.clone()));
+    within("the bus", async {
+        while bus_link::usable(state).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    bus
+}
+
+/// What a node on the bus did with its orders: a small agent with a journal.
+struct Orders {
+    node: String,
+    hub: VerifyingKey,
+    /// Every order that arrived, also again.
+    came: Mutex<Vec<order::Order>>,
+    /// The orders that ran, once each.
+    ran: Mutex<Vec<String>>,
+    journal: Mutex<HashMap<String, ActionResult>>,
+    cancels: AtomicUsize,
+    /// How many calls went unanswered, and whether every one does now.
+    unheard: AtomicUsize,
+    deaf: AtomicBool,
+    /// What the next orders are refused with.
+    refusals: Mutex<VecDeque<Refusal>>,
+    /// The orders that run go on while this is true.
+    held: watch::Sender<bool>,
+}
+
+impl Orders {
+    fn ran(&self) -> Vec<String> {
+        self.ran.lock().unwrap().clone()
+    }
+
+    async fn order(&self, signed: &[u8]) -> Result<Bytes, Refusal> {
+        let now = Utc::now().timestamp();
+        let order = order::Order::verify(signed, self.hub.as_bytes(), &self.node, now)?;
+        let id = order.order_id.clone();
+        self.came.lock().unwrap().push(order);
+        if let Some(refusal) = self.refusals.lock().unwrap().pop_front() {
+            return Err(refusal);
+        }
+        let done = self.journal.lock().unwrap().contains_key(&id);
+        if !done && !self.ran.lock().unwrap().contains(&id) {
+            self.ran.lock().unwrap().push(id.clone());
+        }
+        let _ = self.held.subscribe().wait_for(|held| !*held).await;
+        let mut journal = self.journal.lock().unwrap();
+        let result = journal
+            .entry(id)
+            .or_insert_with(|| ActionResult::success(Uuid::nil(), json!({"over": "bus"})));
+        Ok(serde_json::to_vec(result).unwrap().into())
+    }
+
+    fn call(&self, request: &rpc::Request) -> Value {
+        let read = |field: &str| request.params[field].as_str().unwrap().to_owned();
+        let ended = self.journal.lock().unwrap().get(&read("id")).cloned();
+        let running = self.ran.lock().unwrap().contains(&read("id"));
+        if request.kind == CancelOrder::KIND {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            let reply = match (ended, running) {
+                (Some(_), _) => CancelOrderReply::Finished,
+                (None, true) => CancelOrderReply::Signaled,
+                (None, false) => CancelOrderReply::Fenced,
+            };
+            if reply != CancelOrderReply::Finished {
+                let cancelled = ActionResult::failure(Uuid::nil(), rpc::cancelled());
+                self.journal.lock().unwrap().insert(read("id"), cancelled);
+                self.held.send_replace(false);
+            }
+            return json!(rpc::Answer::Ok(reply));
+        }
+        assert_eq!(request.kind, rpc::OrderOutcome::KIND);
+        json!(rpc::Answer::Ok(match (ended, running) {
+            (Some(result), _) => rpc::OrderOutcomeReply::Ended(result),
+            (None, true) => rpc::OrderOutcomeReply::Running,
+            (None, false) => rpc::OrderOutcomeReply::Unknown,
+        }))
+    }
+}
+
+/// A node's agent on the bus. It comes back by itself.
+struct OnBus {
+    orders: Arc<Orders>,
+    _client: Client,
+    _serving: [Serving; 2],
+}
+
+/// `node` moves to the bus: its agent gets a certificate and serves its orders there.
+async fn join(bus: &LiveBus, state: &AppState, node: &str) -> OnBus {
+    let (key, own) = (
+        NodeKey::generate().unwrap(),
+        rcgen::KeyPair::generate().unwrap(),
+    );
+    db::set_nats_key(node, &key.public()).await.unwrap();
+    let now = Utc::now();
+    let request = Certify::sign(&key, node, &own.public_key_pem(), now.timestamp());
+    let record = db::get_node(node).await.unwrap().unwrap();
+    let peer = record.wireguard_ip.unwrap().parse().unwrap();
+    let certified = bus_link::certify(state, &request, peer, now).await.unwrap();
+    bus_link::sync(state).await.unwrap();
+    let client = bus.dial(Credentials::Certificate {
+        certificate: certified.certificate,
+        key: own.serialize_pem(),
+    });
+    let orders = Arc::new(Orders {
+        node: node.to_owned(),
+        hub: db::hub_key::signing_key().await.unwrap().verifying_key(),
+        came: Mutex::default(),
+        ran: Mutex::default(),
+        journal: Mutex::default(),
+        cancels: AtomicUsize::default(),
+        unheard: AtomicUsize::default(),
+        deaf: AtomicBool::default(),
+        refusals: Mutex::default(),
+        held: watch::Sender::new(false),
+    });
+    let (takes, answers) = (Arc::clone(&orders), Arc::clone(&orders));
+    let serving = [
+        within(
+            "serving",
+            client.serve_calls(&fleet::to_node(node, fleet::ORDER), move |request| {
+                let orders = Arc::clone(&takes);
+                async move { orders.order(&request.payload).await }
+            }),
+        )
+        .await
+        .unwrap(),
+        within(
+            "serving",
+            client.serve_calls(&fleet::to_node(node, fleet::RPC), move |request| {
+                let orders = Arc::clone(&answers);
+                async move {
+                    if orders.deaf.load(Ordering::SeqCst) {
+                        orders.unheard.fetch_add(1, Ordering::SeqCst);
+                        return Err(Refusal::new(code::SERVICE_LOST, "the agent restarts"));
+                    }
+                    let request = serde_json::from_slice(&request.payload).unwrap();
+                    Ok(serde_json::to_vec(&orders.call(&request)).unwrap().into())
+                }
+            }),
+        )
+        .await
+        .unwrap(),
+    ];
+    // Its first report after the new key says what it seals with.
+    let sealed = state.bus.agent().unwrap().seal_key(node);
+    db::record_seal_key(node, &sealed).await.unwrap();
+    reached_over(state, node, Transport::Bus).await;
+    OnBus {
+        orders,
+        _client: client,
+        _serving: serving,
+    }
+}
+
+/// The first `ping` of a new Operation on `node`.
+async fn new_order(node: &str) -> String {
+    let op = record(node, kind::ACTION, json!({})).await.unwrap();
+    first_order_id(op.id, action::PING)
+}
+
+async fn ping(state: &AppState, node: &str, id: &str) -> JobResult {
+    let params = json!({"password": SECRET});
+    send_order(state, node, action::PING, params, id.to_owned()).await
+}
+
+/// The ids of the orders and calls that came over NATS.
+fn over_nats(state: &AppState) -> Vec<String> {
+    let wire = state.bus.agent().unwrap().wire_orders();
+    wire.into_iter().map(|sent| sent.order.id).collect()
+}
+
+/// The Hub after a restart, which has not found the bus yet: only NATS has the node.
+async fn restarted(state: &AppState, node: &str) -> AppState {
+    let state = AppState {
+        presence: Presence::default(),
+        locks: Default::default(),
+        operation_runs: Default::default(),
+        ..state.clone()
+    };
+    presence::test_connect(&state, node, ConnId::new("test", 1), Utc::now()).await;
+    assert_eq!(state.presence.transport(node), Some(Transport::Nats));
+    state
+}
+
+#[laravel::test(app = app)]
+async fn a_node_gets_its_orders_signed_on_the_bus_or_else_sealed_on_nats(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    let bus = live_bus(state).await;
+    node(state, "still", "10.44.0.22").await;
+    node(state, "moved", "10.44.0.23").await;
+    // It is on NATS too, and the bus has precedence.
+    let moved = join(&bus, state, "moved").await;
+
+    let id = new_order("still").await;
+    let sent = within("the order", ping(state, "still", &id)).await;
+    assert_eq!(sent.unwrap(), json!({"over": "nats"}));
+    let agent = state.bus.agent().unwrap();
+    let wire = agent.wire_orders();
+    assert_eq!(wire.len(), 1);
+    assert_eq!((&wire[0].node, &wire[0].order.id), (&"still".into(), &id));
+    assert!(!format!("{wire:?}").contains(SECRET), "it is sealed");
+    assert_eq!(agent.runs()[0].params, json!({"password": SECRET}));
+
+    // As long as an order takes: this one gets two hours.
+    let kind = action::PROVIDER_TEMPLATE_REFRESH;
+    assert_eq!(action_timeout(kind), Duration::from_hours(2));
+    let long = format!("{}-long", new_order("moved").await);
+    let params = json!({"password": SECRET});
+    let began = Utc::now().timestamp();
+    let sent = send_order(state, "moved", kind, params.clone(), long.clone());
+    let sent = within("the order", sent).await;
+    assert_eq!(sent.unwrap(), json!({"over": "bus"}));
+    assert_eq!(moved.orders.ran(), [long]);
+    {
+        let came = moved.orders.came.lock().unwrap();
+        assert_eq!(
+            (came[0].kind.as_str(), came[0].node.as_str()),
+            (kind, "moved")
+        );
+        assert!((0..60).contains(&(came[0].expires_at - began - 2 * 60 * 60)));
+        let read: Value = serde_json::from_slice(&came[0].params).unwrap();
+        assert_eq!(read, params);
+    }
+    assert_eq!(over_nats(state), [id], "nothing of it went over NATS");
+}
+
+/// The node is on both transports, and then on one of them. Whoever asks for the order again, at once or after a restart of the
+/// Hub, asks where it went first.
+#[laravel::test(app = app)]
+async fn an_order_keeps_its_transport_when_its_node_moves(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    let mut bus = live_bus(state).await;
+    node(state, "n1", "10.44.0.22").await;
+    let agent = state.bus.agent().unwrap();
+
+    // One that waits on NATS while the node moves to the bus.
+    let first = new_order("n1").await;
+    agent.hold(true);
+    let mut waits = Box::pin(ping(state, "n1", &first));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut waits)
+            .await
+            .is_err()
+    );
+    let n1 = join(&bus, state, "n1").await;
+    drop(waits);
+    agent.hold(false);
+    let again = within("the order", ping(state, "n1", &first)).await;
+    assert_eq!(again.unwrap(), json!({"over": "nats"}));
+    let outcome = CancelOrder {
+        id: first.clone(),
+        kind: action::PING.into(),
+    };
+    let _ = cancel_order(state, "n1", &outcome, LIMIT, Duration::ZERO).await;
+    assert_eq!(agent.resent(), std::slice::from_ref(&first));
+    assert_eq!(n1.orders.cancels.load(Ordering::SeqCst), 0);
+    assert!(n1.orders.came.lock().unwrap().is_empty());
+    let on_nats = over_nats(state).len();
+
+    // One that runs on the bus while the bus goes down.
+    let second = new_order("n1").await;
+    n1.orders.held.send_replace(true);
+    let restarted = {
+        let mut waits = Box::pin(ping(state, "n1", &second));
+        tokio::select! {
+            ended = &mut waits => panic!("{ended:?}"),
+            () = until("the order", || !n1.orders.ran().is_empty()) => {}
+        }
+        bus.stop().await;
+        reached_over(state, "n1", Transport::Nats).await;
+        restarted(state, "n1").await
+    };
+    let retries = futures::future::join_all([
+        ping(state, "n1", &second),
+        ping(state, "n1", &second),
+        ping(&restarted, "n1", &second),
+    ]);
+    let recovers = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            over_nats(state).len(),
+            on_nats,
+            "NATS has the node, and gets none"
+        );
+        // A new order takes the transport there is.
+        let third = new_order("n1").await;
+        let sent = ping(state, "n1", &third).await;
+        assert_eq!(sent.unwrap(), json!({"over": "nats"}));
+        bus.start().await;
+        n1.orders.held.send_replace(false);
+    };
+    let (results, ()) = within("the retries", async { tokio::join!(retries, recovers) }).await;
+    for result in results {
+        assert_eq!(result.unwrap(), json!({"over": "bus"}));
+    }
+    let once = std::slice::from_ref(&second);
+    assert_eq!(n1.orders.ran(), once, "it ran once");
+    assert!(!over_nats(state).contains(&second));
+
+    // Whoever only asks what became of it asks there as well.
+    let waited = wait_order_receipt(&restarted, "n1", &second, LIMIT).await;
+    assert_eq!(waited.unwrap().output, json!({"over": "bus"}));
+    let recalled = recall_order_journal(&restarted, "n1", action::PING, &second, LIMIT).await;
+    assert_eq!(recalled.unwrap().output, json!({"over": "bus"}));
+    assert!(!over_nats(state).contains(&second));
+}
+
+/// The bus is gone for good while NATS has the node.
+#[laravel::test(app = app)]
+async fn an_order_fails_on_its_transport_when_the_node_is_not_reached_there(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    node(state, "n1", "10.44.0.22").await;
+    presence::test_bus(state, "n1", Some(1)).await;
+    let id = new_order("n1").await;
+    let sends = async {
+        let began = tokio::time::Instant::now();
+        (ping(state, "n1", &id).await, began.elapsed())
+    };
+    let time_flies = async {
+        while saved(&id).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        presence::test_bus(state, "n1", None).await;
+        // Nothing but the order waits from here on.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::pause();
+    };
+    let ((sent, waited), ()) = tokio::join!(sends, time_flies);
+    tokio::time::resume();
+    let error = sent.unwrap_err();
+    assert_eq!(error.code(), "operation.timed_out");
+    assert!(
+        error.message().contains("message bus") && error.message().contains("bus.unavailable"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains(SECRET));
+    assert!(
+        waited >= ACTION_TIMEOUT && waited < ACTION_TIMEOUT * 2,
+        "{waited:?}"
+    );
+
+    let short = Duration::from_millis(100);
+    let error = wait_order_receipt(state, "n1", &id, short).await;
+    assert_eq!(error.unwrap_err().code(), "operation.timed_out");
+    let cancel = CancelOrder {
+        id: id.clone(),
+        kind: action::PING.into(),
+    };
+    let error = cancel_order(state, "n1", &cancel, short, short).await;
+    let error = error.unwrap_err();
+    assert!(error.contains("bus.unavailable"), "{error}");
+    assert_eq!(saved(&id).await.as_deref(), Some("bus"));
+    assert!(over_nats(state).is_empty(), "NATS had the node all along");
+}
+
+async fn saved(id: &str) -> Option<String> {
+    db::sql("SELECT transport FROM order_transports WHERE order_id = ?1")
+        .unwrap()
+        .bind(id)
+        .scalar::<String>()
+        .await
+        .unwrap()
+}
+
+/// The Hub stopped with an Operation of each age under way. The job that goes on sends the same orders again.
+#[laravel::test(app = app)]
+async fn a_restarted_hub_sends_each_order_where_it_went_before(app: Application) {
+    fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
+        let (state, node) = (state.clone(), op.node.clone());
+        let job = async move { send_action(&state, &node, action::PING, json!({})).await };
+        Some(Resumed::from(Box::pin(job) as Job))
+    }
+    let state = &(*crate::testing::state(&app).await).clone();
+    let bus = live_bus(state).await;
+    let mut expected = Vec::new();
+    for (name, address) in [("old", "10.44.0.22"), ("new", "10.44.0.23")] {
+        node(state, name, address).await;
+        let op = record(name, kind::NODE_CONVERGE, json!({})).await.unwrap();
+        let id = first_order_id(op.id, action::PING);
+        if name == "old" {
+            // Sent by a Hub from before the transports were saved.
+            ping(state, name, &id).await.unwrap();
+            for forget in [
+                "DELETE FROM order_transports",
+                "UPDATE operations SET orders_pinned = 0",
+            ] {
+                db::sql(forget).unwrap().statement().await.unwrap();
+            }
+        }
+        let on_bus = join(&bus, state, name).await;
+        if name == "new" {
+            ping(state, name, &id).await.unwrap();
+        }
+        expected.push((op.id, id, on_bus));
+    }
+    let [(old, old_id, old_bus), (new, new_id, new_bus)] =
+        <[_; 2]>::try_from(expected).ok().unwrap();
+
+    // One order each came before. NATS alone has the new one's node now, and the bus has the old one's.
+    let hub = restarted(state, "new").await;
+    presence::test_bus(&hub, "old", Some(1)).await;
+    resume(&hub, resumable).await.unwrap();
+    for (op, over) in [(old, "nats"), (new, "bus")] {
+        let ended = within("the job", wait_settled(&hub, op, LIMIT)).await;
+        let ended = ended.unwrap();
+        assert_eq!(ended.status, Status::Succeeded, "{ended:?}");
+        assert_eq!(ended.result.unwrap(), json!({"over": over}));
+    }
+    assert_eq!(over_nats(state), [old_id.clone(), old_id]);
+    assert!(old_bus.orders.came.lock().unwrap().is_empty());
+    assert_eq!(new_bus.orders.ran(), [new_id]);
+    assert_eq!(new_bus.orders.came.lock().unwrap().len(), 2);
+}
+
+/// Starts an Operation that sends one `ping` to `node`, and answers it with the order's id. `reached` decides the transport.
+async fn job(state: &AppState, node: &str, reached: Transport) -> (Uuid, String) {
+    let op = record(node, kind::ACTION, json!({})).await.unwrap();
+    let id = first_order_id(op.id, action::PING);
+    let pinned = db::order_transports::pin(&id, node, Some(reached)).await;
+    assert_eq!(pinned.unwrap(), reached);
+    let (operation, to) = (op.id, node.to_owned());
+    run(state, op, move |s| async move {
+        send_action(&s, &to, action::PING, json!({"password": SECRET})).await
+    });
+    (operation, id)
+}
+
+#[laravel::test(app = app)]
+async fn a_cancel_goes_where_the_order_went(app: Application) {
+    let state = &(*crate::testing::state(&app).await).clone();
+    let mut bus = live_bus(state).await;
+    node(state, "n1", "10.44.0.22").await;
+    let n1 = join(&bus, state, "n1").await;
+    let cancelled = async |operation| {
+        let ended = within("the job", wait_settled(state, operation, LIMIT)).await;
+        let ended = ended.unwrap();
+        assert_eq!(
+            ended.error_code.as_deref(),
+            Some(rpc::CANCELLED),
+            "{ended:?}"
+        );
+    };
+
+    // The order runs: the node stops it, and its own result says so.
+    n1.orders.held.send_replace(true);
+    let (operation, running) = job(state, "n1", Transport::Bus).await;
+    until("the order", || !n1.orders.ran().is_empty()).await;
+    assert!(state.operation_runs.request(operation));
+    cancelled(operation).await;
+    assert_eq!(n1.orders.ran(), std::slice::from_ref(&running));
+    assert_eq!(n1.orders.cancels.load(Ordering::SeqCst), 1);
+
+    // The bus is away, so the order waits, and is cancelled. Once the bus is back the node hears of the cancellation first, and
+    // never of the order.
+    bus.stop().await;
+    reached_over(state, "n1", Transport::Nats).await;
+    let (operation, waiting) = job(state, "n1", Transport::Bus).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(state.operation_runs.request(operation));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let open = db::get_operation(operation).await.unwrap().unwrap();
+    assert!(open.status.is_open(), "nobody knows yet: {open:?}");
+    // The node takes orders again before it answers the cancellation. That is time enough to send the order again.
+    n1.orders.deaf.store(true, Ordering::SeqCst);
+    bus.start().await;
+    until("the cancellation", || {
+        n1.orders.unheard.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    n1.orders.deaf.store(false, Ordering::SeqCst);
+    cancelled(operation).await;
+    assert_eq!(n1.orders.ran(), [running]);
+    let came = n1.orders.came.lock().unwrap().clone();
+    assert!(came.iter().all(|order| order.order_id != waiting));
+    assert!(over_nats(state).is_empty());
+
+    // One on NATS is cancelled there, although the bus has the node.
+    reached_over(state, "n1", Transport::Bus).await;
+    let cancels = n1.orders.cancels.load(Ordering::SeqCst);
+    let agent = state.bus.agent().unwrap();
+    agent.hold(true);
+    let (operation, _) = job(state, "n1", Transport::Nats).await;
+    until("the order", || agent.pending_count() == 1).await;
+    assert!(state.operation_runs.request(operation));
+    until("the cancel", || {
+        let runs = agent.runs();
+        runs.iter().any(|run| run.kind == CancelOrder::KIND)
+    })
+    .await;
+    state.bus.release_held();
+    let ended = within("the job", wait_settled(state, operation, LIMIT)).await;
+    assert!(!ended.unwrap().status.is_open());
+    assert_eq!(n1.orders.cancels.load(Ordering::SeqCst), cancels);
+}
+
+/// Whatever goes wrong with an order, neither the log nor the error shows what it holds, even when the node says it back.
+/// The log is the whole process's, so the test runs again as the only one of a process of its own.
+#[laravel::test(app = app)]
+async fn no_log_or_error_shows_an_orders_parameters(app: Application) {
+    const CHILD: &str = "ORBIT_TEST_ORDER_LOG_CHILD";
+    const TEST: &str = "operations::transport_tests::no_log_or_error_shows_an_orders_parameters";
+    if std::env::var_os(CHILD).is_none() {
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "it failed in its own process");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    let state = &(*crate::testing::state(&app).await).clone();
+    let bus = live_bus(state).await;
+    node(state, "n1", "10.44.0.22").await;
+    let n1 = join(&bus, state, "n1").await;
+    // A lost answer brings the same order again, and every other refusal ends it.
+    let refusals = [orbit_proto::ORDER_UNAVAILABLE, code::ORDER_INVALID];
+    let said = format!("cannot read {SECRET}");
+    *n1.orders.refusals.lock().unwrap() = refusals
+        .map(|code| Refusal::new(code, said.as_str()))
+        .into();
+    let id = new_order("n1").await;
+    let error = within("the order", ping(state, "n1", &id)).await;
+    let error = error.unwrap_err();
+    assert_eq!(error.code(), code::ORDER_INVALID);
+    assert!(!format!("{error} {error:?}").contains(SECRET));
+    let came: Vec<_> = {
+        let came = n1.orders.came.lock().unwrap();
+        came.iter().map(|order| order.order_id.clone()).collect()
+    };
+    assert_eq!(came, [id.clone(), id.clone()]);
+    assert!(n1.orders.ran().is_empty());
+    within("the order", ping(state, "n1", &id)).await.unwrap();
+
+    let log = std::fs::read_to_string(&path).unwrap();
+    assert!(log.contains("the order has no answer yet"), "{log}");
+    assert!(!log.contains(SECRET));
+}

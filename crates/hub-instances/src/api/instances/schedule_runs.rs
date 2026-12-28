@@ -34,7 +34,7 @@ use orbit_proto::{
     action,
     instance_check::Commit,
     instance_publish::{CHECKOUT_DIRTY, CleanCheckout, HEAD_DRIFT, TaskCheckout, VerifyCheckout},
-    rpc::{CancelOrder, CancelOrderReply},
+    rpc::{Call, CancelOrder, CancelOrderReply},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -744,10 +744,17 @@ async fn stop_commands(state: &AppState, i: &Instance) -> ApiResult<()> {
             kind: INSTANCE_EXEC.into(),
         };
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
+        let wait = operations::call_timeout(<CancelOrder as Call>::KIND);
         // Every other answer says that the node runs the command no more, and never will.
-        while operations::call(state, &op.node, &order)
-            .await
-            .map_err(|_| ApiError::conflict("node.offline", "the node did not cancel a command"))?
+        while operations::cancel_order(
+            state,
+            &op.node,
+            &order,
+            wait,
+            operations::call_retry_window(state, &op.node),
+        )
+        .await
+        .map_err(|_| ApiError::conflict("node.offline", "the node did not cancel a command"))?
             == CancelOrderReply::Signaled
         {
             if tokio::time::Instant::now() >= deadline {

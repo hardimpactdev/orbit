@@ -9,11 +9,13 @@ use std::sync::{
 use std::time::Duration;
 
 use orbit_proto::{ActionResult, Order, rpc};
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{JobError, STEPS};
-use crate::bus::Bus;
+use crate::AppState;
+use crate::bus_orders;
 
 tokio::task_local! {
     static SETTLING: ();
@@ -131,15 +133,58 @@ pub enum OrderReceiptOutcome {
     FencedPreStart,
 }
 
+/// An order ready for the transport it is pinned to. Nothing sends it, or its cancellation, over the other one.
+#[derive(Debug)]
+pub(super) enum Dispatch {
+    /// Sealed to `recipient`, the node's public seal key.
+    Nats {
+        recipient: String,
+        order: Order,
+    },
+    Bus(bus_orders::Signed),
+}
+
+impl Dispatch {
+    fn cancellation(&self) -> rpc::CancelOrder {
+        let (id, kind) = match self {
+            Self::Nats { order, .. } => (&order.id, &order.kind),
+            Self::Bus(order) => (&order.id, &order.kind),
+        };
+        rpc::CancelOrder {
+            id: id.clone(),
+            kind: kind.clone(),
+        }
+    }
+
+    async fn send(
+        &self,
+        state: &AppState,
+        node: &str,
+        timeout: Duration,
+        resend: &AsyncMutex<()>,
+    ) -> Result<ActionResult, JobError> {
+        match self {
+            Self::Nats { order, .. } => state.bus.send(node, order, timeout).await,
+            Self::Bus(order) => {
+                bus_orders::send(&state.bus_link, node, order, timeout, resend).await
+            }
+        }
+    }
+}
+
+/// How long one try to cancel an order may take.
+const CANCEL_CALL: Duration = Duration::from_secs(5);
+
 pub(super) async fn send_outcome(
-    bus: &Bus,
+    state: &AppState,
     node: &str,
-    recipient: &str,
-    order: &Order,
+    order: &Dispatch,
     timeout: Duration,
     cancel_retry_budget: Duration,
 ) -> Result<OrderReceiptOutcome, JobError> {
-    let send = bus.send(node, order, timeout);
+    let deadline = Instant::now() + timeout;
+    let resend = AsyncMutex::new(());
+    let send = order.send(state, node, timeout, &resend);
     let Ok(run) = STEPS.try_with(|s| Arc::clone(&s.run)) else {
         return send.await.map(OrderReceiptOutcome::Receipt);
     };
@@ -151,15 +196,34 @@ pub(super) async fn send_outcome(
     let result = tokio::select! {
         biased;
         () = requested(run.requested.subscribe()) => {
-            let call = rpc::CancelOrder { id: order.id.clone(), kind: order.kind.clone() };
-            match bus.call_retrying(node, recipient, &call, Duration::from_secs(5), cancel_retry_budget).await {
+            let call = order.cancellation();
+            let reply = match order {
+                Dispatch::Nats { recipient, .. } => {
+                    state.bus.call_retrying(node, recipient, &call, CANCEL_CALL, cancel_retry_budget).await
+                }
+                // The Hub itself sends the order again when it lost the answer, so it may not give the cancellation up first:
+                // the node would start what was cancelled. An answer to the call that is still open counts meanwhile.
+                Dispatch::Bus(_) => {
+                    let cancel = async {
+                        let _held = resend.lock().await;
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        bus_orders::call(&state.bus_link, node, &call, CANCEL_CALL, left).await
+                    };
+                    tokio::select! {
+                        biased;
+                        reply = cancel => reply,
+                        result = &mut send => return Ok(settled(&run, result?)),
+                    }
+                }
+            };
+            match reply {
                 Ok(rpc::CancelOrderReply::Fenced) => {
                     run.stopped.store(true, Ordering::Release);
                     return Ok(OrderReceiptOutcome::FencedPreStart);
                 }
                 Ok(rpc::CancelOrderReply::Signaled | rpc::CancelOrderReply::Finished | rpc::CancelOrderReply::Recovering) => {}
                 Err(error) => {
-                    tracing::warn!(order = %order.id, error = %orbit_redact::redact_credentials(&error), "could not signal order cancellation");
+                    tracing::warn!(order = %call.id, error = %orbit_redact::redact_credentials(&error), "could not signal order cancellation");
                 }
             }
             // A signal can arrive during an atomic action. Always use its actual receipt.
@@ -167,10 +231,15 @@ pub(super) async fn send_outcome(
         }
         result = &mut send => result?,
     };
+    Ok(settled(&run, result))
+}
+
+/// The receipt of an order, which may say that the job was cancelled.
+fn settled(run: &Run, result: ActionResult) -> OrderReceiptOutcome {
     if result.error_code.as_deref() == Some(rpc::CANCELLED) {
         run.stopped.store(true, Ordering::Release);
     }
-    Ok(OrderReceiptOutcome::Receipt(result))
+    OrderReceiptOutcome::Receipt(result)
 }
 
 #[cfg(test)]

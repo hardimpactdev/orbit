@@ -329,8 +329,9 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn the_orders_of_a_phase_join_the_phases_there_are(_app: laravel::Application) {
         const MIGRATION: &str = "2026_12_28_980000_node_reports";
-        // It comes after every migration a running Hub may have.
-        let later = sql("SELECT count(*) FROM migrations WHERE migration > ?1")
+        // It comes after every migration a Hub that ran before it may have.
+        let later = sql("SELECT count(*) FROM migrations
+                         WHERE migration > ?1 AND migration <> '2026_12_28_990000_order_transports'")
             .unwrap()
             .bind(MIGRATION)
             .scalar::<i64>();

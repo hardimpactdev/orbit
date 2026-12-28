@@ -5,9 +5,9 @@
 //! does the same for every connection it gets: it gives the bus the list of who may connect ([`crate::bus_access`]). Until
 //! then the bus lets in nobody else.
 //!
-//! Nothing waits for the bus: NATS serves the whole fleet without it. Only [`usable`] says that it can be used now. What a bus
-//! that is away can hold up is a revocation, and only of a node that got something to connect to it with
-//! ([`AccessRemoval`]): that bus keeps the list it has, and lets the node in until the Hub is back.
+//! NATS serves the whole fleet without the bus. Only [`usable`] says that it can be used now. What a bus that is away can hold
+//! up are the orders that went over it before ([`crate::bus_orders`]), and a revocation, only of a node that got something to
+//! connect to it with ([`AccessRemoval`]): that bus keeps the list it has, and lets the node in until the Hub is back.
 //!
 //! The Hub's certificate and the root it trusts the bus by belong to one client. A replaced Fleet Root CA, or a certificate
 //! that gets old, makes a new one ([`outdated`]).
@@ -19,6 +19,7 @@ use std::net::IpAddr;
 use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_bus_client::link::{CONNECTION_WINDOW, Tuning};
 use orbit_bus_client::{Client, Config, Credentials, Error};
@@ -114,6 +115,32 @@ impl Link {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Calls whoever serves `subject`, for up to `limit`, over the connection there is now. Unlike [`Client::call`] it never
+    /// waits for one: the caller decides whether to send again once the Hub is back.
+    ///
+    /// # Errors
+    /// [`Error::Lost`] when the Hub is not on the bus, or leaves it, or as [`Client::call`].
+    pub(crate) async fn call(
+        &self,
+        subject: &str,
+        payload: Bytes,
+        limit: Duration,
+    ) -> Result<Bytes, Error> {
+        let away = || Error::Lost("the Hub is not on the message bus".into());
+        let dialed = self.client().ok_or_else(away)?;
+        let mut status = dialed.client.status();
+        let connection = dialed.connection().ok_or_else(away)?;
+        let left = status.wait_for(|now| {
+            let now = now.connected.as_ref().map(|c| c.connection_id);
+            now != Some(connection)
+        });
+        tokio::select! {
+            biased;
+            answer = dialed.client.call(subject, payload, limit) => answer,
+            _ = left => Err(away()),
+        }
     }
 
     /// Tests: the bus at `address` of the records listens at `endpoint`.

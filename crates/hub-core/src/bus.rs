@@ -1,4 +1,5 @@
-//! The Hub on NATS JetStream (Orbit's ADR 0271, without signed orders or the receipt plan).
+//! The Hub on NATS JetStream (Orbit's ADR 0271, without signed orders or the receipt plan). The orders of a node on the message
+//! bus go there instead ([`crate::bus_orders`]).
 //! An action is one order on the node's subject of the orders stream; the agent answers with one
 //! receipt on the receipts stream. Both streams keep a message until it is acknowledged, so an
 //! order waits for a node that is down and a receipt waits for a Hub that restarts.
@@ -683,7 +684,7 @@ async fn settle_receipt(message: &impl Acknowledge, verdict: Verdict, order: &st
 
 /// Adds 0..25% jitter on top of `base` so concurrent callers retrying during an agent swap do not
 /// stampede the agent at the exact same millisecond.
-fn jittered_backoff(base: Duration) -> Duration {
+pub(crate) fn jittered_backoff(base: Duration) -> Duration {
     let max_jitter_ms = (base.as_millis() / 4) as u64;
     if max_jitter_ms == 0 {
         return base;

@@ -1311,6 +1311,10 @@ pub struct Receipt {
     pub result: ActionResult,
 }
 
+/// The refusal of an order on the message bus that a node cannot take, or cannot tell the result of, right now. The Hub sends
+/// the same order again.
+pub const ORDER_UNAVAILABLE: &str = "order.unavailable";
+
 /// One phase of a running whole action: `running` when it starts, then `done`, `skipped` (its result was already there)
 /// or `failed`, with its seconds. Values never hold secrets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

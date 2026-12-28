@@ -34,9 +34,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    AppState,
+    AppState, bus_orders,
     db::{self, Operation, Status},
-    presence::Liveness,
+    presence::{Liveness, Transport},
 };
 
 /// How long the Hub waits for an agent to answer an action.
@@ -1539,39 +1539,89 @@ pub async fn send_order_receipt_outcome(
         .configure_order(kind, &mut params.0, snapshot)?;
     crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
-    // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found").into()),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            )
-            .into());
+    let expires_at = Utc::now() + timeout;
+    let order = match route(state, node, &id).await? {
+        // The params are sealed to the node's key: no secret is ever plain text on NATS.
+        Route::Nats { recipient } => cancel::Dispatch::Nats {
+            order: Order::sealed(id, kind.into(), node, &params.0, expires_at, &recipient)
+                .map_err(|err| format!("seal the order for node {node}: {err}"))?,
+            recipient,
+        },
+        Route::Bus => {
+            bus_orders::fits_a_call(timeout)?;
+            let signed = bus_orders::sign(node, id, kind, &params.0, expires_at).await?;
+            cancel::Dispatch::Bus(signed)
         }
-        Some(Some(key)) => key,
     };
-    let order = Order::sealed(
-        id,
-        kind.into(),
-        node,
-        &params.0,
-        Utc::now() + timeout,
-        &recipient,
-    )
-    .map_err(|err| format!("seal the order for node {node}: {err}"))?;
     // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
     drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
     let retry_budget = call_retry_window(state, node);
     Box::pin(cancel::send_outcome(
-        &state.bus,
+        state,
         node,
-        &recipient,
         &order,
         timeout,
         retry_budget,
     ))
     .await
+}
+
+/// The transport an order is pinned to ([`db::order_transports`]), with what it needs there.
+enum Route {
+    Nats {
+        /// The node's public seal key.
+        recipient: String,
+    },
+    Bus,
+}
+
+/// The way order `id` goes to `node`, saved before anything of it is sent. It never changes afterwards: when the node cannot be
+/// reached there, the order fails there.
+async fn route(state: &AppState, node: &str, id: &str) -> Result<Route, JobError> {
+    let Some(seal_key) = db::node_seal_key(node).await.map_err(db_err)? else {
+        return Err(format!("node {node} not found").into());
+    };
+    let unsealed = || {
+        JobError::from(format!(
+            "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+        ))
+    };
+    let reached = state.presence.transport(node);
+    let pinned = if seal_key.is_some() || reached == Some(Transport::Bus) {
+        db::order_transports::pin(id, node, reached).await
+    } else {
+        // A new order could not be sent, so nothing is decided about it. One on the bus needs no key.
+        let pinned = db::order_transports::pinned(id, node).await;
+        pinned.map(|pinned| pinned.unwrap_or(Transport::Nats))
+    };
+    match pinned.map_err(db_err)? {
+        Transport::Nats => Ok(Route::Nats {
+            recipient: seal_key.ok_or_else(unsealed)?,
+        }),
+        Transport::Bus => Ok(Route::Bus),
+    }
+}
+
+/// Tells `node` to cancel one of its orders, over the transport the order is pinned to. Each try takes up to `wait`, and the Hub
+/// tries again for `retry` while nobody answers.
+pub async fn cancel_order(
+    state: &AppState,
+    node: &str,
+    order: &rpc::CancelOrder,
+    wait: Duration,
+    retry: Duration,
+) -> Result<rpc::CancelOrderReply, String> {
+    let route = route(state, node, &order.id).await;
+    match route.map_err(|error| error.to_string())? {
+        Route::Nats { recipient } => {
+            let sent = state
+                .bus
+                .call_retrying(node, &recipient, order, wait, retry);
+            sent.await
+        }
+        Route::Bus => bus_orders::call(&state.bus_link, node, order, wait, retry).await,
+    }
 }
 
 /// Waits up to `timeout` for a receipt of an already-dispatched `order_id` on `node` without
@@ -1588,13 +1638,19 @@ pub async fn wait_order_receipt(
             format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    state.bus.wait_receipt(node, order_id, timeout).await
+    let reached = state.presence.transport(node);
+    let pinned = db::order_transports::pin(order_id, node, reached).await;
+    match pinned.map_err(db_err)? {
+        Transport::Nats => state.bus.wait_receipt(node, order_id, timeout).await,
+        Transport::Bus => bus_orders::wait_receipt(&state.bus_link, node, order_id, timeout).await,
+    }
 }
 
 /// Recalls a finished order's authoritative result from the Orbit Agent's durable journal without
 /// ever executing or replaying the action. Sends an already-expired, secret-free empty-params
 /// order under the exact persisted `(order_id, kind)` so the agent's journal answers stored
-/// results directly and refuses execution if no journal entry exists.
+/// results directly and refuses execution if no journal entry exists. On the message bus the Hub asks the
+/// journal itself ([`rpc::OrderOutcome`]), and an order without a result is `operation.no_result`.
 pub async fn recall_order_journal(
     state: &AppState,
     node: &str,
@@ -1608,15 +1664,23 @@ pub async fn recall_order_journal(
             format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found").into()),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            )
-            .into());
+    let recipient = match route(state, node, order_id).await? {
+        Route::Nats { recipient } => recipient,
+        Route::Bus => {
+            let call = rpc::OrderOutcome {
+                id: order_id.to_owned(),
+                wait_seconds: 0,
+            };
+            let retry = call_retry_window(state, node).min(timeout);
+            let outcome = bus_orders::call(&state.bus_link, node, &call, timeout, retry).await?;
+            return match outcome {
+                rpc::OrderOutcomeReply::Ended(result) => Ok(result),
+                _ => Err(JobError::coded(
+                    "operation.no_result",
+                    format_args!("node {node} has no result of order {order_id}"),
+                )),
+            };
         }
-        Some(Some(key)) => key,
     };
     let expired_at = Utc::now() - chrono::Duration::seconds(60);
     let probe = Order::sealed(
@@ -1703,6 +1767,26 @@ mod tests {
         ] {
             assert!(budget(kind) >= confirm::TURN + ACTION_TIMEOUT, "{kind}");
         }
+    }
+
+    /// Every kind with the params that let it take longest. The bus cancels a call after its longest time, and the Hub needs a
+    /// moment to hear the end.
+    #[test]
+    fn no_order_takes_longer_than_a_call_on_the_bus() {
+        let longest = json!({
+            "nested": {}, "seed_archive": {}, "runtime": "docker", "phase": "deliver",
+            "timeout_seconds": u64::MAX, "cleanup_timeout_seconds": u64::MAX,
+            "restart": vec!["unit"; 32], "databases": vec!["db"; 34], "users": vec!["login"; 3],
+        });
+        for kind in action::ALL {
+            let budget = order_timeout(kind, &longest) + Duration::from_mins(15);
+            assert!(
+                bus_orders::fits_a_call(budget).is_ok(),
+                "{kind}: {budget:?}"
+            );
+        }
+        let late = bus_orders::fits_a_call(orbit_bus_proto::stream::LONGEST_CALL);
+        assert_eq!(late.unwrap_err().code(), "operation.too_long");
     }
 
     #[test]
@@ -2350,6 +2434,9 @@ mod run_held_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod order_id_tests {

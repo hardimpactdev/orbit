@@ -708,13 +708,6 @@ impl Presence {
         self.seen(node)?.connection()
     }
 
-    /// The newest main connection over NATS, whatever the bus has: for what goes over NATS to every node. None within the
-    /// disconnect grace.
-    #[must_use]
-    pub fn nats_connection(&self, node: &str) -> Option<ConnId> {
-        self.seen(node)?.nats_connection()
-    }
-
     /// The transport that reaches the node: the message bus while the node is there, whatever NATS has, or else NATS while it
     /// has a live connection of the node. None for a node that is offline, or within its disconnect grace.
     #[must_use]

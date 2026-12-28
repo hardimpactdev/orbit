@@ -38,6 +38,7 @@ pub mod nested_fleets;
 pub mod node_removal;
 pub mod node_services;
 pub mod node_settings;
+pub mod order_transports;
 pub mod pki;
 pub mod processes;
 pub mod projects;
@@ -1117,12 +1118,14 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     insert_operation_admitted(&mut copy).await
 }
 
-/// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]).
+/// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]). `orders_pinned` says
+/// that this Hub saves the transport of each of its orders ([`order_transports`]).
 /// Returns the SQLite `rowid` assigned to this Operation (its stable Hub acceptance sequence).
 async fn store_operation(op: &Operation) -> Result<i64> {
     let rowid = sql(
-        "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code,
+                                 orders_pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
          RETURNING rowid",
     )?
     .bind(op.id.to_string())
