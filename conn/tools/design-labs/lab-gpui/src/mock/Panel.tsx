@@ -16,7 +16,7 @@ import { useHasProject } from "./LabProjectContext";
 import { ZedFileIcon } from "./ZedIcon";
 import "./PanelTabs.css";
 import { prProjectMark } from "./pullRequestBadge";
-import { RowStatusBadge, type BadgeStatus } from "./RowStatusBadge";
+import { StateBadge, StateIcon, type StateName } from "./StateIcon";
 import {
   BOARD_LANES,
   BOARD_TASKS,
@@ -285,24 +285,22 @@ function matchesTask(task: BoardTask, query: string) {
 }
 /** The card's one status badge: what needs a person (a question, an error) wins, then what the
  *  task's instance is doing while it waits for checks or the merge, then working agents. */
-function cardBadge(task: BoardTask, instance: InstanceState): { status: BadgeStatus; label: string } | null {
-  if (task.attention) return { status: "question", label: `Needs you · ${task.attention}` };
+function cardBadge(task: BoardTask, instance: InstanceState): { state: StateName; label: string } | null {
+  if (task.attention) return { state: "question", label: `Needs you · ${task.attention}` };
   // Red: "Needs attention" while the task still runs, "Failed" once it ended failed.
-  if (task.failed_at) return { status: "failed", label: "Failed" };
-  if (task.error) return { status: "failed", label: "Needs attention" };
+  if (task.failed_at) return { state: "failed", label: "Failed" };
+  if (task.error) return { state: "failed", label: "Needs attention" };
   if (task.waitingOn && task.changesCode !== false) {
     const waiting = task.waitingOn === "checks" ? "waiting for checks" : "waiting to merge";
-    if (instance === "asleep") return { status: "asleep", label: `Asleep · ${waiting}` };
-    if (instance === "waking") return { status: "waiting", label: "Waking" };
-    return { status: "waiting", label: waiting === "waiting for checks" ? "Waiting for checks" : "Waiting to merge" };
+    if (instance === "asleep") return { state: "asleep", label: `Asleep · ${waiting}` };
+    if (instance === "waking") return { state: "paused", label: "Waking" };
+    return { state: "paused", label: waiting === "waiting for checks" ? "Waiting for checks" : "Waiting to merge" };
   }
   if (task.lane === "In progress" && task.agents.some((agent) => agent.state === "Working"))
-    return { status: "working", label: "Working" };
+    return { state: "running", label: "Working" };
   return null;
 }
 const boardLanes: readonly string[] = BOARD_LANES;
-
-const prIcons = { open: "pull-request", merged: "merge", closed: "pull-request-closed" } as const;
 
 /** objectives · tokens · line diff · pull request on one line. A property without a value is
  *  left out with its separator. When the line does not fit, it first tightens the spacing, then
@@ -374,7 +372,6 @@ function CardMeta({
         <button
           type="button"
           className="board-card-pr"
-          data-state={pr.state}
           aria-label={label}
           data-tip={label}
           onClick={(event) => {
@@ -382,7 +379,7 @@ function CardMeta({
             onPr(pr.id);
           }}
         >
-          <Icon name={prIcons[pr.state]} />
+          <StateIcon state={pr.state} small />
           {pr.number}
         </button>
       ),
@@ -617,12 +614,7 @@ function TaskBoard({
                                 <i className={mark.className} data-tone={mark.tone}>
                                   {mark.monogram}
                                 </i>
-                                {badge &&
-                                  (t.error ? (
-                                    <RowStatusBadge status={badge.status} title="" />
-                                  ) : (
-                                    <RowStatusBadge status={badge.status} tip={badge.label} />
-                                  ))}
+                                {badge && <StateBadge state={badge.state} {...(t.error ? {} : { tip: badge.label })} />}
                               </span>
                               <span className="board-card-key">{taskKey(t)}</span>
                               {badge && <span className="board-sr">{badge.label}.</span>}

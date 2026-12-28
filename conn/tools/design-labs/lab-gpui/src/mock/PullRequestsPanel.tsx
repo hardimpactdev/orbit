@@ -6,6 +6,7 @@ import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
 import { PillButton } from "./PillButton";
 import { prProjectMark } from "./pullRequestBadge";
+import { StateBadge } from "./StateIcon";
 import {
   checksSummary,
   formatAge,
@@ -29,12 +30,7 @@ const openViews: readonly { id: string; label: string; pill: string; matches: (p
   { id: "draft", label: "Draft", pill: "Draft", matches: (pr) => pr.state === "draft" },
 ];
 
-const badges = {
-  open: { icon: "pull-request", label: "Open" },
-  draft: { icon: "pull-request-draft", label: "Draft" },
-  merged: { icon: "merge", label: "Merged" },
-  closed: { icon: "pull-request-closed", label: "Closed" },
-} as const;
+const stateLabels = { open: "Open", draft: "Draft", merged: "Merged", closed: "Closed" } as const;
 
 const reviews = {
   approved: { label: "Approved", tone: "success" },
@@ -216,7 +212,6 @@ function Where({ pr, width }: { pr: PullRequestRecord; width: number }) {
 
 function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOpen: () => void }) {
   const mark = prProjectMark(pr.project);
-  const badge = badges[pr.state];
   const checks = checksSummary(pr);
   const facts: { key: string; node: ReactNode }[] = [];
   if (checks)
@@ -233,7 +228,7 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
       ),
     });
   if (pr.conflicts && isOpen(pr)) facts.push({ key: "conflicts", node: <span data-tone="warning">Conflicts</span> });
-  if (!isOpen(pr)) facts.push({ key: "end", node: <span>{badge.label}</span> });
+  if (!isOpen(pr)) facts.push({ key: "end", node: <span>{stateLabels[pr.state]}</span> });
   else if (pr.review)
     facts.push({
       key: "review",
@@ -251,9 +246,7 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
           <span className="mark pr-list-mark-monogram" data-tone={mark.tone ?? knownTones[pr.project]} aria-hidden="true">
             {[...pr.project][0]!.toUpperCase()}
           </span>
-          <span className="pr-list-badge" data-state={pr.state} role="img" aria-label={badge.label}>
-            <Icon name={badge.icon} />
-          </span>
+          <StateBadge state={pr.state} label={stateLabels[pr.state]} />
         </span>
         <span className="pr-list-title">{pr.title}</span>
         <span className="pr-list-age">{formatAge(pr.updated)}</span>

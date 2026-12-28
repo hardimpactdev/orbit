@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { Icon } from "./Icon";
 import { Menu } from "./MissionControlMenu";
-import { StateIcon, type StateName } from "./MissionControlProperties";
+import { StateIcon, type StateName } from "./StateIcon";
 import type { CheckRun, CheckStatus } from "./pullRequestFixture";
 import { PillButton } from "./PillButton";
 import "./MissionControlChecks.css";

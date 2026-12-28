@@ -1,18 +1,5 @@
-/* The slot keeps its place whatever is drawn in it. */
-.mc-slot-icon {
-  position: relative;
-  flex: none;
-  width: 16px;
-  height: 16px;
-}
-.mc-slot-icon > .icon {
-  position: absolute;
-  inset: 0;
-  width: var(--size);
-  height: var(--size);
-  margin: auto;
-}
 .mc-property-icon {
+  display: inline-flex;
   color: var(--muted);
 }
 /* `middle` puts the slot's centre half an x-height above the baseline: on the lowercase letters. */
@@ -23,7 +10,6 @@
   white-space: nowrap;
 }
 .mc[data-property-icons="balanced"] .mc-property-icon {
-  display: inline-block;
   margin-inline-end: 6px;
   vertical-align: middle;
 }
@@ -62,8 +48,8 @@
   grid-template-columns: minmax(max-content, 120px) minmax(0, 1fr);
   gap: 6px 12px;
   margin: 0;
-  /* The slots start 2.5px early, so the shapes in them stand on the page's inset. */
-  padding: 0 var(--page-pad) 0 calc(var(--page-pad) - 2.5px);
+  /* A slot starts 2px early, so the 12px shape in it stands on the page's inset. */
+  padding: 0 var(--page-pad) 0 calc(var(--page-pad) - 2px);
   font-size: 14px;
   line-height: 20px;
 }
@@ -98,10 +84,10 @@
   color: var(--muted);
 }
 .panel .mc-properties dd .mc-warn {
-  color: var(--mc-warn);
+  color: var(--state-warning);
 }
 .panel .mc-properties dd .mc-alarm {
-  color: var(--mc-bad);
+  color: var(--state-bad);
 }
 /* The part of a value that gives way when the row is too narrow. */
 .mc-properties .mc-cut {
@@ -129,47 +115,19 @@
 .mc-property-link:focus-visible {
   outline: 1px solid var(--native-focus);
 }
-.panel .mc-state-icon[data-tone] {
-  display: inline-flex;
-  flex: none;
-  color: var(--muted);
-}
 /* The drawn shape, not its slot, starts where a value without an icon does. */
-.mc-properties .mc-state-icon {
+.mc-properties dd .state-icon {
   margin-inline-start: -2px;
-}
-.panel .mc-state-icon[data-tone="good"] {
-  color: var(--mc-good);
-}
-.panel .mc-state-icon[data-tone="busy"] {
-  color: var(--mc-busy);
-}
-.panel .mc-state-icon[data-tone="warning"] {
-  color: var(--mc-warn);
-}
-.panel .mc-state-icon[data-tone="bad"] {
-  color: var(--mc-bad);
-}
-.panel .mc-state-icon[data-tone="merged"] {
-  color: light-dark(#8759bd, #bb97e9);
-}
-.mc-state-icon[data-turns] svg {
-  animation: working-turn 8s linear infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .mc-state-icon[data-turns] svg {
-    animation: none;
-  }
 }
 .mc-line-diff {
   flex: none;
   font-variant-numeric: tabular-nums;
 }
 .panel .mc-line-diff [data-kind="added"] {
-  color: var(--mc-good);
+  color: var(--state-good);
 }
 .panel .mc-line-diff [data-kind="removed"] {
-  color: var(--mc-bad);
+  color: var(--state-bad);
 }
 .mc-pills {
   position: relative;

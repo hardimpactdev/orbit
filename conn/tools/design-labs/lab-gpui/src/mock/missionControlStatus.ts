@@ -1,5 +1,5 @@
 // What Mission Control's redesigned pages say about a task: one state, in plain words.
-import type { StateName } from "./MissionControlProperties";
+import type { StateName } from "./StateIcon";
 import type { Revision, TaskRecord } from "./missionControlTasks";
 import { findPullRequest, formatAge, type PullRequestRecord } from "./pullRequestFixture";
 import { taskPullRequest, type BoardTask } from "./tasksFixture";
@@ -59,13 +59,13 @@ export function plainStatus(task: BoardTask, record: TaskRecord, now: string): P
     case "In progress": {
       if (task.waitingOn === "checks") return { text: "Waiting for checks", state: "paused" };
       if (task.waitingOn === "merge") return { text: "Waiting to merge", state: "paused" };
-      if (record.doing) return { text: `Working · ${record.doing}`, state: "working" };
+      if (record.doing) return { text: `Working · ${record.doing}`, state: "running" };
       const revision = record.revisions.at(-1);
       const linked = taskPullRequest(task);
       const review = revision && reviewState(revision, record, linked && findPullRequest(linked.id));
-      if (review === "in-progress") return { text: "In review", state: "working" };
-      if (review === "changes-requested") return { text: "Working · fixing review findings", state: "working" };
-      return { text: "Working", state: "working" };
+      if (review === "in-progress") return { text: "In review", state: "running" };
+      if (review === "changes-requested") return { text: "Working · fixing review findings", state: "running" };
+      return { text: "Working", state: "running" };
     }
   }
 }

@@ -3,10 +3,6 @@
 .mc-detail {
   --page-pad: 20px;
   --page-gap: 20px;
-  --mc-good: light-dark(#197447, #77c997);
-  --mc-bad: var(--native-errorForeground);
-  --mc-warn: var(--native-warningForeground);
-  --mc-busy: light-dark(oklch(0.5 0.2 262), oklch(0.707 0.165 254.624));
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -75,14 +71,14 @@
   text-wrap: pretty;
 }
 .mc-detail-notice strong {
-  color: var(--mc-bad);
+  color: var(--state-bad);
   font-weight: 500;
 }
 .mc-detail-notice[data-tone="question"] {
   color: var(--ink);
 }
 .mc-detail-notice[data-tone="question"] strong {
-  color: var(--mc-warn);
+  color: var(--state-warning);
 }
 
 .mc-prompt {
@@ -115,11 +111,6 @@
   padding: 0;
   color: var(--muted);
 }
-.mc-prompt-result > .icon {
-  width: 14px;
-  height: 14px;
-  color: var(--mc-good);
-}
 /* The tabs stay in reach under the 49px breadcrumbs while a long tab scrolls. */
 .mc-detail .detail-tabs {
   position: sticky;
@@ -142,7 +133,7 @@
   padding-inline-start: 0;
 }
 .mc-detail .detail-tab-count[data-tone="warning"] {
-  color: var(--mc-warn);
+  color: var(--state-warning);
 }
 .mc-detail-content {
   display: flex;

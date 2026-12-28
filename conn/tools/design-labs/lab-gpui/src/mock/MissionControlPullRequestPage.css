@@ -1,6 +1,6 @@
 /* Merge is green while it can be used. */
 .mc-merge:not([aria-disabled="true"]) > .icon {
-  color: var(--mc-good);
+  color: var(--state-good);
 }
 .mc-title-form {
   display: flex;
@@ -31,16 +31,16 @@
 }
 /* The timeline's signs stand in the property icons' column, its text where the labels start. */
 .mc-page .mc-detail-tab .mc-pr-events {
-  margin-inline-start: -2.5px;
+  margin-inline-start: -2px;
 }
 .mc-page .mc-detail-tab .mc-pr-events > li {
   gap: 6px;
 }
-.mc-page .mc-detail-tab .mc-pr-events > li > .mc-slot-icon {
+.mc-page .mc-detail-tab .mc-pr-events > li > .glyph {
   margin-top: 2px;
   color: var(--muted);
 }
-.mc-page .mc-detail-tab .mc-pr-events > li > .mc-state-icon {
+.mc-page .mc-detail-tab .mc-pr-events > li > .state-icon {
   margin-top: 2px;
 }
 /* The shipped tabs' last square buttons: the file list toggle, and the pill beside the filter. */

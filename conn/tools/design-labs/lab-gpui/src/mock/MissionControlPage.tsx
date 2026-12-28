@@ -4,6 +4,7 @@ import { useId, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
 import { PillButton } from "./PillButton";
+import { StateIcon } from "./StateIcon";
 import "./DetailTabs.css";
 import "./MissionControlPage.css";
 
@@ -157,7 +158,7 @@ export function usePrompt() {
       </form>
     ) : result ? (
       <p className="mc-prompt-result" role="status">
-        <Icon name="check" />
+        <StateIcon state="passed" />
         <span>{result}</span>
         <PillButton variant="ghost" size="mini" round aria-label="Dismiss" onClick={() => setResult(null)}>
           <Icon name="close" />

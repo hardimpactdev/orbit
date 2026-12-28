@@ -181,18 +181,18 @@
   border-top: 1px solid var(--line);
 }
 .pr-list-row {
-  --pr-row-bg: var(--bg);
+  --badge-behind: var(--bg);
   display: grid;
   grid-template: "mark title age" auto "mark line diff" auto / 16px minmax(0, 1fr) auto;
   gap: 2px 12px;
   width: 100%;
   padding: 10px 8px;
-  background: var(--pr-row-bg);
+  background: var(--badge-behind);
   font-variant-numeric: tabular-nums;
   text-align: left;
 }
 .pr-list-row:is(:hover, :focus-visible) {
-  --pr-row-bg: color-mix(in srgb, var(--ink) 5%, var(--bg));
+  --badge-behind: color-mix(in srgb, var(--ink) 5%, var(--bg));
   outline: 0;
 }
 .pr-list-mark {
@@ -249,34 +249,6 @@
 }
 .pr-list-mark-monogram[data-tone="11"] {
   color: light-dark(oklch(46% 0.02 255), oklch(74% 0.02 255));
-}
-/* A 13px disc in the row's background around a 10px glyph, its centre 1px inside the mark's corner. */
-.pr-list-badge {
-  position: absolute;
-  top: -5.5px;
-  right: -5.5px;
-  display: grid;
-  place-items: center;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: var(--pr-row-bg);
-}
-.pr-list-badge .icon {
-  width: 10px;
-  height: 10px;
-}
-.pr-list-badge[data-state="open"] {
-  color: var(--status-success);
-}
-.pr-list-badge[data-state="draft"] {
-  color: var(--muted);
-}
-.pr-list-badge[data-state="merged"] {
-  color: light-dark(#8759bd, #bb97e9);
-}
-.pr-list-badge[data-state="closed"] {
-  color: var(--native-error);
 }
 .pr-list-title {
   grid-area: title;

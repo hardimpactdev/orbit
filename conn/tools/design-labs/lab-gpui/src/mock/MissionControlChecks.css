@@ -36,8 +36,8 @@
   line-height: 20px;
   text-align: left;
 }
-.mc-checks li > button > .mc-state-icon {
-  margin-inline-start: -2.5px;
+.mc-checks li > button > .state-icon {
+  margin-inline-start: -2px;
 }
 .mc-check-name {
   min-width: 0;

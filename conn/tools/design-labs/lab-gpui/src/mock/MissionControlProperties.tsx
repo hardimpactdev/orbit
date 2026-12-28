@@ -1,13 +1,13 @@
-// What Mission Control's detail pages share: their icons, their states and their property list.
+// What Mission Control's detail pages share: their property icons and their property list.
 import {
   createContext,
   useContext,
   useLayoutEffect,
   useRef,
   useState,
-  type CSSProperties,
   type ReactNode,
 } from "react";
+import { Glyph } from "./Glyph";
 import { Icon } from "./Icon";
 import type { PullRequestState } from "./pullRequestFixture";
 import { formatCount } from "./tasksFixture";
@@ -15,81 +15,16 @@ import "./MissionControlProperties.css";
 
 export const PROPERTY_ICONS = ["balanced", "original", "none"] as const;
 export type PropertyIcons = (typeof PROPERTY_ICONS)[number];
-/** The State inspector's switch: one optical size, each glyph as it was, or labels alone. */
+/** The State inspector's switch: one drawn size, each glyph as it was, or labels alone. */
 export const PropertyIconsContext = createContext<PropertyIcons>("balanced");
-
-/** Glyphs that fill their 16px box up to 14px. At 14px their longest side is 12px, as the others'
- *  is at 16px. A glyph that is drawn wrong is fixed in the icon library, not here. */
-const drawnAt: Readonly<Record<string, number>> = {
-  agent: 14,
-  "check-circle": 14,
-  clock: 14,
-  "comment-text": 14,
-  commit: 14,
-  "error-circle": 14,
-  help: 14,
-  lock: 14,
-  thread: 14,
-  users: 14,
-};
-
-/** An icon in the 16px slot all of the pages' icons share, drawn at its optical size. */
-export function SlotIcon({ name, size = drawnAt[name] ?? 16, className }: { name: string; size?: number; className?: string }) {
-  return (
-    <span
-      className={className ? `mc-slot-icon ${className}` : "mc-slot-icon"}
-      style={{ "--size": `${size}px` } as CSSProperties}
-    >
-      <Icon name={name} />
-    </span>
-  );
-}
 
 /** A property's icon, centred on the lowercase letters of the label beside it. */
 export function PropertyIcon({ name, original }: { name: string; original?: string }) {
   const icons = useContext(PropertyIconsContext);
   if (icons === "none") return null;
-  return icons === "balanced" ? (
-    <SlotIcon name={name} className="mc-property-icon" />
-  ) : (
-    <SlotIcon name={original ?? name} size={16} className="mc-property-icon" />
-  );
-}
-
-/** Every state the pages show, with its one icon and colour: in the properties, the delivery line and
- *  the tabs. Add a state here, never an icon where it is used. */
-const STATES = {
-  passed: { icon: "check-circle", tone: "good" },
-  running: { icon: "circle-dashed-dot", tone: "busy" },
-  /** An agent at work: running, and it turns. */
-  working: { icon: "circle-dashed-dot", tone: "busy", turns: true },
-  waiting: { icon: "circle", tone: "quiet" },
-  /** It waits for something else than its turn: for checks, for the merge. */
-  paused: { icon: "clock", tone: "quiet" },
-  failed: { icon: "error-circle", tone: "bad" },
-  attention: { icon: "error-circle", tone: "warning" },
-  question: { icon: "help", tone: "warning" },
-  skipped: { icon: "remove", tone: "quiet" },
-  open: { icon: "pull-request", tone: "good" },
-  draft: { icon: "pull-request-draft", tone: "quiet" },
-  merged: { icon: "merge", tone: "merged" },
-  closed: { icon: "pull-request-closed", tone: "bad" },
-} as const satisfies Record<string, { icon: string; tone: string; turns?: true }>;
-export type StateName = keyof typeof STATES;
-export type Tone = (typeof STATES)[StateName]["tone"];
-export const toneOf = (state: StateName): Tone => STATES[state].tone;
-
-/** A state's icon in its colour. `tick` draws passed as a bare tick, for a line of many. */
-export function StateIcon({ state, tick = false, label }: { state: StateName; tick?: boolean; label?: string }) {
-  const { icon, tone, ...rest } = STATES[state];
   return (
-    <span
-      className="mc-state-icon"
-      data-tone={tone}
-      data-turns={"turns" in rest || undefined}
-      {...(label ? { role: "img", "aria-label": label, "data-tip": label } : {})}
-    >
-      <SlotIcon name={tick && state === "passed" ? "check" : icon} />
+    <span className="mc-property-icon">
+      {icons === "balanced" ? <Glyph name={name} /> : <Icon name={original ?? name} />}
     </span>
   );
 }

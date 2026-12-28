@@ -2232,6 +2232,7 @@ dt {
    own. The 8px padding is the same below the lanes as beside the right-most one. Below 256px
    (a very short panel) the whole board scrolls instead, so nothing is cut off. */
 .board-lanes {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 256px;
@@ -2309,14 +2310,9 @@ dt {
 .board-card small {
   font-size: 12px;
 }
-/* The card's one status badge is the sidebar's (size, corner and cut-out), cut from the card. */
+/* The card's one status badge is cut out of the card. */
 .board-card {
-  --badge: 10px;
-}
-.board-card .status-badge {
-  background:
-    linear-gradient(var(--ring), var(--ring)) border-box,
-    var(--raised) border-box;
+  --badge-behind: var(--raised);
 }
 .board-card small {
   min-width: 0;
@@ -2415,7 +2411,7 @@ dt {
   color: var(--native-errorForeground, light-dark(#b3261e, #ff8a80));
 }
 /* The pull request's icon and number open the pull request; the rest of the card opens the
-   task. The icon carries the state in the task detail page's colours; the number stays quiet. */
+   task. The icon carries the state; the number stays quiet. */
 .board-card .board-card-pr {
   display: inline-flex;
   align-items: center;
@@ -2426,19 +2422,6 @@ dt {
   font: inherit;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-.board-card-pr .icon {
-  width: 12px;
-  height: 12px;
-}
-.board-card-pr[data-state="open"] .icon {
-  color: light-dark(#197447, #77c997);
-}
-.board-card-pr[data-state="merged"] .icon {
-  color: light-dark(#8759bd, #bb97e9);
-}
-.board-card-pr[data-state="closed"] .icon {
-  color: var(--native-errorForeground, light-dark(#b3261e, #ff8a80));
 }
 /* The hover fill reaches 3px past the number with shadows, which take no room on the line, so the
    pull request can end the line without counting as overflow. */
@@ -2594,11 +2577,6 @@ dt {
 .status-badge[data-status="disconnected"] .icon {
   color: var(--native-error);
 }
-/* A task instance asleep while its checks run is calm: muted like Waiting. */
-.status-badge[data-status="asleep"] .icon {
-  color: var(--muted);
-}
-
 /* The `/goal` strip above the composer (GPUI `chat/goal_banner.rs`). The status colours are
    conn-theme's non-themed `info` (Tailwind blue-500) and `success` (emerald-500). */
 .desktop {

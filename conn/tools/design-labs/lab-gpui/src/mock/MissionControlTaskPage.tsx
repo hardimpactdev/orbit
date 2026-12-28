@@ -3,10 +3,11 @@ import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
 import { Delivery, type StageName } from "./MissionControlDelivery";
 import { Menu, type MenuEntry } from "./MissionControlMenu";
 import { DetailNotice, DetailPage, DetailTabs, usePrompt, type Prompt } from "./MissionControlPage";
-import { LineDiff, Property, PropertyLink, PropertyList, StateIcon } from "./MissionControlProperties";
+import { LineDiff, Property, PropertyLink, PropertyList } from "./MissionControlProperties";
 import { isRunning, plainStatus } from "./missionControlStatus";
 import { Evidence } from "./MissionControlTask";
 import { taskRecord, type AgentRecord, type TaskRecord } from "./missionControlTasks";
+import { StateIcon } from "./StateIcon";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { Icon } from "./Icon";
 import { findPullRequest, formatAge } from "./pullRequestFixture";
@@ -221,7 +222,7 @@ function Agents({ agents }: { agents: readonly AgentRecord[] }) {
               </small>
             </span>
             <span className="mc-agent-now" data-tone={asks ? "warning" : agent.state === "Failed" ? "bad" : undefined}>
-              {agent.state === "Working" && <StateIcon state="working" />}
+              {agent.state === "Working" && <StateIcon state="running" />}
               {asks ? "Needs an answer" : agent.state}
             </span>
           </li>

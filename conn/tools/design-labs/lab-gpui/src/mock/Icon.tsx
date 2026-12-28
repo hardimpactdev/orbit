@@ -28,6 +28,9 @@ const byName = Object.fromEntries(
   }).map(([path, svg]) => [path.split("/").pop()!.slice(0, -4), svg]),
 );
 
+/** An icon's SVG as the library has it. */
+export const iconSource = (name: string) => byName[name] ?? "";
+
 export function Icon({ name }: { name: string }) {
   if (name === "antigravity")
     return <img aria-hidden="true" className="icon" alt="" src={antigravity} />;
@@ -36,7 +39,7 @@ export function Icon({ name }: { name: string }) {
       aria-hidden="true"
       className="icon"
       data-glyph={name}
-      dangerouslySetInnerHTML={{ __html: byName[name] ?? "" }}
+      dangerouslySetInnerHTML={{ __html: iconSource(name) }}
     />
   );
 }

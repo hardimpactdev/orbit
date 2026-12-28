@@ -13,14 +13,14 @@ import {
   Property,
   PropertyLink,
   PropertyList,
-  SlotIcon,
-  StateIcon,
   StatePill,
 } from "./MissionControlProperties";
 import { CheckList } from "./MissionControlChecks";
 import { Code, MarkdownBody, Reactions, Timeline } from "./MissionControlPullRequest";
 import { plainStatus } from "./missionControlStatus";
 import { PillButton, PillGroup } from "./PillButton";
+import { Glyph } from "./Glyph";
+import { StateIcon } from "./StateIcon";
 import { taskRecord } from "./missionControlTasks";
 import {
   checksSummary,
@@ -99,7 +99,7 @@ function MergeButton({ pr, prompt }: { pr: PullRequestRecord; prompt: ReturnType
 
 const reviews = {
   approved: { text: "Approved", state: "passed" },
-  "changes-requested": { text: "Changes requested", state: "attention" },
+  "changes-requested": { text: "Changes requested", state: "failed" },
   "review-required": { text: "Review required", state: "waiting" },
 } as const;
 
@@ -456,7 +456,7 @@ function Page({ pr, section, file, onSection, onBack, onTask }: Props & { pr: Pu
               isState ? (
                 <StateIcon state={pr.state === "open" ? (checks?.result ?? "open") : pr.state} />
               ) : (
-                <SlotIcon name={name} />
+                <Glyph name={name} />
               )
             }
           />

@@ -60,16 +60,16 @@
   color: var(--muted);
 }
 .mc-detail .mc-agent-list [data-tone="warning"] {
-  color: var(--mc-warn);
+  color: var(--state-warning);
 }
 .mc-detail .mc-agent-list [data-tone="bad"] {
-  color: var(--mc-bad);
+  color: var(--state-bad);
 }
 /* Icons stand in the property icons' column, the text where the property labels start. */
 .mc-objectives {
   display: grid;
   gap: 12px;
-  margin: 0 0 0 -2.5px;
+  margin: 0 0 0 -2px;
   padding: 0;
   font-size: 14px;
   list-style: none;
@@ -78,7 +78,7 @@
   display: flex;
   gap: 6px;
 }
-.mc-objectives .mc-state-icon {
+.mc-objectives .state-icon {
   margin-top: 2px;
 }
 .mc-objectives small {

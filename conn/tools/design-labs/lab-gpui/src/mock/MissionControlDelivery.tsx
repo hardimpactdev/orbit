@@ -1,7 +1,7 @@
 // A task's way from review to a verified deployment, as one quiet line of stages.
 import { Fragment, useLayoutEffect, useRef } from "react";
 import { Icon } from "./Icon";
-import { StateIcon, toneOf, type StateName } from "./MissionControlProperties";
+import { StateIcon, toneOf, type StateName } from "./StateIcon";
 import { isOver, reviewState } from "./missionControlStatus";
 import { STAGES, type Revision, type TaskRecord } from "./missionControlTasks";
 import { checksSummary, formatAge, type PullRequestRecord } from "./pullRequestFixture";
@@ -16,6 +16,8 @@ interface Stage {
   /** The word where the line has no room for the whole one. */
   readonly short?: string;
   readonly tip: string;
+  /** The pull request's own state, where the stage is one. */
+  readonly look?: StateName;
 }
 
 const looks: Record<Stage["state"], StateName> = {
@@ -112,10 +114,14 @@ function stagesOf(revision: Revision, record: TaskRecord, pr: PullRequestRecord 
     if (name === "PR") {
       const number = pr ? `#${pr.number} ` : "";
       const published = `published ${at(revision.minutesAgo)}`;
-      if (state === "passed") return [{ name, state, tip: `${number}merged` }];
-      return state === "failed" || pr?.state === "closed"
-        ? [{ name, state: "failed", word: "Closed", tip: `${number}closed · ${published}` }]
-        : [{ name, state, word: "Open", tip: `${number}open · ${published}` }];
+      // Nothing works on an open pull request, so it is not blue: it has the pull request's own icon.
+      if (state === "passed") return [{ name, state, look: "merged", tip: `${number}merged` }];
+      if (state === "failed" || pr?.state === "closed")
+        return [{ name, state: "failed", look: "closed", word: "Closed", tip: `${number}closed · ${published}` }];
+      if (state !== "active") return [{ name, state, tip: "Not opened yet" }];
+      return pr?.state === "draft"
+        ? [{ name, state, look: "draft", word: "Draft", tip: `${number}draft · ${published}` }]
+        : [{ name, state, look: "open", word: "Open", tip: `${number}open · ${published}` }];
     }
     const done = { Queue: "Passed the merge queue", Merge: "Merged", Deploy: "Deployed", Verify: "Verified" };
     return [
@@ -165,14 +171,14 @@ function StageLine({
   return (
     <ol className="mc-stages" ref={line} aria-label={label}>
       {stages.map((stage, index) => {
-        const look = looks[stage.state];
+        const look = stage.look ?? looks[stage.state];
         const open = onStage?.(stage.name);
         const content = (
           <>
-            <StateIcon state={look} tick />
+            <StateIcon state={look} />
             <span className="mc-stage-label">{stage.name}</span>
             {speaks(stage) && (
-              <span className="mc-stage-word" data-tone={toneOf(look)}>
+              <span className="mc-stage-word" data-state-tone={toneOf(look)}>
                 {stage.short ? (
                   <>
                     <span data-long>{stage.word}</span>
