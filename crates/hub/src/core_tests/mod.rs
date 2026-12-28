@@ -1,5 +1,6 @@
 //! Hub integration tests that combine core transport and resource routing.
 
+mod core_bus;
 mod core_encrypted_columns;
 mod core_laravel_upgrade;
 mod core_nats_config;

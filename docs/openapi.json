@@ -20813,7 +20813,7 @@
         "tags": [
           "Realtime"
         ],
-        "description": "Returns the NATS WSS URL under the Fleet Root CA, the fleet and caller's bound profile subjects, the grant endpoint, and the fleet event types. Each fleet event is `{type, id, at, data}`, with `data` as the record's fixed commit-time snapshot (or a short snapshot for `*.deleted`). The answer holds no secret.",
+        "description": "Returns the NATS WSS URL under the Fleet Root CA, the fleet and caller's bound profile subjects, the grant endpoint, and the fleet event types. Each fleet event is `{type, id, at, data}`, with `data` as the record's fixed commit-time snapshot (or a short snapshot for `*.deleted`). `bus` says where the message bus is that comes after NATS, and is null while it cannot be used: NATS serves every client either way. The answer holds no secret.",
         "responses": {
           "200": {
             "description": "Where to subscribe.",
@@ -20846,7 +20846,7 @@
         "tags": [
           "Realtime"
         ],
-        "description": "Requires a WireGuard caller with Hub access. Mint a 15-minute grant before each WSS connection or reconnection. Send it as the NATS CONNECT token. A bodyless request grants read access to fleet events. Conn can request its bound profile to also receive that profile's events. With `replay`, the Hub also creates an ordered JetStream pull consumer over the fleet events and that profile's events, starting after `replay.after` (default: the last retained event), and binds it to the grant. NATS checks the peer, profile binding and replay consumer at connect time.",
+        "description": "Requires a WireGuard caller with Hub access. Mint a 15-minute grant before each WSS connection or reconnection. Send it as the NATS CONNECT token. A bodyless request grants read access to fleet events. Conn can request its bound profile to also receive that profile's events. With `replay`, the Hub also creates an ordered JetStream pull consumer over the fleet events and that profile's events, starting after `replay.after` (default: the last retained event), and binds it to the grant. NATS checks the peer, profile binding and replay consumer at connect time. While the message bus can be used, the grant also holds a `ticket` for it. A bus that is missing or down, or a ticket that cannot be signed, never fails the request: the grant then holds the NATS token alone.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -20947,6 +20947,10 @@
                               "description": "The resolved cursor. Delivery starts at `after + 1`."
                             }
                           }
+                        },
+                        "ticket": {
+                          "type": "string",
+                          "description": "The signed ticket for the message bus (`bus` of `GET /api/v1/realtime`), unpadded base64url. It ends at `expires_at` too. Absent while the bus cannot be used or does not know this machine yet."
                         }
                       }
                     }
@@ -29416,6 +29420,134 @@
         }
       }
     },
+    "/api/v1/nodes/bus-certificate": {
+      "post": {
+        "operationId": "node-bus-certificate",
+        "summary": "Certify the calling node's key for the message bus",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "For `orbit-agent` only. The node signs the request with its own key and gets a certificate for the message bus that lasts 24 hours, the Fleet Root CA certificate, and where the bus is, also while the bus is down. The certificate counts only while the node keeps that key and its name. NATS serves the fleet beside the bus for now, so a node without a certificate loses nothing.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "node",
+                  "public_key",
+                  "issued_at",
+                  "signature"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "The calling node's name."
+                  },
+                  "public_key": {
+                    "type": "string",
+                    "description": "The key to certify, SPKI PEM. The agent makes a new one for each request."
+                  },
+                  "issued_at": {
+                    "type": "integer",
+                    "description": "When the node signed this, Unix seconds. The Hub takes a request only around that time."
+                  },
+                  "signature": {
+                    "type": "string",
+                    "description": "The Ed25519 signature with the node's own key, hex."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The certificate and where the bus is.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "certificate",
+                        "root",
+                        "endpoints",
+                        "expires_at",
+                        "signature"
+                      ],
+                      "properties": {
+                        "certificate": {
+                          "type": "string",
+                          "description": "The node's certificate, PEM."
+                        },
+                        "root": {
+                          "type": "string",
+                          "description": "The Fleet Root CA certificate, PEM."
+                        },
+                        "endpoints": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Where the message bus is, such as `quic://10.6.0.1:4470`."
+                        },
+                        "expires_at": {
+                          "type": "integer",
+                          "description": "When the certificate ends, in Unix seconds."
+                        },
+                        "signature": {
+                          "type": "string",
+                          "description": "The Hub key's Ed25519 signature over the other fields and over the node and public key of the request, hexadecimal. The agent checks it with the Hub key it pinned at enrollment before it uses anything of the answer."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is no known peer (`peer.identity_unknown`), or the request is not one the node at this address signed just now (`node.certificate_refused`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The fleet runs no message bus, or the Hub cannot certify the node now (`bus.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/routes/{route}/cache/purge": {
       "post": {
         "operationId": "route-cache-purge",
@@ -34509,9 +34641,10 @@
               "conn_host",
               "conn_instance",
               "nats",
+              "bus",
               "remote_control"
             ],
-            "description": "The target: a host Conn Server, an Instance's Conn Server, the NATS server's connections, or a Mac host's live Remote Control connections (`serving_node` names the host)."
+            "description": "The target: a host Conn Server, an Instance's Conn Server, the NATS server's connections, the message bus's connections, or a Mac host's live Remote Control connections (`serving_node` names the host)."
           },
           "serving_node": {
             "type": "string",
@@ -40199,6 +40332,36 @@
               "type": "string"
             },
             "description": "Event types include `instance.updated`, `cluster.created`, `cluster.updated` and `cluster.deleted`. The subject of each event is `<prefix>.events.<type>`."
+          },
+          "bus": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "endpoints",
+              "root",
+              "subject"
+            ],
+            "properties": {
+              "endpoints": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Where the message bus is, such as `quic://10.6.0.1:4470`."
+              },
+              "root": {
+                "type": "string",
+                "description": "The Fleet Root CA certificate to trust it by, PEM."
+              },
+              "subject": {
+                "type": "string",
+                "description": "The subject of the notices on the bus. It is not the NATS `subject`.",
+                "example": "conn.events"
+              }
+            },
+            "description": "The message bus, only while the Hub is connected to it and it holds the list of who may connect. Null when the fleet has none or it is down: use NATS. Connect with the `ticket` of a grant. A Hub from before the bus leaves it out."
           }
         }
       },

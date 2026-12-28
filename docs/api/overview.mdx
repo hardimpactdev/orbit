@@ -158,7 +158,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
 | [`hub:status`](/api/hub/status) | `GET /api/v1/hub/status` | Show Hub health, uptime, NATS state, database health, and node counts. |
-| [`realtime:show`](/api/realtime/show) | `GET /api/v1/realtime` | Return the live-events WebSocket URL, NATS subject, and event types. |
+| [`realtime:show`](/api/realtime/show) | `GET /api/v1/realtime` | Return the live-events WebSocket URL, NATS subject, and event types, and the message bus while it can be used. |
 | [`realtime:auth`](/api/realtime/auth) | `POST /api/v1/realtime/auth` | Mint a 15-minute peer-bound scoped NATS WebSocket grant for live events. |
 
 ### Nodes
@@ -168,6 +168,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`node:list`](/api/node/list) | `GET /api/v1/nodes` | List registered nodes with health and cursor pagination. |
 | [`node:add`](/api/node/add) | `POST /api/v1/nodes` | Register a node, wait for its agent's first presence put, and apply initial roles. |
 | [`node:credentials`](/api/node/credentials) | `POST /api/v1/nodes/{node}/credentials` | Issue a node new NATS credentials and let it report a new seal key. |
+| [`node:bus-certificate`](/api/node/bus-certificate) | `POST /api/v1/nodes/bus-certificate` | Certify the calling agent's key for the message bus and say where the bus is. |
 | [`node:show`](/api/node/show) | `GET /api/v1/nodes/{node}` | Show one node with its roles, online status, health, and drift record. |
 | [`node:remove`](/api/node/remove) | `DELETE /api/v1/nodes/{node}` | Stop an online node's agent and delete the node record. |
 | [`node:converge`](/api/node/converge) | `POST /api/v1/nodes/{node}/converge` | Bring a node's roles and Tools back to what Orbit expects, only where they differ. |

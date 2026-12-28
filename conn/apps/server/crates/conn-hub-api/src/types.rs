@@ -869,6 +869,9 @@ pub struct RealtimeAuthResponseData {
     pub expires_at: i64,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub replay: ::std::option::Option<RealtimeAuthResponseDataReplay>,
+    ///The signed ticket for the message bus (`bus` of `GET /api/v1/realtime`), unpadded base64url. It ends at `expires_at` too. Absent while the bus cannot be used or does not know this machine yet.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub ticket: ::std::option::Option<::std::string::String>,
     pub token: ::std::string::String,
 }
 ///Present only when the request asked for `replay`.
@@ -889,6 +892,9 @@ pub struct RealtimeAuthResponseDataReplay {
 pub struct RealtimeInfo {
     ///POST here for a new WSS grant.
     pub auth_endpoint: RealtimeInfoAuthEndpoint,
+    ///The message bus, only while the Hub is connected to it and it holds the list of who may connect. Null when the fleet has none or it is down: use NATS. Connect with the `ticket` of a grant. A Hub from before the bus leaves it out.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub bus: ::std::option::Option<RealtimeInfoBus>,
     ///Event types include `instance.updated`, `cluster.created`, `cluster.updated` and `cluster.deleted`. The subject of each event is `<prefix>.events.<type>`.
     pub events: ::std::vec::Vec<::std::string::String>,
     ///Subject to subscribe to, `<prefix>.events.>`.
@@ -948,6 +954,16 @@ impl ::std::convert::TryFrom<::std::string::String> for RealtimeInfoAuthEndpoint
     ) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
     }
+}
+///The message bus, only while the Hub is connected to it and it holds the list of who may connect. Null when the fleet has none or it is down: use NATS. Connect with the `ticket` of a grant. A Hub from before the bus leaves it out.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RealtimeInfoBus {
+    ///Where the message bus is, such as `quic://10.6.0.1:4470`.
+    pub endpoints: ::std::vec::Vec<::std::string::String>,
+    ///The Fleet Root CA certificate to trust it by, PEM.
+    pub root: ::std::string::String,
+    ///The subject of the notices on the bus. It is not the NATS `subject`.
+    pub subject: ::std::string::String,
 }
 ///`RealtimeInfoSubjects`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

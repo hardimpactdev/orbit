@@ -1,0 +1,699 @@
+//! The Hub's connection to the message bus, beside NATS while the fleet moves from one to the other.
+//!
+//! The bus runs on the node that holds the `bus` role, or at `ORBIT_BUS_ENDPOINT` when none does. [`follow`] looks for it in
+//! the background, however late it starts and wherever it moves. The Hub makes itself a certificate, dials that address, and
+//! does the same for every connection it gets: it gives the bus the list of who may connect ([`crate::bus_access`]). Until
+//! then the bus lets in nobody else.
+//!
+//! Nothing waits for the bus and nothing fails without it: NATS serves the whole fleet. Only [`usable`] says that it can be
+//! used now.
+//!
+//! The nodes learn the bus's address when they ask for their certificate ([`certify`]).
+
+use std::net::IpAddr;
+use std::sync::{PoisonError, RwLock};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use orbit_bus_client::link::{CONNECTION_WINDOW, Tuning};
+use orbit_bus_client::{Client, Config, Credentials, Error};
+use orbit_bus_proto::{Endpoint, Id, PORT, Principal, code, principal::generation_name};
+use orbit_proto::node_key::{Certified, Certify};
+
+use crate::access::{self, RevokeFailureCode, WireGuardNetwork};
+use crate::bus_access::SyncError;
+use crate::{AppState, bus_role, db, pki};
+
+/// How long the Hub's certificate lasts. Each start of the Hub, and each move of the bus, makes a new one.
+const HUB_CERTIFICATE: TimeDelta = TimeDelta::days(365);
+/// How long a node's certificate lasts. Its agent asks for a new one well before.
+const NODE_CERTIFICATE: TimeDelta = TimeDelta::hours(24);
+/// How many bytes may wait for the Hub, which talks to the whole fleet over one connection.
+const HUB_WINDOW: usize = 4 * CONNECTION_WINDOW;
+/// How often the Hub looks where the records say the bus is. `orbit-hub bus-config` gives the role from another process, so
+/// no signal within this one tells of every change.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
+/// How long the Hub waits before it gives the bus the list again that it did not take. Changes meanwhile go along.
+const RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
+/// How long the bus may take to confirm the list, and to cut off whoever a change of it revokes. Longer than a connection to
+/// a bus that is gone takes to end ([`Tuning::idle`]), so that one never passes for a bus that refuses.
+const CONFIRM: Duration = Duration::from_secs(20);
+/// How long the Hub stays away from a bus on which another Hub took its place. Two that run at once must not take turns
+/// all the time, and one that ran by mistake must not end the link for good.
+const SUPERSEDED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// How long a caller that goes on either way waits for the bus to know its change.
+const TELL: Duration = Duration::from_secs(5);
+
+/// The Hub's end of the bus.
+#[derive(Debug, Default)]
+pub struct Link {
+    /// `ORBIT_BUS_ENDPOINT`.
+    configured: Option<Endpoint>,
+    /// The client that [`follow`] keeps on the bus, and where that bus is.
+    client: RwLock<Option<(Client, Endpoint)>>,
+    /// Tests: where the bus at an address of the records really listens.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    listening: std::sync::Mutex<std::collections::HashMap<String, Endpoint>>,
+}
+
+impl Link {
+    /// The link of a Hub that finds the bus at `configured` while no node holds the role.
+    #[must_use]
+    pub fn new(configured: Option<Endpoint>) -> Self {
+        Self {
+            configured,
+            ..Self::default()
+        }
+    }
+
+    fn hold(&self, client: Option<(Client, Endpoint)>) {
+        *self.client.write().unwrap_or_else(PoisonError::into_inner) = client;
+    }
+
+    /// The client, and the address of the bus it dials. It may be connecting.
+    pub fn client(&self) -> Option<(Client, Endpoint)> {
+        self.client
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Tests: the bus at `address` of the records listens at `endpoint`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn listens(&self, address: &str, endpoint: Endpoint) {
+        let mut listening = self.listening.lock().expect("no test panicked with it");
+        listening.insert(address.to_owned(), endpoint);
+    }
+
+    /// Tests: what to dial for `endpoint` of the records.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    fn dialed(&self, endpoint: Endpoint) -> Endpoint {
+        let listening = self.listening.lock().expect("no test panicked with it");
+        listening.get(&endpoint.host).cloned().unwrap_or(endpoint)
+    }
+}
+
+/// `ORBIT_BUS_ENDPOINT`, `quic://<address>:<port>`: a bus that runs although no node holds its role. Unset or empty is none.
+///
+/// # Errors
+/// It is no such text, or names an address outside `network`, the only place the bus is served.
+pub fn configured(network: WireGuardNetwork) -> anyhow::Result<Option<Endpoint>> {
+    match std::env::var("ORBIT_BUS_ENDPOINT") {
+        Ok(text) => parse_configured(&text, network),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => anyhow::bail!("ORBIT_BUS_ENDPOINT: {error}"),
+    }
+}
+
+fn parse_configured(text: &str, network: WireGuardNetwork) -> anyhow::Result<Option<Endpoint>> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let endpoint: Endpoint = text
+        .parse()
+        .map_err(|error| anyhow::anyhow!("ORBIT_BUS_ENDPOINT: {error}"))?;
+    anyhow::ensure!(
+        network.address(&endpoint.host).is_some(),
+        "ORBIT_BUS_ENDPOINT must name a host address inside ORBIT_WIREGUARD_CIDR"
+    );
+    Ok(Some(endpoint))
+}
+
+/// Where the bus is: the address of the node that holds the role, in the fleet's network, or the configured one. None when
+/// the fleet has no bus.
+///
+/// # Errors
+/// The records could not be read, or that node has no address in the network.
+pub async fn endpoint(state: &AppState) -> db::Result<Option<Endpoint>> {
+    let holder = db::sql(
+        "SELECT n.name, n.wireguard_ip FROM node_roles r JOIN nodes n ON n.name = r.node
+         WHERE r.role = 'bus' AND r.status = 'active'",
+    )?
+    .select_one()
+    .await?;
+    let Some(row) = holder else {
+        return Ok(state.bus_link.configured.clone());
+    };
+    let (node, address): (String, Option<String>) = (row.try_get(0)?, row.try_get(1)?);
+    let address = bus_role::address(&node, address.as_deref()).map_err(laravel::Error::msg)?;
+    Ok(Some(Endpoint {
+        host: address.to_string(),
+        port: PORT,
+    }))
+}
+
+/// Dials the bus at `endpoint` as the Hub. The client connects, and connects again, by itself.
+async fn dial(
+    #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(unused_variables))]
+    state: &AppState,
+    endpoint: Endpoint,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Client> {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    let endpoint = state.bus_link.dialed(endpoint);
+    let root = pki::root().await?;
+    let key = rcgen::KeyPair::generate()?;
+    let certificate = pki::issue_bus(
+        &root,
+        &Principal::Hub,
+        &[],
+        &key.public_key_pem(),
+        HUB_CERTIFICATE,
+        now,
+    )?;
+    Client::start(Config {
+        endpoints: vec![endpoint],
+        root: root.certificate,
+        credentials: Credentials::Certificate {
+            certificate,
+            key: key.serialize_pem(),
+        },
+        tuning: Tuning {
+            connection_window: HUB_WINDOW,
+            ..Tuning::default()
+        },
+    })
+    .map_err(anyhow::Error::msg)
+}
+
+fn connection(client: &Client) -> Option<Id> {
+    let status = client.status();
+    let status = status.borrow();
+    status.connected.as_ref().map(|c| c.connection_id)
+}
+
+/// Keeps the Hub on the bus the records name, wherever and whenever it runs. Never ends, and nothing depends on it: a fleet
+/// without a bus, or with one that is down, is served by NATS alone.
+pub async fn follow(state: AppState) {
+    let mut said = String::new();
+    loop {
+        let started = async {
+            let endpoint = endpoint(&state)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            anyhow::Ok(match endpoint {
+                Some(endpoint) => {
+                    let client = dial(&state, endpoint.clone(), Utc::now()).await?;
+                    Some((client, endpoint))
+                }
+                None => None,
+            })
+        }
+        .await;
+        match started {
+            Ok(Some((client, endpoint))) => {
+                said.clear();
+                tracing::info!(%endpoint, "following the message bus");
+                state
+                    .bus_link
+                    .hold(Some((client.clone(), endpoint.clone())));
+                let superseded = tokio::select! {
+                    () = give_lists(&state, &client) => true,
+                    () = moved(&state, &endpoint) => false,
+                };
+                state.bus_link.hold(None);
+                client.close().await;
+                if superseded {
+                    tracing::error!(%endpoint, "another Hub took this one's place on the message bus");
+                    tokio::select! {
+                        () = tokio::time::sleep(SUPERSEDED) => {}
+                        () = moved(&state, &endpoint) => {}
+                    }
+                }
+                continue;
+            }
+            Ok(None) => said.clear(),
+            Err(error) => {
+                let error = format!("{error:#}");
+                if error != said {
+                    tracing::warn!(%error, "cannot dial the message bus; trying again");
+                    said = error;
+                }
+            }
+        }
+        tokio::time::sleep(LOOK).await;
+    }
+}
+
+/// Returns once the records name another bus than the one at `from`, or none. Records that cannot be read, or that name a
+/// holder without a usable address, name no other.
+async fn moved(state: &AppState, from: &Endpoint) {
+    loop {
+        tokio::time::sleep(LOOK).await;
+        match endpoint(state).await {
+            Ok(now) if now.as_ref() != Some(from) => return,
+            Ok(_) => {}
+            Err(error) => tracing::debug!(%error, "cannot tell where the message bus is"),
+        }
+    }
+}
+
+/// Gives the bus the whole list with each new connection, and every change of it. Returns when another Hub took this one's
+/// place, or the client ended.
+async fn give_lists(state: &AppState, client: &Client) {
+    let mut status = client.status();
+    let mut given = None;
+    loop {
+        let connected = {
+            let now = status.borrow_and_update();
+            if now.last_error.as_ref().and_then(Error::code) == Some(code::HUB_SUPERSEDED) {
+                return;
+            }
+            now.connected.as_ref().map(|c| c.connection_id)
+        };
+        if let Some(new) = connected.filter(|_| connected != given) {
+            let took = tokio::time::timeout(CONFIRM, state.bus_access.connected(client, new)).await;
+            let error = match took {
+                Ok(Ok(())) => {
+                    tracing::info!("the message bus took the list of who may connect");
+                    given = connected;
+                    continue;
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "no answer in time".to_owned(),
+            };
+            tracing::warn!(%error, "the message bus did not take the list of who may connect");
+            tokio::time::sleep(RETRY).await;
+            continue;
+        }
+        tokio::select! {
+            changed = status.changed() => if changed.is_err() {
+                return;
+            },
+            // Every change of the records, whether or not somebody waits for it. A new connection meanwhile brings all.
+            () = async {
+                state.bus_access.retry().await;
+                tokio::time::sleep(RETRY).await;
+            } => if let Err(code) = sync(state).await {
+                tracing::warn!(?code, "the message bus does not know a change of the records yet");
+            },
+        }
+    }
+}
+
+/// Where the bus is, if it can be used now: the Hub is connected to the one the records name, and that one holds the list of
+/// who may connect.
+pub async fn usable(state: &AppState) -> Option<Endpoint> {
+    let (client, at) = state.bus_link.client()?;
+    let serves = connection(&client).is_some_and(|connection| state.bus_access.holds(connection));
+    if !serves {
+        return None;
+    }
+    let named = endpoint(state).await.ok().flatten();
+    named.filter(|named| *named == at)
+}
+
+/// Why a node got no certificate.
+#[derive(Debug)]
+pub enum CertifyError {
+    /// The request is not one the node signed just now, or did not come from the node's address. The answer does not say
+    /// which.
+    Refused,
+    /// The public key cannot be certified.
+    KeyInvalid(String),
+    /// The fleet has no bus.
+    NoBus,
+    /// The Hub could not do its part.
+    Failed(String),
+}
+
+impl From<laravel::Error> for CertifyError {
+    fn from(error: laravel::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+/// Certifies the key of the node that signed `request` with the key the Hub recorded, and says where the bus is, also while
+/// it is down. `peer` is where the request came from: the node's own address in the fleet's network.
+///
+/// # Errors
+/// See [`CertifyError`].
+pub async fn certify(
+    state: &AppState,
+    request: &Certify,
+    peer: IpAddr,
+    now: DateTime<Utc>,
+) -> Result<Certified, CertifyError> {
+    // A node whose access was revoked has no key, and a removed one no record.
+    let node = db::get_node(&request.node).await?;
+    let Some((node, nats_key)) = node.and_then(|node| {
+        let key = node.nats_key.clone()?;
+        Some((node, key))
+    }) else {
+        return Err(CertifyError::Refused);
+    };
+    let address = node.wireguard_ip.as_deref();
+    let at_home = address.is_some_and(|own| own.parse() == Ok(peer.to_canonical()));
+    if !at_home || !request.verify(&nats_key, now.timestamp()) {
+        return Err(CertifyError::Refused);
+    }
+    let endpoint = endpoint(state).await?.ok_or(CertifyError::NoBus)?;
+    let failed = |error: &dyn std::fmt::Display| CertifyError::Failed(error.to_string());
+    let root = pki::root().await.map_err(|error| failed(&error))?;
+    let principal = Principal::Node(node.name.clone());
+    let generation = generation_name(&db::bus_access::node_generation(&nats_key));
+    let certificate = pki::issue_bus(
+        &root,
+        &principal,
+        &[&generation],
+        &request.public_key,
+        NODE_CERTIFICATE,
+        now,
+    )
+    .map_err(|error| match error {
+        pki::Error::Key(why) => CertifyError::KeyInvalid(why),
+        other => failed(&other),
+    })?;
+    let key = db::hub_key::signing_key().await?;
+    let certified = Certified {
+        certificate,
+        root: root.certificate,
+        endpoints: vec![endpoint.to_string()],
+        expires_at: (now + NODE_CERTIFICATE).timestamp(),
+        signature: String::new(),
+    }
+    .sign(&key, request);
+    // Last, so that a node whose key or address changed meanwhile gets nothing.
+    if !db::bus_access::certified(&node.name, &nats_key, address, now).await? {
+        return Err(CertifyError::Refused);
+    }
+    Ok(certified)
+}
+
+/// Makes a committed change of the records count on the bus. Once it returns, whoever they no longer name is cut off there.
+///
+/// A bus the Hub is not connected to holds nothing up. It gets the whole list with the Hub's next connection, before the Hub
+/// uses it, and cuts off then whom the records revoked.
+///
+/// # Errors
+/// The Hub is connected, and the bus did not confirm the change. The Hub sends it again until the bus does, and counts the
+/// bus as unusable until then.
+pub async fn sync(state: &AppState) -> Result<(), RevokeFailureCode> {
+    let Some((client, _)) = state.bus_link.client() else {
+        return Ok(());
+    };
+    let Some(before) = connection(&client) else {
+        return Ok(());
+    };
+    let why = match tokio::time::timeout(CONFIRM, state.bus_access.sync(&client)).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(SyncError::Records(error))) => {
+            tracing::warn!(%error, "cannot read who may use the message bus");
+            RevokeFailureCode::Internal
+        }
+        Ok(Err(SyncError::Bus(error))) => {
+            tracing::warn!(%error, "the message bus did not take a change of who may connect");
+            match error {
+                Error::Refused(_) => RevokeFailureCode::Rejected,
+                _ => RevokeFailureCode::Unreachable,
+            }
+        }
+        Err(_) => RevokeFailureCode::Timeout,
+    };
+    state.bus_access.failed();
+    // A stream may end a moment before its connection does.
+    let mut status = client.status();
+    let gone = status.wait_for(|now| {
+        let now = now.connected.as_ref().map(|c| c.connection_id);
+        now != Some(before)
+    });
+    match tokio::time::timeout(Duration::from_millis(250), gone).await {
+        Ok(_) => Ok(()),
+        Err(_) => Err(why),
+    }
+}
+
+/// [`sync`] after `what` was committed, for a caller that goes on either way. The Hub sends the change again by itself when
+/// the bus does not confirm it.
+pub async fn changed(state: &AppState, what: &'static str) {
+    let code = match tokio::time::timeout(TELL, sync(state)).await {
+        Ok(Ok(())) => return,
+        Ok(Err(code)) => code,
+        Err(_) => {
+            state.bus_access.unconfirmed();
+            RevokeFailureCode::Timeout
+        }
+    };
+    tracing::warn!(
+        what,
+        ?code,
+        "the message bus does not know a change of who may connect yet"
+    );
+}
+
+/// Ends the bus connections that a change of a node or a grant revokes.
+#[derive(Debug)]
+pub struct AccessRemoval;
+
+impl access::AccessRemovalHook for AccessRemoval {
+    fn removed<'a>(&'a self, _consumer: &'a str, _serving: &'a str) -> access::HookFuture<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        state: &'a AppState,
+        node: &'a str,
+        change: access::Revocation<'a>,
+    ) -> access::RevokeFuture<'a> {
+        Box::pin(async move {
+            let serving = match change {
+                access::Revocation::Grant { serving } => serving,
+                access::Revocation::Identity | access::Revocation::Removal { .. } => node,
+            };
+            let kind = access::RevokeTargetKind::Bus;
+            sync(state)
+                .await
+                .map_err(|code| vec![access::RevokeFailure::new(kind, serving, None, code)])
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::Application;
+    use orbit_proto::BUS_ROLE;
+    use orbit_proto::node_key::NodeKey;
+
+    use super::*;
+    use crate::live_bus::LiveBus;
+
+    const LIMIT: Duration = Duration::from_secs(15);
+
+    async fn node(name: &str, address: &str) {
+        db::insert_node(name, name, &[], Utc::now()).await.unwrap();
+        db::access::set_address(name, Some(address)).await.unwrap();
+    }
+
+    async fn hold(node: &str) {
+        db::set_role(node, BUS_ROLE, "active", Utc::now())
+            .await
+            .unwrap();
+    }
+
+    /// Waits until the Hub can use the bus at `address`, or none.
+    async fn until(state: &AppState, address: Option<&str>) {
+        let wanted = address.map(|address| format!("quic://{address}:{PORT}"));
+        let reached = async {
+            while usable(state).await.map(|at| at.to_string()) != wanted {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let reached = tokio::time::timeout(LIMIT, reached).await;
+        reached.unwrap_or_else(|_| panic!("the usable bus is not {wanted:?}"));
+    }
+
+    /// The agent of `node`, which has `key`: it asks the Hub for a certificate and dials the bus.
+    async fn agent(bus: &LiveBus, state: &AppState, node: &str, key: &NodeKey) -> Client {
+        let own = rcgen::KeyPair::generate().unwrap();
+        let now = Utc::now();
+        let request = Certify::sign(key, node, &own.public_key_pem(), now.timestamp());
+        let record = db::get_node(node).await.unwrap().unwrap();
+        let peer = record.wireguard_ip.unwrap().parse().unwrap();
+        let certified = certify(state, &request, peer, now).await.unwrap();
+        bus.dial(Credentials::Certificate {
+            certificate: certified.certificate,
+            key: own.serialize_pem(),
+        })
+    }
+
+    async fn on(client: &Client) {
+        let mut status = client.status();
+        let on = status.wait_for(|now| now.connected.is_some());
+        tokio::time::timeout(LIMIT, on).await.unwrap().unwrap();
+    }
+
+    async fn off(client: &Client) {
+        let mut status = client.status();
+        let off = status.wait_for(|now| now.connected.is_none());
+        tokio::time::timeout(LIMIT, off).await.unwrap().unwrap();
+        let back = status.wait_for(|now| now.connected.is_some());
+        let back = tokio::time::timeout(Duration::from_millis(500), back).await;
+        assert!(back.is_err(), "it came back");
+    }
+
+    fn at_once(began: std::time::Instant) {
+        assert!(began.elapsed() < Duration::from_secs(1), "it held up");
+    }
+
+    /// One Hub that never restarts: it has no bus, then one that is not up yet, one that restarts, one that moves, and none.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_hub_finds_a_bus_that_starts_late_restarts_or_moves(app: Application) {
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        node("b", "10.44.0.22").await;
+        laravel::task::spawn(follow(state.clone()));
+        tokio::time::sleep(LOOK * 4).await;
+        let began = std::time::Instant::now();
+        assert!(state.bus_link.client().is_none(), "nobody runs a bus");
+        assert_eq!(usable(&state).await, None);
+        assert_eq!(sync(&state).await, Ok(()));
+        at_once(began);
+
+        let mut first = LiveBus::down(&state, "10.44.0.21").await;
+        let mut second = LiveBus::down(&state, "10.44.0.22").await;
+        hold("a").await;
+        tokio::time::sleep(LOOK * 4).await;
+        let began = std::time::Instant::now();
+        assert!(state.bus_link.client().is_some(), "it dials the holder");
+        assert_eq!(usable(&state).await, None, "the bus is not up");
+        assert_eq!(sync(&state).await, Ok(()), "and holds nothing up");
+        at_once(began);
+        first.start().await;
+        until(&state, Some("10.44.0.21")).await;
+
+        first.stop().await;
+        until(&state, None).await;
+        first.start().await;
+        until(&state, Some("10.44.0.21")).await;
+
+        second.start().await;
+        db::delete_role("a", BUS_ROLE).await.unwrap();
+        hold("b").await;
+        assert_eq!(usable(&state).await, None, "the former bus counts no more");
+        until(&state, Some("10.44.0.22")).await;
+
+        db::delete_role("b", BUS_ROLE).await.unwrap();
+        let left = async {
+            while state.bus_link.client().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(LIMIT, left).await.unwrap();
+        assert_eq!(usable(&state).await, None);
+    }
+
+    /// Nobody tells the bus of a change but the Hub itself: at once while it is there, and with the whole list when it comes
+    /// back or runs elsewhere.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_change_of_the_records_counts_on_the_bus_also_after_an_outage(app: Application) {
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        node("b", "10.44.0.22").await;
+        let keys = [(), ()].map(|()| NodeKey::generate().unwrap());
+        for (node, key) in ["a", "b"].into_iter().zip(&keys) {
+            db::set_nats_key(node, &key.public()).await.unwrap();
+        }
+        let mut bus = LiveBus::down(&state, "10.44.0.21").await;
+        hold("a").await;
+        bus.start().await;
+        laravel::task::spawn(follow(state.clone()));
+        until(&state, Some("10.44.0.21")).await;
+        let (a, b) = (
+            agent(&bus, &state, "a", &keys[0]).await,
+            agent(&bus, &state, "b", &keys[1]).await,
+        );
+        on(&a).await;
+        on(&b).await;
+
+        let rekeyed = NodeKey::generate().unwrap();
+        db::set_nats_key("b", &rekeyed.public()).await.unwrap();
+        off(&b).await;
+        let b = agent(&bus, &state, "b", &rekeyed).await;
+        on(&b).await;
+
+        // Its key goes while the bus is away.
+        bus.stop().await;
+        until(&state, None).await;
+        db::revoke_unjoined_node("b").await.unwrap();
+        bus.start().await;
+        until(&state, Some("10.44.0.21")).await;
+        on(&a).await;
+        off(&b).await;
+
+        // And while the bus moves.
+        let mut moved = LiveBus::down(&state, "10.44.0.22").await;
+        moved.start().await;
+        db::delete_role("a", BUS_ROLE).await.unwrap();
+        hold("b").await;
+        until(&state, Some("10.44.0.22")).await;
+        on(&agent(&moved, &state, "a", &keys[0]).await).await;
+    }
+
+    /// The bus is there and does not get the newest list: a revocation is not finished then, nobody new uses the bus, and the
+    /// Hub makes up for it by itself.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_list_the_bus_did_not_get_makes_it_unusable_until_it_does(app: Application) {
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        let mut bus = LiveBus::down(&state, "10.44.0.21").await;
+        hold("a").await;
+        bus.start().await;
+        laravel::task::spawn(follow(state.clone()));
+        until(&state, Some("10.44.0.21")).await;
+        let rename = async |from: &str, to: &str| {
+            let statement = format!("ALTER TABLE {from} RENAME TO {to}");
+            let query = laravel::db::default_connection().unwrap();
+            let query = query.query(laravel::db::AssertSqlSafe(statement));
+            query.statement().await.unwrap();
+        };
+        rename("hub_signing_key", "away").await;
+        let hook = &AccessRemoval as &dyn access::AccessRemovalHook;
+        let change = access::Revocation::Grant { serving: "a" };
+        let failures = hook.revoke(&state, "b", change).await.unwrap_err();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].kind, access::RevokeTargetKind::Bus);
+        assert_eq!(failures[0].code, RevokeFailureCode::Internal);
+        assert_eq!(usable(&state).await, None);
+        rename("away", "hub_signing_key").await;
+        until(&state, Some("10.44.0.21")).await;
+        assert!(hook.revoke(&state, "b", change).await.is_ok());
+    }
+
+    /// Another Hub that ran by mistake takes this one's place, and does not end the link for good.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_hub_comes_back_after_another_one_took_its_place(app: Application) {
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        let mut bus = LiveBus::down(&state, "10.44.0.21").await;
+        hold("a").await;
+        bus.start().await;
+        laravel::task::spawn(follow(state.clone()));
+        until(&state, Some("10.44.0.21")).await;
+        let at = endpoint(&state).await.unwrap().unwrap();
+        let other = dial(&state, at, Utc::now()).await.unwrap();
+        on(&other).await;
+        until(&state, None).await;
+        other.close().await;
+        until(&state, Some("10.44.0.21")).await;
+    }
+
+    /// What `ORBIT_BUS_ENDPOINT` names counts while no node holds the role.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_configured_bus_counts_until_a_node_holds_the_role(app: Application) {
+        let mut state: AppState = (*crate::testing::state(&app).await).clone();
+        let network = WireGuardNetwork::testing();
+        let configured = |text| parse_configured(text, network);
+        assert_eq!(configured("").unwrap(), None);
+        for bad in ["10.44.0.9:4470", "quic://192.168.1.2:4470", "quic://bus:1"] {
+            assert!(configured(bad).is_err(), "{bad}");
+        }
+        let own = configured("quic://10.44.0.9:4471").unwrap();
+        state.bus_link = std::sync::Arc::new(Link::new(own.clone()));
+        assert_eq!(endpoint(&state).await.unwrap(), own);
+        node("a", "10.44.0.21").await;
+        hold("a").await;
+        let at = endpoint(&state).await.unwrap().unwrap();
+        assert_eq!(at.to_string(), "quic://10.44.0.21:4470");
+    }
+}

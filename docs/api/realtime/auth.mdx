@@ -13,8 +13,9 @@ description: "Mint a 15-minute peer-bound scoped NATS WebSocket grant for subscr
   1. Verifies the caller's active WireGuard peer identity, browser origin (`403 peer.origin_forbidden` on cross-origin requests), and Hub access (`403 node_access.required`).
   2. Signs an HMAC-SHA256 grant bound to the calling node, its canonical WireGuard peer address, the Hub's subject prefix, and a 15-minute (`900` second) expiry.
   3. Returns HTTP `200 OK` with `Cache-Control: no-store` and `{"data": {"token", "expires_at"}}` (`expires_at` is a Unix timestamp in seconds).
+  4. While the message bus can be used (`bus` of [`realtime:show`](/api/realtime/show)), adds `ticket`: a signed ticket for the bus that ends at `expires_at` too. A bus that is missing or down, or a ticket that cannot be signed within 2 seconds, only leaves `ticket` out. The request never fails for it.
 - **NATS auth callout**: When the client connects over TLS WebSocket (auto-issued under the Fleet Root CA) presenting `token`, the Hub's NATS auth callout verifies the signature, expiry, subject prefix, peer IP, and (for Conn grants) bound profile, then issues a user credential valid until `expires_at` scoped to `<prefix>.events.>` and its profile-scoped JetStream `EVENTS` pull-consumer replay (no publishing).
-- **Activity**: Audited under `realtime:auth` with `input: null`; the minted token is never written to Activity or logs.
+- **Activity**: Audited under `realtime:auth` with `input: null`; the minted token and ticket are never written to Activity or logs.
 - **Scope**: Contacts no node and starts no Operation.
 
 ## Flow

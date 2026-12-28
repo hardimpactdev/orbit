@@ -1,0 +1,34 @@
+---
+title: "node:bus-certificate"
+sidebarTitle: "node:bus-certificate"
+openapi: "/openapi.json POST /api/v1/nodes/bus-certificate"
+description: "Give the calling node's agent a certificate for the message bus and say where the bus is."
+---
+
+This is for `orbit-agent`; you never need to call it. It is how a node proves itself to the message bus that the [`bus` role](/concepts/nodes-and-roles#roles) runs, and finds it again after it moved. No released agent asks yet: NATS serves the fleet until the agents move to the bus.
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity (`Scope::Peer`). A node access grant is not required. The node also signs the request with the key [`node:add`](/api/node/add), [`node:self-enroll`](/api/node/self-enroll) or [`node:credentials`](/api/node/credentials) issued, so another program at its address gets nothing. HTTP only, not an MCP tool.
+- **Request fields**:
+  - `node`: the calling node's name.
+  - `public_key`: the PEM public key to certify. The private half stays on the node.
+  - `issued_at`: when the node asked, in Unix seconds, at most 120 seconds from the Hub's time.
+  - `signature`: the node key's Ed25519 signature over the other three, in hexadecimal.
+- **Response**: HTTP `200 OK` with `Cache-Control: no-store` and `data` holding `certificate` (PEM, good for 24 hours), `root` (the Fleet Root CA certificate), `endpoints` (where the bus is, up or not, such as `quic://10.6.0.1:4470`), `expires_at` (Unix seconds) and `signature`.
+- **The Hub signs the answer** with the key the agent pinned at enrollment (`ORBIT_HUB_PUBLIC_KEY`), over all of it and the node and key of the request. The request goes over plain HTTP, so an answer without that signature counts for nothing.
+- **When a certificate ends early**: it counts only while the node keeps the key and the name it was issued for. A new key, a rename or a removal revokes it, expired or not, and the bus ends its connections. A node whose key or address changes while the Hub makes the certificate gets none.
+- **Scope**: Contacts no node and starts no Operation.
+
+## Flow
+
+<div className="flow-at" data-chart="node/bus-certificate"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden` | Unknown WireGuard peer or forbidden cross-origin browser request. |
+| `403` | `node.certificate_refused` | The request is not one this node signed just now from its own address. The answer does not say which check failed. |
+| `422` | `validation.failed` | Malformed body, or a public key that cannot be certified. |
+| `503` | `bus.unavailable` | The Hub cannot make the certificate, or the fleet runs no message bus: no node holds the `bus` role and `ORBIT_BUS_ENDPOINT` is unset. |

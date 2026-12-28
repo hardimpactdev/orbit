@@ -53,6 +53,7 @@ pub mod managed;
 pub mod metrics;
 pub mod nats;
 pub mod nested_fleet;
+pub mod node_key;
 pub mod object;
 pub mod phases;
 pub mod pki;

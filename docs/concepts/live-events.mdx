@@ -44,7 +44,7 @@ Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an auth
 }
 ```
 
-`url` comes from `ORBIT_REALTIME_URL` on the Hub and is `null` until configured. `subject` is `<prefix>.events.>` (default `orbit.events.>`). The response holds no secrets.
+`url` comes from `ORBIT_REALTIME_URL` on the Hub and is `null` until configured. `subject` is `<prefix>.events.>` (default `orbit.events.>`). The response holds no secrets. `bus` is the message bus that comes after NATS, or `null` while it cannot be used; live events still come over NATS alone.
 
 ## Connecting and authenticating
 

@@ -1,6 +1,6 @@
 use crate::{
-    access, api, app, bootstrap, bulk, bus, converge, db, firewall, locks, logs, nats_auth,
-    nats_config, operations, presence, realtime, release_alerts, scaleset_macos,
+    access, api, app, bootstrap, bulk, bus, bus_access, bus_link, converge, db, firewall, locks,
+    logs, nats_auth, nats_config, operations, presence, realtime, release_alerts, scaleset_macos,
 };
 use anyhow::Context;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ pub struct Config {
     /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
     /// `wss://gateway.orbit:4223`. None when unset.
     pub realtime_url: Option<String>,
+    /// `ORBIT_BUS_ENDPOINT`: the message bus of a fleet where no node holds the `bus` role.
+    pub bus_endpoint: Option<orbit_bus_proto::Endpoint>,
     /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
@@ -190,6 +192,7 @@ impl Config {
             std::env::var("ORBIT_AGENT_NATS_URL").ok(),
         )?;
         let realtime_url = nats_config::realtime_url()?.map(String::from);
+        let bus_endpoint = bus_link::configured(wireguard_network)?;
         let wireguard_port = match std::env::var("ORBIT_WIREGUARD_PORT") {
             Ok(port) => port
                 .parse()
@@ -239,6 +242,7 @@ impl Config {
             conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
             nats_seed: nats_seed()?,
             realtime_url,
+            bus_endpoint,
             github_api: var("ORBIT_GITHUB_API_URL", DEFAULT_GITHUB_API),
             release_keep,
             release_alert_webhook: release_alerts::WebhookConfig::from_env()?,
@@ -440,6 +444,10 @@ pub struct AppState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>>>>,
     /// The orders and receipts streams.
     pub bus: Arc<bus::Bus>,
+    /// The connection to the message bus that comes after NATS.
+    pub bus_link: Arc<bus_link::Link>,
+    /// Who may use the message bus, and what of it the bus holds.
+    pub bus_access: Arc<bus_access::Access>,
     /// The NATS broker this Hub resolved at startup; agents are told its agent URL.
     pub broker: Arc<EffectiveBroker>,
     /// The NATS subject prefix shared with every agent.
@@ -592,6 +600,10 @@ impl AppState {
             github_webhook_replays: Arc::default(),
             nats_keys: Arc::new(nats_keys),
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
+            bus_link: Arc::new(bus_link::Link::new(config.bus_endpoint.clone())),
+            bus_access: Arc::new(bus_access::Access::new(
+                config.serving.as_ref().map(|serving| serving.node.clone()),
+            )),
             nats,
             broker: Arc::new(config.broker.clone()),
             subject_prefix: config.subject_prefix.as_str().into(),
@@ -663,6 +675,10 @@ impl AppState {
                 nats.clone(),
                 orbit_proto::DEFAULT_SUBJECT_PREFIX,
             )),
+            bus_link: Arc::default(),
+            bus_access: Arc::new(bus_access::Access::new(Some(
+                crate::testing::SERVING_NODE.into(),
+            ))),
             nats,
             broker: Arc::new(EffectiveBroker::from_env_values(None, None)),
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),

@@ -8,7 +8,7 @@ import { agentPid, lifecycle, restartHub } from "../lib/lifecycle";
 import { root } from "../lib/world";
 
 type Refused = [number, string, string, string, object?, Request?];
-type Grant = { token: string; expires_at: number; replay?: { stream: string; subject: string; inbox_prefix: string; after: number } };
+type Grant = { token: string; expires_at: number; ticket?: string; replay?: { stream: string; subject: string; inbox_prefix: string; after: number } };
 type Heard = {
   accepted: boolean;
   events: { subject: string; type: string; id: string; reply: string | null }[];
@@ -38,10 +38,13 @@ test(
         const reply = request(w, auth, "POST", body, options);
         const { data } = JSON.parse(reply.text);
         protect(data?.token);
+        if (data?.ticket) protect(data.ticket);
         facts.push({ mint: { as: options.as ?? "gateway", body, status: reply.status, expires_at: data?.expires_at, replay: data?.replay } });
         expect(reply.status).toBe(200);
         expect(reply.headers["cache-control"]).toBe("no-store");
         expect(data.token.length).toBeGreaterThan(20);
+        // This world runs no message bus: NATS alone serves it.
+        expect(data).not.toHaveProperty("ticket");
         const left = data.expires_at - Date.now() / 1000;
         expect(left).toBeGreaterThan(890);
         expect(left).toBeLessThanOrEqual(901);
@@ -85,11 +88,19 @@ test(
         for (const guest of ["gateway", "node-b"] as const) exec(w, guest, ["tee", "/run/proof-root.crt"], ca + "\n");
         quiet(() => {
           const shown = ok("GET", "/realtime").data;
-          expect(shown).toMatchObject({ url: `wss://${w.ips.gateway}:8443/`, subject: events, subjects: { fleet: events, profile: null }, auth_endpoint: "/api/v1/realtime/auth" });
+          expect(shown).toMatchObject({ url: `wss://${w.ips.gateway}:8443/`, subject: events, subjects: { fleet: events, profile: null }, auth_endpoint: "/api/v1/realtime/auth", bus: null });
           for (const type of ["instance.updated", "operation.updated", "tool.created", "tool.updated", "tool.deleted"]) expect(shown.events).toContain(type);
         });
         const foreign = { headers: ["Origin: https://other.invalid", "Sec-Fetch-Site: cross-site"] };
+        // Only the Node itself can sign for its certificate for the message bus, from its own address.
+        const certificate = "/nodes/bus-certificate";
+        const forged = (node: string) => ({ node, public_key: "not a key", issued_at: Math.floor(Date.now() / 1000), signature: "00".repeat(64) });
         refuse([
+          [403, "node.certificate_refused", "POST", certificate, forged("node-b"), peer],
+          [403, "node.certificate_refused", "POST", certificate, forged("node-a"), peer],
+          [403, "node.certificate_refused", "POST", certificate, forged("no-such-node"), peer],
+          [403, "peer.identity_unknown", "POST", certificate, forged("node-b"), { as: "allowed" }],
+          [422, "validation.failed", "POST", certificate, { node: "node-b" }, peer],
           [403, "node_access.required", "GET", "/realtime", undefined, peer],
           [403, "node_access.required", "POST", auth, undefined, peer],
           [403, "peer.identity_unknown", "POST", auth, undefined, { as: "allowed" }],
