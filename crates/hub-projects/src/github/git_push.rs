@@ -24,6 +24,7 @@ mod hardened;
 use hardened::HardenedGit;
 
 pub mod base_update;
+pub mod grouped;
 
 #[derive(Clone, Copy)]
 pub enum Remote<'a> {
@@ -61,19 +62,50 @@ pub async fn push(
     remote: Remote<'_>,
     verify_checkout: impl AsyncFnOnce() -> HostResult<()>,
 ) -> HostResult<()> {
-    let expected = checkout.commit.as_str();
-    let reference = format!("refs/heads/{}", checkout.branch);
-    let url = remote.url()?;
-    let refspec = format!("{expected}:{reference}");
     // A non-forced push alone could recreate a deleted ref or advance a
     // branch reset to an older ancestor. The explicit lease compares the
     // recorded SHA at the remote update. A lease permits rewrites, so prove
     // ancestry separately in the isolated repository before either push.
-    let lease =
-        expected_head.map(|head| format!("--force-with-lease={reference}:{}", head.as_str()));
+    let reference = format!("refs/heads/{}", checkout.branch);
+    let destination = Destination {
+        lease: expected_head.map(|head| lease(&reference, Some(head))),
+        reference,
+        descends_from: expected_head,
+    };
+    deliver(bundle, base, checkout, destination, remote, verify_checkout).await
+}
+
+/// Where a push goes, and what must hold for it.
+struct Destination<'a> {
+    /// The full name of the remote ref.
+    reference: String,
+    lease: Option<String>,
+    /// A commit that the pushed one must build on.
+    descends_from: Option<&'a Commit>,
+}
+
+/// The option that lets a push change `reference` only from `head`, or only create it.
+fn lease(reference: &str, head: Option<&Commit>) -> String {
+    let head = head.map_or("", Commit::as_str);
+    format!("--force-with-lease={reference}:{head}")
+}
+
+/// Stages the bundle of `checkout` and pushes its commit to `destination`, once `verify_checkout` still agrees.
+async fn deliver(
+    bundle: &[u8],
+    base: &Commit,
+    checkout: &TaskCheckout,
+    destination: Destination<'_>,
+    remote: Remote<'_>,
+    verify_checkout: impl AsyncFnOnce() -> HostResult<()>,
+) -> HostResult<()> {
+    let expected = checkout.commit.as_str();
+    let source = format!("refs/heads/{}", checkout.branch);
+    let url = remote.url()?;
+    let refspec = format!("{expected}:{}", destination.reference);
     let push = async |folder: &Path, dry_run: Option<&str>| {
         let mut args = vec!["push", "--no-follow-tags", "--recurse-submodules=no"];
-        args.extend(lease.as_deref());
+        args.extend(destination.lease.as_deref());
         args.extend(dry_run);
         args.extend(["--", url, &refspec]);
         git(folder, Some(remote), &args).await
@@ -83,8 +115,8 @@ pub async fn push(
     // the base. Let Git check the fast-forward without writing a ref. If either
     // check or the shallow fetch fails, start clean with the original full fetch.
     let prepare = async |depth| {
-        let repo = stage(bundle, base, expected, &reference, remote, depth).await?;
-        if let Some(head) = expected_head {
+        let repo = stage(bundle, base, expected, &source, remote, depth).await?;
+        if let Some(head) = destination.descends_from {
             git(
                 repo.path(),
                 None,
@@ -227,7 +259,7 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
-    fn commit(at: &Path, name: &str) -> Commit {
+    pub(super) fn commit(at: &Path, name: &str) -> Commit {
         std::fs::write(at.join(name), name).unwrap();
         run(at, &["add", name]);
         run(at, &["commit", "-q", "-m", name]);
@@ -316,7 +348,7 @@ mod tests {
     }
 
     /// A self-contained bundle, as exported when the guest lacks the base.
-    fn bundle(work: &Path, branch: &str, commit: &Commit) -> Vec<u8> {
+    pub(super) fn bundle(work: &Path, branch: &str, commit: &Commit) -> Vec<u8> {
         run(work, &["branch", "-f", branch, commit.as_str()]);
         let path = work.join("reviewed.bundle");
         run(

@@ -47,12 +47,25 @@ impl Outcome {
     }
 }
 
+/// How far the publication of a run's branch is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishState {
+    /// Owed: the Hub works on it, or tries again at `publish_next_retry_at`.
+    Pending,
+    /// The pull request carries the run's commit.
+    Succeeded,
+    Failed,
+}
+
 /// No workflow claimed the run in time.
 pub const QUEUE_TIMEOUT: &str = "workflow.queue_timeout";
 /// The run did not end in time.
 pub const TIMEOUT: &str = "workflow.timeout";
 /// The request that claimed the run stopped before the run had its Instance.
 pub const INTERRUPTED: &str = "workflow.interrupted";
+/// No try to publish the run's branch succeeded.
+pub const PUBLISH_FAILED: &str = "workflow.publish_failed";
 
 /// What only the run of a `workflow` has.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -67,6 +80,14 @@ pub struct WorkflowRun {
     pub publish_branch: Option<String>,
     pub queue_expires_at: Option<DateTime<Utc>>,
     pub timeout_at: Option<DateTime<Utc>>,
+    /// The commit that the publication publishes, recorded before anything is pushed.
+    pub head_commit: Option<String>,
+    pub publish_state: Option<PublishState>,
+    /// How many tries the publication has started.
+    pub publish_attempts: i64,
+    pub publish_next_retry_at: Option<DateTime<Utc>>,
+    pub pr_number: Option<i64>,
+    pub pr_url: Option<String>,
 }
 
 impl WorkflowRun {
@@ -81,15 +102,22 @@ impl WorkflowRun {
             publish_branch,
             queue_expires_at: Some(queue_expires_at),
             timeout_at: None,
+            head_commit: None,
+            publish_state: None,
+            publish_attempts: 0,
+            publish_next_retry_at: None,
+            pr_number: None,
+            pr_url: None,
         }
     }
 
-    /// Columns `at` to `at + 7` of `r`; `None` for the run of another target.
+    /// Columns `at` to `at + 13` of `r`; `None` for the run of another target.
     pub(super) fn from_row(r: &Row, at: usize) -> Result<Option<Self>> {
         if r.try_get::<Option<String>>(at)?.is_none() {
             return Ok(None);
         }
         let outcome: Option<String> = r.try_get(at + 1)?;
+        let publish_state: Option<String> = r.try_get(at + 9)?;
         Ok(Some(Self {
             lifecycle_phase: word(r, at)?,
             outcome: outcome.map(|_| word(r, at + 1)).transpose()?,
@@ -99,6 +127,12 @@ impl WorkflowRun {
             publish_branch: r.try_get(at + 5)?,
             queue_expires_at: opt_time(r, at + 6)?,
             timeout_at: opt_time(r, at + 7)?,
+            head_commit: r.try_get(at + 8)?,
+            publish_state: publish_state.map(|_| word(r, at + 9)).transpose()?,
+            publish_attempts: r.try_get(at + 10)?,
+            publish_next_retry_at: opt_time(r, at + 11)?,
+            pr_number: r.try_get(at + 12)?,
+            pr_url: r.try_get(at + 13)?,
         }))
     }
 }
@@ -222,6 +256,150 @@ pub async fn begin_cleanup(id: &str, why: Cleanup<'_>, now: DateTime<Utc>) -> Re
     .update()
     .await?;
     Ok(begun == 1)
+}
+
+/// What a publication of run `id` publishes. It comes from the run alone: a Project schedule that is edited or disabled
+/// in between changes nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Publication {
+    pub run: String,
+    pub instance_id: i64,
+    pub base_commit: String,
+    pub head_commit: String,
+    /// The branch the pull request comes from.
+    pub branch: String,
+    pub title: String,
+    pub body: String,
+    /// Which try this is, from 1.
+    pub attempt: i64,
+    /// The commit of the last publication to `branch` that succeeded for this Project schedule. One that is not done or
+    /// failed never counts: its run may still take its own commit over.
+    pub published: Option<String>,
+}
+
+/// Gives running run `id` to the publication of `head`, with all that it publishes recorded, so that nothing is pushed
+/// that a later Hub does not know of. Answers `false` when something else owns the run or its deadline has passed.
+pub async fn begin_publishing(
+    id: &str,
+    head: &str,
+    title: &str,
+    body: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let begun = sql("UPDATE project_schedule_runs
+         SET lifecycle_phase = 'publishing', publish_state = 'pending', publish_attempts = 0, head_commit = ?2,
+             pr_title = ?3, pr_body = ?4
+         WHERE id = ?1 AND lifecycle_phase = 'running' AND task_id IS NULL AND timeout_at > ?5
+             AND instance_id IS NOT NULL AND publish_branch IS NOT NULL AND base_commit != ?2")?
+    .bind(id)
+    .bind(head)
+    .bind(title)
+    .bind(body)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(begun == 1)
+}
+
+/// Starts and counts one try of the publication of run `id`. `None` when none is owed or due at `now`.
+pub async fn start_publish_attempt(id: &str, now: DateTime<Utc>) -> Result<Option<Publication>> {
+    let Some(run) = sql("UPDATE project_schedule_runs SET publish_attempts = publish_attempts + 1
+         WHERE id = ?1 AND lifecycle_phase = 'publishing' AND publish_state = 'pending' AND task_id IS NULL
+             AND (publish_next_retry_at IS NULL OR publish_next_retry_at <= ?2)
+         RETURNING instance_id, base_commit, head_commit, publish_branch, pr_title, pr_body, publish_attempts,
+             project_schedule_id")?
+    .bind(id)
+    .bind(ts(now))
+    .select_one()
+    .await?
+    else {
+        return Ok(None);
+    };
+    let (branch, schedule): (String, String) = (run.try_get(3)?, run.try_get(7)?);
+    let published = sql("SELECT head_commit FROM project_schedule_runs
+         WHERE project_schedule_id = ?1 AND publish_branch = ?2 AND publish_state = 'succeeded'
+         ORDER BY publish_ended_at DESC, created_at DESC LIMIT 1")?
+    .bind(schedule)
+    .bind(&branch)
+    .scalar()
+    .await?;
+    Ok(Some(Publication {
+        run: id.to_owned(),
+        instance_id: run.try_get(0)?,
+        base_commit: run.try_get(1)?,
+        head_commit: run.try_get(2)?,
+        branch,
+        title: run.try_get(4)?,
+        body: run.try_get(5)?,
+        attempt: run.try_get(6)?,
+        published,
+    }))
+}
+
+/// Lets the publication of run `id` try again at `next`. The run keeps its Instance.
+pub async fn postpone_publishing(id: &str, next: DateTime<Utc>) -> Result<bool> {
+    let postponed = sql("UPDATE project_schedule_runs SET publish_next_retry_at = ?2
+         WHERE id = ?1 AND lifecycle_phase = 'publishing' AND publish_state = 'pending'")?
+    .bind(id)
+    .bind(ts(next))
+    .update()
+    .await?;
+    Ok(postponed == 1)
+}
+
+/// How a publication ended.
+#[derive(Debug, Clone, Copy)]
+pub enum Published<'a> {
+    Succeeded { number: i64, url: &'a str },
+    Failed { code: &'a str, error: &'a str },
+}
+
+/// Ends the publication of run `id` and takes the run for the cleanup of its Instance. [`finish`] ends the run
+/// `succeeded` or `failed` once that is gone.
+pub async fn end_publishing(id: &str, end: Published<'_>, now: DateTime<Utc>) -> Result<bool> {
+    let (state, number, url, code, summary, error) = match end {
+        Published::Succeeded { number, url } => (
+            PublishState::Succeeded,
+            Some(number),
+            Some(url),
+            None,
+            format!("Published pull request #{number}."),
+            None,
+        ),
+        Published::Failed { code, error } => (
+            PublishState::Failed,
+            None,
+            None,
+            Some(code),
+            "The Hub could not publish the run's branch.".to_owned(),
+            Some(run_text(None, error).await?),
+        ),
+    };
+    let ended = sql("UPDATE project_schedule_runs
+         SET lifecycle_phase = 'cleaning_up', publish_state = ?2, pr_number = ?3, pr_url = ?4, error_code = ?5,
+             summary = ?6, error = ?7, publish_ended_at = ?8, publish_next_retry_at = NULL
+         WHERE id = ?1 AND lifecycle_phase = 'publishing' AND publish_state = 'pending' AND task_id IS NULL")?
+    .bind(id)
+    .bind(stored_word(state))
+    .bind(number)
+    .bind(url)
+    .bind(code)
+    .bind(summary)
+    .bind(error)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(ended == 1)
+}
+
+/// The runs whose publication is owed a try at `now`.
+pub async fn publishing_due(now: DateTime<Utc>) -> Result<Vec<String>> {
+    ids(sql("SELECT id FROM project_schedule_runs
+             WHERE lifecycle_phase = 'publishing' AND publish_state = 'pending' AND task_id IS NULL
+                 AND (publish_next_retry_at IS NULL OR publish_next_retry_at <= ?1)
+             ORDER BY started_at, id")?
+    .bind(ts(now)))
+    .await
 }
 
 /// Ends run `id`, whose Instance is confirmed gone or never was, as [`begin_cleanup`] recorded it.

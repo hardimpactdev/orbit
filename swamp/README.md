@@ -13,7 +13,8 @@ A Swamp outside this repository may run maintenance workflows, such as dependenc
 | Find a queued run | `GET /api/v1/projects/{project}/schedules/{schedule}/runs` |
 | Claim it and get its Instance | `POST /api/v1/instances` with `restricted: true` and `schedule_run_id` |
 | Work in the Instance | `POST /api/v1/instances/{instance}/exec` |
-| Say how it ended | `POST /api/v1/schedule-runs/{run}/complete` |
+| Publish the commit it made, which ends the run | `POST /api/v1/schedule-runs/{run}/publish` |
+| Or say how it ended without one | `POST /api/v1/schedule-runs/{run}/complete` |
 
 - The Hub decides when a run is due, who owns it, and when its Instance goes. It is the only scheduler of these runs.
 - The Hub never calls Swamp, and knows of a workflow only its name and its `inputs`. What to upgrade, and what counts as success, is decided in the workflow.

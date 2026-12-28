@@ -30,9 +30,9 @@ use crate::db::{
     },
 };
 
-const SCHEDULES: &str = "/api/v1/projects/shop/schedules";
-const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
-const NODE: &str = "beast";
+pub(super) const SCHEDULES: &str = "/api/v1/projects/shop/schedules";
+pub(super) const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+pub(super) const NODE: &str = "beast";
 
 /// A healthy node. It refuses its first `instance.destroy` when `destroy_fails`, and answers a cancel with the next of
 /// `cancels`, then fences the order.
@@ -67,19 +67,19 @@ fn hub_with_a_stubborn_node() -> Application {
 }
 
 /// Project `shop` with its default on the online node [`NODE`]. Answers the ids of both.
-async fn fleet(app: &Application) -> (TestState, i64, i64) {
+pub(super) async fn fleet(app: &Application) -> (TestState, i64, i64) {
     let (s, project) = ready(app).await;
     add_linux_node(&s, NODE, "10.44.0.5", None, true).await;
     let default = add_default(project, NODE).await;
     (s, project, default)
 }
 
-async fn post(s: &TestState, path: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn post(s: &TestState, path: &str, body: Value) -> (StatusCode, Value) {
     call(s, Method::POST, path, Some(body)).await
 }
 
 /// One run of workflow Project schedule `name` by hand.
-async fn run_now(s: &TestState, name: &str) -> Value {
+pub(super) async fn run_now(s: &TestState, name: &str) -> Value {
     let (status, reply) = post(s, &format!("{SCHEDULES}/{name}/run"), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     reply["data"]["runs"][0].clone()
@@ -98,7 +98,7 @@ async fn queued(s: &TestState, name: &str) -> String {
 }
 
 /// Claims run `id` and waits for its Instance.
-async fn claimed(s: &TestState, id: &str) -> Instance {
+pub(super) async fn claimed(s: &TestState, id: &str) -> Instance {
     let body = json!({"project": "shop", "restricted": true, "schedule_run_id": id});
     let (status, reply) = post(s, "/api/v1/instances", body).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
@@ -108,18 +108,18 @@ async fn claimed(s: &TestState, id: &str) -> Instance {
     idb::get(instance).await.unwrap().unwrap()
 }
 
-async fn complete(s: &TestState, id: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn complete(s: &TestState, id: &str, body: Value) -> (StatusCode, Value) {
     post(s, &format!("/api/v1/schedule-runs/{id}/complete"), body).await
 }
 
-async fn run(id: &str) -> (ProjectScheduleRun, WorkflowRun) {
+pub(super) async fn run(id: &str) -> (ProjectScheduleRun, WorkflowRun) {
     let run = sdb::get_project_schedule_run(id).await.unwrap().unwrap();
     let workflow = run.workflow.clone().unwrap();
     (run, workflow)
 }
 
 /// Run `id` once its cleanup has ended it.
-async fn ended(id: &str) -> ProjectScheduleRun {
+pub(super) async fn ended(id: &str) -> ProjectScheduleRun {
     for _ in 0..1000 {
         let (run, workflow) = run(id).await;
         if workflow.lifecycle_phase == Phase::Terminal {
@@ -131,15 +131,15 @@ async fn ended(id: &str) -> ProjectScheduleRun {
     panic!("run {id} did not end: {:?}", run(id).await);
 }
 
-fn outcome(run: &ProjectScheduleRun) -> (&str, Option<&str>) {
+pub(super) fn outcome(run: &ProjectScheduleRun) -> (&str, Option<&str>) {
     (run.status.as_str(), run.error_code.as_deref())
 }
 
-async fn exists(instance: i64) -> bool {
+pub(super) async fn exists(instance: i64) -> bool {
     idb::get(instance).await.unwrap().is_some()
 }
 
-async fn sql(statement: &'static str, id: &str) {
+pub(super) async fn sql(statement: &'static str, id: &str) {
     db::sql(statement)
         .unwrap()
         .bind(id)
@@ -149,7 +149,7 @@ async fn sql(statement: &'static str, id: &str) {
 }
 
 /// The kinds of the orders and calls about Instance work that reached the node.
-fn sent(s: &TestState, kinds: &[&str]) -> Vec<String> {
+pub(super) fn sent(s: &TestState, kinds: &[&str]) -> Vec<String> {
     let runs = s.bus.agent().unwrap().runs().into_iter();
     runs.map(|run| run.kind)
         .filter(|kind| kinds.contains(&kind.as_str()))

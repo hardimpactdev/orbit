@@ -674,7 +674,8 @@ macro_rules! select_run {
             "SELECT id, project_schedule_id, trigger, scheduled_for, idempotency_key, status, error_code, ",
             "schedule_id, operation_id, task_id, workflow_run_id, created_at, started_at, finished_at, summary, ",
             "error, lifecycle_phase, outcome, instance_name, instance_id, base_commit, publish_branch, ",
-            "queue_expires_at, timeout_at FROM project_schedule_runs ",
+            "queue_expires_at, timeout_at, head_commit, publish_state, publish_attempts, publish_next_retry_at, ",
+            "pr_number, pr_url FROM project_schedule_runs ",
             $rest
         )
     };
@@ -1362,12 +1363,12 @@ pub mod tests {
         assert_eq!(
             sql("DELETE FROM migrations WHERE migration IN
                  ('2026_12_27_120000_project_schedule_targets', '2026_12_27_130000_project_schedule_run_details',
-                  '2026_12_28_000000_workflow_schedule_runs')")
+                  '2026_12_28_000000_workflow_schedule_runs', '2026_12_28_200000_workflow_publish_retry')")
                 .unwrap()
                 .delete()
                 .await
                 .unwrap(),
-            3
+            4
         );
         let spec = ProjectScheduleSpec::Command {
             command: "php artisan schedule:run --no-interaction".into(),
