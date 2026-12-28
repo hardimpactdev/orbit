@@ -324,6 +324,10 @@ test(
         const thread = interactive.agent.thread_id;
         expect(attention.failure).toMatchObject({ run_id: `run:${thread}:1`, reason: "fatal", error_class: "provider_error", error_code: "api_error_400", retries: 0 });
         const insights = ok("GET", `/task-insights?period=1h&project_id=${shop.id}`).data;
+        // No task here waited for a blocker, so every start of the Project is a measured zero beside its queue time.
+        const waits = insights.projects.find((row: any) => row.project_id === shop.id);
+        expect(waits.unblocked_queue_wait_seconds.samples).toBeGreaterThan(0);
+        expect(waits.blocked_by_wait_seconds).toEqual({ samples: waits.unblocked_queue_wait_seconds.samples, p50: 0, p90: 0, p95: 0 });
         const sum = (counts: Record<string, number>) => Object.values(counts).reduce((total, count) => total + count, 0);
         for (const side of ["active", "cleared", "total"]) expect(sum(insights.turn_failures[side])).toBe(insights.attention_causes[side].turn_failed ?? 0);
         const { run_id, reason, failed_at } = attention.failure;

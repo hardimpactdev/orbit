@@ -178,7 +178,10 @@ export async function taskSettings(w: World, steps: Steps, project: string) {
   expect(ok("GET", "/ci/runners").data).toEqual([]);
   for (const [period, hours] of [["1h", 12], ["3h", 12], ["6h", 24], ["12h", 24]] as const)
     expect(ok("GET", "/task-insights?period=" + period).data).toMatchObject({ period, daily: [], hourly: { length: hours } });
-  expect(ok("GET", "/task-insights?period=30d").data).toMatchObject({ period: "30d", hourly: [] });
+  const month = ok("GET", "/task-insights?period=30d").data;
+  expect(month).toMatchObject({ period: "30d", hourly: [] });
+  for (const numbers of [month.current, month.previous, ...month.daily])
+    for (const wait of ["unblocked_queue_wait_ms", "blocked_by_wait_ms"]) expect(numbers).toHaveProperty(wait);
 }
 
 // A GitHub App against recorded answers: how one is made, what its webhook believes, and what it leaves.

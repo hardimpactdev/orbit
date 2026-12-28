@@ -49,6 +49,8 @@ In this excerpt from `data.current`, one of four tasks is automated maintenance.
 | `tokens_per_merged_pr` | Known tokens divided by the merged rows with known tokens. |
 | `wasted_share` | Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing. |
 | `wait_time_ms` | Median from first entering `todo` (`ready_at`) to first starting (`started_at`), over rows with both times. |
+| `unblocked_queue_wait_ms` | Median time without an unresolved blocker in a task's last wait in `todo`, including provisioning. See [Queue wait](#queue-wait). |
+| `blocked_by_wait_ms` | Median time with at least one unresolved `blocked_by` task in the same waits. |
 | `lead_time_ms` | Median from ready to merged. |
 | `delivery_time_ms` | Median from first starting (`started_at`) to done (`merged_at`, or `ended_at` when completed without a merge). |
 | `deploy_wait_ms` | Median from merged to deployed, over merged rows whose merge a verified live release contains. |
@@ -66,6 +68,28 @@ The five deploy and maintenance fields appear in `current`, `previous` and each 
 
 Orbit groups each deploy outcome by the task's merge time. A later verification or rollback can change a past period's figures. One release can cover many merges, so a failed deploy cannot identify which task caused it. Automated maintenance excludes manual CI work and fixes made within another task. Neither share measures reverts or the fraction of commits.
 
+### Queue wait
+
+`unblocked_queue_wait_ms` and `blocked_by_wait_ms` split the time a task waited to start. They count tasks by their start, not by the rows above: each top-level task that started in the window is one sample, also while it still runs. `pr_queue_wait_ms` is separate and measures the merge queue.
+
+- The wait runs from the task's last entry to `todo` (`todo_since`) to its start (`started_at`).
+- Blocked time is every moment with at least one unresolved `blocked_by` task. Blockers that overlap count once. A blocker resolves when it completes (`ended_at`), not when its pull request merges. A cancelled, failed or deleted blocker stays unresolved until you remove it from the list.
+- Unblocked time is the rest: dispatch, waits for capacity and provisioning.
+- A task that waited for no blocker counts as `0` blocked time. Both fields are `null` when no task that started has a tracked wait.
+- Orbit tracks a wait from the moment a task enters `todo`. A wait that began before Orbit recorded it, or whose times are missing or reversed, is in neither number.
+
+Each entry of `projects` has the same split in seconds as `unblocked_queue_wait_seconds` and `blocked_by_wait_seconds`, with `samples`, `p50`, `p90` and `p95` by nearest rank, like `cycle_time_seconds`:
+
+```json
+{
+  "project_id": 42,
+  "unblocked_queue_wait_seconds": { "samples": 2, "p50": 40.0, "p90": 95.5, "p95": 95.5 },
+  "blocked_by_wait_seconds": { "samples": 2, "p50": 0.0, "p90": 60.0, "p95": 60.0 }
+}
+```
+
+Older Hubs omit all four fields.
+
 ### Trends
 
 `daily` and `hourly` split the period into intervals, oldest first, with the same numbers per interval. Intervals without rows are included. `hourly` holds the trend of every period of hours, even when its interval is shorter than an hour. The other array is empty.
@@ -80,7 +104,7 @@ Orbit groups each deploy outcome by the task's merge time. A later verification 
 | `7d` | `daily` | 7 of 1 day | `date`, such as `2026-12-12` |
 | `30d` | `daily` | 30 of 1 day | `date` |
 
-`weekly` holds the last 12 whole UTC weeks, each from Monday 00:00 UTC, the current week last. `breakdowns.model` groups the period's rows by the model of their first implementer agent. `projects` holds the per-Project throughput, cycle time, review receipts and failure causes that [`metrics:task-insights`](/api/task/metrics-task-insights) scrapes. Its failure causes count the `needs_attention` flags raised in the period by reason, open or cleared since.
+`weekly` holds the last 12 whole UTC weeks, each from Monday 00:00 UTC, the current week last. `breakdowns.model` groups the period's rows by the model of their first implementer agent. `projects` holds the per-Project throughput, cycle time, review receipts and failure causes that [`metrics:task-insights`](/api/task/metrics-task-insights) scrapes, and the [queue wait](#queue-wait), which it does not. Its failure causes count the `needs_attention` flags raised in the period by reason, open or cleared since.
 
 `open` describes the top-level tasks that have not ended and are out of the backlog at the time of the read, whatever the period: their count by status, those that are stuck by reason (a task that needs attention under its attention reason; otherwise one waiting for review on a pull request that is a draft or not ready under `pr_not_ready`; otherwise one whose merge queue refusal has stood for an hour with nothing else changing on the task, under the refusal's code, such as `tasks.pr_merge.ci_not_green`), the median time since each was ready by status, and `oldest_red_pr`, the open unmerged task pull request whose recorded red check is the oldest. A pull request closed unmerged leaves it, and keeps its red check for a reopen. `attention_causes` counts the `needs_attention` flags raised in the period by reason: `active` are still open, `cleared` were cleared, replaced by another reason or ended with the task.
 

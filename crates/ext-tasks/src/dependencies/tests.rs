@@ -758,3 +758,173 @@ async fn queued_task_edit_dependency_release_rechecks_saved_work(_app: Applicati
         "start_failed"
     );
 }
+
+/// A task of Project `project_id` in `todo` since `at`, inserted without a start.
+async fn waiting_since(project_id: i64, at: DateTime<Utc>) -> i64 {
+    project(project_id).await;
+    store::insert(
+        &store::New {
+            objectives: None,
+            project_id,
+            parent: None,
+            title: "Work",
+            brief: READY,
+            status: "todo",
+            issue: None,
+            runner: None,
+            mode: None,
+            ready_at: Some(at),
+        },
+        at,
+    )
+    .await
+    .unwrap()
+}
+
+async fn completed_at(id: i64, at: DateTime<Utc>) {
+    store::end(id, TaskStatus::Completed, at).await.unwrap();
+}
+
+/// The task's blocked and unblocked wait in milliseconds up to its last count, or `None` when nothing tracks it.
+async fn wait(id: i64) -> Option<(i64, i64)> {
+    let row = sql("SELECT blocked_wait_ms,
+                CAST(round(unixepoch(blocked_wait_at, 'subsec') * 1000) AS INTEGER)
+                    - CAST(round(unixepoch(todo_since, 'subsec') * 1000) AS INTEGER)
+         FROM tasks WHERE id = ?1")
+    .unwrap()
+    .bind(id)
+    .select_one()
+    .await
+    .unwrap()
+    .unwrap();
+    let blocked: Option<i64> = row.try_get(0).unwrap();
+    let total: Option<i64> = row.try_get(1).unwrap();
+    blocked.map(|blocked| (blocked, total.unwrap() - blocked))
+}
+
+async fn counted_at(id: i64) -> DateTime<Utc> {
+    let at: String = sql("SELECT blocked_wait_at FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    store::parse_time(&at).unwrap()
+}
+
+#[laravel::test(app = app)]
+async fn queue_wait_tracks_dependency_edits(_app: Application) {
+    let fake = fake("awake").await;
+    let ready = Utc::now() - chrono::TimeDelta::hours(1);
+    let at = |seconds| ready + chrono::TimeDelta::seconds(seconds);
+
+    // Overlapping blockers count once, until each completed: a recorded merge ends nothing.
+    let (first, second) = (waiting_since(2, ready).await, waiting_since(2, ready).await);
+    let both = waiting_since(1, ready).await;
+    set(both, &[first, second], ready).await.unwrap();
+    merge_commit(second, HEAD).await;
+    completed_at(first, at(20)).await;
+    completed_at(second, at(60)).await;
+    store::provisioned(both, 41, at(100)).await.unwrap();
+    assert_eq!(wait(both).await, Some((60_000, 40_000)));
+
+    // A blocker that completed before, and none at all, block nothing.
+    let earlier = waiting_since(2, ready).await;
+    completed_at(earlier, at(-10)).await;
+    for blockers in [vec![earlier], vec![]] {
+        let id = waiting_since(1, ready).await;
+        set(id, &blockers, ready).await.unwrap();
+        store::provisioned(id, 42, at(100)).await.unwrap();
+        assert_eq!(wait(id).await, Some((0, 100_000)), "{blockers:?}");
+    }
+
+    // Added at 20, removed unresolved at 50, added again at 70 and completed at 80. Repeated edits and Hub starts in
+    // between, and an edit that rolls back, count nothing twice.
+    let blocker = waiting_since(2, ready).await;
+    let edited = waiting_since(1, ready).await;
+    set(edited, &[blocker], at(20)).await.unwrap();
+    set(edited, &[blocker], at(30)).await.unwrap();
+    set(edited, &[blocker], at(30)).await.unwrap();
+    recover(&host(&fake)).await.unwrap();
+    recover(&host(&fake)).await.unwrap();
+    assert_eq!(wait(edited).await, Some((10_000, 20_000)));
+    let rolled_back = tasks::transaction(async {
+        set(edited, &[], at(45)).await?;
+        Err::<(), _>(blocked())
+    })
+    .await;
+    assert_eq!(code(&rolled_back.unwrap_err()), BLOCKED);
+    assert_eq!(wait(edited).await, Some((10_000, 20_000)));
+    set(edited, &[], at(50)).await.unwrap();
+    set(edited, &[blocker], at(70)).await.unwrap();
+    completed_at(blocker, at(80)).await;
+    store::provisioned(edited, 43, at(100)).await.unwrap();
+    assert_eq!(wait(edited).await, Some((40_000, 60_000)));
+
+    // A blocker that completed at 20 blocks again once its Project is deleted: only its removal resolves it.
+    let gone = waiting_since(3, ready).await;
+    let orphan = waiting_since(1, ready).await;
+    set(orphan, &[gone], ready).await.unwrap();
+    completed_at(gone, at(20)).await;
+    tasks::transaction(async { project_deleting(3).await })
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert_eq!(wait(orphan).await.unwrap().0, 20_000);
+    let removed = counted_at(orphan).await + chrono::TimeDelta::seconds(10);
+    set(orphan, &[], removed).await.unwrap();
+    assert_eq!(wait(orphan).await.unwrap().0, 30_000);
+
+    // A clock that went back leaves the wait untracked.
+    let reversed = waiting_since(1, ready).await;
+    store::provisioned(reversed, 44, at(-1)).await.unwrap();
+    assert_eq!(wait(reversed).await, None);
+}
+
+#[laravel::test(app = app)]
+async fn queue_wait_is_untracked_until_a_fresh_todo_admission(_app: Application) {
+    let fake = fake("awake").await;
+    let (blocker, other) = (backlog(2).await, backlog(2).await);
+    let id = backlog(1).await;
+    // An edit in backlog waits for nothing.
+    tasks::update(id, &json!({"blocked_by": [blocker]}))
+        .await
+        .unwrap();
+    assert_eq!(wait(id).await, None);
+    tasks::update(id, &json!({"status": "todo"})).await.unwrap();
+    assert_eq!(wait(id).await, Some((0, 0)));
+    // An edit counts the wait for the old blockers, all of it blocked.
+    let edited = json!({"blocked_by": [other]});
+    tasks::update(id, &edited).await.unwrap();
+    settled(&fake).await;
+    let (on_blockers, rest) = wait(id).await.unwrap();
+    assert!(on_blockers > 0);
+    assert_eq!(rest, 0);
+    // A wait from before it was tracked stays so through edits.
+    sql("UPDATE tasks SET blocked_wait_ms = NULL, blocked_wait_at = NULL WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    for blockers in [vec![blocker], vec![other, blocker]] {
+        tasks::update(id, &json!({"blocked_by": blockers}))
+            .await
+            .unwrap();
+        settled(&fake).await;
+        assert_eq!(wait(id).await, None);
+    }
+    // Back in backlog and admitted again, it starts from zero at the new entry.
+    tasks::update(id, &json!({"status": "backlog"}))
+        .await
+        .unwrap();
+    assert_eq!(wait(id).await, None);
+    let again = tasks::update(id, &json!({"status": "todo"})).await.unwrap();
+    assert_eq!(wait(id).await, Some((0, 0)));
+    assert_eq!(again["start_waiting"]["code"], BLOCKED);
+    let started = counted_at(id).await + chrono::TimeDelta::seconds(5);
+    store::provisioned(id, 41, started).await.unwrap();
+    assert_eq!(wait(id).await, Some((5_000, 0)));
+    assert_eq!(fake.clone_calls(), 0, "the counts start nothing");
+}

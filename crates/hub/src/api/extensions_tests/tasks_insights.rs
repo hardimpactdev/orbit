@@ -222,7 +222,8 @@ async fn report(s: &TestState, query: &str) -> Value {
 fn empty_summary() -> Value {
     json!({
         "tasks": 0, "completed": 0, "merged": 0, "tokens": null, "tokens_per_merged_pr": null,
-        "wait_time_ms": null, "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null,
+        "wait_time_ms": null, "unblocked_queue_wait_ms": null, "blocked_by_wait_ms": null,
+        "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null,
         "pr_merge_wait_ms": null, "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null,
         "pr_queue_wait_ms": null, "pr_first_pass": null, "wasted_share": null, "review_rounds": null,
         "checks_reruns": null, "stuck_prs": null, "touchless_share": null,
@@ -557,6 +558,7 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
         json!({
             "tasks": 6, "completed": 3, "merged": 3, "tokens": 4500,
             "tokens_per_merged_pr": 2250,
+            "unblocked_queue_wait_ms": null, "blocked_by_wait_ms": null,
             "wait_time_ms": 20_000, "lead_time_ms": 110_000, "delivery_time_ms": 60_000, "deploy_wait_ms": null,
             "pr_merge_wait_ms": 60_000,
             "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
@@ -574,6 +576,7 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
         data["previous"],
         json!({
             "tasks": 1, "completed": 1, "merged": 1, "tokens": 800, "tokens_per_merged_pr": 800,
+            "unblocked_queue_wait_ms": null, "blocked_by_wait_ms": null,
             "wait_time_ms": 50_000, "lead_time_ms": 200_000, "delivery_time_ms": 150_000, "deploy_wait_ms": null,
             "pr_merge_wait_ms": null, "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
             "pr_first_pass": null, "wasted_share": 0.0, "review_rounds": null,
@@ -679,6 +682,8 @@ async fn tasks_insights_report_conn_tiles_trends_and_breakdowns(app: Application
             "project_id": beta,
             "throughput": {"completed": 0, "failed": 0, "merged": 0},
             "cycle_time_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
+            "unblocked_queue_wait_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
+            "blocked_by_wait_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
             "review_rounds": 0,
             "failure_causes": {"turn_failed": 1}
         })
@@ -1029,6 +1034,8 @@ async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Applicatio
                 "project_id": alpha,
                 "throughput": {"completed": 3, "failed": 3, "merged": 2},
                 "cycle_time_seconds": {"samples": 3, "p50": 30.0, "p90": 40.0, "p95": 40.0},
+                "unblocked_queue_wait_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
+                "blocked_by_wait_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
                 "review_rounds": 2,
                 "failure_causes": {"check_failed": 2, "turn_failed": 1}
             },
@@ -1036,6 +1043,8 @@ async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Applicatio
                 "project_id": beta,
                 "throughput": {"completed": 0, "failed": 1, "merged": 0},
                 "cycle_time_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
+                "unblocked_queue_wait_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
+                "blocked_by_wait_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
                 "review_rounds": 0,
                 "failure_causes": {"turn_failed": 1}
             }
@@ -1760,4 +1769,131 @@ async fn turn_failure_insights_preserve_totals(app: Application) {
     assert_eq!(shown["failure"]["retries"], 3);
     assert_eq!(show(legacy).await["failure"], Value::Null);
     assert_eq!(show(cleared).await, Value::Null);
+}
+
+/// Starts a new running task of `project` at `started` after `wait` seconds in todo, `blocked` of them on blockers.
+async fn started_after(project: i64, started: DateTime<Utc>, wait: i64, blocked: i64) -> i64 {
+    let id = task(project, None, "running", Some(started), None, None, None).await;
+    db::sql(
+        "UPDATE tasks SET todo_since = ?2, blocked_wait_ms = ?3, blocked_wait_at = started_at WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(db::ts(started - TimeDelta::seconds(wait)))
+    .bind(blocked * 1000)
+    .statement()
+    .await
+    .unwrap();
+    id
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_insights_splits_task_queue_wait(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let alpha = project(&s, "alpha").await;
+    let beta = project(&s, "beta").await;
+    let idle = project(&s, "idle").await;
+    let window = report(&s, "period=7d").await;
+    let from = DateTime::parse_from_rfc3339(window["from"].as_str().unwrap())
+        .unwrap()
+        .to_utc();
+    let waits = |numbers: &Value| {
+        (
+            numbers["unblocked_queue_wait_ms"].clone(),
+            numbers["blocked_by_wait_ms"].clone(),
+        )
+    };
+    assert_eq!(waits(&window["current"]), (Value::Null, Value::Null));
+
+    // The current window holds a start on its first instant; one a millisecond before belongs to the previous one.
+    let second_day = from + TimeDelta::hours(36);
+    let merged = started_after(alpha, from, 10, 0).await;
+    started_after(alpha, from - TimeDelta::milliseconds(1), 90, 20).await;
+    started_after(alpha, second_day, 100, 60).await;
+    started_after(alpha, second_day, 50, 20).await;
+    started_after(alpha, second_day, 80, 80).await;
+    started_after(beta, second_day, 200, 1).await;
+    // The first task's pull request also merged through the queue: its own numbers do not move.
+    db::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(merged)
+        .bind(db::ts(second_day))
+        .statement()
+        .await
+        .unwrap();
+    published(merged, 1, second_day - TimeDelta::seconds(60)).await;
+    db::sql("UPDATE task_publications SET pr_enqueued_at = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(merged)
+        .bind(db::ts(second_day - TimeDelta::seconds(40)))
+        .statement()
+        .await
+        .unwrap();
+    // Untracked, missing and reversed waits, a wait counted up to another moment, more blocked than waited, and a
+    // historical subtask are no samples.
+    for change in [
+        "UPDATE tasks SET blocked_wait_ms = NULL WHERE id = ?1",
+        "UPDATE tasks SET blocked_wait_at = NULL WHERE id = ?1",
+        "UPDATE tasks SET todo_since = NULL WHERE id = ?1",
+        "UPDATE tasks SET started_at = NULL WHERE id = ?1",
+        "UPDATE tasks SET todo_since = datetime(started_at, '+1 second') WHERE id = ?1",
+        "UPDATE tasks SET blocked_wait_at = todo_since WHERE id = ?1",
+        "UPDATE tasks SET blocked_wait_ms = 8000000 WHERE id = ?1",
+        "UPDATE tasks SET number = NULL, position = 1, parent_id = (SELECT min(id) FROM tasks) WHERE id = ?1",
+    ] {
+        let id = started_after(alpha, second_day, 7_000, 3_000).await;
+        db::sql(change).unwrap().bind(id).statement().await.unwrap();
+    }
+
+    let all = report(&s, "period=7d").await;
+    assert_eq!(all["from"], window["from"], "the UTC day turned mid-test");
+    // Unblocked: 0, 10, 30, 40 and 199 s. Blocked: 0, 1, 20, 60 and 80 s.
+    assert_eq!(waits(&all["current"]), (json!(30_000), json!(20_000)));
+    assert_eq!(waits(&all["previous"]), (json!(70_000), json!(20_000)));
+    assert_eq!(all["current"]["pr_queue_wait_ms"], 40_000);
+    assert_eq!(all["current"]["tasks"], 1);
+    // Buckets follow the start too, and an empty one is null while a measured zero stays zero.
+    let daily = &all["daily"];
+    assert_eq!(waits(&daily[0]), (json!(10_000), json!(0)));
+    assert_eq!(waits(&daily[1]), (json!(30_000), json!(20_000)));
+    assert_eq!(waits(&daily[2]), (Value::Null, Value::Null));
+
+    let projects = all["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2);
+    assert_eq!(projects[0]["project_id"], alpha);
+    assert_eq!(
+        projects[0]["unblocked_queue_wait_seconds"],
+        json!({"samples": 4, "p50": 10.0, "p90": 40.0, "p95": 40.0})
+    );
+    assert_eq!(
+        projects[0]["blocked_by_wait_seconds"],
+        json!({"samples": 4, "p50": 20.0, "p90": 80.0, "p95": 80.0})
+    );
+    // A Project whose tasks only started is there for its waits.
+    assert_eq!(
+        projects[1],
+        json!({
+            "project_id": beta,
+            "throughput": {"completed": 0, "failed": 0, "merged": 0},
+            "cycle_time_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
+            "unblocked_queue_wait_seconds": {"samples": 1, "p50": 199.0, "p90": 199.0, "p95": 199.0},
+            "blocked_by_wait_seconds": {"samples": 1, "p50": 1.0, "p90": 1.0, "p95": 1.0},
+            "review_rounds": 0,
+            "failure_causes": {}
+        })
+    );
+
+    let one = report(&s, &format!("period=7d&project_id={alpha}")).await;
+    assert_eq!(waits(&one["current"]), (json!(10_000), json!(20_000)));
+    assert_eq!(one["projects"], json!([projects[0]]));
+    let none = report(&s, &format!("period=7d&project_id={idle}")).await;
+    assert_eq!(waits(&none["current"]), (Value::Null, Value::Null));
+    assert_eq!(none["projects"], json!([]));
+    // Hourly buckets carry both too.
+    let recent = Utc::now() - TimeDelta::hours(2);
+    started_after(idle, recent, 9, 4).await;
+    let hours = report(&s, &format!("period=24h&project_id={idle}")).await;
+    let (hourly, _) = bucket(&hours["hourly"], "hour", &hour(recent));
+    assert_eq!(waits(hourly), (json!(5_000), json!(4_000)));
 }

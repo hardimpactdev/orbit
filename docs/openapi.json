@@ -25388,7 +25388,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Current, previous, daily and hourly summaries include deploy failure and automated maintenance shares. Counts start at zero. Shares are fractions, null without samples and zero for a measured zero. Merges are recorded from signed GitHub deliveries while Tasks is enabled.",
+        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Current, previous, daily and hourly summaries include deploy failure and automated maintenance shares, and the queue wait of the tasks that started in each window, split into unblocked and blocked-by time. Counts start at zero. Shares are fractions, null without samples and zero for a measured zero. Merges are recorded from signed GitHub deliveries while Tasks is enabled.",
         "parameters": [
           {
             "name": "period",
@@ -40826,6 +40826,80 @@
             },
             "description": "Nearest-rank percentiles. Each included task contributes at most one sample from start to its recorded merge in the period, or to completion if its merge is outside the period or absent. Tasks with no valid elapsed time are omitted. Percentiles are null when there are no samples."
           },
+          "unblocked_queue_wait_seconds": {
+            "type": "object",
+            "required": [
+              "samples",
+              "p50",
+              "p90",
+              "p95"
+            ],
+            "properties": {
+              "samples": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "p50": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "p90": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "p95": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              }
+            },
+            "description": "Nearest-rank percentiles of the time without an unresolved blocker in a task's last wait in todo (todo_since to started_at), provisioning included, with one sample per top-level task that started in the period. Waits that were not tracked from their start are omitted. Percentiles are null when there are no samples. Absent from older Hubs."
+          },
+          "blocked_by_wait_seconds": {
+            "type": "object",
+            "required": [
+              "samples",
+              "p50",
+              "p90",
+              "p95"
+            ],
+            "properties": {
+              "samples": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "p50": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "p90": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "p95": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              }
+            },
+            "description": "Nearest-rank percentiles of the time with at least one unresolved blocked_by task in the same waits, over the same tasks. A task that never waited for one is a sample of 0. Percentiles are null when there are no samples. Absent from older Hubs."
+          },
           "review_rounds": {
             "type": "integer",
             "minimum": 0,
@@ -42703,6 +42777,22 @@
             ],
             "minimum": 0,
             "description": "Median from first entering todo (ready_at) to first starting (started_at), over rows with both times."
+          },
+          "unblocked_queue_wait_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median time without an unresolved blocker in a task's last wait in todo (todo_since to started_at), provisioning included. Covers each top-level task that started in the window once, whether or not it is a row. Null when no such task has a tracked wait; absent from older Hubs."
+          },
+          "blocked_by_wait_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median time with at least one unresolved blocked_by task in the same waits. A blocker resolves when it completes (ended_at). A task that never waited for one counts as 0. Null when no task that started has a tracked wait; absent from older Hubs."
           },
           "lead_time_ms": {
             "type": [
