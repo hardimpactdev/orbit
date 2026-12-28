@@ -668,7 +668,9 @@ impl<E: Env> Mapper<E> {
             "startedAt": turn.started_at,
             "completedAt": completed_at,
         });
-        if status != "running" && status != "pending" {
+        // A running turn has usage only once a prompt of it reported token counters.
+        let ended = status != "running" && status != "pending";
+        if ended || turn.prompt_usage.is_some() {
             let mut usage = turn.prompt_usage.clone().unwrap_or_else(|| json!({}));
             usage["usageScope"] = json!("main_agent");
             usage["hasSubagents"] = json!(!turn.subagents.list.is_empty());
@@ -2743,13 +2745,25 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    pub(crate) fn record_prompt_usage(&mut self, usage: &Value) {
+    /// Adds one prompt's token counters to the turn and shows the sum on the running turn
+    /// (`partial`), which can outlast the prompt: a steer or a background command keeps it open.
+    /// Nothing without counters. The context size a `usage_update` reports is no token count and
+    /// never comes here.
+    pub(crate) fn record_prompt_usage(&mut self, usage: &Value) -> Vec<Out> {
+        let mut out = Vec::new();
         let Some(turn) = self.turn.as_mut() else {
-            return;
+            return out;
         };
-        if let Some(counters) = merge_prompt_usage(turn.prompt_usage.as_ref(), usage) {
-            turn.prompt_usage = Some(counters);
+        let Some(counters) = merge_prompt_usage(turn.prompt_usage.as_ref(), usage) else {
+            return out;
+        };
+        turn.prompt_usage = Some(counters);
+        if let Some(turn) = &self.turn {
+            let running = self.provider_turn_payload(turn, "running", None);
+            let event = json!({"type": "provider_turn.updated", "threadId": turn.thread_id, "providerTurn": running});
+            self.event(event, &mut out);
         }
+        out
     }
 
     /// The prompt settled: finalize with the status its outcome gives.

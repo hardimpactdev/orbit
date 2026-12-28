@@ -531,6 +531,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
             instance_id: first as u64,
             thread_id: THREAD.into(),
             run_id: None,
+            base_commit: None,
         }).await.unwrap();
         assert_eq!(pulled.line_diff.unwrap().additions, 3);
         assert!(pulled.usage.is_ok());

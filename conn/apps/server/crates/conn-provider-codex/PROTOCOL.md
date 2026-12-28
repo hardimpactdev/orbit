@@ -201,7 +201,7 @@ order. Assistant text and reasoning are buffered and flushed every 50 ms; plan t
 | `item/plan/delta`, `item/completed` `plan`                    | `node` (`plan`) + `plan.updated` (`proposed_plan`) + `turn_item` (`proposed_plan`)                                   |
 | `turn/plan/updated`                                           | `node` (`todo_list`) + `plan.updated` (`todo_list`) + `turn_item` (`todo_list`)                                      |
 | `item/started` / `completed` `contextCompaction`              | `turn_item` (`compaction`)                                                                                           |
-| `thread/tokenUsage/updated`                                   | `provider_turn.updated` running with `tokenUsage` from `last`; `total` feeds the turn usage                          |
+| `thread/tokenUsage/updated`                                   | `provider_turn.updated` running with `tokenUsage` from `last` and a partial `turnTokenUsage`: the growth of `total` in this turn |
 | `thread/settings/updated`, `model/rerouted`                   | the model reported on the completed turn                                                                             |
 | `error` (`willRetry: false`)                                  | the failure the terminal reports                                                                                     |
 | `error` (`willRetry: true`)                                   | a `provider_retry` turn item, completed when output resumes                                                          |

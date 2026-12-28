@@ -333,11 +333,17 @@ impl Session {
         http: &Client,
         thread: &str,
         run: Option<&str>,
+        base: Option<&str>,
         timeout: Duration,
     ) -> TaskMetricsReply {
+        // The caller checked that the base is a commit ID: nothing in it needs escaping.
+        let line_diff = base.map_or_else(
+            || "line-diff".to_owned(),
+            |base| format!("line-diff?base={base}"),
+        );
         let (usage, line_diff, activity) = tokio::join!(
             self.metric::<Usage>(http, thread, "usage", timeout),
-            self.metric::<LineDiff>(http, thread, "line-diff", timeout),
+            self.metric::<LineDiff>(http, thread, &line_diff, timeout),
             tokio::time::timeout(timeout, self.activity(http, thread, run, timeout)),
         );
         TaskMetricsReply {
