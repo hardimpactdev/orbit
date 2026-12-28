@@ -148,22 +148,22 @@ fn clamp_terminal_drawer_height(height: f32, viewport_h: f32) -> f32 {
 /// A panel seam being dragged: which side, where the drag started, and the width then.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SeamDrag {
+    /// `start` is the width drawn as the drag began. `initial` is the width kept then, which may
+    /// be wider than the window shows; whether it changed decides whether a width is saved.
     Sidebar {
         from_x: f32,
         start: f32,
+        initial: f32,
     },
-    /// `from_x` and `start` move to where the panel stopped, so the first move back moves it;
-    /// `initial` is the width the drag began at, which decides whether a width is kept.
+    /// As the sidebar's. `from_x` and `start` move to where the panel stopped, so the first move
+    /// back moves it.
     RightPanel {
         from_x: f32,
         start: f32,
         initial: f32,
     },
     /// The terminal drawer's top edge: where the drag started, and the height then.
-    TerminalDrawer {
-        from_y: f32,
-        start: f32,
-    },
+    TerminalDrawer { from_y: f32, start: f32 },
 }
 
 /// A discarded draft, kept for `Undo`.

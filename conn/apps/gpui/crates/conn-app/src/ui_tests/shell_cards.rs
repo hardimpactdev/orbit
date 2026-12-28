@@ -346,6 +346,99 @@ fn gap_drag_preserves_panel_bounds(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_wide_sidebar_gives_way_in_a_small_window_and_comes_back(cx: &mut TestAppContext) {
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| app.update(cx, |app, cx| lay_out(app, (true, true, false), cx)));
+    render_frames(cx, window);
+    let from = handle(cx, window, HANDLES[0]).center();
+    drag(cx, window, from, 2000.0);
+    let preferred = widths(cx, &app);
+    assert_eq!(preferred.0, conn_state::SIDEBAR_MAX_WIDTH);
+    let saved = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).saved_panel_widths_for_test());
+    assert_eq!(saved(cx), (Some(preferred.0), None));
+    let resize = |cx: &mut TestAppContext, width: f32| {
+        cx.simulate_window_resize(window, size(px(width), px(TEST_WINDOW_HEIGHT)));
+        render_frames(cx, window);
+    };
+    let drawn = |cx: &mut TestAppContext| -> Vec<f32> {
+        let tokens = cx.read(|cx| app.read(cx).tokens_for_test().clone());
+        cx.update_window(window, |_, window, _| {
+            cards(window, &tokens)
+                .iter()
+                .map(|(card, _)| f32::from(card.size.width))
+                .collect()
+        })
+        .expect("the window is open")
+    };
+
+    for width in [1100.0, 852.0, 844.0, 800.0, crate::MIN_WINDOW_WIDTH_PX] {
+        resize(cx, width);
+        assert_cards_abut(cx, window, &app);
+        let shown = drawn(cx);
+        assert!(shown[1] >= 184.0, "at {width} the thread shows: {shown:?}");
+        let [list, panel] = HANDLES.map(|label| handle(cx, window, label));
+        assert!(
+            list.right() < panel.left(),
+            "at {width}: {list:?} {panel:?}"
+        );
+        for (right_panel, place) in [(false, list), (true, panel)] {
+            for from in [0.5, 6.0, 11.5] {
+                // Each handle takes its own drag. One pressed and let go changes nothing.
+                let at = point(place.left() + px(from), place.center().y);
+                let dragged = cx
+                    .update_window(window, |_, window, cx| {
+                        window.pointer_move(at, None, cx);
+                        window.pointer_down(at, MouseButton::Left, cx);
+                        window.render_frame(cx);
+                        let dragged = app.read(cx).dragged_gap_for_test();
+                        let held = Some(MouseButton::Left);
+                        window.pointer_move(at + point(px(0.0), px(9.0)), held, cx);
+                        window.pointer_up(at, MouseButton::Left, cx);
+                        window.render_frame(cx);
+                        dragged
+                    })
+                    .expect("the window is open");
+                assert_eq!(dragged, Some(right_panel), "at {width} from {from}");
+            }
+        }
+    }
+    // At the minimum neither card can shrink further, and trying to loses no width.
+    for label in HANDLES {
+        for dx in [-50.0, 50.0] {
+            let before = drawn(cx);
+            let from = handle(cx, window, label).center();
+            drag(cx, window, from, dx);
+            assert_eq!(drawn(cx), before, "{label} {dx}");
+        }
+    }
+    resize(cx, TEST_WINDOW_WIDTH);
+    assert_eq!(widths(cx, &app), preferred);
+    assert_eq!(saved(cx), (Some(preferred.0), None));
+    assert_eq!(
+        drawn(cx)[0],
+        preferred.0 - 4.0,
+        "drawn at the preferred width again"
+    );
+
+    // Where there is room, each moves on its own, from the width shown.
+    resize(cx, 1000.0);
+    let before = drawn(cx);
+    let from = handle(cx, window, HANDLES[0]).center();
+    drag(cx, window, from, -100.0);
+    let after = drawn(cx);
+    assert_eq!(after[0], before[0] - 100.0);
+    assert!(
+        after[2] > before[2] && widths(cx, &app).1 == preferred.1,
+        "the squeezed panel takes the room back, up to its own width"
+    );
+    let from = handle(cx, window, HANDLES[1]).center();
+    drag(cx, window, from, 30.0);
+    let last = drawn(cx);
+    assert_eq!((last[0], last[2]), (after[0], after[2] - 30.0));
+    assert_cards_abut(cx, window, &app);
+}
+
+#[gpui_kit::test]
 fn a_focused_gap_shows_its_stripe_and_moves_with_the_arrow_keys(cx: &mut TestAppContext) {
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| app.update(cx, |app, cx| lay_out(app, (true, true, false), cx)));

@@ -45,7 +45,7 @@ use crate::icons;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::shell::{
     Beside, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card, is_narrow, muted_on_outer_shell,
-    narrow_sidebar_bounds, thread_list_fill, window_drag_area,
+    thread_list_fill, window_drag_area,
 };
 use crate::sidebar::drafts::{DraftSidebar, render_draft_block, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
@@ -201,8 +201,7 @@ pub(crate) struct SidebarUpdate<'a> {
     pub(crate) state: crate::app::HandoverUiState,
 }
 
-/// Renders the thread sidebar column: `layout.sidebar_width` wide beside the thread, or its fixed
-/// width over the thread in a narrow window.
+/// Renders the thread sidebar column, as wide as its region (`app/regions.rs`).
 #[expect(
     clippy::too_many_arguments,
     reason = "renders the sidebar from borrowed shell, layout, search, and theme state"
@@ -897,8 +896,7 @@ pub(crate) fn render_thread_sidebar(
         window.defer(cx, move |window, cx| window.focus(&target, cx));
     }
 
-    let viewport = window.viewport_size();
-    let narrow = is_narrow(f32::from(viewport.width));
+    let narrow = is_narrow(f32::from(window.viewport_size().width));
     let card = inset_card(
         tokens,
         geometry,
@@ -923,11 +921,7 @@ pub(crate) fn render_thread_sidebar(
         )
         .flex()
         .flex_col()
-        .w(if narrow {
-            narrow_sidebar_bounds(viewport).size.width
-        } else {
-            px(layout.sidebar_width)
-        })
+        .w_full()
         .h_full()
         .flex_shrink_0()
         .child(sidebar_header)

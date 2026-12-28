@@ -597,6 +597,8 @@ pub(crate) struct ChatView {
     sent_lane_px: f32,
     /// The layout for the width the app draws the thread at (`ConnMacApp::chat_column_width`).
     width: ChatWidth,
+    /// Whether a narrow window's side cards lie over the thread.
+    under_side_cards: bool,
     /// The latest run when it was interrupted (`You stopped after ...`).
     interrupted_run_id: Option<String>,
     /// Copy button currently showing its check (`MessageCopyButton`).
@@ -927,6 +929,7 @@ impl ChatView {
             thumb_scale: 1.0,
             sent_lane_px: 0.0,
             width: ChatWidth::Regular,
+            under_side_cards: false,
             interrupted_run_id: None,
             copied_message_key: None,
             _copy_reset: None,
@@ -1337,6 +1340,15 @@ impl ChatView {
         self.composer
             .update(cx, |c, cx| c.set_chat_width(width, cx));
         cx.notify();
+    }
+
+    /// Whether a narrow window's side cards lie over the thread. What stays over the timeline is
+    /// then drawn under them.
+    pub(crate) fn set_under_side_cards(&mut self, under: bool, cx: &mut Context<'_, Self>) {
+        if self.under_side_cards != under {
+            self.under_side_cards = under;
+            cx.notify();
+        }
     }
 
     /// Replaces the active theme tokens and triggers a repaint.

@@ -344,7 +344,8 @@ fn a_saved_panel_width_is_restored_and_drawn_up_to_the_thread_minimum(cx: &mut T
     render_twice(cx, window);
     assert_eq!(layout_widths(cx, &app).1, 1200.0);
     assert_eq!(chat_width(cx, window), 280.0);
-    // In a window too small for both minimums the panel keeps its 360 and the thread the rest.
+    // In a window too small for both minimums the sidebar is drawn at its 208, the panel keeps
+    // its 360 and the thread has the rest.
     let minimum = size(
         px(crate::MIN_WINDOW_WIDTH_PX),
         px(crate::MIN_WINDOW_HEIGHT_PX),
@@ -355,7 +356,7 @@ fn a_saved_panel_width_is_restored_and_drawn_up_to_the_thread_minimum(cx: &mut T
     assert_eq!(
         chat_width(cx, window),
         crate::MIN_WINDOW_WIDTH_PX
-            - conn_state::SIDEBAR_DEFAULT_WIDTH
+            - conn_state::SIDEBAR_MIN_WIDTH
             - 8.0
             - conn_state::RIGHT_PANEL_MIN_WIDTH
     );

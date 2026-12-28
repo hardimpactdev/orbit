@@ -9,7 +9,9 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestApp
 use crate::app::ConnMacApp;
 use crate::chat::ChatWidth;
 
-use super::{TEST_WINDOW_WIDTH, linked_mini_shell, mount_app, server_config_of};
+use super::{
+    TEST_WINDOW_HEIGHT, TEST_WINDOW_WIDTH, linked_mini_shell, mount_app, server_config_of,
+};
 
 const LONG_TITLE: &str =
     "Let the thread shrink beside a wide right panel without the title running into the controls";
@@ -178,7 +180,7 @@ fn a_thread_of_360_or_less_has_16px_sides_and_leaves_out_the_project_and_effort_
         );
         // The prompt minimap stays, in the 16px gutter of a narrow thread.
         let rail = must(cx, window, "chat-toc-rail");
-        let rail_left = if narrow { 4.0 } else { 12.0 };
+        let rail_left = if narrow { 6.0 } else { 12.0 };
         assert_eq!(
             f32::from(rail.left() - column.left()),
             EDGE_PX + rail_left,
@@ -379,6 +381,239 @@ fn a_narrow_minimap_takes_presses_in_the_gutter_and_leaves_the_messages_theirs(
     // A press in the gutter jumps to the turn.
     click_at(cx, window, tick.center());
     assert_eq!(anchored(cx).as_deref(), Some("u-1"));
+}
+
+/// The turn the reader last jumped to with the minimap.
+fn anchored_turn(cx: &mut TestAppContext, app: &Entity<ConnMacApp>) -> Option<String> {
+    cx.read(|cx| {
+        app.read(cx)
+            .chat_for_test()
+            .read(cx)
+            .anchored_prompt_for_test()
+    })
+}
+
+#[gpui_kit::test]
+fn the_gap_is_dragged_from_beside_an_enabled_minimap_chevron(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    set_chat_width(cx, window, &app, 280.0);
+    // On the first turn, the chevron to the next one works.
+    let tick = must(cx, window, "chat-toc-tick-1").center();
+    click_at(cx, window, tick);
+    assert_eq!(anchored_turn(cx, &app).as_deref(), Some("u-1"));
+
+    let sidebar = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).layout().sidebar_width);
+    for id in ["chat-toc-next", "chat-toc-prev"] {
+        let before = sidebar(cx);
+        let chevron = must(cx, window, id);
+        let left = must(cx, window, "conn-chat-column").left();
+        assert!(
+            chevron.left() >= left + gpui_kit::px(4.0),
+            "{id} {chevron:?}"
+        );
+        assert!(
+            chevron.right() <= left + gpui_kit::px(EDGE_PX + 16.0),
+            "{id} {chevron:?} stays in the gutter"
+        );
+        let from = gpui_kit::point(left + gpui_kit::px(3.0), chevron.center().y);
+        let to = from + gpui_kit::point(gpui_kit::px(20.0), gpui_kit::px(0.0));
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_move(from, None, cx);
+            window.pointer_down(from, gpui_kit::MouseButton::Left, cx);
+            window.render_frame(cx);
+            window.pointer_move(to, Some(gpui_kit::MouseButton::Left), cx);
+            window.render_frame(cx);
+            window.pointer_up(to, gpui_kit::MouseButton::Left, cx);
+        })
+        .expect("mounted window");
+        settle(cx, window);
+        assert_eq!(sidebar(cx), before + 20.0, "{id}: the sidebar follows");
+        assert_eq!(
+            anchored_turn(cx, &app).as_deref(),
+            Some("u-1"),
+            "{id}: the turn stays"
+        );
+    }
+    // The first point past the strip is the chevron's.
+    let next = must(cx, window, "chat-toc-next");
+    let edge = gpui_kit::point(next.left() + gpui_kit::px(0.5), next.center().y);
+    click_at(cx, window, edge);
+    assert_eq!(anchored_turn(cx, &app).as_deref(), Some("u-2"));
+}
+
+/// Whether the fill that covers `over` is drawn after everything `under` paints.
+fn drawn_over(window: &gpui_kit::Window, over: Bounds<Pixels>, under: Bounds<Pixels>) -> bool {
+    let scale = window.scale_factor();
+    let last = |shows: &dyn Fn(Bounds<Pixels>) -> bool| {
+        let fills = window.painted_quads().into_iter().filter(|quad| {
+            let at = |v: gpui_kit::ScaledPixels| gpui_kit::px(v.as_f32() / scale);
+            let b = quad.bounds;
+            shows(Bounds::from_corners(
+                gpui_kit::point(at(b.left()), at(b.top())),
+                gpui_kit::point(at(b.right()), at(b.bottom())),
+            ))
+        });
+        fills.map(|quad| quad.order).max().expect("a fill")
+    };
+    last(&|quad| inside(quad, over) && inside(over, quad)) > last(&|quad| inside(under, quad))
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_puts_the_threads_minimap_under_the_open_sidebar(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    // Rows down the whole sidebar, so one lies over every tick.
+    let mut shell = linked_mini_shell("/tmp/conn-narrow-thread", LONG_TITLE);
+    let row = shell.threads[0].clone();
+    for n in 0..30 {
+        let mut other = row.clone();
+        other.id = format!("thread-row-{n}");
+        other.title = format!("Row {n}");
+        shell.threads.push(other);
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.toggle_right_panel(cx);
+            app.toggle_sidebar(cx);
+        });
+    });
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(gpui_kit::px(700.0), gpui_kit::px(TEST_WINDOW_HEIGHT)),
+    );
+    settle(cx, window);
+    let selected =
+        |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).layout().selected_thread_id.clone());
+    let thread = selected(cx);
+    let toggle_sidebar = |cx: &mut TestAppContext| {
+        cx.update(|cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+        settle(cx, window);
+    };
+
+    // Under the sidebar the minimap is neither seen nor pressed: the row over it is.
+    toggle_sidebar(cx);
+    let rail = must(cx, window, "chat-toc-rail");
+    let list = Bounds::new(
+        gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+        gpui_kit::size(gpui_kit::px(233.0), gpui_kit::px(TEST_WINDOW_HEIGHT)),
+    );
+    assert!(inside(list, rail), "the sidebar covers {rail:?}");
+    let tick = must(cx, window, "chat-toc-tick-1");
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            drawn_over(window, list, tick),
+            "the sidebar hides the ticks"
+        );
+    })
+    .expect("mounted window");
+    let anchored = anchored_turn(cx, &app);
+    click_at(cx, window, tick.center());
+    assert_eq!(
+        anchored_turn(cx, &app),
+        anchored,
+        "the thread does not jump"
+    );
+    let row = selected(cx).expect("a thread");
+    assert!(
+        row.starts_with("thread-row-"),
+        "the row took the press: {row}"
+    );
+
+    // Closed again, the minimap works as before.
+    toggle_sidebar(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread(thread.clone().expect("a thread"), cx);
+        })
+    });
+    settle(cx, window);
+    for (id, turn) in [("chat-toc-tick-1", "u-1"), ("chat-toc-next", "u-2")] {
+        let at = must(cx, window, id).center();
+        click_at(cx, window, at);
+        assert_eq!(anchored_turn(cx, &app).as_deref(), Some(turn), "{id}");
+    }
+
+    // Beside an open right panel the minimap is not covered and keeps its presses.
+    cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+    settle(cx, window);
+    let at = must(cx, window, "chat-toc-tick-1").center();
+    click_at(cx, window, at);
+    assert_eq!(anchored_turn(cx, &app).as_deref(), Some("u-1"));
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_puts_the_latest_pill_under_the_right_panel(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    let mut thread = long_thread();
+    for n in 0..40 {
+        thread.entries.push(TimelineEntry::Assistant {
+            id: format!("a-more-{n}"),
+            markdown: "One more paragraph.".to_owned(),
+            streaming: false,
+            created_at: Some("2026-11-22T15:03:00.000Z".to_owned()),
+            run_id: Some("run-2".to_owned()),
+            status: ItemStatus::Completed,
+        });
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test("thread-mini".to_owned(), thread, cx);
+            app.toggle_right_panel(cx);
+            app.toggle_sidebar(cx);
+        });
+    });
+    // The pill is centred at 250; the panel lies over the window from 190.
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(gpui_kit::px(500.0), gpui_kit::px(TEST_WINDOW_HEIGHT)),
+    );
+    settle(cx, window);
+    let toggle_panel = |cx: &mut TestAppContext| {
+        cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+        settle(cx, window);
+    };
+    let scroll_up = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "chat-timeline-scroll",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                    gpui_kit::px(0.0),
+                    gpui_kit::px(400.0),
+                )),
+                cx,
+            );
+        })
+        .expect("mounted window");
+        settle(cx, window);
+    };
+    scroll_up(cx);
+    let pill = must(cx, window, "chat-scroll-to-bottom");
+    toggle_panel(cx);
+    let panel = Bounds::new(
+        gpui_kit::point(gpui_kit::px(190.0), gpui_kit::px(44.0)),
+        gpui_kit::size(gpui_kit::px(310.0), gpui_kit::px(TEST_WINDOW_HEIGHT - 44.0)),
+    );
+    let covered = must(cx, window, "chat-scroll-to-bottom");
+    assert_eq!(covered, pill, "in the same place");
+    assert!(inside(panel, covered), "the panel covers {covered:?}");
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            drawn_over(window, panel, covered),
+            "the panel hides the pill"
+        );
+    })
+    .expect("mounted window");
+    click_at(cx, window, covered.center());
+    assert!(
+        bounds(cx, window, "chat-scroll-to-bottom").is_some(),
+        "the press does not reach the thread"
+    );
+    toggle_panel(cx);
+    click_at(cx, window, pill.center());
+    assert!(
+        bounds(cx, window, "chat-scroll-to-bottom").is_none(),
+        "uncovered, it goes to the latest message"
+    );
 }
 
 #[gpui_kit::test]

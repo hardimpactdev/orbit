@@ -83,10 +83,12 @@ pub(super) fn sample_tick_indices(total: usize, active: Option<usize>) -> Vec<us
     indices
 }
 
-/// Where the minimap starts from the thread's left edge: in the 48px gutter, or 4px in a narrow
-/// thread's 16px gutter, which holds its idle 8px ticks and the chevrons above and below them.
+/// Where the minimap starts from the thread's left edge: in the 48px gutter, or 6px in a narrow
+/// thread's 16px gutter. That gutter holds its idle 8px ticks and the chevrons above and below
+/// them, all clear of the 4px where the gap beside the thread is dragged
+/// (`shell::GAP_GRAB_PX`).
 const RAIL_LEFT_PX: f32 = 12.0;
-const COMPACT_RAIL_LEFT_PX: f32 = 4.0;
+const COMPACT_RAIL_LEFT_PX: f32 = 6.0;
 /// The width a tick row takes pointer presses over.
 const RAIL_HIT_PX: f32 = 30.0;
 /// A compact chevron or load button: as wide as the gutter leaves it, centred on an idle tick.
@@ -100,16 +102,19 @@ struct RailGeometry {
     hit: f32,
     nav: f32,
     nav_left: f32,
+    load_left: f32,
 }
 
 impl RailGeometry {
     fn new(compact: bool) -> Self {
         if compact {
+            let nav_left = IDLE_TICK_WIDTH_PX / 2.0 - COMPACT_NAV_BUTTON_PX / 2.0;
             Self {
                 left: COMPACT_RAIL_LEFT_PX,
                 hit: super::CHAT_NARROW_LANE_PADDING_X_PX - COMPACT_RAIL_LEFT_PX,
                 nav: COMPACT_NAV_BUTTON_PX,
-                nav_left: IDLE_TICK_WIDTH_PX / 2.0 - COMPACT_NAV_BUTTON_PX / 2.0,
+                nav_left,
+                load_left: nav_left,
             }
         } else {
             Self {
@@ -117,6 +122,7 @@ impl RailGeometry {
                 hit: RAIL_HIT_PX,
                 nav: NAV_BUTTON_PX,
                 nav_left: NAV_BUTTON_LEFT_PX,
+                load_left: 0.0,
             }
         }
     }
@@ -124,8 +130,36 @@ impl RailGeometry {
     /// The farthest right, from the thread's left edge, that any control reaches.
     #[cfg(test)]
     fn reach(self) -> f32 {
-        (self.left + self.hit).max(self.left + self.nav_left + self.nav)
+        self.left + self.hit.max(self.nav_left.max(self.load_left) + self.nav)
     }
+
+    /// The farthest left, from the thread's left edge, that any control reaches.
+    #[cfg(test)]
+    fn start(self) -> f32 {
+        self.left + self.nav_left.min(self.load_left).min(0.0)
+    }
+}
+
+/// Draws a control that stays over the timeline above the rest of the thread. Under a narrow
+/// window's side cards (`under_side_cards`) it is drawn in the thread's own order instead: a
+/// deferred draw would come out on top of the cards and take their presses.
+fn float_over_timeline(control: gpui_kit::Div, under_side_cards: bool) -> AnyElement {
+    if under_side_cards {
+        control.into_any_element()
+    } else {
+        conn_ui::overlay::deferred(control)
+            .with_priority(2)
+            .into_any_element()
+    }
+}
+
+/// Where the minimap is drawn.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TocPlace {
+    /// In the 16px gutter of a narrow thread.
+    pub(super) compact: bool,
+    /// Under a narrow window's side cards (`ChatView::set_under_side_cards`).
+    pub(super) under_side_cards: bool,
 }
 
 /// Renders Conn's subtle left-edge `TimelineMinimap` with fisheye tick wave and floating preview card.
@@ -136,20 +170,24 @@ pub(super) fn render_toc_overlay(
     partial: bool,
     active_toc_idx: Option<usize>,
     hovered_slot: Option<usize>,
-    compact: bool,
+    place: TocPlace,
     tokens: &Tokens,
     cx: &mut Context<'_, ChatView>,
 ) -> Option<AnyElement> {
+    let TocPlace {
+        compact,
+        under_side_cards,
+    } = place;
     let rail = RailGeometry::new(compact);
     if toc.len() < 2 {
         // A work-heavy page may contain no prompts. Keep the whole-thread index reachable.
         return partial.then(|| {
-            conn_ui::overlay::deferred(
+            float_over_timeline(
                 div()
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(rail.left))
+                    .left(px(rail.left + rail.load_left))
                     .flex()
                     .items_center()
                     .child(
@@ -173,9 +211,8 @@ pub(super) fn render_toc_overlay(
                             }))
                             .on_click(cx.listener(|view, _, _, cx| view.request_outline(cx))),
                     ),
+                under_side_cards,
             )
-            .with_priority(2)
-            .into_any_element()
         });
     }
 
@@ -412,25 +449,23 @@ pub(super) fn render_toc_overlay(
             cx,
         ));
 
-    Some(
-        conn_ui::overlay::deferred(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(rail.left))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .child(column),
-        )
-        .with_priority(2)
-        .into_any_element(),
-    )
+    Some(float_over_timeline(
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(rail.left))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(column),
+        under_side_cards,
+    ))
 }
 
 /// Renders the compact `↓ Latest` capsule when scrolled up away from the tail.
 pub(super) fn render_scroll_to_bottom_pill(
+    under_side_cards: bool,
     tokens: &Tokens,
     cx: &mut Context<'_, ChatView>,
 ) -> AnyElement {
@@ -443,7 +478,7 @@ pub(super) fn render_scroll_to_bottom_pill(
     let fg = hsla(tokens.foreground);
     let muted = hsla(tokens.muted_foreground);
 
-    conn_ui::overlay::deferred(
+    float_over_timeline(
         div()
             .absolute()
             .left_0()
@@ -455,6 +490,7 @@ pub(super) fn render_scroll_to_bottom_pill(
             .child(
                 div()
                     .id("chat-scroll-to-bottom")
+                    .test_support()
                     .a11y_button("chat.scroll-to-bottom", "Jump to latest message")
                     .flex()
                     .flex_row()
@@ -481,9 +517,8 @@ pub(super) fn render_scroll_to_bottom_pill(
                     .child(icons::icon("superhero/chevron-down.svg", 12.0, muted))
                     .child("Latest"),
             ),
+        under_side_cards,
     )
-    .with_priority(2)
-    .into_any_element()
 }
 
 #[cfg(test)]
@@ -526,7 +561,11 @@ mod tests {
     fn a_compact_minimap_keeps_its_controls_in_the_narrow_gutter() {
         let compact = RailGeometry::new(true);
         assert_eq!(compact.reach(), super::super::CHAT_NARROW_LANE_PADDING_X_PX);
-        assert!(compact.left + compact.nav_left >= 0.0);
+        // The thread's content starts inside its card's edge; the gap is dragged from outside it.
+        let grab = crate::shell::GAP_GRAB_PX - crate::shell::INNER_BORDER_PX;
+        for rail in [compact, RailGeometry::new(false)] {
+            assert!(rail.start() >= grab, "{rail:?} leaves the gap's strip free");
+        }
         assert_eq!(
             compact.nav_left + compact.nav / 2.0,
             tick_width_for_distance(None) / 2.0

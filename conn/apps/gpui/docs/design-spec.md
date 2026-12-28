@@ -17,6 +17,7 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 | Card edge | `0.5px` | `8%` black (light) / `8%` white (dark) on every side, drawn on the outer shell around the card's fill; no top highlight |
 | Gap between cards | `4px` | Bare outer shell over the full height, the `44px` header included; no line. Its resize handle takes the gap and `4px` of each card, below the header. A `--muted-foreground` stripe fills the gap on hover, keyboard focus and drag; the arrow keys move it by `8px` |
 | Narrow window | below `760px` | The thread list (`233px`) and the right panel (`310px`, at most `82%`) lie over the thread on their own opaque piece of the outer shell, without resize handles. The app's minimum width is `760px`, so only `CONN_GPUI_WINDOW` opens one |
+| Sidebar maximum width | `480px` | Less in a small window, as drawn and as dragged: what leaves `640px` after the gap. The kept width returns with the room |
 | Sidebar minimum width | `208px` | Railless sidebar (`SIDEBAR_MIN_WIDTH = 208px`); `Hide`/`Show sidebar` locked at `x = 90px`, update button and `Settings` in header, all `28px` with `20px` clearance |
 | User chat bubble & details/hover cards | `14px` / `16px` | `ThreadDetailsCard` and `ThreadHoverCard` both use `14px`; user bubble uses `14px` (`--radius-bubble`) |
 | Floating surface (`dropdown-glass`) corner | `12px` (`rounded-xl`) | Rows inside: `8px` (`rounded-lg`), dividers: `--glass-divider` (`fg` @ 8%) |

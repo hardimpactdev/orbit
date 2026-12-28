@@ -49,8 +49,9 @@ impl ConnMacApp {
         use crate::panels::chrome::ConnTooltipExt as _;
         use gpui_kit::{CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent};
         let stripe = hsla(self.tokens.muted_foreground);
-        // The panel as drawn, which may be narrower than the width kept for it: the drag starts
-        // from what the user sees.
+        // Both as drawn, which may be narrower than the widths kept for them: the drag starts from
+        // what the user sees.
+        let sidebar_width_now = self.sidebar_effective_width(viewport.0);
         let panel_width_now = self.right_panel_effective_width(viewport.0);
         let dragging = matches!(
             (self.seam_drag, right_panel),
@@ -61,7 +62,7 @@ impl ConnMacApp {
         let gap_left = if right_panel {
             self.chat_column_left(viewport.0) + self.chat_column_width(viewport.0)
         } else {
-            self.layout.sidebar_width
+            sidebar_width_now
         };
         div()
             .id(if right_panel {
@@ -141,12 +142,13 @@ impl ConnMacApp {
                         app.seam_drag = Some(SeamDrag::RightPanel {
                             from_x: x,
                             start: panel_width_now,
-                            initial: panel_width_now,
+                            initial: app.layout.right_panel_width,
                         });
                     } else {
                         app.seam_drag = Some(SeamDrag::Sidebar {
                             from_x: x,
-                            start: app.layout.sidebar_width,
+                            start: sidebar_width_now,
+                            initial: app.layout.sidebar_width,
                         });
                     }
                     cx.notify();
@@ -952,7 +954,7 @@ impl Render for ConnMacApp {
         self.sync_sidebar_inputs(window, cx);
         let narrow = is_narrow(viewport_w);
         if self.sidebar_beside_chat(viewport_w) {
-            let width = self.layout.sidebar_width;
+            let width = self.sidebar_effective_width(viewport_w);
             root = root
                 .child(regions::sidebar_region(&self.regions.sidebar, width))
                 .child(panel_gap(&self.geometry));
@@ -962,8 +964,12 @@ impl Render for ConnMacApp {
         if !maximized {
             // The thread is laid out for the width it is drawn at, before it renders this frame.
             let chat_width = ChatWidth::of(self.chat_column_width(viewport_w));
-            self.chat
-                .update(cx, |chat, cx| chat.set_width(chat_width, cx));
+            let under_side_cards =
+                narrow && (self.layout.sidebar_open || self.layout.right_panel_open);
+            self.chat.update(cx, |chat, cx| {
+                chat.set_width(chat_width, cx);
+                chat.set_under_side_cards(under_side_cards, cx);
+            });
             root = root.child(self.render_chat_column(
                 (viewport_w, viewport_h),
                 window.scale_factor(),
