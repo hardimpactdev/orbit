@@ -23,26 +23,43 @@ const UNATTENDED_UNITS: [&str; 3] = [
 #[cfg(target_os = "linux")]
 /// Whether the managed Linux host has stopped and disabled its unattended upgrade units.
 pub(crate) fn apt_auto_upgrades_disabled() -> bool {
-    UNATTENDED_UNITS.iter().all(|unit| {
-        let Ok((ok, state)) = systemctl(&[
-            "show",
-            "--property=LoadState,ActiveState,UnitFileState",
-            unit,
-        ]) else {
-            return false;
-        };
-        let has = |value| state.lines().any(|line| line == value);
-        has("LoadState=not-found")
-            || (ok
-                && has("ActiveState=inactive")
-                && [
-                    "UnitFileState=disabled",
-                    "UnitFileState=masked",
-                    "UnitFileState=static",
-                ]
-                .into_iter()
-                .any(has))
-    })
+    unattended_units_settled(systemctl)
+}
+
+/// Whether every unattended upgrade unit is settled. A unit that cannot be inspected is not.
+fn unattended_units_settled(
+    mut systemctl: impl FnMut(&[&str]) -> Result<(bool, String), String>,
+) -> bool {
+    UNATTENDED_UNITS
+        .iter()
+        .all(|unit| unit_settled(unit, &mut systemctl).unwrap_or(false))
+}
+
+/// Whether `unit` is absent, or inactive with nothing left to disable. Fails when systemd cannot report it.
+fn unit_settled(
+    unit: &str,
+    systemctl: &mut impl FnMut(&[&str]) -> Result<(bool, String), String>,
+) -> Result<bool, String> {
+    let (ok, state) = systemctl(&[
+        "show",
+        "--property=LoadState,ActiveState,UnitFileState",
+        unit,
+    ])?;
+    let has = |value| state.lines().any(|line| line == value);
+    if has("LoadState=not-found") {
+        return Ok(true);
+    }
+    if !ok {
+        return Err(format!("could not inspect {unit}"));
+    }
+    Ok(has("ActiveState=inactive")
+        && [
+            "UnitFileState=disabled",
+            "UnitFileState=masked",
+            "UnitFileState=static",
+        ]
+        .into_iter()
+        .any(has))
 }
 
 #[cfg(target_os = "linux")]
@@ -72,11 +89,11 @@ fn disable_unattended_upgrades(
         return Ok(());
     }
     for unit in UNATTENDED_UNITS {
-        let (loaded, state) = systemctl(&["show", "--property=LoadState", "--value", unit])?;
-        if state == "not-found" {
+        // Even a no-op `disable` reloads systemd, so leave settled units alone.
+        if unit_settled(unit, &mut systemctl)? {
             continue;
         }
-        if !loaded || !systemctl(&["disable", "--now", unit])?.0 {
+        if !systemctl(&["disable", "--now", unit])?.0 {
             return Err(format!("could not stop and disable {unit}"));
         }
     }
@@ -195,38 +212,114 @@ pub(crate) fn reboot_required(platform: &str, marker: &Path) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn disables_present_linux_units_and_ignores_absent_units() {
+    /// Runs the converge step with every unit in one state. Returns its result, the units it disabled and
+    /// whether node state reports the units as disabled.
+    fn converge_units(show: (bool, &str)) -> (Result<(), String>, Vec<String>, bool) {
         let mut disabled = Vec::new();
-        for service_present in [true, false, true] {
-            disable_unattended_upgrades("linux", |args| match args {
-                ["show", .., "unattended-upgrades.service"] if !service_present => {
-                    Ok((false, "not-found".into()))
-                }
-                ["show", ..] => Ok((true, "loaded".into())),
-                ["disable", "--now", unit] => {
-                    disabled.push(unit.to_string());
-                    Ok((true, String::new()))
-                }
-                _ => panic!("unexpected systemctl arguments {args:?}"),
-            })
-            .unwrap();
+        let result = disable_unattended_upgrades("linux", |args| match args {
+            ["show", ..] => Ok((show.0, show.1.into())),
+            ["disable", "--now", unit] => {
+                disabled.push(unit.to_string());
+                Ok((true, String::new()))
+            }
+            _ => panic!("unexpected systemctl arguments {args:?}"),
+        });
+        let settled = unattended_units_settled(|args| {
+            assert_eq!(args[0], "show");
+            Ok((show.0, show.1.into()))
+        });
+        (result, disabled, settled)
+    }
+
+    #[test]
+    fn unattended_units_already_settled_are_left_alone() {
+        for show in [
+            (
+                true,
+                "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled",
+            ),
+            (
+                true,
+                "LoadState=masked\nActiveState=inactive\nUnitFileState=masked",
+            ),
+            (
+                true,
+                "LoadState=loaded\nActiveState=inactive\nUnitFileState=static",
+            ),
+            (
+                true,
+                "LoadState=not-found\nActiveState=inactive\nUnitFileState=",
+            ),
+            (false, "LoadState=not-found"),
+        ] {
+            assert_eq!(converge_units(show), (Ok(()), Vec::new(), true), "{show:?}");
         }
-        let [upgrade_timer, refresh_timer, service] = UNATTENDED_UNITS;
+    }
+
+    #[test]
+    fn unattended_units_not_settled_are_stopped_and_disabled() {
+        for state in [
+            "LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled",
+            "LoadState=loaded\nActiveState=active\nUnitFileState=enabled",
+            "LoadState=loaded\nActiveState=active\nUnitFileState=disabled",
+            "LoadState=loaded\nActiveState=active\nUnitFileState=static",
+            // Neither state confirms that the unit is settled.
+            "LoadState=loaded\nActiveState=inactive\nUnitFileState=",
+            "",
+        ] {
+            assert_eq!(
+                converge_units((true, state)),
+                (Ok(()), UNATTENDED_UNITS.map(String::from).to_vec(), false),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_unsettled_unattended_unit_is_disabled() {
+        let mut calls = Vec::new();
+        disable_unattended_upgrades("linux", |args| {
+            calls.push(format!("{} {}", args[0], args[args.len() - 1]));
+            let file_state = match args {
+                ["show", .., "apt-daily.timer"] => "enabled",
+                _ => "disabled",
+            };
+            Ok((
+                true,
+                format!("LoadState=loaded\nActiveState=inactive\nUnitFileState={file_state}"),
+            ))
+        })
+        .unwrap();
         assert_eq!(
-            disabled,
+            calls,
             [
-                upgrade_timer,
-                refresh_timer,
-                service,
-                upgrade_timer,
-                refresh_timer,
-                upgrade_timer,
-                refresh_timer,
-                service,
+                "show apt-daily-upgrade.timer",
+                "show apt-daily.timer",
+                "disable apt-daily.timer",
+                "show unattended-upgrades.service",
             ]
         );
         disable_unattended_upgrades("macos", |_| panic!("macOS invoked systemctl")).unwrap();
+    }
+
+    #[test]
+    fn unattended_unit_inspection_and_disable_failures_surface() {
+        let [first, ..] = UNATTENDED_UNITS;
+        let settled = "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled";
+        assert_eq!(
+            converge_units((false, settled)),
+            (Err(format!("could not inspect {first}")), Vec::new(), false)
+        );
+        let unavailable = |_: &[&str]| Err("could not run systemctl".to_owned());
+        assert_eq!(
+            disable_unattended_upgrades("linux", unavailable),
+            Err("could not run systemctl".into())
+        );
+        assert!(!unattended_units_settled(unavailable));
+        assert_eq!(
+            disable_unattended_upgrades("linux", |args| Ok((args[0] == "show", String::new()))),
+            Err(format!("could not stop and disable {first}"))
+        );
     }
 
     #[test]
