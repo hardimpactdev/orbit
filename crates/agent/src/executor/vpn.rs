@@ -10,6 +10,7 @@ use orbit_agent_vpn::{
     Host, HubInput, PeerInput, converge_hub, converge_peer, host, parse_peer, remove_hub,
     wireguard_down, wireguard_up,
 };
+use orbit_proto::ActionError;
 use serde_json::{Value, json};
 
 use super::{Context, firewall, role};
@@ -20,22 +21,53 @@ fn has_vpn_role(ctx: &Context) -> bool {
 
 /// `vpn.converge`: the hub from the Hub's whole peer list, and the private DNS zone when an older Hub (or a Hub
 /// that has not seen this agent report `dns.converge`) still sends it here.
-pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let input = HubInput::parse(params)?;
-    let sent = firewall::Sent::of(params).map_err(|error| error.to_string())?;
+    let sent = firewall::Sent::of(params)?;
     let _role_lock = role::lock(&ctx.roles)?;
     input.validate_dns()?;
     if !has_vpn_role(ctx) {
         return Err("vpn.role_missing: add the vpn role first".into());
     }
     let host = host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)?;
-    // The ports are part of what the order sent: `sent` holds them, or the snapshot that replaces them.
-    let wireguard = converge_hub(&host, &input, |_| firewall::sync(&ctx.roles, &sent))?;
+    // The ports are part of what the order sent: `sent` holds them, or the snapshot that replaces them. The listener's own
+    // change goes with the step, and anything else in the snapshot waits for the Hub once the tunnel stands.
+    let wireguard = move_listener(&host, &input, |step| {
+        firewall::moving(&ctx.roles, &sent, step)
+    })
+    .map_err(firewall::step_failure)?;
+    firewall::take(&ctx.roles, &sent)?;
     let mut out = json!({"wireguard": wireguard});
     if let Some(dns) = input.publish_dns(&orbit_agent_vpn::dns::ZoneFile::new(&ctx.roles.state))? {
         out["dns"] = dns;
     }
     Ok(out)
+}
+
+/// Converges the hub, with its listener as the step that `moving` runs. That step is over once the interface listens and
+/// the firewall admits it. What fails later leaves the interface as it is, so the firewall stays with it.
+fn move_listener(
+    host: &Host,
+    input: &HubInput,
+    moving: impl FnOnce(
+        &mut dyn FnMut(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+    ) -> Result<(), String>,
+) -> Result<Value, String> {
+    let mut converged = None;
+    moving(&mut |open| {
+        let mut opened = false;
+        let hub = converge_hub(host, input, |_| {
+            open()?;
+            opened = true;
+            Ok(())
+        });
+        if let (false, Err(error)) = (opened, &hub) {
+            return Err(error.clone());
+        }
+        converged = Some(hub);
+        Ok(())
+    })?;
+    converged.unwrap_or_else(|| Err("vpn.hub_apply_failed: the step did not run".into()))
 }
 
 /// `node.wireguard_converge`: this node's tunnel to the hub and its split DNS.
@@ -134,6 +166,16 @@ mod tests {
     use orbit_firewall::nft::{Expr, Verdict};
     use orbit_proto::firewall::PolicyMode;
 
+    /// The Hub's transport ports as the orders below carry them.
+    fn ports(wireguard: u16) -> orbit_proto::firewall::TransportPorts {
+        orbit_proto::firewall::TransportPorts {
+            wireguard: std::num::NonZeroU16::new(wireguard),
+            ..orbit_proto::firewall::TransportPorts::bootstrap(
+                std::num::NonZeroU16::new(4223).unwrap(),
+            )
+        }
+    }
+
     #[test]
     fn wireguard_bootstrap_reads_and_writes_json() {
         let fixture = fixture::Fixture::new("orbit");
@@ -176,12 +218,16 @@ mod tests {
                 "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51820},
             }))
             .unwrap();
-            converge_hub(&fixture.host, &input, |ports| {
-                let config = std::fs::read_to_string(fixture.host.config()).unwrap();
-                assert!(config.contains(&format!("ListenPort = {port}\n")));
-                kernel.configure(&roles, Some(ports))
-            })
-            .unwrap();
+            let sent = kernel.next(&roles, ports(51820));
+            kernel
+                .moving(&roles, &sent, |open| {
+                    converge_hub(&fixture.host, &input, |_| {
+                        let config = std::fs::read_to_string(fixture.host.config()).unwrap();
+                        assert!(config.contains(&format!("ListenPort = {port}\n")));
+                        open()
+                    })
+                })
+                .unwrap();
             let table = kernel.ruleset();
             let wireguard: Vec<_> = table
                 .rules
@@ -215,8 +261,59 @@ mod tests {
         });
         let input = HubInput::parse(&params).unwrap();
         let sent = firewall::Sent::of(&params).unwrap();
-        converge_hub(&fixture.host, &input, |_| kernel.send(&roles, &sent)).unwrap();
+        kernel
+            .moving(&roles, &sent, |open| {
+                converge_hub(&fixture.host, &input, |_| open())
+            })
+            .unwrap();
+        assert_eq!(kernel.applied(&roles), None, "the step takes only its own");
+        kernel.send(&roles, &sent).unwrap();
         assert_eq!(kernel.applied(&roles), Some(snapshot.applied()));
+    }
+
+    /// The boot unit fails after the interface moved to the new port. The firewall stays with the interface.
+    #[test]
+    fn a_converge_that_fails_after_the_listener_moved_leaves_it_open() {
+        let fixture = fixture::Fixture::new("orbit");
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = super::super::roles::tests::settings("orbit");
+        roles.state = dir.path().to_str().unwrap().into();
+        TestKernel::install_vpn(&roles);
+        let kernel = TestKernel::with_wireguard_config(fixture.host.config());
+        kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
+        let input = HubInput::parse(&json!({
+            "address": "10.6.0.1/24", "listen_port": 51821, "peers": [], "dns": {},
+            "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51821},
+        }))
+        .unwrap();
+        let sent = kernel.next(&roles, ports(51821));
+        let converge = || {
+            move_listener(&fixture.host, &input, |step| {
+                kernel.moving(&roles, &sent, step)
+            })
+        };
+        let text = || orbit_firewall::format::ruleset(&kernel.ruleset());
+        // Before it moved, a failure leaves the firewall alone.
+        let before = text();
+        fixture.kernel.fail("configure");
+        converge().unwrap_err();
+        fixture.kernel.unfail("configure");
+        assert_eq!(text(), before);
+
+        fixture.flag("start-failure");
+        let error = converge().unwrap_err();
+        assert!(error.starts_with("vpn.hub_start_failed"), "{error}");
+        assert_eq!(fixture.kernel.listen_port("orbit"), Some(51821));
+        assert!(
+            text().contains("udp dport 51821 counter accept"),
+            "{}",
+            text()
+        );
+        kernel.reboot();
+        kernel
+            .restore(&roles, || panic!("the mode is known"))
+            .unwrap();
+        assert!(text().contains("udp dport 51821 counter accept"));
     }
 
     #[test]
@@ -236,10 +333,13 @@ mod tests {
             "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51822},
         }))
         .unwrap();
-        converge_hub(&fixture.host, &input, |ports| {
-            kernel.configure(&ctx.roles, Some(ports))
-        })
-        .unwrap();
+        let sent = kernel.next(&ctx.roles, ports(51822));
+        kernel
+            .moving(&ctx.roles, &sent, |open| {
+                converge_hub(&fixture.host, &input, |_| open())
+            })
+            .unwrap();
+        kernel.send(&ctx.roles, &sent).unwrap();
         let listener_open = || {
             kernel.ruleset().rules.iter().any(|rule| {
                 rule.chain == "input"
@@ -260,7 +360,7 @@ mod tests {
             }),
             || Ok(()),
             |_, _| unreachable!(),
-            |roles, sent| kernel.send(roles, sent),
+            |roles, sent| Ok(kernel.send(roles, sent)?),
         )
         .unwrap();
         assert!(listener_open(), "plain converge kept the hub's port open");

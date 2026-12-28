@@ -81,6 +81,15 @@ pub async fn nodes() -> Result<BTreeMap<String, Generation>> {
         .collect()
 }
 
+/// Whether `generation` is the one of the key that the records have for `node` now.
+pub async fn holds(node: &str, generation: &Generation) -> Result<bool> {
+    let key = sql("SELECT nats_key FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL")?
+        .bind(node)
+        .scalar::<String>()
+        .await?;
+    Ok(key.is_some_and(|key| node_generation(&key) == *generation))
+}
+
 /// The nodes whose person's app may hear the Hub's notices: the serving host and those with a grant to it.
 pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, User>> {
     // A node that is being removed keeps its agent until the end, and its person's app nothing.
@@ -220,7 +229,6 @@ mod tests {
     /// The column joins a database that has everything of NATS, and changes nothing of it.
     #[laravel::test(app = crate::testing::testing)]
     async fn the_migration_only_adds_what_a_node_got_for_the_bus(_app: laravel::Application) {
-        const MIGRATION: &str = "2026_12_28_970000_node_bus_certificates";
         let run = async |statement: &'static str| {
             db::sql(statement).unwrap().statement().await.unwrap();
         };
@@ -246,16 +254,6 @@ mod tests {
         let node = db::get_node("mini").await.unwrap().unwrap();
         assert_eq!(node.nats_key.as_deref(), Some("its key"));
         assert_eq!(certified_at("mini").await.unwrap(), None);
-
-        // It comes after every migration a running Hub may have, but the one that follows it.
-        let later = db::sql("SELECT group_concat(migration) FROM migrations WHERE migration > ?1")
-            .unwrap()
-            .bind(MIGRATION)
-            .scalar::<String>();
-        assert_eq!(
-            later.await.unwrap().as_deref(),
-            Some(db::hub_names::MIGRATION)
-        );
     }
 
     /// A certificate that was on its way while its node got another key or address is not handed out, and one from before

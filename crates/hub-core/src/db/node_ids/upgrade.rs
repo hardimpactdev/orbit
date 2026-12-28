@@ -1,4 +1,4 @@
-//! `2026_12_28_980000_node_ids`: gives every node an identity and moves every reference to it, and the way back for a
+//! `2026_12_28_990000_node_ids`: gives every node an identity and moves every reference to it, and the way back for a
 //! release that does not stay (`hub_release::candidate`).
 //!
 //! A reference moves only when it can mean one node. A name names a node of today when a node has it and the record is
@@ -15,7 +15,7 @@ use crate::db::{Result, hub_rename};
 use crate::node_id::NodeId;
 
 /// The migration's name in `migrations`.
-pub const MIGRATION: &str = "2026_12_28_980000_node_ids";
+pub const MIGRATION: &str = "2026_12_28_990000_node_ids";
 
 /// A column without a foreign key that names a node. `r` is its table in both expressions.
 struct Reference {
@@ -51,7 +51,7 @@ const TASK_OPEN: &str = "EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.task_id
 const TASK_MADE: Option<&str> = Some("(SELECT t.created_at FROM tasks t WHERE t.id = r.task_id)");
 
 /// Every column without a foreign key that names a node, other than the activity log, which keeps the names it recorded.
-const REFERENCES: [Reference; 21] = [
+const REFERENCES: [Reference; 22] = [
     reference("operations", "node", OPEN, MADE),
     reference("vpn", "hub_node", ALWAYS, None),
     // An answer can also be for a VPN peer, which is no node yet.
@@ -104,6 +104,8 @@ const REFERENCES: [Reference; 21] = [
     ),
     reference("task_retries", "node", TASK_OPEN, TASK_MADE),
     reference("task_start_failovers", "node", TASK_OPEN, TASK_MADE),
+    // What a node told before. It counts only when the same node tells it again.
+    reference("conn_observations_taken", "node", "0", Some("r.taken_at")),
     // Who sent a draft before. A sender that is gone sends none again.
     reference("task_submissions", "caller", "0", MADE),
     reference(

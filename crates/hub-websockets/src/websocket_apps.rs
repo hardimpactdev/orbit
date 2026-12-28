@@ -1,11 +1,12 @@
-//! Publishes app changes to JetStream KV and serves sealed snapshots over Core NATS.
+//! Publishes app changes to JetStream KV and serves sealed snapshots over Core NATS and the message bus.
 
 use std::collections::BTreeMap;
 
 use async_nats::{HeaderMap, jetstream};
 use futures::{StreamExt as _, TryStreamExt as _};
+use orbit_hub_core::asks::{self, Failure};
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
-use orbit_proto::{seal, websocket_apps as wire};
+use orbit_proto::{ask, seal, websocket_apps as wire};
 
 use crate::{
     AppState,
@@ -212,14 +213,39 @@ async fn snapshot_page(state: &AppState, after: Option<&str>) -> Result<wire::Pa
 }
 
 async fn answer(state: &AppState, msg: NodeRequest) -> Result<()> {
-    let node = &msg.node;
+    match sealed_page(state, &msg.node, &msg.payload).await? {
+        Some(page) => msg.reply.bytes(page.into()).await,
+        None => Ok(()),
+    }
+}
+
+/// Answers the nodes over the message bus from now on.
+pub fn answer_nodes(state: &AppState) {
+    let app = state.clone();
+    state
+        .asks
+        .on_bytes(ask::WEBSOCKET_APPS, move |node, payload| {
+            let state = app.clone();
+            async move {
+                let page = sealed_page(&state, &node, &payload).await?;
+                let page = page.ok_or_else(|| {
+                    let why = "the node does not serve websocket apps";
+                    asks::Refusal::new(asks::DENIED, why)
+                })?;
+                Ok::<_, Failure>(page.into())
+            }
+        });
+}
+
+/// The page that `node` asks for with `payload`, sealed to it. None for a node that may not have it.
+async fn sealed_page(state: &AppState, node: &str, payload: &[u8]) -> Result<Option<String>> {
     if !authorized(node).await.map_err(database_error)? {
-        return Ok(());
+        return Ok(None);
     }
     let Some(Some(public)) = db::node_seal_key(node).await.map_err(database_error)? else {
-        return Ok(());
+        return Ok(None);
     };
-    let request: wire::PageRequest = serde_json::from_slice(&msg.payload)?;
+    let request: wire::PageRequest = asks::read(payload)?;
     // A KV event can reach an agent before its row is committed. A snapshot of that
     // revision must include the final row, or the agent could discard the event as seen.
     let page = {
@@ -227,8 +253,7 @@ async fn answer(state: &AppState, msg: NodeRequest) -> Result<()> {
         snapshot_page(state, request.after.as_deref()).await?
     };
     let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&page)?);
-    let payload = seal::seal(&public, &plaintext)?;
-    msg.reply.bytes(payload.into()).await
+    Ok(Some(seal::seal(&public, &plaintext)?))
 }
 
 #[cfg(test)]
@@ -291,6 +316,32 @@ mod tests {
         let page: wire::Page = serde_json::from_slice(&body).unwrap();
         assert_eq!(page.apps.len(), 1);
         assert!(page.apps[0] == app);
+
+        // Over the message bus: the same page for the same node, and nothing for one without the role.
+        answer_nodes(&state);
+        db::insert_node("plain", "10.0.0.13", &[], now)
+            .await
+            .unwrap();
+        for node in ["destination", "plain"] {
+            db::set_nats_key(node, node).await.unwrap();
+        }
+        // A new key ends the seal key of the one before.
+        db::record_seal_key("destination", &seal.public())
+            .await
+            .unwrap();
+        let ask = async |node: &str, payload: &'static str| {
+            let answer = state.asks.test_ask(ask::WEBSOCKET_APPS, node, payload);
+            answer.await.map_err(|refusal| refusal.code)
+        };
+        let sealed = ask("destination", "{}").await.unwrap();
+        let body = seal
+            .open_sealed(std::str::from_utf8(&sealed).unwrap())
+            .unwrap();
+        let over_bus: wire::Page = serde_json::from_slice(&body).unwrap();
+        assert!(over_bus.apps == page.apps && over_bus.revision == page.revision);
+        assert_eq!(ask("plain", "{}").await, Err(asks::DENIED.into()));
+        let malformed = ask("destination", "synthetic-secret").await;
+        assert_eq!(malformed, Err(asks::INVALID.into()));
         delete(&state, &app.app_id, &version).await.unwrap();
         assert!(snapshot_page(&state, None).await.unwrap().apps.is_empty());
         relay.abort();

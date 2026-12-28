@@ -12,7 +12,7 @@ pub use orbit_proto::firewall::Report;
 
 use crate::Failure;
 pub use crate::nft::Rule as LiveRule;
-use crate::nft::{Chain, Ruleset};
+use crate::nft::{Chain, Element, Ruleset, Set};
 use crate::policy;
 use crate::rules::{self, FirewallRule, Verdict};
 
@@ -23,6 +23,10 @@ pub struct Live {
     pub present: bool,
     /// The table's comment.
     pub comment: Option<String>,
+    /// Its sets whose elements expire.
+    pub sets: Vec<Set>,
+    /// The elements of the sets that no rule fills.
+    pub elements: Vec<Element>,
     /// Its chains, including the hook, priority and policy of each base chain.
     pub chains: Vec<Chain>,
     /// Its rules, chain by chain, in order.
@@ -65,6 +69,8 @@ pub struct Firewall<N> {
     pub rules: Vec<FirewallRule>,
     /// The node's host policy (default-drop on pure Orbit nodes, coexistence on hosts with an external active `ufw`).
     pub policy: policy::HostPolicy,
+    /// What is left of an emergency opening, which every load of the table takes along.
+    pub emergency: Option<policy::emergency::Opening>,
 }
 
 /// How the node's own policy answers a rule an operator adds.
@@ -138,10 +144,23 @@ impl<N> Firewall<N> {
             return Ok(None);
         }
         let (input, forward) = rules::table_rules(&self.rules);
-        policy::render_with_policy(&self.table, &input, &forward, &self.policy)
-            .map(Some)
-            .map_err(Failure::from)
+        let mut ruleset = policy::render_with_policy(&self.table, &input, &forward, &self.policy)?;
+        if self.policy.mode == policy::PolicyMode::Enforce
+            && let Some(emergency) = &self.emergency
+        {
+            ruleset.elements = emergency.elements()?;
+        }
+        Ok(Some(ruleset))
     }
+}
+
+/// How the live table compares with the wanted one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observed {
+    /// Whether it is the table the policy and rules render as.
+    pub in_sync: bool,
+    /// Whether an emergency opening is live.
+    pub emergency: bool,
 }
 
 impl<N: Netfilter> Firewall<N> {
@@ -154,12 +173,8 @@ impl<N: Netfilter> Firewall<N> {
     ///
     /// `firewall.read_failed`.
     pub fn list(&self, applied: Option<Applied>) -> Result<Report, Failure> {
-        let ruleset = self.ruleset()?;
         let live = self.netfilter.read(&self.table)?;
-        let in_sync = match &ruleset {
-            None => !live.present,
-            Some(ruleset) => matches(&live, ruleset),
-        };
+        let in_sync = self.is(&live)?;
         let described: Vec<policy::LiveRule> = live
             .rules
             .iter()
@@ -173,6 +188,53 @@ impl<N: Netfilter> Firewall<N> {
             live: described,
             applied,
         })
+    }
+
+    /// Whether `live` is the table the policy and rules render as.
+    fn is(&self, live: &Live) -> Result<bool, Failure> {
+        Ok(match &self.ruleset()? {
+            None => !live.present,
+            Some(ruleset) => matches(live, ruleset),
+        })
+    }
+
+    /// Compares the live table with the wanted one, changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.input_invalid`, `firewall.read_failed`.
+    pub fn observe(&self) -> Result<Observed, Failure> {
+        let live = self.netfilter.read(&self.table)?;
+        Ok(Observed {
+            in_sync: self.is(&live)?,
+            emergency: live
+                .elements
+                .iter()
+                .any(|element| element.expires_ms != Some(0)),
+        })
+    }
+
+    /// Loads the table even when it matches already: a match says nothing about an emergency opening.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sync`].
+    pub fn reload(&self) -> Result<(), Failure> {
+        match self.ruleset()? {
+            Some(ruleset) => self.load(&ruleset),
+            None => self.sync().map(drop),
+        }
+    }
+
+    fn load(&self, ruleset: &Ruleset) -> Result<(), Failure> {
+        self.netfilter.replace(ruleset)?;
+        if matches(&self.netfilter.read(&self.table)?, ruleset) {
+            return Ok(());
+        }
+        Err(Failure::new(
+            "firewall.verify_failed",
+            "the table read back differs",
+        ))
     }
 
     /// Makes the kernel's table match the policy and rules, and answers whether it changed anything. A table that already
@@ -206,13 +268,7 @@ impl<N: Netfilter> Firewall<N> {
                 if matches(&live, &ruleset) {
                     return Ok(false);
                 }
-                self.netfilter.replace(&ruleset)?;
-                if !matches(&self.netfilter.read(&self.table)?, &ruleset) {
-                    return Err(Failure::new(
-                        "firewall.verify_failed",
-                        "the table read back differs",
-                    ));
-                }
+                self.load(&ruleset)?;
                 Ok(true)
             }
         }
@@ -221,9 +277,13 @@ impl<N: Netfilter> Firewall<N> {
 
 /// Chain dump order is immaterial. Rule order within each chain affects packet verdicts.
 /// The decoder represents a counter by its presence, independent of packet and byte totals.
+/// An element that expires is an emergency opening and no part of the policy. One that would stay is a difference.
 pub fn matches(live: &Live, ruleset: &Ruleset) -> bool {
     live.present
         && live.comment.as_deref() == Some(ruleset.comment.as_str())
+        && live.sets.len() == ruleset.sets.len()
+        && ruleset.sets.iter().all(|set| live.sets.contains(set))
+        && live.elements.iter().all(|e| e.expires_ms.is_some())
         && live.chains.len() == ruleset.chains.len()
         && live.rules.len() == ruleset.rules.len()
         && ruleset.chains.iter().all(|chain| {

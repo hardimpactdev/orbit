@@ -1,4 +1,4 @@
-//! `2026_12_28_980000_node_ids` on a database with the tables of every extension: each record that named a node holds its
+//! `2026_12_28_990000_node_ids` on a database with the tables of every extension: each record that named a node holds its
 //! identity, what cannot mean one node stops the upgrade, and the way back returns every row.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,7 @@ const AT: &str = "2026-12-18 00:00:00+00:00";
 const BEFORE: &str = "2026-12-17 00:00:00+00:00";
 
 /// Every column without a foreign key that names a node, other than the activity log.
-const PLAIN: [(&str, &str); 21] = [
+const PLAIN: [(&str, &str); 22] = [
     ("analytics_runtime", "node"),
     ("analytics_stack", "node"),
     ("capacity_reservations", "node"),
@@ -23,6 +23,7 @@ const PLAIN: [(&str, &str); 21] = [
     ("ci_scaleset_macos_sets", "node"),
     ("ci_scaleset_proofs", "node"),
     ("conn_environments", "node"),
+    ("conn_observations_taken", "node"),
     ("conn_port_reservations", "node"),
     ("github_oauth_states", "caller_node"),
     ("instance_replicas", "source"),
@@ -301,7 +302,7 @@ fn every_record_moves_to_the_identity_of_its_node_and_back() {
     let path = dir.path().join("hub.db");
     former(&path);
     let (before, keyed) = (contents(&open(&path)), keys(&open(&path), "name"));
-    assert_eq!(keyed.len(), 40, "the keys that lead to a node");
+    assert_eq!(keyed.len(), 41, "the keys that lead to a node");
 
     start(&path).unwrap();
     let db = open(&path);

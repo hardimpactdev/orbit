@@ -288,8 +288,12 @@ pub fn apply(
 /// # Errors
 ///
 /// `dns.input_invalid`, `vpn.dns_zone_invalid` and `dns.role_missing` change nothing; `dns.service_missing` keeps the
-/// zone saved for the service; `dns.verify_failed` follows a restore of the previous zone.
-pub fn converge(ctx: &crate::executor::Context, params: &Value) -> Result<Value, String> {
+/// zone saved for the service; `dns.verify_failed` follows a restore of the previous zone. `firewall.unconfirmed` and
+/// `firewall.busy` leave the zone published and the firewall as it was.
+pub fn converge(
+    ctx: &crate::executor::Context,
+    params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
     let published =
         Published::deserialize(params).map_err(|e| format!("dns.input_invalid: {e}"))?;
     published.zone.validate()?;
@@ -303,7 +307,7 @@ pub fn converge(ctx: &crate::executor::Context, params: &Value) -> Result<Value,
         &ZoneFile::new(&s.state),
         published,
     )?;
-    crate::executor::firewall::sync(&ctx.roles, &crate::executor::firewall::Sent::Nothing)?;
+    crate::executor::firewall::publish_dns(&ctx.roles)?;
     Ok(out)
 }
 

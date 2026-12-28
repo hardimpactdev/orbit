@@ -38,8 +38,6 @@ const HANDSHAKES: usize = 512;
 /// The times and limits of a bus server.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// How long a node may be gone before it counts as offline.
-    pub node_grace: Duration,
     /// How long after the Hub left the bus still lets new people's apps in.
     pub conn_offline_grace: Duration,
     /// The longest a call may take, whatever its caller asks for.
@@ -61,7 +59,6 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            node_grace: Duration::from_secs(10),
             conn_offline_grace: Duration::from_secs(60),
             longest_call: LONGEST_CALL,
             log_stall: Duration::from_secs(30),

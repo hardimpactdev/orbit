@@ -300,7 +300,7 @@ async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task
         state.nats = nats.clone();
         state.bus = Arc::new(Bus::new(nats.clone(), &state.subject_prefix));
     });
-    tokio::time::timeout(Duration::from_secs(10), app.scope(async || {
+    tokio::time::timeout(Duration::from_secs(20), app.scope(async || {
         let (s, project) = ready(&app).await;
         s.bus.setup().await.unwrap();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], chrono::Utc::now()).await.unwrap();
@@ -378,6 +378,45 @@ async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task
                 }
             }
         }
+        // Everything so far is acknowledged. What is not comes back only after minutes.
+        let relayed = stream.get_stream(orbit_proto::stream::conn_observations(&s.subject_prefix)).await.unwrap();
+        let settled = async || loop {
+            let hub = relayed.consumer_info(orbit_proto::stream::HUB_CONN).await.unwrap();
+            if hub.num_pending == 0 && hub.num_ack_pending == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        settled().await;
+        observer.abort();
+
+        // The question was answered and cleared. The Hub restarts, and the agent, which started anew too, tells it once more: over
+        // NATS and over the message bus. Nobody asks for attention again.
+        let mut restarted = (*app.resolve::<crate::AppState>().await).clone();
+        restarted.chats = Arc::default();
+        restarted.asks = Default::default();
+        crate::conn_relay::answer_chats(&restarted);
+        db::set_nats_key(NODE, "synthetic key").await.unwrap();
+        let relay = restarted.clone();
+        let observer = laravel::task::spawn(async move {
+            crate::conn_relay::observations(&relay).await.unwrap();
+        });
+        let again = Observation {
+            instance_id: first.try_into().unwrap(), event_id: "busy-input".into(),
+            thread_id: THREAD.into(), project_id: "p".into(), delegated: false,
+            occurred_at: chrono::Utc::now(), initial: true,
+            event: Event::Input { request_id: "question".into(), run_id: Some(RUN.into()) },
+        };
+        let payload = serde_json::to_vec(&again).unwrap();
+        for _ in 0..2 {
+            stream.publish(conn::observation_subject(&s.subject_prefix, NODE), payload.clone().into())
+                .await.unwrap().await.unwrap();
+            let answer = restarted.asks.test_ask(orbit_proto::ask::CHAT, NODE, payload.clone()).await;
+            assert_eq!(answer.unwrap(), "null");
+        }
+        settled().await;
+        let (_, task) = call(&s, Method::GET, &format!("{T}/{busy}"), None).await;
+        assert_eq!(task["data"]["needs_attention"], false, "{task}");
         observer.abort();
         publisher.abort();
     })).await.expect("unlocked tasks and read endpoints must make progress under contention");

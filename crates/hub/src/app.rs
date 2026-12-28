@@ -335,6 +335,11 @@ pub fn serve(
                     .map_err(|error| {
                         laravel::Error::msg(format!("Instance inventory: {error:#}"))
                     })?;
+                orbit_hub_core::node_requests::register_firewall_confirmation(&state, &mut ready)
+                    .await
+                    .map_err(|error| {
+                        laravel::Error::msg(format!("firewall confirmation: {error:#}"))
+                    })?;
                 let requests = crate::conn_relay::start(&state).await.map_err(|error| {
                     laravel::Error::msg(format!("Conn relay inventory: {error:#}"))
                 })?;
@@ -342,6 +347,7 @@ pub fn serve(
                 let policy = orbit_hub_core::egress::start(&state)
                     .await
                     .map_err(|error| laravel::Error::msg(format!("egress policy: {error:#}")))?;
+                let egress = policy.bus_requests();
                 ready.listen("egress policy", policy.serve((*state).clone()));
                 let managed_requests = crate::managed::start(&state).await.map_err(|error| {
                     laravel::Error::msg(format!("managed inventory: {error:#}"))
@@ -416,7 +422,7 @@ pub fn serve(
                     })?;
                 recovered.listen(
                     "Conn observation consumer",
-                    crate::conn_relay::serve_observations(observations),
+                    crate::conn_relay::serve_observations((*state).clone(), observations),
                 );
                 ready
                     .start()
@@ -533,6 +539,8 @@ pub fn serve(
                         tracing::error!(%err, "progress listener ended");
                     }
                 });
+                // Before the Hub is on the bus, and after the recovery that some of the answers wait for.
+                answer_over_bus(&state, egress);
                 // Beside NATS, which serves the fleet with or without it: it never holds up or ends a start of the Hub.
                 laravel::task::spawn(orbit_hub_core::bus_link::follow((*state).clone()));
                 // Record events only inform clients; a lost publisher loses no state.
@@ -700,6 +708,25 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         crate::hub_release::ios_delivery::wake_reconcile(force_tool_id);
     }));
     state
+}
+
+/// Answers over the message bus from now on what the Hub answers its nodes over NATS. The AI Router answers its part itself
+/// ([`orbit_proto::ask::NODE_ENDPOINTS`]).
+pub(crate) fn answer_over_bus(state: &AppState, egress: orbit_hub_core::egress::BusRequests) {
+    presence::answer_nodes(state);
+    operations::progress::answer_nodes(state);
+    crate::conn_relay::answer_inventory(state);
+    crate::conn_relay::answer_chats(state);
+    egress.answer_nodes(&state.asks);
+    crate::managed::answer_nodes(state);
+    orbit_hub_core::node_requests::answer_instance_inventory(state);
+    orbit_hub_core::node_requests::answer_firewall_confirmation(state);
+    crate::objects::answer_nodes(state, |api, node, request| {
+        Box::pin(crate::github::credentials::answer(api, node, request))
+    });
+    crate::power_notices::answer_nodes(state);
+    crate::schedule_runs::answer_nodes(state);
+    crate::websocket_apps::answer_nodes(state);
 }
 
 async fn route_deployment_webhook(signal: GitHubWebhookSignal) -> api::ApiResult<bool> {

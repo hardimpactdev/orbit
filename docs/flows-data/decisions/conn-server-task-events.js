@@ -51,6 +51,7 @@
       "  %%> What it does:",
       "  %%> - delivers the observations of one node about one Instance in order; another node's observations never hold them up, and are ignored unless the Instance is on that node",
       "  %%> - a repeated observation changes nothing: a request, a run's end and a settle each advance the task once",
+      "  %%> - an event that every extension took is noted in the records and not given to them again, whether JetStream or the agent repeats it, over NATS or the message bus, also after either of them or the Hub restarted, for as long as the Instance exists; one that an extension refused comes back",
       "  Agent->>Conn: Hold conn_thread_wait<br/>untilDelegatedWorkSettled · one per thread",
       "  %%> What it does:",
       "  %%> - after `turn_finished` or `turn_failed`, one held MCP call per thread on the read-only session; asked again at Conn's one-hour limit, opened again when the event stream reconnects; delegated threads get none",

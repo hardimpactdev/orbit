@@ -868,6 +868,9 @@ async fn apply(
             &state.github_api,
         )
         .await?;
+        if operator {
+            params[orbit_proto::firewall::confirm::RETRY_PARAM] = json!(true);
+        }
         if work.host_conn_server {
             if !work.roles.iter().any(|role| role == "app-dev") {
                 attach_conn_server(&mut params, &target.node, &state.github_api).await?;

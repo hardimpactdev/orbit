@@ -80,12 +80,6 @@ pub struct Observation {
 
 /// Reads the sets that rules fill, which the policy table has none of.
 pub trait Observer: Netfilter {
-    /// The dynamic sets of one table.
-    ///
-    /// # Errors
-    ///
-    /// `firewall.read_failed`.
-    fn sets(&self, table: &str) -> Result<Vec<Set>, Failure>;
     /// The live elements of one set.
     ///
     /// # Errors
@@ -179,30 +173,22 @@ pub fn ruleset(table: &str, interface: &str, since: u64) -> Result<Ruleset, Fail
                 key_len: KEY_LEN,
                 size: CAPACITY.into(),
                 timeout_ms: TIMEOUT_MS,
+                dynamic: true,
             })
             .collect(),
+        elements: Vec::new(),
         chains: vec![chain("input", Hook::INPUT), chain("forward", Hook::FORWARD)],
         rules,
     })
 }
 
 /// The install time of a live table that is this layout for this interface.
-fn current<N: Observer>(
-    netfilter: &N,
-    live: &Live,
-    table: &str,
-    interface: &str,
-) -> Result<Option<u64>, Failure> {
+fn current(live: &Live, table: &str, interface: &str) -> Result<Option<u64>, Failure> {
     let Some(since) = live.comment.as_deref().and_then(installed) else {
         return Ok(None);
     };
     let wanted = ruleset(table, interface, since)?;
-    if !store::matches(live, &wanted) {
-        return Ok(None);
-    }
-    let sets = netfilter.sets(table)?;
-    let same = sets.len() == wanted.sets.len() && wanted.sets.iter().all(|set| sets.contains(set));
-    Ok(same.then_some(since))
+    Ok(store::matches(live, &wanted).then_some(since))
 }
 
 /// Installs the table unless this layout already stands for `interface`, and answers whether it did. An installed
@@ -219,11 +205,11 @@ pub fn ensure<N: Observer>(
     now: u64,
 ) -> Result<bool, Failure> {
     let wanted = ruleset(table, interface, now)?;
-    if current(netfilter, &netfilter.read(table)?, table, interface)?.is_some() {
+    if current(&netfilter.read(table)?, table, interface)?.is_some() {
         return Ok(false);
     }
     netfilter.replace(&wanted)?;
-    if current(netfilter, &netfilter.read(table)?, table, interface)? != Some(now) {
+    if current(&netfilter.read(table)?, table, interface)? != Some(now) {
         return Err(Failure::new(
             "firewall.verify_failed",
             "the observation table read back differs",
@@ -247,7 +233,7 @@ pub fn read<N: Observer>(
     if !before.present {
         return Err("firewall.observation_missing".into());
     }
-    let since = current(netfilter, &before, table, interface)?
+    let since = current(&before, table, interface)?
         .ok_or_else(|| Failure::from("firewall.observation_outdated"))?;
     let mut observation = Observation {
         since,
@@ -275,8 +261,12 @@ pub fn read<N: Observer>(
 }
 
 fn flow(path: FlowPath, element: &Element) -> Result<Flow, Failure> {
-    let bad = || Failure::new("firewall.read_failed", "unreadable flow key");
+    let bad = || Failure::new("firewall.read_failed", "unreadable flow");
     let key: [u8; 16] = element.key.as_slice().try_into().map_err(|_| bad())?;
+    // An element without a counter is no flow with zero packets, and every flow expires.
+    let (Some(packets), Some(expires_ms)) = (element.packets, element.expires_ms) else {
+        return Err(bad());
+    };
     let address = |at: usize| Ipv4Addr::new(key[at], key[at + 1], key[at + 2], key[at + 3]);
     Ok(Flow {
         source: address(0),
@@ -288,8 +278,8 @@ fn flow(path: FlowPath, element: &Element) -> Result<Flow, Failure> {
         },
         port: u16::from_be_bytes([key[12], key[13]]),
         path,
-        new_state_packets: element.packets,
-        idle_ms: TIMEOUT_MS.saturating_sub(element.expires_ms),
+        new_state_packets: packets,
+        idle_ms: TIMEOUT_MS.saturating_sub(expires_ms),
     })
 }
 

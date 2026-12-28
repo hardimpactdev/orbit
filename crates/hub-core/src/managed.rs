@@ -1,6 +1,6 @@
-//! Serves each node its Hub-managed (adopted) Tools and Processes over Core NATS Request/Reply.
+//! Serves each node its Hub-managed (adopted) Tools and Processes over Core NATS Request/Reply and the message bus.
 
-use orbit_proto::managed;
+use orbit_proto::{ask, managed};
 
 use crate::node_requests::NodeRequests;
 use crate::{AppState, db};
@@ -27,6 +27,13 @@ pub async fn serve(mut requests: NodeRequests) {
             request.reply.json(&inventory).await
         })
         .await;
+}
+
+/// Answers managed-inventory requests over the message bus from now on.
+pub fn answer_nodes(state: &AppState) {
+    state.asks.on(ask::MANAGED, async |node: String, _| {
+        Ok::<_, crate::asks::Failure>(inventory(&node).await?)
+    });
 }
 
 /// Builds the node's adopted/managed Tools and Processes from the Hub database.

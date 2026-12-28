@@ -425,6 +425,7 @@ fn enforce_mode_uses_default_drop_and_docker_dnat_guardrails() {
         [
             "floor:established",
             "floor:invalid",
+            "floor:emergency-wireguard",
             "orbit:rule-7",
             "floor:bridge-docker",
             "floor:bridge-docker",
@@ -655,6 +656,15 @@ impl Packet<'_> {
                     Expr::Ct {
                         key: CtKey::DST_IP, ..
                     } => reg = network[16..20].to_vec(),
+                    // No test packet comes from Docker's translation of another port or protocol.
+                    Expr::Ct {
+                        key: CtKey::PROTOCOL,
+                        ..
+                    } => reg = vec![self.protocol.number()],
+                    Expr::Ct {
+                        key: CtKey::PROTO_DST,
+                        ..
+                    } => reg = transport[2..].to_vec(),
                     Expr::Ct { key, .. } => {
                         reg = match *key {
                             CtKey::STATE => self.state,
@@ -690,6 +700,14 @@ impl Packet<'_> {
                             CmpOp::LTE => value <= data.as_slice(),
                             _ => panic!("unexpected {expr:?}"),
                         } {
+                            break;
+                        }
+                    }
+                    Expr::Lookup { set, .. } => {
+                        let admits = |(name, element): &(String, crate::nft::Element)| {
+                            name == set && reg[..element.key.len()] == element.key
+                        };
+                        if !rs.elements.iter().any(admits) {
                             break;
                         }
                     }
@@ -1040,4 +1058,115 @@ fn cluster_lan_allows_render_in_enforce_and_coexist_modes_only_for_private_ipv4(
     let mut with_lan = HostPolicy::coexist();
     with_lan.cluster_lan_allows = vec![wg_rule];
     assert_ne!(hash_with_policy(&[], &[], &with_lan), hash(&[], &[]));
+}
+
+/// A new connection to a public port, or from a `WireGuard` peer.
+fn arrives(ingress: &'static str, protocol: Protocol, dport: u16) -> Packet<'static> {
+    Packet {
+        ingress,
+        egress: "docker0",
+        destination: "192.0.2.1".parse().unwrap(),
+        protocol,
+        dport,
+        state: 8,
+        status: 1 << 5,
+        direction: 0,
+        mark: 0,
+    }
+}
+
+/// A node with an operator deny on SSH, on a service peers reach over `WireGuard`, and on a published port.
+fn denied(emergency: Option<emergency::Opening>) -> Ruleset {
+    let mut policy = HostPolicy::enforce();
+    policy.wireguard_interface = Some("wg0".into());
+    let deny = |id, port: &str| crate::rules::FirewallRule {
+        id,
+        action: crate::rules::Verdict::Deny,
+        port: port.into(),
+        protocol: crate::rules::Transport::Any,
+        source: "any".into(),
+    };
+    crate::store::Firewall {
+        netfilter: (),
+        table: "test".into(),
+        rules: vec![deny(1, "22"), deny(2, "8080"), deny(3, "2222")],
+        policy,
+        emergency,
+    }
+    .plan()
+    .unwrap()
+    .0
+    .unwrap()
+}
+
+#[test]
+fn emergency_open_admits_ssh_and_wireguard_before_a_deny() {
+    let closed = denied(None);
+    assert_eq!(closed.elements, []);
+    let open = denied(Some(emergency::Opening {
+        ssh_ports: vec![22, 2222],
+        interface: Some("wg0".into()),
+        left: std::time::Duration::from_secs(90),
+    }));
+    // The table itself is the same one, open or closed: only the elements differ, and all of them expire.
+    assert_eq!(
+        Ruleset {
+            elements: Vec::new(),
+            ..open.clone()
+        },
+        closed
+    );
+    assert_eq!(open.elements.len(), 3);
+    assert!(
+        open.elements
+            .iter()
+            .all(|(_, element)| element.expires_ms == Some(90_000))
+    );
+    let (tcp, udp) = (Protocol::Tcp, Protocol::Udp);
+    for (packet, chain) in [
+        // The port sshd moved to, which the confirmed policy may not know yet.
+        (arrives("eth0", tcp, 2222), "input"),
+        // From anywhere: a container and an Instance bridge are no exception.
+        (arrives("docker0", tcp, 22), "input"),
+        (arrives("wg0", tcp, 8080), "input"),
+        (arrives("wg0", udp, 8080), "input"),
+        // A container's published port.
+        (arrives("wg0", tcp, 8080), "forward"),
+    ] {
+        let name = (packet.ingress, packet.protocol, packet.dport, chain);
+        assert_eq!(packet.verdict(&closed, chain), V::Drop, "{name:?}");
+        assert_eq!(packet.verdict(&open, chain), V::Accept, "{name:?}");
+    }
+    // It opens no other public port.
+    for (packet, chain) in [
+        (arrives("eth0", tcp, 8080), "input"),
+        (arrives("eth0", tcp, 5432), "input"),
+        (arrives("eth0", udp, 22), "input"),
+        (arrives("eth0", tcp, 22), "forward"),
+        (arrives("eth0", tcp, 5432), "forward"),
+        (arrives("wg1", tcp, 8080), "input"),
+    ] {
+        let name = (packet.ingress, packet.protocol, packet.dport, chain);
+        assert_eq!(packet.verdict(&open, chain), V::Drop, "{name:?}");
+    }
+    let text = crate::format::ruleset(&open);
+    for line in [
+        "tcp dport @emergency_ssh counter accept comment \"floor:emergency-ssh\"",
+        "iifname @emergency_wireguard counter accept comment \"floor:emergency-wireguard\"",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+}
+
+#[test]
+fn a_shared_host_holds_no_emergency_rules_and_an_ended_opening_adds_nothing() {
+    let shared = render_with_policy("test", &[], &[], &HostPolicy::coexist()).unwrap();
+    assert_eq!(shared.sets, []);
+    assert!(!shared.rules.iter().any(|r| r.comment.contains("emergency")));
+    let ended = denied(Some(emergency::Opening {
+        ssh_ports: vec![22],
+        interface: None,
+        left: std::time::Duration::ZERO,
+    }));
+    assert_eq!(ended, denied(None));
 }

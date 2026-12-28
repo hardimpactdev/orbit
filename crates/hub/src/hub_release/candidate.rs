@@ -1,6 +1,6 @@
 //! A Hub that a release has just started on a database the previous Hub still knows, before it is certain to stay.
 //!
-//! `2026_12_28_980000_node_ids` changes how what an earlier release reads is recorded, as
+//! `2026_12_28_990000_node_ids` changes how what an earlier release reads is recorded, as
 //! `2026_12_27_130000_scaleset_macos_agent_slot` did before, and that release's own helper switches back to it when this
 //! Hub does not become healthy. So this Hub leaves the database alone while the helper
 //! decides: it rehearses the upgrade on a copy, reaches the broker and answers `/health`.

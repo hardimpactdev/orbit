@@ -111,42 +111,37 @@ async fn a_dropped_hub_is_gone_while_its_feeds_are_held() {
     drop((presence, orders));
 }
 
-/// A node that comes back within the grace time was never offline.
+/// A node is gone with its last connection, on a bus as it runs in a fleet. Another connection that it has stays the way to it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_is_offline_only_after_the_grace_time() {
+async fn a_node_is_gone_with_its_last_connection() {
     let fleet = Fleet::new();
-    let limits = limits();
-    let bus = fleet.bus(limits);
+    let bus = fleet.bus(orbit_bus::Limits::default());
     let hub = fleet.connect(&Principal::Hub, all(&bus)).await;
     sync(&hub, &fleet.directory(1, &[node("a")])).await;
     let mut presence = hub.watch_presence().await.unwrap();
     assert_eq!(presence.next().await.unwrap(), Event::Current);
-    for _ in 0..2 {
-        let a = fleet.connect(&node("a"), all(&bus)).await;
-        let id = connected(&a).await.connection_id;
-        // The connection that ended is still the newest one until then.
-        loop {
-            let Event::Item(event) = presence.next().await.unwrap() else {
-                panic!("not an event");
-            };
-            assert!(event.connection_id.is_some(), "the node went offline");
-            if event.connection_id == Some(id) {
-                break;
-            }
-        }
-    }
-    let left = std::time::Instant::now();
-    let offline = Presence {
-        node: "a".into(),
-        connection_id: None,
-    };
-    loop {
+    let mut told = async || {
         let next = tokio::time::timeout(SOON, presence.next()).await.unwrap();
-        if next.unwrap() == Event::Item(offline.clone()) {
-            break;
-        }
+        let Event::Item(event) = next.unwrap() else {
+            panic!("not an event");
+        };
+        assert_eq!(event.node, "a");
+        event.connection_id
+    };
+    for _ in 0..2 {
+        let first = fleet.connect(&node("a"), all(&bus)).await;
+        let first_id = connected(&first).await.connection_id;
+        assert_eq!(told().await, Some(first_id));
+        let second = fleet.connect(&node("a"), all(&bus)).await;
+        let second_id = connected(&second).await.connection_id;
+        assert_eq!(told().await, Some(second_id));
+        second.close().await;
+        assert_eq!(told().await, Some(first_id));
+        first.close().await;
+        assert_eq!(told().await, None);
+        let report = hub.inspect().await.unwrap();
+        assert_eq!(report.nodes_online, Vec::<String>::new());
     }
-    assert!(left.elapsed() + Duration::from_millis(50) >= limits.node_grace);
 }
 
 /// A client whose bus restarts comes back on its own and goes on with what it had open.
