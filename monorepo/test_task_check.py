@@ -523,9 +523,11 @@ class TaskCheckTests(unittest.TestCase):
         code, out, seen = self.run_check()
         self.assertEqual((code, seen), (2, None), out)
         self.assertIn("is already in refs/remotes/origin/main", out)
+        self.assertIn("python3 monorepo/check.py plan --task-check --worktree", out)
         code, out, seen = self.run_check(base=self.second)
         self.assertEqual((code, seen), (2, None), out)
         self.assertIn("is already in TASK_CHECK_BASE", out)
+        self.assertIn("python3 monorepo/check.py plan --task-check --worktree", out)
 
     def test_a_pinned_base_must_be_a_full_known_commit_id(self):
         code, out, seen = self.run_check(base=self.first)

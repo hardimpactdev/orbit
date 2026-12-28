@@ -382,11 +382,30 @@ fn environment(vp_home: &str, proxy: Option<&str>, pkg_cache: bool) -> Vec<(&'st
     vars
 }
 
-fn assignments(path: &str, env: &[(&str, String)]) -> String {
+fn systemd_assignments(path: &str, env: &[(&str, String)]) -> String {
     let mut parts = Vec::with_capacity(env.len() + 1);
     parts.push(format!("PATH={path}"));
     for (key, value) in env {
-        parts.push(format!("{key}={value}"));
+        if value.contains([' ', '\t', '"', '\\']) {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            parts.push(format!("\"{key}={escaped}\""));
+        } else {
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    parts.join(" ")
+}
+
+fn shell_assignments(path: &str, env: &[(&str, String)]) -> String {
+    let mut parts = Vec::with_capacity(env.len() + 1);
+    parts.push(format!("PATH={path}"));
+    for (key, value) in env {
+        if value.contains([' ', '\t', '\'', '"', '\\']) {
+            let escaped = value.replace('\'', "'\\''");
+            parts.push(format!("{key}='{escaped}'"));
+        } else {
+            parts.push(format!("{key}={value}"));
+        }
     }
     parts.join(" ")
 }
@@ -433,13 +452,37 @@ fn test_nats_server(dirs: &str) -> String {
 /// `conn/apps/gpui/crates/conn-panel-browser/run-overlay-browser-tests.sh`).
 const OVERLAY_TEST_CHROME_ENV: &str = "CONN_OVERLAY_TEST_CHROME";
 
+/// Disables Cargo's incremental compilation cache in development containers, matching `dev/cargo.sh` and CI.
+const CARGO_INCREMENTAL_ENV: &str = "CARGO_INCREMENTAL";
+
+/// Target-scoped Linux x86-64 GNU `mold` linker flags matching `runtime::MOLD` (Orbit's Linux x86-64
+/// `app-dev` container runtime tools), so raw `cargo`, `dev/cargo.sh`, and `monorepo/task-check.sh`
+/// share identical Cargo build fingerprints without affecting `musl` or cross-target builds.
+const CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV: &str =
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS";
+
+pub(crate) fn runtime_conf_path(prefix: &str) -> String {
+    format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf")
+}
+
+/// Linker flags pairing the x86-64 `runtime::MOLD` binary in `root/bin` with Cargo's native
+/// `x86_64-unknown-linux-gnu` target.
+fn cargo_x86_64_linux_gnu_rustflags(root: &str) -> String {
+    format!(
+        "-C link-arg=-fuse-ld=mold -C link-arg=-B{}",
+        runtime::shared_bin(root)
+    )
+}
+
 /// The runtime environment files written for systemd units and login shells inside a container. `dirs` is the runtime
 /// folder's part of its `PATH` ([`runtime_dirs`]). Only a `development` container's login profile names each runtime
 /// folder once ([`shell_path_prepend`]); a production one keeps its plain prepend, so its image stays as it was. A
-/// `development` container's units and login shells also get [`TEST_NATS_SERVER_ENV`] naming the runtime folder's
-/// pinned `nats-server` ([`test_nats_server`]) and [`OVERLAY_TEST_CHROME_ENV`] naming its pinned
-/// `chrome-headless-shell` ([`runtime::chrome_headless_shell`]), so its live NATS tests and overlay browser tests run
-/// there as they do in CI.
+/// `development` container's units and shells also get [`TEST_NATS_SERVER_ENV`] naming the runtime folder's pinned
+/// `nats-server` ([`test_nats_server`]), [`OVERLAY_TEST_CHROME_ENV`] naming its pinned `chrome-headless-shell`
+/// ([`runtime::chrome_headless_shell`]), and target-scoped Cargo build parity flags ([`CARGO_INCREMENTAL_ENV`] and
+/// [`CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV`]) matching the x86-64 `app-dev` `mold` toolchain so raw `cargo`,
+/// `dev/cargo.sh`, and `monorepo/task-check.sh` share one build fingerprint without affecting `musl` or production
+/// builds.
 fn runtime_env_files(
     prefix: &str,
     dirs: &str,
@@ -451,13 +494,19 @@ fn runtime_env_files(
     let mut systemd_env = environment(vp_home, proxy, pkg_cache);
     let mut shell_env = environment(vp_home, proxy, false);
     if development {
-        let chrome = runtime::chrome_headless_shell(&runtime::root_for(prefix));
-        for test_env in [
+        let root = runtime::root_for(prefix);
+        let chrome = runtime::chrome_headless_shell(&root);
+        for dev_env in [
             (TEST_NATS_SERVER_ENV, test_nats_server(dirs)),
             (OVERLAY_TEST_CHROME_ENV, chrome),
+            (CARGO_INCREMENTAL_ENV, "0".to_owned()),
+            (
+                CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV,
+                cargo_x86_64_linux_gnu_rustflags(&root),
+            ),
         ] {
-            systemd_env.push(test_env.clone());
-            shell_env.push(test_env);
+            systemd_env.push(dev_env.clone());
+            shell_env.push(dev_env);
         }
     }
     let path = format!("{dirs}:{SYSTEM_PATH}");
@@ -466,22 +515,22 @@ fn runtime_env_files(
         format!(
             "# Managed by Orbit.\n{}export {}\n{}",
             shell_path_prepend(dirs),
-            assignments("$PATH", &shell_env),
+            shell_assignments("$PATH", &shell_env),
             pkg_cache_shell_guard(pkg_cache)
         )
     } else {
         format!(
             "# Managed by Orbit.\nexport {}\n{}",
-            assignments(&format!("{dirs}:$PATH"), &shell_env),
+            shell_assignments(&format!("{dirs}:$PATH"), &shell_env),
             pkg_cache_shell_guard(pkg_cache)
         )
     };
     [
         (
-            format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf"),
+            runtime_conf_path(prefix),
             format!(
                 "# Managed by Orbit.\n[Manager]\nDefaultEnvironment={}\n",
-                assignments(path, &systemd_env)
+                systemd_assignments(path, &systemd_env)
             ),
         ),
         (format!("/etc/profile.d/90-{prefix}-runtime.sh"), profile),
@@ -796,6 +845,17 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
         development,
     ) {
         steps.push(file(path, 0o644, content));
+    }
+    if development {
+        // Interactive non-login bash shells (e.g. PTYs or `bash -ic`) read `/etc/bash.bashrc`, not `/etc/profile.d/`.
+        // `90-<prefix>-runtime.sh` deduplicates PATH via `shell_path_prepend`, so sourcing it here stays idempotent
+        // when `/etc/profile` also sources `/etc/bash.bashrc` and `/etc/profile.d/*.sh`.
+        steps.push(GuestStep::Line {
+            path: "/etc/bash.bashrc".into(),
+            line: format!(
+                "if [ -r /etc/profile.d/90-{prefix}-runtime.sh ]; then . /etc/profile.d/90-{prefix}-runtime.sh; fi"
+            ),
+        });
     }
     steps.extend([
         GuestStep::MaskWaitOnline,
@@ -4185,6 +4245,71 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&held["/etc/profile.d/90-orbit-runtime.sh"])
                 .contains("ORBIT_TEST_NATS_SERVER=/opt/orbit-runtime/current/bin/nats-server")
+        );
+    }
+
+    #[test]
+    fn development_runtime_env_exports_cargo_parity_and_sources_from_bashrc() {
+        let s = settings("orbit");
+        let dev = recipe(&s, Flavor::Development);
+        let prod = recipe(&s, Flavor::Production);
+        let expected_line = "if [ -r /etc/profile.d/90-orbit-runtime.sh ]; then . /etc/profile.d/90-orbit-runtime.sh; fi";
+        assert!(dev.contains(&GuestStep::Line {
+            path: "/etc/bash.bashrc".into(),
+            line: expected_line.into(),
+        }));
+        assert!(!prod.iter().any(|step| matches!(
+            step,
+            GuestStep::Line { path, .. } if path == "/etc/bash.bashrc"
+        )));
+
+        let [(_, systemd), (_, profile)] = runtime_env_files(
+            "orbit",
+            "/opt/orbit-runtime/php/8.5/bin:/opt/orbit-runtime/bin",
+            "/var/lib/orbit/vite-plus-home",
+            None,
+            false,
+            true,
+        );
+        let expected_rustflags = "-C link-arg=-fuse-ld=mold -C link-arg=-B/opt/orbit-runtime/bin";
+        assert!(
+            systemd.contains(&format!(
+                "CARGO_INCREMENTAL=0 \"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS={expected_rustflags}\""
+            )),
+            "{systemd}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "CARGO_INCREMENTAL=0 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='{expected_rustflags}'"
+            )),
+            "{profile}"
+        );
+        assert!(!systemd.contains("LIBSQLITE3_FLAGS") && !profile.contains("LIBSQLITE3_FLAGS"));
+
+        // Sourcing the profile once (non-login interactive bash) or twice (login interactive bash via
+        // /etc/bash.bashrc + /etc/profile.d) produces the same deduplicated PATH and exact env values.
+        let out = std::process::Command::new("sh")
+            .args([
+                "-eu",
+                "-c",
+                &format!(
+                    "{profile}\n{profile}\nprintf '%s|%s|%s|%s' \"$PATH\" \"$ORBIT_TEST_NATS_SERVER\" \"$CARGO_INCREMENTAL\" \"$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS\""
+                ),
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!(
+                "/opt/orbit-runtime/php/8.5/bin:/opt/orbit-runtime/bin:/usr/bin:/bin|/opt/orbit-runtime/bin/nats-server|0|{expected_rustflags}"
+            )
         );
     }
 

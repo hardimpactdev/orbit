@@ -82,14 +82,57 @@ impl From<Unready> for &'static str {
 }
 
 // Conn captures login-shell PATH at startup and again on source-control
-// discovery. Prefix it after profile evaluation too. All other invocations
-// pass through to the account's original shell unchanged.
+// discovery, and agent tools or PTYs also invoke SHELL with -lc, -c, -ic or no
+// arguments. Keep the managed runtime bin on PATH for every invocation without
+// duplicating it, and after profile evaluation in login command shells preserve
+// per-container runtime tools under `$root/*` ahead of `$bin` while moving
+// `$bin` to the front whenever it is missing, duplicated, or shadowed.
 pub(crate) const LOGIN: &str = r#"#!/bin/sh
 SHELL=${ORBIT_CONN_SHELL:-/bin/bash}
 export SHELL
 unset ORBIT_CONN_SHELL
-if [ "$#" = 2 ] && [ "$1" = -ilc ]; then
-    exec "$SHELL" -ilc "export PATH=${0%/*}/bin:\$PATH; $2"
+root=${0%/*}
+bin=$root/bin
+case ":${PATH:-}:" in
+    *":$bin:"*) ;;
+    *) PATH="$bin${PATH:+:$PATH}"; export PATH ;;
+esac
+if [ "$#" -ge 2 ] && { [ "$1" = -ilc ] || [ "$1" = -lc ]; }; then
+    flag=$1
+    cmd=$2
+    shift 2
+    exec "$SHELL" "$flag" "_orbit_r='$root'; _orbit_b='$bin'; _orbit_p=\${PATH:-}; _orbit_ok=0; _orbit_s=0; _orbit_seen=0
+if [ -n \"\$_orbit_p\" ]; then
+    while :; do
+        case \"\$_orbit_p\" in
+            *:*) _orbit_e=\${_orbit_p%%:*}; _orbit_p=\${_orbit_p#*:}; _orbit_more=1 ;;
+            *) _orbit_e=\$_orbit_p; _orbit_more=0 ;;
+        esac
+        if [ \"\$_orbit_e\" = \"\$_orbit_b\" ]; then
+            if [ \"\$_orbit_seen\" = 0 ] && [ \"\$_orbit_s\" = 0 ]; then _orbit_ok=1; else _orbit_ok=0; fi
+            _orbit_seen=1
+        elif [ \"\$_orbit_seen\" = 0 ]; then
+            case \"\$_orbit_e\" in \"\$_orbit_r\"/*) ;; *) _orbit_s=1 ;; esac
+        fi
+        if [ \"\$_orbit_more\" = 0 ]; then break; fi
+    done
+fi
+if [ \"\$_orbit_ok\" = 0 ]; then
+    _orbit_p=\${PATH:-}; _orbit_n=\$_orbit_b
+    if [ -n \"\$_orbit_p\" ]; then
+        while :; do
+            case \"\$_orbit_p\" in
+                *:*) _orbit_e=\${_orbit_p%%:*}; _orbit_p=\${_orbit_p#*:}; _orbit_more=1 ;;
+                *) _orbit_e=\$_orbit_p; _orbit_more=0 ;;
+            esac
+            if [ \"\$_orbit_e\" != \"\$_orbit_b\" ]; then _orbit_n=\"\$_orbit_n:\$_orbit_e\"; fi
+            if [ \"\$_orbit_more\" = 0 ]; then break; fi
+        done
+    fi
+    PATH=\$_orbit_n; export PATH
+fi
+unset _orbit_r _orbit_b _orbit_p _orbit_ok _orbit_s _orbit_seen _orbit_e _orbit_n _orbit_more
+$cmd" "$@"
 fi
 exec "$SHELL" "$@"
 "#;

@@ -219,15 +219,35 @@ def selection(paths: list[str], *, graphs=None, workspace=None):
     return orbit, sel
 
 
+def linux_gnu_rustflags_var() -> str | None:
+    machine = platform.machine().lower()
+    if machine == "x86_64":
+        return "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+    if machine in ("aarch64", "arm64"):
+        return "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+    return None
+
+
 def conn_cargo_env() -> dict[str, str]:
     env = {"CARGO_INCREMENTAL": "0"}
     if IS_LINUX:
         mold, ld = shutil.which("mold"), shutil.which("ld.mold")
         if mold and ld:
-            flags = [os.environ.get("RUSTFLAGS", ""), "-C link-arg=-fuse-ld=mold"]
+            suffix = "-C link-arg=-fuse-ld=mold"
             if Path(mold).parent == Path(ld).parent:
-                flags.append(f"-C link-arg=-B{Path(mold).parent}")
-            env["RUSTFLAGS"] = " ".join(filter(None, flags))
+                suffix += f" -C link-arg=-B{Path(mold).parent}"
+            inherited = os.environ.get("RUSTFLAGS", "")
+            if inherited:
+                if "-fuse-ld=" not in inherited:
+                    env["RUSTFLAGS"] = f"{inherited} {suffix}"
+            else:
+                target_var = linux_gnu_rustflags_var()
+                if target_var:
+                    existing = os.environ.get(target_var, "")
+                    if "-fuse-ld=" not in existing:
+                        env[target_var] = f"{existing} {suffix}".strip()
+                else:
+                    env["RUSTFLAGS"] = suffix
     return env
 
 
@@ -862,10 +882,11 @@ def full_trusted(path: str) -> bool:
 
 
 def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], packages: list[str]) -> list[str]:
-    """Mirror ci_plan.plan's test inputs before normal and dev reverse dependencies are added."""
-    if paths & (ci_plan.CONFIG | ci_plan.TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}) or any(
-        p.startswith("tools/ci-plan/") and not Path(p).name.startswith("test_") for p in paths
-    ):
+    """Mirror ci_plan.plan's test inputs before normal and dev reverse dependencies are added.
+
+    Root manifest/lockfile (`Cargo.toml`, `Cargo.lock`) and `tools/ci-plan/` edits do not force
+    workspace-wide local clippy in --task-check; Hosted CI's rust-clippy covers every crate."""
+    if paths & (ci_plan.CONFIG | ci_plan.TEST_CONFIG):
         return packages
 
     sources, _, _ = workspace.includes(paths)
@@ -888,7 +909,13 @@ def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], package
 def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_plan.Workspace) -> None:
     """Narrow local Orbit clippy to directly changed crates; reverse dependents run in Hosted CI."""
     packages = info["orbit_packages"]
-    direct = direct_orbit_packages(workspace, paths, packages) or packages
+    direct = direct_orbit_packages(workspace, paths, packages)
+    if not direct:
+        info["orbit_clippy_packages"] = []
+        for step in steps:
+            if step.group == "orbit" and not step.deferred and step.label == "clippy":
+                step.deferred = DEFERRED_REASON
+        return
     omitted = sorted(set(packages) - set(direct))
     if not omitted:
         return
@@ -974,6 +1001,152 @@ GENERATED_API = {f"{surfaces.HUB_API}/{name}" for name in
                  ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")}
 
 
+OTHER_WORKSPACES = ("conn/", "contracts/", "apps/")
+
+
+def workspace_members_and_excludes(cwd: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return ([(member_rel_to_root, package_name), ...], [excluded_rel_to_root, ...]) for `cwd`."""
+    ws_root = ROOT if cwd == "." else ROOT / cwd
+    manifest_path = ws_root / "Cargo.toml"
+    if not manifest_path.is_file():
+        return [], []
+    manifest = ci_plan.read_toml(manifest_path)
+    ws = manifest.get("workspace", {})
+
+    excluded_paths: list[Path] = []
+    excluded_rels: list[str] = []
+    for pat in ws.get("exclude", ()):
+        for match in sorted(ws_root.glob(pat)):
+            if match.is_dir():
+                resolved = match.resolve()
+                excluded_paths.append(resolved)
+                excluded_rels.append(match.relative_to(ROOT).as_posix())
+
+    member_paths: list[Path] = []
+    if "package" in manifest:
+        member_paths.append(ws_root)
+    for pat in ws.get("members", ()):
+        for match in sorted(ws_root.glob(pat)):
+            if match.is_dir() and (match / "Cargo.toml").is_file():
+                resolved = match.resolve()
+                if resolved not in excluded_paths and not any(ex in resolved.parents for ex in excluded_paths):
+                    member_paths.append(match)
+
+    seen: set[str] = set()
+    members: list[tuple[str, str]] = []
+    for member_dir in member_paths:
+        rel = "." if member_dir == ROOT else member_dir.relative_to(ROOT).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        pkg_manifest = manifest if member_dir == ws_root else ci_plan.read_toml(member_dir / "Cargo.toml")
+        pkg_name = pkg_manifest.get("package", {}).get("name")
+        if isinstance(pkg_name, str) and pkg_name:
+            members.append((rel, pkg_name))
+    members.sort(key=lambda item: len(item[0]), reverse=True)
+    return members, excluded_rels
+
+
+def rustfmt_config_changed(cwd: str, paths: list[str], excluded: list[str]) -> bool:
+    """Whether any changed path is a rustfmt.toml/.rustfmt.toml at, above, or inside `cwd`'s workspace scope."""
+    cur = Path(cwd)
+    ancestors = {"." if cur == Path(".") else cur.as_posix()}
+    for parent in cur.parents:
+        ancestors.add("." if parent == Path(".") else parent.as_posix())
+    for p in paths:
+        folder, _, name = p.rpartition("/")
+        if name not in ("rustfmt.toml", ".rustfmt.toml"):
+            continue
+        folder = folder or "."
+        if folder in ancestors:
+            return True
+        if any(p == ex or p.startswith(ex + "/") for ex in excluded):
+            continue
+        if cwd == ".":
+            if not p.startswith(OTHER_WORKSPACES):
+                return True
+        elif p.startswith(cwd + "/"):
+            return True
+    return False
+
+
+def workspace_fmt_packages(cwd: str, paths: list[str]) -> list[str] | None:
+    """Sorted unique Cargo package names in workspace `cwd` with changed `.rs` files.
+    Returns None when full workspace `cargo fmt` must run (rustfmt config changed, workspace
+    root Cargo.toml changed, or an unmapped `.rs` file inside `cwd`'s scope changed)."""
+    members, excluded = workspace_members_and_excludes(cwd)
+    if not members:
+        return None
+    if rustfmt_config_changed(cwd, paths, excluded):
+        return None
+    ws_manifest = "Cargo.toml" if cwd == "." else f"{cwd}/Cargo.toml"
+    if ws_manifest in paths:
+        return None
+    packages: set[str] = set()
+    for p in sorted(set(paths)):
+        if not p.endswith(".rs"):
+            continue
+        if cwd == ".":
+            if p.startswith(OTHER_WORKSPACES):
+                continue
+        elif not p.startswith(cwd + "/"):
+            continue
+        if any(p == ex or p.startswith(ex + "/") for ex in excluded):
+            continue
+        matched = None
+        for member_rel, pkg_name in members:
+            if member_rel == "." or p.startswith(member_rel + "/"):
+                matched = pkg_name
+                break
+        if matched is None:
+            if checkout_file(p):
+                return None
+            continue
+        packages.add(matched)
+    return sorted(packages)
+
+
+def will_run_locally_on_linux(s: Step) -> bool:
+    if s.deferred or s.needs or s.group == ALWAYS:
+        return False
+    if (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED:
+        return False
+    if (s.group, s.label) in LINUX_TASK_CHECK_DEFERRED_STEPS:
+        return False
+    return True
+
+
+def scope_task_check_fmt(paths: list[str], steps: list[Step]) -> list[Step]:
+    """Scope workspace-wide `cargo fmt --all -- --check` (and conn-server fast-lint fmt) to changed
+    Cargo packages in Linux --task-check mode. Keeps full cargo fmt when rustfmt config, workspace
+    Cargo.toml, or an unmapped `.rs` file changed."""
+    out: list[Step] = []
+    for idx, s in enumerate(steps):
+        if s.deferred:
+            out.append(s)
+            continue
+        if s.argv == ["cargo", "fmt", "--all", "--", "--check"]:
+            pkgs = workspace_fmt_packages(s.cwd, paths)
+            if pkgs is None:
+                out.append(s)
+            elif not pkgs:
+                # Omit fmt when zero workspace `.rs` files changed, unless it is the only runnable step left.
+                if not any(will_run_locally_on_linux(other) for other in (*out, *steps[idx + 1:])):
+                    out.append(s)
+            else:
+                out.append(Step(s.group, s.label, s.cwd, ["cargo", "fmt", *package_args(pkgs), "--", "--check"],
+                                dict(s.env), s.needs, s.kind, list(s.strict_argv), s.deferred))
+        elif s.group == "conn-server" and s.argv == ["tools/check.sh", "--group", "rust"]:
+            pkgs = workspace_fmt_packages(s.cwd, paths)
+            if pkgs is not None:
+                value = "__NONE__" if not pkgs else " ".join(pkgs)
+                s.env = {**s.env, "CONN_SERVER_FMT_PACKAGES": value}
+            out.append(s)
+        else:
+            out.append(s)
+    return out
+
+
 def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs, workspace,
                       trusted=frozenset()) -> list[Step]:
     graphs = graphs if graphs is not None else _root_graphs
@@ -999,9 +1172,14 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
                  conn_cargo_env(), deferred=DEFERRED_REASON),
         ]
 
-    # The hosted bindings job omits UniFFI for Swift-only changes.
+    # The hosted bindings job omits UniFFI for Swift-only changes. Indirect Rust changes
+    # (crates conn-ffi depends on) defer UniFFI binding checks to hosted conn-ios CI.
     if not sel.ios_rust:
         steps = [s for s in steps if s.deferred or (s.group, s.label) != ("conn-ios", "UniFFI bindings current")]
+    elif not any(p.startswith(("conn/crates/conn-ffi/", "conn/apps/ios/")) for p in paths):
+        for step in steps:
+            if not step.deferred and (step.group, step.label) == ("conn-ios", "UniFFI bindings current"):
+                step.deferred = DEFERRED_REASON
     tools = {
         ("hub-inventory", "unit tests"): "tools/ci-plan/gate_names.py" in trusted or any(
             surfaces.match(p, pattern) for p in paths for pattern in surfaces.HUB_INVENTORY_TOOLS),
@@ -1022,7 +1200,7 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
     if (sel.release_tools or any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in trusted)) \
             and not any(s.group == "conn-server-release-tools" and not s.deferred for s in steps):
         steps.append(release_tools_step())
-    return steps
+    return scope_task_check_fmt(paths, steps)
 
 
 def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> list[Step]:

@@ -199,6 +199,15 @@ def tracked(root: Path) -> list[str]:
     return list(dict.fromkeys(p for p in listed.decode("utf-8", "surrogateescape").split("\0") if p))
 
 
+def untracked(root: Path) -> list[str]:
+    """Every non-ignored untracked file Git sees."""
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--others", "--exclude-standard"],
+        cwd=root, check=True, capture_output=True,
+    ).stdout
+    return list(dict.fromkeys(p for p in listed.decode("utf-8", "surrogateescape").split("\0") if p))
+
+
 def read_text(path: Path) -> str:
     """The file's text, or nothing for a binary file and for what is no regular file: a link's target is read under its
     own path, or lies outside the repository. Every name is ASCII, so one character per byte is enough."""
@@ -249,19 +258,29 @@ class Audit:
         self.exceptions = load_exceptions(root) if exceptions is None else exceptions
         self.found: dict[str, dict[str, list[int]]] = defaultdict(dict)  # path -> symbol -> its lines (0: the path)
         self.rule_of: dict[tuple[str, str], str] = {}
+        self.untracked_found: dict[str, dict[str, list[int]]] = defaultdict(dict)
+        self.untracked_rule_of: dict[tuple[str, str], str] = {}
         self.used: Counter[int] = Counter()
         self.paths = tracked(root)
+        self.untracked_paths = untracked(root)
         stems = sorted((Path(p).stem for p in migrations if SCAN.search(Path(p).stem)), key=len, reverse=True)
         self._symbols = [(-1, Allow("a migration's name", tuple(stems)).pattern()),
                          *((i, a.pattern()) for i, a in enumerate(allowed) if a.symbols)]
         for path in self.paths:
-            self._scan(path, path, True)
-            self._scan(path, read_text(root / path), False)
+            self._scan(path, path, True, self.found, self.rule_of, record_used=True)
+            self._scan(path, read_text(root / path), False, self.found, self.rule_of, record_used=True)
+        # Non-ignored untracked files still fail on retired names, but never populate tracked debt or `self.used`.
+        for path in self.untracked_paths:
+            self._scan(path, path, True, self.untracked_found, self.untracked_rule_of, record_used=False)
+            self._scan(path, read_text(root / path), False, self.untracked_found, self.untracked_rule_of,
+                       record_used=False)
 
-    def _scan(self, path: str, text: str, is_path: bool) -> None:
+    def _scan(self, path: str, text: str, is_path: bool, found: dict[str, dict[str, list[int]]],
+              rule_of: dict[tuple[str, str], str], *, record_used: bool) -> None:
         whole = next((i for i, a in enumerate(self.allowed) if a.file(path)), None)
         if whole is not None:
-            self.used[whole] += next(matches(text), None) is not None
+            if record_used:
+                self.used[whole] += next(matches(text), None) is not None
             return
         spans, end = [], -1
         for match in matches(text):
@@ -272,28 +291,33 @@ class Audit:
                          for m in pattern.finditer(text, start, end)]
             hit = next((i for s, e, i in spans if s <= match.start() and match.end() <= e), None)
             if hit is not None:
-                self.used[hit] += 1
+                if record_used:
+                    self.used[hit] += 1
                 continue
             symbol = symbol_at(text, match.start(), match.end())
             symbol = f"path:{symbol}" if is_path else symbol
             line = 0 if is_path else text.count("\n", 0, match.start()) + 1
-            self.found[path].setdefault(symbol, []).append(line)
-            self.rule_of.setdefault((path, symbol), RULES[int(match.lastgroup[1:])])
+            found[path].setdefault(symbol, []).append(line)
+            rule_of.setdefault((path, symbol), RULES[int(match.lastgroup[1:])])
 
     def permitted(self, path: str, symbol: str) -> int:
         return sum(group["files"].get(path, {}).get(symbol, 0) for group in self.exceptions.values())
 
     def new_names(self) -> list[str]:
         out = []
-        for path, symbols in sorted(self.found.items()):
+        entries = [
+            *((path, symbols, self.rule_of, True) for path, symbols in self.found.items()),
+            *((path, symbols, self.untracked_rule_of, False) for path, symbols in self.untracked_found.items()),
+        ]
+        for path, symbols, rule_of, use_exceptions in sorted(entries, key=lambda item: item[0]):
             for symbol, lines in sorted(symbols.items(), key=lambda s: (s[1], s[0])):
-                allowed = self.permitted(path, symbol)
+                allowed = self.permitted(path, symbol) if use_exceptions else 0
                 if len(lines) <= allowed:
                     continue
                 where = f"{path}:{','.join(map(str, lines[:8]))}" if lines[0] else path
                 much = f" {len(lines)} times where {allowed} may stay" if allowed else ""
                 out.append(f"{where}: `{symbol.removeprefix('path:')}` uses a retired name "
-                           f"({self.rule_of[path, symbol]}){much}; use the current one (AGENTS.md, \"Names\")")
+                           f"({rule_of[path, symbol]}){much}; use the current one (AGENTS.md, \"Names\")")
         return out
 
     def stale(self) -> list[str]:

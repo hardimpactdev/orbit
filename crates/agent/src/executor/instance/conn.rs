@@ -1187,31 +1187,61 @@ fn service_started(project: &str, name: &str) -> Result<chrono::DateTime<chrono:
     conn_guest::systemd_time(out.trim()).ok_or_else(|| "conn.conn_server_changed".into())
 }
 
-/// Prints the main process id of unit `$1` and `current` when it runs with the runtime `$2`'s `PATH` and `SHELL` and
-/// without the retired `CONN_QUIC=0`, else `old`. It inspects only these values and never prints the environment.
+/// Prints the main process id of unit `$1` and `current` when it runs with the runtime `$2`'s `PATH` and `SHELL`,
+/// without the retired `CONN_QUIC=0`, and with every development runtime parity variable declared in `$3`
+/// (`90-<prefix>-runtime.conf`), else `old`. It inspects only these values and never prints the environment.
 const SERVICE_ENVIRONMENT_SCRIPT: &str = r#"
 set -eu
-pid=$(systemctl show --property=MainPID --value -- "$1")
+unit=$1 root=$2 runtime_conf=${3:-}
+pid=$(systemctl show --property=MainPID --value -- "$unit")
 test "$pid" -gt 0
 env=/proc/$pid/environ
 test -r "$env"
 status=current
-grep -zq "^PATH=$2/bin:" "$env" || { test "$?" -eq 1; status=old; }
-grep -zFxq "SHELL=$2/conn-login" "$env" || { test "$?" -eq 1; status=old; }
+grep -zq "^PATH=$root/bin:" "$env" || { test "$?" -eq 1; status=old; }
+grep -zFxq "SHELL=$root/conn-login" "$env" || { test "$?" -eq 1; status=old; }
 if grep -zFxq "CONN_QUIC=0" "$env"; then status=old; else test "$?" -eq 1; fi
+if [ -n "$runtime_conf" ] && [ -r "$runtime_conf" ]; then
+    if grep -Fq "ORBIT_TEST_NATS_SERVER=" "$runtime_conf"; then
+        grep -zq "^ORBIT_TEST_NATS_SERVER=" "$env" || { test "$?" -eq 1; status=old; }
+    fi
+    if grep -Fq "CARGO_INCREMENTAL=0" "$runtime_conf"; then
+        grep -zFxq "CARGO_INCREMENTAL=0" "$env" || { test "$?" -eq 1; status=old; }
+    fi
+    # Match Linux x86-64 app-dev Cargo parity from roles/instances.rs; gated on runtime_conf so
+    # production and non-x86-64 configs without this entry are never marked old.
+    cargo_flags="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold -C link-arg=-B$root/bin"
+    if grep -Fq "$cargo_flags" "$runtime_conf"; then
+        grep -zFxq "$cargo_flags" "$env" || { test "$?" -eq 1; status=old; }
+    fi
+fi
 echo "$pid $status"
 "#;
 
-fn service_environment(project: &str, name: &str, root: &str) -> Result<(u32, bool), String> {
-    service_environment_with(root, |argv| exec(project, name, 15, argv))
+fn service_environment(
+    project: &str,
+    name: &str,
+    root: &str,
+    runtime_conf: &str,
+) -> Result<(u32, bool), String> {
+    service_environment_with(root, runtime_conf, |argv| exec(project, name, 15, argv))
 }
 
 /// The server's main process id and whether its live environment is the one its unit now sets.
 fn service_environment_with(
     root: &str,
+    runtime_conf: &str,
     run: impl FnOnce(&[&str]) -> Result<String, String>,
 ) -> Result<(u32, bool), String> {
-    let out = run(&["sh", "-c", SERVICE_ENVIRONMENT_SCRIPT, "sh", UNIT, root])?;
+    let out = run(&[
+        "sh",
+        "-c",
+        SERVICE_ENVIRONMENT_SCRIPT,
+        "sh",
+        UNIT,
+        root,
+        runtime_conf,
+    ])?;
     let (pid, status) = out
         .trim()
         .split_once(' ')
@@ -1231,7 +1261,13 @@ pub(super) fn requires_environment_adoption(
     name: &str,
 ) -> Result<bool, String> {
     Ok(running_service_exe(project, name)?.is_some()
-        && !service_environment(project, name, &roles::runtime::root(s))?.1)
+        && !service_environment(
+            project,
+            name,
+            &roles::runtime::root(s),
+            &roles::instances::runtime_conf_path(&s.prefix),
+        )?
+        .1)
 }
 
 const SERVICE_CHANGED: &str = "conn.conn_server_changed";
@@ -1311,7 +1347,7 @@ impl RunningConnProbe {
 /// first word is field 3 (state), so word 20 is field 22 (starttime).
 const RUNNING_CONN_SCRIPT: &str = r#"
 set -efu
-unit=$1 root=$2 socket_unit=$3 legacy_root=$4 proc=$5
+unit=$1 root=$2 socket_unit=$3 legacy_root=$4 proc=$5 runtime_conf=${6:-}
 legacy=0 socket=0
 if [ -d "$legacy_root" ] && [ ! -L "$legacy_root" ]; then legacy=1; fi
 if state=$(systemctl show --property=ActiveState --value -- "$socket_unit") && [ "$state" = active ]; then socket=1; fi
@@ -1329,6 +1365,20 @@ case "$active" in
         grep -zq "^PATH=$root/bin:" "$env" || { test "$?" -eq 1; status=old; }
         grep -zFxq "SHELL=$root/conn-login" "$env" || { test "$?" -eq 1; status=old; }
         if grep -zFxq "CONN_QUIC=0" "$env"; then status=old; else test "$?" -eq 1; fi
+        if [ -n "$runtime_conf" ] && [ -r "$runtime_conf" ]; then
+            if grep -Fq "ORBIT_TEST_NATS_SERVER=" "$runtime_conf"; then
+                grep -zq "^ORBIT_TEST_NATS_SERVER=" "$env" || { test "$?" -eq 1; status=old; }
+            fi
+            if grep -Fq "CARGO_INCREMENTAL=0" "$runtime_conf"; then
+                grep -zFxq "CARGO_INCREMENTAL=0" "$env" || { test "$?" -eq 1; status=old; }
+            fi
+            # Match Linux x86-64 app-dev Cargo parity from roles/instances.rs; gated on runtime_conf so
+            # production and non-x86-64 configs without this entry are never marked old.
+            cargo_flags="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold -C link-arg=-B$root/bin"
+            if grep -Fq "$cargo_flags" "$runtime_conf"; then
+                grep -zFxq "$cargo_flags" "$env" || { test "$?" -eq 1; status=old; }
+            fi
+        fi
         boot=$(cat "$proc/sys/kernel/random/boot_id") || boot=-
         start=-
         if stat=$(cat "$proc/$pid/stat"); then
@@ -1345,6 +1395,7 @@ fn probe_running_conn_server(
     project: &str,
     name: &str,
     root: &str,
+    runtime_conf: &str,
 ) -> Result<RunningConnProbe, String> {
     let argv = [
         "sh",
@@ -1356,6 +1407,7 @@ fn probe_running_conn_server(
         SOCKET_UNIT,
         LEGACY_ROOT,
         "/proc",
+        runtime_conf,
     ];
     RunningConnProbe::parse(&exec(project, name, 15, &argv)?)
 }
@@ -1675,6 +1727,7 @@ fn reconcile_against_install(
     active: Option<(String, PathBuf)>,
 ) -> Result<ConnServerReconcileOutcome, String> {
     let runtime_root = roles::runtime::root(s);
+    let runtime_conf = roles::instances::runtime_conf_path(&s.prefix);
     let Some((active_id, expected_path)) = active else {
         return Ok(ConnServerReconcileOutcome::NoHostConnServer);
     };
@@ -1685,7 +1738,7 @@ fn reconcile_against_install(
     if migrate_unit_if_needed(&client, s, project, name)? || needs_daemon_reload {
         exec(project, name, 30, &["systemctl", "daemon-reload"])?;
     }
-    let mut probe = probe_running_conn_server(project, name, &runtime_root)?;
+    let mut probe = probe_running_conn_server(project, name, &runtime_root, &runtime_conf)?;
     let socket_active = probe.socket_active;
     let service_has_socket = read_unit_file(&client, project, name, UNIT_PATH)
         .is_some_and(|text| unit_has_socket_activation(&text));
@@ -1711,7 +1764,7 @@ fn reconcile_against_install(
         },
         ReconcileDecision::RestartNow => {
             // The idle check applies only to the same process, with the same environment.
-            let check = probe_running_conn_server(project, name, &runtime_root)?;
+            let check = probe_running_conn_server(project, name, &runtime_root, &runtime_conf)?;
             if check.active_exe != probe.active_exe
                 || check.pid != probe.pid
                 || check.environment_current != probe.environment_current
@@ -1785,7 +1838,7 @@ fn reconcile_against_install(
                 exec(project, name, 65, &["systemctl", "start", "--", UNIT])?;
             }
             conn_guest::answers(published(project, name)?)?;
-            let restarted = probe_running_conn_server(project, name, &runtime_root)?;
+            let restarted = probe_running_conn_server(project, name, &runtime_root, &runtime_conf)?;
             if !restarted.environment_current || restarted.pid == probe.pid {
                 return Err("conn.provider_path_pending".into());
             }
@@ -2278,7 +2331,14 @@ pub(super) fn refresh_providers_with_identity(
         available_drivers,
         force,
         identity,
-        || probe_running_conn_server(project, name, &roles::runtime::root(s)),
+        || {
+            probe_running_conn_server(
+                project,
+                name,
+                &roles::runtime::root(s),
+                &roles::instances::runtime_conf_path(&s.prefix),
+            )
+        },
         |exe| {
             let at = published(project, name)?;
             conn_guest::answers(at)?;
@@ -4075,7 +4135,7 @@ pub(super) mod tests {
         // A function, not a file on `PATH`: a parallel test's fork can hold a new file open for writing, and the shell
         // then skips it as busy and asks the host's own `systemctl`.
         let stub = format!("systemctl() {{ echo {}; }}", server.id());
-        let answer = service_environment_with(root, |argv| {
+        let answer = service_environment_with(root, "", |argv| {
             let [shell, flag, script, args @ ..] = argv else {
                 panic!("not a shell script: {argv:?}");
             };
@@ -4221,7 +4281,7 @@ pub(super) mod tests {
             "42 (conn ) server (io)) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 76543 23\n",
         )
         .unwrap();
-        let run = |state: &str, socket: &str| {
+        let run = |state: &str, socket: &str, runtime_conf: &str| {
             let stub = r#"systemctl() {
                 case "$*" in
                     *MainPID*) printf 'MainPID=42\nActiveState=%s\n' "$STATE" ;;
@@ -4240,6 +4300,7 @@ pub(super) mod tests {
                 ])
                 .arg(path("legacy"))
                 .arg(path("proc"))
+                .arg(runtime_conf)
                 .env("STATE", state)
                 .env("SOCKET", socket)
                 .output()
@@ -4253,7 +4314,7 @@ pub(super) mod tests {
         };
         let current = "PATH=/runtime/bin:/bin\0SHELL=/runtime/conn-login\0PRIVATE=fixture\0";
         fs::write(path("proc/42/environ"), current).unwrap();
-        let probe = run("active", "active").unwrap();
+        let probe = run("active", "active", "").unwrap();
         assert_eq!(probe.identity(), Some(identity()));
         assert!(probe.socket_active && probe.environment_current);
         assert!(!probe.has_legacy_dir);
@@ -4264,21 +4325,55 @@ pub(super) mod tests {
             current.replace("conn-login", "sh"),
         ] {
             fs::write(path("proc/42/environ"), old).unwrap();
-            let probe = run("active", "inactive").unwrap();
+            let probe = run("active", "inactive", "").unwrap();
             assert!(!probe.socket_active && !probe.environment_current);
             assert!(probe.has_legacy_dir);
+        }
+        // When 90-<prefix>-runtime.conf declares dev parity variables, an older Conn Server process
+        // missing any of them is marked old so the idle reconciler adopts them on restart.
+        let runtime_conf = path("90-orbit-runtime.conf");
+        let rustflags = "-C link-arg=-fuse-ld=mold -C link-arg=-B/runtime/bin";
+        fs::write(
+            &runtime_conf,
+            format!(
+                "[Manager]\nDefaultEnvironment=PATH=/runtime/bin:/bin ORBIT_TEST_NATS_SERVER=/runtime/bin/nats-server CARGO_INCREMENTAL=0 \"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS={rustflags}\"\n"
+            ),
+        )
+        .unwrap();
+        let conf_str = runtime_conf.to_str().unwrap();
+        let dev_current = format!(
+            "{current}ORBIT_TEST_NATS_SERVER=/runtime/bin/nats-server\0CARGO_INCREMENTAL=0\0CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS={rustflags}\0"
+        );
+        fs::write(path("proc/42/environ"), &dev_current).unwrap();
+        assert!(
+            run("active", "active", conf_str)
+                .unwrap()
+                .environment_current
+        );
+        for missing in [
+            current.to_owned(),
+            dev_current.replace("ORBIT_TEST_NATS_SERVER=/runtime/bin/nats-server\0", ""),
+            dev_current.replace("CARGO_INCREMENTAL=0\0", ""),
+            dev_current.replace(rustflags, "-C link-arg=-fuse-ld=mold"),
+        ] {
+            fs::write(path("proc/42/environ"), missing).unwrap();
+            assert!(
+                !run("active", "active", conf_str)
+                    .unwrap()
+                    .environment_current
+            );
         }
         fs::remove_dir(path("legacy")).unwrap();
         symlink(path("proc"), path("legacy")).unwrap();
         fs::remove_file(path("proc/42/environ")).unwrap();
-        assert!(run("active", "active").is_err());
+        assert!(run("active", "active", "").is_err());
         for state in ["inactive", "failed"] {
-            let probe = run(state, "inactive").unwrap();
+            let probe = run(state, "inactive", "").unwrap();
             assert!(probe.active_exe.is_none() && probe.identity().is_none());
             assert!(!probe.has_legacy_dir);
         }
         for state in ["activating", "deactivating", "unknown", ""] {
-            assert!(run(state, "active").is_err());
+            assert!(run(state, "active", "").is_err());
         }
         for malformed in [
             "",

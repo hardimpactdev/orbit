@@ -146,7 +146,19 @@ rust_checks() {
 
 run lint 30 "timeout wrapper" bash tools/check-timeout.test.sh
 run fast-lint 60 "toolchain pin" toolchain_pin
-run fast-lint 120 "cargo fmt --check" cargo fmt --check
+if [ "$group" = fast-lint ] && [ "${CONN_SERVER_FMT_PACKAGES:-}" = "__NONE__" ]; then
+  :
+elif [ "$group" = fast-lint ] && [ -n "${CONN_SERVER_FMT_PACKAGES:-}" ]; then
+  fmt_args=()
+  for pkg in $CONN_SERVER_FMT_PACKAGES; do fmt_args+=(-p "$pkg"); done
+  if [ "${#fmt_args[@]}" -gt 0 ]; then
+    run fast-lint 120 "cargo fmt --check" cargo fmt "${fmt_args[@]}" -- --check
+  else
+    run fast-lint 120 "cargo fmt --check" cargo fmt --check
+  fi
+else
+  run fast-lint 120 "cargo fmt --check" cargo fmt --check
+fi
 rust_checks
 run lint 300 "decode check" decode_check
 hub_api_check() {
