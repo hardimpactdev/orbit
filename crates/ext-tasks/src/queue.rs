@@ -17,6 +17,7 @@ use std::sync::{
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{Host, HostResult, LinuxTaskNode, NodeFacts};
+use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 use tokio::sync::{Notify, watch};
 
 use crate::{SLUG, lifecycle, store, tasks};
@@ -203,6 +204,22 @@ pub(crate) async fn take_next(
     Ok(None)
 }
 
+/// Records what each start still queued waits for, after a pass found none to claim: the Mac pool may have changed it,
+/// such as a template that stopped running. FIFO places and waiting times stay. Answers the starts whose message changed.
+pub(crate) async fn reword_waits(nodes: &[NodeFacts]) -> HostResult<Vec<i64>> {
+    let mut changed = Vec::new();
+    for (task, queued, runner) in store::mac_waiters().await? {
+        let Some(runner) = runner else {
+            continue;
+        };
+        let position = store::queued_ahead(INSTANCE_VM_LIMIT_REACHED, &queued, task).await? + 1;
+        if store::reword_queued_wait(task, &runner.queued_wait(nodes, position)).await? {
+            changed.push(task);
+        }
+    }
+    Ok(changed)
+}
+
 /// Starts compatible queued tasks, oldest first, while a slot is free. Each start is tried once per drain: one the host
 /// refuses at once (`instance.vm_limit_reached`) goes back to its place and waits for the next wake.
 async fn drain(host: &Arc<dyn Host>) -> HostResult<()> {
@@ -213,7 +230,14 @@ async fn drain(host: &Arc<dyn Host>) -> HostResult<()> {
     let mut tried = Vec::new();
     loop {
         let next = tasks::transaction(async {
-            take_next(&host.mac_task_nodes().await?, &tried, Utc::now()).await
+            let nodes = host.mac_task_nodes().await?;
+            let next = take_next(&nodes, &tried, Utc::now()).await?;
+            if next.is_none() {
+                for task in reword_waits(&nodes).await? {
+                    tasks::publish(tasks::UPDATED, task).await?;
+                }
+            }
+            Ok(next)
         })
         .await?;
         let Some(task) = next else {

@@ -1,6 +1,7 @@
 use super::*;
 use chrono::DateTime;
 use orbit_extension::NodeFacts;
+use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 use store::{Admission, provider_template_idle, provider_template_turn};
 
 async fn fixture() -> NodeFacts {
@@ -104,6 +105,18 @@ async fn next(nodes: &[NodeFacts]) -> Option<i64> {
     tasks::transaction(async { queue::take_next(nodes, &[], Utc::now()).await })
         .await
         .unwrap()
+}
+
+async fn reword(nodes: &[NodeFacts]) -> Vec<i64> {
+    tasks::transaction(async { queue::reword_waits(nodes).await })
+        .await
+        .unwrap()
+}
+
+async fn waiting(task: i64) -> (String, DateTime<Utc>) {
+    let record = store::start_record(task).await.unwrap().unwrap();
+    let wait = record.waiting.unwrap();
+    (wait.message, wait.since)
 }
 
 async fn finish(task: i64) {
@@ -314,6 +327,91 @@ async fn provider_template_not_verified_for_the_approved_set_only_waits_for_its_
         ..node
     };
     assert_eq!(next(&[refreshed]).await, Some(earlier));
+}
+
+/// Stopping a running template that still needs verification changes what queued starts wait for, but not their place
+/// or how long they have waited, wherever their requests are kept.
+#[laravel::test(app = app)]
+async fn queued_starts_record_what_they_wait_for_after_their_template_stops(_app: Application) {
+    let stopped = NodeFacts {
+        ready_templates: Some(Vec::new()),
+        ..fixture().await
+    };
+    let running = NodeFacts {
+        vm_templates: Vec::new(),
+        running_vm_templates: vec!["base".into()],
+        ..stopped.clone()
+    };
+    let (kept, returned) = (requested(1).await, requested(1).await);
+    for (task, seconds) in [(kept, 1), (returned, 2)] {
+        admit(task, std::slice::from_ref(&running), seconds).await;
+        store::wait(task, INSTANCE_VM_LIMIT_REACHED, "before", at(seconds))
+            .await
+            .unwrap();
+    }
+    store::return_to_queue(returned).await.unwrap();
+
+    assert_eq!(next(std::slice::from_ref(&running)).await, None);
+    assert_eq!(
+        reword(std::slice::from_ref(&running)).await,
+        [kept, returned]
+    );
+    for (task, place) in [(kept, 1), (returned, 2)] {
+        let message = format!(
+            "Template base is currently running and must be stopped before tasks can clone from it or refresh it (place {place})."
+        );
+        assert_eq!(waiting(task).await, (message, at(place)));
+    }
+
+    assert_eq!(next(std::slice::from_ref(&stopped)).await, None);
+    assert_eq!(
+        reword(std::slice::from_ref(&stopped)).await,
+        [kept, returned]
+    );
+    for (task, place) in [(kept, 1), (returned, 2)] {
+        let message = format!(
+            "Waiting for a refresh to give template base the approved provider CLIs (place {place})."
+        );
+        assert_eq!(waiting(task).await, (message, at(place)));
+    }
+
+    // An unchanged reason is no change to publish.
+    assert_eq!(
+        reword(std::slice::from_ref(&stopped)).await,
+        Vec::<i64>::new()
+    );
+
+    let verified = NodeFacts {
+        ready_templates: Some(vec!["base".into()]),
+        ..stopped
+    };
+    assert_eq!(next(&[verified]).await, Some(kept));
+}
+
+/// The workflow tests' app with the queue workers a wake needs.
+fn mac_queue_app() -> Application {
+    app_with(|services| {
+        crate::workflow::wake_tests::register(services);
+        services.instance(queue::Queues::default());
+    })
+}
+
+/// The drain behind a Mac wake rewords the starts it cannot place, here for a pool that no longer runs the template.
+#[laravel::test(app = mac_queue_app)]
+async fn a_mac_wake_rewords_the_starts_it_cannot_place(_app: Application) {
+    fixture().await;
+    let task = requested(1).await;
+    admit(task, &[], 1).await;
+    store::wait(task, INSTANCE_VM_LIMIT_REACHED, "before", at(1))
+        .await
+        .unwrap();
+    let host: std::sync::Arc<dyn Host> = crate::workflow::wake_tests::fake("awake").await;
+
+    queue::wake(&host).await;
+    queue::settled().await;
+
+    let message = "Waiting for a free Mac slot with template base (place 1).".to_owned();
+    assert_eq!(waiting(task).await, (message, at(1)));
 }
 
 /// A Mac whose template a rollout withdrew takes no new task, so refreshing it costs none. It never waits for the task

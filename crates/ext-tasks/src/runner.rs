@@ -161,17 +161,25 @@ impl Runner {
         if serving().any(|node| self.accepts(node)) {
             return format!("Waiting for a free Mac slot with template {template}");
         }
-        if serving().next().is_some() {
+        let running = nodes.iter().any(|node| self.has_running_template(node));
+        // A hinted Mac that lists no template serves without holding a copy to refresh, so a running copy elsewhere
+        // says more.
+        if serving().any(|node| !running || node.vm_templates.contains(template)) {
             return format!(
                 "Waiting for a refresh to give template {template} the approved provider CLIs"
             );
         }
-        if nodes.iter().any(|node| self.has_running_template(node)) {
+        if running {
             return format!(
                 "Template {template} is currently running and must be stopped before tasks can clone from it or refresh it"
             );
         }
         format!("Waiting for a free Mac slot with template {template}")
+    }
+
+    /// The wait recorded for a start at `position` in the shared Mac FIFO.
+    pub(crate) fn queued_wait(&self, nodes: &[NodeFacts], position: i64) -> String {
+        format!("{} (place {position}).", self.waits_for(nodes))
     }
 
     /// Whether `node` is an eligible Mac that currently holds this runner's template in a running
@@ -576,8 +584,22 @@ mod tests {
 
         // If another Mac has a stopped copy waiting for refresh, refresh wait wins over a running copy.
         assert_eq!(
-            pooled.waits_for(&[running, unverified]),
+            pooled.waits_for(&[running.clone(), unverified]),
             "Waiting for a refresh to give template studio-vm the approved provider CLIs"
+        );
+
+        // A hinted Mac that lists no template holds no copy to refresh: the running copy elsewhere wins.
+        let empty = NodeFacts {
+            ready_templates: Some(Vec::new()),
+            ..mac_facts("mini")
+        };
+        let hinted_empty = Runner {
+            hint_node: Some("mini".into()),
+            vm_template: "studio-vm".into(),
+        };
+        assert_eq!(
+            hinted_empty.waits_for(&[running, empty]),
+            "Template studio-vm is currently running and must be stopped before tasks can clone from it or refresh it"
         );
     }
 }

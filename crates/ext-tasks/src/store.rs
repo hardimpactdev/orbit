@@ -1114,6 +1114,24 @@ pub(crate) async fn wait(task: i64, code: &str, message: &str, now: DateTime<Utc
     Ok(())
 }
 
+/// Rewords the wait of a start still queued with no slot, wherever its request is kept. Its FIFO place and waiting time
+/// stay. Answers whether the message changed.
+pub(crate) async fn reword_queued_wait(task: i64, message: &str) -> Result<bool> {
+    let queued = sql("UPDATE task_start_queue SET waiting_message = ?2
+         WHERE task_id = ?1 AND waiting_message IS NOT ?2")?
+    .bind(task)
+    .bind(message)
+    .update()
+    .await?;
+    let reserved = sql("UPDATE task_instances SET waiting_message = ?2
+         WHERE task_id = ?1 AND slot_taken_at IS NULL AND waiting_message IS NOT ?2")?
+    .bind(task)
+    .bind(message)
+    .update()
+    .await?;
+    Ok(queued + reserved > 0)
+}
+
 /// Records that a Linux task start waits for capacity in the FIFO queue, preserving both
 /// `waiting_since` and `queued_at` across requeues, retries, and restarts.
 pub(crate) async fn wait_linux_capacity(
@@ -1945,7 +1963,7 @@ pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
 }
 
 /// Waiting capacity-queued starts that sort before (`queued_at`, `task`).
-async fn queued_ahead(code: &str, queued_at: &str, task: i64) -> Result<i64> {
+pub(crate) async fn queued_ahead(code: &str, queued_at: &str, task: i64) -> Result<i64> {
     Ok(sql(
         "SELECT COUNT(*) FROM task_starts b JOIN tasks t ON t.id = b.task_id
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
