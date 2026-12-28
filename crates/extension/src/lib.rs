@@ -564,8 +564,9 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// Runs once an Instance's destroy is committed, before any step of it, and once a failed destroy left the Instance's
-    /// record. The record tells which. Runs outside the SQLite transaction, even while disabled.
+    /// Runs once an Instance's destroy is committed, before any step of it, and once a failed or cancelled
+    /// destroy left the Instance's record. The record tells which. Runs outside the SQLite transaction, even while
+    /// disabled, and to its end: a cancel request does not stop its waits.
     fn instance_removal_changed(&self, _instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }

@@ -277,7 +277,7 @@ pub(crate) async fn revoked(host: &dyn Host, instance_id: i64) {
 }
 
 /// Ends the Instance's access on its node once its destroy is recorded, long before the node hears of the destroy itself.
-/// When the destroy failed, the node fetches its state again, which lists what the record admits then.
+/// When the destroy failed or was cancelled, the node fetches its state again, which lists what the record admits then.
 pub(crate) async fn removal_changed(host: &dyn Host, instance_id: i64) -> HostResult<()> {
     let Some(access) = NodeAccess::current().await else {
         return Ok(());

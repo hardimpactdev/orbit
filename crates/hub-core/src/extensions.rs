@@ -126,19 +126,22 @@ pub async fn node_removed(node: &str) {
     }
 }
 
-/// Tells every extension that Instance `id` entered `destroying`, or left it because its destroy failed. The destroy goes on
-/// whatever they answer.
+/// Tells every extension that Instance `id` entered `destroying`, or left it because its destroy failed or was cancelled.
+/// The destroy goes on whatever they answer. A cancelled destroy still tells them: nothing else gives back what they ended.
 pub async fn instance_removal_changed(id: i64) {
-    for extension in registry().iter() {
-        if let Err(error) = extension.instance_removal_changed(id).await {
-            tracing::warn!(
-                instance_id = id,
-                extension = extension.slug(),
-                code = error.code,
-                "Instance removal hook failed"
-            );
+    crate::operations::cancel::settling(async {
+        for extension in registry().iter() {
+            if let Err(error) = extension.instance_removal_changed(id).await {
+                tracing::warn!(
+                    instance_id = id,
+                    extension = extension.slug(),
+                    code = error.code,
+                    "Instance removal hook failed"
+                );
+            }
         }
-    }
+    })
+    .await;
 }
 
 /// The admission signals one Hub application spawned that its enabled extensions have not handled yet. Each
