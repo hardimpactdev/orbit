@@ -2,8 +2,11 @@
 # Run cargo under the host's shared cargo slots, so builds queue instead of overloading the host.
 #
 #   dev/cargo.sh test -p orbit-agent <filter>
+#   dev/cargo.sh test --locked -p orbit-agent --bin orbit-agent -- --list
+#   dev/cargo.sh test --locked -p orbit-hub --bin orbit-hub -- --list
 #   dev/cargo.sh clippy -p orbit-agent --tests -- -D warnings
 #   dev/cargo.sh run --locked -p orbit-hub-openapi -- --check
+#   set -o pipefail; dev/cargo.sh test --locked -p orbit-agent <filter> 2>&1 | tee build.log
 #
 # At most MIG_CARGO_SLOTS (default 3 on >=12-core hosts, else 2) cargo runs at once per host, shared with dev/fanout
 # (dev/fanout/fanout-slots.sh). Each run gets cores / MIG_CARGO_SLOTS jobs (CARGO_BUILD_JOBS), so builds stay parallel
@@ -94,19 +97,52 @@ fi
 
 # Avoid SQLite's process-wide allocation counter lock. GCC looks for ld.mold, including
 # in its own search directories, so prefer the pinned sibling when both share a bin folder.
+# Scope mold to the native Linux GNU target when global RUSTFLAGS is unset so musl and other
+# cross-target builds stay unaffected and raw cargo shares the exact same build fingerprint.
 if [ "$(uname -s)" = Linux ]; then
   # Match Server's rust_checks. Elsewhere in Conn let Cargo apply conn/.cargo/config.toml.
   case "$PWD/" in
     "${here%/dev}/conn/apps/server/"*)
-      export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
+      for flag in -DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0; do
+        case " ${LIBSQLITE3_FLAGS:-} " in
+          *" $flag "*) ;;
+          *) export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }$flag" ;;
+        esac
+      done
       ;;
     "${here%/dev}/conn/"*) ;;
-    *) export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_DEFAULT_MEMSTATUS=0" ;;
+    *)
+      case " ${LIBSQLITE3_FLAGS:-} " in
+        *" -DSQLITE_DEFAULT_MEMSTATUS=0 "*) ;;
+        *) export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_DEFAULT_MEMSTATUS=0" ;;
+      esac
+      ;;
   esac
   if mold=$(command -v mold) && ld_mold=$(command -v ld.mold); then
-    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
+    mold_flags="-C link-arg=-fuse-ld=mold"
     if [ "${mold%/*}" = "${ld_mold%/*}" ]; then
-      RUSTFLAGS+=" -C link-arg=-B${mold%/*}"
+      mold_flags+=" -C link-arg=-B${mold%/*}"
+    fi
+    if [ -n "${RUSTFLAGS:-}" ]; then
+      case " $RUSTFLAGS " in
+        *"-fuse-ld="*) ;;
+        *) export RUSTFLAGS="$RUSTFLAGS $mold_flags" ;;
+      esac
+    else
+      target_rustflags_var=""
+      case "$(uname -m)" in
+        x86_64) target_rustflags_var="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" ;;
+        aarch64 | arm64) target_rustflags_var="CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS" ;;
+      esac
+      if [ -n "$target_rustflags_var" ]; then
+        existing="${!target_rustflags_var:-}"
+        case " $existing " in
+          *"-fuse-ld="*) ;;
+          *) export "$target_rustflags_var=${existing:+$existing }$mold_flags" ;;
+        esac
+      else
+        export RUSTFLAGS="$mold_flags"
+      fi
     fi
   fi
 fi

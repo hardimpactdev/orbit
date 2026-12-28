@@ -119,10 +119,42 @@ class RetiredNames(Tree):
         self.assertNotEqual(subprocess.run([*git, "merge", "-q", ours], cwd=self.root, capture_output=True).returncode, 0)
         self.assertEqual(audit.tracked(self.root), ["a.rs"])
 
-    def test_untracked_files_are_not_read(self):
-        self.write({"a.md": "fine"})
-        (self.root / "b.md").write_text("Commander")
-        self.assertEqual(audit.Audit(self.root, (), (), {}).violations(), [])
+    def test_untracked_non_ignored_files_fail_without_corrupting_debt_or_shrink(self):
+        self.write({
+            ".gitignore": "ignored/\n*.ignored\n",
+            "a.md": "fine",
+            audit.EXCEPTIONS: json.dumps({
+                "kept": {"reason": "a test", "files": {"gone.rs": {"Commander": 1}}},
+            }),
+        })
+        allow_exceptions = audit.Allow("exceptions file", paths=(audit.EXCEPTIONS,))
+        # Gitignored files stay ignored.
+        (self.root / "ignored").mkdir()
+        (self.root / "ignored/commander.md").write_text("Commander Station")
+        (self.root / "skip.ignored").write_text("Commander")
+        self.assertEqual(audit.Audit(self.root, (allow_exceptions,), (), {}).violations(), [])
+
+        # Non-ignored untracked files fail on retired names in content and path, while allowed symbols pass.
+        (self.root / "gone.rs").write_text("Commander\nBAD_GATEWAY\n")
+        (self.root / "station_new.rs").write_text("ok\n")
+        http = (allow_exceptions, audit.Allow("HTTP", ("BAD_GATEWAY",)))
+        result = audit.Audit(self.root, http, ())
+        self.assertEqual([v.split(" uses")[0] for v in result.new_names()], [
+            "gone.rs:1: `Commander`",
+            "station_new.rs: `station_new`",
+        ])
+        # Untracked files never satisfy `ALLOWED` or `naming-exceptions.json` debt entries.
+        self.assertEqual(len(result.stale()), 2)
+        self.assertTrue(any("gone.rs has `Commander` 0 times, not 1" in s for s in result.stale()), result.stale())
+        self.assertTrue(any('the exception "HTTP" matches nothing' in s for s in result.stale()), result.stale())
+
+        # `--shrink` still drops stale tracked exceptions even when an untracked file has the same path and symbol.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = audit.main(["--root", str(self.root), "--shrink"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads((self.root / audit.EXCEPTIONS).read_text()), {})
+        self.assertIn("gone.rs:1: `Commander` uses a retired name (commander)", err.getvalue())
+        self.assertIn("station_new.rs: `station_new` uses a retired name (station)", err.getvalue())
 
 
 class Exceptions(Tree):

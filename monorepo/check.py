@@ -219,15 +219,35 @@ def selection(paths: list[str], *, graphs=None, workspace=None):
     return orbit, sel
 
 
+def linux_gnu_rustflags_var() -> str | None:
+    machine = platform.machine().lower()
+    if machine == "x86_64":
+        return "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+    if machine in ("aarch64", "arm64"):
+        return "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+    return None
+
+
 def conn_cargo_env() -> dict[str, str]:
     env = {"CARGO_INCREMENTAL": "0"}
     if IS_LINUX:
         mold, ld = shutil.which("mold"), shutil.which("ld.mold")
         if mold and ld:
-            flags = [os.environ.get("RUSTFLAGS", ""), "-C link-arg=-fuse-ld=mold"]
+            suffix = "-C link-arg=-fuse-ld=mold"
             if Path(mold).parent == Path(ld).parent:
-                flags.append(f"-C link-arg=-B{Path(mold).parent}")
-            env["RUSTFLAGS"] = " ".join(filter(None, flags))
+                suffix += f" -C link-arg=-B{Path(mold).parent}"
+            inherited = os.environ.get("RUSTFLAGS", "")
+            if inherited:
+                if "-fuse-ld=" not in inherited:
+                    env["RUSTFLAGS"] = f"{inherited} {suffix}"
+            else:
+                target_var = linux_gnu_rustflags_var()
+                if target_var:
+                    existing = os.environ.get(target_var, "")
+                    if "-fuse-ld=" not in existing:
+                        env[target_var] = f"{existing} {suffix}".strip()
+                else:
+                    env["RUSTFLAGS"] = suffix
     return env
 
 
@@ -657,7 +677,7 @@ def write_report(report: str | None, results: list[dict], task_check: bool = Fal
 def static_step(s: Step) -> bool:
     if s.deferred:
         return False
-    if s.argv[:2] == ["cargo", "fmt"]:
+    if s.argv[:2] == ["cargo", "fmt"] or s.argv[:1] == ["rustfmt"]:
         return "--check" in s.argv
     return s.group == ALWAYS or (s.group, s.label) in {
         ("api-contract", "operations against docs/openapi.json"),
@@ -862,10 +882,11 @@ def full_trusted(path: str) -> bool:
 
 
 def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], packages: list[str]) -> list[str]:
-    """Mirror ci_plan.plan's test inputs before normal and dev reverse dependencies are added."""
-    if paths & (ci_plan.CONFIG | ci_plan.TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}) or any(
-        p.startswith("tools/ci-plan/") and not Path(p).name.startswith("test_") for p in paths
-    ):
+    """Mirror ci_plan.plan's test inputs before normal and dev reverse dependencies are added.
+
+    Root manifest/lockfile (`Cargo.toml`, `Cargo.lock`) and `tools/ci-plan/` edits do not force
+    workspace-wide local clippy in --task-check; Hosted CI's rust-clippy covers every crate."""
+    if paths & (ci_plan.CONFIG | ci_plan.TEST_CONFIG):
         return packages
 
     sources, _, _ = workspace.includes(paths)
@@ -888,7 +909,13 @@ def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], package
 def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_plan.Workspace) -> None:
     """Narrow local Orbit clippy to directly changed crates; reverse dependents run in Hosted CI."""
     packages = info["orbit_packages"]
-    direct = direct_orbit_packages(workspace, paths, packages) or packages
+    direct = direct_orbit_packages(workspace, paths, packages)
+    if not direct:
+        info["orbit_clippy_packages"] = []
+        for step in steps:
+            if step.group == "orbit" and not step.deferred and step.label == "clippy":
+                step.deferred = DEFERRED_REASON
+        return
     omitted = sorted(set(packages) - set(direct))
     if not omitted:
         return
@@ -974,6 +1001,194 @@ GENERATED_API = {f"{surfaces.HUB_API}/{name}" for name in
                  ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")}
 
 
+RUSTFMT_SKIP_MOD_RE = re.compile(
+    r"#\[rustfmt::skip\](?:\s*(?://[^\n]*|#\[[^\]]*\]))*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
+)
+INCLUDE_RS_RE = re.compile(r'\binclude!\s*\([^)]*"([^"]+\.rs)"')
+
+
+def rustfmt_config_changed(cwd: str, paths: list[str]) -> bool:
+    """Whether any changed path is a rustfmt.toml or .rustfmt.toml in `cwd` or an ancestor directory."""
+    cur = Path(cwd)
+    ancestors = {"." if cur == Path(".") else cur.as_posix()}
+    for parent in cur.parents:
+        ancestors.add("." if parent == Path(".") else parent.as_posix())
+    for p in paths:
+        folder, _, name = p.rpartition("/")
+        if name in ("rustfmt.toml", ".rustfmt.toml") and (folder or ".") in ancestors:
+            return True
+    return False
+
+
+def workspace_member_dirs(cwd: str) -> list[tuple[str, str]]:
+    """Return [(member_rel_to_root, edition), ...] for the Cargo workspace at `cwd`."""
+    ws_root = ROOT if cwd == "." else ROOT / cwd
+    manifest_path = ws_root / "Cargo.toml"
+    if not manifest_path.is_file():
+        return []
+    manifest = ci_plan.read_toml(manifest_path)
+    ws = manifest.get("workspace", {})
+    ws_edition = ws.get("package", {}).get("edition")
+    default_edition = ws_edition if isinstance(ws_edition, str) else None
+    if default_edition is None:
+        probe = ws_root
+        while True:
+            for cfg in ("rustfmt.toml", ".rustfmt.toml"):
+                cfg_path = probe / cfg
+                if cfg_path.is_file():
+                    ed = ci_plan.read_toml(cfg_path).get("edition")
+                    if isinstance(ed, str):
+                        default_edition = ed
+                        break
+            if default_edition is not None or probe == ROOT or probe.parent == probe:
+                break
+            probe = probe.parent
+    default_edition = default_edition or "2024"
+
+    excluded: set[Path] = set()
+    for pat in ws.get("exclude", ()):
+        for match in ws_root.glob(pat):
+            if match.is_dir():
+                excluded.add(match.resolve())
+
+    member_paths: list[Path] = []
+    if "package" in manifest:
+        member_paths.append(ws_root)
+    for pat in ws.get("members", ()):
+        for match in sorted(ws_root.glob(pat)):
+            if match.is_dir() and (match / "Cargo.toml").is_file():
+                resolved = match.resolve()
+                if resolved not in excluded and not any(ex in resolved.parents for ex in excluded):
+                    member_paths.append(match)
+
+    seen: set[str] = set()
+    members: list[tuple[str, str]] = []
+    for member_dir in member_paths:
+        rel = "." if member_dir == ROOT else member_dir.relative_to(ROOT).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        pkg_manifest = manifest if member_dir == ws_root else ci_plan.read_toml(member_dir / "Cargo.toml")
+        pkg_edition = pkg_manifest.get("package", {}).get("edition")
+        edition = pkg_edition if isinstance(pkg_edition, str) else default_edition
+        members.append((rel, edition))
+    return members
+
+
+def rustfmt_skipped_by_parent(path: str, member_rel: str) -> bool:
+    """Whether `path` is skipped by `cargo fmt` via parent `#[rustfmt::skip] mod ...;` or `include!(...)`."""
+    file_path = ROOT / path
+    member_dir = ROOT if member_rel == "." else ROOT / member_rel
+    filename = file_path.name
+    parent_dir = file_path.parent
+    if parent_dir.is_dir():
+        for sibling in parent_dir.glob("*.rs"):
+            if sibling == file_path:
+                continue
+            try:
+                text = sibling.read_text(errors="replace")
+            except OSError:
+                continue
+            if any(Path(m.group(1)).name == filename for m in INCLUDE_RS_RE.finditer(text)):
+                return True
+    cur = file_path
+    while cur != member_dir and member_dir in cur.parents:
+        stem = cur.parent.name if cur.name == "mod.rs" else cur.stem
+        search_dir = cur.parent.parent if cur.name == "mod.rs" else cur.parent
+        candidates = (
+            search_dir / "mod.rs",
+            search_dir / "lib.rs",
+            search_dir / "main.rs",
+            search_dir.with_suffix(".rs"),
+        )
+        for mod_file in candidates:
+            if mod_file == cur or not mod_file.is_file():
+                continue
+            try:
+                text = mod_file.read_text(errors="replace")
+            except OSError:
+                continue
+            if any(m.group(1) == stem for m in RUSTFMT_SKIP_MOD_RE.finditer(text)):
+                return True
+        cur = cur.parent
+    return False
+
+
+def workspace_rust_files(cwd: str, paths: list[str]) -> dict[str, list[str]] | None:
+    """Existing changed `.rs` files in workspace `cwd`, grouped by Rust edition.
+    Returns None when a relevant rustfmt.toml/.rustfmt.toml changed (keep full cargo fmt)."""
+    if rustfmt_config_changed(cwd, paths):
+        return None
+    members = workspace_member_dirs(cwd)
+    if not members:
+        return {}
+    members.sort(key=lambda item: len(item[0]), reverse=True)
+    by_edition: dict[str, list[str]] = {}
+    for p in sorted(set(paths)):
+        if not p.endswith(".rs") or not checkout_file(p):
+            continue
+        matched = None
+        for member_rel, edition in members:
+            if member_rel == "." or p.startswith(member_rel + "/"):
+                matched = (member_rel, edition)
+                break
+        if matched is None:
+            continue
+        member_rel, edition = matched
+        if rustfmt_skipped_by_parent(p, member_rel):
+            continue
+        rel = p if cwd == "." else Path(p).relative_to(cwd).as_posix()
+        by_edition.setdefault(edition, []).append(rel)
+    return by_edition
+
+
+def will_run_locally_on_linux(s: Step) -> bool:
+    if s.deferred or s.needs or s.group == ALWAYS:
+        return False
+    if (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED:
+        return False
+    if (s.group, s.label) in LINUX_TASK_CHECK_DEFERRED_STEPS:
+        return False
+    return True
+
+
+def scope_task_check_fmt(paths: list[str], steps: list[Step]) -> list[Step]:
+    """Scope workspace-wide `cargo fmt --all -- --check` (and conn-server fast-lint fmt) to changed
+    existing `.rs` files in Linux --task-check mode. Keeps full cargo fmt when rustfmt config changed."""
+    out: list[Step] = []
+    for idx, s in enumerate(steps):
+        if s.deferred:
+            out.append(s)
+            continue
+        if s.argv == ["cargo", "fmt", "--all", "--", "--check"]:
+            by_edition = workspace_rust_files(s.cwd, paths)
+            if by_edition is None:
+                out.append(s)
+            elif not by_edition:
+                # Omit fmt when zero existing `.rs` files changed, unless it is the only runnable step left.
+                if not any(will_run_locally_on_linux(other) for other in (*out, *steps[idx + 1:])):
+                    out.append(s)
+            elif len(by_edition) == 1:
+                ed, files = next(iter(by_edition.items()))
+                out.append(Step(s.group, s.label, s.cwd, ["rustfmt", "--edition", ed, "--check", *files],
+                                dict(s.env), s.needs, s.kind, list(s.strict_argv), s.deferred))
+            else:
+                for ed, files in sorted(by_edition.items()):
+                    out.append(Step(s.group, f"{s.label} ({ed})", s.cwd, ["rustfmt", "--edition", ed, "--check", *files],
+                                    dict(s.env), s.needs, s.kind, list(s.strict_argv), s.deferred))
+        elif s.group == "conn-server" and s.argv == ["tools/check.sh", "--group", "rust"]:
+            by_edition = workspace_rust_files(s.cwd, paths)
+            if by_edition is not None:
+                if not by_edition:
+                    s.env = {**s.env, "CONN_SERVER_FMT_FILES": "__NONE__"}
+                elif list(by_edition) == ["2024"] and all("\n" not in f for f in by_edition["2024"]):
+                    s.env = {**s.env, "CONN_SERVER_FMT_FILES": "\n".join(by_edition["2024"])}
+            out.append(s)
+        else:
+            out.append(s)
+    return out
+
+
 def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs, workspace,
                       trusted=frozenset()) -> list[Step]:
     graphs = graphs if graphs is not None else _root_graphs
@@ -999,9 +1214,14 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
                  conn_cargo_env(), deferred=DEFERRED_REASON),
         ]
 
-    # The hosted bindings job omits UniFFI for Swift-only changes.
+    # The hosted bindings job omits UniFFI for Swift-only changes. Indirect Rust changes
+    # (crates conn-ffi depends on) defer UniFFI binding checks to hosted conn-ios CI.
     if not sel.ios_rust:
         steps = [s for s in steps if s.deferred or (s.group, s.label) != ("conn-ios", "UniFFI bindings current")]
+    elif not any(p.startswith(("conn/crates/conn-ffi/", "conn/apps/ios/")) for p in paths):
+        for step in steps:
+            if not step.deferred and (step.group, step.label) == ("conn-ios", "UniFFI bindings current"):
+                step.deferred = DEFERRED_REASON
     tools = {
         ("hub-inventory", "unit tests"): "tools/ci-plan/gate_names.py" in trusted or any(
             surfaces.match(p, pattern) for p in paths for pattern in surfaces.HUB_INVENTORY_TOOLS),
@@ -1022,7 +1242,7 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
     if (sel.release_tools or any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in trusted)) \
             and not any(s.group == "conn-server-release-tools" and not s.deferred for s in steps):
         steps.append(release_tools_step())
-    return steps
+    return scope_task_check_fmt(paths, steps)
 
 
 def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> list[Step]:

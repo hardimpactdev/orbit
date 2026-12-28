@@ -2313,6 +2313,32 @@ esac
                 self.assertEqual(code, 0)
                 self.assertNotIn("synthetic-private", out + json.dumps(document))
 
+    def test_conn_cargo_env_scopes_mold_to_linux_gnu_and_avoids_double_appending(self):
+        clear = {
+            "RUSTFLAGS": "",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "",
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("mold", "ld.mold"):
+                (Path(folder) / name).symlink_to("/bin/true")
+            expected = f"-C link-arg=-fuse-ld=mold -C link-arg=-B{folder}"
+            for arch, var in (
+                ("x86_64", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"),
+                ("aarch64", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"),
+            ):
+                with self.subTest(arch=arch), patch.object(check.platform, "machine", return_value=arch):
+                    with patch.dict(os.environ, {**clear, "PATH": folder}):
+                        env = check.conn_cargo_env()
+                        self.assertEqual(env, {"CARGO_INCREMENTAL": "0", var: expected})
+                    with patch.dict(os.environ, {**clear, "PATH": folder, var: expected}):
+                        self.assertEqual(check.conn_cargo_env(), {"CARGO_INCREMENTAL": "0"})
+                    with patch.dict(os.environ, {**clear, "PATH": folder, var: "-C debuginfo=1"}):
+                        self.assertEqual(check.conn_cargo_env(),
+                                         {"CARGO_INCREMENTAL": "0", var: f"-C debuginfo=1 {expected}"})
+                    with patch.dict(os.environ, {**clear, "PATH": folder, "RUSTFLAGS": "-C link-arg=-fuse-ld=lld"}):
+                        self.assertEqual(check.conn_cargo_env(), {"CARGO_INCREMENTAL": "0"})
+
     def test_planning_timing_fits_task_report_limits(self):
         steps = [check.Step("t", "test", ".", ["true"])] * 65
         with patch.object(check, "run_program", return_value=(0, [])):
@@ -2436,8 +2462,9 @@ esac
         self.assert_owners([doc], steps, {"rust", "nats", "docs", "tooling", "conn-checks"})
         local = {(s.group, s.label) for s in steps if not s.deferred and not s.needs}
         deferred = {(s.group, s.label) for s in steps if s.deferred}
-        self.assertTrue({("orbit", "fmt"), ("orbit", "clippy"),
+        self.assertTrue({("orbit", "clippy"),
                          ("api-contract", "operations against docs/openapi.json")} <= local, local)
+        self.assertNotIn(("orbit", "fmt"), local)
         self.assertIn(("orbit", "test"), deferred)
         self.assertIn(("api-contract", self.HUB_API), deferred)
 
@@ -2603,20 +2630,140 @@ esac
                 _, info = self.cli_steps(proto, path)
                 self.assertEqual(info["orbit_clippy_packages"], sorted(["orbit-proto", *extra]))
 
+    def test_uniffi_bindings_deferred_for_indirect_rust_and_kept_for_ffi_or_ios(self):
+        indirect = "conn/crates/conn-state/src/lib.rs"
+        steps, _ = self.cli_steps(indirect)
+        bindings, = [s for s in steps if (s.group, s.label) == ("conn-ios", "UniFFI bindings current")]
+        self.assertEqual(bindings.deferred, check.DEFERRED_REASON)
+        self.assert_owners([indirect], steps, {"conn-ios"})
+        plain, _ = self.cli_steps(indirect, task_check=False)
+        plain_bindings, = [s for s in plain if (s.group, s.label) == ("conn-ios", "UniFFI bindings current")]
+        self.assertEqual(plain_bindings.deferred, "")
+        for direct in ("conn/crates/conn-ffi/src/lib.rs", "conn/apps/ios/scripts/ios-bindings.sh"):
+            with self.subTest(direct=direct):
+                direct_steps, _ = self.cli_steps(direct)
+                direct_bindings, = [s for s in direct_steps
+                                    if (s.group, s.label) == ("conn-ios", "UniFFI bindings current")]
+                self.assertEqual(direct_bindings.deferred, "")
+
     def test_leaf_and_workspace_wide_orbit_clippy_keeps_the_original_packages(self):
         proto = "crates/proto/src/lib.rs"
-        for paths in (["crates/hub/src/app.rs"], ["Cargo.lock", proto], ["clippy.toml", proto],
-                      ["rust-toolchain.toml", proto], ["unknown-root/file", proto]):
+        for paths, fmt_argv in (
+            (["crates/hub/src/app.rs"], ["rustfmt", "--edition", "2024", "--check", "crates/hub/src/app.rs"]),
+            (["clippy.toml", proto], ["rustfmt", "--edition", "2024", "--check", proto]),
+            (["rust-toolchain.toml", proto], ["rustfmt", "--edition", "2024", "--check", proto]),
+            (["unknown-root/file", proto], ["cargo", "fmt", "--all", "--", "--check"]),
+        ):
             with self.subTest(paths=paths):
                 steps, info = self.cli_steps(*paths)
                 full, original = check.plan(paths)
                 expected = [s for s in check.task_check_profile(full) if s.group == "orbit"]
+                expected[0].argv = fmt_argv
                 if len(paths) > 1:
                     test, = [s for s in expected if s.label == "test"]
                     test.deferred += ": the change is cross-cutting"
                 self.assertEqual([s for s in steps if s.group == "orbit"], expected)
                 self.assertEqual(info["orbit_packages"], original["orbit_packages"])
                 self.assertNotIn("orbit_clippy_packages", info)
+
+    def test_root_manifest_and_lockfile_narrow_or_defer_orbit_clippy(self):
+        for path in ("Cargo.lock", "Cargo.toml"):
+            with self.subTest(only=path):
+                steps, info = self.cli_steps(path)
+                self.assertEqual(info["orbit_clippy_packages"], [])
+                clippy, = [s for s in steps if (s.group, s.label) == ("orbit", "clippy")]
+                self.assertEqual(clippy.deferred, check.DEFERRED_REASON)
+                self.assertFalse(any(s.label == "reverse-dependent clippy" for s in steps))
+                self.assertFalse(any((s.group, s.label) == ("orbit", "fmt") for s in steps))
+                self.assertTrue(any(not s.deferred and not s.needs and s.group != check.ALWAYS for s in steps))
+                self.assert_owners([path], steps, {"rust", "rust-clippy", "nats"})
+        proto = "crates/proto/src/lib.rs"
+        for paths, direct in (
+            (["Cargo.lock", proto], ["orbit-proto"]),
+            (["Cargo.toml", proto], ["orbit-proto"]),
+            (["Cargo.toml", "docs/openapi.json"], ["orbit-hub"]),
+            (["Cargo.toml", "node/setup.sh"], ["orbit-agent"]),
+            (["Cargo.toml", "dev/fanout/orbit-runtime-refresh"], ["orbit-agent", "orbit-proto", "orbit-slice6-proof"]),
+        ):
+            with self.subTest(paths=paths):
+                steps, info = self.cli_steps(*paths)
+                self.assertEqual(info["orbit_clippy_packages"], direct)
+                clippy, = [s for s in steps if (s.group, s.label) == ("orbit", "clippy")]
+                self.assertEqual(clippy.deferred, "")
+                self.assertEqual(clippy.argv, ["dev/cargo.sh", "clippy", "--locked",
+                                               *(a for n in direct for a in ("-p", n)), "--tests", "--", "-D", "warnings"])
+                self.assertTrue(any(s.label == "reverse-dependent clippy" and s.deferred == check.DEFERRED_REASON
+                                    for s in steps))
+                self.assert_owners(paths, steps, {"rust", "rust-clippy", "nats"})
+
+    def test_task_check_rustfmt_scopes_by_edition_skips_empty_and_respects_config_and_skip_attrs(self):
+        # Single edition-2024 crate and edition-2021 crate.
+        steps_2024, _ = self.cli_steps("crates/redact/src/lib.rs")
+        fmt_2024, = [s for s in steps_2024 if s.group == "orbit" and s.label == "fmt"]
+        self.assertEqual(fmt_2024.argv, ["rustfmt", "--edition", "2024", "--check", "crates/redact/src/lib.rs"])
+        self.assertTrue(check.static_step(fmt_2024))
+
+        steps_2021, _ = self.cli_steps("crates/git/src/lib.rs")
+        fmt_2021, = [s for s in steps_2021 if s.group == "orbit" and s.label == "fmt"]
+        self.assertEqual(fmt_2021.argv, ["rustfmt", "--edition", "2021", "--check", "crates/git/src/lib.rs"])
+
+        # Mixed edition-2021 and edition-2024 diff produces one step per edition.
+        mixed, _ = self.cli_steps("crates/git/src/lib.rs", "crates/redact/src/lib.rs")
+        mixed_fmts = [(s.label, s.argv) for s in mixed if s.group == "orbit" and s.label.startswith("fmt")]
+        self.assertEqual(mixed_fmts, [
+            ("fmt (2021)", ["rustfmt", "--edition", "2021", "--check", "crates/git/src/lib.rs"]),
+            ("fmt (2024)", ["rustfmt", "--edition", "2024", "--check", "crates/redact/src/lib.rs"]),
+        ])
+
+        # Deleted / non-existent `.rs` file skips fmt rather than failing rustfmt.
+        deleted, _ = self.cli_steps("crates/redact/src/does_not_exist.rs")
+        self.assertFalse(any(s.group == "orbit" and s.label.startswith("fmt") for s in deleted))
+
+        # Standalone workspace (remote-control): scopes changed files and omits when only crates/proto changed.
+        rc_steps, _ = self.cli_steps("apps/remote-control/src/main.rs")
+        rc_fmt, = [s for s in rc_steps if s.group == "remote-control" and s.label == "fmt"]
+        self.assertEqual(rc_fmt.argv, ["rustfmt", "--edition", "2024", "--check", "src/main.rs"])
+        proto_steps, _ = self.cli_steps("crates/proto/src/lib.rs")
+        self.assertFalse(any(s.group == "remote-control" and s.label.startswith("fmt") for s in proto_steps))
+
+        # Editing conn/rustfmt.toml keeps full cargo fmt in conn-core and conn-server fast-lint.
+        cfg_steps, _ = self.cli_steps("conn/rustfmt.toml", "conn/crates/conn-theme/src/lib.rs",
+                                      "conn/apps/server/crates/conn-server/src/lib.rs")
+        core_fmt, = [s for s in cfg_steps if (s.group, s.label) == ("conn-core", "fmt")]
+        self.assertEqual(core_fmt.argv, ["cargo", "fmt", "--all", "--", "--check"])
+        srv_fast, = [s for s in cfg_steps if (s.group, s.label) == ("conn-server", "tools/check.sh --group fast-lint")]
+        self.assertNotIn("CONN_SERVER_FMT_FILES", srv_fast.env)
+
+        # Conn server fast-lint passes changed files or __NONE__, while deferred rust step gets no fmt override.
+        srv_rs = "conn/apps/server/crates/conn-server/src/lib.rs"
+        srv_steps, _ = self.cli_steps(srv_rs)
+        fast, = [s for s in srv_steps if (s.group, s.label) == ("conn-server", "tools/check.sh --group fast-lint")]
+        rust_def, = [s for s in srv_steps if (s.group, s.label) == ("conn-server", "tools/check.sh --group rust")]
+        self.assertEqual(fast.env.get("CONN_SERVER_FMT_FILES"), "crates/conn-server/src/lib.rs")
+        self.assertNotIn("CONN_SERVER_FMT_FILES", rust_def.env)
+        srv_toml, _ = self.cli_steps("conn/apps/server/Cargo.toml")
+        fast_toml, = [s for s in srv_toml if (s.group, s.label) == ("conn-server", "tools/check.sh --group fast-lint")]
+        self.assertEqual(fast_toml.env.get("CONN_SERVER_FMT_FILES"), "__NONE__")
+
+        # Files excluded from cargo fmt via #[rustfmt::skip], include!(), or vendor are not passed directly to rustfmt.
+        for skipped_srv in (
+            "conn/apps/server/crates/conn-provider-acp/src/instructions.rs",
+            "conn/apps/server/crates/conn-contract/src/tool-output-constants.rs",
+        ):
+            with self.subTest(skipped=skipped_srv):
+                self.assertEqual(check.workspace_rust_files("conn/apps/server", [skipped_srv]), {})
+        self.assertEqual(check.workspace_rust_files("conn/apps/gpui", ["conn/apps/gpui/crates/conn-web/src/mac/loader.rs"]), {})
+        self.assertEqual(check.workspace_rust_files("conn", ["conn/vendor/quinn/src/lib.rs"]), {})
+
+        # Keep fmt when it is the only runnable step on Linux (e.g., macOS-only gpui asset change).
+        gpui_asset, _ = self.cli_steps("conn/apps/gpui/assets/icon.png")
+        gpui_fmt, = [s for s in gpui_asset if (s.group, s.label) == ("conn-desktop", "fmt")]
+        self.assertEqual(gpui_fmt.argv, ["cargo", "fmt", "--all", "--", "--check"])
+
+        # Non-task-check keeps workspace-wide cargo fmt.
+        plain, _ = self.cli_steps("crates/redact/src/lib.rs", task_check=False)
+        plain_fmt, = [s for s in plain if (s.group, s.label) == ("orbit", "fmt")]
+        self.assertEqual(plain_fmt.argv, ["cargo", "fmt", "--all", "--", "--check"])
 
     def test_plain_and_mac_profiles_keep_reverse_dependent_tests(self):
         agent = "crates/agent/src/lib.rs"

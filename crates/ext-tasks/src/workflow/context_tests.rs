@@ -109,8 +109,8 @@ fn unresolved_of(history: &History) -> String {
 fn assert_implementer_policy(prompt: &str) {
     for expected in [
         "Do not run full test suites.",
-        "run one targeted compile or lint check",
-        "run only the specific tests you added or changed by name filter",
+        "run a targeted compile or lint check on the crates you touched",
+        "run targeted tests covering your changes and affected callers by name filter (confirming each filter matched tests)",
         "Commit locally and leave the working tree clean",
         "Write a delivery receipt with verification_summary and objective_evidence",
         "Omit candidate_commit",

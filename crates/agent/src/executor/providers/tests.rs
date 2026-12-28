@@ -939,4 +939,82 @@ fn provider_cli_host_every_install_and_link_triggers_refresh() {
     ));
 }
 
+#[test]
+fn conn_login_ensures_runtime_bin_on_path_for_login_and_non_login_shells() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("runtime");
+    let bin = runtime.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let login = runtime.join("conn-login");
+    fs::write(&login, LOGIN).unwrap();
+    fs::set_permissions(&login, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Fake account shell: mimics /etc/profile + ~/.profile prepending /user/bin on login shells
+    // (`-ilc` / `-lc`) and prints the final PATH plus received arguments.
+    let fake_shell = dir.path().join("fake-shell");
+    fs::write(
+        &fake_shell,
+        r#"#!/bin/sh
+if [ "$#" = 2 ] && { [ "$1" = -ilc ] || [ "$1" = -lc ]; }; then
+    PATH="/user/bin:$PATH"
+    export PATH
+    eval "$2"
+    exit $?
+fi
+printf 'args=%s|path=%s|shell=%s\n' "$*" "$PATH" "$SHELL"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = |path: &str, args: &[&str]| {
+        let out = std::process::Command::new(&login)
+            .args(args)
+            .env_clear()
+            .env("PATH", path)
+            .env("ORBIT_CONN_SHELL", &fake_shell)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let bin_str = bin.display().to_string();
+    for flag in ["-ilc", "-lc"] {
+        let got = run("/usr/bin:/bin", &[flag, "printf '%s' \"$PATH\""]);
+        assert_eq!(
+            got.split(':').next(),
+            Some(bin_str.as_str()),
+            "{flag} must place runtime bin first after profile evaluation: {got}"
+        );
+    }
+
+    for args in [&["-c", "echo hi"][..], &["-ic", "echo hi"][..], &[][..]] {
+        let got = run("/usr/bin:/bin", args);
+        assert!(
+            got.contains(&format!("|path={bin_str}:/usr/bin:/bin|")),
+            "non-login invocation {args:?} must add runtime bin: {got}"
+        );
+        assert!(
+            got.trim_end()
+                .ends_with(&format!("|shell={}", fake_shell.display())),
+            "SHELL must resolve to account shell: {got}"
+        );
+    }
+
+    // When runtime bin is already in PATH (e.g. after a selected PHP minor), keep order without duplicating.
+    let existing = format!("/opt/orbit-runtime/php/8.5/bin:{bin_str}:/usr/bin:/bin");
+    let got = run(&existing, &["-c", "echo hi"]);
+    assert!(
+        got.contains(&format!("|path={existing}|")),
+        "existing runtime bin must stay deduplicated and in place: {got}"
+    );
+}
+
 mod rollout;

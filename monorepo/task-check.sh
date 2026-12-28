@@ -115,7 +115,7 @@ else
   source="refs/remotes/origin/main"
 fi
 merge=$(git merge-base "$base" "$head") || fail "HEAD $head shares no history with $source ($base)"
-[ "$merge" != "$head" ] || fail "HEAD $head is already in $source ($base): no commit to check"
+[ "$merge" != "$head" ] || fail "HEAD $head is already in $source ($base): no commit to check (for uncommitted worktree changes, run: python3 monorepo/check.py plan --task-check --worktree)"
 
 # Steps and the tools they start call `python3` by name: a private link makes that the selected Python.
 shim=$(mktemp -d "${TMPDIR:-/tmp}/task-check.XXXXXX") || fail "cannot create a temporary folder in ${TMPDIR:-/tmp}"

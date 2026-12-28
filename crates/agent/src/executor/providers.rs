@@ -82,14 +82,20 @@ impl From<Unready> for &'static str {
 }
 
 // Conn captures login-shell PATH at startup and again on source-control
-// discovery. Prefix it after profile evaluation too. All other invocations
-// pass through to the account's original shell unchanged.
+// discovery, and agent tools or PTYs also invoke SHELL with -lc, -c, -ic or no
+// arguments. Keep the managed runtime bin on PATH for every invocation, and
+// prefix it after profile evaluation for login command shells.
 pub(crate) const LOGIN: &str = r#"#!/bin/sh
 SHELL=${ORBIT_CONN_SHELL:-/bin/bash}
 export SHELL
 unset ORBIT_CONN_SHELL
-if [ "$#" = 2 ] && [ "$1" = -ilc ]; then
-    exec "$SHELL" -ilc "export PATH=${0%/*}/bin:\$PATH; $2"
+bin=${0%/*}/bin
+case ":${PATH:-}:" in
+    *":$bin:"*) ;;
+    *) PATH="$bin${PATH:+:$PATH}"; export PATH ;;
+esac
+if [ "$#" = 2 ] && { [ "$1" = -ilc ] || [ "$1" = -lc ]; }; then
+    exec "$SHELL" "$1" "export PATH=$bin:\$PATH; $2"
 fi
 exec "$SHELL" "$@"
 "#;
