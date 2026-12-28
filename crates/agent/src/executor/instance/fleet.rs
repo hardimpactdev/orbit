@@ -21,18 +21,22 @@
 //! 3. The inner Hub answers `/api/v1/hub/status` with its database and NATS up; a kept runtime from before that
 //!    route answers `/api/v1/gateway/status`.
 //! 4. **Agents:** every node runs the Hub's agent (the SHA-256 of its running process's executable is that of
-//!    `/opt/orbit-agent/current/bin/orbit-agent` in the Hub's guest). The agent puts it on every node that does not
-//!    at once ([`SWITCH`], the tooling's own folder layout), and waits until each runs it and the Hub heard from it
-//!    since. After a runtime switch, the inner nodes are then joined again ([`FLEET_TOOL`] `join`, which changes
+//!    `/opt/orbit-agent/current/bin/orbit-agent` in the Hub's guest). Every guest mounts the container's one
+//!    `/srv/orbit-agent` read-only there, so a publish reaches them all. The nodes that run another agent restart at
+//!    once (`agents` of [`runtime::RUNTIME_REFRESH_SCRIPT`]), and the phase waits until each runs it and the Hub heard
+//!    from it since. A node that still has its own folder is converted first: the folder moves aside, and stays there
+//!    until 7. After a runtime switch, the inner nodes are then joined again ([`FLEET_TOOL`] `join`, which changes
 //!    nothing for a joined fleet and finds every agent already in place).
-//! 5. **Converge:** after any change in 2 or 4, or when the fleet was never converged with this runtime and agent, one
+//! 5. **Converge:** after any change in 2 or 4 (a conversion that is not finished yet counts), or when the fleet was never converged with this runtime and agent, one
 //!    full `node.converge` of every node ([`FLEET_TOOL`] `converge`), which brings each node's own `/opt/orbit-runtime`
 //!    and roles onto the new agent. A healthy Hub or a new agent binary alone does not show that.
 //! 6. **Proof:** every node is online, every role it holds is active, its health is `healthy` (the inner Hub found
 //!    every item it reported, its runtimes included, as wanted) and it runs the Hub's agent. Only then is the
 //!    converged runtime and agent recorded ([`marker`]), with the identity proved and where each binary came from
 //!    ([`provenance`]), so the seed and its copies carry the record; the pending publish is then dropped.
-//! 7. Only then trim obsolete agent builds in the switched app guests, preserving rollback targets.
+//! 7. Only then finish the conversions and delete the builds that nothing uses (`collect` of the same script), so
+//!    `/srv/orbit-runtime` and `/srv/orbit-agent` hold one build each. A build that a draining proxy still runs stays,
+//!    and the next phase collects it, also when that phase changes nothing.
 //!
 //! Every step is bounded ([`orbit_proto::nested_fleet::budget`]) and the phase as a whole is bounded by
 //! [`orbit_proto::nested_fleet::PHASE_SECONDS`], which the Hub's wait for the order covers with a margin.
@@ -69,11 +73,6 @@ use super::incus;
 /// The fan-out tooling the fleet carries (dev/fanout `orbit-runtime-refresh` and `fanout-fleet.py`).
 pub const RUNTIME_REFRESH: &str = "/usr/local/sbin/orbit-runtime-refresh";
 pub const FLEET_TOOL: &str = "/usr/local/sbin/fanout-fleet";
-const RETENTION_TOOL: &str = "/usr/local/sbin/agent-retention.py";
-const RETENTION: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../dev/fanout/agent-retention.py"
-));
 /// The inner Hub guest's runtime and agent folders.
 const RUNTIME_VERSION: &str = "/opt/orbit-runtime/current/VERSION";
 const RUNTIME_CURRENT: &str = "/opt/orbit-runtime/current";
@@ -674,6 +673,20 @@ fn hub_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
     }
 }
 
+/// Waits for [`hub_ready`] within [`HUB_WAIT`].
+fn wait_hub(sh: &mut impl Inside, fleet: &NestedFleet, budget: &Budget) -> Result<(), ActionError> {
+    let mut ready = hub_ready(sh, fleet);
+    for wait in ProbeBackoff::new(HUB_WAIT) {
+        if ready.is_ok() {
+            break;
+        }
+        budget.secs(sh, 0, "gateway")?;
+        sh.pause(wait);
+        ready = hub_ready(sh, fleet);
+    }
+    ready.map_err(|e| unhealthy("gateway", e))
+}
+
 fn tool(sh: &mut impl Inside, path: &str, check: &str) -> Result<(), ActionError> {
     sh.outer(30, &["test", "-x", path])
         .map(drop)
@@ -684,7 +697,6 @@ fn tool(sh: &mut impl Inside, path: &str, check: &str) -> Result<(), ActionError
 #[derive(Default)]
 pub(super) struct Tools {
     fleet: Option<String>,
-    retention: Option<String>,
     refresh: Option<String>,
 }
 
@@ -702,7 +714,6 @@ impl Tools {
         }
         let paths = [
             "dev/fanout/fanout-fleet.py",
-            "dev/fanout/agent-retention.py",
             "dev/fanout/orbit-runtime-refresh",
         ]
         .map(String::from);
@@ -710,12 +721,8 @@ impl Tools {
             orbit_git::source_files(&orbit_git::NodeSystem::new(), mirror, commit, &paths)
                 .map_err(|e| unhealthy("tooling", e))?;
         // Missing paths and symlinks have no content. Never follow a link or consult the work tree.
-        let [fleet, retention, refresh] = paths.map(|path| files.remove(&path).flatten()?.content);
-        Ok(Self {
-            fleet,
-            retention,
-            refresh,
-        })
+        let [fleet, refresh] = paths.map(|path| files.remove(&path).flatten()?.content);
+        Ok(Self { fleet, refresh })
     }
 }
 
@@ -789,7 +796,6 @@ fn read_records_and_sync_tools(
     let mut args = vec!["sh", "-c", READ_RECORDS, "sh", paths[0], paths[1], paths[2]];
     // Hash only the installed counterparts of available Git blobs, in the existing record read.
     let scripts = [
-        (RETENTION_TOOL, &tools.retention),
         (FLEET_TOOL, &tools.fleet),
         (RUNTIME_REFRESH, &tools.refresh),
     ]
@@ -823,43 +829,14 @@ if [ "$#" -eq 5 ]; then
 fi
 "#;
 
-/// Puts the Hub's agent on `nodes` at once, in the fan-out tooling's layout (`/opt/orbit-agent/<version>/bin`,
-/// `current` flipped, the unit restarted where it is enabled or active), with no pause between nodes.
-/// `$1` the Hub's guest, `$2` the agent's SHA-256, then the nodes.
-const SWITCH: &str = r#"set -eu
-A=/opt/orbit-agent
-gw=$1; want=$2; shift 2
-v=$(incus exec "$gw" -- readlink "$A/current" </dev/null)
-case "$v" in *[!0-9a-f]*|'') echo "invalid Hub agent build name" >&2; exit 1 ;; esac
-[ "${#v}" = 12 ] || exit 1
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-incus file pull "$gw$A/current/bin/orbit-agent" "$tmp/orbit-agent" </dev/null
-[ "$(sha256sum "$tmp/orbit-agent" | cut -d' ' -f1)" = "$want" ] || { echo "the Hub's agent changed while it was read" >&2; exit 1; }
-for n in "$@"; do
-  { incus file push --create-dirs --uid 0 --gid 0 --mode 0755 "$tmp/orbit-agent" "$n$A/$v/bin/.orbit-agent.new" </dev/null &&
-    incus exec "$n" -- sh -c "mv -f $A/$v/bin/.orbit-agent.new $A/$v/bin/orbit-agent &&
-      cd $A &&
-      { old=\$(readlink -n current 2>/dev/null && echo .) || old=unknown.;
-        case \$old in *[!0-9a-f.]*) old=unknown. ;; esac
-        echo previous \${old%.}; } &&
-      ln -sfn $v .current.new && mv -T .current.new current && if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then
-      systemctl stop orbit-agent.service >&2 &&
-      { date -u +%Y-%m-%dT%H:%M:%S.%NZ || :; } &&
-      systemctl start orbit-agent.service >&2
-    fi" </dev/null >"$tmp/$n.ts"
-  } >"$tmp/$n.log" 2>&1 &
-  echo "$! $n" >>"$tmp/pids"
-done
-failed=
-while read -r pid n; do wait "$pid" || failed="$failed $n: $(tail -n 3 "$tmp/$n.log" | tr '\n' ' ')"; done <"$tmp/pids"
-[ -z "$failed" ] || { echo "the switch failed on$failed" >&2; exit 1; }
-for n in "$@"; do
-  echo "published $n $v $(sed -n 's/^previous //p' "$tmp/$n.ts")"
-  stamp=$(sed -n '2p' "$tmp/$n.ts")
-  if [ -n "$stamp" ]; then echo "switched $n $stamp"; fi
-done
-"#;
+/// Runs a mode of the fleet's builds (`reserve`, `agents` or `collect`) on every node, always from this agent's own
+/// script: the one in the container can be from a commit or a seed before the shared mount.
+fn builds(sh: &mut impl Inside, nodes: &[String], secs: u64, mode: &str) -> Result<String, String> {
+    let script = runtime::RUNTIME_REFRESH_SCRIPT;
+    let mut argv = vec!["bash", "-c", script, RUNTIME_REFRESH, mode];
+    argv.extend(nodes.iter().map(String::as_str));
+    sh.outer(secs, &argv)
+}
 
 /// Whether the inner Hub shows `node` online and heard from it after `since`; a node it does not know (404) counts,
 /// as the join adds it.
@@ -881,35 +858,53 @@ fn heard_since(
     }
 }
 
-/// Switches `behind` to the Hub's agent `wanted` at once ([`SWITCH`]); then waits until each node whose agent unit
-/// ran before runs `wanted` and the Hub heard from every node since.
+/// Puts every node on the Hub's agent `wanted` through the shared mount (`agents` in [`builds`], which refuses a wrong
+/// mount of any guest before it stops anything); then waits until each node that changed runs it and the Hub heard from
+/// it since. A NATS or Hub that a kept runtime still ran from the previous build moves first, and the Hub is ready again
+/// before anything else. `behind` are the nodes that ran another agent, with what they ran. Answers whether an agent
+/// changed: an unfinished conversion counts, also where the agent already matched, so the roles converge after it.
 fn switch_agents(
     sh: &mut impl Inside,
     fleet: &NestedFleet,
     behind: &[(&str, Option<String>)],
     wanted: &str,
     budget: &Budget,
-) -> Result<String, ActionError> {
+) -> Result<bool, ActionError> {
     let secs = budget.secs(sh, budget::AGENTS, "agent")?;
-    let mut argv = vec!["sh", "-c", SWITCH, "sh", fleet.hub.as_str(), wanted];
-    argv.extend(behind.iter().map(|(n, _)| *n));
-    let output = sh.outer(secs, &argv).map_err(|e| unhealthy("agent", e))?;
+    let output = builds(sh, &fleet.nodes, secs, "agents").map_err(|e| unhealthy("agent", e))?;
     let fallback = sh.wall();
     // The guests share CLOCK_REALTIME. The old process was gone before this stamp.
-    let stopped: BTreeMap<&str, DateTime<Utc>> = output
-        .lines()
-        .filter_map(|line| {
-            let (node, stamp) = line.strip_prefix("switched ")?.split_once(' ')?;
-            Some((node, stamp.parse().ok()?))
-        })
+    let mut stopped = BTreeMap::new();
+    let mut moved = false;
+    for line in output.lines() {
+        match line.split(' ').collect::<Vec<_>>()[..] {
+            // A node that was converted and then switched prints both, the later time last.
+            ["switched" | "converted", node, stamp] => {
+                let stamp: DateTime<Utc> = stamp
+                    .parse()
+                    .map_err(|_| unhealthy("agent", format_args!("{node} gave no stop time")))?;
+                stopped.insert(node, stamp);
+            }
+            ["moved", _] => moved = true,
+            _ => {}
+        }
+    }
+    if moved {
+        wait_hub(sh, fleet, budget)?;
+    }
+    let before = |node: &str| behind.iter().find(|(n, _)| *n == node);
+    let mut pending: Vec<&str> = fleet
+        .nodes
+        .iter()
+        .map(String::as_str)
+        .filter(|n| before(n).is_some() || stopped.contains_key(n))
         .collect();
-    let mut pending: Vec<&str> = behind.iter().map(|(n, _)| *n).collect();
+    let changed = !pending.is_empty();
     for read in 0..SWITCH_READS {
         pending.retain(|node| {
-            let ran = behind
-                .iter()
-                .any(|(n, before)| n == node && before.is_some());
-            let runs = !ran || running_agent(sh, node).as_deref() == Some(wanted);
+            // Only a node without an agent unit yet, which the join adds, has none to run.
+            let absent = matches!(before(node), Some((_, None))) && !stopped.contains_key(node);
+            let runs = absent || running_agent(sh, node).as_deref() == Some(wanted);
             let since = stopped.get(node).copied().unwrap_or(fallback);
             !(runs && heard_since(sh, fleet, node, since))
         });
@@ -920,7 +915,7 @@ fn switch_agents(
         sh.pause(SWITCH_PAUSE);
     }
     if pending.is_empty() {
-        Ok(output)
+        Ok(changed)
     } else {
         Err(unhealthy(
             "agent",
@@ -932,45 +927,23 @@ fn switch_agents(
     }
 }
 
-/// Both switchers report the previous link at activation. Never let their output select a guest
-/// or a path. Missing or ambiguous evidence leaves the guest alone.
-fn trim_agents(
-    sh: &mut impl Inside,
-    fleet: &NestedFleet,
-    budget: &Budget,
-    switched: &str,
-    joined: &str,
-) {
-    let valid =
-        |id: &str| id.len() == 12 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
-    for node in &fleet.nodes {
-        if node == &fleet.hub {
-            continue;
+/// Finishes the conversions and deletes the builds nothing uses, once the fleet is proved and recorded. Answers whether
+/// each folder now holds one build. What stays is safe and the next phase tries again, so it never fails a proved fleet.
+fn collect_builds(sh: &mut impl Inside, fleet: &NestedFleet, budget: &Budget) -> bool {
+    let done = budget
+        .secs(sh, 120, "builds")
+        .map_err(|e| e.to_string())
+        .and_then(|secs| builds(sh, &fleet.nodes, secs, "collect"));
+    match done {
+        Ok(out) if out.trim().is_empty() => true,
+        Ok(out) => {
+            tracing::info!(builds = %out.trim(), "previous fleet builds are still in use");
+            false
         }
-        let prefix = format!("published {node} ");
-        let mut reports = switched
-            .lines()
-            .chain(joined.lines())
-            .filter_map(|line| line.strip_prefix(&prefix));
-        let Some(report) = reports.next() else {
-            continue;
-        };
-        if reports.next().is_none()
-            && let Some((new, previous)) = report.split_once(' ')
-            && valid(new)
-            && valid(previous)
-            && let Ok(secs) = budget.secs(sh, 30, "agent cleanup")
-            && sh
-                .in_guest(
-                    node,
-                    secs,
-                    &["python3", "-I", "-c", RETENTION, new, previous],
-                )
-                .is_ok()
-        {
-            continue;
+        Err(error) => {
+            tracing::warn!(%error, "previous fleet builds were not collected");
+            false
         }
-        tracing::warn!(%node, "guest agent cleanup incomplete");
     }
 }
 
@@ -1023,6 +996,7 @@ pub fn converge(
             identity: &before,
             record,
             pending,
+            nodes: &fleet.nodes,
         },
         origin,
         &records.staging,
@@ -1064,19 +1038,10 @@ pub fn converge(
 
     let runtime_ms = lap(sh.now());
     // 3. The inner Hub answers with its database and NATS up.
-    let mut ready = hub_ready(sh, fleet);
-    for wait in ProbeBackoff::new(HUB_WAIT) {
-        if ready.is_ok() {
-            break;
-        }
-        budget.secs(sh, 0, "gateway")?;
-        sh.pause(wait);
-        ready = hub_ready(sh, fleet);
-    }
-    ready.map_err(|e| unhealthy("gateway", e))?;
+    wait_hub(sh, fleet, &budget)?;
 
     let hub_ready_ms = lap(sh.now());
-    // 4. Every node runs the Hub's agent: the ones that do not switch at once; after a runtime switch, the join.
+    // 4. Every node runs the Hub's agent from the shared mount; after a runtime switch, the join.
     let wanted = if rt.expected.is_none() && !before.agent.is_empty() {
         Some(before.agent)
     } else {
@@ -1100,19 +1065,16 @@ pub fn converge(
             behind.push((node.as_str(), runs));
         }
     }
-    let mut switched = String::new();
-    if !behind.is_empty() {
-        switched = switch_agents(sh, fleet, &behind, &wanted, &budget)?;
+    if switch_agents(sh, fleet, &behind, &wanted, &budget)? {
         changed.push("agents");
     }
     let agents_ms = lap(sh.now());
     // A publish that completed before an earlier attempt failed is joined again too: its join may not have run.
-    let mut joined = String::new();
     if rt.published || rt.kept == Some("pending") {
         tool(sh, FLEET_TOOL, "join")?;
         let secs = budget.secs(sh, budget::JOIN, "join")?;
-        joined = sh
-            .outer(secs, &[FLEET_TOOL, "join", "--defer-prune"])
+        // The flag leaves the agents, which are in place, to this phase.
+        sh.outer(secs, &[FLEET_TOOL, "join", "--defer-prune"])
             .map_err(|e| unhealthy("join", e))?;
     }
 
@@ -1207,13 +1169,14 @@ pub fn converge(
     )
     .map_err(|e| unhealthy("record", e))?;
     let record_ms = lap(sh.now());
-    trim_agents(sh, fleet, &budget, &switched, &joined);
+    let collected = collect_builds(sh, fleet, &budget);
     Ok(json!({
         "commit": commit,
         "started": started,
         "changed": changed,
         "converged": converged,
         "runtime": rt.value(),
+        "collected": collected,
         "nodes": fleet.nodes,
         "timings": {
             "start_ms": start_ms,
@@ -1360,7 +1323,7 @@ pub fn start(sh: &mut impl Inside, hub: &str, mut guests: &[&str]) -> Result<(),
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::published::{Binary, Fetched};
     use super::*;
     use std::collections::BTreeMap;
@@ -1593,7 +1556,7 @@ systemctl() {{
 
     /// An inner fleet in memory: what each request answers, and every request made.
     #[derive(Default)]
-    struct Fleet {
+    pub(in super::super) struct Fleet {
         runtime_commit: String,
         runtime_id: String,
         hub_agent: String,
@@ -1608,7 +1571,7 @@ systemctl() {{
         pushed_tools: Vec<(String, Vec<u8>)>,
         tools: BTreeMap<String, Vec<u8>>,
         push_tool_error: Option<String>,
-        ran: Vec<String>,
+        pub(in super::super) ran: Vec<String>,
         pauses: u32,
         stopped: Vec<String>,
         /// Guests whose start or stop fails.
@@ -1640,9 +1603,22 @@ systemctl() {{
         /// Nodes whose agent never reports after a switch.
         silent: Vec<String>,
         fail_switch: bool,
+        fail_converge: bool,
         fail_persist: bool,
-        switch_output: String,
-        join_output: String,
+        /// What `agents` prints instead of the switches it made.
+        switch_output: Option<String>,
+        /// Nodes whose conversion to the shared mount is not finished: `collect` finishes them.
+        pub(in super::super) converting: Vec<String>,
+        /// What `collect` prints, or why it fails.
+        pub(in super::super) collects: Option<Result<String, String>>,
+        /// A guest's mount is not the read-only outer folder.
+        wrong_mount: bool,
+        /// The Hub's guest runs NATS from the previous build, with the bytes of the current one.
+        pinned_nats: bool,
+        /// Status reads that find the Hub without NATS after it moved.
+        nats_moves: u32,
+        /// `reserve` finds no room.
+        no_room: bool,
         seen: BTreeMap<String, DateTime<Utc>>,
         batches: Vec<(bool, Vec<String>)>,
         /// Health reads move on only after a converge.
@@ -1799,10 +1775,6 @@ systemctl() {{
         fn in_guest(&mut self, guest: &str, _secs: u64, argv: &[&str]) -> Result<String, String> {
             self.ran.push(format!("{guest}: {}", argv.join(" ")));
             match argv {
-                ["python3", "-I", "-c", RETENTION, _, _] => {
-                    assert!(!self.provenance.is_empty() && self.pending.is_empty());
-                    Ok(String::new())
-                }
                 ["cat", RUNTIME_VERSION] => Ok(format!("commit={}\n", self.runtime_commit)),
                 ["df", "-B1", "--output=avail", "--", "/"] => Ok(format!(
                     "       Avail\n{}\n",
@@ -1869,7 +1841,8 @@ systemctl() {{
                     if url.ends_with("/hub/status")
                         || (self.former_routes && url.ends_with("/gateway/status"))
                     {
-                        let nats = !self.nats_down;
+                        let nats = !self.nats_down && self.nats_moves == 0;
+                        self.nats_moves = self.nats_moves.saturating_sub(1);
                         return Ok(
                             json!({"data": {"database_ok": true, "nats_connected": nats}})
                                 .to_string(),
@@ -2061,24 +2034,83 @@ systemctl() {{
                     self.running_hub = self.units_stuck.then_some(old);
                     Ok(String::new())
                 }
-                ["sh", "-c", SWITCH, "sh", _, want, nodes @ ..] => {
+                [
+                    "bash",
+                    "-c",
+                    runtime::RUNTIME_REFRESH_SCRIPT,
+                    RUNTIME_REFRESH,
+                    "reserve",
+                    "app-dev",
+                    "app-prod",
+                ] => {
+                    if self.no_room {
+                        return Err("no third build".into());
+                    }
+                    Ok(format!(
+                        "{}\n",
+                        json!({"runtime_id": LIVE, "agent_id": LIVE})
+                    ))
+                }
+                [
+                    "bash",
+                    "-c",
+                    runtime::RUNTIME_REFRESH_SCRIPT,
+                    RUNTIME_REFRESH,
+                    "agents",
+                    nodes @ ..,
+                ] => {
                     if self.fail_switch {
                         return Err("switch failed".into());
                     }
-                    for node in nodes {
-                        self.node_agents
-                            .insert((*node).to_owned(), (*want).to_owned());
+                    if self.wrong_mount {
+                        return Err("app-dev: its agent device is not /srv/orbit-agent".into());
                     }
-                    Ok(self.switch_output.clone())
+                    let stamp = self.wall_now().to_rfc3339();
+                    let mut out = String::new();
+                    if std::mem::take(&mut self.pinned_nats) {
+                        self.nats_moves = 2;
+                        out += "moved nats-server\n";
+                    }
+                    for node in nodes {
+                        if self.converting.iter().any(|n| n == node) {
+                            out += &format!("converted {node} {stamp}\n");
+                        }
+                        let runs = self
+                            .node_agents
+                            .insert((*node).into(), self.hub_agent.clone());
+                        if runs.as_ref() != Some(&self.hub_agent) {
+                            out += &format!("switched {node} {stamp}\n");
+                        }
+                    }
+                    Ok(self.switch_output.clone().unwrap_or(out))
+                }
+                [
+                    "bash",
+                    "-c",
+                    runtime::RUNTIME_REFRESH_SCRIPT,
+                    RUNTIME_REFRESH,
+                    "collect",
+                    ..,
+                ] => {
+                    assert!(!self.provenance.is_empty() && self.pending.is_empty());
+                    assert!(!self.pinned_nats, "NATS moves before the collection");
+                    let done = self.collects.clone().unwrap_or(Ok(String::new()));
+                    if done.is_ok() {
+                        self.converting.clear();
+                    }
+                    done
                 }
                 [FLEET_TOOL, "converge"] => {
+                    if self.fail_converge {
+                        return Err("converge failed".into());
+                    }
                     self.converged = true;
                     if let Some(free) = &mut self.hub_free {
                         *free = free.saturating_sub(self.converge_uses);
                     }
                     Ok(String::new())
                 }
-                [FLEET_TOOL, "join", "--defer-prune"] => Ok(self.join_output.clone()),
+                [FLEET_TOOL, "join", "--defer-prune"] => Ok(String::new()),
                 ["cat", MARKER] => Ok(self.marker.clone()),
                 ["cat", RECORD] => Ok(self.provenance.clone()),
                 ["cat", PENDING] => Ok(self.pending.clone()),
@@ -2167,6 +2199,15 @@ systemctl() {{
                 sha256: "d".repeat(64),
             })
         }
+    }
+
+    /// [`converge`] of a proved fleet at its commit, whose agents, runtime and records all match.
+    pub(in super::super) fn unchanged() -> Fleet {
+        recorded()
+    }
+
+    pub(in super::super) fn converge_unchanged(sh: &mut Fleet) -> Result<Value, ActionError> {
+        converge(sh, &fleet(), C1, &records(), Origin::local())
     }
 
     fn fleet() -> NestedFleet {
@@ -2270,6 +2311,14 @@ systemctl() {{
 
     fn ran(sh: &Fleet, part: &str) -> bool {
         sh.ran.iter().any(|r| r.contains(part))
+    }
+
+    /// The start of a run of the builds script's `mode` in [`Fleet::ran`].
+    fn builds_run(mode: &str) -> String {
+        format!(
+            "bash -c {} {RUNTIME_REFRESH} {mode} app-dev app-prod",
+            runtime::RUNTIME_REFRESH_SCRIPT
+        )
     }
 
     fn proved(sh: &Fleet) -> runtime::Record {
@@ -2467,12 +2516,13 @@ systemctl() {{
         assert!(at(&sh, &format!("push_tool {RUNTIME_REFRESH}")) < at(&sh, RUNTIME_REFRESH));
         assert_eq!(sh.pushed_tools.len(), 1);
         assert_eq!(sh.pushed_tools[0].0, RUNTIME_REFRESH);
-        assert_eq!(sh.pushed_tools[0].1, runtime::RUNTIME_REFRESH_SCRIPT);
-        // Every stale node switches in one step, before the join, which then finds every agent in place.
-        assert!(at(&sh, RUNTIME_REFRESH) < at(&sh, "sh -c set -eu\nA=/opt/orbit-agent"));
-        assert!(
-            at(&sh, "sh -c set -eu\nA=/opt/orbit-agent") < at(&sh, &format!("{FLEET_TOOL} join"))
+        assert_eq!(
+            sh.pushed_tools[0].1,
+            runtime::RUNTIME_REFRESH_SCRIPT.as_bytes()
         );
+        // Every stale node switches in one step, before the join, which then finds every agent in place.
+        assert!(at(&sh, RUNTIME_REFRESH) < at(&sh, &builds_run("agents")));
+        assert!(at(&sh, &builds_run("agents")) < at(&sh, &format!("{FLEET_TOOL} join")));
         assert!(!ran(&sh, &format!("{FLEET_TOOL} agents")));
         assert!(
             at(&sh, &format!("{FLEET_TOOL} join")) < at(&sh, &format!("{FLEET_TOOL} converge"))
@@ -2530,7 +2580,7 @@ systemctl() {{
         assert_eq!(err.code(), UNHEALTHY);
         assert!(err.message().contains("nats_connected false"), "{err}");
         assert!(!sh.ran.iter().any(|r| r.starts_with(FLEET_TOOL)));
-        assert!(!ran(&sh, "A=/opt/orbit-agent"));
+        assert!(!ran(&sh, &builds_run("agents")));
         assert_eq!(sh.marker, format!("{LIVE}:{OLD}\n"));
     }
 
@@ -2566,7 +2616,7 @@ systemctl() {{
         assert!(
             !sh.ran
                 .iter()
-                .any(|r| r.starts_with("su ") || r.contains(FLEET_TOOL) || r.contains("A=/opt"))
+                .any(|r| r.starts_with("su ") || r.starts_with(FLEET_TOOL))
         );
     }
 
@@ -2663,7 +2713,7 @@ systemctl() {{
         assert!(
             !sh.ran
                 .iter()
-                .any(|r| r == RUNTIME_REFRESH || r.contains(FLEET_TOOL))
+                .any(|r| r == RUNTIME_REFRESH || r.starts_with(FLEET_TOOL))
         );
         let record = proved(&sh);
         assert_eq!(record.commit, C2);
@@ -2717,9 +2767,11 @@ systemctl() {{
         assert_eq!(out["converged"], false);
         assert_eq!(builds.reads, 0);
         assert!(sh.planned.is_empty() && sh.built.is_empty());
-        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH
-            || r.contains(FLEET_TOOL)
-            || r.contains("A=/opt/orbit-agent")));
+        assert!(
+            !sh.ran
+                .iter()
+                .any(|r| r == RUNTIME_REFRESH || r.starts_with(FLEET_TOOL))
+        );
 
         // A record of another identity proves nothing: a runtime moved after the record, or a Hub that runs an
         // older binary than `current`. The copy then builds.
@@ -2763,9 +2815,11 @@ systemctl() {{
         assert_eq!(out["converged"], false);
         assert_eq!(builds.reads, 0);
         assert!(sh.built.is_empty() && sh.pushed.is_empty() && sh.pending.is_empty());
-        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH
-            || r.contains(FLEET_TOOL)
-            || r.contains("A=/opt/orbit-agent")));
+        assert!(
+            !sh.ran
+                .iter()
+                .any(|r| r == RUNTIME_REFRESH || r.starts_with(FLEET_TOOL))
+        );
         assert_eq!(
             sh.pauses, 9,
             "three retries for each of the three guests, no fixed wait"
@@ -2785,9 +2839,11 @@ systemctl() {{
         assert_eq!(out["converged"], false);
         assert_eq!(sh.pauses, 3, "one retry for each read mid-restart");
         assert!(sh.built.is_empty() && sh.pending.is_empty());
-        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH
-            || r.contains(FLEET_TOOL)
-            || r.contains("A=/opt/orbit-agent")));
+        assert!(
+            !sh.ran
+                .iter()
+                .any(|r| r == RUNTIME_REFRESH || r.starts_with(FLEET_TOOL))
+        );
     }
 
     /// A fleet about to run out of disk fails before the runtime step and names what is full.
@@ -3430,47 +3486,24 @@ systemctl() {{
     }
 
     #[test]
-    fn switch_stages_and_renames_the_agent_before_activation() {
-        let (push, activate) = SWITCH.split_once(r#"incus exec "$n" -- sh -c"#).unwrap();
-        assert!(push.contains(r#""$tmp/orbit-agent" "$n$A/$v/bin/.orbit-agent.new""#));
-        assert!(!push.contains(r#""$n$A/$v/bin/orbit-agent""#));
-        let (install, restart) = activate.split_once("mv -T .current.new current").unwrap();
-        assert!(install.contains("mv -f $A/$v/bin/.orbit-agent.new $A/$v/bin/orbit-agent &&"));
-        assert!(install.contains("readlink -n current"));
-        assert!(restart.contains("systemctl stop orbit-agent.service"));
-    }
-
-    #[test]
-    fn only_trim_switched_guests_after_the_final_proof_and_record() {
-        let publication = || Fleet {
-            switch_output: format!("published app-dev {PUBLISHED} {LIVE}\n"),
-            join_output: format!(
-                "published app-prod {PUBLISHED} {LIVE}\npublished gateway {PUBLISHED} {LIVE}\n"
-            ),
-            ..stale()
-        };
-        let mut sh = publication();
-        converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
-        let saved = at(&sh, &format!("sh -c {PERSIST} sh {RECORD}"));
-        for node in ["app-dev", "app-prod"] {
-            assert!(
-                saved
-                    < at(
-                        &sh,
-                        &format!("{node}: python3 -I -c {RETENTION} {PUBLISHED} {LIVE}")
-                    )
-            );
-        }
-        assert_eq!(sh.ran.iter().filter(|r| r.contains(RETENTION)).count(), 2);
+    fn builds_are_collected_only_after_the_final_proof_and_record() {
+        let mut sh = stale();
+        let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        assert_eq!(out["collected"], true);
+        assert!(at(&sh, &format!("sh -c {PERSIST} sh {RECORD}")) < at(&sh, &builds_run("collect")));
 
         for mut failed in [
             Fleet {
                 fail_switch: true,
-                ..publication()
+                ..stale()
             },
             Fleet {
                 silent: vec!["app-dev".into()],
-                ..publication()
+                ..stale()
+            },
+            Fleet {
+                fail_converge: true,
+                ..stale()
             },
             Fleet {
                 health: [
@@ -3478,48 +3511,174 @@ systemctl() {{
                     ("app-prod".into(), vec!["healthy"]),
                 ]
                 .into(),
-                ..publication()
+                ..stale()
             },
             Fleet {
                 fail_persist: true,
-                ..publication()
+                ..stale()
             },
         ] {
             assert!(converge(&mut failed, &fleet(), C2, &records(), Origin::local()).is_err());
-            assert!(!ran(&failed, RETENTION));
+            assert!(!ran(&failed, &builds_run("collect")));
         }
+    }
+
+    /// A build that a draining proxy holds, or evidence that cannot be read, leaves a proved fleet proved. A later phase
+    /// that changes nothing collects it.
+    #[test]
+    fn a_no_op_phase_collects_what_an_earlier_one_deferred() {
+        let mut sh = recorded();
+        for (collects, collected) in [
+            (
+                Some(Ok("deferred /srv/orbit-agent/0123456789ab\n".into())),
+                false,
+            ),
+            (
+                Some(Err("app-dev: orbit-proxy has no main process".into())),
+                false,
+            ),
+            (None, true),
+        ] {
+            sh.collects = collects;
+            let out = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+            assert_eq!(out["changed"], json!([]));
+            assert_eq!(out["converged"], false);
+            assert_eq!(out["collected"], collected);
+        }
+    }
+
+    /// A node converted to the shared mount converges its roles even when its agent, the runtime and the marker already
+    /// matched, and so does the retry of a phase that stopped before the conversion was finished.
+    #[test]
+    fn a_conversion_forces_the_role_converge_until_it_is_finished() {
+        let mut sh = recorded();
+        sh.converting = vec!["app-dev".into(), "app-prod".into()];
+        sh.fail_persist = true;
+        converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+        assert!(ran(&sh, &format!("{FLEET_TOOL} converge")));
+
+        sh.fail_persist = false;
+        sh.ran.clear();
+        let out = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert_eq!(out["changed"], json!(["agents"]));
+        assert_eq!(out["converged"], true);
+
+        let out = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        assert_eq!(out["changed"], json!([]));
+        assert_eq!(out["converged"], false);
+
+        // A converted node that does not report on the shared agent, only from before its stop, fails before its
+        // conversion is finished.
+        sh.converting = vec!["app-dev".into()];
+        sh.silent = vec!["app-dev".into()];
+        sh.ran.clear();
+        let err = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+        assert!(err.message().contains("app-dev did not run"), "{err}");
+        assert!(!ran(&sh, &builds_run("collect")));
+    }
+
+    /// A kept runtime whose NATS still runs from the previous build: it moves, the Hub is ready again before anything
+    /// follows, and nothing is built, published or converged. The next pass leaves it alone.
+    #[test]
+    fn a_kept_runtime_moves_a_nats_of_the_previous_build_and_collects() {
+        let mut sh = recorded();
+        sh.pinned_nats = true;
+        let out = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert_eq!(
+            (&out["changed"], &out["collected"]),
+            (&json!([]), &json!(true))
+        );
+        assert_eq!(sh.pauses, 2, "two reads found the Hub without NATS");
+        assert!(sh.built.is_empty() && !sh.ran.iter().any(|r| r.starts_with(FLEET_TOOL)));
+        sh.pauses = 0;
+        converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        assert_eq!(sh.pauses, 0);
+
+        // A Hub that does not come back fails the phase.
+        sh.pinned_nats = true;
+        sh.nats_down = true;
+        converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+    }
+
+    /// A wrong mount fails a phase that has nothing else to do, before it records success or converges.
+    #[test]
+    fn a_wrong_mount_fails_a_kept_runtime_and_persists_nothing() {
+        let mut sh = recorded();
+        sh.wrong_mount = true;
+        let err = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert!(err.message().contains("its agent device is not"), "{err}");
+        assert!(!ran(&sh, PERSIST) && !ran(&sh, &builds_run("collect")));
+        assert!(!sh.ran.iter().any(|r| r.starts_with(FLEET_TOOL)));
+    }
+
+    /// The room for a publish is made while the record of an earlier one that was never proved is still there. Without
+    /// room nothing is recorded or published.
+    #[test]
+    fn a_publish_makes_room_before_it_replaces_the_pending_record() {
+        let mut sh = stale();
+        converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        let pending = at(&sh, &format!("sh -c {PERSIST} sh {PENDING}"));
+        assert!(at(&sh, &builds_run("reserve")) < pending && pending < at(&sh, RUNTIME_REFRESH));
+        assert!(
+            sh.ran[pending].contains(&json!({"runtime_id": LIVE, "agent_id": LIVE}).to_string()),
+            "the record says what was proved before it"
+        );
+
+        let mut full = stale();
+        full.no_room = true;
+        full.pending = "earlier".into();
+        let err = converge(&mut full, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+        assert!(err.message().contains("no third build"), "{err}");
+        assert_eq!(full.pending, "earlier");
+        assert!(!full.ran.iter().any(|r| r == RUNTIME_REFRESH));
     }
 
     #[test]
     fn switch_accepts_only_heartbeats_after_each_nodes_stop() {
         let mut sh = Fleet {
             health: healthy(),
+            hub_agent: NEW.into(),
+            node_agents: agents(OLD, OLD),
             ..Fleet::default()
         };
         let dev = sh.wall() - chrono::Duration::seconds(3);
         let prod = dev + chrono::Duration::seconds(1);
         let behind = [("app-dev", None), ("app-prod", None)];
         let budget = Budget(sh.now() + Duration::from_secs(PHASE_SECONDS));
-        sh.switch_output = format!(
+        sh.switch_output = Some(format!(
             "switched app-prod {}\nswitched app-dev {}\n",
             prod.to_rfc3339(),
             dev.to_rfc3339()
-        );
+        ));
         sh.seen
             .insert("app-dev".into(), dev + chrono::Duration::milliseconds(100));
         sh.seen.insert(
             "app-prod".into(),
             prod + chrono::Duration::milliseconds(100),
         );
-        switch_agents(&mut sh, &fleet(), &behind, NEW, &budget).unwrap();
+        assert!(switch_agents(&mut sh, &fleet(), &behind, NEW, &budget).unwrap());
         assert_eq!(sh.pauses, 0);
         sh.seen.insert("app-prod".into(), prod);
         sh.seen
             .insert("app-dev".into(), dev - chrono::Duration::milliseconds(1));
         let err = switch_agents(&mut sh, &fleet(), &behind, NEW, &budget).unwrap_err();
         assert!(err.message().contains("app-dev, app-prod"));
-        sh.switch_output.clear();
+        // Without a stop time only a heartbeat from after the switch counts, and an unreadable one is refused.
+        sh.switch_output = Some(String::new());
         sh.seen.insert("app-dev".into(), prod);
+        assert!(switch_agents(&mut sh, &fleet(), &behind[..1], NEW, &budget).is_err());
+        assert!(!switch_agents(&mut sh, &fleet(), &[], NEW, &budget).unwrap());
+        // A converted node reports the stop of the agent on its own folder: an earlier heartbeat does not count.
+        sh.switch_output = Some(format!("converted app-dev {}\n", dev.to_rfc3339()));
+        sh.seen.insert("app-dev".into(), dev);
+        assert!(switch_agents(&mut sh, &fleet(), &[], NEW, &budget).is_err());
+        sh.seen
+            .insert("app-dev".into(), dev + chrono::Duration::milliseconds(1));
+        assert!(switch_agents(&mut sh, &fleet(), &[], NEW, &budget).unwrap());
+        sh.switch_output = Some("switched app-dev yesterday\n".into());
         assert!(switch_agents(&mut sh, &fleet(), &behind[..1], NEW, &budget).is_err());
     }
 
@@ -3552,13 +3711,8 @@ systemctl() {{
         .settled();
         let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
         assert_eq!(out["changed"], json!(["agents"]));
-        let switches: Vec<_> = sh
-            .ran
-            .iter()
-            .filter(|r| r.contains("A=/opt/orbit-agent"))
-            .collect();
-        assert_eq!(switches.len(), 1);
-        assert!(switches[0].ends_with(&format!("gateway {NEW} app-dev app-prod")));
+        let switches = sh.ran.iter().filter(|r| **r == builds_run("agents"));
+        assert_eq!(switches.count(), 1);
         assert_eq!(sh.pauses, 0);
         assert!(!ran(&sh, &format!("{FLEET_TOOL} join")));
 
@@ -3779,7 +3933,6 @@ systemctl() {{
         fs::create_dir_all(&dir).unwrap();
         git(&["init", "-q", "-b", "main"]);
         fs::write(dir.join("fanout-fleet.py"), "fleet").unwrap();
-        fs::write(dir.join("agent-retention.py"), "script").unwrap();
         git(&["add", "dev"]);
         git(&["commit", "-qm", "before refresh"]);
         let older = git(&["rev-parse", "HEAD"]);
@@ -3795,7 +3948,6 @@ systemctl() {{
         let old = Tools::for_deploy(url, mirror, Some(&older), &older).unwrap();
         assert_eq!(old.fleet.as_deref(), Some("fleet"));
         assert!(old.refresh.is_none());
-        assert_eq!(old.retention.as_deref(), Some("script"));
         let tools = Tools::for_deploy(url, mirror, Some(&head), &head).unwrap();
         assert!(tools.fleet.is_none());
         assert_eq!(tools.refresh.as_deref(), Some("refresh"));
@@ -3805,7 +3957,7 @@ systemctl() {{
             ("https://github.com/fork/orbit", Some(head.as_str())),
         ] {
             let tools = Tools::for_deploy(repo, mirror, verified, &head).unwrap();
-            assert!(tools.fleet.is_none() && tools.refresh.is_none() && tools.retention.is_none());
+            assert!(tools.fleet.is_none() && tools.refresh.is_none());
         }
     }
 
@@ -3814,7 +3966,6 @@ systemctl() {{
         let origin = || Origin {
             tools: Tools {
                 fleet: Some("fleet".into()),
-                retention: Some("retention".into()),
                 refresh: Some("refresh".into()),
             },
             ..Origin::local()
@@ -3824,7 +3975,6 @@ systemctl() {{
         assert_eq!(
             sh.pushed_tools,
             [
-                (RETENTION_TOOL.into(), b"retention".to_vec()),
                 (FLEET_TOOL.into(), b"fleet".to_vec()),
                 (RUNTIME_REFRESH.into(), b"refresh".to_vec())
             ]

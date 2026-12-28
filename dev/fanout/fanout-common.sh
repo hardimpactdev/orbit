@@ -448,10 +448,20 @@ runtime_stale_reason() { # runtime_stale_reason <ct>
 
 # The release build of HEAD (gateway and agent) as agent in the container, under the host's cargo slots and guard, then the
 # runtime folder switched and the inner services restarted (orbit-runtime-refresh). Skipped when the runtime fits HEAD.
+# A publish of HEAD that was cut off, or never proved, runs again from the binaries it had: VERSION moves first, so a
+# runtime that fits HEAD can still miss its agent or its restarts.
 runtime_install() { # runtime_install <ct> [force]
-  local ct=$1 force=${2:-0} reason jobs
+  local ct=$1 force=${2:-0} reason jobs unproved=1
   local hub_package=orbit-hub agent_package=orbit-agent
+  tooling_push "$ct"
+  if [ "$DRY_RUN" != 1 ]; then unproved=0; cx "$ct" "$RUNTIME_REFRESH" resume || unproved=$?; fi
+  if [ "$unproved" = 0 ] && [ "$force" != 1 ]; then
+    say "$ct: finishing the publish of HEAD that is not proved yet; no build"
+    runtime_publish "$ct"
+    return 0
+  fi
   reason=$(runtime_stale_reason "$ct")
+  [ "$unproved" != 3 ] || reason=${reason:-the last publish was not finished, and its binaries are gone}
   if [ -z "$reason" ] && [ "$force" != 1 ]; then
     say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
     return 0
@@ -468,9 +478,14 @@ runtime_install() { # runtime_install <ct> [force]
   as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 MIG_CARGO_MIN_DISK_GB=5 nice -n 10 \
     dev/cargo.sh build --locked --release -p "$hub_package" -p "$agent_package" || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
+  runtime_publish "$ct"
+}
+
+# target/release published and the inner Hub's own settings ensured.
+runtime_publish() { # runtime_publish <ct>
+  local ct=$1
   hub_env_ensure "$ct"
   hub_proxy_ensure "$ct"
-  tooling_push "$ct"
   cx "$ct" "$RUNTIME_REFRESH" || die "orbit-runtime-refresh failed in $ct"
   hub_db_ready "$ct"
   nats_auth_ensure "$ct"
@@ -686,7 +701,6 @@ hub_db_ready() { ig "$1" "$INNER_HUB" sh -c "$HUB_DB_SH" | sed "s/^/[$PROG] $1 i
 # The container's copies of the fan-out tools it runs itself: the runtime refresh, the fleet tool and the inner setup.
 tooling_push() { # tooling_push <ct>
   run inc file push "$FANOUT_HERE/orbit-runtime-refresh" "$1$RUNTIME_REFRESH" --mode 0755 --uid 0 --gid 0
-  run inc file push "$FANOUT_HERE/agent-retention.py" "$1/usr/local/sbin/agent-retention.py" --mode 0755 --uid 0 --gid 0
   run inc file push "$FANOUT_HERE/fanout-fleet.py" "$1$FLEET_TOOL" --mode 0755 --uid 0 --gid 0
   run inc file push "$FANOUT_HERE/inner-setup.sh" "$1/root/inner-setup.sh" --mode 0755 --uid 0 --gid 0
 }
@@ -703,12 +717,14 @@ fleet_join() { # fleet_join <ct>
   cx "$ct" "$FLEET_TOOL" join || die "the inner fleet in $ct did not reach its joined state"
 }
 
-# The Hub's agent on every inner node (fanout-fleet.py agents), each restarted and online: after a new runtime.
+# The Hub's agent on every inner node (fanout-fleet.py agents), each restarted and online: after a new runtime. The
+# converge then moves the proxies too, so nothing holds the previous build.
 fleet_agents() { # fleet_agents <ct>
   local ct=$1
   tooling_push "$ct"
   if [ "$DRY_RUN" = 1 ]; then say "dry run: would run fanout-fleet agents in $ct"; return 0; fi
   cx "$ct" "$FLEET_TOOL" agents || die "the inner nodes in $ct did not come online with the Hub's agent"
+  fleet_converge "$ct"
 }
 
 # The inner guests' journal cap alone (fanout-fleet.py journals), which frees the inner volume without a healthy Hub.
@@ -718,10 +734,13 @@ fleet_journals() { # fleet_journals <ct>
 
 # The inner fleet converged (fanout-fleet.py converge): every guest's journal capped, one full node.converge of every inner
 # node, so a role keeps no settings an older agent wrote, and every guest's package archives emptied. Fails when a step fails.
+# The fleet is then proved, so the builds nothing uses go (orbit-runtime-refresh collect). One still in use only warns: the
+# next converge collects it.
 fleet_converge() { # fleet_converge <ct>
   local ct=$1
   if [ "$DRY_RUN" = 1 ]; then say "dry run: would run fanout-fleet converge in $ct"; return 0; fi
   cx "$ct" "$FLEET_TOOL" converge || die "the inner nodes' converge failed in $ct"
+  cx "$ct" "$RUNTIME_REFRESH" collect || warn "$ct keeps a previous build"
 }
 
 # The inner guests' limits from inner-setup.sh's table (app-prod's room for production releases), applied live.
@@ -859,5 +878,5 @@ push_fence() { # push_fence <ct> <marker-file> <comment> <from>
 }
 
 # The files of the fan-out tooling, for the idle check.
-TOOLING_FILES=(orbit-base.sh orbit-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh fanout-fleet.py agent-retention.py orbit-runtime-refresh inner-setup.sh)
+TOOLING_FILES=(orbit-base.sh orbit-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh fanout-fleet.py orbit-runtime-refresh inner-setup.sh)
 tooling_digest() { (cd "$FANOUT_HERE" && cat "${TOOLING_FILES[@]}" | sha256sum | cut -c1-64); }

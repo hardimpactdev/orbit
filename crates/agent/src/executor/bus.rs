@@ -835,11 +835,11 @@ mod tests {
 
     static IMPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    /// An import that loads for 6 s; every other order answers at once.
+    /// An import that loads for 10 s; every other order answers at once.
     fn slow_import(_: &Context, req: &ActionRequest) -> ActionResult {
         if req.kind == action::DATABASE_IMPORT {
             IMPORTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(Duration::from_secs(6));
+            std::thread::sleep(Duration::from_secs(10));
             return ActionResult::success(req.id, serde_json::json!({"outcome": "ok"}));
         }
         ActionResult::success(req.id, serde_json::json!({"kind": req.kind}))
@@ -975,17 +975,18 @@ mod tests {
             .unwrap()
     }
 
-    /// Through a real JetStream with a 1.5 s acknowledgement wait: an import that loads four times as long keeps its
-    /// order alive with progress acknowledgements and is never sent again, while a ping sent after it on the same node
-    /// runs and answers first.
-    #[tokio::test]
+    /// Through a real JetStream with a 3 s acknowledgement wait: an import that loads more than three times as long keeps
+    /// its order alive with progress acknowledgements and is never sent again, while a ping sent after it on the same node
+    /// runs and answers first. The wait leaves room for a CI runner that stalls for a second or two, and, as in the agent,
+    /// the ping's journal writes hold up another thread than the acknowledgements.
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_long_import_keeps_its_order_alive_while_another_order_runs() {
         let nats = Nats::start().await;
         let (prefix, node) = ("orbit", "n1");
         let client = async_nats::connect(&nats.url).await.unwrap();
         let js = jetstream::new(client.clone());
-        let ack_wait = Duration::from_millis(1500);
+        let ack_wait = Duration::from_secs(3);
         node_queue(&js, prefix, node, ack_wait).await;
         let mut receipts = client
             .subscribe(subject::receipts(prefix, node))
@@ -1036,9 +1037,9 @@ mod tests {
         };
         let first = next(&mut receipts).await;
         assert_eq!(first.order, "op-2.ping.0", "the ping waited for the import");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(6));
         // Three acknowledgement waits into the load, the import is still delivered once and pending.
-        tokio::time::sleep(Duration::from_millis(4500).saturating_sub(started.elapsed())).await;
+        tokio::time::sleep((ack_wait * 3).saturating_sub(started.elapsed())).await;
         let mut consumer: jetstream::consumer::PullConsumer = js
             .get_consumer_from_stream(stream::node_consumer(node), stream::orders(prefix))
             .await
@@ -1049,7 +1050,7 @@ mod tests {
         let second = next(&mut receipts).await;
         assert_eq!(second.order, "op-1.database.import.0");
         assert!(second.result.ok);
-        assert!(started.elapsed() >= Duration::from_secs(6));
+        assert!(started.elapsed() >= Duration::from_secs(10));
         assert_eq!(IMPORTS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

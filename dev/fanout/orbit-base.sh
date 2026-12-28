@@ -227,7 +227,8 @@ cmd_refresh() {
   3. cargo build --locked --release -p orbit-hub -p orbit-agent as agent, when the runtime does not fit HEAD; orbit-runtime-refresh
   4. the inner Hub's health + Fleet Root CA trust; the inner fleet joined (fanout-fleet.py join: node:add only when needed,
      the agent, every role active); fanout-fleet.py converge, which must succeed: every inner guest's journal
-     capped at 100M, one full node.converge of app-dev and app-prod, apt-get clean in every inner guest
+     capped at 100M, one full node.converge of app-dev and app-prod, apt-get clean in every inner guest; then the
+     previous runtime and agent builds go (orbit-runtime-refresh collect)
   5. stop ${INNER_GUESTS[*]}, then $BASE; snapshot it and its inner volume as base-<YYYYMMDD-HHMM>-${head:0:12}; record; prune to $KEEP
 EOF
     return

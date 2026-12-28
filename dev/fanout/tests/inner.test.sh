@@ -36,6 +36,37 @@ check "a second run changes nothing" "$(limits)" ""
 rm -r "$guests/app-dev"
 limits >/dev/null; check "a missing guest fails" "$?" 1
 
+# A new guest's mounts: every guest runs the agent from the base's one folder, and only the gateway the runtime.
+mounts() { # mounts <name> <kind>: the disk devices inner-setup.sh gives a new guest from the base's folders
+  (
+    eval "$(sed -n '/^mk() {/,/^}$/p' "$HERE/inner-setup.sh")"
+    incus() {
+      case "$1 ${2:-}" in
+        "info "*) return 1 ;;
+        "config set") [ "$4" != cloud-init.user-data ] || cat >/dev/null ;;
+        "config device") case "$*" in *source=/srv/orbit-*) echo "${*:4}" ;; esac ;;
+      esac
+    }
+    PROXY=http://10.232.2.1:3128 NOPROXY=localhost PUB=key
+    mk "$1" 10.232.2.12 2 5GiB 5GiB "$2" | grep '^[a-z-]* [a-z]* disk'
+  )
+}
+for guest in "gateway gw" "app-dev app" "app-prod app"; do
+  read -r name kind <<<"$guest"
+  want="$name agent disk source=/srv/orbit-agent path=/opt/orbit-agent readonly=true shift=false"
+  [ "$kind" = app ] || want+=$'\n'"$name runtime disk source=/srv/orbit-runtime path=/opt/orbit-runtime readonly=true shift=false"
+  check "$name mounts the shared folders read-only" "$(mounts "$name" "$kind")" "$want"
+done
+
+# After a converge the builds nothing uses go. One that stays only warns: the fleet is proved.
+converge_with() { # converge_with <exit of collect>
+  FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; cx() { echo "$*"; case "$3" in collect) return "$rc" ;; esac; }
+    rc=$2; fleet_converge c' t "$HERE" "$1" 2>&1
+}
+steps="c /usr/local/sbin/fanout-fleet converge"$'\n'"c /usr/local/sbin/orbit-runtime-refresh collect"
+out=$(converge_with 0); check "a converge ends with the collection" "$?:$out" "0:$steps"
+out=$(converge_with 1); check "a build that stays only warns" "$?:$out" "0:$steps"$'\n'"[t] WARNING: c keeps a previous build"
+
 # The hub.env step, with a fake systemctl that records the restart.
 printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\n' "$stub" >"$stub/systemctl"; chmod +x "$stub/systemctl"
 env_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$HUB_ENV_SH"' t "$HERE")

@@ -6,10 +6,13 @@ holds the inner fleet), where `incus` reaches the inner guests. API requests run
                           publishes on subjects the Hub's NATS permissions refuse), then the end of any Operation
                           still running on it, node:add when the Hub does not know it (or when it stays offline:
                           offline+force node:remove, then node:add again), and each of its roles active (node:role:add
-                          for every role that is not). Idempotent: a joined fleet changes nothing.
-  fanout-fleet.py agents  puts the Hub's agent on every joined node (a new version in its agent folder, `current`
-                          flipped, the unit restarted) and waits until each is online. orbit-clone.sh runtime and refresh
-                          run it after a new runtime.
+                          for every role that is not). Idempotent: a joined fleet changes nothing. With --defer-prune the
+                          outer orbit-agent runs it: that has put the agent on every node itself, converges and
+                          collects after it, and may predate the shared mount, so join changes no node's
+                          /opt/orbit-agent.
+  fanout-fleet.py agents  every joined node runs the Hub's agent from the shared read-only /opt/orbit-agent
+                          (`orbit-runtime-refresh agents`), and is online with it. orbit-clone.sh runtime and refresh run
+                          it after a new runtime.
   fanout-fleet.py converge
                           caps the journal of the Hub's guest and every app node (as `journals`), then one full
                           node.converge of every app node (POST /nodes/converge with `full`), so every role runs with the
@@ -33,10 +36,7 @@ The nodes, addresses and roles are the inner fleet's (dev/fanout/README.md): app
 app-prod with app-prod. Their Instance containers use the node's own proxy (its HTTP_PROXY) as `instance_proxy`.
 """
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import NamedTuple
-import hashlib
+from datetime import datetime
 import re
 import json
 import subprocess
@@ -46,6 +46,7 @@ import time
 API = "http://10.232.2.11:8080/api/v1"
 HUB_GUEST = "gateway"
 AGENT = "/opt/orbit-agent"
+RUNTIME_REFRESH = "/usr/local/sbin/orbit-runtime-refresh"
 RUNTIME = "/opt/orbit-runtime"
 HUB_UNIT = "orbit-hub.service"
 AGENT_UNIT = "orbit-agent.service"
@@ -56,6 +57,7 @@ NODES = {
     "app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]},
 }
 ONLINE_WAIT = 90
+HUB_WAIT = 60
 REMOVE_WAIT = 5 * 60
 ROLE_WAIT = 45 * 60
 POLL_INTERVAL = 2
@@ -243,10 +245,6 @@ def remove(name, node_state=None, *, offline=None, force=None):
     sys.exit(f"{name}: node:remove refused (HTTP {status}: {summary})")
 
 
-def sha256(text):
-    return hashlib.sha256(text).hexdigest()
-
-
 # Pin the staged file across hashing and stat. A replaced symlink must never
 # let a digest from one inode stand in for another process's executable.
 INSPECT = r"""
@@ -354,89 +352,57 @@ def attest_lines(evidence):
             yield f"{tag} {what}: {p['problem']}: infrastructure failure, not a product result"
 
 
-class Publication(NamedTuple):
-    version: str
-    previous: str
-    restarted: datetime
-
-
-def finish_publish(publications, observations, healthy, *, defer=False):
-    result = check(observations, healthy)
-    if result:
-        return result
-    for name, publication in publications.items():
-        version, previous = publication.version, publication.previous
-        if defer:
-            # The enclosing Rust phase still has to converge, prove and persist.
-            print(f"published {name} {version} {previous}", flush=True)
+def share_agents():
+    """Every node mounts the Hub's agent folder and runs its current agent. Returns, for each node that changed, a time at
+    which its old agent had stopped, and whether a node was converted from its own folder."""
+    done = subprocess.run([RUNTIME_REFRESH, "agents", *NODES], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if done.returncode:
+        sys.exit(done.stderr.strip() or f"{RUNTIME_REFRESH} agents failed: exit {done.returncode}")
+    moved, converted = {}, False
+    for line in done.stdout.splitlines():
+        what, name, *stamp = line.split()
+        if what == "moved":
+            say(f"{HUB_GUEST}: {name} restarted on the current runtime")
+            wait_hub()
             continue
-        try:
-            script = Path(__file__).with_name("agent-retention.py").read_text()
-            guest(name, "python3", "-I", "-c", script, version, previous)
-        except (OSError, UnicodeError, subprocess.SubprocessError):
-            say(f"warning: {name} guest agent cleanup incomplete")
-    return 0
+        # A node that was converted and then switched prints both, the later time last.
+        moved[name] = datetime.fromisoformat(*stamp)
+        if what == "converted":
+            converted = True
+            say(f"{name}: {AGENT} is now the shared folder")
+        else:
+            say(f"{name}: {AGENT_UNIT} restarted on the Hub's agent")
+    return moved, converted
 
 
-def agent_current(name, hub_agent, running):
-    """Puts the Hub's agent on the node: a new version next to the old one, `current` flipped, the unit restarted
-    when already installed (a fresh unjoined guest gets the unit during node:add)."""
-    version, digest = hub_agent
-    if not version or not digest:
-        sys.exit(f"the inner gateway has no {AGENT}/current/bin/orbit-agent (orbit-runtime-refresh makes it)")
-    _, have_digest = running["agent"]
-    if have_digest == digest:
-        # `current` matches, but the unit may still run the binary it started with: restart a stale running agent.
-        if running["digest"] is None or running["digest"] == digest:
-            return False
-        guest(name, "systemctl", "restart", AGENT_UNIT)
-        say(f"{name}: {AGENT_UNIT} ran {running['digest'][:12]} beside current {version}; restarted")
-        return True
-    if not re.fullmatch("[0-9a-f]{12}", version):
-        sys.exit("invalid Hub agent build name")
-    binary = subprocess.run(["incus", "file", "pull", f"{HUB_GUEST}{AGENT}/current/bin/orbit-agent", "-"],
-                            capture_output=True, check=True).stdout
-    if sha256(binary) != digest:
-        sys.exit("the agent changed while it was read")
-    subprocess.run(["incus", "file", "push", "--create-dirs", "--uid", "0", "--gid", "0", "--mode", "0755", "-",
-                    f"{name}{AGENT}/{version}/bin/.orbit-agent.new"], input=binary, check=True)
-    switched = guest(name, "sh", "-c",
-                     f"cd {AGENT} && {{ readlink -n current 2>/dev/null || :; }} && "
-                     f"mv -T {version}/bin/.orbit-agent.new {version}/bin/orbit-agent && "
-                     f"ln -sfn {version} .current.new && mv -T .current.new current && "
-                     "if systemctl is-enabled -q orbit-agent.service 2>/dev/null || "
-                     "systemctl is-active -q orbit-agent.service 2>/dev/null; then "
-                     "systemctl restart orbit-agent.service >&2; fi")
-    previous = switched.stdout if re.fullmatch("[0-9a-f]{12}", switched.stdout) else "unknown"
-    say(f"{name}: agent {previous} -> {version}")
-    return Publication(version, previous, datetime.now(timezone.utc))
+def wait_hub():
+    """Waits until the Hub answers with its database and NATS up, after one of its units restarted."""
+    started = time.monotonic()
+    while True:
+        for path in ("/hub/status", "/gateway/status"):
+            got = guest(HUB_GUEST, "curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "5", API + path, check=False)
+            try:
+                data = json.loads(got.stdout)["data"]
+                if data["database_ok"] is True and data["nats_connected"] is True:
+                    return
+            except (KeyError, TypeError, ValueError):
+                pass
+        if time.monotonic() - started >= HUB_WAIT:
+            sys.exit(f"{HUB_GUEST}: the Hub has no database or NATS {HUB_WAIT}s after a restart")
+        time.sleep(1)
 
 
 def agents():
-    """The Hub's agent on every node, and every node online with it."""
-    observations = None
-    healthy = {}
-    publications = {}
+    """Every node runs the Hub's agent and is online with it."""
     for name in NODES:
-        n = node(name)
-        if n is None:
+        if node(name) is None:
             sys.exit(f"{name}: unknown to the inner Hub; join the fleet first (fanout-fleet.py join)")
-        if observations is None:
-            observations = inspect_fleet(NODES)
-        switched = agent_current(name, observations[HUB_GUEST]["agent"], observations[name])
-        if isinstance(switched, Publication):
-            publications[name] = switched
-        if not switched and n.get("online"):
-            healthy[name] = n
-            continue
-        observations = None
-        healthy.clear()
-        if switched:
-            time.sleep(3)
-        n = wait_online(name, ONLINE_WAIT, after=switched.restarted if isinstance(switched, Publication) else None)
+    moved, converted = share_agents()
+    for name, stopped in moved.items():
+        n = wait_online(name, ONLINE_WAIT, after=stopped)
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online with the new agent after {ONLINE_WAIT}s")
-    return finish_publish(publications, observations, healthy)
+    return converge() if converted else check()
 
 
 # Every inner guest keeps its journal under 100 MiB. The guests share the inner volume, and an unbounded journal fills it:
@@ -517,24 +483,15 @@ def role_states(n):
     return {r["role"]: r["status"] for r in (n or {}).get("roles", [])}
 
 
-def join(*, defer=False):
-    observations = None
+def join(*, share=True):
     healthy = {}
-    publications = {}
+    # The Hub's agent first: node:add and the online wait need its heartbeat, and the Hub's NATS permissions
+    # refuse the subjects an older agent publishes on, so an older agent never comes online.
+    moved, converted = share_agents() if share else ({}, False)
     for name, spec in NODES.items():
-        # The Hub's agent first: node:add and the online wait need its heartbeat, and the Hub's NATS permissions
-        # refuse the subjects an older agent publishes on, so an older agent never comes online.
-        if observations is None:
-            observations = inspect_fleet(NODES)
-        switched = agent_current(name, observations[HUB_GUEST]["agent"], observations[name])
-        if isinstance(switched, Publication):
-            publications[name] = switched
-        if switched:
-            time.sleep(3)
+        switched = name in moved
         # Even an online node can be held by an interrupted join or fleet converge.
-        waited = settle(name)
-        if waited or switched:
-            observations = None
+        if settle(name):
             healthy.clear()
         n = node(name)
         if not switched and n and n.get("online"):
@@ -542,7 +499,6 @@ def join(*, defer=False):
             if all(states.get(role) == "active" for role in spec["roles"]):
                 healthy[name] = n
                 continue
-        observations = None
         healthy.clear()  # Repairs can outlast earlier nodes' heartbeats.
         if n is None:
             add(name)
@@ -554,7 +510,7 @@ def join(*, defer=False):
                 say(f"{name}: offline for {ONLINE_WAIT}s; joining it again")
                 remove(name, node_state=n, offline=True)
                 add(name)
-        n = wait_online(name, ONLINE_WAIT, after=switched.restarted if isinstance(switched, Publication) else None)
+        n = wait_online(name, ONLINE_WAIT, after=moved.get(name))
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online after the join")
         states = role_states(n)
@@ -566,16 +522,14 @@ def join(*, defer=False):
                 sys.exit(f"{name}: node:role:add {role} answered {status}: {res}")
             say(f"{name}: node:role:add {role} (was {states.get(role, 'absent')})")
             follow(res["data"]["id"], ROLE_WAIT, f"{name} role {role}")
-    return finish_publish(publications, observations, healthy, defer=defer)
+    return converge() if converted else check(healthy)
 
 
-def check(observations=None, healthy=None):
+def check(healthy=None):
     failed = False
     # Any remaining online waits must finish before the final binary check.
-    if not healthy or len(healthy) != len(NODES):
-        observations = None
     states_by_node = {name: (healthy or {}).get(name) or wait_online(name, ONLINE_WAIT) for name in NODES}
-    observations = observations or inspect_fleet(NODES)
+    observations = inspect_fleet(NODES)
     gw_version, gw_digest = observations[HUB_GUEST]["agent"]
     for name, spec in NODES.items():
         n = states_by_node[name]
@@ -616,7 +570,7 @@ if __name__ == "__main__":
             print(line, file=sys.stderr if as_json else sys.stdout)
         sys.exit(code)
     if mode == "join":
-        sys.exit(join(defer="--defer-prune" in sys.argv[2:]))
+        sys.exit(join(share="--defer-prune" not in sys.argv[2:]))
     if mode == "agents":
         sys.exit(agents())
     if mode == "converge":

@@ -128,11 +128,11 @@ CI
     incus storage volume create inner "$n-$pool" </dev/null 2>/dev/null || true
     incus config device add "$n" "$pool" disk pool=inner "source=$n-$pool" "path=/var/lib/orbit/$pool" </dev/null
   fi
-  # Only the gateway runs from the base's folders: the runtime (Hub and NATS) and the agent folder node:add copies
-  # the agent from. App nodes fill their own /opt/orbit-agent and /opt/orbit-runtime, as real nodes do.
+  # Every guest runs the agent from the base's folder. Only the gateway also mounts the runtime (Hub and NATS): app nodes
+  # fill their own /opt/orbit-runtime, as real nodes do.
+  incus config device add "$n" agent disk source=/srv/orbit-agent path=/opt/orbit-agent readonly=true shift=false </dev/null
   if [ "$6" != app ]; then
     incus config device add "$n" runtime disk source=/srv/orbit-runtime path=/opt/orbit-runtime readonly=true shift=false </dev/null
-    incus config device add "$n" agent disk source=/srv/orbit-agent path=/opt/orbit-agent readonly=true shift=false </dev/null
   fi
   incus start "$n" </dev/null
   echo "waiting for cloud-init in $n..."
