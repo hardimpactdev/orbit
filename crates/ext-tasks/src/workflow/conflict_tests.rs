@@ -574,3 +574,840 @@ async fn a_conflict_round_that_cannot_repeat_or_continue_is_a_problem(_app: Appl
     assert!(again.contains("already tried"), "{again}");
     assert_eq!(rounds(task).await, 1);
 }
+
+/// A conflict preempting a draft that already passed review (directly or via approval carry) while waiting on hosted CI
+/// preserves `ConflictScope::PriorApproved` and passes `repair = Some(round.head)` to the reviewer, whereas a rejected
+/// draft keeps `ConflictScope::Draft`.
+#[laravel::test(app = app)]
+async fn conflict_on_approved_draft_awaiting_ci_preserves_prior_approved_scope(_app: Application) {
+    use crate::workflow::review_guard_tests as reviews;
+
+    let mut group = task_with_instance().await;
+    group.objectives.as_mut().unwrap()[0].requires_hosted_ci = true;
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let task = group.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+
+    // First-pass delivery on a draft PR awaiting hosted CI.
+    let head = reviews::sha(1);
+    let incoming = reviews::sha(0xb1);
+    let merged = reviews::sha(2);
+    let initial = queue(&group, Role::Implementer, None, "Implement feature.")
+        .await
+        .unwrap();
+    store::save(task, &initial).await.unwrap();
+    reviews::deliver(task, "deliver-1", &head).await;
+    assert!(reviews::run_check(task).await.is_none());
+    tasks_store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(
+        json!({"number": 7, "url": "https://github.com/acme/shop/pull/7", "commit": head.as_str()})
+            .to_string(),
+    )
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    tasks::transaction(crate::workflow::published(task, &head))
+        .await
+        .unwrap();
+
+    // Reviewer approves `head`, which remains a draft waiting on hosted CI (NOT `Step::Approved`).
+    reviews::review(task, "review-1", &reviews::approval_of(&head)).await;
+    let waiting = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(waiting.step, Step::Agent(_)));
+    assert!(waiting.review_approval_id.is_none());
+    assert!(
+        waiting
+            .review
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.head == head && d.reviewed && !d.ready && !d.rejected())
+    );
+
+    // Conflict preempts the approved-but-CI-pending draft.
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+    let round = MergeRound {
+        head: head.clone(),
+        base: incoming.clone(),
+        base_branch: "main".into(),
+    };
+    tasks::transaction(begin_merge_round(
+        task,
+        implementer,
+        round.clone(),
+        Uuid::now_v7(),
+        &conflict::instruction(&round),
+    ))
+    .await
+    .unwrap();
+    let in_conflict = store::workflow(task).await.unwrap().unwrap();
+    assert!(in_conflict.conflict_prior_approved);
+    assert_eq!(
+        in_conflict.conflict_scope(),
+        context::ConflictScope::PriorApproved
+    );
+    assert_eq!(in_conflict.reviewed_endpoint(), Some(&head));
+
+    // After the merge commit passes checks, the reviewer receives `repair = Some(head)` and narrow repair guidance.
+    reviews::deliver(task, "deliver-merge", &merged).await;
+    assert!(reviews::run_check(task).await.is_none());
+    tasks::transaction(crate::workflow::published(task, &merged))
+        .await
+        .unwrap();
+    resume(&host, task).await.unwrap();
+
+    let scopes = fake.review_scopes.lock().unwrap().clone();
+    assert_eq!(
+        scopes,
+        vec![ReviewScopes {
+            commit: merged.clone(),
+            base: Some(incoming.clone()),
+            round: Some(head.clone()),
+            repair: Some(head.clone()),
+        }]
+    );
+    let review_prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        review_prompt.contains("Start with the Repair diff (scope repair,"),
+        "{review_prompt}"
+    );
+    assert!(
+        review_prompt.contains("Inspect the Repair diff (scope repair)"),
+        "{review_prompt}"
+    );
+    assert!(
+        !review_prompt.contains("- First review:"),
+        "{review_prompt}"
+    );
+
+    // Carried approval on a draft awaiting hosted CI also preserves `PriorApproved`.
+    let carried = reviews::sha(3);
+    let review_handoff: i64 = tasks_store::sql(
+        "SELECT id FROM task_handoffs WHERE task_id = ?1 AND kind = 'review' ORDER BY id DESC LIMIT 1",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    let digest = carry::digest(group.objectives.as_deref().unwrap()).unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_approval_carries
+            (task_id, pull_request, review_handoff_id, objectives_sha256, source, approved_head, previous_head,
+             candidate_head, target_branch, kind, approved_base, candidate_base, target_head, refusal, created_at,
+             published_base, hosted_ci)
+         VALUES (?1, 7, ?2, ?3, 'delivery', ?4, ?4, ?5, 'main', 'merge', ?6, ?7, ?7, NULL, ?8, ?6, 'pending')",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(review_handoff)
+    .bind(digest)
+    .bind(head.as_str())
+    .bind(carried.as_str())
+    .bind(BASE)
+    .bind(incoming.as_str())
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+
+    let mut carried_wf = queue(&group, Role::Reviewer, Some(carried.clone()), "Review.")
+        .await
+        .unwrap();
+    carried_wf.review.draft = Some(Draft {
+        head: carried.clone(),
+        needs_evidence: false,
+        ci: None,
+        reviewed: true,
+        rejection: None,
+        ready: false,
+    });
+    store::save(task, &carried_wf).await.unwrap();
+    let carried_round = MergeRound {
+        head: carried.clone(),
+        base: reviews::sha(0xb2),
+        base_branch: "main".into(),
+    };
+    tasks::transaction(begin_merge_round(
+        task,
+        implementer,
+        carried_round.clone(),
+        Uuid::now_v7(),
+        &conflict::instruction(&carried_round),
+    ))
+    .await
+    .unwrap();
+    let after_carried = store::workflow(task).await.unwrap().unwrap();
+    assert!(after_carried.conflict_prior_approved);
+    assert_eq!(
+        after_carried.conflict_scope(),
+        context::ConflictScope::PriorApproved
+    );
+    assert_eq!(after_carried.reviewed_endpoint(), Some(&carried));
+
+    // A rejected draft awaiting conflict refresh never inherits `PriorApproved`.
+    let rejected_head = reviews::sha(4);
+    let reviewer = store::agent_for(task, Role::Reviewer).await.unwrap();
+    let rejection: Review =
+        serde_json::from_value(reviews::changes_on(&rejected_head, "Broken.")).unwrap();
+    let rejection_id = store::handoff(
+        task,
+        task,
+        reviewer,
+        "review-reject",
+        Receipt::Review(&rejection),
+    )
+    .await
+    .unwrap();
+    let mut rejected_wf = queue(
+        &group,
+        Role::Reviewer,
+        Some(rejected_head.clone()),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    rejected_wf.review.draft = Some(Draft {
+        head: rejected_head.clone(),
+        needs_evidence: true,
+        ci: None,
+        reviewed: true,
+        rejection: Some(rejection_id),
+        ready: false,
+    });
+    store::save(task, &rejected_wf).await.unwrap();
+    let rejected_round = MergeRound {
+        head: rejected_head.clone(),
+        base: reviews::sha(0xb3),
+        base_branch: "main".into(),
+    };
+    tasks::transaction(begin_merge_round(
+        task,
+        implementer,
+        rejected_round.clone(),
+        Uuid::now_v7(),
+        &conflict::instruction(&rejected_round),
+    ))
+    .await
+    .unwrap();
+    let after_rejected = store::workflow(task).await.unwrap().unwrap();
+    assert!(!after_rejected.conflict_prior_approved);
+    assert_eq!(
+        after_rejected.conflict_scope(),
+        context::ConflictScope::Draft
+    );
+}
+
+/// Once a conflict round's merge commit has passed checks, subsequent post-merge repair and wake turns omit the stale
+/// "GitHub confirmed a merge conflict" instruction while keeping `merge_round` pins intact. Pre-merge check failures and
+/// any `CHECK_ANCESTRY_REFUSED` failure still include it.
+#[laravel::test(app = app)]
+async fn post_merge_repairs_omit_conflict_instruction_while_pre_merge_and_ancestry_refusal_keep_it(
+    _app: Application,
+) {
+    use crate::workflow::review_guard_tests as reviews;
+
+    let group = published_for_a_round().await;
+    let task = group.id;
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+    let round = MergeRound {
+        head: commit(HEAD),
+        base: commit(BASE),
+        base_branch: "main".into(),
+    };
+    let check_run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        refusal: None,
+    };
+    let settle_output = |commit: Commit, exit_code: i64, output: &'static str| async move {
+        let pending = pending_check(task).await.unwrap().expect("pending check");
+        assert_eq!(pending.commit, commit);
+        let checked = Ok(Checked {
+            objective_results: vec![],
+            project_exit_code: Some(exit_code),
+            deliverables: Vec::new(),
+            exit_code,
+            output: output.into(),
+            report: None,
+        });
+        Box::pin(tasks::transaction(async {
+            Box::pin(settle_and_record(
+                task,
+                pending.handoff_id,
+                pending.commit,
+                check_run,
+                checked,
+            ))
+            .await
+        }))
+        .await
+        .unwrap()
+        .0
+    };
+
+    tasks::transaction(begin_merge_round(
+        task,
+        implementer,
+        round.clone(),
+        Uuid::now_v7(),
+        &conflict::instruction(&round),
+    ))
+    .await
+    .unwrap();
+    let initial_wf = store::workflow(task).await.unwrap().unwrap();
+    assert!(!initial_wf.conflict_merged);
+    assert!(
+        reviews::implementer_prompt(task)
+            .await
+            .contains("GitHub confirmed a merge conflict")
+    );
+
+    // Pre-merge failed check keeps the conflict instruction.
+    let pre_fail = reviews::sha(2);
+    reviews::deliver(task, "pre-fail", &pre_fail).await;
+    assert!(settle_output(pre_fail, 1, "compile error").await.is_some());
+    let wf = store::workflow(task).await.unwrap().unwrap();
+    assert!(!wf.conflict_merged);
+    let pre_fail_prompt = reviews::implementer_prompt(task).await;
+    assert!(
+        pre_fail_prompt.contains("GitHub confirmed a merge conflict")
+            && pre_fail_prompt.contains(BASE),
+        "{pre_fail_prompt}"
+    );
+
+    // Pre-merge ancestry refusal keeps the conflict instruction.
+    let pre_ancestry = reviews::sha(3);
+    reviews::deliver(task, "pre-ancestry", &pre_ancestry).await;
+    assert!(
+        settle_output(pre_ancestry, 1, CHECK_ANCESTRY_REFUSED)
+            .await
+            .is_some()
+    );
+    let wf = store::workflow(task).await.unwrap().unwrap();
+    assert!(!wf.conflict_merged);
+    assert!(
+        reviews::implementer_prompt(task)
+            .await
+            .contains("GitHub confirmed a merge conflict")
+    );
+
+    let assert_round_pinned = |wf: &Workflow| {
+        let actual = wf.merge_round.as_ref().expect("merge_round stays pinned");
+        assert_eq!(
+            (&actual.head, &actual.base, actual.base_branch.as_str()),
+            (&round.head, &round.base, round.base_branch.as_str())
+        );
+    };
+
+    // Once the merge commit passes checks, `conflict_merged` flips true while `merge_round` stays pinned.
+    let merged = reviews::sha(4);
+    reviews::deliver(task, "merged", &merged).await;
+    assert!(settle_output(merged.clone(), 0, "ok").await.is_none());
+    let wf = store::workflow(task).await.unwrap().unwrap();
+    assert_round_pinned(&wf);
+    assert!(wf.conflict_merged);
+
+    // Reviewer requests changes on the merge commit -> post-merge repair omits stale conflict instruction.
+    let verdict = reviews::blocked(
+        &merged,
+        &[],
+        &[reviews::blocker("F1", "Keep incoming error path")],
+    );
+    reviews::review(task, "review-merge", &verdict).await;
+    let wf = store::workflow(task).await.unwrap().unwrap();
+    assert_round_pinned(&wf);
+    assert!(wf.conflict_merged);
+    let repair_prompt = reviews::implementer_prompt(task).await;
+    assert!(
+        !repair_prompt.contains("GitHub confirmed a merge conflict"),
+        "{repair_prompt}"
+    );
+    assert!(repair_prompt.contains("Keep incoming error path"));
+
+    // Post-merge non-ancestry check failure also omits the conflict instruction.
+    let post_fail = reviews::sha(5);
+    reviews::deliver(task, "post-fail", &post_fail).await;
+    assert!(settle_output(post_fail, 1, "test failed").await.is_some());
+    let wf = store::workflow(task).await.unwrap().unwrap();
+    assert_round_pinned(&wf);
+    assert!(wf.conflict_merged);
+    let post_fail_prompt = reviews::implementer_prompt(task).await;
+    assert!(
+        !post_fail_prompt.contains("GitHub confirmed a merge conflict"),
+        "{post_fail_prompt}"
+    );
+
+    // Post-merge `task:start` wake after an accepted turn fails also omits the conflict instruction.
+    super::tests::accept(task, "post-fail-run", Role::Implementer, "").await;
+    let mut running = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { terminal, .. },
+        ..
+    }) = &mut running.step
+    else {
+        panic!("expected accepted post-merge repair turn");
+    };
+    *terminal = true;
+    store::save(task, &running).await.unwrap();
+    tasks_store::flag(
+        task,
+        AttentionReason::TurnFailed,
+        Some("Turn failed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(reviews::start(task).await);
+    let wake_prompt = reviews::implementer_prompt(task).await;
+    assert!(
+        wake_prompt.contains("Retry the previous failed turn"),
+        "{wake_prompt}"
+    );
+    assert!(
+        !wake_prompt.contains("GitHub confirmed a merge conflict"),
+        "{wake_prompt}"
+    );
+
+    // Post-merge ancestry refusal (history rewrite dropping the merge) re-injects the conflict instruction.
+    let rewritten = reviews::sha(6);
+    reviews::deliver(task, "rewritten", &rewritten).await;
+    assert!(
+        settle_output(rewritten, 1, CHECK_ANCESTRY_REFUSED)
+            .await
+            .is_some()
+    );
+    let wf = store::workflow(task).await.unwrap().unwrap();
+    assert!(!wf.conflict_merged);
+    let ancestry_prompt = reviews::implementer_prompt(task).await;
+    assert!(
+        ancestry_prompt.contains("GitHub confirmed a merge conflict")
+            && ancestry_prompt.contains(BASE),
+        "{ancestry_prompt}"
+    );
+
+    // Completing the conflict round clears `merge_round`, `conflict_prior_approved`, and `conflict_merged`.
+    let final_merge = reviews::sha(7);
+    reviews::deliver(task, "final-merge", &final_merge).await;
+    assert!(settle_output(final_merge.clone(), 0, "ok").await.is_none());
+    let approved = reviews::approve_resolved(&final_merge, &["F1"]);
+    reviews::review(task, "review-final-merge", &approved).await;
+    tasks::transaction(finish_merge_round(task, &final_merge))
+        .await
+        .unwrap();
+    let finished = store::workflow(task).await.unwrap().unwrap();
+    assert!(finished.merge_round.is_none());
+    assert!(!finished.conflict_prior_approved);
+    assert!(!finished.conflict_merged);
+}
+
+/// Starts a `PriorApproved` conflict round on `HEAD` against `BASE` and renames the fixture's initial approval
+/// handoff away from `"run-1"` so `Fake`'s sequential `"run-1"`, `"run-2"`, ... dispatches do not collide with it.
+async fn start_prior_approved_conflict_round(
+    mode: crate::model::TaskMode,
+) -> (i64, Arc<Fake>, Arc<dyn Host>) {
+    let group = published_for_a_round().await;
+    let task = group.id;
+    tasks_store::sql(
+        "UPDATE task_handoffs SET run_id = 'run-approved' WHERE task_id = ?1 AND run_id = 'run-1'",
+    )
+    .unwrap()
+    .bind(task)
+    .statement()
+    .await
+    .unwrap();
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+
+    if mode == crate::model::TaskMode::Interactive {
+        tasks_store::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
+        let mut workflow = store::workflow(task).await.unwrap().unwrap();
+        workflow.interactive = Some(InteractiveWorkflow {
+            turns: 1,
+            finished_commit: Some(commit(HEAD)),
+            ..InteractiveWorkflow::default()
+        });
+        store::save(task, &workflow).await.unwrap();
+    }
+
+    let round = MergeRound {
+        head: commit(HEAD),
+        base: commit(BASE),
+        base_branch: "main".into(),
+    };
+    tasks::transaction(begin_merge_round(
+        task,
+        implementer,
+        round.clone(),
+        Uuid::now_v7(),
+        &conflict::instruction(&round),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .conflict_prior_approved
+    );
+    (task, fake, host)
+}
+
+/// Trusted feedback queued during an interactive `PriorApproved` conflict round starts a fresh feedback review loop
+/// without inheriting conflict-only review scope, while preserving `conflict_merged` so stale merge instructions do
+/// not reappear on later repairs.
+#[laravel::test(app = app)]
+async fn interactive_feedback_fixup_during_prior_approved_conflict_round_clears_conflict_only_scope(
+    _app: Application,
+) {
+    use crate::workflow::review_guard_tests as reviews;
+
+    let (task, fake, host) =
+        start_prior_approved_conflict_round(crate::model::TaskMode::Interactive).await;
+
+    // The merge commit passes checks, flipping `conflict_merged = true`.
+    let merged = reviews::sha(2);
+    reviews::deliver(task, "deliver-merge", &merged).await;
+    assert!(reviews::run_check(task).await.is_none());
+    assert!(
+        store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .conflict_merged
+    );
+
+    // Trusted feedback is pending when the merge review approves, triggering `queue_fixup`.
+    let source = FeedbackSource::Review(5).key();
+    feedback::append(task, &source, "Handle an empty cart.")
+        .await
+        .unwrap();
+    reviews::review(task, "rev-merge", &reviews::approval_of(&merged)).await;
+
+    let after_fixup = store::workflow(task).await.unwrap().unwrap();
+    assert!(after_fixup.merge_round.is_some());
+    assert!(!after_fixup.conflict_prior_approved);
+    assert!(after_fixup.conflict_merged);
+    assert_eq!(after_fixup.conflict_scope(), context::ConflictScope::Draft);
+    assert_eq!(after_fixup.reviewed_endpoint(), None);
+
+    // The feedback delivery gets a full feedback review (not conflict-only `scope repair`).
+    let fixup = reviews::sha(3);
+    reviews::deliver(task, "deliver-fixup", &fixup).await;
+    assert!(reviews::run_check(task).await.is_none());
+    resume(&host, task).await.unwrap();
+
+    let scopes = fake.review_scopes.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        scopes,
+        ReviewScopes {
+            commit: fixup.clone(),
+            base: Some(commit(BASE)),
+            round: Some(merged.clone()),
+            repair: None,
+        }
+    );
+    let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    for expected in [
+        "Handle an empty cart.",
+        "- First review:",
+        "- Conflict review: compare against the Incoming base diff",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+    for forbidden in [
+        "Start with the Repair diff (scope repair,",
+        "Inspect the Repair diff (scope repair)",
+    ] {
+        assert!(!prompt.contains(forbidden), "{forbidden}\n{prompt}");
+    }
+
+    // A later rejection of the feedback delivery still omits stale conflict merge instructions.
+    reviews::answer(
+        task,
+        &reviews::blocked(&fixup, &[], &[reviews::blocker("F1", "Guard empty input.")]),
+    )
+    .await;
+    let repair_prompt = reviews::implementer_prompt(task).await;
+    assert!(
+        repair_prompt.contains("Guard empty input."),
+        "{repair_prompt}"
+    );
+    assert!(
+        !repair_prompt.contains("GitHub confirmed a merge conflict"),
+        "{repair_prompt}"
+    );
+}
+
+/// After exhausting reviews in a `PriorApproved` conflict round, a guided restart (`begin_loop()`) clears
+/// `conflict_prior_approved`, binds `repair = None`, and opens a whole-change review with unresolved findings rather
+/// than requesting an unavailable `repair` scope.
+#[laravel::test(app = app)]
+async fn guided_restart_after_exhausted_prior_approved_conflict_round_uses_whole_change_review_without_repair_scope(
+    _app: Application,
+) {
+    use crate::workflow::review_guard_tests as reviews;
+
+    let (task, fake, host) =
+        start_prior_approved_conflict_round(crate::model::TaskMode::Automated).await;
+
+    // Exhaust the 4-review budget while leaving 2 unresolved blockers (`F4`, `F5`).
+    let verdicts = [
+        (
+            reviews::sha(2),
+            reviews::blocked(
+                &reviews::sha(2),
+                &[],
+                &[
+                    reviews::blocker("F1", "Fix issue 1."),
+                    reviews::blocker("F2", "Fix issue 2."),
+                    reviews::blocker("F3", "Fix issue 3."),
+                    reviews::blocker("F4", "Fix issue 4."),
+                    reviews::blocker("F5", "Fix issue 5."),
+                ],
+            ),
+        ),
+        (
+            reviews::sha(3),
+            reviews::blocked(
+                &reviews::sha(3),
+                &[
+                    ("F1", "resolved"),
+                    ("F2", "still_blocking"),
+                    ("F3", "still_blocking"),
+                    ("F4", "still_blocking"),
+                    ("F5", "still_blocking"),
+                ],
+                &[],
+            ),
+        ),
+        (
+            reviews::sha(4),
+            reviews::blocked(
+                &reviews::sha(4),
+                &[
+                    ("F2", "resolved"),
+                    ("F3", "still_blocking"),
+                    ("F4", "still_blocking"),
+                    ("F5", "still_blocking"),
+                ],
+                &[],
+            ),
+        ),
+        (
+            reviews::sha(5),
+            reviews::blocked(
+                &reviews::sha(5),
+                &[
+                    ("F3", "resolved"),
+                    ("F4", "still_blocking"),
+                    ("F5", "still_blocking"),
+                ],
+                &[],
+            ),
+        ),
+    ];
+    for (idx, (candidate, verdict)) in verdicts.iter().enumerate() {
+        let step = idx + 1;
+        reviews::deliver(task, &format!("deliver-{step}"), candidate).await;
+        assert!(reviews::run_check(task).await.is_none());
+        tasks::transaction(crate::workflow::published(task, candidate))
+            .await
+            .unwrap();
+        resume(&host, task).await.unwrap();
+        reviews::answer(task, verdict).await;
+        let _ = tasks::transaction(return_findings(task, candidate, None))
+            .await
+            .unwrap();
+    }
+
+    let mut held = store::workflow(task).await.unwrap().unwrap();
+    assert!(held.review.held && held.review.needs_correction());
+    assert!(!held.conflict_prior_approved);
+    // Also verify a legacy persisted workflow that still carried `conflict_prior_approved = true` is cleaned up.
+    held.conflict_prior_approved = true;
+    store::save(task, &held).await.unwrap();
+
+    let row = tasks::find(task).await.unwrap();
+    check_guidance(&row, Some("Rewrite the merge helper."))
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(Box::pin(prepare_start_with(
+            task,
+            Some("Rewrite the merge helper."),
+        )))
+        .await
+        .unwrap()
+    );
+    tasks_store::clear(task, Utc::now()).await.unwrap();
+
+    let mut restarted = store::workflow(task).await.unwrap().unwrap();
+    assert!(!restarted.conflict_prior_approved);
+    assert_eq!(restarted.conflict_scope(), context::ConflictScope::Draft);
+    assert_eq!(restarted.reviewed_endpoint(), None);
+    // Even if the flag were set manually on a post-`begin_loop()` workflow, scope and endpoint still agree.
+    restarted.conflict_prior_approved = true;
+    assert_eq!(restarted.conflict_scope(), context::ConflictScope::Draft);
+    assert_eq!(restarted.reviewed_endpoint(), None);
+
+    let next_candidate = reviews::sha(6);
+    reviews::deliver(task, "deliver-5", &next_candidate).await;
+    assert!(reviews::run_check(task).await.is_none());
+    tasks::transaction(crate::workflow::published(task, &next_candidate))
+        .await
+        .unwrap();
+    resume(&host, task).await.unwrap();
+
+    let scopes = fake.review_scopes.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        scopes,
+        ReviewScopes {
+            commit: next_candidate.clone(),
+            base: Some(commit(BASE)),
+            round: Some(commit(HEAD)),
+            repair: None,
+        }
+    );
+    let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    for expected in [
+        "- First review:",
+        "- Unresolved findings (2).",
+        "- Conflict review: compare against the Incoming base diff",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+    for forbidden in [
+        "Start with the Repair diff (scope repair,",
+        "Inspect the Repair diff (scope repair)",
+        "- Repair diff:",
+    ] {
+        assert!(!prompt.contains(forbidden), "{forbidden}\n{prompt}");
+    }
+}
+
+/// When an approved merge commit in a `PriorApproved` conflict round fails hosted CI, `join()` clears
+/// `conflict_prior_approved` and records the approved merge commit so the subsequent CI repair review binds
+/// `repair = Some(merged)` and renders post-approval CI-fix guidance for `merged..ci_fix` (both initially and
+/// when rebuilt after publication).
+#[laravel::test(app = app)]
+async fn post_merge_ci_repair_on_approved_conflict_merge_scopes_review_to_approved_merge_commit(
+    _app: Application,
+) {
+    use crate::workflow::review_guard_tests as reviews;
+
+    let (task, fake, host) =
+        start_prior_approved_conflict_round(crate::model::TaskMode::Automated).await;
+
+    // Merge commit passes local checks, publishes as draft, and is approved by the reviewer.
+    let merged = reviews::sha(2);
+    reviews::deliver(task, "deliver-merge", &merged).await;
+    assert!(reviews::run_check(task).await.is_none());
+    reviews::publish(task, &merged).await;
+    resume(&host, task).await.unwrap();
+    reviews::answer(task, &reviews::approval_of(&merged)).await;
+
+    // Hosted CI fails on the approved merge commit -> `join()` sends a CI repair turn.
+    observe_ci(task, &merged, CiOutcome::Red, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &merged, Some("integration_test failed")))
+            .await
+            .unwrap()
+    );
+
+    let after_join = store::workflow(task).await.unwrap().unwrap();
+    assert!(after_join.merge_round.is_some());
+    assert!(after_join.conflict_merged);
+    assert!(!after_join.conflict_prior_approved);
+    assert_eq!(after_join.conflict_scope(), context::ConflictScope::Draft);
+    assert_eq!(after_join.reviewed_endpoint(), Some(&merged));
+    let impl_prompt = reviews::implementer_prompt(task).await;
+    assert!(
+        impl_prompt.contains("integration_test failed"),
+        "{impl_prompt}"
+    );
+    assert!(
+        !impl_prompt.contains("GitHub confirmed a merge conflict"),
+        "{impl_prompt}"
+    );
+
+    // CI repair commit passes checks and publishes -> reviewer gets `repair = Some(merged)` and CI-fix scope.
+    let ci_fix = reviews::sha(3);
+    reviews::deliver(task, "deliver-ci-fix", &ci_fix).await;
+    assert!(reviews::run_check(task).await.is_none());
+    let (reviewer, _, initial_prompt) = reviews::reviewer_turn(task).await;
+    reviews::publish(task, &ci_fix).await;
+    resume(&host, task).await.unwrap();
+
+    let scopes = fake.review_scopes.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        scopes,
+        ReviewScopes {
+            commit: ci_fix.clone(),
+            base: Some(commit(BASE)),
+            round: Some(commit(HEAD)),
+            repair: Some(merged.clone()),
+        }
+    );
+
+    let expected_instruction = format!(
+        "This commit fixes hosted CI on the already-approved head {}. Review only the repair ({}..{})",
+        merged.as_str(),
+        merged.as_str(),
+        ci_fix.as_str(),
+    );
+    let expected_repair_diff = format!("- Repair diff: {}..{}\n", merged.as_str(), ci_fix.as_str());
+    let forbidden_round_range = format!("{}..{}", HEAD, ci_fix.as_str());
+
+    let assert_ci_fix_prompt = |prompt: &str| {
+        for expected in [
+            expected_instruction.as_str(),
+            "integration_test failed",
+            "- Post-approval CI fix:",
+            expected_repair_diff.as_str(),
+        ] {
+            assert!(prompt.contains(expected), "{expected}\n{prompt}");
+        }
+        for forbidden in [
+            "- First review:",
+            "- Conflict review:",
+            "This commit resolves a merge conflict",
+            forbidden_round_range.as_str(),
+        ] {
+            assert!(!prompt.contains(forbidden), "{forbidden}\n{prompt}");
+        }
+    };
+    assert_ci_fix_prompt(&initial_prompt);
+
+    // Rebuilding the reviewer turn after publication preserves the exact same post-approval CI-fix scope.
+    store::accept(
+        reviewer,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "old".into(),
+            run_id: "unrestricted-ci-fix".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(reviews::start(task).await);
+    let (_, _, rebuilt_prompt) = reviews::reviewer_turn(task).await;
+    assert_ci_fix_prompt(&rebuilt_prompt);
+    resume(&host, task).await.unwrap();
+    let rebuilt_scopes = fake.review_scopes.lock().unwrap().last().unwrap().clone();
+    assert_eq!(rebuilt_scopes, scopes);
+}

@@ -953,7 +953,15 @@ async fn rejected_successor(conflicts: bool, already_red: bool) {
             assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 2);
         } else {
             assert_eq!(round_bases(task).await, [BASE]);
-            assert!(prompt.contains(&format!("fetched main at {BASE}")));
+            assert!(
+                !prompt.contains(&format!("fetched main at {BASE}")),
+                "{prompt}"
+            );
+            assert!(
+                !prompt.contains("GitHub confirmed a merge conflict"),
+                "{prompt}"
+            );
+            assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
         }
         assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
         reconcile::tick().await;

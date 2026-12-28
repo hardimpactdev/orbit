@@ -6495,14 +6495,108 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
             ReviewScopes {
                 commit: candidate.clone(),
                 base: Some(incoming_base.clone()),
-                round: Some(published_head),
+                round: Some(published_head.clone()),
                 repair: Some(rejected),
+            },
+            ReviewScopes {
+                commit: candidate.clone(),
+                base: Some(incoming_base.clone()),
+                round: Some(feedback_base),
+                repair: None,
+            },
+        ]
+    );
+    fake.review_scopes.lock().unwrap().clear();
+
+    // First review (`merge_round = None`, empty history): `repair` is None (full-scope review).
+    let first = queue_with(
+        &group,
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review first pass.",
+        None,
+        context::Pins::default(),
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &first).await.unwrap();
+    resume(&host, group.id).await.unwrap();
+
+    // Unapproved-draft conflict review (`conflict_prior_approved = false`, empty history): `repair` stays None.
+    let mut draft_conflict = queue_with(
+        &group,
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review draft conflict.",
+        None,
+        context::Pins {
+            round: true,
+            merge_base: Some(&incoming_base),
+            conflict_scope: context::ConflictScope::Draft,
+            history: None,
+            prior_approved: None,
+            check: None,
+        },
+    )
+    .await
+    .unwrap();
+    draft_conflict.merge_round = Some(MergeRound {
+        head: published_head.clone(),
+        base: incoming_base.clone(),
+        base_branch: "main".into(),
+    });
+    store::save(group.id, &draft_conflict).await.unwrap();
+    resume(&host, group.id).await.unwrap();
+
+    // `PriorApproved` conflict review (`conflict_prior_approved = true`, empty history): `repair` is `round.head`.
+    let mut prior_approved_conflict = queue_with(
+        &group,
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review prior-approved conflict.",
+        None,
+        context::Pins {
+            round: true,
+            merge_base: Some(&incoming_base),
+            conflict_scope: context::ConflictScope::PriorApproved,
+            history: None,
+            prior_approved: None,
+            check: None,
+        },
+    )
+    .await
+    .unwrap();
+    prior_approved_conflict.merge_round = Some(MergeRound {
+        head: published_head.clone(),
+        base: incoming_base.clone(),
+        base_branch: "main".into(),
+    });
+    prior_approved_conflict.conflict_prior_approved = true;
+    store::save(group.id, &prior_approved_conflict)
+        .await
+        .unwrap();
+    resume(&host, group.id).await.unwrap();
+
+    assert_eq!(
+        *fake.review_scopes.lock().unwrap(),
+        vec![
+            ReviewScopes {
+                commit: candidate.clone(),
+                base: None,
+                round: None,
+                repair: None,
+            },
+            ReviewScopes {
+                commit: candidate.clone(),
+                base: Some(incoming_base.clone()),
+                round: Some(published_head.clone()),
+                repair: None,
             },
             ReviewScopes {
                 commit: candidate,
                 base: Some(incoming_base),
-                round: Some(feedback_base),
-                repair: None,
+                round: Some(published_head.clone()),
+                repair: Some(published_head),
             },
         ]
     );
@@ -6532,7 +6626,9 @@ async fn turn_failure_resume_or_park_keeps_the_session_and_the_one_reminder(_app
     assert!(sent[2].starts_with(
         "Your turn was interrupted before it completed the handoff. Resume only that handoff."
     ));
-    assert!(sent[2].contains("Do no other work"));
+    assert!(sent[2].contains(
+        "Do not expand scope or do unrelated refactoring; fix only a build or lint error in those uncommitted files if needed so the commit is green."
+    ));
     assert!(!sent[2].contains("Continue the same work"));
     assert!(
         !sent[2].contains("without a valid"),
