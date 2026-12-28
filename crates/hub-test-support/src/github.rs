@@ -196,6 +196,8 @@ struct Remote {
     refusal: Option<(u16, String)>,
     /// The next such call answers with this rate limit.
     limited: Option<(String, FakeResponse)>,
+    /// The name GitHub gives the repository of a pull request it is asked about.
+    canonical: &'static str,
 }
 
 /// A fake GitHub behind the Hub's HTTP client, with the App installed on every repository, and a Project `shop` on
@@ -218,6 +220,7 @@ impl GitHub {
             title: "Add a cart".into(),
             refusal: None,
             limited: None,
+            canonical: REPOSITORY,
         }));
         let answering = Arc::clone(&remote);
         let http = client::fake()
@@ -249,6 +252,14 @@ impl GitHub {
         let sent = self.http.sent();
         let taken = self.taken.swap(sent.len(), Ordering::Relaxed);
         sent[taken..].iter().map(Sent::new).collect()
+    }
+
+    /// Renames the repository on GitHub, which still answers its old name.
+    pub fn rename(&self, canonical: &'static str) {
+        self.remote
+            .lock()
+            .expect("no test panics while it holds the fake GitHub")
+            .canonical = canonical;
     }
 
     /// Makes GitHub refuse the next write.
@@ -485,7 +496,7 @@ impl Remote {
             let head = if fork { "contributor/shop" } else { REPOSITORY };
             let login = viewer(bearer).map(|(login, _)| login);
             return ok(json!({"data": {"viewer": {"login": login}, "repository": {
-                "nameWithOwner": REPOSITORY,
+                "nameWithOwner": self.canonical,
                 "pullRequest": {
                     "id": format!("PR_{number}"), "headRefOid": HEAD_SHA, "headRefName": "feat/cart",
                     "isCrossRepository": fork, "headRepository": {"nameWithOwner": head},
