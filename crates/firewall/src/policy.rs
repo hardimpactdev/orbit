@@ -958,6 +958,9 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                     out.push(accept("wireguard-forward".into(), hub));
                 }
             }
+            if let Some(strict) = &host.strict {
+                out.extend(exposure::undeclared(host, strict));
+            }
             for ingress in DOCKER_BRIDGES {
                 let mut docker_rule = |name: &str, matches: Vec<Expr>, action| {
                     let mut e = Vec::from(ifname(MetaKey::IIFNAME, ingress, CmpOp::EQ));

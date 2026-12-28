@@ -13,7 +13,7 @@ use orbit_proto::hub_switch::{
     WireGuardHubPeer, WireGuardHubPlan, WireGuardPlan,
 };
 
-use super::tests::{TestKernel, lan, only, settings, snapshot};
+use super::tests::{TestKernel, lan, only, rule, settings, snapshot};
 use super::*;
 
 const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 6, 10);
@@ -443,4 +443,86 @@ fn a_preview_shows_strict_access_with_its_zones_and_writes_nothing() {
     ] {
         assert!(text.contains(line), "missing {line} in {text}");
     }
+}
+
+/// An operator adds what the legacy floor opens, in the same order that takes that floor away.
+#[test]
+fn an_added_allow_is_judged_by_the_access_its_own_snapshot_brings() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(&dir);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let kernel = TestKernel::confirmed_by(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let host = node(&kernel, &settings, &["ingress"]);
+    host.apply_snapshot(&only(snapshot(1, Vec::new(), Vec::new())))
+        .unwrap();
+    let https = settings.https_port.to_string();
+    let adds = |mut snapshot: Snapshot| {
+        let allow = orbit_proto::firewall::Verdict::Allow;
+        snapshot.rules.push(rule(9, allow, &https));
+        Apply {
+            snapshot,
+            adds: Some(9),
+        }
+    };
+    let held = || {
+        (
+            kernel.ruleset(),
+            host.held().unwrap(),
+            asked.load(Ordering::SeqCst),
+        )
+    };
+    let before = held();
+
+    // On legacy access it is still unnecessary.
+    let answer = host
+        .apply_snapshot(&adds(with_access(2, Access::Legacy)))
+        .unwrap();
+    assert_eq!(
+        (&answer["protected"], &answer["revision"]),
+        (&json!(true), &json!(1))
+    );
+    assert_eq!(held(), before);
+
+    // Being unnecessary hides nothing that is wrong with the snapshot.
+    type Change = fn(&mut Snapshot);
+    let cases: [(&str, Change); 3] = [
+        ("firewall.admin_set_empty", |s| s.source_sets.clear()),
+        ("firewall.source_set_unknown", |s| {
+            s.exposures[0].source = Source::Set("nobody".into());
+        }),
+        ("firewall.zone_unresolved", |_| {}),
+    ];
+    for (code, change) in cases {
+        let mut host = kernel.host(&settings);
+        host.zones = if code == "firewall.zone_unresolved" {
+            |_| Ok(Zones::default())
+        } else {
+            one_card
+        };
+        let mut sent = adds(with_access(2, Access::Strict));
+        change(&mut sent.snapshot);
+        let refused = host.apply_snapshot(&sent).unwrap_err();
+        assert_eq!(refused.code(), code, "{refused}");
+        assert_eq!(held(), before, "{code}");
+    }
+
+    let sent = adds(with_access(2, Access::Strict));
+    let answer = host.apply_snapshot(&sent).unwrap();
+    assert_eq!(answer.get("protected"), None);
+    assert_eq!(
+        (&answer["changed"], &answer["rules"]),
+        (&json!(true), &json!(1))
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        before.2 + 1,
+        "the Hub confirmed it"
+    );
+    assert_eq!(kernel.applied(&settings), Some(sent.snapshot.applied()));
+    let table = kernel.ruleset();
+    assert!(holds(&table, "orbit:rule-9") && !holds(&table, "floor:role-https"));
 }

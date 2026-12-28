@@ -460,9 +460,6 @@ fn spec_hash(input: &DockerInput, restart: &str) -> String {
     if let Some(startup) = &input.startup {
         canonical["startup"] = json!(startup);
     }
-    // Without this the keys keep their order here when another crate of the same build turns on serde_json's
-    // `preserve_order`, and the next agent would recreate every container.
-    canonical.sort_all_objects();
     format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()))
 }
 
@@ -2082,11 +2079,16 @@ mod tests {
     #[test]
     fn a_command_recreates_the_container_only_when_it_changes_and_comes_back_on_rollback() {
         let plain = input(OLD);
-        // The hash of this spec from before `command` existed: such a container must not be recreated.
-        assert_eq!(
-            spec_hash(&plain, "unless-stopped"),
+        // The hash of this spec from before `command` existed: such a container must not be recreated. serde_json sorts
+        // the keys, unless another crate of the same build turns on its `preserve_order`, as the Hub's do. A container
+        // carries the hash of the build that made it.
+        let sorts = json!({"b": 0, "a": 0}).to_string().starts_with(r#"{"a""#);
+        let before = if sorts {
             "c74324997c4844970d1c547329acdf8a06c1790c66445ee2a271a169265fa7ca"
-        );
+        } else {
+            "1d75b1cab29bd9af981d899afcca8730895e0abc72ed31d5699cb4b640a92f86"
+        };
+        assert_eq!(spec_hash(&plain, "unless-stopped"), before);
         let with = |command: &[&str]| {
             let mut input = input(OLD);
             input.command = Some(command.iter().map(|arg| (*arg).to_owned()).collect());
@@ -2111,6 +2113,11 @@ mod tests {
             update(&engine, &place, next, &Counted::default(), Timing::DEFAULT)
         };
         create(&engine, &place, &plain).unwrap();
+        assert_eq!(world.spec.borrow().as_deref(), Some(before));
+        // The default restart policy, spelled out, is the same container.
+        let mut spelled_out = input(OLD);
+        spelled_out.restart_policy = Some("unless-stopped".into());
+        assert_eq!(change(&spelled_out).unwrap()["outcome"], "unchanged");
         for (next, outcome) in [
             (with(&["serve"]), "applied"),
             (with(&["serve"]), "unchanged"),

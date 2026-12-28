@@ -1113,6 +1113,37 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         repaired
     }
 
+    /// Whether the node's own policy opens what an operator adds with `rule` anyway, now and once the snapshot `sent` with
+    /// it is applied. Without the rule the Hub sends the rest of the snapshot again, so both have to.
+    ///
+    /// The whole snapshot is checked first, and each of these policies can refuse the rule: the node as it is now, the
+    /// table that is loaded, and the one this order would load.
+    fn makes_unnecessary(
+        &self,
+        mode: PolicyMode,
+        confirmed: &Stored,
+        sent: &Sent,
+        rule: &FirewallRule,
+    ) -> Result<bool, ActionError> {
+        let mut next = self.content(confirmed, sent)?;
+        next.rules.retain(|other| other.id != rule.id);
+        let facts = match &confirmed.rendered {
+            Some(held) => held.facts.clone(),
+            None => self.facts(mode),
+        };
+        let planned = self.confirmed_firewall(&transaction::render(next, facts, None));
+        planned.policy.check_strict().map_err(failure)?;
+        let mut unnecessary = true;
+        for firewall in [
+            self.firewall(mode, confirmed),
+            self.confirmed_firewall(confirmed),
+            planned,
+        ] {
+            unnecessary &= firewall.admission(rule).map_err(failure)? == Admission::Protected;
+        }
+        Ok(unnecessary)
+    }
+
     /// `firewall.apply`: applies a newer snapshot. A repeat of the applied one changes nothing.
     fn apply_snapshot(&self, input: &Apply) -> Result<Value, ActionError> {
         let _turn = self.turn(confirm::TURN).map_err(store_failure)?;
@@ -1133,6 +1164,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             }
             return Ok(answer(&confirmed, false));
         }
+        let sent = Sent::Snapshot(Box::new(input.snapshot.clone()));
         if let Some(id) = input.adds {
             let rule = input
                 .snapshot
@@ -1141,26 +1173,13 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
                 .find(|rule| rule.id == id)
                 .ok_or_else(input_invalid)?;
             rules::check(rule).map_err(coded)?;
-            // The table this order would load decides whether the rule is refused. Only the one that is loaded can make
-            // the rule unnecessary.
-            let admission = self
-                .firewall(mode, &confirmed)
-                .admission(rule)
-                .map_err(failure)?;
-            if admission == Admission::Protected
-                && self
-                    .confirmed_firewall(&confirmed)
-                    .admission(rule)
-                    .map_err(failure)?
-                    == Admission::Protected
-            {
+            if self.makes_unnecessary(mode, &confirmed, &sent, rule)? {
                 let mut out = answer(&confirmed, false);
                 out["protected"] = true.into();
                 return Ok(out);
             }
         }
         // On the facts the Hub confirmed: what a failed order left of the node's roles is no part of this one.
-        let sent = Sent::Snapshot(Box::new(input.snapshot.clone()));
         let transaction::Changed {
             changed,
             diagnostics,

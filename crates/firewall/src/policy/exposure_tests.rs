@@ -246,7 +246,15 @@ fn strict_has_no_blanket_wireguard_docker_role_or_database_rule() {
             "floor:wireguard-if",
         ]
     );
-    assert!(comments(&table).is_subset(&comments(&before)));
+    // All it has instead are two that drop.
+    let new: Vec<_> = comments(&table)
+        .difference(&comments(&before))
+        .cloned()
+        .collect();
+    assert_eq!(new, ["floor:ssh-closed", "floor:undeclared"]);
+    for rule in table.rules.iter().filter(|r| new.contains(&r.comment)) {
+        assert_eq!(rule.exprs.last(), Some(&Expr::Verdict(V::Drop)));
+    }
 
     // Nothing undeclared passes, and all of it did.
     for (packet, chain) in [
@@ -307,6 +315,138 @@ fn strict_ssh_only_from_admin_on_wireguard() {
                 assert_eq!(verdict, V::Drop, "{source} on {ingress}");
             }
         }
+    }
+}
+
+/// The whole input chain, with an operator's allows and exposures that cover the SSH ports in every way they can.
+#[test]
+fn nothing_an_operator_or_exposure_allows_opens_strict_ssh_to_another_source() {
+    let exposures: Vec<_> = ZONES
+        .into_iter()
+        .zip(["wireguard", "incus", "lan", "wan"])
+        .flat_map(|((zone, _), name)| {
+            [22, 2222].map(|port| Exposure {
+                port: NonZeroU16::new(port).unwrap(),
+                ..exposure(&format!("{name}-{port}"), zone, Path::Host)
+            })
+        })
+        .collect();
+    let allow = |id, port: &str, source: &str| crate::rules::FirewallRule {
+        id,
+        action: crate::rules::Verdict::Allow,
+        port: port.into(),
+        protocol: crate::rules::Transport::Any,
+        source: source.into(),
+    };
+    let opening = crate::policy::emergency::Opening {
+        ssh_ports: vec![22, 2222],
+        interface: None,
+        left: std::time::Duration::from_secs(60),
+    };
+    let mut firewall = Firewall {
+        netfilter: (),
+        table: "test".into(),
+        rules: vec![
+            allow(1, "22", "any"),
+            allow(2, "20:30", CALLER[0]),
+            allow(3, "2000:3000", "any"),
+            allow(4, "1:65535", CALLER[1]),
+        ],
+        policy: strict(exposures),
+        emergency: None,
+    };
+    firewall.policy.ssh_ports = vec![22, 2222];
+    let (closed, rules) = firewall.plan().unwrap();
+    let closed = closed.unwrap();
+    firewall.emergency = Some(opening);
+    let open = firewall.plan().unwrap().0.unwrap();
+    firewall.policy.strict = None;
+    firewall.emergency = None;
+    let legacy = firewall.plan().unwrap().0.unwrap();
+    for port in [22, 2222] {
+        for ingress in ["wg0", "incus0", "eth0", "eth1", "eth2", "eth3", "docker0"] {
+            for source in CALLER.into_iter().chain(ADMIN) {
+                let mut ssh = packet(ingress, source, port);
+                let admin = ingress == "wg0" && ADMIN.contains(&source);
+                let expected = if admin { V::Accept } else { V::Drop };
+                let case = format!("{source} on {ingress} to {port}");
+                assert_eq!(ssh.verdict(&closed, "input"), expected, "{case}");
+                // An opening on the console and an open connection come first, and legacy access is as it was.
+                assert_eq!(ssh.verdict(&open, "input"), V::Accept, "{case}");
+                assert_eq!(ssh.verdict(&legacy, "input"), V::Accept, "{case}");
+                ssh.state = 2;
+                assert_eq!(ssh.verdict(&closed, "input"), V::Accept, "{case}");
+            }
+        }
+        let own = packet("lo", CALLER[0], port);
+        assert_eq!(own.verdict(&closed, "input"), V::Accept);
+    }
+    // The rules stay, and open every other port they name.
+    assert_eq!(rules.len(), 4);
+    let other = packet("eth0", CALLER[0], 25);
+    assert_eq!(other.verdict(&closed, "input"), V::Accept);
+}
+
+/// `docker0` and `br-*` are Docker's, unless the node names one of them as its own.
+#[test]
+fn strict_closes_an_interface_of_the_node_that_is_named_like_a_docker_bridge() {
+    let mut host = strict(vec![
+        exposure("api", Zone::Wireguard, Path::Docker),
+        exposure("lan", Zone::ClusterLan, Path::Docker),
+        exposure("wan", Zone::Wan, Path::Docker),
+    ]);
+    host.wireguard_interface = Some("br-vpn".into());
+    let zones = &mut host.strict.as_mut().unwrap().zones;
+    zones.cluster_lan = Some("br-lan".into());
+    zones.wan_ipv4 = names(&["br-wan"]);
+    zones.wan_ipv6 = names(&["br-wan"]);
+    let strict = table(&host);
+    host.strict = None;
+    let legacy = table(&host);
+    let to = |mut packet: Packet<'static>, egress, destination: &str| {
+        packet.egress = egress;
+        packet.destination = destination.parse().unwrap();
+        packet
+    };
+    for ingress in ["br-vpn", "br-lan", "br-wan"] {
+        for source in CALLER {
+            for egress in ["docker0", "br-ci"] {
+                let mut declared = published(ingress, source, 8080);
+                declared.egress = egress;
+                assert_eq!(declared.verdict(&strict, "forward"), V::Accept);
+                for (port, status) in [(15432, IPS_DST_NAT), (5432, 0), (53, IPS_DST_NAT)] {
+                    let undeclared = Packet {
+                        dport: port,
+                        status,
+                        ..declared.clone()
+                    };
+                    let case = format!("{source} {ingress} > {egress} {port}");
+                    assert_eq!(undeclared.verdict(&strict, "forward"), V::Drop, "{case}");
+                    assert_eq!(undeclared.verdict(&legacy, "forward"), V::Accept, "{case}");
+                }
+            }
+        }
+        // Nor does it leave by the node, as a container's traffic does.
+        let out = to(packet(ingress, CALLER[0], 443), "eth0", "1.1.1.1");
+        assert_eq!(out.verdict(&strict, "forward"), V::Drop, "{ingress}");
+    }
+    // Docker's own traffic, the Instances' and the hub's between its peers pass as on a legacy node.
+    for packet in [
+        to(packet("docker0", "172.17.0.2", 5432), "br-ci", "172.18.0.2"),
+        to(packet("br-ci", "172.18.0.2", 5432), "docker0", "172.17.0.2"),
+        to(packet("br-ci", "172.18.0.2", 443), "eth0", "1.1.1.1"),
+        to(packet("br-ci", "172.18.0.2", 53), "br-lan", "192.168.6.1"),
+        to(
+            packet("incus0", "10.253.0.7", 5432),
+            "docker0",
+            "172.17.0.2",
+        ),
+        to(packet("incus0", "10.253.0.7", 5432), "br-vpn", "10.44.0.7"),
+        to(packet("br-vpn", CALLER[0], 7001), "br-vpn", "10.44.0.8"),
+    ] {
+        let case = format!("{} > {}", packet.ingress, packet.egress);
+        assert_eq!(packet.verdict(&legacy, "forward"), V::Accept, "{case}");
+        assert_eq!(packet.verdict(&strict, "forward"), V::Accept, "{case}");
     }
 }
 

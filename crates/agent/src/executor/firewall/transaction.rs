@@ -363,7 +363,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
     }
 
     /// The content `sent` leaves the node with, once it is newer than what the node holds.
-    fn content(&self, confirmed: &Stored, sent: &Sent) -> Result<Stored, ActionError> {
+    pub(super) fn content(&self, confirmed: &Stored, sent: &Sent) -> Result<Stored, ActionError> {
         let mut next = confirmed.clone();
         match sent {
             Sent::Snapshot(snapshot) if confirmed.is_older_than(snapshot)? => {

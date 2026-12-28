@@ -14,7 +14,7 @@ use super::*;
 use crate::policy::exposure::Strict;
 use crate::policy::{HostPolicy, ServicePort};
 use crate::store::Firewall;
-use crate::{netread, policy};
+use crate::{netread, policy, rules};
 
 const LAN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
@@ -45,11 +45,21 @@ fn assert_reaches(from: &Namespace, expected: &[(&str, bool)]) {
 #[test]
 #[ignore = "requires root, ip and nft, and makes disposable network namespaces"]
 fn a_strict_table_closes_wireguard_except_for_what_is_declared() {
+    closes_wireguard("wg0");
+}
+
+#[test]
+#[ignore = "requires root, ip and nft, and makes disposable network namespaces"]
+fn a_strict_table_closes_a_wireguard_interface_named_like_a_docker_bridge() {
+    closes_wireguard("br-vpn");
+}
+
+fn closes_wireguard(wireguard: &str) {
     // SAFETY: unshare takes only flags and changes the calling test thread's namespace.
     let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
     assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     let [peer, outside, instance, container] = [(); 4].map(|()| Namespace::new());
-    peer.link("wg0", "10.44.0.1/24", "10.44.0.2/24");
+    peer.link(wireguard, "10.44.0.1/24", "10.44.0.2/24");
     outside.link("eth9", "192.0.2.1/24", "192.0.2.2/24");
     instance.link("incus0", "10.253.0.1/24", "10.253.0.2/24");
     container.link("docker0", "172.17.0.1/16", "172.17.0.2/16");
@@ -73,7 +83,7 @@ fn a_strict_table_closes_wireguard_except_for_what_is_declared() {
         [22, 443, 7001, 7002, 8443].map(|port| TcpListener::bind(("::", port)).unwrap());
 
     let mut policy = HostPolicy::enforce();
-    policy.wireguard_interface = Some("wg0".into());
+    policy.wireguard_interface = Some(wireguard.into());
     policy.incus_bridge = Some("incus0".into());
     policy.bridge_input_ports = vec![443, 8443];
     policy.role_ports.push(ServicePort {
@@ -84,7 +94,14 @@ fn a_strict_table_closes_wireguard_except_for_what_is_declared() {
     let mut firewall = Firewall {
         netfilter: NodeNetfilter,
         table: "test_firewall".into(),
-        rules: Vec::new(),
+        // An operator's allow that covers SSH among other ports.
+        rules: vec![rules::FirewallRule {
+            id: 1,
+            action: rules::Verdict::Allow,
+            port: "20:30".into(),
+            protocol: rules::Transport::Tcp,
+            source: "any".into(),
+        }],
         policy,
         emergency: None,
     };

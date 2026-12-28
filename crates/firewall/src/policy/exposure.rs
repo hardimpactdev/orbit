@@ -251,7 +251,8 @@ fn looked_up(name: &str, family: Family, load: Expr) -> Vec<Expr> {
     out
 }
 
-/// SSH on `ports`, over `WireGuard` and from the `admin` set only.
+/// SSH on `ports`, over `WireGuard` and from the `admin` set only. It ends here for everyone else: no operator rule and no
+/// exposure behind it can open one of these ports.
 pub(super) fn ssh(host: &HostPolicy, ports: &BTreeSet<u16>) -> Vec<(String, Vec<Expr>, Action)> {
     let mut out = Vec::new();
     if let Some(interface) = &host.wireguard_interface {
@@ -265,7 +266,34 @@ pub(super) fn ssh(host: &HostPolicy, ports: &BTreeSet<u16>) -> Vec<(String, Vec<
             }
         }
     }
+    for number in ports {
+        let mut e = Vec::from(l4(Protocol::Tcp.number()));
+        e.extend(port(&number.to_string(), 2));
+        out.push(("floor:ssh-closed".to_owned(), e, Action::Drop));
+    }
     out
+}
+
+/// What the forward chain drops of the interfaces the node names as its own, after everything declared for them. One of
+/// them can have a `br-*` name, and the rules for Docker's bridges that follow would take it for one. The Instance bridge
+/// is left out: its own rules admit what its containers may reach.
+pub(super) fn undeclared(host: &HostPolicy, strict: &Strict) -> Vec<(String, Vec<Expr>, Action)> {
+    let zones = &strict.zones;
+    let own: BTreeSet<&String> = host
+        .wireguard_interface
+        .iter()
+        .chain(&zones.cluster_lan)
+        .chain(&zones.wan_ipv4)
+        .chain(&zones.wan_ipv6)
+        .filter(|name| host.incus_bridge.as_ref() != Some(*name))
+        .collect();
+    own.into_iter()
+        .map(|name| {
+            let enters = ifname(MetaKey::IIFNAME, name, CmpOp::EQ);
+            let comment = "floor:undeclared".to_owned();
+            (comment, Vec::from(enters), Action::Drop)
+        })
+        .collect()
 }
 
 /// The interfaces of `zone` that traffic of `family` comes in on.
