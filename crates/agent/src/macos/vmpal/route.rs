@@ -1743,6 +1743,25 @@ mod tests {
         )
     }
 
+    /// How the route refuses a port that a wildcard socket holds. No socket of a route or of these tests is one, unlike
+    /// the holder of the exact endpoint, which `cannot listen on` names.
+    const WILDCARD_TAKEN: &str = "conn.listen_conflict: a socket on ";
+
+    /// Runs `attempt` on a port reserved as [`claimed_datagrams`] does. On macOS any other process can still take that
+    /// port on a wildcard address before the route binds it, as an ephemeral `0.0.0.0:0` listener does. That says nothing
+    /// of the route, so `attempt` starts over on another port. Every other error and assertion fails the test at once.
+    fn on_claimed_port<T>(mut attempt: impl FnMut(UdpSocket, Claim) -> Result<T, String>) -> T {
+        let mut taken = Vec::new();
+        for _ in 0..CLAIM_ATTEMPTS {
+            let (socket, claim) = claimed_datagrams();
+            match attempt(socket, claim) {
+                Err(e) if e.starts_with(WILDCARD_TAKEN) => taken.push(e),
+                done => return done.unwrap(),
+            }
+        }
+        panic!("another socket took the port in {CLAIM_ATTEMPTS} attempts: {taken:?}");
+    }
+
     fn receive(socket: &UdpSocket, expected: &[u8]) -> SocketAddr {
         let mut bytes = [0; 128];
         let (len, from) = socket.recv_from(&mut bytes).unwrap();
@@ -1829,10 +1848,10 @@ mod tests {
         }
 
         fn hold_key(&self, key: Key) -> SocketAddrV4 {
-            let (probe, claim) = claimed_datagrams();
-            drop(probe);
-            self.routes.hold(key, claim.at).unwrap();
-            claim.at
+            on_claimed_port(|probe, claim| {
+                drop(probe);
+                self.routes.hold(key, claim.at).map(|()| claim.at)
+            })
         }
 
         fn open(&self, instance: u64, ip: Ipv4Addr) -> SocketAddrV4 {
@@ -2000,7 +2019,7 @@ mod tests {
         let old = test.request(&viewer, at, b"old");
         let _foreign = meanwhile(at);
         match test.routes.open(key, at) {
-            Err(e) if e.starts_with("conn.listen_conflict: a socket on ") => return Err((at, e)),
+            Err(e) if e.starts_with(WILDCARD_TAKEN) => return Err((at, e)),
             opened => opened.unwrap(),
         }
         let _released = UdpSocket::bind(old).expect("old upstream closed");
@@ -2483,22 +2502,25 @@ mod tests {
         let mut test = UdpTest::new();
         let guest = FakeGuest::start("env", &[TOKEN]);
         test.routes.test_forward = Some(guest.forward);
-        let (occupied, rc) = claimed_datagrams();
-        let (probe, conn) = claimed_datagrams();
-        // Only Remote Control starts with its UDP port occupied.
-        drop(probe);
         test.links.report(7, Some(VM), true);
-        test.routes.open(7, conn.at).unwrap();
-        test.routes.open(Key::remote_control(7), rc.at).unwrap();
-        for at in [conn.at, rc.at] {
+        // Only Remote Control starts with its UDP port occupied.
+        let conn = on_claimed_port(|probe, claim| {
+            drop(probe);
+            test.routes.open(7, claim.at).map(|()| claim.at)
+        });
+        let (occupied, rc) = on_claimed_port(|occupied, claim| {
+            let opened = test.routes.open(Key::remote_control(7), claim.at);
+            opened.map(|()| (occupied, claim.at))
+        });
+        for at in [conn, rc] {
             let mut stream = open_stream(at, TOKEN);
             assert_eq!(echo(&mut stream, b"TCP"), b"TCP");
         }
         let viewer = datagrams();
-        viewer.send_to(b"holder", rc.at).unwrap();
+        viewer.send_to(b"holder", rc).unwrap();
         receive(&occupied, b"holder");
         test.wait_for(7.into(), |p| p.target.is_some());
-        test.request(&viewer, conn.at, b"QUIC");
+        test.request(&viewer, conn, b"QUIC");
         test.routes.close(7);
     }
 
@@ -2595,30 +2617,94 @@ mod tests {
 
     fn check_occupied_conn_port() {
         let test = UdpTest::new();
-        let (occupied, claim) = claimed_datagrams();
-        let error = test.routes.open(7, claim.at).unwrap_err();
-        assert!(error.starts_with("conn.listen_conflict: "), "{error}");
-        assert!(error.contains("UDP"), "{error}");
-        assert_eq!(test.routes.at(7), None);
-        assert!(refused(claim.at), "no TCP listener without UDP");
-        drop(occupied);
+        on_claimed_port(|occupied, claim| {
+            let error = test.routes.open(7, claim.at).unwrap_err();
+            if error.starts_with(WILDCARD_TAKEN) {
+                return Err(error);
+            }
+            assert!(error.starts_with("conn.listen_conflict: "), "{error}");
+            assert!(error.contains("UDP"), "{error}");
+            assert_eq!(test.routes.at(7), None);
+            assert!(refused(claim.at), "no TCP listener without UDP");
+            drop(occupied);
+            Ok(())
+        });
 
         // The port is lost between the hold and the activation.
-        let at = test.hold_key(7.into());
-        let occupied = {
-            let mut state = test.routes.state();
-            let Stage::Held(_, held) = &mut state.open.get_mut(&7.into()).unwrap().stage else {
-                unreachable!()
+        on_claimed_port(|probe, claim| {
+            drop(probe);
+            let at = claim.at;
+            test.routes.hold(7, at)?;
+            let occupied = {
+                let mut state = test.routes.state();
+                let Stage::Held(_, held) = &mut state.open.get_mut(&7.into()).unwrap().stage else {
+                    unreachable!()
+                };
+                held.as_ref().unwrap().try_clone().unwrap()
             };
-            held.as_ref().unwrap().try_clone().unwrap()
-        };
-        let error = test.routes.activate(7).unwrap_err();
-        assert!(error.starts_with("conn.listen_conflict: "), "{error}");
-        assert_eq!(test.routes.at(7), None);
-        assert!(refused(at), "no TCP listener without UDP");
-        drop(occupied);
-        test.routes.open(7, at).unwrap();
+            let error = test.routes.activate(7).unwrap_err();
+            assert!(error.starts_with("conn.listen_conflict: "), "{error}");
+            assert_eq!(test.routes.at(7), None);
+            assert!(refused(at), "no TCP listener without UDP");
+            drop(occupied);
+            test.routes.open(7, at)
+        });
         test.routes.close(7);
+    }
+
+    #[test]
+    fn a_claimed_port_is_given_up_only_to_a_wildcard_socket() {
+        isolated_udp_test(check_claimed_port);
+    }
+
+    fn check_claimed_port() {
+        let test = UdpTest::new();
+        let mut foreign = None;
+        let at = on_claimed_port(|probe, claim| {
+            drop(probe);
+            let at = claim.at;
+            if foreign.is_none() {
+                foreign = Some((wildcard_listener(at.port()), at));
+                // Without the claim the route refuses the wildcard at once, instead of waiting for it to go away.
+                drop(claim);
+            }
+            test.routes.hold(7, at).map(|()| at)
+        });
+        assert_ne!(at, foreign.unwrap().1);
+        assert_eq!(test.routes.at(7), Some(at));
+        test.routes.close(7);
+
+        // A socket on the exact endpoint is no such accident: the first refusal ends the test.
+        let mut attempts = 0;
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_claimed_port(|occupied, claim| {
+                attempts += 1;
+                let opened = test.routes.open(7, claim.at);
+                drop(occupied);
+                opened
+            });
+        }));
+        assert!(ended.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    /// Another process's wildcard listener on a port a test claimed. Linux has no IPv4 wildcard beside a claimed loopback
+    /// port, but an IPv6-only one.
+    fn wildcard_listener(port: u16) -> StdListener {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::net::{AddressFamily, SocketType, bind, ipproto, listen, socket, sockopt};
+            let foreign =
+                socket(AddressFamily::INET6, SocketType::STREAM, Some(ipproto::TCP)).unwrap();
+            sockopt::set_ipv6_v6only(&foreign, true).unwrap();
+            bind(&foreign, &SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))).unwrap();
+            listen(&foreign, 1).unwrap();
+            foreign.into()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            StdListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap()
+        }
     }
 
     #[test]
