@@ -1384,9 +1384,19 @@ fn a_surviving_service_reattaches_every_session_in_place(cx: &mut TestAppContext
     hosts[1].update(cx, |host, cx| host.set_visible(true, cx));
     cx.run_until_parked();
     let from = service.sent().len();
+    let changed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = std::rc::Rc::clone(&changed);
+    let _heard = cx.update(|cx| {
+        cx.subscribe(&hosts[1], move |_, event: &WebPanelEvent, _| {
+            if matches!(event, WebPanelEvent::PageChanged) {
+                seen.set(seen.get() + 1);
+            }
+        })
+    });
     service.release_connect();
     cx.run_until_parked();
 
+    assert_eq!(changed.get(), 1, "its page may have reported in vain");
     assert_eq!(service.incarnation(), incarnation, "the same service");
     assert_eq!(creates(&service), created, "no new session");
     assert_eq!(views(&hosts, cx), before_views, "every view kept");

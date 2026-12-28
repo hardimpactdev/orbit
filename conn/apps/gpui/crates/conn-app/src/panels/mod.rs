@@ -358,6 +358,10 @@ pub(crate) enum RightPanelEvent {
     /// What agents read of a browser tab's page changed: the preview host reports it.
     BrowserNavChanged,
     /// The Pull requests tab of thread `owner` went to this pull request, or to its inbox.
+    /// The Pull requests page of thread `owner` may let its tab go now.
+    PullRequestMayClose {
+        owner: conn_state::PanelOwner,
+    },
     PullRequestShown {
         owner: conn_state::PanelOwner,
         shown: Option<Destination>,
@@ -407,6 +411,12 @@ pub(crate) fn page_owner_key(owner: &conn_state::PanelOwner, scope: Option<i64>)
     profile_key(format!("{}:{}", owner.environment, owner.thread), scope)
 }
 
+/// What the panel service knows the Pull requests page of thread `owner` by.
+pub(crate) fn pull_request_page_key(owner: &conn_state::PanelOwner, scope: Option<i64>) -> String {
+    let id = addons::PULL_REQUEST_ADDON_ID;
+    format!("{}\u{1f}{id}", page_owner_key(owner, scope))
+}
+
 /// `key` as the pages of the profile `scope` have it.
 fn profile_key(key: String, scope: Option<i64>) -> String {
     match scope {
@@ -428,8 +438,8 @@ pub(crate) fn owner_of_page_key(key: &str) -> Option<(conn_state::PanelOwner, Op
 /// Where the tab of a surface still has to go. The Pull requests tab goes to its inbox for `None`.
 type Waiting = (conn_state::PanelOwner, PanelSurface, Option<Destination>);
 
-/// The call that has the Pull requests page go where its tab is, unless it holds text that is not
-/// sent. It answers `{"followed": bool}`. A page that does not know it stays where it is.
+/// The call that has the Pull requests page go where its tab is, or let it close, unless it holds text
+/// that is not sent. It answers `{"followed": bool}`. A page that does not know it stays as it is.
 const FOLLOW_TAB: &str = "follow_tab";
 
 /// A Pull requests page that was asked to follow its tab and has not answered.
@@ -1281,12 +1291,59 @@ impl RightPanel {
             PanelSurface::Browser(id) => self
                 .live_browser(*id, cx)
                 .is_some_and(|browser| browser.read(cx).has_unsaved_text()),
-            PanelSurface::Kind(tab) => surface_addon_id(tab)
-                .and_then(|id| self.addon_host_of(owner, id))
-                .is_some_and(|host| host.read(cx).has_unsaved_work()),
+            PanelSurface::Kind(tab) => surface_addon_id(tab).is_some_and(|id| {
+                self.addon_host_of(owner, id).is_some_and(|host| {
+                    let host = host.read(cx);
+                    // Only the page can tell, and is asked: [`Self::ask_to_close`].
+                    let asked = id == addons::PULL_REQUEST_ADDON_ID && host.may_have_document();
+                    asked || host.has_unsaved_work()
+                })
+            }),
             // Closing these only closes a view.
             PanelSurface::File(_) | PanelSurface::OrbitDocument(_) => false,
         }
+    }
+
+    /// Asks the Pull requests page of thread `owner` whether its tab may close: not while it holds
+    /// text that is not sent. With it, the page and how often it was used, for
+    /// [`Self::is_untouched`].
+    pub(crate) fn ask_to_close(
+        &self,
+        owner: &conn_state::PanelOwner,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<(
+        gpui_kit::EntityId,
+        u64,
+        tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>,
+    )> {
+        let page = self.addon_host_of(owner, addons::PULL_REQUEST_ADDON_ID)?;
+        let id = page.entity_id();
+        Some(page.clone().update(cx, |page, cx| {
+            let answer = page.invoke_tool_with(
+                FOLLOW_TAB,
+                serde_json::json!({ "closed": true }),
+                web_panel::TOOL_CALL_TIMEOUT,
+                web_panel::ToolCallContextScope::Any,
+                cx,
+            );
+            (id, page.inputs(), answer)
+        }))
+    }
+
+    /// Whether `page` is still the Pull requests page of thread `owner` and nobody used it since.
+    pub(crate) fn is_untouched(
+        &self,
+        owner: &conn_state::PanelOwner,
+        page: gpui_kit::EntityId,
+        inputs: u64,
+        cx: &App,
+    ) -> bool {
+        self.addon_host_of(owner, addons::PULL_REQUEST_ADDON_ID)
+            .is_some_and(|host| {
+                let same = host.entity_id() == page;
+                let host = host.read(cx);
+                same && host.inputs() == inputs && !host.busy()
+            })
     }
 
     /// Takes `surface` of thread `owner` to where another Mac moved its tab, or where a restart
@@ -2540,24 +2597,19 @@ impl RightPanel {
             host,
             window,
             move |this, host, event: &web_panel::WebPanelEvent, window, cx| match event {
-                // Its own business, whichever profile and thread show.
                 web_panel::WebPanelEvent::HostAction(
                     web_host_bridge::HostPanelAction::PullRequestDraft { unsent },
                 ) => {
-                    host.update(cx, |page, _| page.set_unsent_text(*unsent));
-                    let shown = this.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID);
-                    if !unsent && shown == Some(host) {
-                        this.show_waiting_pull_request(cx);
+                    if !unsent && this.page_scope == scope {
+                        this.ask_pull_request_again(owner.as_ref(), host, cx);
                     }
                 }
                 // Another profile is bound: what this page does is not for its tabs.
                 _ if this.page_scope != scope => {}
                 web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
                 web_panel::WebPanelEvent::PageChanged => {
-                    if this.owner == owner {
-                        // Another document, or one that an earlier Conn left.
-                        this.show_waiting_pull_request(cx);
-                    }
+                    // Another document, or one that an earlier Conn left.
+                    this.ask_pull_request_again(owner.as_ref(), host, cx);
                     cx.emit(RightPanelEvent::BrowserNavChanged)
                 }
                 web_panel::WebPanelEvent::AddressChanged => {
@@ -4328,6 +4380,28 @@ impl RightPanel {
             });
         })
         .detach();
+    }
+
+    /// `page` of thread `owner` may do now what it refused, or could not be asked, when its tab went
+    /// elsewhere or closed. An add-on without a pull request does nothing.
+    fn ask_pull_request_again(
+        &mut self,
+        owner: Option<&conn_state::PanelOwner>,
+        page: &Entity<web_panel::WebPanelHost>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(owner) = owner else {
+            return;
+        };
+        if self.addon_host_of(owner, addons::PULL_REQUEST_ADDON_ID) != Some(page) {
+            return;
+        }
+        if self.owner.as_ref() == Some(owner) {
+            self.show_waiting_pull_request(cx);
+        }
+        cx.emit(RightPanelEvent::PullRequestMayClose {
+            owner: owner.clone(),
+        });
     }
 
     /// `page` of thread `owner` went to `place`, so that no longer waits. A later place still does.

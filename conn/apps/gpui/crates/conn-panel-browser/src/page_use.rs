@@ -9,8 +9,6 @@ pub(crate) struct PageUse {
     used: bool,
     /// Text went into the page since its document started: a form that may not be sent yet.
     typed: bool,
-    /// What the page itself says of its text, when it does: it knows better than `typed`.
-    says_unsaved: Option<bool>,
     /// Another Mac moved the tab on while this page had typed text, so the page stayed.
     left_behind: bool,
     /// The user went on using the page that stayed behind.
@@ -42,11 +40,6 @@ impl PageUse {
         self.touch()
     }
 
-    /// The page says whether it holds typed text.
-    pub(crate) fn set_unsaved(&mut self, unsaved: bool) {
-        self.says_unsaved = Some(unsaved);
-    }
-
     /// The page shows the address another Mac moved the tab to.
     pub(crate) fn follow(&mut self) {
         self.used = false;
@@ -70,7 +63,6 @@ impl PageUse {
         self.left_behind = false;
         self.carried_on = false;
         self.typed = false;
-        self.says_unsaved = None;
         by_itself
     }
 
@@ -89,7 +81,7 @@ impl PageUse {
     /// Whether closing the page or loading another address in it could lose typed text.
     #[must_use]
     pub(crate) fn is_unsaved(self) -> bool {
-        self.says_unsaved.unwrap_or(self.typed)
+        self.typed
     }
 }
 

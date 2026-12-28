@@ -275,6 +275,7 @@ impl ConnMacApp {
             {
                 tabs.keep(&id);
             }
+            self.close_kept_pull_request(owner, cx);
         } else if self.thread_panels.owner() == Some(owner) {
             self.close_right_panel_tab(&surface, cx);
             return;

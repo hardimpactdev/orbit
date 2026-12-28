@@ -848,8 +848,10 @@ export function App() {
 
   // Goes where the tab is by now, moved by another Mac or left by a restart: a pull request, or the
   // inbox. Whether it holds a draft and going there are one step, so no draft can come in between.
+  // When the tab is closed, only says whether the page can go with it.
   const followTab = useCallback(
     async (args: Record<string, unknown>): Promise<{ followed: boolean }> => {
+      if (args.closed) return { followed: !holdsDraft() };
       const place = args.pullRequest as Record<string, unknown> | null | undefined;
       const { viewMode: mode, target: at } = stateRef.current;
       const shown = mode === "detail" ? shownPullRequest(at) : null;

@@ -1342,6 +1342,7 @@ pub struct WebPanelHost {
     address: Option<String>,
     /// Whether the address is one the user or an agent chose here ([`Self::own_route`]).
     page_use: PageUse,
+    inputs: u64,
     /// The route another Mac moved this tab to, until there is a page to show it.
     route: Option<String>,
     /// The name agents see for this panel's desktop tabs, such as "Orbit (panel)".
@@ -1648,6 +1649,7 @@ impl WebPanelHost {
             target_url: plan.target_url,
             address: None,
             page_use: PageUse::default(),
+            inputs: 0,
             route: None,
             preview_title,
             preview_handles: Vec::new(),
@@ -1792,6 +1794,7 @@ impl WebPanelHost {
     fn surface_event(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
         match event {
             SurfaceEvent::UserInput { typed } => {
+                self.inputs += 1;
                 let first = if *typed {
                     self.page_use.type_text()
                 } else {
@@ -2454,6 +2457,8 @@ impl WebPanelHost {
                 if self.wanted_config(cx) != attach.sent_config {
                     self.update_session(cx);
                 }
+                // What the page had to say while the link was down never arrived.
+                cx.emit(WebPanelEvent::PageChanged);
             }
             crate::panel_session::Reply::Error { code: None, .. } => {
                 // The connection ended before the answer: the next one tries again.
@@ -3051,10 +3056,17 @@ impl WebPanelHost {
         self.page_use.is_unsaved() || self.busy()
     }
 
-    /// The page says whether it holds text that is not sent. Conn itself sees only that keys were
-    /// pressed, in a search field too, and not that the text was sent or removed.
-    pub fn set_unsent_text(&mut self, unsent: bool) {
-        self.page_use.set_unsaved(unsent);
+    /// Whether there is a document here, or one that an earlier Conn left may still come.
+    #[must_use]
+    pub fn may_have_document(&self) -> bool {
+        self.page_loaded || self.session_opening || self.recovered.is_some()
+    }
+
+    /// How often the user pressed a key or button in the page. An answer of the page is out of date
+    /// once this changed.
+    #[must_use]
+    pub fn inputs(&self) -> u64 {
+        self.inputs
     }
 
     /// The address the page is at or loads next.

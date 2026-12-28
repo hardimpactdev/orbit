@@ -700,6 +700,38 @@ impl ThreadPanels {
         self.mark_open(owner);
     }
 
+    /// Lets go of `surface`, a tab of thread `owner` that another device closed and that stayed for
+    /// its unsaved work. Tab `next` shows in its place, as it does on the other devices. Whether it
+    /// was such a tab.
+    pub fn release(
+        &mut self,
+        owner: &PanelOwner,
+        surface: &PanelSurface,
+        next: Option<&TabId>,
+        shown: &mut RightPanelTabs,
+    ) -> bool {
+        let Some(tabs) = self.tabs_mut(owner, shown) else {
+            return false;
+        };
+        let Some(at) = tabs
+            .index_of(surface)
+            .filter(|at| tabs.kept(&tabs.views[*at].id))
+        else {
+            return false;
+        };
+        let showed = tabs.active.as_ref() == Some(&tabs.views[at].id);
+        tabs.close_at(at);
+        if showed && let Some(next) = next.and_then(|id| tabs.index_of_id(id)) {
+            tabs.show(next);
+        }
+        if tabs.tabs.is_empty()
+            && let Some(panel) = self.parked.get_mut(owner)
+        {
+            panel.open = false;
+        }
+        true
+    }
+
     /// Close a tab on a parked thread without selecting it.
     pub fn close_parked_tab(&mut self, owner: &PanelOwner, surface: &PanelSurface) {
         if let Some(panel) = self.parked.get_mut(owner)
@@ -2260,6 +2292,42 @@ mod tests {
         let addresses = ThreadPanels::default().restore(saved, &mut RightPanelTabs::default());
         let addresses: Vec<_> = addresses.iter().map(|(_, url)| url.as_str()).collect();
         assert_eq!(addresses, [moved, secret]);
+    }
+
+    /// A tab that stayed for its unsaved work goes once it may, shown or not. What shows on the other
+    /// devices shows then, not its neighbour. A tab that is open elsewhere is not let go.
+    #[test]
+    fn thread_tabs_release_a_kept_tab() {
+        let owner = PanelOwner::new("env", "t1");
+        let pulls = PanelSurface::Kind(RightPanelTab::PullRequests);
+        for parked in [false, true] {
+            let mut panels = ThreadPanels::default();
+            let mut shown = ThreadPanel::default();
+            panels.switch(Some(owner.clone()), &mut shown);
+            shown.open = true;
+            for tab in [
+                RightPanelTab::Files,
+                RightPanelTab::Diff,
+                RightPanelTab::PullRequests,
+            ] {
+                shown.tabs.activate(PanelSurface::Kind(tab));
+            }
+            let id = |tabs: &RightPanelTabs, tab| {
+                tabs.id_of(&PanelSurface::Kind(tab)).cloned().expect("open")
+            };
+            let files = id(&shown.tabs, RightPanelTab::Files);
+            let kept = id(&shown.tabs, RightPanelTab::PullRequests);
+            if parked {
+                panels.switch(Some(PanelOwner::new("env", "t2")), &mut shown);
+            }
+            assert!(!panels.release(&owner, &pulls, Some(&files), &mut shown.tabs));
+            let tabs = panels.tabs_mut(&owner, &mut shown.tabs).expect("a thread");
+            tabs.keep(&kept);
+            assert!(panels.release(&owner, &pulls, Some(&files), &mut shown.tabs));
+            let tabs = panels.tabs(&owner, &shown.tabs).expect("a thread");
+            assert_eq!(tabs.tabs().len(), 2);
+            assert_eq!(tabs.active_id(), Some(&files), "parked: {parked}");
+        }
     }
 
     /// Two documents and a file keep their own tabs through a save, the older-tab rewrite every

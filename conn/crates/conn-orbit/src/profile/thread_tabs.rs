@@ -82,6 +82,16 @@ fn find<'a>(threads: &'a [ThreadTabs], key: Key<'_>) -> Option<&'a ThreadTabs> {
 }
 
 impl ThreadTabsSync {
+    /// The tab that shows in a thread on the user's devices, as last shared.
+    #[must_use]
+    pub fn selected(&self, environment: &str, thread: &str) -> Option<&TabId> {
+        let mut shared = self.shared.iter();
+        let shared = shared.find(|shared| {
+            shared.environment_id.as_str() == environment && shared.thread_id.as_str() == thread
+        });
+        shared?.selected.as_ref()
+    }
+
     /// This state for a device that starts with only the threads of `local`. A thread it no longer
     /// has was dropped, not emptied, so it takes the shared tabs again as on a first join.
     #[must_use]

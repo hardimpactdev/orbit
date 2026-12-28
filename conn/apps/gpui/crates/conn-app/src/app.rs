@@ -1124,6 +1124,9 @@ impl ConnMacApp {
                     app.share_title_soon(cx);
                     cx.notify();
                 }
+                crate::panels::RightPanelEvent::PullRequestMayClose { owner } => {
+                    app.close_kept_pull_request(owner, cx);
+                }
                 crate::panels::RightPanelEvent::PullRequestShown { owner, shown } => {
                     app.note_pull_request(owner, shown.clone(), cx);
                 }

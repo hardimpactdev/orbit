@@ -466,8 +466,10 @@ impl Cdp for PullsPage {
             _ => return AnsweringPage.send(method, params),
         };
         let guarded = tool == "follow_tab";
-        let followed = document.at == to || !(guarded && document.draft);
-        if followed && document.at != to {
+        let closes = args["closed"] == true;
+        let there = document.at == to && !closes;
+        let followed = there || !(guarded && document.draft);
+        if followed && !there && !closes {
             document.at = to;
             document.draft = false;
             document.went.push(to);
@@ -1135,17 +1137,123 @@ fn a_pull_request_draft_holds_its_page(cx: &mut TestAppContext) {
     cx.update(|cx| cx.remove_global::<TestPanelPages>());
 }
 
+/// Another Mac closes the Pull requests tab. The page here decides whether it goes too, on what it
+/// holds then: that it was clean before, or that Conn never heard of its comment, counts for nothing.
+/// The tab is closed for everyone else at once, and here once the comment is gone.
+#[gpui_kit::test]
+fn a_remote_close_asks_the_pull_requests_page(cx: &mut TestAppContext) {
+    use conn_panel_browser::isolated_surface::SurfaceEvent;
+
+    cx.executor().allow_parking();
+    for shown in [true, false] {
+        let (hub, nick, studio) = two_macs(cx);
+        let owner = thread();
+        mount_documents(cx, true);
+        nick.hear(cx);
+        studio.hear(cx);
+        nick.pick(cx, "right-panel-add-Files");
+        settle(cx);
+        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
+        let draft = |unsent| HostPanelAction::PullRequestDraft { unsent };
+        let keys = |cx: &mut TestAppContext, page: &Entity<WebPanelHost>| {
+            let typed = SurfaceEvent::UserInput { typed: true };
+            cx.update(|cx| page.update(cx, |page, cx| page.surface_event_for_test(&typed, cx)));
+        };
+        // Nick opens the tab, studio shows it clean and says so, and nick closes it after `edits`.
+        let round = |cx: &mut TestAppContext,
+                     edits: &dyn Fn(
+            &mut TestAppContext,
+            &Entity<WebPanelHost>,
+            &Arc<Mutex<PullsDocument>>,
+        )| {
+            nick.update(cx, |app, cx| {
+                app.add_right_panel_tab(RightPanelTab::PullRequests, cx)
+            });
+            settle(cx);
+            let document = Arc::new(Mutex::new(PullsDocument::default()));
+            show_document(&document);
+            studio.hear(cx);
+            studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+            let page = addon_page(cx, &studio, &owner, PULLS);
+            page_says(cx, &page, draft(false));
+            if !shown {
+                studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
+            }
+            edits(cx, &page, &document);
+            nick.update(cx, |app, cx| app.close_right_panel_tab(&surface, cx));
+            settle(cx);
+            studio.hear(cx);
+            (page, document)
+        };
+        let open = |cx: &mut TestAppContext| studio.tabs(cx, &owner).contains(&surface);
+
+        // Keys in the inbox search are no comment.
+        let (page, _) = round(cx, &|cx, page, _| keys(cx, page));
+        answered(cx, &page);
+        assert!(!open(cx), "shown: {shown}");
+        let writes = hub.writes();
+        settle(cx);
+        nick.hear(cx);
+        assert_eq!(hub.writes(), writes);
+        assert_eq!(studio.shared(cx, &owner), nick.shared(cx, &owner));
+
+        // A comment whose report the panel service refused.
+        let (page, document) = round(cx, &|_, _, document| locked(document).draft = true);
+        answered(cx, &page);
+        studio.hear(cx);
+        page_says(cx, &page, draft(false));
+        assert!(open(cx), "a late report closes nothing");
+        assert!(locked(&document).draft, "the comment is still there");
+        let still = addon_page(cx, &studio, &owner, PULLS);
+        assert_eq!(still.entity_id(), page.entity_id());
+        let pulls = |tabs: &ThreadTabs| tabs.tabs.iter().any(|t| t.kind.name() == "pull-requests");
+        assert!(!pulls(&hub.thread(7, &owner).expect("stored")));
+        assert!(!pulls(&nick.shared(cx, &owner)));
+        let writes = hub.writes();
+        locked(&document).draft = false;
+        page_says(cx, &page, draft(false));
+        assert!(!open(cx), "it was sent");
+        settle(cx);
+        assert_eq!(hub.writes(), writes, "closed here alone");
+        assert_eq!(studio.shared(cx, &owner), nick.shared(cx, &owner));
+
+        // The user starts a comment while the page's answer is on its way.
+        let (answers, slow) = tokio::sync::oneshot::channel();
+        let slow = std::cell::RefCell::new(Some(slow));
+        let (page, document) = round(cx, &|_, _, document| {
+            locked(document).slow = slow.borrow_mut().take();
+        });
+        wait_for(cx, "answer", |_| locked(&document).slow.is_none());
+        locked(&document).draft = true;
+        keys(cx, &page);
+        answers.send(()).expect("the page answers");
+        answered(cx, &page);
+        assert!(open(cx), "the answer was out of date");
+        assert!(locked(&document).draft);
+        assert_eq!(
+            studio.selected_thread(cx).as_deref(),
+            Some(if shown { THREAD } else { OTHER })
+        );
+        cx.update(|cx| cx.remove_global::<TestPanelPages>());
+    }
+}
+
 /// Conn restarts, as for an update, while its Pull requests page holds a comment and another Mac has
 /// moved the tab. The next Conn takes the same document over and knows nothing of the comment. The
 /// page stays all the same, whether the tab went to the inbox or to another pull request, and goes
-/// there once the comment is gone. A page the earlier Conn left behind moves nothing.
+/// there once the comment is gone. So does a tab that is closed elsewhere before the page is taken
+/// over. A page the earlier Conn left behind moves nothing.
 #[gpui_kit::test]
 fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
     use conn_panel_browser::panel_service::{CefHostIncarnation, SessionLedger};
     use conn_panel_browser::panel_session::{AutoService, PanelSessions};
 
     cx.executor().allow_parking();
-    for (moves, last) in [(&[None][..], None), (&[None, Some(8)], Some(8))] {
+    for (moves, last, closed) in [
+        (&[None][..], None, false),
+        (&[None, Some(8)], Some(8), false),
+        (&[], Some(7), true),
+    ] {
         let folder = tempfile::tempdir().expect("a folder");
         let ledger = folder.path().join("panel-sessions.json");
         let service = AutoService::new();
@@ -1214,6 +1322,14 @@ fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
         sessions.sessions.insert(key, session);
         sessions.save(&ledger).expect("saved");
         cx.update(|cx| PanelSessions::install(service.clone(), Some(ledger.clone()), cx));
+        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
+        if closed {
+            nick.update(cx, |app, cx| {
+                app.select_thread(THREAD, cx);
+                app.close_right_panel_tab(&surface, cx);
+            });
+            settle(cx);
+        }
         let writes = hub.writes();
         let studio = studio.restart(cx, folder.path());
         studio.hear(cx);
@@ -1241,6 +1357,11 @@ fn a_pull_request_draft_outlives_its_conn(cx: &mut TestAppContext) {
             &page,
             HostPanelAction::PullRequestDraft { unsent: false },
         );
+        if closed {
+            assert!(!studio.tabs(cx, &owner).contains(&surface), "it goes now");
+            cx.update(|cx| cx.remove_global::<TestPanelPages>());
+            continue;
+        }
         assert_eq!(locked(&document).went, [Some(7), last]);
         let place = studio.shared(cx, &owner).tabs[0].destination.clone();
         let number = last.and_then(|n| u64::try_from(n).ok());

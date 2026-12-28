@@ -504,7 +504,12 @@ impl ConnMacApp {
         if !changed {
             return;
         }
-        if shown_changed {
+        self.show_adopted_tabs(shown_changed, cx);
+    }
+
+    /// Shows, hosts and saves tabs that changed elsewhere, the shown thread's among them or not.
+    fn show_adopted_tabs(&mut self, shown: bool, cx: &mut Context<'_, Self>) {
+        if shown {
             self.layout.right_panel_tab = self.right_panel_surface().kind();
             self.sync_chat(cx);
             self.sync_browser_visibility(cx);
@@ -516,6 +521,87 @@ impl ConnMacApp {
         cx.notify();
     }
 
+    /// Closes the Pull requests tab of thread `owner` when it is closed everywhere else and stayed only
+    /// because its page may hold a comment. The page decides, on its document as it is then: nothing
+    /// it reported before counts. Without its answer the tab stays.
+    pub(super) fn close_kept_pull_request(
+        &mut self,
+        owner: &PanelOwner,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
+        let tabs = self.thread_panels.tabs(owner, &self.right_panel_tabs);
+        if !tabs.is_some_and(|tabs| tabs.id_of(&surface).is_some_and(|id| tabs.kept(id))) {
+            return;
+        }
+        let asked = self
+            .right_panel
+            .update(cx, |panel, cx| panel.ask_to_close(owner, cx));
+        let Some((page, inputs, answer)) = asked else {
+            return;
+        };
+        let (owner, profile) = (owner.clone(), self.tab_sync.profile);
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(answer)) = answer.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if answer["followed"] != true || app.tab_sync.profile != profile {
+                    return;
+                }
+                let panel = app.right_panel.read(cx);
+                if panel.is_untouched(&owner, page, inputs, cx) {
+                    app.release_kept_tab(&owner, &surface, cx);
+                } else {
+                    app.close_kept_pull_request(&owner, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn release_kept_tab(
+        &mut self,
+        owner: &PanelOwner,
+        surface: &PanelSurface,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let next = self
+            .tab_sync
+            .sync
+            .selected(&owner.environment, &owner.thread);
+        let shown = &mut self.right_panel_tabs;
+        if !self.thread_panels.release(owner, surface, next, shown) {
+            return;
+        }
+        let shown = self.thread_panels.owner() == Some(owner);
+        self.close_adopted_tabs(owner, std::slice::from_ref(surface), cx);
+        self.show_adopted_tabs(shown, cx);
+    }
+
+    /// Closes the pages of tabs that are gone from thread `owner`.
+    fn close_adopted_tabs(
+        &mut self,
+        owner: &PanelOwner,
+        closed: &[PanelSurface],
+        cx: &mut Context<'_, Self>,
+    ) {
+        let shown = self.thread_panels.owner() == Some(owner);
+        let shown_tabs = shown.then(|| self.right_panel_tabs.clone());
+        self.right_panel.update(cx, |panel, cx| {
+            if let Some(tabs) = shown_tabs {
+                panel.set_tabs(tabs);
+            }
+            for surface in closed {
+                panel.close_followed(owner, surface, cx);
+            }
+        });
+        if shown && !closed.is_empty() && self.right_panel_tabs.tabs().is_empty() {
+            self.right_panel_add_menu_open = false;
+            self.layout.right_panel_open = false;
+        }
+    }
+
     /// Takes over one thread's tabs, shown or not. Whether they are the shown ones.
     fn adopt_thread_tabs(
         &mut self,
@@ -525,12 +611,16 @@ impl ConnMacApp {
     ) -> bool {
         let owner = PanelOwner::new(thread.environment_id.as_str(), thread.thread_id.as_str());
         let shown = self.thread_panels.owner() == Some(&owner);
+        // A comment may wait in a page that an earlier Conn left and that is not mounted yet.
+        let left = crate::panels::pull_request_page_key(&owner, self.tab_sync.page_scope());
+        let left = conn_panel_browser::panel_session::PanelSessions::recorded(&left, cx).is_some();
         let panel = self.right_panel.clone();
         let adopted = {
             let panel = panel.read(cx);
             self.thread_panels
                 .adopt(mine, thread, &mut self.right_panel_tabs, |surface| {
-                    panel.has_unsaved_work(&owner, surface, cx)
+                    (left && *surface == PanelSurface::Kind(RightPanelTab::PullRequests))
+                        || panel.has_unsaved_work(&owner, surface, cx)
                 })
         };
         let tabs = self.thread_panels.tabs(&owner, &self.right_panel_tabs);
@@ -548,22 +638,13 @@ impl ConnMacApp {
             .iter()
             .map(|id| (owner.clone(), id.clone()));
         self.tab_sync.retitled.extend(retitled);
-        let shown_tabs = shown.then(|| self.right_panel_tabs.clone());
+        self.close_adopted_tabs(&owner, &adopted.closed, cx);
         panel.update(cx, |panel, cx| {
-            if let Some(tabs) = shown_tabs {
-                panel.set_tabs(tabs);
-            }
-            for surface in &adopted.closed {
-                panel.close_followed(&owner, surface, cx);
-            }
             for (surface, destination) in &left {
                 panel.follow(&owner, surface, destination.as_ref(), cx);
             }
         });
-        if shown && !adopted.closed.is_empty() && self.right_panel_tabs.tabs().is_empty() {
-            self.right_panel_add_menu_open = false;
-            self.layout.right_panel_open = false;
-        }
+        self.close_kept_pull_request(&owner, cx);
         shown
     }
 

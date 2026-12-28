@@ -14,6 +14,8 @@ interface Call {
 }
 
 let calls: Call[] = [];
+/** Whether the panel service is too busy for the page's next reports. */
+let busy = false;
 let root: Root;
 let unregistered: () => Promise<void>;
 
@@ -131,6 +133,9 @@ beforeAll(() => {
   globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {
     const call = { path: new URL(String(input)).pathname, body: init?.body ?? "" };
     if (call.path === "/conn/events") return new Response(null, { status: 404 });
+    if (busy && call.path === "/conn/host-action") {
+      return new Response(JSON.stringify({ error: "busy" }), { status: 503 });
+    }
     calls.push(call);
     return new Response(JSON.stringify(answer(call)), { status: 200 });
   }) as typeof fetch;
@@ -177,6 +182,25 @@ describe("a page follows its tab unless it holds a draft", () => {
     expect(await shown()).toBe(8);
     expect(await follow(null)).toEqual({ followed: true });
     expect(await shown()).toBeNull();
+  });
+
+  test("a tab closed elsewhere waits for a comment that Conn never heard of", async () => {
+    const mayClose = () => tool("follow_tab", { closed: true });
+    expect(await mayClose()).toEqual({ followed: true });
+    const field = await commentField();
+    busy = true;
+    await type(field, DRAFT);
+    busy = false;
+    await type(field, `${DRAFT}, and more`);
+    expect(reports()).toEqual([says(false)]);
+    expect(await mayClose()).toEqual({ followed: false });
+    expect(await shown()).toBe(7);
+    expect(field.isConnected && field.value).toBe(`${DRAFT}, and more`);
+    await type(field, "");
+    expect(reports()).toEqual([says(false), says(false)]);
+    expect(await mayClose()).toEqual({ followed: true });
+    expect(await shown()).toBe(7);
+    expect(JSON.stringify(reports())).not.toContain(DRAFT);
   });
 
   test("text pasted into or cut from the inbox search is no draft", async () => {
