@@ -208,3 +208,61 @@ fn healthcheck_command_overrides_docker_test_while_inheriting_image_timing() {
         assert_eq!(error.code, "docker.input_invalid");
     }
 }
+
+#[tokio::test]
+async fn published_reads_the_live_bindings_of_running_containers() {
+    use tokio::io::AsyncReadExt as _;
+    let dir = tempfile::tempdir().expect("socket directory");
+    let socket = dir.path().join("docker.sock");
+    let server = tokio::net::UnixListener::bind(&socket).expect("listen");
+    let body = serde_json::json!([
+        {
+            "Id": "a", "Names": ["/web/db", "/db"], "Image": "postgres:18",
+            "Command": "postgres -c password=synthetic", "Labels": {"token": "synthetic"},
+            "Ports": [
+                {"IP": "192.0.2.10", "PrivatePort": 5432, "PublicPort": 15432, "Type": "tcp"},
+                {"IP": "::", "PrivatePort": 53, "PublicPort": 5353, "Type": "udp"},
+                {"PrivatePort": 9000, "Type": "tcp"},
+                {"IP": "0.0.0.0", "PrivatePort": 36412, "PublicPort": 36412, "Type": "sctp"}
+            ]
+        },
+        {"Id": "b", "Names": ["/idle"], "Image": "idle", "Ports": []}
+    ])
+    .to_string();
+    let daemon = tokio::spawn(async move {
+        let (mut stream, _) = server.accept().await.expect("connection");
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.expect("request"));
+        }
+        let request = String::from_utf8(request).expect("HTTP request");
+        assert!(request.starts_with("GET ") && request.contains("/containers/json"));
+        assert!(!request.contains("all=true"), "{request}");
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+        stream
+            .write_all(format!("{head}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+            .await
+            .expect("respond");
+    });
+    let client = Client::new(
+        socket.to_str().expect("socket path"),
+        Duration::from_secs(2),
+    )
+    .expect("client");
+    let port = |address: &str, host_port, container_port, protocol| PublishedPort {
+        name: "db".into(),
+        image: "postgres:18".into(),
+        host_address: address.parse().expect("address"),
+        host_port,
+        container_port,
+        protocol,
+    };
+    assert_eq!(
+        client.published().await.expect("published ports"),
+        [
+            port("192.0.2.10", 15432, 5432, Protocol::Tcp),
+            port("::", 5353, 53, Protocol::Udp),
+        ]
+    );
+    daemon.await.expect("daemon");
+}

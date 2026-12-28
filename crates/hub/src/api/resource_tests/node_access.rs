@@ -1553,3 +1553,40 @@ async fn rotating_a_wireguard_key_revokes_the_node_identity(app: Application) {
     let seen = SEEN.lock().unwrap().take().unwrap();
     assert_eq!(seen.revoked_identities, ["nick", "nick"]);
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_firewall_audit_needs_a_grant_to_its_node(app: Application) {
+    let now = Utc::now();
+    for (node, address) in [("sabre", "10.0.0.7"), ("shark", "10.0.0.8")] {
+        db::insert_node(node, address, &[], now).await.unwrap();
+    }
+    operator(&app, "nick", &MAC.to_string(), "macos").await;
+    grant(&app, "sabre", "nick").await;
+    let read = async |node: &str| {
+        let path = format!("/api/v1/nodes/{node}/firewall-audit");
+        from(&app, MAC, Method::GET, &path).await
+    };
+    // Only a caller with access to the Hub learns that a node does not exist.
+    for (node, serving) in [("shark", "shark"), ("nope", SERVING_NODE)] {
+        let (status, body) = read(node).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{node}: {body}");
+        assert_eq!(body["error"]["code"], "node_access.required");
+        assert_eq!(body["error"]["details"]["serving_node"]["name"], serving);
+    }
+    let (status, body) = from(
+        &app,
+        Ipv4Addr::new(10, 44, 0, 99),
+        Method::GET,
+        "/api/v1/nodes/sabre/firewall-audit",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "peer.identity_unknown");
+
+    // The grant is enough. This node never checked in, so there is nothing to read.
+    let (status, body) = read("sabre").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["status"], "unverifiable", "{body}");
+    assert_eq!(body["data"]["error_code"], "node.offline");
+    assert_eq!(body["data"].get("audit"), Some(&Value::Null));
+}

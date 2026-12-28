@@ -1,10 +1,14 @@
 //! The only UFW integration. Manages Orbit's coexistence rules (static Instance bridge rules and Cluster LAN allow
-//! rules) on shared hosts where an external active `ufw` owns host policy. Never touches rules Orbit did not create.
+//! rules) on shared hosts where an external active `ufw` owns host policy, and lists every rule for the audit. Never
+//! touches rules Orbit did not create.
 
 use std::{collections::BTreeSet, io, net::Ipv4Addr, num::NonZeroU16, time::Duration};
 
 use orbit_command::{BoundedCommand, Error};
-use orbit_proto::firewall::{ClusterLanAllow, ClusterLanProtocol};
+use orbit_proto::firewall::{
+    ClusterLanAllow, ClusterLanProtocol,
+    audit::{Section, Status},
+};
 
 use crate::policy;
 
@@ -15,7 +19,11 @@ const UFW_LIMIT: Duration = Duration::from_secs(60);
 const UFW_OUTPUT: usize = 1024 * 1024;
 
 fn run(ufw: &str, args: &[&str]) -> io::Result<Option<String>> {
-    let mut command = BoundedCommand::new(ufw, UFW_LIMIT);
+    run_within(ufw, args, UFW_LIMIT)
+}
+
+fn run_within(ufw: &str, args: &[&str], limit: Duration) -> io::Result<Option<String>> {
+    let mut command = BoundedCommand::new(ufw, limit);
     command
         .env("LC_ALL", "C")
         .args(args)
@@ -25,6 +33,12 @@ fn run(ufw: &str, args: &[&str]) -> io::Result<Option<String>> {
         Ok(output) => output,
         Err(Error::Spawn(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(Error::Spawn(err) | Error::Wait(err)) => return Err(err),
+        Err(err @ Error::TimedOut(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("ufw {err}"),
+            ));
+        }
         Err(err) => return Err(io::Error::other(format!("ufw {err}"))),
     };
     let status = output.status;
@@ -42,15 +56,36 @@ pub fn is_active() -> io::Result<bool> {
 }
 
 fn status(ufw: &str) -> io::Result<bool> {
-    let output = run(ufw, &["status"])?;
-    match output
-        .as_deref()
-        .map(|text| text.lines().next().map(str::trim))
-    {
-        Some(Some("Status: active")) => Ok(true),
-        None | Some(Some("Status: inactive")) => Ok(false),
+    run(ufw, &["status"])?.map_or(Ok(false), |text| active(&text))
+}
+
+/// Whether the first line of `ufw status` says that it is active.
+fn active(text: &str) -> io::Result<bool> {
+    match text.lines().next().map(str::trim) {
+        Some("Status: active") => Ok(true),
+        Some("Status: inactive") => Ok(false),
         _ => Err(io::Error::other("unrecognized ufw status")),
     }
+}
+
+/// The rule lines of `ufw status numbered`, as `ufw` prints them. They can hold comments that people wrote, so the
+/// caller redacts them. The section is `absent` without `ufw` and `inactive` while it is switched off.
+/// # Errors
+/// Returns an error when the command fails or takes longer than `limit` ([`io::ErrorKind::TimedOut`]), or its status is
+/// unrecognizable.
+pub fn numbered(limit: Duration) -> io::Result<Section<String>> {
+    numbered_with(UFW, limit)
+}
+
+fn numbered_with(ufw: &str, limit: Duration) -> io::Result<Section<String>> {
+    let Some(text) = run_within(ufw, &["status", "numbered"], limit)? else {
+        return Ok(Section::without(Status::Absent));
+    };
+    if !active(&text)? {
+        return Ok(Section::without(Status::Inactive));
+    }
+    let rules = text.lines().filter(|line| line.starts_with('['));
+    Ok(Section::ok(rules.map(str::to_owned).collect(), false))
 }
 
 /// Adds missing coexistence rules when UFW is active: into the host from `bridge`, and routed from it to Docker and to

@@ -107,6 +107,8 @@ After operator rules, the host floor accepts traffic on the WireGuard interface,
 
 Each change replaces the whole table in one kernel transaction, so the node never holds half a change. Before reporting success, the agent verifies the table comment, base chain hooks, priorities and policies, and the ordered rule expressions and verdicts in each chain. Packet and byte counts can change without triggering a reload. It stores operator rules in `/var/lib/orbit/agent/firewall/rules.json` (root only) and restores the table at startup before connecting to NATS, because the kernel forgets its tables at reboot. Role additions, removals, and node converges re-sync the table automatically when roles or settings change.
 
+A second table, `inet orbit_firewall_observe`, records which peer reached which address and port over WireGuard, in both modes. Its `input` and `forward` chains run after the filter priority, accept by default, and hold no verdict and no log, so it never decides about a packet. The agent installs it at startup and on every firewall reconcile, but replaces it only when its layout or the WireGuard interface changed. A failure there is logged and never stops the policy table or the agent. [`firewall:audit`](/api/firewall/audit) reads it together with the policy table's counters, the node's listeners, published Docker ports and `ufw` rules, and changes nothing.
+
 Run `orbit-agent firewall render` on a node to preview the exact `inet orbit_firewall` table the agent would apply without modifying the kernel, files, or services and without needing NATS or a running agent service. The output prints a header listing the selected mode, why it was chosen, the role marks, policy interfaces and ports (with sshd sources), and operator rule count, followed by the nftables table (or pass `--json` for structured output). Pass `--mode enforce` or `--mode coexist` to override the external `ufw` probe and preview the default-drop table before disabling `ufw` on a host.
 
 | Action | Params | Result |
@@ -114,6 +116,7 @@ Run `orbit-agent firewall render` on a node to preview the exact `inet orbit_fir
 | `firewall.allow`, `firewall.deny` | `id`, `port`, `protocol`, `source` | `table`, `changed` (false when the table already held the rule), `rules` |
 | `firewall.remove` | `port`, `protocol`, `source` | `table`, `removed` (false when no rule matched), `changed`, `rules` |
 | `firewall.list` | none | `table`, `present`, `in_sync`, `rules` in table order, `live` (the rules read back from the table) |
+| `firewall.audit` | none | `mode`, `rules`, `flows`, `listeners`, `docker_ports`, `ufw_rules`, each section with its own status |
 
 | Error code | Meaning |
 | --- | --- |

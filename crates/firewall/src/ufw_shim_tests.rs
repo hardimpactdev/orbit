@@ -385,3 +385,53 @@ fn cluster_lan_ufw_sync_preserves_matching_operator_allow_and_deny_rules() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn numbered_lists_rule_lines_and_tells_absent_inactive_and_stuck_apart() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = temp_dir("numbered");
+    let ufw = dir.join("ufw");
+    let second = Duration::from_secs(1);
+    let read = |script: &str| {
+        fs::write(&ufw, format!("#!/bin/sh\n{script}\n")).expect("write fake ufw");
+        fs::set_permissions(&ufw, fs::Permissions::from_mode(0o755)).expect("chmod fake ufw");
+        numbered_with(ufw.to_str().expect("path"), second)
+    };
+    assert_eq!(
+        numbered_with(dir.join("none").to_str().expect("path"), second).unwrap(),
+        Section::without(Status::Absent)
+    );
+    assert_eq!(
+        read("echo 'Status: inactive'").unwrap(),
+        Section::without(Status::Inactive)
+    );
+    let listed = read(
+        r#"[ "$*" = "status numbered" ] || exit 2
+cat <<'END'
+Status: active
+
+     To                         Action      From
+     --                         ------      ----
+[ 1] 22/tcp                     ALLOW IN    Anywhere
+[10] 5432/tcp on wg0            DENY IN     192.0.2.7                  # reports
+
+END"#,
+    );
+    assert_eq!(
+        listed.unwrap().items.unwrap(),
+        [
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere",
+            "[10] 5432/tcp on wg0            DENY IN     192.0.2.7                  # reports",
+        ]
+    );
+    assert_eq!(
+        read("echo 'Status: active'").unwrap(),
+        Section::ok(Vec::new(), false)
+    );
+    assert!(read("echo 'You need to be root'; exit 1").is_err());
+    let stuck = read("exec sleep 30").unwrap_err();
+    assert_eq!(stuck.kind(), io::ErrorKind::TimedOut);
+    fs::remove_dir_all(&dir).expect("remove temp dir");
+}

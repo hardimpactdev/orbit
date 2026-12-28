@@ -15,6 +15,7 @@
 //! The table's comment carries the hash of the policy and rules (`sha256=<hex>`): the read-back compares it, and
 //! [`describe`] reads each live operator rule back from its expressions (skipping `floor:*` rules).
 
+pub mod observe;
 pub mod process_egress;
 
 use std::collections::BTreeSet;

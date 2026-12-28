@@ -261,18 +261,31 @@ fn check_replacement(
     Ok(())
 }
 
+/// Whether Docker can run on this node: its socket or its daemon's program is there. Leftover data is not Docker.
+pub(crate) fn present() -> bool {
+    docker_present_in(Path::new("/"))
+}
+
 fn docker_installed_in(root: &Path) -> bool {
+    docker_present_in(root) || exists_in(root, &["/var/lib/docker"])
+}
+
+fn docker_present_in(root: &Path) -> bool {
+    exists_in(
+        root,
+        &[
+            orbit_docker::SOCKET,
+            "/usr/bin/dockerd",
+            "/usr/local/bin/dockerd",
+            "/sbin/dockerd",
+            "/usr/sbin/dockerd",
+        ],
+    )
+}
+
+fn exists_in(root: &Path, paths: &[&str]) -> bool {
     // A failed path check cannot establish that Docker is absent.
-    [
-        orbit_docker::SOCKET,
-        "/var/lib/docker",
-        "/usr/bin/dockerd",
-        "/usr/local/bin/dockerd",
-        "/sbin/dockerd",
-        "/usr/sbin/dockerd",
-    ]
-    .iter()
-    .any(|path| {
+    paths.iter().any(|path| {
         root.join(path.trim_start_matches('/'))
             .try_exists()
             .unwrap_or(true)
