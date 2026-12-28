@@ -229,7 +229,7 @@ export function SidePanel({
               onOpenTask={onTask}
             />
           ) : (
-            <PullRequestsPanel onOpen={onPr} />
+            <PullRequestsPanel onOpen={onPr} view={section} onView={onSection} />
           ))}
         {shown === "Files" && (
           <FilesPanel file={activeFile} reveal={reveal} onOpen={onFile} onAddSelection={onAddSelection} />

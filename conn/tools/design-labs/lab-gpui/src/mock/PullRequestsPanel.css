@@ -1,97 +1,234 @@
+/* The pull request overview (approved design, 2026-12-28). The toolbar is one row from 640px of page
+   width, a row has two lines from 600px; both follow the list's own width, not the window's. */
 .pr-list {
-  --pr-added: light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978));
-  --pr-removed: var(--native-error);
+  --pr-added: light-dark(#197447, #77c997);
+  --pr-removed: var(--native-errorForeground);
+  container: pr-list / inline-size;
   display: flex;
   flex-direction: column;
-  min-height: 100%;
+  height: 100%;
+  min-height: 0;
   color: var(--ink);
 }
+
+/* Toolbar: open choices, Closed, search over the rest, Project, Author and Clear. */
 .pr-list-tools {
-  position: sticky;
-  top: 0;
-  z-index: 1;
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   padding: 8px;
-  background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
-.pr-list-tools .search,
-.pr-list-filter {
-  height: 32px;
-  padding-inline: 9px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--raised);
-}
-.pr-list-tools .search:focus-within {
-  outline: 1px solid var(--native-focus);
-}
-.pr-list-filter {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--muted);
-}
-.pr-list-filter select {
-  color: var(--ink);
-  border: 0;
-  background: var(--raised);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-.pr-list-rows,
-.pr-list-changes {
-  list-style: none;
-  margin: 0;
-  padding: 8px;
-}
-.pr-list-row {
-  --pr-row-bg: var(--bg);
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 6px 12px;
-  padding: 12px;
-  margin-bottom: 4px;
-  border-radius: calc(var(--shell-radius, 24px) - 8px);
-}
-.pr-list-row:hover,
-.pr-list-row:focus-within {
-  --pr-row-bg: var(--hover);
-  background: var(--hover);
-}
-.pr-list-stat[aria-expanded="true"] {
-  background: var(--hover);
-}
-.pr-list-open,
-.pr-list-metadata {
+.pr-list-views,
+.pr-list-filters {
   display: flex;
   align-items: center;
   min-width: 0;
 }
-.pr-list-open {
-  gap: 12px;
-  padding: 0;
+.pr-list-views {
+  flex: none;
+  gap: 6px;
+}
+.pr-list-filters {
+  gap: 8px;
+}
+.pr-list-pill,
+.pr-list-search {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raised);
+}
+.pr-list-pill {
+  flex: 0 1 auto;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 11px;
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.pr-list-pill:has(> .icon:last-child) {
+  padding-inline-end: 8px;
+}
+.pr-list-pill > .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.pr-list-pill > .icon:last-child {
+  width: 12px;
+  height: 12px;
+}
+.pr-list-pill:is(:hover, [aria-expanded="true"]) {
+  background: linear-gradient(var(--hover), var(--hover)), var(--raised);
+}
+.pr-list-pill[data-active] {
+  background: linear-gradient(var(--selected), var(--selected)), var(--raised);
+  color: var(--ink);
+}
+.pr-list-pill:focus-visible,
+.pr-list-clear:focus-visible,
+.pr-list-search:focus-within {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 0;
+}
+.pr-list-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pr-list-count {
+  color: var(--muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.pr-list-search {
+  flex: 1;
+  gap: 6px;
+  min-width: 140px;
+  padding-inline: 9px;
+  color: var(--muted);
+}
+.pr-list-search input,
+.pr-list-find input {
+  width: 100%;
+  min-width: 0;
+  padding: 1px 2px;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--ink);
+}
+.pr-list-search input:focus-visible,
+.pr-list-find input:focus-visible {
+  outline: 0;
+}
+.pr-list-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.pr-list-clear {
+  flex: none;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--muted);
+}
+.pr-list-clear:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.pr-list-tools {
+  anchor-name: --pr-list-tools;
+}
+/* Under its pill, moved only as far as it must to stay beside the toolbar's edge. */
+.pr-list-menu:popover-open {
+  position: fixed;
+  inset: auto;
+  top: calc(anchor(bottom) + 4px);
+  left: max(
+    calc(anchor(--pr-list-tools left) + 8px),
+    min(anchor(left), calc(anchor(--pr-list-tools right) - 272px))
+  );
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  box-sizing: border-box;
+  width: 264px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--pop);
+  color: var(--ink);
+  font-size: 13px;
   line-height: 20px;
+}
+.pr-list-find {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin: -4px -4px 4px;
+  padding-inline: 11px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+}
+.pr-list-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: 280px;
+  overflow-y: auto;
+}
+.pr-list-options p {
+  margin: 0;
+  padding: 5px 8px;
+  color: var(--muted);
+}
+.pr-list-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
   text-align: left;
 }
-.pr-list-mark-wrap {
+.pr-list-menu button:is(:hover, :focus-visible) {
+  background: var(--hover);
+  outline: 0;
+}
+.pr-list-option {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pr-list-menu button > .icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* Rows: flat, edge to edge, one hairline between them. Only the list scrolls. */
+.pr-list-rows {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.pr-list-rows > li + li {
+  border-top: 1px solid var(--line);
+}
+.pr-list-row {
+  --pr-row-bg: var(--bg);
+  display: grid;
+  grid-template: "mark title age" auto "mark line diff" auto / 16px minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  width: 100%;
+  padding: 10px 8px;
+  background: var(--pr-row-bg);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+.pr-list-row:is(:hover, :focus-visible) {
+  --pr-row-bg: color-mix(in srgb, var(--ink) 5%, var(--bg));
+  outline: 0;
+}
+.pr-list-mark {
   position: relative;
-  display: inline-flex;
-  flex: none;
+  grid-area: mark;
   width: 16px;
   height: 16px;
+  margin-top: 2px;
 }
-.pr-list-mark-wrap > .mark {
-  flex: none;
+.pr-list-mark > .mark {
   width: 16px;
   height: 16px;
   border-radius: 4px;
-  line-height: 16px;
 }
 .pr-list-mark-monogram {
   font-weight: 700;
@@ -136,130 +273,125 @@
 .pr-list-mark-monogram[data-tone="11"] {
   color: light-dark(oklch(46% 0.02 255), oklch(74% 0.02 255));
 }
-/* 13px disc (10px glyph + 1.5px cutout ring) composited over var(--bg) so translucent hover stays opaque. */
+/* A 13px disc in the row's background around a 10px glyph, its centre 1px inside the mark's corner. */
 .pr-list-badge {
   position: absolute;
   top: -5.5px;
   right: -5.5px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  place-items: center;
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  background:
-    linear-gradient(var(--pr-row-bg), var(--pr-row-bg)) border-box,
-    var(--bg) border-box;
-  pointer-events: none;
+  background: var(--pr-row-bg);
 }
 .pr-list-badge .icon {
   width: 10px;
   height: 10px;
-  opacity: 1;
 }
-.pr-list-badge .icon svg {
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-.pr-list-badge[data-tone="success"] .icon {
+.pr-list-badge[data-state="open"] {
   color: var(--status-success);
 }
-.pr-list-badge[data-tone="info"] .icon {
-  color: var(--status-info);
+.pr-list-badge[data-state="draft"] {
+  color: var(--muted);
 }
-.pr-list-badge[data-tone="error"] .icon {
+.pr-list-badge[data-state="merged"] {
+  color: light-dark(#8759bd, #bb97e9);
+}
+.pr-list-badge[data-state="closed"] {
   color: var(--native-error);
 }
-.pr-list-badge[data-tone="muted"] .icon {
-  color: var(--native-mutedForeground, var(--muted));
-}
-.pr-list-badge[data-turns="true"] .icon svg {
-  animation: working-turn 8s linear infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .pr-list-badge[data-turns="true"] .icon svg {
-    animation: none;
-  }
-}
-.pr-list-open::after {
-  position: absolute;
-  inset: 0;
-  content: "";
-  border-radius: inherit;
-}
-.pr-list-open:focus-visible::after {
-  outline: 1px solid var(--native-focus);
-}
-.pr-list-title,
-.pr-list-author,
-.pr-list-changes code {
+.pr-list-title {
+  grid-area: title;
   overflow: hidden;
+  font-size: 14px;
+  line-height: 20px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pr-list-title {
-  min-width: 0;
-  font-size: 14px;
+.pr-list-age {
+  grid-area: age;
+  text-align: right;
 }
-.pr-list-stat {
-  position: relative;
+.pr-list-diff {
+  grid-area: diff;
   display: flex;
+  justify-content: flex-end;
   gap: 4px;
-  padding: 0;
-  font-size: 13px;
+}
+.pr-list-line {
+  grid-area: line;
+  display: flex;
+  min-width: 0;
+}
+.pr-list-age,
+.pr-list-diff,
+.pr-list-where,
+.pr-list-facts {
+  color: var(--muted);
+  font-size: 12px;
   line-height: 20px;
-  font-variant-numeric: tabular-nums;
-  border-radius: 4px;
+  white-space: nowrap;
 }
-.pr-list-stat:hover {
-  background: var(--selected);
-}
-.pr-list-stat span:first-child,
-.pr-list-changes span:nth-last-child(2) {
+.pr-list-diff [data-kind="added"] {
   color: var(--pr-added);
 }
-.pr-list-stat span:last-child,
-.pr-list-changes span:last-child {
+.pr-list-diff [data-kind="removed"] {
   color: var(--pr-removed);
 }
-.pr-list-metadata {
-  grid-column: 1 / -1;
-  gap: 4px;
-  padding-left: 28px;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 17px;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
+.pr-list-where {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
-.pr-list-metadata i {
-  font-style: normal;
+/* The owner gives way before the author does; without the author, the repository goes last. */
+.pr-list-owner,
+.pr-list-author,
+.pr-list-where[data-dropped] .pr-list-repo {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.pr-list-age {
-  margin-left: auto;
+.pr-list-owner {
+  flex: 0 100000 auto;
+  min-width: 2.5em;
+}
+.pr-list-repo,
+.pr-list-number,
+.pr-list-dot {
   flex: none;
 }
-.pr-list-changes {
-  display: grid;
-  gap: 2px;
-  margin: 0 8px 5px 30px;
-  padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--raised);
-  font-size: 11px;
+.pr-list-author {
+  flex: 0 1 auto;
+  min-width: 4em;
 }
-.pr-list-changes li {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+.pr-list-where[data-dropped] .pr-list-repo {
+  flex: 0 1 auto;
+  min-width: 2.5em;
+}
+.pr-list-dot {
+  margin-inline: 4px;
+  font-style: normal;
+}
+.pr-list-facts,
+.pr-list-fact,
+.pr-list-checks {
+  display: flex;
+  flex: none;
   align-items: center;
-  gap: 5px;
 }
-.pr-list-changes .icon {
-  color: var(--muted);
+.pr-list-checks {
+  gap: 3px;
+}
+.pr-list-checks .icon {
   width: 12px;
   height: 12px;
+}
+.pr-list-fact [data-tone="warning"] {
+  color: var(--native-warningForeground);
+}
+.pr-list-fact [data-tone="success"] {
+  color: var(--pr-added);
 }
 .pr-list-empty {
   display: grid;
@@ -271,10 +403,64 @@
   color: var(--muted);
   text-decoration: underline;
 }
-.pr-list-footer {
-  margin-top: auto;
-  padding: 6px 12px;
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 11px;
+
+@container pr-list (max-width: 639.98px) {
+  .pr-list-tools {
+    display: grid;
+    grid-template: "search search" 32px "views filters" 32px / auto minmax(0, 1fr);
+  }
+  .pr-list-views {
+    grid-area: views;
+  }
+  .pr-list-search {
+    grid-area: search;
+  }
+  .pr-list-filters {
+    grid-area: filters;
+  }
+}
+@container pr-list (max-width: 599.98px) {
+  .pr-list-row {
+    grid-template:
+      "mark title age" auto
+      "mark where diff" auto
+      "mark facts facts" auto / 16px minmax(0, 1fr) auto;
+    column-gap: 10px;
+  }
+  .pr-list-title {
+    display: -webkit-box;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+  .pr-list-line {
+    display: contents;
+  }
+  .pr-list-where {
+    grid-area: where;
+  }
+  .pr-list-facts {
+    grid-area: facts;
+  }
+  .pr-list-fact:first-child > .pr-list-dot {
+    display: none;
+  }
+}
+/* An unused filter is a round icon-only button; a used one keeps only its value. */
+@container pr-list (max-width: 399.98px) {
+  .pr-list-pill.pr-list-filter:not([data-active]) {
+    flex: none;
+    justify-content: center;
+    width: 32px;
+    padding: 0;
+  }
+  .pr-list-pill.pr-list-filter:not([data-active]) > :not(.icon:first-child) {
+    display: none;
+  }
+  .pr-list-pill.pr-list-filter[data-active] {
+    padding-inline: 10px;
+  }
+  .pr-list-filter[data-active] > .icon {
+    display: none;
+  }
 }

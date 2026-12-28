@@ -4,6 +4,10 @@ import { Tool } from "./Icon";
 import "./TaskInsights.css";
 
 export const periods = {
+  "1h": "Last hour",
+  "3h": "Last 3 hours",
+  "6h": "Last 6 hours",
+  "12h": "Last 12 hours",
   "24h": "Last 24 hours",
   "7d": "Last 7 days",
   "30d": "Last 30 days",
