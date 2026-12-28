@@ -118,7 +118,7 @@
       "        Note over GW: Record role active<br/>role: active · status: succeeded",
       "        %%> Result:",
       "        %%> - for `websocket`, first configures the Instance listener (`websocket.listener`) and records `registry` in `result`; a failed listener setup marks the role `failed`",
-      "        %%> - for `mail-dev`, first publishes the private Route `mailpit.<suffix>` on the node; a failed publication marks the role `failed`",
+      "        %%> - for `mail-dev`, first publishes the private Route `mailpit.<suffix>` on the node and refreshes the active Router of its Cluster and private DNS; a failure of either marks the role `failed`",
       "        %%> - for `app-dev` and `app-prod`, which make the Instance bridge, binds an active websocket listener and the node's active database servers to the bridge before marking the role active (`bridge` in the role's outcome)",
       "        %%> - sets the role to `active` in SQLite only after every step succeeded",
       "        %%> - releases the node lock and marks `node.role_add` as `succeeded`",

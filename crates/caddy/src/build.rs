@@ -19,7 +19,7 @@ use super::config::{
     ResponseMatcher, ReverseProxy, Route, Server, Storage, Tls, Transport, TransportTls,
     TrustedProxies, Upstream,
 };
-use super::site::{Dial, Publication, Site};
+use super::site::{Dial, Publication, Site, within};
 use super::state::{Authority, Listener, MetricsListener, State};
 
 /// The server of the node's sites on the HTTPS port.
@@ -409,13 +409,63 @@ fn metrics_server(state: &State, listener: MetricsListener) -> Server {
     }
 }
 
+/// The guard of a private site that names its own visitors' networks ([`Site::clients`]). Every connection must bring a
+/// visitor from those networks, by the address Caddy resolves: a Cluster Router and a front web server on this host
+/// forward theirs. A Cluster rule for the site narrows which connections count: `member`, the Router's, and `direct`,
+/// the proved direct clients (`None` without such a policy).
+fn own_networks(site: &Site, member: &[String], direct: Option<Vec<String>>) -> Route {
+    if member.is_empty() && direct.is_none() {
+        return refuse_clients(site.clients.clone());
+    }
+    let ruled = direct.is_some();
+    let mut connections = member.to_vec();
+    connections.extend(direct.unwrap_or_default());
+    connections.extend(["127.0.0.0/8".into(), "::1".into()]);
+    let mut admitted = vec![Matcher {
+        remote_ip: Some(RemoteIp {
+            ranges: connections,
+        }),
+        client_ip: Some(RemoteIp {
+            ranges: site.clients.clone(),
+        }),
+        ..Matcher::default()
+    }];
+    // Caddy trusts the Router's addresses, so for a visit from the Router's own host it resolves the connection instead
+    // of the visitor the Router names: itself, at its address in the site's networks.
+    let router: Vec<String> = member
+        .iter()
+        .filter(|address| site.clients.iter().any(|network| within(network, address)))
+        .cloned()
+        .collect();
+    if !router.is_empty() {
+        admitted.push(Matcher {
+            remote_ip: Some(RemoteIp {
+                ranges: member.to_vec(),
+            }),
+            header: BTreeMap::from([("X-Forwarded-For".into(), router)]),
+            ..Matcher::default()
+        });
+    }
+    if ruled {
+        refuse_direct(admitted)
+    } else {
+        refuse_unless(admitted, Some(421))
+    }
+}
+
 fn refuse_sources(ranges: Vec<String>, status_code: Option<u16>) -> Route {
+    let admitted = Matcher {
+        remote_ip: Some(RemoteIp { ranges }),
+        ..Matcher::default()
+    };
+    refuse_unless(vec![admitted], status_code)
+}
+
+/// Refuses every connection that none of `admitted` matches.
+fn refuse_unless(admitted: Vec<Matcher>, status_code: Option<u16>) -> Route {
     Route {
         matches: vec![Matcher {
-            not: vec![Matcher {
-                remote_ip: Some(RemoteIp { ranges }),
-                ..Matcher::default()
-            }],
+            not: admitted,
             ..Matcher::default()
         }],
         handle: vec![Handler::StaticResponse {
@@ -477,10 +527,10 @@ fn direct_clients(state: &State, site: &Site) -> Option<Vec<String>> {
     Some(admitted)
 }
 
-/// Refuses every connection whose own address, never a forwarded one, is outside `ranges`, with a marked 403.
-fn refuse_direct(ranges: Vec<String>) -> Route {
+/// [`refuse_unless`] with a marked 403, which a probe tells apart from the application's own answers.
+fn refuse_direct(admitted: Vec<Matcher>) -> Route {
     use orbit_proto::cluster::{DIRECT_ACCESS_DENIED, DIRECT_ACCESS_HEADER};
-    let mut route = refuse_sources(ranges, Some(403));
+    let mut route = refuse_unless(admitted, Some(403));
     route.handle = vec![Handler::StaticResponse {
         status_code: Some(403),
         abort: false,
@@ -600,11 +650,7 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     }
     let application = application_handler(base, state, site);
     let mut routes = Vec::new();
-    if !site.clients.is_empty() {
-        // The site names its visitors itself: they reach this node directly, also when it is a Cluster member whose
-        // other private sites answer only the Router or their proved direct clients.
-        routes.push(refuse_clients(site.clients.clone()));
-    } else if site.publication == Publication::Private {
+    if site.publication == Publication::Private {
         // A node can be a member or Router of several Clusters: each Cluster's sources may reach its sites.
         let union = |sources: fn(&orbit_proto::cluster::Config) -> &Vec<String>| {
             let mut all: Vec<String> = Vec::new();
@@ -617,14 +663,18 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
         };
         let member = union(|c| &c.member_sources);
         let router = union(|c| &c.router_sources);
+        let direct = direct_clients(state, site);
         let mut sources = if !member.is_empty() {
-            member
+            member.clone()
         } else if site.domain.ends_with(".prod") {
             router
         } else {
             Vec::new()
         };
-        if let Some(direct) = direct_clients(state, site) {
+        let own = || ["127.0.0.0/8".to_owned(), "::1".to_owned()];
+        if !site.clients.is_empty() {
+            routes.push(own_networks(site, &member, direct));
+        } else if let Some(direct) = direct {
             // Router-only proxy trust stays with `member_sources`: direct clients only pass this matcher on their own
             // connection address and never in `trusted_proxies`.
             for client in direct {
@@ -632,11 +682,14 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
                     sources.push(client);
                 }
             }
-            sources.extend(["127.0.0.0/8".into(), "::1".into()]);
-            routes.push(refuse_direct(sources));
+            sources.extend(own());
+            routes.push(refuse_direct(vec![Matcher {
+                remote_ip: Some(RemoteIp { ranges: sources }),
+                ..Matcher::default()
+            }]));
         } else if !sources.is_empty() {
             // The release switch probes the same HTTPS site from its own node.
-            sources.extend(["127.0.0.0/8".into(), "::1".into()]);
+            sources.extend(own());
             routes.push(refuse_sources(sources, Some(421)));
         }
     }

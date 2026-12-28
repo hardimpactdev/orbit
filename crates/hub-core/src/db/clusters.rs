@@ -235,16 +235,12 @@ pub async fn lan_ip_holder(id: i64, node: &str, ip: &str) -> Result<Option<Strin
     .await
 }
 
-/// Includes pending Routes so a publication in progress is subject to the same guard. The fleet's Mailpit Route is no
-/// Cluster's: its holder answers it directly, whatever the Cluster's mode or Router
-/// ([`crate::vpn_zone::Facts::managed`]), so no Cluster query here counts it.
+/// Includes pending Routes so a publication in progress is subject to the same guard.
 pub async fn has_private_routes(id: i64, candidate: Option<&str>) -> Result<bool> {
-    let found = sql(
-        "SELECT 1 FROM routes r WHERE r.publication = 'private' AND r.fleet_mailpit = 0
+    let found = sql("SELECT 1 FROM routes r WHERE r.publication = 'private'
          AND r.status IN ('pending', 'active') AND (r.node = ?2 OR EXISTS
            (SELECT 1 FROM cluster_nodes m WHERE m.cluster_id = ?1 AND m.node = r.node))
-         LIMIT 1",
-    )?
+         LIMIT 1")?
     .bind(id)
     .bind(candidate)
     .scalar::<i64>()
@@ -341,7 +337,7 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     sql(
         "SELECT r.domain, r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
          WHERE m.cluster_id = ?1 AND r.status = 'active' AND r.publication = 'private'
-         AND r.fleet_mailpit = 0 ORDER BY r.domain",
+         ORDER BY r.domain",
     )?
     .bind(id)
     .select()
@@ -349,6 +345,72 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     .iter()
     .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
     .collect()
+}
+
+/// Records that `node` holds, or is about to get, a configuration of Cluster `id` it is no member of.
+pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "INSERT INTO cluster_departures (node, cluster_id, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (node, cluster_id) DO NOTHING",
+    )?
+    .bind(node)
+    .bind(id)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
+    sql("DELETE FROM cluster_departures WHERE node = ?1 AND cluster_id = ?2")?
+        .bind(node)
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The Clusters whose configuration `node` has yet to drop.
+pub async fn departures(node: &str) -> Result<Vec<i64>> {
+    sql("SELECT cluster_id FROM cluster_departures WHERE node = ?1 ORDER BY cluster_id")?
+        .bind(node)
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect()
+}
+
+/// The nodes that have yet to drop a former Cluster's configuration, each with that Cluster.
+pub async fn departing_nodes() -> Result<Vec<(String, i64)>> {
+    sql("SELECT node, cluster_id FROM cluster_departures ORDER BY node, cluster_id")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
+}
+
+/// The private domains the Cluster's members are withdrawing now.
+pub async fn removing_private_domains(id: i64) -> Result<Vec<String>> {
+    sql(
+        "SELECT r.domain FROM routes r JOIN cluster_nodes m ON m.node = r.node
+         WHERE m.cluster_id = ?1 AND r.status = 'removing' AND r.publication = 'private'
+         ORDER BY r.domain",
+    )?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+/// The fleet Mailpit's Route while it is active: its domain.
+pub async fn fleet_mailpit() -> Result<Option<String>> {
+    sql("SELECT domain FROM routes WHERE fleet_mailpit = 1 AND status = 'active' LIMIT 1")?
+        .scalar::<String>()
+        .await
 }
 
 /// The joining Node is checked alongside existing members before it has a membership row.
@@ -373,7 +435,7 @@ pub async fn routing_busy(id: i64, candidate: Option<&str>) -> Result<bool> {
 pub async fn node_private_routes(node: &str) -> Result<Vec<(String, String)>> {
     sql("SELECT domain, node FROM routes
          WHERE node = ?1 AND status = 'active' AND publication = 'private'
-         AND fleet_mailpit = 0 ORDER BY domain")?
+         ORDER BY domain")?
     .bind(node)
     .select()
     .await?
@@ -404,7 +466,7 @@ pub async fn router_busy(id: i64) -> Result<bool> {
 /// Whether `node` owns a private Route that is being published or is published.
 pub async fn owns_private_routes(node: &str) -> Result<bool> {
     Ok(sql(
-        "SELECT 1 FROM routes WHERE node = ?1 AND publication = 'private' AND fleet_mailpit = 0
+        "SELECT 1 FROM routes WHERE node = ?1 AND publication = 'private'
          AND status IN ('pending', 'activating', 'active') LIMIT 1",
     )?
     .bind(node)
@@ -649,7 +711,7 @@ pub async fn finish_router_lan_change_of(node: &str) -> Result<()> {
 pub async fn private_route_owners(id: i64) -> Result<Vec<String>> {
     sql(
         "SELECT DISTINCT r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
-         WHERE m.cluster_id = ?1 AND r.publication = 'private' AND r.fleet_mailpit = 0
+         WHERE m.cluster_id = ?1 AND r.publication = 'private'
          AND r.status IN ('pending', 'activating', 'active') ORDER BY r.node",
     )?
     .bind(id)

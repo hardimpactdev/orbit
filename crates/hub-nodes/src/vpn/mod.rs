@@ -293,7 +293,14 @@ async fn zone_snapshot(
         managed: routes
             .iter()
             .filter(|r| r.fleet_mailpit)
-            .map(|r| (r.domain.clone(), r.node.clone()))
+            .map(|r| zone::ManagedRoute {
+                domain: r.domain.clone(),
+                node: r.node.clone(),
+                cluster: clusters
+                    .iter()
+                    .find(|c| c.state == db::clusters::State::Active && c.nodes.contains(&r.node))
+                    .map(|c| c.id),
+            })
             .collect(),
         clusters: answers,
         direct,
@@ -356,7 +363,9 @@ async fn desired(
         settings.listen_port,
         node_states,
     );
-    let cluster_lan_allows = cluster_lan_allows(&nodes, &clusters, settings.listen_port);
+    let departing = db::clusters::departing_nodes().await?;
+    let cluster_lan_allows =
+        cluster_lan_allows(&nodes, &clusters, &departing, settings.listen_port);
     let peers = imported_peers
         .into_iter()
         .chain(nodes.into_iter().filter_map(|n| {
@@ -469,13 +478,17 @@ fn cluster_lan_peers(
 /// Inbound LAN allow rules for each Cluster member with a private `lan_ip`:
 /// - UDP on `listen_port` from every other Cluster member's `lan_ip`;
 /// - TCP on the member's effective Caddy HTTP and HTTPS ports from the Cluster Router's `lan_ip`.
+///
+/// A node in `departing` (with the Cluster) is no member, but the Router may still bring it visitors: it keeps the TCP
+/// rules until its departure ends.
 fn cluster_lan_allows(
     nodes: &[db::Node],
     clusters: &[db::clusters::Cluster],
+    departing: &[(String, i64)],
     listen_port: u16,
 ) -> BTreeMap<String, Vec<ClusterLanAllow>> {
     let by_name: BTreeMap<&str, &db::Node> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, BTreeSet<ClusterLanAllow>> = BTreeMap::new();
     let wg_port = NonZeroU16::new(listen_port);
     for cluster in clusters {
         let members: Vec<(&db::Node, Ipv4Addr)> = cluster
@@ -498,18 +511,31 @@ fn cluster_lan_allows(
             })
             .collect();
         for &(member, _) in &members {
-            let mut allows = BTreeSet::new();
             if let Some(port) = wg_port {
                 for &(other, other_lan) in &members {
                     if other.name != member.name {
-                        allows.insert(ClusterLanAllow {
-                            source: other_lan,
-                            protocol: ClusterLanProtocol::Udp,
-                            port,
-                        });
+                        out.entry(member.name.clone())
+                            .or_default()
+                            .insert(ClusterLanAllow {
+                                source: other_lan,
+                                protocol: ClusterLanProtocol::Udp,
+                                port,
+                            });
                     }
                 }
             }
+        }
+        let departing = departing
+            .iter()
+            .filter(|(_, id)| *id == cluster.id)
+            .filter_map(|(name, _)| by_name.get(name.as_str()).copied())
+            .filter(|node| {
+                node.lan_ip
+                    .as_deref()
+                    .and_then(crate::lan::private_host)
+                    .is_some()
+            });
+        for member in members.iter().map(|&(member, _)| member).chain(departing) {
             let caddy_http = member
                 .settings
                 .caddy_http_port
@@ -524,20 +550,21 @@ fn cluster_lan_allows(
                         .into_iter()
                         .filter_map(NonZeroU16::new)
                     {
-                        allows.insert(ClusterLanAllow {
-                            source: router_lan,
-                            protocol: ClusterLanProtocol::Tcp,
-                            port,
-                        });
+                        out.entry(member.name.clone())
+                            .or_default()
+                            .insert(ClusterLanAllow {
+                                source: router_lan,
+                                protocol: ClusterLanProtocol::Tcp,
+                                port,
+                            });
                     }
                 }
             }
-            if !allows.is_empty() {
-                out.insert(member.name.clone(), allows.into_iter().collect());
-            }
         }
     }
-    out
+    out.into_iter()
+        .map(|(node, allows)| (node, allows.into_iter().collect()))
+        .collect()
 }
 
 /// The members of active Clusters, whose private Routes only a stored Cluster answer may publish.
@@ -965,6 +992,75 @@ async fn claim_dns(state: &AppState) -> Claim {
         .expect("an untimed DNS claim waits until free")
 }
 
+/// What the `dns` holder should have applied, and what identifies it.
+struct DesiredDns {
+    published: zone::Published,
+    /// The zone digest the holder answers.
+    expected: String,
+    /// The destination, its addresses, the zone and the agent release.
+    key: String,
+    outstanding: bool,
+}
+
+/// `None` without VPN settings.
+async fn desired_dns(
+    state: &AppState,
+    destination: &DnsDestination,
+) -> Result<Option<DesiredDns>, JobError> {
+    let snapshot = db::transaction(async |_| {
+        let Some(settings) = store::settings().await? else {
+            return Ok(None);
+        };
+        let zone = canonical_zone(&settings, serving(state)).await?;
+        let release = db::get_node(&destination.node)
+            .await?
+            .and_then(|node| node.version);
+        Ok(Some((zone, release, store::dns_applied().await?)))
+    })
+    .await
+    .map_err(db_err)?;
+    let Some((zone, release, applied)) = snapshot else {
+        return Ok(None);
+    };
+    let published = destination.published(zone);
+    let expected = published.digest();
+    let key = digest(&json!({
+        "node": destination.node,
+        "published": expected,
+        "release": release,
+    }))?;
+    Ok(Some(DesiredDns {
+        outstanding: applied.as_deref() != Some(&key),
+        published,
+        expected,
+        key,
+    }))
+}
+
+/// Whether the active `dns` holder has yet to apply the zone as the records give it now, such as after a publication it
+/// refused. An older agent takes the zone in `vpn.converge`, whose own applied input every node converge checks.
+pub async fn dns_outstanding(state: &AppState) -> db::Result<bool> {
+    if store::settings()
+        .await?
+        .is_none_or(|settings| settings.converged_at.is_none())
+    {
+        return Ok(false);
+    }
+    let failed = |error: JobError| laravel::Error::msg(error.message().to_owned());
+    let destination = match DnsDestination::active().await {
+        Ok(destination) => destination,
+        // No holder to have applied anything: the publication reports why.
+        Err(_) => return Ok(true),
+    };
+    if !supports_dns_converge(state, &destination.node) {
+        return Ok(false);
+    }
+    Ok(desired_dns(state, &destination)
+        .await
+        .map_err(failed)?
+        .is_some_and(|dns| dns.outstanding))
+}
+
 /// Publishes the canonical zone to `destination` in `dns.converge`. Skips (`dns.unchanged`) when the applied key, made
 /// of the destination, its addresses, the zone and the agent release, is the one recorded, unless `force`. The reply's
 /// digest must be the digest of what was sent. Never touches the hub's applied input or its convergence.
@@ -987,29 +1083,16 @@ pub async fn publish_dns_to(
             ),
         ));
     }
-    let snapshot = db::transaction(async |_| {
-        let Some(settings) = store::settings().await? else {
-            return Ok(None);
-        };
-        let zone = canonical_zone(&settings, serving(state)).await?;
-        let release = db::get_node(&destination.node)
-            .await?
-            .and_then(|node| node.version);
-        Ok(Some((zone, release, store::dns_applied().await?)))
-    })
-    .await
-    .map_err(db_err)?;
-    let Some((zone, release, applied)) = snapshot else {
+    let Some(DesiredDns {
+        published,
+        expected,
+        key,
+        outstanding,
+    }) = desired_dns(state, destination).await?
+    else {
         return Ok(json!({"skipped": "vpn.inactive"}));
     };
-    let published = destination.published(zone);
-    let expected = published.digest();
-    let key = digest(&json!({
-        "node": destination.node,
-        "published": expected,
-        "release": release,
-    }))?;
-    if !force && applied.as_deref() == Some(&key) {
+    if !force && !outstanding {
         return Ok(json!({"skipped": "dns.unchanged", "node": destination.node}));
     }
     let mut out = operations::send_step(
@@ -1396,6 +1479,54 @@ pub async fn sync_cluster_lan_for(state: &AppState, node: &str) {
     }
 }
 
+async fn lan_listen_port(state: &AppState) -> db::Result<u16> {
+    Ok(match store::settings().await? {
+        Some(settings) => settings.listen_port,
+        None => state
+            .firewall_ports
+            .transport()
+            .wireguard
+            .map_or(crate::firewall::DEFAULT_WIREGUARD_PORT, NonZeroU16::get),
+    })
+}
+
+/// `node`'s Cluster LAN allow rules, with `planned` in place of the Cluster's record.
+async fn lan_allows_for(
+    node: &str,
+    listen_port: u16,
+    planned: Option<db::clusters::Cluster>,
+) -> db::Result<Vec<ClusterLanAllow>> {
+    let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
+    let removing = store::removing_nodes().await?;
+    nodes.retain(|n| !removing.contains(&n.name));
+    let mut clusters = db::clusters::list().await?;
+    if let Some(planned) = planned {
+        clusters.retain(|cluster| cluster.id != planned.id);
+        clusters.push(planned);
+    }
+    let departing = db::clusters::departing_nodes().await?;
+    Ok(
+        cluster_lan_allows(&nodes, &clusters, &departing, listen_port)
+            .remove(node)
+            .unwrap_or_default(),
+    )
+}
+
+/// Has `node`'s firewall admit the Routers of the Cluster as `planned`, before a Router depends on reaching it over the
+/// LAN. Unlike [`sync_cluster_lan_firewall_for`] a refusal is an error: a node without a role that opens Caddy's ports,
+/// such as one that only holds `mail-dev`, has no other way in.
+pub(crate) async fn admit_cluster_routers(
+    state: &AppState,
+    node: &str,
+    planned: db::clusters::Cluster,
+) -> JobResult {
+    let listen_port = lan_listen_port(state).await.map_err(db_err)?;
+    let allows = lan_allows_for(node, listen_port, Some(planned))
+        .await
+        .map_err(db_err)?;
+    send_cluster_lan_firewall(state, node, &allows).await
+}
+
 /// Syncs `node`'s Cluster LAN allow rules directly (including clearing them to empty when the node leaves a Cluster
 /// or clears its `lan_ip`). Skips offline, non-Linux, or agentless nodes.
 pub async fn sync_cluster_lan_firewall_for(state: &AppState, node: &str) {
@@ -1410,21 +1541,8 @@ pub async fn sync_cluster_lan_firewall_for(state: &AppState, node: &str) {
         {
             return Ok(());
         }
-        let listen_port = match store::settings().await? {
-            Some(settings) => settings.listen_port,
-            None => state
-                .firewall_ports
-                .transport()
-                .wireguard
-                .map_or(crate::firewall::DEFAULT_WIREGUARD_PORT, NonZeroU16::get),
-        };
-        let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
-        let removing = store::removing_nodes().await?;
-        nodes.retain(|n| !removing.contains(&n.name));
-        let clusters = db::clusters::list().await?;
-        let allows = cluster_lan_allows(&nodes, &clusters, listen_port)
-            .remove(node)
-            .unwrap_or_default();
+        let listen_port = lan_listen_port(state).await?;
+        let allows = lan_allows_for(node, listen_port, None).await?;
         if let Err(error) = send_cluster_lan_firewall(state, node, &allows).await {
             tracing::warn!(
                 %node,
@@ -1920,6 +2038,27 @@ pub async fn cluster_dns_direct(state: &AppState, answer: &zone::DirectAnswer) -
     db::transaction(async |_| {
         store::delete_cluster_answer(answer.cluster_id).await?;
         store::set_direct_answer(answer, now).await
+    })
+    .await
+    .map_err(db_err)?;
+    publish_dns_claimed(state, Push::Changed).await
+}
+
+/// Withdraws `names` from a Cluster's proved direct answers and publishes the zone: a later Route under one of them needs
+/// its own proof. Publishes also when an earlier attempt already dropped the proofs, so a retry reaches the hub.
+pub async fn cluster_dns_retire(state: &AppState, cluster: i64, names: &[String]) -> JobResult {
+    let _claim = claim_dns(state).await;
+    cluster_dns_ready_for(Some(state)).await?;
+    db::transaction(async |_| {
+        let stored = store::direct_answers()
+            .await?
+            .into_iter()
+            .find(|answer| answer.cluster_id == cluster);
+        if let Some(mut answer) = stored {
+            answer.names.retain(|proof| !names.contains(&proof.name));
+            store::set_direct_answer(&answer, Utc::now()).await?;
+        }
+        Ok(())
     })
     .await
     .map_err(db_err)?;

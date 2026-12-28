@@ -266,15 +266,22 @@ sequenceDiagram
         %%> - an online node whose latest report names another Instance bridge address than an active database server recorded gets `database_server.create` again, so the server binds the bridge as it is now
         %%> - the websocket listener is configured again for the same reason, also when the caller named only other roles
       end
-      opt mail-dev converges or its Mailpit Route differs
+      opt the node still holds the configuration of a Cluster it left
+        Note over GW,N: Drop the former Cluster's rule<br/>cluster.caddy_configure
+        %%> What it does:
+        %%> - finishes a `cluster:node:remove` whose departing Mailpit holder did not take its last configuration; a failure fails the node
+      end
+      opt mail-dev converges, its Mailpit Route differs or private DNS does not send it to the Cluster Router yet
         Note over GW,N: Publish the fleet's Mailpit Route<br/>route.caddy_converge
         %%> What it does:
-        %%> - publishes the private Route `mailpit.<suffix>` on the `mail-dev` node; its DNS record names that node, also inside an active Cluster in either mode, and its Caddy answers only visitors from the fleet's WireGuard network
+        %%> - publishes the private Route `mailpit.<suffix>` on the `mail-dev` node, then refreshes the active Router of the node's Cluster and private DNS; a failed refresh, also a DNS zone the `dns` holder refused, fails the node, and every converge repeats it until the zone is applied
+        %%> - its DNS record wins over every wildcard and names the Cluster's Router, in direct mode the node once `cluster:mode:set` proved it, and outside an active Cluster the node itself; an active Cluster without such an answer keeps the name from resolving, also through a suffix
+        %%> - the node's Caddy answers only visitors from the fleet's WireGuard network: behind a Router only those the Router brings, in direct mode only the proved clients
       end
       opt an app-dev node reports the fleet's Mailpit as its mail target
         Note over GW,N: Withdraw the node's own Mailpit Route<br/>route.caddy_converge
         %%> What it does:
-        %%> - withdraws `mailpit.<node>.<suffix>`, whatever port it used, and drops the stored `mailpit_smtp_port` and `mailpit_ui_port`; a node that has not switched keeps both
+        %%> - withdraws `mailpit.<node>.<suffix>`, whatever port it used, from the node's Caddy, then from its Cluster's active Router, or its direct proof, and private DNS, before the Route is deleted, and drops the stored `mailpit_smtp_port` and `mailpit_ui_port`; a node that has not switched keeps both
       end
       opt Tools differ
         GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
