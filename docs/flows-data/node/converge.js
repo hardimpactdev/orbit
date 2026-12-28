@@ -167,6 +167,8 @@
       "      Note over N: Turn unattended apt upgrades off<br/>host maintenance",
       "      %%> What it does:",
       "      %%> - runs first on every `node.converge` order, also on a node with no roles, so a background upgrade never changes a package under a role",
+      "      %%> - reads each unit's live state first and leaves a unit alone when it is not installed, or is inactive and disabled, masked or static; stopping and disabling it again would only reload systemd",
+      "      %%> - stops and disables a unit that is active, enabled or in any other state; a unit that cannot be inspected fails the order",
       "      opt Fleet Root CA differs or full requests a trust check",
       "        Note over N: Converge Fleet Root CA<br/>Linux system trust store",
       "        %%> - installs the Hub's current Fleet Root CA PEM, including on nodes with no roles",

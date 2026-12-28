@@ -63,7 +63,7 @@ To run maintenance immediately for one node, including the serving host when you
 
 Orbit owns Linux `apt` updates on managed nodes so background system timers never contend for dpkg locks or mutate packages outside Orbit's audit trail.
 
-- **Unattended upgrades disabled.** Linux node convergence and the OS upgrade step stop and disable `apt-daily-upgrade.timer`, `apt-daily.timer`, and `unattended-upgrades.service` (skipping any unit that is not installed). Node state reports whether these units are disabled.
+- **Unattended upgrades disabled.** Linux node convergence and the OS upgrade step stop and disable `apt-daily-upgrade.timer`, `apt-daily.timer`, and `unattended-upgrades.service` (skipping any unit that is not installed or already stopped and disabled). Node state reports whether these units are disabled.
 - **Core and Tool pins protected.** During `apt-get update && apt-get upgrade -y`, `orbit-agent` generates a temporary scoped apt preferences file that pins Core `.deb` packages (`caddy`, `incus`, `incus-base`, `incus-client`) and every Hub-tracked `apt` Tool on that node to `Pin-Priority: -1`. Those packages are upgraded only through their owning Core YAML or Tool path, never by the OS pass.
 - **Lock draining and non-interactive defaults.** The agent wraps `apt-get` with `flock -w 60 /var/lib/apt/daily_lock`, sets `DEBIAN_FRONTEND=noninteractive` and `NEEDRESTART_MODE=l`, and passes `DPkg::Lock::Timeout=60`, `--force-confdef`, and `--force-confold`.
 
