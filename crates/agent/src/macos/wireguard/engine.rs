@@ -790,6 +790,7 @@ pub(super) mod tests {
     use super::super::config::parse_config;
     use super::super::config::tests::{KEY_A, KEY_B, KEY_C};
     use super::super::sysnet;
+    use super::super::tests::{MARKER, bind_as_expected, bind_loopback, or_hung};
     use super::super::utun::{ChannelTun, UTUN_HEADER};
     use super::*;
 
@@ -849,12 +850,23 @@ pub(super) mod tests {
         socket: &UdpSocket,
     ) -> (Vec<u8>, SocketAddr) {
         let mut buf = vec![0; BUF_SIZE];
-        let (n, from) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
-            .await
-            .expect("loopback datagram")
-            .unwrap();
+        let (n, from) = or_hung(socket.recv_from(&mut buf)).await.unwrap();
         buf.truncate(n);
         (buf, from)
+    }
+
+    /// Every datagram `engine` sent to `socket` before this call that was not read. The marker leaves from the engine's
+    /// own socket, so it arrives after them.
+    async fn sent_to(socket: &UdpSocket, engine: &Engine) -> Vec<Vec<u8>> {
+        engine.udp.send(MARKER, socket.local_addr().unwrap()).await;
+        let mut sent = Vec::new();
+        loop {
+            let datagram = receive(socket).await;
+            if datagram == MARKER {
+                return sent;
+            }
+            sent.push(datagram);
+        }
     }
 
     pub(in crate::macos::wireguard) async fn answer_lan_probe(
@@ -1288,23 +1300,17 @@ pub(super) mod tests {
         );
 
         // Rate limiter sent cookie replies and never flushed queued packets to the attacker.
-        let mut recv_buf = vec![0u8; BUF_SIZE];
-        let mut cookie_count = 0usize;
-        while let Ok(Ok((n, _))) = tokio::time::timeout(
-            Duration::from_millis(50),
-            attacker_udp.recv_from(&mut recv_buf),
-        )
-        .await
-        {
+        let sent = sent_to(&attacker_udp, &engine).await;
+        for datagram in &sent {
             assert!(
                 matches!(
-                    Tunn::parse_incoming_packet(&recv_buf[..n]),
+                    Tunn::parse_incoming_packet(datagram),
                     Ok(Packet::PacketCookieReply(_))
                 ),
                 "unexpected non-cookie packet sent to attacker"
             );
-            cookie_count += 1;
         }
+        let cookie_count = sent.len();
         assert!(
             cookie_count >= 5,
             "expected rate-limiter cookie replies, got {cookie_count}"
@@ -1411,12 +1417,8 @@ pub(super) mod tests {
         };
         engine.inbound(&resp, hub_addr, &mut out).await;
         // Drain the keepalive sent to hub_udp and feed it to hub_tunn to finish hub's responder session.
-        let mut recv_buf = vec![0u8; BUF_SIZE];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(2), hub_udp.recv_from(&mut recv_buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let _ = hub_tunn.decapsulate(None, &recv_buf[..n], &mut buf);
+        let keepalive = receive(&hub_udp).await;
+        let _ = hub_tunn.decapsulate(None, &keepalive, &mut buf);
 
         // Exchange one real IPv4 payload each way with hub so stats have non-zero rx/tx bytes.
         let hub_to_mac = ipv4_packet([10, 44, 0, 1], [10, 44, 0, 6], b"hub-rx");
@@ -1429,10 +1431,7 @@ pub(super) mod tests {
 
         let mac_to_hub = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"hub-tx");
         engine.outbound(&mac_to_hub, &mut out).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), hub_udp.recv_from(&mut recv_buf))
-            .await
-            .unwrap()
-            .unwrap();
+        receive(&hub_udp).await;
 
         let hub_stats_before = engine
             .snapshot()
@@ -1477,23 +1476,12 @@ pub(super) mod tests {
         }
 
         // Drain the initial HandshakeInits from the old ephemeral port.
-        let (n1, _) =
-            tokio::time::timeout(Duration::from_secs(2), probing_udp.recv_from(&mut recv_buf))
-                .await
-                .unwrap()
-                .unwrap();
+        let probing_init = receive(&probing_udp).await;
         assert!(matches!(
-            Tunn::parse_incoming_packet(&recv_buf[..n1]),
+            Tunn::parse_incoming_packet(&probing_init),
             Ok(Packet::HandshakeInit(_))
         ));
-        let (n2, _) = tokio::time::timeout(
-            Duration::from_secs(2),
-            handshook_udp.recv_from(&mut recv_buf),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let handshook_init = recv_buf[..n2].to_vec();
+        let handshook_init = receive(&handshook_udp).await;
 
         // Complete the handshake for `handshook_pub` so it has an established session.
         let mut handshook_tunn = Tunn::new(handshook_priv, my_pub, None, None, 1, None);
@@ -1517,19 +1505,13 @@ pub(super) mod tests {
         );
         // Drain every packet flushed to handshook_udp on handshake completion (both the
         // HandshakeResponse keepalive and the queued empty probe packet).
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            handshook_udp.recv_from(&mut recv_buf),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        while let Ok(Ok(_)) = tokio::time::timeout(
-            Duration::from_millis(25),
-            handshook_udp.recv_from(&mut recv_buf),
-        )
-        .await
-        {}
+        assert!(!sent_to(&handshook_udp, &engine).await.is_empty());
+
+        // The one bind this test expects. The new port stays held until then, so no parallel test can take it.
+        let held = bind_loopback(None).unwrap();
+        let new_port = held.local_addr().unwrap().port();
+        let (bind_socket, binds_left) = bind_as_expected(held, [Some(new_port)]);
+        engine.bind_socket = bind_socket;
 
         // Rebinding to the port the socket already holds (even when `bound_fixed_port` was `None`)
         // must skip the bind rather than failing with EADDRINUSE.
@@ -1545,26 +1527,17 @@ pub(super) mod tests {
         engine.bound_fixed_port = None;
 
         // Rebind to a new fixed port.
-        let new_port = {
-            let probe_sock = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
-                .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
-                .unwrap();
-            probe_sock.local_addr().unwrap().port()
-        };
         let bound = engine.rebind_port(Some(new_port), &mut out).await.unwrap();
         assert_eq!(bound, new_port);
+        assert!(binds_left.lock().unwrap().is_empty());
 
         // 1. Static hub peer receives an encrypted keepalive (PacketData), NOT a HandshakeInit,
         //    and its reported stats stay unchanged.
-        let (hn, hfrom) =
-            tokio::time::timeout(Duration::from_secs(2), hub_udp.recv_from(&mut recv_buf))
-                .await
-                .unwrap()
-                .unwrap();
+        let (keepalive, hfrom) = receive_from(&hub_udp).await;
         assert_eq!(canonical(hfrom).port(), new_port);
         assert!(
             matches!(
-                Tunn::parse_incoming_packet(&recv_buf[..hn]),
+                Tunn::parse_incoming_packet(&keepalive),
                 Ok(Packet::PacketData(_))
             ),
             "hub peer must receive a keepalive data packet on rebind, never a forced HandshakeInit"
@@ -1579,28 +1552,19 @@ pub(super) mod tests {
         assert_eq!(hub_stats_after.tx_bytes, hub_stats_before.tx_bytes);
 
         // 2. Probing unhandshook dynamic peer receives a fresh HandshakeInit from `new_port`.
-        let (pn, pfrom) =
-            tokio::time::timeout(Duration::from_secs(2), probing_udp.recv_from(&mut recv_buf))
-                .await
-                .unwrap()
-                .unwrap();
+        let (retry, pfrom) = receive_from(&probing_udp).await;
         assert_eq!(canonical(pfrom).port(), new_port);
         assert!(
             matches!(
-                Tunn::parse_incoming_packet(&recv_buf[..pn]),
+                Tunn::parse_incoming_packet(&retry),
                 Ok(Packet::HandshakeInit(_))
             ),
             "probing unhandshook dynamic peer must be re-initiated from the rebound port"
         );
 
         // 3. Dynamic peer that already completed a handshake is NOT re-initiated.
-        let extra = tokio::time::timeout(
-            Duration::from_millis(75),
-            handshook_udp.recv_from(&mut recv_buf),
-        )
-        .await;
         assert!(
-            extra.is_err(),
+            sent_to(&handshook_udp, &engine).await.is_empty(),
             "dynamic peer with an existing handshake must not be re-initiated on rebind"
         );
     }

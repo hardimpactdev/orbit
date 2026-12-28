@@ -26,7 +26,7 @@ pub(crate) type Ends = Arc<Mutex<Vec<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<
 /// macOS can give a wildcard socket an ephemeral port that a parallel test already holds on 127.0.0.1. It then delivers
 /// what the peer sends to that more specific socket, and the handshake never completes. Only one socket can hold this
 /// exact address and port.
-fn bind_loopback(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
+pub(super) fn bind_loopback(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
     let port = port.unwrap_or(0);
     let loopback = std::net::Ipv4Addr::LOCALHOST;
     let socket = std::net::UdpSocket::bind((loopback.to_ipv6_mapped(), port))
@@ -37,12 +37,12 @@ fn bind_loopback(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
 }
 
 /// The binds a test still expects, in order: a port, or `None` for an open one.
-type ExpectedBinds = Arc<Mutex<VecDeque<Option<u16>>>>;
+pub(super) type ExpectedBinds = Arc<Mutex<VecDeque<Option<u16>>>>;
 
 /// A binder that takes exactly the `expected` binds, in order, and fails the test on any other. It serves the port of
 /// `held` from `held` itself, so no parallel test can take that port before the engine asks for it. An open bind gets
 /// another port, as on a Mac. A test ends by checking that no expected bind is left.
-fn bind_as_expected(
+pub(super) fn bind_as_expected(
     held: std::net::UdpSocket,
     expected: impl Into<VecDeque<Option<u16>>>,
 ) -> (Arc<SocketBinder>, ExpectedBinds) {
@@ -1008,29 +1008,77 @@ fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
     assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
 }
 
+/// Runs the controller's loop over the manager's own phases until `key`, whose probe is answered or about to be, has
+/// its LAN path, and proves that the engine's confirmation put it there.
+///
+/// The loop gets no settle deadline, so nothing here depends on how long the probe has already run. The manager's own
+/// controller is `lan_controller_wakes_on_the_engines_confirmation`.
 async fn await_promotion(wg: &WireGuardManager, key: &str) {
     use orbit_proto::state::WireGuardPeerPath;
 
+    let on_lan = || {
+        wg.observe().unwrap().peers.unwrap().iter().any(|peer| {
+            peer.public_key == key
+                && peer.last_handshake_at.is_some()
+                && peer.path == Some(WireGuardPeerPath::Lan)
+        })
+    };
     let changed = Arc::new(Notify::new());
-    let stop = CancellationToken::new();
-    let task = controller(wg, Arc::clone(&changed), &stop);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let promoted_by = Mutex::new(None);
+    let run = orbit_agent::lan_controller::run_with_confirmations(
+        wg.tunnel_up_notify(),
+        mpsc::channel(1).1,
+        Arc::clone(&wg.active.probe_confirmed),
+        Arc::clone(&changed),
+        CancellationToken::new(),
+        |phase| {
+            let update = wg.run_lan_phase(phase).map(|update| (None, update.changed));
+            if on_lan() {
+                promoted_by.lock().unwrap().get_or_insert(phase);
+            }
+            std::future::ready(update)
+        },
+    );
+    // The loop reports each change once the phase that made it is over.
+    let reported = async {
         loop {
             changed.notified().await;
-            let peers = wg.observe().unwrap().peers.unwrap();
-            if peers.iter().any(|peer| {
-                peer.public_key == key
-                    && peer.last_handshake_at.is_some()
-                    && peer.path == Some(WireGuardPeerPath::Lan)
-            }) {
+            if promoted_by.lock().unwrap().is_some() {
                 break;
             }
         }
+    };
+    or_hung(async {
+        tokio::select! {
+            () = run => unreachable!("nothing stops the loop"),
+            () = reported => {}
+        }
     })
-    .await
-    .expect("controller promoted the authenticated LAN peer");
+    .await;
+    assert_eq!(*promoted_by.lock().unwrap(), Some(LanPhase::Confirm));
+}
+
+#[tokio::test]
+async fn lan_controller_wakes_on_the_engines_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let LanFixture { wg, .. } = lan_manager(dir.path(), KEY_A, 6);
+    // The connect's own wake, so that only a confirmation is left to wake the controller.
+    assert_probe_requested(&wg);
+    let changed = Arc::new(Notify::new());
+    let stop = CancellationToken::new();
+    let task = controller(&wg, Arc::clone(&changed), &stop);
+    // The controller reports its first probe and waits for its next wake in one step.
+    or_hung(changed.notified()).await;
+    let confirmed = &wg.active.probe_confirmed;
+    confirmed.notify_one();
+    assert_eq!(
+        confirmed.notified().now_or_never(),
+        None,
+        "the waiting controller takes the confirmation"
+    );
     stop.cancel();
     task.await.unwrap();
+    wg.shutdown();
 }
 
 async fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[String])) {
@@ -1489,8 +1537,21 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
 
     // Direct LAN traffic flows both ways after promotion.
     let ping_lan = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"direct-both");
-    mac_in.send(ping_lan.clone()).await.unwrap();
-    assert_eq!(&next(&mut remote).await[4..], ping_lan.as_slice());
+    // Both sides start handshakes here. When they cross, WireGuard drops what was sent on the session that lost, so the
+    // Mac sends until a packet arrives.
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let delivered = or_hung(async {
+        loop {
+            tokio::select! {
+                _ = tick.tick() => mac_in.send(ping_lan.clone()).await.unwrap(),
+                packet = remote.from_engine.recv() => break packet.unwrap(),
+            }
+        }
+    })
+    .await;
+    assert_eq!(&delivered[4..], ping_lan.as_slice());
+    // An engine whose device is full never sees its cancel. Nobody reads the rest of what the Mac sent.
+    drop(remote.from_engine);
 
     wg.disconnect().unwrap();
     assert!(binds_left.lock().unwrap().is_empty());
@@ -1672,6 +1733,8 @@ async fn restart_pair(restart: usize) {
     })
     .await
     .expect("initial direct traffic both ways");
+    // The stream goes on, and an engine whose device is full never stops.
+    drop(old_rx);
 
     // Stop the controller and engine, leaving only the persisted profile and
     // order for restore. The survivor keeps sending on its original session.
@@ -1711,6 +1774,7 @@ async fn restart_pair(restart: usize) {
     .await
     .expect("both directions recovered within two seconds of shutdown");
     sender.abort();
+    drop(rx);
     survivor_controller.await.unwrap();
     wg.shutdown();
     other.shutdown();
@@ -1729,7 +1793,7 @@ async fn lan_restart_survivor_side_recovers() {
 }
 
 /// Sent from the engine's own socket, so it reaches the peer after everything the engine sent before it.
-const MARKER: &[u8] = b"marker";
+pub(super) const MARKER: &[u8] = b"marker";
 
 /// The other Mac of a restart test (`10.44.0.10`, [`KEY_B`]), moved by hand: it has no timers, controller or task, so
 /// the test decides when each datagram is read and answered.
@@ -1887,10 +1951,10 @@ impl HandPeer {
 }
 
 /// Ends a test whose engine never sends what the test waits for. Nothing in the test is timed against it.
-async fn or_hung(test: impl Future<Output = ()>) {
+pub(super) async fn or_hung<T>(test: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), test)
         .await
-        .expect("the engine never sent what the test waits for");
+        .expect("the engine never sent what the test waits for")
 }
 
 fn assert_probe_requested(wg: &WireGuardManager) {
