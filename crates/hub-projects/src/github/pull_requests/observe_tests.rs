@@ -29,6 +29,7 @@ const REPOSITORY: i64 = 901;
 const MINUTE: Duration = Duration::from_secs(60);
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const THIRD_HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
 /// One read GitHub got.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1391,8 +1392,8 @@ async fn a_failed_summary_of_a_push_still_learns_its_head(_app: Application) {
     );
 }
 
-/// While the head of a pull request is unknown, a status of a commit waits for it: also when another pull request has
-/// that commit, and through more than one failure.
+/// While nobody knows the head of a pull request, a status of it reaches its reader with the read that finds the head:
+/// also when another pull request has that commit, and through more than one failure.
 #[laravel::test(app = crate::app::testing)]
 async fn a_status_waits_for_a_head_that_no_read_has_found(_app: Application) {
     let mut run = Loop::start().await;
@@ -1404,7 +1405,9 @@ async fn a_status_waits_for_a_head_that_no_read_has_found(_app: Application) {
 
     lock(&run.github).head = OTHER_HEAD;
     lock(&run.github).dropped = Some(Read::Pull(1));
-    run.deliver("pull_request", synchronize(1));
+    // No webhook names the new head.
+    let comment = json!({"action": "edited", "issue": {"number": 1, "pull_request": {"url": "u"}}});
+    run.deliver("issue_comment", comment);
     run.run(Duration::from_secs(2)).await;
     // Already there when the first read begins, so its notice serves #1. #2 gets its own read.
     run.deliver("status", json!({"sha": OTHER_HEAD}));
@@ -1418,6 +1421,7 @@ async fn a_status_waits_for_a_head_that_no_read_has_found(_app: Application) {
     assert_eq!(reads, [Read::Pull(1), Read::Pull(2)]);
     let reads = run.follow(Duration::from_secs(15)).await;
     assert_eq!(reads, [Read::Pull(1), Read::Detail(1)]);
+    assert_eq!(run.detail().await.unwrap()["headSha"], OTHER_HEAD);
     assert!(run.observer.hinted().is_empty());
 
     // With every head known again, a commit of no pull request is forgotten.
@@ -1552,4 +1556,99 @@ async fn a_retry_never_hides_a_later_push(_app: Application) {
     assert_eq!(run.watch(seconds(15), true).await, once);
     assert_eq!(run.detail().await.unwrap()["headSha"], HEAD);
     assert_eq!(run.published, 2);
+}
+
+/// A webhook gave #1 the head `OTHER_HEAD`, and GitHub was down for every read of it since. At 42 seconds, two after the
+/// last retry and with GitHub back, `event` is delivered while #1 is at `head`. It has `refilled` read again within its
+/// own window, or it is about another branch and leaves #1 to the retry at 80 seconds.
+async fn after_an_outage(event: &str, body: Value, head: &'static str, refilled: &[Read]) {
+    let millis = Duration::from_millis;
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    run.reads();
+    lock(&run.github).heads = BTreeMap::from([(1, OTHER_HEAD)]);
+    lock(&run.github).contexts = json!([check("IN_PROGRESS", json!(null))]);
+    lock(&run.github).refuse = Some((503, "Service unavailable"));
+    run.deliver("pull_request", synchronize(1));
+    run.run(millis(41_000)).await;
+    assert_eq!(run.reads(), vec![Read::Pull(1); 4]);
+    lock(&run.github).refuse = None;
+    run.warm().await;
+    run.run(millis(1_000)).await;
+
+    lock(&run.github).heads.insert(1, head);
+    lock(&run.github).contexts = json!([check("COMPLETED", json!("SUCCESS"))]);
+    lock(&run.github).diff = "diff --git a/b b/b";
+    run.deliver(event, body);
+    run.run(millis(5_100)).await;
+    let read = usize::from(!refilled.is_empty());
+    assert_eq!(run.published, read);
+    assert_eq!(run.reads(), vec![Read::Pull(1); read]);
+    let [detail, _, diff, _] = run.open().await;
+    assert_eq!(run.reads(), refilled);
+    if read == 1 {
+        assert_eq!(detail["headSha"], head);
+        assert_eq!(detail["checks"][0]["status"], "success");
+        assert_eq!(run.row().await["headSha"], head);
+    }
+    if refilled.contains(&Read::Diff) {
+        assert_eq!(diff["patch"], "diff --git a/b b/b");
+    }
+
+    // The read that answered the event was also the one the retry was for.
+    run.run(millis(31_000)).await;
+    assert_eq!(run.reads(), []);
+    run.run(millis(4_000)).await;
+    assert_eq!(run.reads(), vec![Read::Pull(1); 1 - read]);
+    assert!(run.observer.hinted().is_empty());
+}
+
+fn push_to(branch: &str) -> Value {
+    json!({"ref": format!("refs/heads/{branch}"), "before": OTHER_HEAD, "after": THIRD_HEAD})
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_status_finds_an_unread_pull_request_by_its_announced_head(_app: Application) {
+    let status = json!({"sha": OTHER_HEAD});
+    after_an_outage("status", status, OTHER_HEAD, &[Read::Detail(1)]).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_push_finds_an_unread_pull_request_by_its_announced_head(_app: Application) {
+    let every = [Read::Detail(1), Read::Activity(1), Read::Diff];
+    after_an_outage("push", push_to("feat-1"), THIRD_HEAD, &every).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_push_of_another_branch_leaves_an_unread_pull_request_to_its_retry(_app: Application) {
+    after_an_outage("push", push_to("feat-9"), OTHER_HEAD, &[]).await;
+}
+
+/// Events that were all there before the read that failed are one burst, also when only one of them names #1 and the
+/// others are about the heads it moved through.
+#[laravel::test(app = crate::app::testing)]
+async fn a_failed_summary_answers_events_of_the_heads_it_was_told(_app: Application) {
+    let mut run = Loop::start().await;
+    run.run(MINUTE).await;
+    run.warm().await;
+    lock(&run.github).heads = BTreeMap::from([(1, THIRD_HEAD)]);
+    lock(&run.github).dropped = Some(Read::Pull(1));
+    run.deliver("pull_request", synchronize(1));
+    run.run(Duration::from_secs(1)).await;
+    run.deliver("status", json!({"sha": OTHER_HEAD}));
+    run.deliver("push", push_to("feat-1"));
+    run.run(Duration::from_secs(1)).await;
+    run.deliver("status", json!({"sha": THIRD_HEAD}));
+    let reads = run.watch(Duration::from_secs(20), true).await;
+    let once = [
+        Read::Pull(1),
+        Read::Detail(1),
+        Read::Activity(1),
+        Read::Diff,
+        Read::Pull(1),
+    ];
+    assert_eq!(reads, once);
+    assert_eq!(run.published, 2);
+    assert_eq!(run.row().await["headSha"], THIRD_HEAD);
+    assert!(run.observer.hinted().is_empty());
 }
