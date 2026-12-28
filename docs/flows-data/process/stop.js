@@ -24,6 +24,7 @@
       "  %%> Requirements:",
       "  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and positive integer `process` (`422 validation.failed`)",
       "  %%> - the Process exists (`404 not_found`), its owning Instance (if any) is `active` and awake (`409 process.target_inactive`), no other Operation holds it (`409 operation.target_busy`), and for an Instance waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)",
+      "  %%> - no Instance has a Node service attachment to the Process, whatever its ports (`409 process.node_service_endpoint_in_use`)",
       "  %%> Result:",
       "  %%> - starts a `process.stop` Operation as `running`; Process `status` and `desired_state` do not change yet (before a production Instance's first release, records `desired_state: \"stopped\"` without node contact with `release: \"pending\"`)",
       "  alt refused",

@@ -1393,32 +1393,44 @@ pub async fn process_tool(
     Ok(Some(tool.id))
 }
 
-/// Blocks withdrawal or a TCP publication change while an Instance still requires the port.
+/// The container ports that answer on `address:port` under `spec`.
+fn serving(
+    spec: &Map<String, Value>,
+    (address, port): (std::net::Ipv4Addr, u16),
+) -> std::collections::BTreeSet<u16> {
+    docker::bindings(spec)
+        .filter(|b| b.host_port == port && (b.host_ip == address || b.host_ip.is_unspecified()))
+        .map(|b| b.container_port)
+        .collect()
+}
+
+/// Refuses a change that takes a Node service away from an attached Instance. An update (`candidate`) must keep
+/// serving each attached endpoint from the same container ports; one the stored spec does not serve has nothing to
+/// lose. Stop and destroy (no `candidate`) refuse while any attachment exists.
 pub async fn guard_process(
     process: &Process,
     candidate: Option<&Map<String, Value>>,
     destroy: bool,
 ) -> ApiResult<()> {
-    for port in crate::db::node_services::required_ports(process.id).await? {
-        let on_port = |spec: &Map<String, Value>| {
-            docker::bindings(spec)
-                .filter(|binding| binding.host_port == port)
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        if candidate.is_some_and(|spec| on_port(&process.spec) == on_port(spec)) {
-            continue;
-        }
-        let code = if destroy {
-            "process.required_by_instance_node_service"
-        } else {
-            "process.node_service_endpoint_in_use"
-        };
-        return Err(ApiError::conflict(
-            code,
-            "Detach the dependent Instance Node services before withdrawing their TCP publication.",
-        ));
+    let endpoints = crate::db::node_services::endpoints(process.id).await?;
+    let withdrawn = endpoints.into_iter().any(|endpoint| {
+        candidate.is_none_or(|candidate| {
+            let stored = serving(&process.spec, endpoint);
+            !stored.is_empty() && stored != serving(candidate, endpoint)
+        })
+    });
+    if !withdrawn {
+        return Ok(());
     }
-    Ok(())
+    let code = if destroy {
+        "process.required_by_instance_node_service"
+    } else {
+        "process.node_service_endpoint_in_use"
+    };
+    Err(ApiError::conflict(
+        code,
+        "Detach the dependent Instance Node services before withdrawing their TCP publication.",
+    ))
 }
 
 #[cfg(test)]

@@ -8266,7 +8266,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds this Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.stop` request (`operation.idempotency_conflict`).",
+            "description": "Another Operation holds this Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), an Instance has a Node service attachment to the Process (`process.node_service_endpoint_in_use`), or `Idempotency-Key` belongs to another `process.stop` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8540,7 +8540,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy`, `process.target_inactive` when the owning Instance is asleep, `process.operation_busy`, `process.instance_mismatch`, or `operation.idempotency_conflict`). A `failed` Instance still removes its Processes.",
+            "description": "Conflict (`operation.target_busy`, `process.target_inactive` when the owning Instance is asleep, `process.operation_busy`, `process.instance_mismatch`, `process.required_by_instance_node_service` while an Instance has a Node service attachment to the Process, or `operation.idempotency_conflict`). A `failed` Instance still removes its Processes.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8690,7 +8690,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.update` request (`operation.idempotency_conflict`).",
+            "description": "Another Operation holds the Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), the change would stop serving an address and port that an attached Instance uses or serve it from another container port (`process.node_service_endpoint_in_use`), or `Idempotency-Key` belongs to another `process.update` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
