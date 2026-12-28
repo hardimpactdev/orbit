@@ -245,12 +245,12 @@ function DesktopLab() {
    *  the thread `--thread-min`, so the stored width never runs past the drawn one. */
   function clampPanelWidth(wanted: number) {
     const desktop = desktopRef.current;
-    const conversation = desktop?.querySelector<HTMLElement>(":scope > .conversation");
+    const card = desktop?.querySelector<HTMLElement>(":scope > .conversation > .chat-card");
     const side = desktop?.querySelector<HTMLElement>(":scope > .panel");
     let max = Math.min(1000, innerWidth * 0.7);
-    if (desktop && conversation && side) {
+    if (desktop && card && side) {
       const threadMin = Number.parseFloat(getComputedStyle(desktop).getPropertyValue("--thread-min")) || 0;
-      const room = conversation.getBoundingClientRect().width + side.getBoundingClientRect().width;
+      const room = card.getBoundingClientRect().width + side.getBoundingClientRect().width;
       max = Math.min(max, room - threadMin);
     }
     // Below its own 360px the panel takes only what the thread leaves.
@@ -368,11 +368,21 @@ function DesktopLab() {
     useLabChoice("Shell", "frame", "Window frame", ["framed", "full"]) === "full"
       ? "full"
       : "framed";
-  // Lab: compare the matched 24px four-corner inner shell against the original 24px/14px radii.
-  const shellCorners =
-    useLabChoice("Shell", "corners", "Inner corners", ["matched", "current"]) === "current"
+  // Lab: separate panels on the outer shell, against the joined columns the Mac app draws today.
+  const shellPanels =
+    useLabChoice("Shell", "panels", "Panels", ["separate", "current"]) === "current"
       ? "current"
-      : "matched";
+      : "separate";
+  // Lab: the separate panels' bottom radius: concentric with the window (14px) or equal to the top (24px).
+  const rawBottomCorners = useLabChoice(
+    "Shell",
+    "bottomCorners",
+    "Bottom corners",
+    ["14px", "24px"],
+    "14px",
+    shellPanels === "separate",
+  );
+  const equalCorners = shellPanels === "separate" && rawBottomCorners === "24px";
   // Lab: tune the sidebar thread hover card's corner radius (defaults to `14px` to match `ThreadDetails`; GPUI is `CARD_RADIUS_PX = 8`).
   const rawHoverCardRadius = useLabChoice("Shell", "hoverCard", "Hover card", HOVER_CARD_RADII, "14px");
   const hoverCardRadius: HoverCardRadius = HOVER_CARD_RADII.includes(
@@ -390,6 +400,14 @@ function DesktopLab() {
   const railHidden = sideRail === "hidden";
   const sidebarMinWidth = railHidden ? 180 : 153;
   const sidebarMainMin = railHidden ? 640 : 694;
+  /** The sidebar's width as its seam drags it, held to `--side-col`'s limits in `desktop.css`. */
+  function clampSidebarWidth(wanted: number) {
+    const desktop = desktopRef.current;
+    if (!desktop) return wanted;
+    const gap = Number.parseFloat(getComputedStyle(desktop).getPropertyValue("--panel-gap")) || 0;
+    const max = Math.min(420, desktop.clientWidth - sidebarMainMin - gap);
+    return Math.max(sidebarMinWidth, Math.min(wanted, max));
+  }
   // Bypass a workspace selection made from the rail when the rail is hidden so the list cannot stay stranded.
   const activeProject = railHidden && projectFromRail ? "" : project;
   // Lab: the whole server drops; every row shows the red bolt.
@@ -412,9 +430,14 @@ function DesktopLab() {
       data-sidebar={sidebar}
       data-panel={!!panel}
       data-max-panel={!!panel && maxPanel}
-      data-corners={shellCorners}
+      data-panels={shellPanels}
       data-rail={sideRail}
-      style={{ "--hover-card-radius": hoverCardRadius } as CSSProperties}
+      style={
+        {
+          "--hover-card-radius": hoverCardRadius,
+          ...(equalCorners && { "--shell-bottom-radius": "24px" }),
+        } as CSSProperties
+      }
     >
       <DesktopTooltip />
       <ThreadHoverCard
@@ -621,10 +644,9 @@ function DesktopLab() {
           </div>
           <Seam
             label="Resize sidebar"
-            width={Math.max(sidebarMinWidth, sidebarWidth)}
-            onWidth={(w) =>
-              setSidebarWidth(Math.max(sidebarMinWidth, Math.min(w, innerWidth - sidebarMainMin)))
-            }
+            width={sidebarWidth}
+            clamp={clampSidebarWidth}
+            onWidth={setSidebarWidth}
             onDraggingChange={setResizing}
           />
         </aside>
