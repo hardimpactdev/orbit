@@ -323,6 +323,9 @@ async fn enqueue_refusal_records_only_bounded_redacted_diagnostics() {
         assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.github"));
         assert_eq!(op.error.as_deref(), Some("GitHub refused the merge queue mutation"));
         assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["needs_attention"], false, "{shown}");
+        assert_eq!(shown["data"]["attention"], Value::Null, "{shown}");
         let result = op.result.unwrap();
         assert_eq!(result["mutation"], "enqueue");
         assert_eq!(result["reason"], "enqueue_refused");
@@ -1240,6 +1243,83 @@ async fn updating_the_branch_answers_a_ci_question_and_keeps_a_documented_repair
         assert_eq!(merges(&github), [(61, head.to_owned())]);
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["attention"], Value::Null, "{shown}");
+    })
+    .await;
+}
+
+/// A permanent GraphQL `UNPROCESSABLE` refusal on `enqueuePullRequest` (such as missing GitHub App
+/// `workflows` permission) immediately records `last_admission_refusal`, flags `needs_attention`
+/// with the redacted GitHub error reason, holds the head so later ticks stop retrying, and clears
+/// once a new approved green commit is pushed.
+#[tokio::test]
+async fn permanent_enqueue_refusal_records_refusal_flags_needs_attention_and_stops_retrying() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.no_merge_queue = false;
+            gh.enqueue_error = Some(json!({
+                "type": "UNPROCESSABLE",
+                "message": "Pull request refusing to allow a GitHub App to create or update workflow .github/workflows/ci.yml without workflows permission"
+            }));
+        }
+        let op = tick_operation(&app, task).await;
+        assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.enqueue_refused"));
+        let result = op.result.unwrap();
+        assert_eq!(result["mutation"], "enqueue");
+        assert_eq!(result["reason"], "enqueue_refused");
+        assert_eq!(result["graphql_type"], "UNPROCESSABLE");
+        assert!(
+            result["graphql_message"]
+                .as_str()
+                .unwrap()
+                .contains("without workflows permission"),
+            "{result}"
+        );
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.enqueue_refused"
+        );
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["needs_attention"], true, "{shown}");
+        assert_eq!(shown["data"]["attention"]["reason"], "merge_refused", "{shown}");
+        let msg = shown["data"]["attention"]["message"].as_str().unwrap();
+        assert!(msg.contains("without workflows permission"), "{msg}");
+        assert!(msg.contains("#61"), "{msg}");
+        assert_eq!(shown["data"]["problem"]["cause"], "GitHub refused the merge", "{shown}");
+
+        // Later ticks do NOT loop endlessly retrying the permanent refusal on the same head.
+        for _ in 0..2 {
+            tick().await;
+            assert_eq!(enqueues(&github), [61]);
+            assert_eq!(operations("tasks.pr_merge").await.len(), 1);
+            assert_eq!(
+                admission_refusal(&s, task).await,
+                "tasks.pr_merge.enqueue_refused"
+            );
+            let (_, again) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(again["data"]["needs_attention"], true, "{again}");
+            assert_eq!(again["data"]["attention"]["reason"], "merge_refused", "{again}");
+        }
+
+        // Pushing a new approved green commit clears the hold and attention and enqueues cleanly.
+        approve(task, MOVED).await;
+        publication(task, 61, MOVED).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.enqueue_error = None;
+            gh.moved_green = true;
+            gh.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        }
+        assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
+        assert_eq!(enqueues(&github), [61, 61]);
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        let (_, recovered) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(recovered["data"]["needs_attention"], false, "{recovered}");
+        assert_eq!(recovered["data"]["attention"], Value::Null, "{recovered}");
     })
     .await;
 }

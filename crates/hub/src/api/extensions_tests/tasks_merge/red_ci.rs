@@ -1064,7 +1064,8 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
         assert_eq!(work.len(), 1);
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(brief.contains(&format!("CI failed on merge queue group {GROUP} while the published head {HEAD} itself was green")), "{brief}");
-        assert!(brief.contains("- lint (failure)") && brief.contains("- test (did not finish)"), "{brief}");
+        assert!(brief.contains("- lint (failure)"), "{brief}");
+        assert!(!brief.contains("- test (did not finish)"), "{brief}");
         assert!(brief.contains("error: lint failed in the group"), "{brief}");
 
         // The same head and group never start a second round.
@@ -4269,6 +4270,95 @@ async fn newly_failing_unrelated_check_does_not_falsely_release_main_red_hold() 
             !brief.contains("main is no longer red on lint, test"),
             "unheld `test` must not be listed in release():\n{brief}"
         );
+    })
+    .await;
+}
+
+/// A merge-queue eviction caused by an unrelated file (such as another PR ahead in the merge queue)
+/// goes through the same attribution path as PR checks: it flags `check_failed` attention without
+/// redrafting, revoking approval, or waking the implementer, and subsequent ticks do not flap it
+/// while the published head itself is green.
+#[tokio::test]
+async fn a_merge_group_eviction_from_an_unrelated_failure_flags_attention_without_waking() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions.clear();
+            gh.commits.insert(GROUP, vec![failure("lint")]);
+            gh.ci.raw_logs = HashMap::from([(
+                "lint",
+                format!(
+                    "thread 'tests::unrelated' (1) panicked at crates/other/src/other.rs:42:5:\n{}",
+                    actions::failed("orbit-agent", "tests::unrelated")
+                ),
+            )]);
+        }
+        evict(&s, true).await;
+        rounds_settled(&app, &[task]).await;
+        crate::extensions::settle_background().await;
+
+        assert!(
+            repairs(&s, task).await.is_empty(),
+            "unrelated merge-group failure must not wake the implementer"
+        );
+        assert!(operations("tasks.feedback_dispatch").await.is_empty());
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["status"], "waiting_for_review", "{shown}");
+        assert_eq!(shown["data"]["needs_attention"], true, "{shown}");
+        assert_eq!(
+            shown["data"]["attention"]["reason"], "check_failed",
+            "{shown}"
+        );
+        let msg = shown["data"]["attention"]["message"].as_str().unwrap();
+        assert!(msg.starts_with("Hosted CI needs a person:"), "{msg}");
+        assert!(msg.contains(HEAD), "{msg}");
+
+        // A follow-up tick sees green HEAD + red GROUP and must NOT withdraw/flap attention.
+        tick().await;
+        crate::extensions::settle_background().await;
+        let (_, after) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(after["data"]["needs_attention"], true, "{after}");
+        assert_eq!(
+            after["data"]["attention"]["reason"], "check_failed",
+            "{after}"
+        );
+        assert!(repairs(&s, task).await.is_empty());
+    })
+    .await;
+}
+
+/// A merge-queue eviction whose failing check matches a failure on the base branch tip holds the
+/// task with `tasks.pr_merge.main_red` and opens a shared base repair instead of waking the task.
+#[tokio::test]
+async fn a_merge_group_eviction_matching_base_branch_failure_holds_for_shared_repair() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        let shared = format!(
+            "thread 'tests::base_broken' (1) panicked at crates/other/src/other.rs:19:5:\n{}",
+            actions::failed("orbit-agent", "tests::base_broken")
+        );
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions.clear();
+            gh.commits.insert(GROUP, vec![failure("lint")]);
+            gh.commits.insert(BASE, vec![failure("lint")]);
+            gh.ci.raw_logs = HashMap::from([("lint", shared.clone())]);
+            gh.ci.base_log = Some(shared);
+        }
+        evict(&s, true).await;
+        rounds_settled(&app, &[task]).await;
+        crate::extensions::settle_background().await;
+
+        assert!(repairs(&s, task).await.is_empty());
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert_eq!(shared_repairs().await.len(), 1);
     })
     .await;
 }

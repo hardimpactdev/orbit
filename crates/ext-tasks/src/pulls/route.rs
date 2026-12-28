@@ -235,6 +235,7 @@ pub(super) async fn refresh(
     host: &dyn Host,
     target: Target<'_>,
     base_branch: &str,
+    evicted_group: Option<&Commit>,
 ) -> HostResult<()> {
     let group = tasks::find(target.task).await?;
     let row = retry::read(target.pull(), target.head).await?;
@@ -244,7 +245,14 @@ pub(super) async fn refresh(
     {
         return Ok(());
     }
-    let ci = Ci::read(target.repository, base_branch, target.head.clone()).await?;
+    let mut ci = Ci::read(target.repository, base_branch, target.head.clone()).await?;
+    // A green published head evicted for a red merge group is judged by that group's CI so a
+    // merge-group attention or pending rerun is not cleared on the very next read.
+    if ci.green
+        && let Some(evicted) = evicted_group
+    {
+        ci = Ci::read(target.repository, base_branch, evicted.clone()).await?;
+    }
     // A claim is written and answered under this lock, so one still open here has lost its answer.
     let _lock = host.lock(TASKS, &target.task.to_string()).await?;
     let group = tasks::find(target.task).await?;
@@ -600,7 +608,7 @@ pub(super) async fn rerun(
     let request = FailedJobsRerun {
         run: attempt.run,
         attempt: attempt.attempt,
-        head: red.head.clone(),
+        head: red.ci.head.clone(),
         jobs: attribution.elsewhere().into_iter().collect(),
         summaries: failing
             .iter()

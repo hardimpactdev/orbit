@@ -553,9 +553,11 @@ async fn checks(
             run["app"] = app.clone();
         }
         let workflow = github.workflow_runs.get(name).copied().unwrap_or(7);
-        let job = if matches!(sha.as_str(), BASE | GROUP) {
+        let job = if sha == BASE || github.tip == Some(sha.as_str()) {
             actions::base_job(&github, &sha, name)
                 .or_else(|| Some((workflow, job_id(&github, name)?)))
+        } else if sha == GROUP {
+            actions::group_job(&github, name).map(|job| (workflow, job))
         } else {
             actions::head_job(&github, name).map(|job| (workflow, job))
         };

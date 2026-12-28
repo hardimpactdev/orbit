@@ -14,8 +14,9 @@ use orbit_proto::instance_check::Commit;
 use super::{
     Author, Ci, Error, Host, HostLock, HostResult, PullRequest, QueueState, Refusal, Repository,
     TASKS, TRUSTED_AUTHOR_ID, TaskReviews, admissible, auto_merge, auto_merge_enabled,
-    auto_merge_projects, check_direct_merge_base, ci_not_green, conflicted, connected_repository,
-    default_branch, dependency_group, direct_merge, enqueue, github_error, outside_author,
+    auto_merge_projects, check_direct_merge_base, ci_not_green, clear_merge_refused, conflicted,
+    connected_repository, default_branch, dependency_group, direct_merge, enqueue,
+    flag_merge_refused, github_error, is_permanent_merge_refusal_code, outside_author,
     outside_task, queue_state,
     red_ci::{Checked, Early, Red, RedCi, TrustedReviewers},
     resolve_services, state,
@@ -29,7 +30,7 @@ use crate::{
 };
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-pub(crate) const RECORDED: [&str; 16] = [
+pub(crate) const RECORDED: [&str; 17] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -39,6 +40,7 @@ pub(crate) const RECORDED: [&str; 16] = [
     "tasks.pr_merge.failed_check",
     "tasks.pr_merge.manually_dequeued",
     "tasks.pr_merge.direct_merge_refused",
+    "tasks.pr_merge.enqueue_refused",
     "tasks.pr_merge.dequeue_pending",
     "tasks.pr_merge.ci_not_green",
     "tasks.pr_merge.dependency_waiting",
@@ -1001,6 +1003,9 @@ async fn reconcile_task(
     let head = commit(&pull.head.sha)?;
     let recorded = state::observe(project, number, &head).await?;
     problem::observe_head(task, &head).await?;
+    if !recorded.holds_merge_refusal(&head) {
+        clear_merge_refused(task).await?;
+    }
     record_named(project, number, &head, named).await?;
     // A failure the delivery named on the live head is recorded, though a rerun may already show it green. On a ready
     // pull request it is also the task's first CI result unless one was kept before; a draft's CI is not.
@@ -1031,8 +1036,15 @@ async fn reconcile_task(
     let rejected = crate::workflow::draft(task)
         .await?
         .is_some_and(|draft| !draft.ready && draft.rejected());
+    let evicted_group = recorded.evicted_group(&head).map(commit).transpose()?;
     if !rejected {
-        Box::pin(super::route::refresh(&**host, target, &pull.base.name)).await?;
+        Box::pin(super::route::refresh(
+            &**host,
+            target,
+            &pull.base.name,
+            evicted_group.as_ref(),
+        ))
+        .await?;
     }
 
     let mut pull = pull;
@@ -1109,7 +1121,13 @@ async fn reconcile_task(
             Box::pin(candidate(host, &**reviews, repository, task, &pull, draft)).await?
         else {
             if rejected {
-                Box::pin(super::route::refresh(&**host, target, &pull.base.name)).await?;
+                Box::pin(super::route::refresh(
+                    &**host,
+                    target,
+                    &pull.base.name,
+                    evicted_group.as_ref(),
+                ))
+                .await?;
             }
             return Ok(false);
         };
@@ -1239,6 +1257,21 @@ async fn red_ci(
             .is_some() =>
         {
             (Checked::Group(&group.head), group)
+        }
+        // A merge-group rerun that cleared a non-PR failure turned the group green: do not fall back to a bare eviction wake.
+        (Some(group), true)
+            if group.green
+                && super::retry::read(
+                    super::retry::Pull {
+                        project: repository.project,
+                        number: pull.number,
+                    },
+                    &ci.head,
+                )
+                .await?
+                .is_some_and(|row| row.state == super::retry::State::Cleared) =>
+        {
+            return Ok(Red::Not);
         }
         // A delivery waits for the destroyed group, which names the checks that failed, until a tick reads it.
         (None, true) if veto == Veto::Later => return Ok(Red::Not),
@@ -1395,6 +1428,7 @@ impl Admission<'_> {
             QueueState::Queued => {
                 crate::publish::record_queued(task, chrono::Utc::now()).await?;
                 reviews.set_admission_refusal(task, None).await?;
+                clear_merge_refused(task).await?;
                 return Ok(false);
             }
             QueueState::Unavailable if pull.mergeable.is_none() => return Ok(false),
@@ -1411,7 +1445,7 @@ impl Admission<'_> {
                 let result = if queue == QueueState::Unavailable {
                     direct_merge(&*worker, &repository, &pull, &head).await
                 } else {
-                    enqueue(&*worker, &repository, &pull, head).await
+                    enqueue(&*worker, &repository, &pull, head.clone()).await
                 };
                 match &result {
                     Ok(()) => {
@@ -1419,11 +1453,16 @@ impl Admission<'_> {
                             crate::publish::record_enqueued(task, chrono::Utc::now()).await?;
                         }
                         recorder.set_admission_refusal(task, None).await?;
+                        clear_merge_refused(task).await?;
                     }
                     Err(refusal) if RECORDED.contains(&refusal.code) => {
                         recorder
                             .set_admission_refusal(task, Some(refusal.code.to_owned()))
                             .await?;
+                        if is_permanent_merge_refusal_code(refusal.code) {
+                            flag_merge_refused(task, &repository.name, pull.number, &head, refusal)
+                                .await?;
+                        }
                     }
                     Err(_) => {}
                 }
@@ -1533,21 +1572,39 @@ async fn reconcile_standalone(
     if queue == QueueState::Unavailable {
         return merge_standalone(&**host, repository, &pull, &head).await;
     }
-    // GitHub checks the expected head as part of the mutation, including pushes after the reads.
-    repository
-        .github
-        .enqueue_detailed(&pull.node_id, head.as_str())
-        .await
-        .map_err(|failure| super::mutation_error("enqueue", failure))?;
-    // A new queue cycle: what GitHub said when it last dequeued the head no longer applies.
-    state::release_dequeue(project, number).await?;
-    tracing::info!(
-        project,
-        pr = number,
-        head = head.as_str(),
-        "Queued a pull request no task published"
-    );
-    Ok(true)
+    enqueue_standalone(&**host, repository, &pull, head).await
+}
+
+/// Enqueues an admitted pull request no task published. A permanent refusal holds the head, so it is logged only once.
+async fn enqueue_standalone(
+    host: &dyn Host,
+    repository: &Repository,
+    pull: &PullRequest,
+    head: Commit,
+) -> HostResult<bool> {
+    let (project, pr) = (repository.project, pull.number);
+    match enqueue(host, repository, pull, head.clone()).await {
+        Ok(()) => {
+            tracing::info!(
+                project,
+                pr,
+                head = head.as_str(),
+                "Queued a pull request no task published"
+            );
+            Ok(true)
+        }
+        Err(refusal) if RECORDED.contains(&refusal.code) => {
+            tracing::warn!(
+                project,
+                pr,
+                head = head.as_str(),
+                code = refusal.code,
+                "Could not enqueue a pull request no task published"
+            );
+            Ok(false)
+        }
+        Err(refusal) => Err(refusal),
+    }
 }
 
 /// Squash-merges an admitted pull request no task published. A refusal holds the head, so it is logged only once.

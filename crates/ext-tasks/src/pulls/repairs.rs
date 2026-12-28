@@ -178,9 +178,9 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
 /// waited, its recorded `refusal` being [`MAIN_RED`], keeps waiting while the base branch's checks still run, then is
 /// released.
 ///
-/// `attribution` holds the failures of the published head. A check counts as red on the base branch only when the job
-/// that fails it on the tip now fails the same way: another failure of the same job, or one of an earlier attempt or
-/// push, is not this task's to wait for. A merge group's checks have none.
+/// `attribution` holds the failures of the published head or evicted merge group. A check counts as red on the base
+/// branch only when the job that fails it on the tip now fails the same way: another failure of the same job, or one of
+/// an earlier attempt or push, is not this task's to wait for.
 pub(super) async fn hold(
     host: &dyn Host,
     red: &RedCi<'_>,

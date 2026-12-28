@@ -42719,9 +42719,10 @@
               "node_offline",
               "unsaved_work",
               "blocker_ended",
+              "merge_refused",
               "unknown"
             ],
-            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`. `unknown`: another Hub version recorded a reason this one does not know."
+            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`. `merge_refused`: GitHub permanently refused to merge or enqueue the pull request (for example missing `workflows` permission or a repository rule violation). `unknown`: another Hub version recorded a reason this one does not know."
           },
           "message": {
             "type": [
