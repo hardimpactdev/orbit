@@ -4334,6 +4334,7 @@ dependencies = [
  "futures",
  "laravel-rust",
  "nkeys",
+ "orbit-extension",
  "orbit-hub-core",
  "orbit-hub-test-support",
  "orbit-proto",

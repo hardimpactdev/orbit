@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use orbit_extension::{
     Caller, Host, Refusal, TaskPageAsk, TaskPageFacts,
     live::{self, Audience, LiveEvent, RecordId},
+    task_groups::TaskEnd,
 };
 use orbit_hub_operations::task::{
     HubTaskState, TaskAction, TaskConnServer, TaskObjective, TaskPower, TaskSetup,
@@ -879,19 +880,19 @@ async fn created(id: i64) -> Result<Value, Refusal> {
     Ok(shown)
 }
 
-struct NewTask {
-    project_id: i64,
-    title: String,
-    brief: String,
-    status: TaskStatus,
-    mode: TaskMode,
-    issue: Option<i64>,
-    runner: Option<Runner>,
-    objectives: Vec<TaskObjective>,
+pub(crate) struct NewTask {
+    pub project_id: i64,
+    pub title: String,
+    pub brief: String,
+    pub status: TaskStatus,
+    pub mode: TaskMode,
+    pub issue: Option<i64>,
+    pub runner: Option<Runner>,
+    pub objectives: Vec<TaskObjective>,
     /// The top-level tasks this task waits for before it starts.
-    blocked_by: Vec<i64>,
+    pub blocked_by: Vec<i64>,
     /// The system reviewer whose approval of version 1 of the brief is recorded with the group.
-    approved_by: Option<&'static str>,
+    pub approved_by: Option<&'static str>,
 }
 
 pub(crate) async fn create_ready(
@@ -969,8 +970,38 @@ pub(crate) async fn create_annotator_task(
     Ok(id)
 }
 
+/// Whether the Project can hold tasks.
+async fn check_project(project_id: i64) -> Result<(), Refusal> {
+    let project = store::project(project_id)
+        .await?
+        .ok_or_else(|| crate::validation(format!("project_id: Project {project_id} not found")))?;
+    // Tasks publish through the GitHub App.
+    if project.source_access == "gh_cli" {
+        return Err(Refusal::new(
+            422,
+            "tasks.github_app_required",
+            "Tasks publish through the GitHub App, and this Project reads its repository through the GitHub CLI.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a new task of the Project may be in `todo`.
+pub(crate) async fn check_ready(
+    project_id: i64,
+    brief: &str,
+    objectives: &[TaskObjective],
+) -> Result<(), Refusal> {
+    check_project(project_id).await?;
+    brief::assert_leaves_backlog(
+        brief,
+        Some(objectives),
+        crate::check::command(project_id).await?.as_deref(),
+    )
+}
+
 // The caller owns the transaction that admits the task, its queued start and the live event.
-async fn insert_task(group: NewTask) -> Result<i64, Refusal> {
+pub(crate) async fn insert_task(group: NewTask) -> Result<i64, Refusal> {
     let NewTask {
         project_id,
         title,
@@ -983,23 +1014,10 @@ async fn insert_task(group: NewTask) -> Result<i64, Refusal> {
         blocked_by,
         approved_by,
     } = group;
-    let project = store::project(project_id)
-        .await?
-        .ok_or_else(|| crate::validation(format!("project_id: Project {project_id} not found")))?;
-    // Tasks publish through the GitHub App.
-    if project.source_access == "gh_cli" {
-        return Err(Refusal::new(
-            422,
-            "tasks.github_app_required",
-            "Tasks publish through the GitHub App, and this Project reads its repository through the GitHub CLI.",
-        ));
-    }
     if status == TaskStatus::Todo {
-        brief::assert_leaves_backlog(
-            &brief,
-            Some(&objectives),
-            crate::check::command(project_id).await?.as_deref(),
-        )?;
+        check_ready(project_id, &brief, &objectives).await?;
+    } else {
+        check_project(project_id).await?;
     }
     dependencies::validate(None, &blocked_by).await?;
     let now = Utc::now();
@@ -1328,6 +1346,9 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
 }
 
 pub(crate) async fn destroy(id: i64) -> Result<Value, Refusal> {
+    let host = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(crate::database_error)?;
     transaction(async {
         let task = find(id).await?;
         if task.parent_id.is_some() || status_of(&task)? != TaskStatus::Todo {
@@ -1342,6 +1363,7 @@ pub(crate) async fn destroy(id: i64) -> Result<Value, Refusal> {
         let gone = view(&task).await?;
         dependencies::task_deleting(id).await?;
         store::delete(id).await?;
+        host.task_ended(id, TaskEnd::Deleted).await?;
         publish(DELETED, id).await?;
         Ok(gone)
     })

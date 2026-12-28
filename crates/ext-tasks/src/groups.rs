@@ -1,10 +1,11 @@
 use futures::future::BoxFuture;
 use orbit_extension::{
     HostResult,
-    task_groups::{ReadyTaskGroup, TaskGroups},
+    task_groups::{ReadyTaskGroup, ScheduledTask, TaskEnd, TaskGroups},
 };
+use serde_json::{Map, Value};
 
-use crate::{model::TaskStatus, store, tasks};
+use crate::{model::TaskStatus, scheduled, store, tasks};
 
 pub(crate) struct Groups;
 
@@ -43,5 +44,34 @@ impl TaskGroups for Groups {
             }
             Ok(true)
         })
+    }
+
+    fn check_scheduled<'a>(
+        &'a self,
+        project: i64,
+        fields: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, HostResult<ScheduledTask>> {
+        Box::pin(scheduled::check(project, fields))
+    }
+
+    fn create_scheduled<'a>(
+        &'a self,
+        project: i64,
+        run: &'a str,
+        task: &'a ScheduledTask,
+    ) -> BoxFuture<'a, HostResult<i64>> {
+        Box::pin(scheduled::create(project, run, task))
+    }
+
+    fn scheduled<'a>(
+        &'a self,
+        project: i64,
+        run: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<i64>>> {
+        Box::pin(scheduled::find(project, run))
+    }
+
+    fn ended(&self, task: i64) -> BoxFuture<'_, HostResult<Option<TaskEnd>>> {
+        Box::pin(scheduled::ended(task))
     }
 }

@@ -110,6 +110,7 @@
       "      %%> - one transaction: the status becomes `cancelled`, every subtask still `todo`, `running` or `reviewing` becomes `cancelled`, and the reservation, any `start_waiting`, the macOS queue entry and the VM slot go, so a waiting or queued start never resumes",
       "      %%> - `interactive.preview` becomes null, so the task no longer names a URL",
       "      %%> - the workflow stops and its agents show `stopped`",
+      "      %%> - for a task that a Project schedule created, the same transaction ends its run (see `project-schedule/run`)",
       "      G-)G: Wake the shared Mac FIFO<br/>on Mac VM removal or slot release · see task/slot-release",
       "      %%> What it does:",
       "      %%> - a start that was only queued held no slot, so no one is woken",

@@ -11,7 +11,8 @@ use orbit_ext_ai_router::{InstanceCredentials, TaskPolicy};
 use orbit_extension::{
     AgentHomeFile, Elsewhere, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED,
     InstanceFacts, MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts,
-    Refusal, RestrictedClone, RouteFacts, TaskPageFacts, task_merge::PullRequestState,
+    Refusal, RestrictedClone, RouteFacts, TaskPageFacts, task_groups::TaskEnd,
+    task_merge::PullRequestState,
 };
 use orbit_proto::instance::{
     INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED, INSTANCE_VM_TEMPLATE_UNVERIFIED,
@@ -2857,13 +2858,6 @@ impl End {
         }
     }
 
-    fn status(self) -> TaskStatus {
-        match self {
-            Self::Cancel => TaskStatus::Cancelled,
-            Self::Complete => TaskStatus::Completed,
-        }
-    }
-
     /// Whether the task's state admits the end. `task:complete` also needs a confirmed merge
     /// ([`crate::merged::confirm`]), which this passive check does not ask GitHub for.
     pub(crate) fn check(self, task: &Row) -> HostResult<()> {
@@ -2997,15 +2991,12 @@ pub(crate) async fn close(
     }
     tasks::transaction(async {
         // A merge recorded while a cancel tore the task down wins: the task ends completed, with its merge evidence.
-        let status = if store::get(id)
-            .await?
-            .is_some_and(|row| row.merged_at.is_some())
-        {
-            TaskStatus::Completed
-        } else {
-            end.status()
+        let (status, ended) = match end {
+            End::Cancel if !merged_now(id).await? => (TaskStatus::Cancelled, TaskEnd::Cancelled),
+            _ => (TaskStatus::Completed, TaskEnd::Completed),
         };
         store::end(id, status, Utc::now()).await?;
+        worker.task_ended(id, ended).await?;
         workflow::stop(id).await?;
         workflow::changed(id).await
     })

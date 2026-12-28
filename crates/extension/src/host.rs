@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged, Refusal,
-    live::PendingEvent,
+    live::PendingEvent, task_groups::TaskEnd,
 };
 
 /// The result of a Host call, including the core family's refusal.
@@ -1368,4 +1368,11 @@ pub trait Host: Transactions {
     ///
     /// Refuses while a Hub database transaction is open, or if the Hub database is unavailable.
     fn drain_annotation_purge(&self) -> BoxFuture<'_, HostResult<usize>>;
+    /// Ends the Project schedule run that created `task`, as the task ended. Joins the caller's transaction, so call it
+    /// inside the one that ends or deletes the task. A `skipped` run that names the task stays `skipped`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn task_ended(&self, task: i64, end: TaskEnd) -> BoxFuture<'_, HostResult<()>>;
 }
