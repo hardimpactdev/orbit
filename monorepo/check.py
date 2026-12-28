@@ -1047,8 +1047,8 @@ def workspace_members_and_excludes(cwd: str) -> tuple[list[tuple[str, str]], lis
     return members, excluded_rels
 
 
-def rustfmt_config_changed(cwd: str, paths: list[str], members: list[tuple[str, str]]) -> bool:
-    """Whether any changed path is a rustfmt.toml/.rustfmt.toml affecting `cwd`."""
+def rustfmt_config_changed(cwd: str, paths: list[str], excluded: list[str]) -> bool:
+    """Whether any changed path is a rustfmt.toml/.rustfmt.toml at, above, or inside `cwd`'s workspace scope."""
     cur = Path(cwd)
     ancestors = {"." if cur == Path(".") else cur.as_posix()}
     for parent in cur.parents:
@@ -1060,7 +1060,12 @@ def rustfmt_config_changed(cwd: str, paths: list[str], members: list[tuple[str, 
         folder = folder or "."
         if folder in ancestors:
             return True
-        if any(m != "." and (folder == m or folder.startswith(m + "/")) for m, _ in members):
+        if any(p == ex or p.startswith(ex + "/") for ex in excluded):
+            continue
+        if cwd == ".":
+            if not p.startswith(OTHER_WORKSPACES):
+                return True
+        elif p.startswith(cwd + "/"):
             return True
     return False
 
@@ -1072,7 +1077,7 @@ def workspace_fmt_packages(cwd: str, paths: list[str]) -> list[str] | None:
     members, excluded = workspace_members_and_excludes(cwd)
     if not members:
         return None
-    if rustfmt_config_changed(cwd, paths, members):
+    if rustfmt_config_changed(cwd, paths, excluded):
         return None
     ws_manifest = "Cargo.toml" if cwd == "." else f"{cwd}/Cargo.toml"
     if ws_manifest in paths:

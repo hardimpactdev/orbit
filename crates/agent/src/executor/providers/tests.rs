@@ -1048,6 +1048,27 @@ printf 'args=%s|path=%s|shell=%s\n' "$*" "$PATH" "$SHELL"
             "{flag} must remove duplicate runtime bin entries"
         );
 
+        // 3c. Empty PATH entries (trailing/leading colons = POSIX CWD) are preserved verbatim.
+        for (input, expected) in [
+            ("/usr/bin:", format!("{bin_str}:/usr/bin:")),
+            (":/usr/bin", format!("{bin_str}::/usr/bin")),
+            (
+                &format!("/shadow:{bin_str}:/usr/bin:"),
+                format!("{bin_str}:/shadow:/usr/bin:"),
+            ),
+            ("", bin_str.clone()),
+        ] {
+            let got = run(
+                "/usr/bin:/bin",
+                Some(input),
+                &[flag, "printf '%s' \"$PATH\""],
+            );
+            assert_eq!(
+                got, expected,
+                "{flag} must preserve empty PATH entries for input {input:?}"
+            );
+        }
+
         // 4. Positional arguments ($0, $1) and leading comments work identically to 2-arg form.
         let got = run(
             "/usr/bin:/bin",

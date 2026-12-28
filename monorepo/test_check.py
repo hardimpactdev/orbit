@@ -2759,6 +2759,18 @@ esac
         srv_fast, = [s for s in cfg_steps if (s.group, s.label) == ("conn-server", "tools/check.sh --group fast-lint")]
         self.assertNotIn("CONN_SERVER_FMT_PACKAGES", srv_fast.env)
 
+        # Nested/shared rustfmt.toml between workspace root and members, or repo-root rustfmt.toml, falls back to full fmt.
+        nested_srv_steps, _ = self.cli_steps("conn/apps/server/crates/rustfmt.toml")
+        nested_srv_fast, = [s for s in nested_srv_steps
+                            if (s.group, s.label) == ("conn-server", "tools/check.sh --group fast-lint")]
+        self.assertNotIn("CONN_SERVER_FMT_PACKAGES", nested_srv_fast.env)
+        self.assertIsNone(check.workspace_fmt_packages("conn/apps/server", ["rustfmt.toml"]))
+        self.assertIsNone(check.workspace_fmt_packages(".", ["crates/rustfmt.toml"]))
+        self.assertIsNone(check.workspace_fmt_packages(".", ["rustfmt.toml"]))
+        root_cfg_steps, _ = self.cli_steps("rustfmt.toml", "crates/redact/src/lib.rs")
+        root_cfg_fmt, = [s for s in root_cfg_steps if (s.group, s.label) == ("orbit", "fmt")]
+        self.assertEqual(root_cfg_fmt.argv, ["cargo", "fmt", "--all", "--", "--check"])
+
         # Conn server fast-lint passes changed packages, __NONE__ when no server .rs changed, or unset on Cargo.toml/unmapped .rs.
         srv_rs = "conn/apps/server/crates/conn-server/src/lib.rs"
         srv_steps, _ = self.cli_steps(srv_rs)

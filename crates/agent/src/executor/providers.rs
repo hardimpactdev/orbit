@@ -102,30 +102,36 @@ if [ "$#" -ge 2 ] && { [ "$1" = -ilc ] || [ "$1" = -lc ]; }; then
     cmd=$2
     shift 2
     exec "$SHELL" "$flag" "_orbit_r='$root'; _orbit_b='$bin'; _orbit_p=\${PATH:-}; _orbit_ok=0; _orbit_s=0; _orbit_seen=0
-while [ -n \"\$_orbit_p\" ]; do
-    case \"\$_orbit_p\" in
-        *:*) _orbit_e=\${_orbit_p%%:*}; _orbit_p=\${_orbit_p#*:} ;;
-        *) _orbit_e=\$_orbit_p; _orbit_p= ;;
-    esac
-    if [ \"\$_orbit_e\" = \"\$_orbit_b\" ]; then
-        if [ \"\$_orbit_seen\" = 0 ] && [ \"\$_orbit_s\" = 0 ]; then _orbit_ok=1; else _orbit_ok=0; fi
-        _orbit_seen=1
-    elif [ \"\$_orbit_seen\" = 0 ]; then
-        case \"\$_orbit_e\" in \"\$_orbit_r\"/*) ;; *) _orbit_s=1 ;; esac
-    fi
-done
+if [ -n \"\$_orbit_p\" ]; then
+    while :; do
+        case \"\$_orbit_p\" in
+            *:*) _orbit_e=\${_orbit_p%%:*}; _orbit_p=\${_orbit_p#*:}; _orbit_more=1 ;;
+            *) _orbit_e=\$_orbit_p; _orbit_more=0 ;;
+        esac
+        if [ \"\$_orbit_e\" = \"\$_orbit_b\" ]; then
+            if [ \"\$_orbit_seen\" = 0 ] && [ \"\$_orbit_s\" = 0 ]; then _orbit_ok=1; else _orbit_ok=0; fi
+            _orbit_seen=1
+        elif [ \"\$_orbit_seen\" = 0 ]; then
+            case \"\$_orbit_e\" in \"\$_orbit_r\"/*) ;; *) _orbit_s=1 ;; esac
+        fi
+        if [ \"\$_orbit_more\" = 0 ]; then break; fi
+    done
+fi
 if [ \"\$_orbit_ok\" = 0 ]; then
     _orbit_p=\${PATH:-}; _orbit_n=\$_orbit_b
-    while [ -n \"\$_orbit_p\" ]; do
-        case \"\$_orbit_p\" in
-            *:*) _orbit_e=\${_orbit_p%%:*}; _orbit_p=\${_orbit_p#*:} ;;
-            *) _orbit_e=\$_orbit_p; _orbit_p= ;;
-        esac
-        if [ \"\$_orbit_e\" != \"\$_orbit_b\" ]; then _orbit_n=\"\$_orbit_n:\$_orbit_e\"; fi
-    done
+    if [ -n \"\$_orbit_p\" ]; then
+        while :; do
+            case \"\$_orbit_p\" in
+                *:*) _orbit_e=\${_orbit_p%%:*}; _orbit_p=\${_orbit_p#*:}; _orbit_more=1 ;;
+                *) _orbit_e=\$_orbit_p; _orbit_more=0 ;;
+            esac
+            if [ \"\$_orbit_e\" != \"\$_orbit_b\" ]; then _orbit_n=\"\$_orbit_n:\$_orbit_e\"; fi
+            if [ \"\$_orbit_more\" = 0 ]; then break; fi
+        done
+    fi
     PATH=\$_orbit_n; export PATH
 fi
-unset _orbit_r _orbit_b _orbit_p _orbit_ok _orbit_s _orbit_seen _orbit_e _orbit_n
+unset _orbit_r _orbit_b _orbit_p _orbit_ok _orbit_s _orbit_seen _orbit_e _orbit_n _orbit_more
 $cmd" "$@"
 fi
 exec "$SHELL" "$@"
