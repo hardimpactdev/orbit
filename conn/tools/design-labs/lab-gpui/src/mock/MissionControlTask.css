@@ -3,9 +3,6 @@
   --mc-info: var(--status-info);
   --mc-success: var(--status-success);
 }
-.mc-task .td-back {
-  color: var(--ink);
-}
 .mc-live {
   margin-inline-start: auto;
   color: color-mix(in srgb, var(--muted) 70%, transparent);
@@ -130,7 +127,7 @@ article.mc-revision {
   display: grid;
   gap: 6px;
 }
-details.mc-revision {
+details.mc-revision:not([open]) {
   opacity: 0.8;
 }
 .mc-revision > summary {

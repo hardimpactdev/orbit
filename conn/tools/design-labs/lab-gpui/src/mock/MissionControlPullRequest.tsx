@@ -7,6 +7,7 @@ import remarkGfm from "remark-gfm";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { StatusRing } from "../../../lab-ios/src/components/Icon";
 import { Icon, Tool } from "./Icon";
+import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
 import {
   checksSummary,
   findPullRequest,
@@ -780,25 +781,12 @@ export function MissionControlPullRequest(props: {
     return (
       <div className="mc-pr-scroll">
         <section className="mc-pr">
-          <Breadcrumb label={props.id} onBack={props.onBack} />
+          <MissionControlBreadcrumb list="Pull requests" current={props.id} onBack={props.onBack} />
           <p className="mc-pr-unavailable">Pull request unavailable in this preview.</p>
         </section>
       </div>
     );
   return <PullRequestPage key={props.id} {...props} pr={pr} />;
-}
-
-function Breadcrumb({ label, onBack, children }: { label: string; onBack: () => void; children?: ReactNode }) {
-  return (
-    <nav className="mc-pr-nav" aria-label="Pull request breadcrumb">
-      <button type="button" className="mc-pr-back" onClick={onBack}>
-        <Icon name="chevron-left" /> Pull requests
-      </button>
-      <span aria-hidden="true">/</span>
-      <span aria-current="page">{label}</span>
-      {children}
-    </nav>
-  );
 }
 
 function PullRequestPage({
@@ -860,7 +848,7 @@ function PullRequestPage({
   return (
     <div className="mc-pr-scroll">
       <section className="mc-pr" aria-label={`Pull request #${pr.number}`}>
-        <Breadcrumb label={`#${pr.number}`} onBack={onBack}>
+        <MissionControlBreadcrumb list="Pull requests" current={`#${pr.number}`} onBack={onBack}>
           <div className="mc-pr-nav-end">
             {pr.state === "open" && <MergeControl />}
             <div className="panel-tools">
@@ -871,7 +859,7 @@ function PullRequestPage({
               </MenuTool>
             </div>
           </div>
-        </Breadcrumb>
+        </MissionControlBreadcrumb>
         <div className="mc-pr-title">
           {titleDraft === null ? (
             <h2 data-tip={title}>{title}</h2>

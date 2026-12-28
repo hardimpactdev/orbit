@@ -58,11 +58,11 @@ The reference for the shipped overview, in `?panel=pull-requests` and in Mission
 
 ## Mission Control task page
 
-A baseline of the shipped page, not a redesign. Mission Control's code is not in this repository. Values are CSS pixels.
+A baseline of the shipped page; what the lab changes on top of it is in [Mission Control design changes](#mission-control-design-changes). Mission Control's code is not in this repository. Values are CSS pixels.
 
 - **Delivery heading:** 13px medium, muted, 14px above and 8px below.
 - **Revision card:** 1px hairline, 8px radius, padding 8px 10px, 6px gap, 13px/18px text. Its header holds "Revision 1" (regular, foreground), the muted mono SHA, a pill (11px, padding 0 6px) and the muted age at the right. The pill is "Current" in info on 14% info, or a neutral "Superseded".
-- **Order:** the newest revision comes first and is open. Older ones are collapsed at 80% opacity with their header and a short summary; a click shows their stages (ATL-14, `?item=465`).
+- **Order:** the newest revision comes first and is open. Older ones are collapsed at 80% opacity with their header and a short summary; a click shows their stages at full opacity (ATL-14, `?item=465`).
 - **Stages:** one-line chips in `repeat(auto-fill, minmax(132px, 1fr))` with a 4px gap: a 12px icon, the label (foreground, never shortened) and the state (in the tone's colour, ends in an ellipsis). 5px gap, padding 2px 6px, 6px radius, no border.
 - **Tones:** 12% of the success, info, warning or danger colour behind the chip, and that colour for icon and state. Pending is muted on the control background. Not applicable and Superseded are transparent with a 1px dashed hairline.
 - **Icons:** passed tick, active dashed circle with a dot, warning question mark, failed error circle, pending and not applicable dashed circle. PR draws its pull request in its state's colour, green while open.
@@ -70,10 +70,16 @@ A baseline of the shipped page, not a redesign. Mission Control's code is not in
 
 Still a guess:
 
-- **Delivery:** the summary's words ("Review failed · Checks passed") and that it hides once the stages show, 80% opacity also while an older card is open, 8px between cards, the merge icon for a merged pull request, and the dashed circle for Superseded.
+- **Delivery:** the summary's words ("Review failed · Checks passed") and that it hides once the stages show, 8px between cards, the merge icon for a merged pull request, and the dashed circle for Superseded.
 - **Navigation:** the sidebar from 800px of panel width, its 176px, its icons, and the scrolling bar below that.
 - **Agents, Evidence and the prompts under the actions** follow the Tasks panel this repository held until 20 December 2026 (`c1e5b5f82^:conn/apps/gpui/panels/tasks`).
 - **Words of the task that waits for checks:** "Waiting for checks" and "Checks have not passed".
+
+## Mission Control design changes
+
+What the lab changes on top of the shipped pages. Only Mission Control has these; the standalone `?panel=tasks` and `?panel=pull-requests` pages keep the shipped look. Values are CSS pixels.
+
+- **Breadcrumbs** (`MissionControlBreadcrumb.tsx`, on both pages): plain text, `Pull requests / #1931` and `Tasks / ORB-303 #503`, without a pill or a chevron. The first word is a link to the list: muted, foreground on hover, no background, a 28px high click area and the 1px focus ring. It starts on the left edge of the page title. The current item is medium weight in the foreground colour. 13px text, 8px around a separator in muted at 60%, in the same 49px bar as before.
 
 ## Live GPUI states
 

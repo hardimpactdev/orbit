@@ -2,6 +2,7 @@
 // (breadcrumbs, key-value rows, brief, objectives) are the same components.
 import { useId, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
+import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
 import {
   recordedAt,
   STAGES,
@@ -14,7 +15,16 @@ import {
   type TaskTone,
 } from "./missionControlTasks";
 import { formatAge } from "./pullRequestFixture";
-import { Brief, DiffStat, Glyph, MetaRow, Nav, ObjectivesList, prIcons, Unavailable } from "./TaskDetailPanel";
+import {
+  Brief,
+  DatabaseId,
+  DiffStat,
+  Glyph,
+  MetaRow,
+  ObjectivesList,
+  prIcons,
+  Unavailable,
+} from "./TaskDetailPanel";
 import { instanceStateText, taskInstance, useInstanceState } from "./TaskInstance";
 import { checkedCount, formatCount, taskChanges, taskKey, taskPullRequest, type BoardTask } from "./tasksFixture";
 import "./DetailTabs.css";
@@ -477,7 +487,14 @@ export function MissionControlTask({
   onOpenPr: (id: string) => void;
 }) {
   const found = taskRecord(id);
-  if (!found) return <Unavailable id={id} onBack={onBack} />;
+  if (!found)
+    return (
+      <Unavailable
+        id={id}
+        onBack={onBack}
+        nav={<MissionControlBreadcrumb list="Tasks" current={`#${id}`} onBack={onBack} />}
+      />
+    );
   const { task, record } = found;
   const active = TABS.find((tab) => tab === section) ?? "brief";
   const counts: Record<Tab, string | undefined> = {
@@ -488,11 +505,16 @@ export function MissionControlTask({
   };
   return (
     <section className="td mc-task" aria-label={`Task ${taskKey(task)}`}>
-      <Nav task={{ id: task.id, key: taskKey(task) }} onBack={onBack}>
+      <MissionControlBreadcrumb
+        list="Tasks"
+        current={taskKey(task)}
+        beside={<DatabaseId id={task.id} />}
+        onBack={onBack}
+      >
         <span className="mc-live" role="status">
           Live
         </span>
-      </Nav>
+      </MissionControlBreadcrumb>
       <div className="mc-task-head">
         <h2 className="td-title">{task.title}</h2>
         {record.problem && (

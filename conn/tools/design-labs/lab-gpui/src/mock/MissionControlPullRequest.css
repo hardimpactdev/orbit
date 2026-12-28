@@ -10,6 +10,7 @@
   flex-direction: column;
   min-height: 100%;
   --mc-pr-pad-x: 20px;
+  --mc-crumbs-inset: var(--mc-pr-pad-x);
   --mc-pr-file-pad-x: 6px;
   /* `file-diff.svg` (16x16 viewBox, rendered at 16px) starts its left page stroke at x = 2.5. */
   --mc-pr-file-icon-inset: 2.5px;
@@ -29,27 +30,6 @@
   :is(p, input) {
     margin: 0;
   }
-  .mc-pr-nav {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px;
-    border-bottom: 1px solid var(--line);
-    color: var(--muted);
-    font-size: 13px;
-  }
-  .mc-pr-nav > .mc-pr-back {
-    height: 32px;
-    padding-inline: 8px 10px;
-    border: 1px solid var(--line);
-    border-radius: 999px;
-    background: var(--raised);
-    color: var(--ink);
-  }
-  .mc-pr-nav > .mc-pr-back:hover {
-    background: var(--hover);
-  }
-  .mc-pr-nav button,
   .mc-pr-toolbar button,
   .mc-pr-tools {
     display: inline-flex;
@@ -977,9 +957,8 @@
   .mc-pr {
     --mc-pr-pad-x: 14px;
     min-width: 0;
-    .mc-pr-nav {
+    .mc-crumbs {
       flex-wrap: wrap;
-      padding-top: 8px;
     }
     .mc-pr-nav-end {
       flex-wrap: wrap;
