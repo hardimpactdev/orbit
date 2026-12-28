@@ -169,34 +169,37 @@ async fn ticket(
     issued_at: i64,
     expires_at: i64,
 ) -> Result<Option<String>, String> {
-    if bus_link::usable(state).await.is_none() {
+    let Some(bus) = bus_link::usable(state).await else {
         return Ok(None);
-    }
+    };
     let access_key = crate::locks::Locks::node_access_key(&caller.node);
     if state.locks.held(&access_key) {
         return Ok(None);
     }
     let access = &state.bus_access;
-    let generation = access
-        .user(&caller.node)
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some(generation) = generation.filter(|now| *now == caller.generation) else {
+    let read = |error: laravel::Error| error.to_string();
+    let user = access.user(&caller.node).await.map_err(read)?;
+    let Some(user) = user.filter(|now| now.machine == caller.generation) else {
         return Ok(None);
     };
+    let generation = user.tickets(&bus.endpoint);
     // Until the VPN hub took a new key, the machine with the former one still comes from the node's address.
     let peers = crate::vpn::peers_confirmed(state)
         .await
         .map_err(|error| error.message().to_owned())?;
-    if !peers || !access.admits(&caller.node, &generation).await {
+    if !peers
+        || !access
+            .admits(&bus.endpoint, &caller.node, &generation)
+            .await
+    {
         return Ok(None);
     }
     // First the note, then a last look: a revocation that began meanwhile either finds the note, or is seen here.
-    let read = |error: laravel::Error| error.to_string();
-    let noted = crate::db::bus_access::ticketed(&caller.node, expires_at)
+    let now = chrono::Utc::now();
+    crate::db::bus_access::ticketed(&caller.node, &bus.endpoint, &generation, expires_at, now)
         .await
         .map_err(read)?;
-    if !noted || access.user(&caller.node).await.map_err(read)? != Some(generation) {
+    if access.user(&caller.node).await.map_err(read)? != Some(user) {
         return Ok(None);
     }
     let claims = Claims {

@@ -21,7 +21,6 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_bus_client::link::{CONNECTION_WINDOW, Tuning};
 use orbit_bus_client::{Client, Config, Credentials, Error};
-use orbit_bus_proto::ticket::CLOCK_SKEW;
 use orbit_bus_proto::{Endpoint, Id, PORT, Principal, code, principal::generation_name};
 use orbit_proto::node_key::{Certified, Certify};
 
@@ -252,7 +251,7 @@ pub async fn follow(state: AppState) {
                 tracing::info!(endpoint = %dialed.at, "following the message bus");
                 state.bus_link.hold(Some(dialed.clone()));
                 let superseded = tokio::select! {
-                    () = give_lists(&state, &dialed.client) => true,
+                    () = give_lists(&state, &dialed) => true,
                     () = outdated(&state, &dialed) => false,
                 };
                 state.bus_link.hold(None);
@@ -316,7 +315,8 @@ async fn trusts(dialed: &Dialed) -> bool {
 
 /// Gives the bus the whole list with each new connection, and every change of it. Returns when another Hub took this one's
 /// place, or the client ended.
-async fn give_lists(state: &AppState, client: &Client) {
+async fn give_lists(state: &AppState, dialed: &Dialed) {
+    let Dialed { client, at, .. } = dialed;
     let mut status = client.status();
     let mut given = None;
     loop {
@@ -328,7 +328,8 @@ async fn give_lists(state: &AppState, client: &Client) {
             now.connected.as_ref().map(|c| c.connection_id)
         };
         if let Some(new) = connected.filter(|_| connected != given) {
-            let took = tokio::time::timeout(CONFIRM, state.bus_access.connected(client, new)).await;
+            let took =
+                tokio::time::timeout(CONFIRM, state.bus_access.connected(client, at, new)).await;
             let error = match took {
                 Ok(Ok(())) => {
                     tracing::info!("the message bus took the list of who may connect");
@@ -461,10 +462,11 @@ pub async fn certify(
 }
 
 /// What became of a change that the bus was told of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
-    /// The bus confirmed it: whoever the records no longer name is cut off there.
-    Confirmed,
+    /// The bus at this address confirmed it: whoever the records no longer name is cut off there. It says nothing about a
+    /// former bus that may still run.
+    Confirmed(Endpoint),
     /// The Hub is not connected to a bus. One that runs keeps the list it has. It gets the whole one with the Hub's next
     /// connection, before the Hub uses it, and cuts off only then whom the records revoked.
     Away,
@@ -483,8 +485,8 @@ pub async fn sync(state: &AppState) -> Result<Told, RevokeFailureCode> {
         return Ok(Told::Away);
     };
     let client = &dialed.client;
-    let why = match tokio::time::timeout(CONFIRM, state.bus_access.sync(client)).await {
-        Ok(Ok(())) => return Ok(Told::Confirmed),
+    let why = match tokio::time::timeout(CONFIRM, state.bus_access.sync(client, &dialed.at)).await {
+        Ok(Ok(())) => return Ok(Told::Confirmed(dialed.at)),
         Ok(Err(SyncError::Records(error))) => {
             tracing::warn!(%error, "cannot read who may use the message bus");
             RevokeFailureCode::Internal
@@ -538,43 +540,77 @@ async fn answers(state: &AppState) -> bool {
     matches!(answer, Ok(Ok(_)))
 }
 
-/// Whether a bus that did not confirm `change` may still let `node` in with what it got before. Never for a node that got
-/// nothing, so a fleet without a bus, or one whose bus nobody used, goes on as if there were none.
+/// The bus that `node` runs, or would run.
+fn hosted(node: &db::Node) -> Option<Endpoint> {
+    let address = bus_role::address(&node.name, node.wireguard_ip.as_deref()).ok()?;
+    Some(Endpoint {
+        host: address.to_string(),
+        port: PORT,
+    })
+}
+
+/// Notes that the bus on `node` stopped, as the node or the Hub's own host said: nobody is on it, and no revocation waits for
+/// it any more.
+///
+/// # Errors
+/// The records cannot be written.
+pub async fn stopped(node: &str) -> db::Result<()> {
+    match db::get_node(node).await?.as_ref().and_then(hosted) {
+        Some(bus) => db::bus_access::stopped(&bus).await,
+        None => Ok(()),
+    }
+}
+
+/// Whether a bus may still let `node` in after `change` with what it got before, although the one at `confirmed` said that it
+/// does not. Never for a node that got nothing, so a fleet without a bus, or one whose bus nobody used, goes on as if there
+/// were none.
 async fn may_admit(
     state: &AppState,
     node: &str,
     change: access::Revocation<'_>,
+    confirmed: Option<&Endpoint>,
     now: DateTime<Utc>,
 ) -> db::Result<bool> {
     use access::Revocation::{Grant, Identity, Removal};
-    let given = db::bus_access::given(node).await?;
-    // The bus ends an app with its ticket. Its clock may run behind.
-    let ticket = given
-        .ticket_until
-        .is_some_and(|until| now.timestamp() < until.saturating_add(CLOCK_SKEW));
-    let app = ticket
-        && match change {
-            // The records do not say yet what changes.
-            Identity => true,
-            // Any other grant lets nobody hear the Hub.
-            Grant { serving } if !state.is_serving_node(serving) => false,
-            Grant { .. } | Removal { .. } => {
-                let still = state.bus_access.user(node).await?.is_some();
-                let confirmed = tokio::time::timeout(TELL, state.bus_access.confirmed()).await;
-                !still && !matches!(confirmed, Ok(Ok(true)))
-            }
-        };
-    let agent = given.certified
-        && match change {
-            Grant { .. } => false,
-            // The bus keeps an agent's connection for ever. A fleet whose records name no bus stopped the one it had.
-            Identity | Removal { .. } => !matches!(endpoint(state).await, Ok(None)),
-        };
-    Ok(app || agent)
+    if let Grant { serving } = change {
+        // Any other grant lets nobody hear the Hub.
+        if !state.is_serving_node(serving) || state.bus_access.user(node).await?.is_some() {
+            return Ok(false);
+        }
+    }
+    let Some(record) = db::get_node(node).await? else {
+        return Ok(false);
+    };
+    let own = hosted(&record);
+    let is = |bus: &str, at: Option<&Endpoint>| at.is_some_and(|at| at.to_string() == bus);
+    let mut tickets = db::bus_access::ticketed_at(node, now).await?;
+    tickets.retain(|bus| !is(bus, confirmed));
+    if matches!(change, Removal { .. }) {
+        // A bus on the node goes with it. A lost holder could never be removed otherwise, as nobody but its own bus can
+        // confirm that, and no other node could take its place.
+        tickets.retain(|bus| !is(bus, own.as_ref()));
+    }
+    if !tickets.is_empty() {
+        return Ok(true);
+    }
+    let certified = matches!(change, Identity | Removal { .. })
+        && confirmed.is_none()
+        && db::bus_access::certified_at(node).await?.is_some();
+    if !certified {
+        return Ok(false);
+    }
+    // A bus keeps an agent's connection until the Hub ends it, however old the certificate. That does not count for the bus on
+    // the node itself, whose host has it anyway, nor in a fleet that has no bus any more.
+    let runs_it = db::get_role(node, orbit_proto::BUS_ROLE).await?.is_some();
+    Ok(!runs_it
+        && match endpoint(state).await {
+            Ok(named) => named.is_some() && named != own,
+            Err(_) => true,
+        })
 }
 
 /// Ends the bus connections that a change of a node or a grant revokes. It fails while a bus that does not confirm that may
-/// still let the node in.
+/// still let the node in: the one of now, or a former one that nobody saw stop.
 #[derive(Debug)]
 pub struct AccessRemoval;
 
@@ -597,13 +633,15 @@ impl access::AccessRemovalHook for AccessRemoval {
             // What changes about an identity is not in the records yet, so there is nothing to tell the bus. That the Hub counts
             // as connected does not say that the bus will hear of it a moment later.
             let identity = matches!(change, access::Revocation::Identity);
-            let code = match sync(state).await {
-                Ok(Told::Confirmed) if !identity || answers(state).await => return Ok(()),
-                Ok(Told::Confirmed) => RevokeFailureCode::Unreachable,
-                Ok(Told::Away) => RevokeFailureCode::Unreachable,
-                Err(code) => code,
+            let (confirmed, code) = match sync(state).await {
+                Ok(Told::Confirmed(at)) if !identity || answers(state).await => {
+                    (Some(at), RevokeFailureCode::Unreachable)
+                }
+                Ok(_) => (None, RevokeFailureCode::Unreachable),
+                Err(code) => (None, code),
             };
-            let code = match may_admit(state, node, change, Utc::now()).await {
+            let now = Utc::now();
+            let code = match may_admit(state, node, change, confirmed.as_ref(), now).await {
                 Ok(false) => return Ok(()),
                 Ok(true) => code,
                 Err(error) => {
@@ -620,6 +658,7 @@ impl access::AccessRemovalHook for AccessRemoval {
 #[cfg(test)]
 mod tests {
     use laravel::Application;
+    use orbit_bus_proto::ticket::CLOCK_SKEW;
     use orbit_proto::BUS_ROLE;
     use orbit_proto::node_key::NodeKey;
 
@@ -697,16 +736,23 @@ mod tests {
         })
     }
 
-    /// The app of `node` got a ticket that ends in `seconds`.
-    async fn ticket(node: &str, seconds: i64) {
-        let until = Utc::now().timestamp() + seconds;
-        db::sql("UPDATE nodes SET bus_ticket_until = NULL WHERE name = ?1")
+    fn bus_at(address: &str) -> Endpoint {
+        format!("quic://{address}:{PORT}").parse().unwrap()
+    }
+
+    /// The app of `node` got one ticket, for the bus at `address`, that ends in `seconds`.
+    async fn ticket(node: &str, address: &str, seconds: i64) {
+        let now = Utc::now();
+        db::sql("DELETE FROM bus_tickets WHERE node = ?1")
             .unwrap()
             .bind(node)
             .statement()
             .await
             .unwrap();
-        assert!(db::bus_access::ticketed(node, until).await.unwrap());
+        let until = now.timestamp() + seconds;
+        db::bus_access::ticketed(node, &bus_at(address), &[7; 16], until, now)
+            .await
+            .unwrap();
     }
 
     fn at_once(began: std::time::Instant) {
@@ -827,7 +873,7 @@ mod tests {
         };
         rename("hub_signing_key", "away").await;
         assert_eq!(revoke(&state, "b", GRANT).await, Ok(()), "it got no ticket");
-        ticket("b", 900).await;
+        ticket("b", "10.44.0.21", 900).await;
         let failed = revoke(&state, "b", GRANT).await;
         assert_eq!(failed, Err(RevokeFailureCode::Internal));
         assert_eq!(usable(&state).await, None);
@@ -859,6 +905,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn a_revocation_away_from_the_bus_fails_only_for_a_node_it_may_let_in(app: Application) {
         use access::Revocation::{Grant, Identity, Removal};
+        const A: &str = "10.44.0.21";
         const AWAY: Result<(), RevokeFailureCode> = Err(RevokeFailureCode::Unreachable);
         let state: AppState = (*crate::testing::state(&app).await).clone();
         node("a", "10.44.0.21").await;
@@ -874,15 +921,15 @@ mod tests {
             }
         }
 
-        ticket("b", 900).await;
+        ticket("b", A, 900).await;
         for change in [GRANT, Identity, removal] {
             assert_eq!(revoke(&state, "b", change).await, AWAY, "{change:?}");
         }
         assert_eq!(revoke(&state, "b", Grant { serving: "a" }).await, Ok(()));
         // The bus's clock may run behind, but not for long.
-        ticket("b", -CLOCK_SKEW / 2).await;
+        ticket("b", A, -CLOCK_SKEW / 2).await;
         assert_eq!(revoke(&state, "b", GRANT).await, AWAY);
-        ticket("b", -CLOCK_SKEW - 1).await;
+        ticket("b", A, -CLOCK_SKEW - 1).await;
         assert_eq!(revoke(&state, "b", GRANT).await, Ok(()));
 
         // An agent stays on the bus with its certificate until the Hub ends that, and has nothing to do with a grant.
@@ -893,8 +940,60 @@ mod tests {
         assert!(noted.unwrap());
         assert_eq!(revoke(&state, "b", GRANT).await, Ok(()));
         assert_eq!(revoke(&state, "b", Identity).await, AWAY);
+        assert_eq!(revoke(&state, "b", removal).await, AWAY);
+
+        // The holder itself: nobody but its own bus could confirm its removal, and that one goes with it.
+        db::set_nats_key("a", "another key").await.unwrap();
+        let noted = db::bus_access::certified("a", "another key", Some(A), Utc::now()).await;
+        assert!(noted.unwrap());
+        assert_eq!(revoke(&state, "a", Identity).await, Ok(()));
+        ticket("a", A, 900).await;
+        assert_eq!(revoke(&state, "a", removal).await, Ok(()));
+        assert_eq!(revoke(&state, "a", GRANT).await, AWAY, "its app may be on");
+        ticket("a", "10.44.0.22", 900).await;
+        assert_eq!(revoke(&state, "a", removal).await, AWAY, "on another bus");
+
         db::delete_role("a", BUS_ROLE).await.unwrap();
         assert_eq!(revoke(&state, "b", Identity).await, Ok(()), "no bus runs");
+    }
+
+    /// The bus of now cannot speak for a former one that nobody saw stop. One that stopped has nobody on it, until it runs
+    /// again with a list that names them.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_former_bus_holds_up_a_revocation_until_it_is_known_to_have_stopped(
+        app: Application,
+    ) {
+        const AWAY: Result<(), RevokeFailureCode> = Err(RevokeFailureCode::Unreachable);
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        node("b", "10.44.0.22").await;
+        let mut second = LiveBus::down(&state, "10.44.0.22").await;
+        second.start().await;
+        hold("b").await;
+        laravel::task::spawn(follow(state.clone()));
+        until(&state, Some("10.44.0.22")).await;
+
+        ticket("b", "10.44.0.22", 900).await;
+        assert_eq!(
+            revoke(&state, "b", GRANT).await,
+            Ok(()),
+            "it confirmed that"
+        );
+        ticket("b", "10.44.0.21", 900).await;
+        assert_eq!(revoke(&state, "b", GRANT).await, AWAY);
+        stopped("a").await.unwrap();
+        assert_eq!(revoke(&state, "b", GRANT).await, Ok(()));
+        db::bus_access::listed(&bus_at("10.44.0.21")).await.unwrap();
+        assert_eq!(revoke(&state, "b", GRANT).await, AWAY);
+        // The Hub is on that one now, and it confirms a list without the ticket.
+        let mut first = LiveBus::down(&state, "10.44.0.21").await;
+        first.start().await;
+        db::delete_role("b", BUS_ROLE).await.unwrap();
+        hold("a").await;
+        until(&state, Some("10.44.0.21")).await;
+        assert_eq!(revoke(&state, "b", GRANT).await, Ok(()));
+        let left = db::bus_access::ticketed_at("b", Utc::now()).await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     /// The network between the Hub and the bus goes for a while. The bus runs on with whom it knew.
@@ -902,34 +1001,35 @@ mod tests {
     async fn the_hub_catches_up_with_a_bus_that_ran_on_without_it(app: Application) {
         let state: AppState = (*crate::testing::state(&app).await).clone();
         node("a", "10.44.0.21").await;
+        node("b", "10.44.0.22").await;
         let key = NodeKey::generate().unwrap();
-        db::set_nats_key("a", &key.public()).await.unwrap();
+        db::set_nats_key("b", &key.public()).await.unwrap();
         let mut bus = LiveBus::down(&state, "10.44.0.21").await;
         hold("a").await;
         bus.start().await;
         laravel::task::spawn(follow(state.clone()));
         until(&state, Some("10.44.0.21")).await;
-        let a = agent(&bus, &state, "a", &key).await;
-        on(&a).await;
+        let b = agent(&bus, &state, "b", &key).await;
+        on(&b).await;
 
         let identity = access::Revocation::Identity;
         let away = Err(RevokeFailureCode::Unreachable);
-        assert_eq!(revoke(&state, "a", identity).await, Ok(()));
+        assert_eq!(revoke(&state, "b", identity).await, Ok(()));
         // The Hub has not noticed yet at the first, and has at the second.
         bus.reachable(false);
-        assert_eq!(revoke(&state, "a", identity).await, away);
+        assert_eq!(revoke(&state, "b", identity).await, away);
         until(&state, None).await;
-        assert_eq!(revoke(&state, "a", identity).await, away);
+        assert_eq!(revoke(&state, "b", identity).await, away);
         let other = NodeKey::generate().unwrap();
-        db::set_nats_key("a", &other.public()).await.unwrap();
+        db::set_nats_key("b", &other.public()).await.unwrap();
         assert!(
-            a.status().borrow().connected.is_some(),
+            b.status().borrow().connected.is_some(),
             "the bus knows nothing"
         );
         bus.reachable(true);
         until(&state, Some("10.44.0.21")).await;
-        off(&a).await;
-        assert_eq!(revoke(&state, "a", identity).await, Ok(()));
+        off(&b).await;
+        assert_eq!(revoke(&state, "b", identity).await, Ok(()));
     }
 
     /// The fleet's root is replaced and the bus's node converged, at the same address and with the Hub running.
@@ -954,7 +1054,7 @@ mod tests {
         );
         // The bus still takes what the Hub revokes.
         tokio::time::sleep(LOOK * 4).await;
-        assert_eq!(sync(&state).await, Ok(Told::Confirmed));
+        assert!(matches!(sync(&state).await, Ok(Told::Confirmed(_))));
 
         bus.converge().await;
         until(&state, Some("10.44.0.21")).await;

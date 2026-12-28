@@ -442,6 +442,9 @@ pub async fn app_role_removed(
     role: &str,
     out: &Value,
 ) -> Result<(), JobError> {
+    if role == orbit_proto::BUS_ROLE {
+        crate::bus_link::stopped(node).await.map_err(db_err)?;
+    }
     if [development_mail::ROLE, "app-dev"].contains(&role)
         && let Some(withdraw_mailpit) = state.hooks.withdraw_mailpit
     {

@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use data_encoding::HEXLOWER;
+use orbit_bus_proto::Endpoint;
 use orbit_bus_proto::directory::Generation;
+use orbit_bus_proto::ticket::CLOCK_SKEW;
 use sha2::{Digest as _, Sha256};
 
 use super::{Result, sql};
@@ -26,11 +29,33 @@ pub fn node_generation(nats_key: &str) -> Generation {
     generation(b"orbit-bus-node:v1\0", &[Some(nats_key)])
 }
 
-/// Which tickets of the app of a node's person count: those the machine got that has this WireGuard key, address and place in
-/// the records.
+/// Which machine has a node's identity: the one with this WireGuard key, address and place in the records.
 #[must_use]
-pub fn user_generation(key: Option<&str>, address: Option<&str>, created: &str) -> Generation {
+pub fn machine_generation(key: Option<&str>, address: Option<&str>, created: &str) -> Generation {
     generation(b"orbit-bus-user:v1\0", &[key, address, Some(created)])
+}
+
+/// A person whose app may hear the Hub's notices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    /// The machine that has the node's identity.
+    pub machine: Generation,
+    /// When the node got its grant to the Hub. The Hub's own host has none.
+    granted: Option<String>,
+}
+
+impl User {
+    /// Which of the user's tickets count on `bus`: those for this machine, this grant and that bus. So one from before the
+    /// grant was given again stays worthless, and a bus the fleet left takes none that is for the next.
+    #[must_use]
+    pub fn tickets(&self, bus: &Endpoint) -> Generation {
+        let machine = HEXLOWER.encode(&self.machine);
+        let bus = bus.to_string();
+        generation(
+            b"orbit-bus-ticket:v1\0",
+            &[Some(&machine), self.granted.as_deref(), Some(&bus)],
+        )
+    }
 }
 
 /// The first half of a digest over `parts`, of which none can pass for a part of its neighbour.
@@ -56,14 +81,14 @@ pub async fn nodes() -> Result<BTreeMap<String, Generation>> {
         .collect()
 }
 
-/// The nodes whose person's app may hear the Hub's notices, the serving host and those with a grant to it, and which of
-/// their tickets count. One is bound to the machine: its WireGuard key, its address, and its place in the records.
-pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, Generation>> {
+/// The nodes whose person's app may hear the Hub's notices: the serving host and those with a grant to it.
+pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, User>> {
     // A node that is being removed keeps its agent until the end, and its person's app nothing.
     let rows = sql(
-        "SELECT name, wireguard_public_key, coalesce(wireguard_ip, host), created_at FROM nodes
-         WHERE (name = ?1 OR name IN (SELECT consumer FROM node_access WHERE serving = ?1))
-           AND name NOT IN (SELECT node FROM node_removals)",
+        "SELECT n.name, n.wireguard_public_key, coalesce(n.wireguard_ip, n.host), n.created_at, a.created_at
+         FROM nodes n LEFT JOIN node_access a ON a.consumer = n.name AND a.serving = ?1
+         WHERE (n.name = ?1 OR a.consumer IS NOT NULL)
+           AND n.name NOT IN (SELECT node FROM node_removals)",
     )?
     .bind(serving)
     .select()
@@ -72,8 +97,11 @@ pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, Generation>
         .map(|row| {
             let [key, address] = [1, 2].map(|column| row.try_get::<Option<String>>(column));
             let created: String = row.try_get(3)?;
-            let generation = user_generation(key?.as_deref(), address?.as_deref(), &created);
-            Ok((row.try_get(0)?, generation))
+            let user = User {
+                machine: machine_generation(key?.as_deref(), address?.as_deref(), &created),
+                granted: row.try_get(4)?,
+            };
+            Ok((row.try_get(0)?, user))
         })
         .collect()
 }
@@ -98,43 +126,81 @@ pub async fn certified(
     Ok(noted > 0)
 }
 
-/// Notes that the app of `node` gets a ticket that counts until `until`, in Unix seconds.
-pub async fn ticketed(node: &str, until: i64) -> Result<bool> {
-    let noted = sql(
-        "UPDATE nodes SET bus_ticket_until = max(coalesce(bus_ticket_until, 0), ?2) WHERE name = ?1",
+/// Notes that the app of `node` gets a ticket of `generation` for `bus` that counts until `until`, in Unix seconds.
+pub async fn ticketed(
+    node: &str,
+    bus: &Endpoint,
+    generation: &Generation,
+    until: i64,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("DELETE FROM bus_tickets WHERE until <= ?1")?
+        .bind(now.timestamp() - CLOCK_SKEW)
+        .delete()
+        .await?;
+    sql(
+        "INSERT INTO bus_tickets (node, bus, generation, until) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (node, bus, generation) DO UPDATE SET until = max(until, excluded.until), void = 0",
     )?
     .bind(node)
+    .bind(bus.to_string())
+    .bind(HEXLOWER.encode(generation))
     .bind(until)
-    .update()
+    .statement()
     .await?;
-    Ok(noted > 0)
+    Ok(())
 }
 
-/// What a node got to connect to the bus with.
-#[derive(Debug, Default)]
-pub struct Given {
-    /// Its agent got a certificate. The bus keeps a connection made with one until the Hub revokes it, however old.
-    pub certified: bool,
-    /// When the newest ticket of its person's app ends, in Unix seconds. The bus ends the app's connection then.
-    pub ticket_until: Option<i64>,
-}
-
-/// What `node` got so far: nothing, when it is unknown.
-pub async fn given(node: &str) -> Result<Given> {
-    let row =
-        sql("SELECT bus_certified_at IS NOT NULL, bus_ticket_until FROM nodes WHERE name = ?1")?
+/// The buses that may let the app of `node` in with a ticket it got. A bus ends the app's connection with the ticket, and its
+/// clock may run behind.
+pub async fn ticketed_at(node: &str, now: DateTime<Utc>) -> Result<Vec<String>> {
+    let rows =
+        sql("SELECT DISTINCT bus FROM bus_tickets WHERE node = ?1 AND until > ?2 AND void = 0")?
             .bind(node)
-            .select_one()
+            .bind(now.timestamp() - CLOCK_SKEW)
+            .select()
             .await?;
-    row.map_or_else(
-        || Ok(Given::default()),
-        |row| {
-            Ok(Given {
-                certified: row.try_get(0)?,
-                ticket_until: row.try_get(1)?,
-            })
-        },
-    )
+    rows.iter().map(|row| row.try_get(0)).collect()
+}
+
+/// Notes that `bus` confirmed a list on which only the tickets count that `admits` names, by node and generation.
+pub async fn confirmed(bus: &Endpoint, admits: impl Fn(&str, &str) -> bool) -> Result<()> {
+    let bus = bus.to_string();
+    let rows = sql("SELECT node, generation FROM bus_tickets WHERE bus = ?1")?
+        .bind(&bus)
+        .select()
+        .await?;
+    for row in rows {
+        let (node, generation): (String, String) = (row.try_get(0)?, row.try_get(1)?);
+        if !admits(&node, &generation) {
+            sql("DELETE FROM bus_tickets WHERE node = ?1 AND bus = ?2 AND generation = ?3")?
+                .bind(&node)
+                .bind(&bus)
+                .bind(&generation)
+                .delete()
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Notes that `bus` stopped, and nobody is on it. Its tickets count again only once the Hub gives a bus there its list.
+pub async fn stopped(bus: &Endpoint) -> Result<()> {
+    void(bus, true).await
+}
+
+/// Notes that the Hub is about to give `bus` its list.
+pub async fn listed(bus: &Endpoint) -> Result<()> {
+    void(bus, false).await
+}
+
+async fn void(bus: &Endpoint, void: bool) -> Result<()> {
+    sql("UPDATE bus_tickets SET void = ?2 WHERE bus = ?1 AND void <> ?2")?
+        .bind(bus.to_string())
+        .bind(void)
+        .statement()
+        .await?;
+    Ok(())
 }
 
 /// When `node` last got a certificate.
@@ -167,7 +233,7 @@ mod tests {
         };
         let upgraded = schema().await;
         run("ALTER TABLE nodes DROP COLUMN bus_certified_at").await;
-        run("ALTER TABLE nodes DROP COLUMN bus_ticket_until").await;
+        run("DROP TABLE bus_tickets").await;
         run("DELETE FROM migrations WHERE migration = '2026_12_28_970000_node_bus_certificates'")
             .await;
         db::insert_node("mini", "10.0.0.5", &[], Utc::now())
@@ -179,7 +245,6 @@ mod tests {
         let node = db::get_node("mini").await.unwrap().unwrap();
         assert_eq!(node.nats_key.as_deref(), Some("its key"));
         assert_eq!(certified_at("mini").await.unwrap(), None);
-        assert_eq!(given("mini").await.unwrap().ticket_until, None);
 
         // It comes after every migration a running Hub may have.
         let later = db::sql("SELECT count(*) FROM migrations WHERE migration > ?1")
@@ -236,16 +301,20 @@ mod tests {
         assert!(users(None).await.unwrap().is_empty());
 
         // Each part of its identity ends the tickets it had.
-        let mut seen = vec![held["laptop"]];
+        let mut seen = vec![held["laptop"].clone()];
         for change in [
             "UPDATE nodes SET wireguard_public_key = 'another' WHERE name = 'laptop'",
             "UPDATE nodes SET wireguard_ip = '10.44.0.9' WHERE name = 'laptop'",
             "UPDATE nodes SET created_at = '2030-01-01T00:00:00Z' WHERE name = 'laptop'",
+            "UPDATE node_access SET created_at = '2030-01-01T00:00:00Z' WHERE consumer = 'laptop'",
         ] {
             db::sql(change).unwrap().statement().await.unwrap();
-            let now = users(Some("serving")).await.unwrap()["laptop"];
+            let now = users(Some("serving")).await.unwrap()["laptop"].clone();
             assert!(!seen.contains(&now), "{change}");
             seen.push(now);
         }
+        let [here, there] = ["quic://10.44.0.1:4470", "quic://10.44.0.2:4470"]
+            .map(|bus| seen[0].tickets(&bus.parse().unwrap()));
+        assert_ne!(here, there, "a ticket is for one bus");
     }
 }

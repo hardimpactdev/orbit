@@ -317,7 +317,7 @@ pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
     }
     let address = ip.to_string();
     Ok(adb::node_at(&address).await?.map(|peer| Caller {
-        generation: db::bus_access::user_generation(
+        generation: db::bus_access::machine_generation(
             peer.wireguard_public_key.as_deref(),
             Some(&address),
             &peer.created_at,

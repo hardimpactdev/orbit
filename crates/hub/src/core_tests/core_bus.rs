@@ -21,6 +21,14 @@ fn with_access_hook() -> Application {
     crate::app::testing_with(|state| *state = crate::app::with_realtime_access_hook(state.clone()))
 }
 
+/// As if every other service, NATS among them, had ended the access.
+fn with_bus_hook() -> Application {
+    crate::app::testing_with(|state| {
+        state.access_hooks =
+            std::sync::Arc::new(vec![std::sync::Arc::new(bus_link::AccessRemoval)]);
+    })
+}
+
 async fn show(app: &Application) -> Value {
     let response = app.get("/api/v1/realtime").with_ip(SERVING_IP).await;
     assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
@@ -252,6 +260,7 @@ async fn a_grant_removed_away_from_a_running_bus_is_not_done_until_the_bus_knows
         .await
         .unwrap();
 
+    let old = ticket.clone();
     // The Hub has not noticed yet when the first removal begins, and has at the second.
     bus.reachable(false);
     assert_eq!(remove(&app, "laptop").await, ["nats", "bus"]);
@@ -279,8 +288,97 @@ async fn a_grant_removed_away_from_a_running_bus_is_not_done_until_the_bus_knows
         assert!(back.is_err());
     }
     assert_eq!(remove(&app, "laptop").await, ["nats"]);
+    // A new grant brings no old ticket back.
+    let path = format!("/api/v1/nodes/{SERVING_NODE}/access/laptop");
+    let added = app.put(&path).with_ip(SERVING_IP).await;
+    assert_eq!(added.status(), StatusCode::OK, "{}", added.text());
+    let former = bus.dial(Credentials::Ticket(old));
+    let let_in = tokio::time::timeout(Duration::from_millis(500), former.connected()).await;
+    assert!(let_in.is_err());
+    assert_eq!(remove(&app, "laptop").await, ["nats"]);
     // The bus confirmed that, and keeps it while the Hub is away again.
     bus.reachable(false);
     until(&s, false).await;
     assert_eq!(remove(&app, "laptop").await, ["nats"]);
+}
+
+/// The only holder is lost with its machine, or only out of the Hub's reach. Its forced offline removal ends its role, and
+/// another node takes over with the whole list. An app that the former bus may still serve is no secret.
+#[laravel::test(app = with_bus_hook)]
+async fn a_lost_holder_is_removed_and_replaced(app: Application) {
+    use orbit_proto::node_key::{Certify, NodeKey};
+    let s: AppState = (*state(&app).await).clone();
+    db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::access::add_grant("laptop", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let mut lost = LiveBus::down(&s, BUS).await;
+    holder().await;
+    lost.start().await;
+    laravel::task::spawn(bus_link::follow(s.clone()));
+    until(&s, true).await;
+    // Its agent has a certificate for its own bus, and its person's app a ticket.
+    let key = NodeKey::generate().unwrap();
+    db::set_nats_key("holder", &key.public()).await.unwrap();
+    let own = rcgen::KeyPair::generate().unwrap().public_key_pem();
+    let request = Certify::sign(&key, "holder", &own, Utc::now().timestamp());
+    let certified = app
+        .post("/api/v1/nodes/bus-certificate")
+        .with_ip([10, 44, 0, 21])
+        .json(serde_json::to_value(&request).unwrap())
+        .await;
+    assert_eq!(certified.status(), StatusCode::OK, "{}", certified.text());
+    db::access::add_grant("holder", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    bus_link::sync(&s).await.unwrap();
+    assert!(grant(&app, &s, [10, 44, 0, 21], "holder").await.is_some());
+    let ticket = grant(&app, &s, LAPTOP, "laptop").await.unwrap();
+    let client = lost.dial(Credentials::Ticket(ticket));
+    tokio::time::timeout(LIMIT, client.connected())
+        .await
+        .unwrap();
+
+    lost.reachable(false);
+    until(&s, false).await;
+    let removal = app
+        .delete("/api/v1/nodes/holder")
+        .with_ip(SERVING_IP)
+        .json(json!({"offline": true, "force": true}))
+        .await;
+    assert_eq!(removal.status(), StatusCode::ACCEPTED, "{}", removal.text());
+    let body: Value = removal.json();
+    let operation = body["data"]["id"].as_str().unwrap();
+    let done = crate::api::tests::finished(&state(&app).await, operation).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(db::get_node("holder").await.unwrap().is_none());
+
+    let mut next = LiveBus::down(&s, "10.44.0.22").await;
+    next.start().await;
+    let now = Utc::now();
+    db::insert_node("next", "next", &[], now).await.unwrap();
+    db::access::set_address("next", Some("10.44.0.22"))
+        .await
+        .unwrap();
+    db::set_role("next", "bus", "active", now).await.unwrap();
+    until(&s, true).await;
+    let endpoints = show(&app).await["bus"]["endpoints"].clone();
+    assert_eq!(endpoints, json!(["quic://10.44.0.22:4470"]));
+    let ticket = grant(&app, &s, LAPTOP, "laptop").await.unwrap();
+    let there = next.dial(Credentials::Ticket(ticket.clone()));
+    tokio::time::timeout(LIMIT, there.connected())
+        .await
+        .unwrap();
+
+    // The former bus takes no ticket that is for the next, so nobody stays on it for long. It still has the app from before.
+    let late = lost.dial(Credentials::Ticket(ticket));
+    let let_in = tokio::time::timeout(Duration::from_millis(500), late.connected()).await;
+    assert!(let_in.is_err());
+    assert!(client.status().borrow().connected.is_some());
+    assert_eq!(remove(&app, "laptop").await, ["bus"]);
+    let mut status = there.status();
+    let cut = status.wait_for(|now| now.connected.is_none());
+    tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
 }

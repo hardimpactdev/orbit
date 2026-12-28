@@ -56,7 +56,8 @@ sequenceDiagram
     %%> - the VPN hub confirmed the newest peers, or the Hub manages no VPN
     %%> - the bus confirmed the list that lets this machine in
     %%> What it does:
-    %%> - notes until when the ticket counts (`nodes.bus_ticket_until`), for a revocation the bus cannot confirm
+    %%> - notes on which bus the ticket counts and until when (`bus_tickets`), for a revocation that bus cannot confirm
+    %%> - the ticket is for this bus, this machine and this grant only: a new grant brings no old ticket back, and a bus the fleet left takes none that is for the next
     %%> When one does not hold, or signing fails:
     %%> - the grant has no `ticket`. It is `200` with a NATS token all the same
   end

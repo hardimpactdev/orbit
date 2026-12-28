@@ -8,12 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex as Lock, PoisonError};
 
+use data_encoding::HEXLOWER;
 use orbit_bus_client::{Client, Error, client::Synced};
 use orbit_bus_proto::directory::{Acl, Changes, Directory, Generation, Update};
-use orbit_bus_proto::{Id, Principal, fleet};
+use orbit_bus_proto::{Endpoint, Id, Principal, fleet};
 use tokio::sync::{Mutex, Notify};
 
-use crate::db;
+use crate::db::{self, bus_access::User};
 
 /// What the bus holds from this run of the Hub.
 #[derive(Debug, Default)]
@@ -32,7 +33,9 @@ pub struct Access {
 struct Held {
     /// The newest version that was sent. The bus may hold it although its answer was lost, so none is used twice.
     version: u64,
-    /// What the bus confirmed last; none while that is not certain.
+    /// Where the bus is that was told last.
+    at: Option<Endpoint>,
+    /// What that bus confirmed last; none while that is not certain.
     directory: Option<Directory>,
     /// The connection the bus took a whole directory over.
     connection: Option<Id>,
@@ -68,8 +71,11 @@ fn records(error: impl std::fmt::Display) -> SyncError {
     SyncError::Records(error.to_string())
 }
 
-/// Everybody who may use the bus now: each node that holds a key, and each node whose person's app may read the Hub.
-async fn principals(serving: Option<&str>) -> Result<BTreeMap<Principal, Acl>, SyncError> {
+/// Everybody who may use the bus `at` now: each node that holds a key, and each node whose person's app may read the Hub.
+async fn principals(
+    serving: Option<&str>,
+    at: &Endpoint,
+) -> Result<BTreeMap<Principal, Acl>, SyncError> {
     let mut all = BTreeMap::new();
     for (node, generation) in db::bus_access::nodes().await.map_err(records)? {
         match fleet::node_acl(&node) {
@@ -77,18 +83,23 @@ async fn principals(serving: Option<&str>) -> Result<BTreeMap<Principal, Acl>, S
             None => tracing::error!(%node, "the node's name is no subject; it gets no bus access"),
         }
     }
-    for (user, generation) in db::bus_access::users(serving).await.map_err(records)? {
+    for (name, user) in db::bus_access::users(serving).await.map_err(records)? {
+        let generation = user.tickets(at);
         let acl = fleet::user_acl();
-        all.insert(Principal::ConnUser(user), Acl { generation, ..acl });
+        all.insert(Principal::ConnUser(name), Acl { generation, ..acl });
     }
     Ok(all)
 }
 
-async fn directory(serving: Option<&str>, version: u64) -> Result<Directory, SyncError> {
+async fn directory(
+    serving: Option<&str>,
+    at: &Endpoint,
+    version: u64,
+) -> Result<Directory, SyncError> {
     let key = db::hub_key::signing_key().await.map_err(records)?;
     Ok(Directory {
         version,
-        principals: principals(serving).await?,
+        principals: principals(serving, at).await?,
         hub_keys: BTreeSet::from([key.verifying_key().to_bytes()]),
     })
 }
@@ -115,6 +126,22 @@ fn changes(held: &Directory, wanted: &Directory) -> Option<Changes> {
     (!nothing).then_some(changes)
 }
 
+fn tickets<'a>(directory: &'a Directory, user: &str) -> Option<&'a Generation> {
+    let user = Principal::ConnUser(user.to_owned());
+    directory.principals.get(&user).map(|acl| &acl.generation)
+}
+
+/// Forgets the tickets that ended with the `directory` which the bus `at` confirmed.
+async fn settle(at: &Endpoint, directory: &Directory) {
+    let settled = db::bus_access::confirmed(at, |node, generation| {
+        tickets(directory, node).is_some_and(|own| HEXLOWER.encode(own) == generation)
+    });
+    if let Err(error) = settled.await {
+        // They end by themselves. A revocation may wait for that while the Hub is away from the bus.
+        tracing::warn!(%error, "cannot forget the tickets the message bus takes no more");
+    }
+}
+
 impl Access {
     /// The access list of a Hub on the host `serving`. The bus holds none of it yet.
     #[must_use]
@@ -127,15 +154,20 @@ impl Access {
         }
     }
 
-    /// Gives a bus the Hub just connected to the whole directory. Nobody else gets in before.
+    /// Gives the bus `at`, which the Hub just connected to, the whole directory. Nobody else gets in before.
     ///
     /// # Errors
     /// The records cannot be read, or the bus did not take it.
-    pub async fn connected(&self, bus: &Client, connection: Id) -> Result<(), SyncError> {
+    pub async fn connected(
+        &self,
+        bus: &Client,
+        at: &Endpoint,
+        connection: Id,
+    ) -> Result<(), SyncError> {
         self.serves_over(None);
         let mut held = self.held.lock().await;
         held.connection = None;
-        self.whole(bus, &mut held).await?;
+        self.whole(bus, at, &mut held).await?;
         held.connection = Some(connection);
         self.serves_over(held.connection);
         Ok(())
@@ -148,37 +180,23 @@ impl Access {
             .unwrap_or_else(PoisonError::into_inner) = connection;
     }
 
-    /// Which tickets of the app of `user` count: none, when it may not hear the Hub's notices.
+    /// Whose tickets count for the app of `node`: none, when it may not hear the Hub's notices.
     ///
     /// # Errors
     /// The records cannot be read.
-    pub async fn user(&self, user: &str) -> db::Result<Option<Generation>> {
+    pub async fn user(&self, node: &str) -> db::Result<Option<User>> {
         let mut users = db::bus_access::users(self.serving.as_deref()).await?;
-        Ok(users.remove(user))
+        Ok(users.remove(node))
     }
 
-    /// Whether the bus confirmed that tickets of `user` with `generation` count.
-    pub async fn admits(&self, user: &str, generation: &Generation) -> bool {
+    /// Whether the bus `at` confirmed that tickets of `user` with `generation` count.
+    pub async fn admits(&self, at: &Endpoint, user: &str, generation: &Generation) -> bool {
         let held = self.held.lock().await;
-        let own = held
+        let directory = held
             .directory
             .as_ref()
-            .and_then(|held| held.principals.get(&Principal::ConnUser(user.to_owned())));
-        own.is_some_and(|own| own.generation == *generation)
-    }
-
-    /// Whether the bus confirmed exactly what the records say now. It keeps that while the Hub is away from it, so nobody the
-    /// records revoked gets in there.
-    ///
-    /// # Errors
-    /// The records cannot be read.
-    pub async fn confirmed(&self) -> Result<bool, SyncError> {
-        let held = self.held.lock().await;
-        let Some(current) = &held.directory else {
-            return Ok(false);
-        };
-        let wanted = directory(self.serving.as_deref(), current.version).await?;
-        Ok(changes(current, &wanted).is_none())
+            .filter(|_| held.at.as_ref() == Some(at));
+        directory.and_then(|held| tickets(held, user)) == Some(generation)
     }
 
     /// Whether the bus holds what the records say over `connection`, but for a change that is on its way.
@@ -206,13 +224,16 @@ impl Access {
         self.unconfirmed();
     }
 
-    async fn whole(&self, bus: &Client, held: &mut Held) -> Result<(), SyncError> {
+    async fn whole(&self, bus: &Client, at: &Endpoint, held: &mut Held) -> Result<(), SyncError> {
         held.directory = None;
-        let wanted = directory(self.serving.as_deref(), held.version + 1).await?;
+        held.at = Some(at.clone());
+        db::bus_access::listed(at).await.map_err(records)?;
+        let wanted = directory(self.serving.as_deref(), at, held.version + 1).await?;
         held.version = wanted.version;
         let update = Update::Snapshot(wanted.clone());
         match bus.sync_directory(wanted.stamp(), &update).await? {
             Synced::Holds(_) => {
+                settle(at, &wanted).await;
                 held.directory = Some(wanted);
                 Ok(())
             }
@@ -227,19 +248,25 @@ impl Access {
     ///
     /// # Errors
     /// As [`Self::connected`]. What the bus holds is not known then, so the next one sends all of it, as a newer version.
-    pub async fn sync(&self, bus: &Client) -> Result<(), SyncError> {
+    pub async fn sync(&self, bus: &Client, at: &Endpoint) -> Result<(), SyncError> {
         // One at a time, and the records are read within: a later change is never overtaken by an earlier one.
         let mut held = self.held.lock().await;
-        self.bring_up(bus, &mut held).await?;
+        self.bring_up(bus, at, &mut held).await?;
         self.serves_over(held.connection);
         Ok(())
     }
 
-    async fn bring_up(&self, bus: &Client, held: &mut Held) -> Result<(), SyncError> {
-        let Some(current) = held.directory.clone() else {
-            return self.whole(bus, held).await;
+    async fn bring_up(
+        &self,
+        bus: &Client,
+        at: &Endpoint,
+        held: &mut Held,
+    ) -> Result<(), SyncError> {
+        let current = held.directory.clone();
+        let Some(current) = current.filter(|_| held.at.as_ref() == Some(at)) else {
+            return self.whole(bus, at, held).await;
         };
-        let wanted = directory(self.serving.as_deref(), current.version).await?;
+        let wanted = directory(self.serving.as_deref(), at, current.version).await?;
         let Some(changes) = changes(&current, &wanted) else {
             return Ok(());
         };
@@ -252,10 +279,11 @@ impl Access {
             .await?
         {
             Synced::Holds(_) => {
+                settle(at, &next).await;
                 held.directory = Some(next);
                 Ok(())
             }
-            Synced::Resync(_) => self.whole(bus, held).await,
+            Synced::Resync(_) => self.whole(bus, at, held).await,
         }
     }
 }
