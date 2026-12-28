@@ -266,3 +266,209 @@ async fn published_reads_the_live_bindings_of_running_containers() {
     );
     daemon.await.expect("daemon");
 }
+
+#[test]
+fn a_command_becomes_cmd_word_for_word_and_leaves_the_entrypoint_to_the_image() {
+    let command = ["serve", "--name=a b", "", "$HOME; `id`"];
+    let wire = |command: Option<Vec<String>>| {
+        serde_json::to_value(
+            create_body(Spec {
+                command,
+                ..Default::default()
+            })
+            .expect("container spec"),
+        )
+        .expect("Docker request JSON")
+    };
+    let body = wire(Some(command.map(String::from).to_vec()));
+    assert_eq!(body["Cmd"], serde_json::json!(command));
+    assert!(body.get("Entrypoint").is_none(), "{body}");
+    assert!(wire(None).get("Cmd").is_none());
+}
+
+/// One container of [`Daemon`]: its ID, name, state and the body it was created with.
+#[derive(Clone, Debug, PartialEq)]
+struct Held {
+    id: String,
+    name: String,
+    status: &'static str,
+    body: serde_json::Value,
+}
+
+/// A Docker daemon that holds its containers in memory. A container whose `Cmd` starts with `broken` does not start.
+#[derive(Default)]
+struct Daemon(Vec<Held>);
+
+impl Daemon {
+    fn answer(
+        &mut self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+    ) -> (u16, Option<serde_json::Value>) {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        // Without the API version the client puts in front.
+        let path = &path[path.find("/containers/").expect("a container request")..];
+        let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let name = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("name="))
+            .unwrap_or_default();
+        if (method, parts[1]) == ("POST", "create") {
+            let id = format!("{:064x}", self.0.len() + 10);
+            self.0.push(Held {
+                id: id.clone(),
+                name: name.into(),
+                status: "created",
+                body: serde_json::from_slice(body).expect("create body"),
+            });
+            return (201, Some(serde_json::json!({"Id": id, "Warnings": []})));
+        }
+        let Some(at) = self
+            .0
+            .iter()
+            .position(|held| held.id == parts[1] || held.name == parts[1])
+        else {
+            return (
+                404,
+                Some(serde_json::json!({"message": "no such container"})),
+            );
+        };
+        let held = &mut self.0[at];
+        match (method, parts.get(2).copied()) {
+            ("GET", Some("json")) => {
+                let found = serde_json::json!({
+                    "Id": held.id,
+                    "State": {"Status": held.status},
+                    "Config": {"Image": held.body["Image"], "Labels": held.body["Labels"], "Cmd": held.body["Cmd"]},
+                });
+                return (200, Some(found));
+            }
+            ("POST", Some("start")) if held.body["Cmd"][0] == "broken" => {
+                return (400, Some(serde_json::json!({"message": "exec failed"})));
+            }
+            ("POST", Some("start")) => held.status = "running",
+            ("POST", Some("stop")) => held.status = "exited",
+            ("POST", Some("rename")) => held.name = name.into(),
+            ("DELETE", None) => {
+                self.0.remove(at);
+            }
+            other => panic!("unexpected request {other:?} {target}"),
+        }
+        (204, None)
+    }
+}
+
+/// Serves `daemon` on a socket in `dir`, one connection after another.
+fn serve(dir: &std::path::Path, daemon: std::sync::Arc<std::sync::Mutex<Daemon>>) -> Client {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let socket = dir.join("docker.sock");
+    let server = tokio::net::UnixListener::bind(&socket).expect("listen");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = server.accept().await {
+            let daemon = std::sync::Arc::clone(&daemon);
+            tokio::spawn(async move {
+                let mut stream = tokio::io::BufReader::new(stream);
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.expect("request") == 0 {
+                        return;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().expect("length");
+                    }
+                    if head.is_empty() {
+                        head = line;
+                    } else if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.expect("body");
+                let mut words = head.split(' ');
+                let (method, target) =
+                    (words.next().expect("method"), words.next().expect("target"));
+                let (status, answer) = daemon.lock().expect("daemon").answer(method, target, &body);
+                let answer = answer.map_or_else(String::new, |json| json.to_string());
+                let length = if status == 204 {
+                    String::new()
+                } else {
+                    format!(
+                        "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                        answer.len()
+                    )
+                };
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 {status} X\r\n{length}Connection: close\r\n\r\n{answer}")
+                            .as_bytes(),
+                    )
+                    .await
+                    .expect("respond");
+            });
+        }
+    });
+    Client::new(
+        socket.to_str().expect("socket path"),
+        Duration::from_secs(5),
+    )
+    .expect("client")
+}
+
+#[tokio::test]
+async fn a_command_survives_a_restart_and_a_replacement_that_does_not_start() {
+    let dir = tempfile::tempdir().expect("socket directory");
+    let daemon = std::sync::Arc::new(std::sync::Mutex::new(Daemon::default()));
+    let client = serve(dir.path(), std::sync::Arc::clone(&daemon));
+    let held = || daemon.lock().expect("daemon").0.clone();
+    let owner = BTreeMap::from([("owner".to_owned(), "7".to_owned())]);
+    let converge = async |command: &[&str], hash: &str| {
+        let mut labels = owner.clone();
+        labels.insert("spec".into(), hash.into());
+        let spec = Spec {
+            image: "example".into(),
+            labels,
+            command: Some(command.iter().map(|arg| (*arg).to_owned()).collect()),
+            ..Default::default()
+        };
+        reconcile::converge(&client, "web", spec, reconcile::State::Running, &owner).await
+    };
+
+    let (changes, parked) = converge(&["serve", "--port", "80"], "one")
+        .await
+        .expect("create");
+    assert_eq!((changes, parked.is_none()), (1, true));
+    let first = held();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0].body["Cmd"],
+        serde_json::json!(["serve", "--port", "80"])
+    );
+
+    // The same spec changes nothing, and a stop and start keep the container.
+    let (changes, _) = converge(&["serve", "--port", "80"], "one")
+        .await
+        .expect("repeat");
+    assert_eq!(changes, 0);
+    client.stop("web").await.expect("stop");
+    client.start("web").await.expect("start");
+    assert_eq!(held(), first);
+
+    // A replacement that does not start goes, and the parked container is back with its command.
+    let error = converge(&["broken"], "two")
+        .await
+        .expect_err("the replacement fails");
+    assert_eq!(error.previous, Previous::Restored);
+    assert_eq!(held(), first);
+
+    // One that starts keeps the previous container until the caller decides.
+    let (_, parked) = converge(&["other"], "three").await.expect("replace");
+    assert_eq!(held().len(), 2);
+    parked
+        .expect("the previous container")
+        .restore(&client)
+        .await
+        .expect("restore");
+    assert_eq!(held(), first);
+}

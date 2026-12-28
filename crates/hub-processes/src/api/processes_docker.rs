@@ -2,9 +2,9 @@
 //! process:create and process:update, and turned into the agent's `process.create` and `process.update` params
 //! (`dev/upgrade-contract.md`).
 //!
-//! The image is the version, so it must be pinned (`repository@sha256:<64 hex>`). The image's own command runs: the
-//! public API takes no `command` for a container. Extensions can supply typed startup configuration. A docker
-//! Process runs on the node itself, never in an Instance.
+//! The image is the version, so it must be pinned (`repository@sha256:<64 hex>`). An optional
+//! `command` replaces the image's `CMD` with literal arguments; the image's `ENTRYPOINT` always stays. Extensions can
+//! supply typed startup configuration instead. A docker Process runs on the node itself, never in an Instance.
 
 use orbit_proto::docker as docker_rules;
 use serde_json::{Map, Value, json};
@@ -14,6 +14,7 @@ use crate::validation::Errors;
 /// The spec members a docker Process stores.
 pub const SPEC_KEYS: &[&str] = &[
     "image",
+    "command",
     "environment",
     "ports",
     "egress",
@@ -24,12 +25,7 @@ pub const SPEC_KEYS: &[&str] = &[
 ];
 
 /// Members only a systemd Process takes.
-pub const SYSTEMD_ONLY: &[&str] = &[
-    "command",
-    "working_directory",
-    "user",
-    "required_mount_paths",
-];
+pub const SYSTEMD_ONLY: &[&str] = &["working_directory", "user", "required_mount_paths"];
 
 /// Orbit's restart policies; `never` is Docker's `no`, and Docker has no `on-failure` without a count here.
 const RESTART_POLICIES: &[&str] = &["never", "always", "unless-stopped"];
@@ -96,10 +92,7 @@ pub fn mount(v: &Value) -> Option<Value> {
 pub fn check(e: &mut Errors, spec: &mut Map<String, Value>) {
     for key in SYSTEMD_ONLY {
         if spec.get(*key).is_some_and(|v| !v.is_null()) {
-            e.add(
-                *key,
-                "is allowed only for systemd: a container runs its image's own command",
-            );
+            e.add(*key, "is allowed only for systemd");
         }
     }
     match spec
@@ -114,6 +107,16 @@ pub fn check(e: &mut Errors, spec: &mut Map<String, Value>) {
             "image",
             "is required and must be pinned: repository@sha256:<64 lowercase hex>",
         ),
+    }
+    if let Some(command) = spec.get("command")
+        && !serde_json::from_value::<Vec<String>>(command.clone())
+            .is_ok_and(|command| docker_rules::valid_command(&command))
+    {
+        e.add(
+            "command",
+            "must be a list of 1 to 64 arguments of at most 4096 bytes without line breaks, the first not empty; leave \
+             it out or send null to run the image's own CMD",
+        );
     }
     if let Some(env) = spec.get("environment") {
         super::check_environment(e, env);
@@ -182,7 +185,7 @@ pub fn check(e: &mut Errors, spec: &mut Map<String, Value>) {
     }
 }
 
-/// The agent's docker params for a stored spec: pinned image, environment, mounts, ports, restart policy and health
+/// The agent's docker params for a stored spec: pinned image, command, environment, mounts, ports, restart policy and health
 /// check. They hold environment values: never log them.
 pub fn agent_spec(spec: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
@@ -193,6 +196,9 @@ pub fn agent_spec(spec: &Map<String, Value>) -> Map<String, Value> {
     }
     if let Some(image) = spec.get("image") {
         out.insert("image".into(), image.clone());
+    }
+    if let Some(command) = spec.get("command") {
+        out.insert("command".into(), command.clone());
     }
     if let Some(env) = spec.get("environment").filter(|v| !v.is_null()) {
         out.insert("environment".into(), env.clone());
@@ -279,13 +285,13 @@ mod tests {
         let mut e = Errors::default();
         check(
             &mut e,
-            &mut json!({"image": "redis:7", "command": ["/bin/true"], "restart_policy": "on-failure"})
+            &mut json!({"image": "redis:7", "command": [], "user": "nobody", "restart_policy": "on-failure"})
                 .as_object()
                 .unwrap()
                 .clone(),
         );
         let err = format!("{:?}", e.finish().unwrap_err());
-        for field in ["image", "command", "restart_policy"] {
+        for field in ["image", "command", "user", "restart_policy"] {
             assert!(err.contains(field), "{field}: {err}");
         }
     }
@@ -334,6 +340,45 @@ mod tests {
             let err = checked(json!({"image": image, "volumes": volumes})).unwrap_err();
             assert!(err.contains("volumes"), "{volumes}: {err}");
         }
+    }
+
+    #[test]
+    fn a_command_is_literal_argv_and_reaches_the_agent_as_given() {
+        let image = format!("redis@sha256:{}", "a".repeat(64));
+        let checked = |command: Value| {
+            let mut spec = Map::from_iter([
+                ("image".to_owned(), json!(image)),
+                ("command".to_owned(), command),
+            ]);
+            let mut e = Errors::default();
+            check(&mut e, &mut spec);
+            e.finish().map(|()| agent_spec(&spec))
+        };
+        for good in [
+            json!(["serve"]),
+            json!(["--config", "/etc/app.toml"]),
+            json!(["bin/x", "", "$HOME; `id`"]),
+            json!(vec!["a"; 64]),
+            json!(["a".repeat(4096)]),
+        ] {
+            assert_eq!(checked(good.clone()).unwrap()["command"], good);
+        }
+        for bad in [
+            json!([]),
+            json!([""]),
+            json!("serve"),
+            json!(["serve", 1]),
+            json!(["serve", null]),
+            json!(["serve", "a\nb"]),
+            json!(["serve\0"]),
+            json!(vec!["a"; 65]),
+            json!(["a".repeat(4097)]),
+        ] {
+            let err = format!("{:?}", checked(bad.clone()).unwrap_err());
+            assert!(err.contains("command"), "{bad}: {err}");
+        }
+        let plain = json!({"image": image});
+        assert!(!agent_spec(plain.as_object().unwrap()).contains_key("command"));
     }
 
     #[test]
