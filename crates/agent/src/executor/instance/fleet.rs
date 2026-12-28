@@ -14,8 +14,10 @@
 //!    copy of a seed, on any branch), when `VERSION` names the commit and `current` holds the workspace's own build, or
 //!    when the release planner of a trusted main commit finds neither binary changed since the recorded one. Otherwise a
 //!    pending publish of the commit is completed, or the runtime is published with the fan-out tooling the fleet carries
-//!    ([`RUNTIME_REFRESH`]) from the recorded binaries, verified `builds-main` binaries and the local build of the rest;
-//!    a published runtime must then name the commit and the guest must hold and run exactly what was handed over.
+//!    ([`RUNTIME_REFRESH`]) from the recorded binaries and verified `builds-main` binaries. A commit on `main` has no
+//!    other source: a pair that is missing or does not verify fails the phase, and nothing is built in its place. Only
+//!    a commit that is not on `main` (or a checkout the published builds do not fit) builds the rest locally.
+//!    A published runtime must then name the commit and the guest must hold and run exactly what was handed over.
 //! 3. The inner Hub answers `/api/v1/hub/status` with its database and NATS up; a kept runtime from before that
 //!    route answers `/api/v1/gateway/status`.
 //! 4. **Agents:** every node runs the Hub's agent (the SHA-256 of its running process's executable is that of
@@ -356,6 +358,19 @@ impl Inside for Session<'_> {
 
 fn unhealthy(check: &str, detail: impl std::fmt::Display) -> ActionError {
     ActionError::coded(UNHEALTHY, format_args!("{check}: {detail}"))
+}
+
+/// The published builds of the repository at `url`, read with `token`; none for a repository outside github.com, which
+/// has none.
+///
+/// # Errors
+///
+/// When a github.com repository's builds cannot be read at all: counting it as a repository without published builds
+/// would build in the Instance what CI published.
+pub fn published_builds(url: &str, token: Option<&str>) -> Result<Option<GitHub>, ActionError> {
+    github_repository(url)
+        .map(|repository| GitHub::new(&repository, token).map_err(|e| unhealthy("published", e)))
+        .transpose()
 }
 
 /// Every guest of the fleet with its state; refuses a guest the inner Incus does not hold.
@@ -1966,11 +1981,14 @@ systemctl() {{
                     } else if command.contains("Cargo.toml") {
                         Ok("gateway\n".into())
                     } else if command.contains("git rev-parse HEAD") {
-                        if self.dirty || !command.contains(&self.head) {
-                            Err("exited with 1".into())
+                        Ok(if !command.contains(&self.head) {
+                            "other\n"
+                        } else if self.dirty {
+                            "dirty\n"
                         } else {
-                            Ok(String::new())
+                            "clean\n"
                         }
+                        .into())
                     } else if command.contains("git rev-list") {
                         Ok(self.chain.join("\n") + "\n")
                     } else if let Some(rest) = command.split("\"$d\" ").nth(1) {
@@ -2125,6 +2143,7 @@ systemctl() {{
                 ));
             }
             Ok(Fetched {
+                name: binary.asset(commit),
                 path: Path::new("/tmp/orbit-published").join(binary.asset(commit)),
                 sha256: "d".repeat(64),
             })
@@ -2218,7 +2237,7 @@ systemctl() {{
     fn trusting<'a>(main: &'a [&'a str], builds: &'a mut Builds) -> Origin<'a> {
         Origin {
             tools: Tools::default(),
-            on_main: Box::new(move |c| main.contains(&c)),
+            on_main: Box::new(move |c| Ok(main.contains(&c))),
             releases: Some(builds),
         }
     }
@@ -2236,6 +2255,15 @@ systemctl() {{
 
     fn proved(sh: &Fleet) -> runtime::Record {
         serde_json::from_str(sh.provenance.trim()).unwrap()
+    }
+
+    /// A repository outside github.com has no published builds, so its binaries are built. A github.com repository
+    /// always has a reader: one that cannot be made fails the phase and is never taken for "no published builds".
+    #[test]
+    fn only_a_github_repository_has_published_builds_to_read() {
+        let read = |url| published_builds(url, None).unwrap().is_some();
+        assert!(read("https://github.com/hardimpactdev/orbit.git"));
+        assert!(!read("https://gitlab.com/hardimpactdev/orbit.git"));
     }
 
     #[test]
@@ -2659,7 +2687,7 @@ systemctl() {{
         let mut builds = Builds::default();
         let origin = Origin {
             tools: Tools::default(),
-            on_main: Box::new(|_| false),
+            on_main: Box::new(|_| Ok(false)),
             releases: Some(&mut builds),
         };
         let out = converge(&mut sh, &fleet(), C1, &records(), origin).unwrap();
@@ -2706,7 +2734,7 @@ systemctl() {{
         let mut builds = Builds::default();
         let origin = Origin {
             tools: Tools::default(),
-            on_main: Box::new(|_| false),
+            on_main: Box::new(|_| Ok(false)),
             releases: Some(&mut builds),
         };
         let out = converge(&mut sh, &fleet(), C1, &records(), origin).unwrap();
@@ -3078,6 +3106,8 @@ systemctl() {{
         assert!(out["runtime"]["notes"].to_string().contains("not on main"));
     }
 
+    /// A planner layout the checkout does not share proves nothing unchanged: neither the record nor an ancestor's pair
+    /// serves the commit. On `main` the commit's own pairs still do; a binary without one fails the phase unbuilt.
     #[test]
     fn incompatible_layout_rejects_both_the_record_and_ancestor_but_keeps_current_pairs() {
         for target in [
@@ -3085,12 +3115,45 @@ systemctl() {{
             "PLANNER_LAYOUT_VERSION = None",
             "",
         ] {
-            let mut sh = recorded();
-            sh.target = Some((G0.into(), NEW.into()));
-            sh.plans.insert(C1.into(), vec![]);
-            sh.target_plan = Some(target);
+            let incompatible = || {
+                let mut sh = recorded();
+                sh.target = Some((G0.into(), NEW.into()));
+                sh.plans.insert(C1.into(), vec![]);
+                sh.target_plan = Some(target);
+                sh
+            };
+            // The agent's newest pair is the ancestor's.
+            let mut sh = incompatible();
+            let before = sh.provenance.clone();
             let mut builds = Builds {
                 pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C1.into())],
+                ..Builds::default()
+            };
+            let err = converge(
+                &mut sh,
+                &fleet(),
+                C2,
+                &records(),
+                trusting(&[C1, C2], &mut builds),
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), UNHEALTHY);
+            assert!(
+                err.message().contains(&format!(
+                    "published: builds-main has no build for {C2} (orbit-agent: "
+                )),
+                "{err}"
+            );
+            assert_eq!(sh.planned, [C1, C1], "record and ancestor");
+            assert!(sh.built.is_empty() && builds.fetched.is_empty());
+            assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
+            assert_eq!(sh.provenance, before);
+            assert!(sh.pending.is_empty());
+
+            // Both pairs are the commit's own: no ancestor's planner is asked.
+            let mut sh = incompatible();
+            let mut builds = Builds {
+                pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C2.into())],
                 ..Builds::default()
             };
             let out = converge(
@@ -3101,12 +3164,13 @@ systemctl() {{
                 trusting(&[C1, C2], &mut builds),
             )
             .unwrap();
-            assert_eq!(sh.planned, [C1, C1], "record and ancestor");
-            assert_eq!(sh.built, ["orbit-agent"]);
-            assert_eq!(builds.fetched.len(), 1);
-            assert_eq!(out["runtime"]["gateway"]["commit"], C2);
-            assert_eq!(out["runtime"]["gateway"]["from"], "published");
-            assert_eq!(out["runtime"]["agent"]["from"], "build");
+            assert_eq!(sh.planned, [C1], "the record only");
+            assert!(sh.built.is_empty());
+            assert_eq!(builds.fetched.len(), 2);
+            for binary in ["gateway", "agent"] {
+                assert_eq!(out["runtime"][binary]["commit"], C2);
+                assert_eq!(out["runtime"][binary]["from"], "published");
+            }
         }
     }
 
@@ -3169,12 +3233,12 @@ systemctl() {{
         );
         assert!(sh.built.is_empty());
 
-        // The agent changed since its newest pair: only the agent builds.
+        // A branch that changed the agent since its newest pair, and nothing of the Hub: the Hub is main's published
+        // one and only the agent builds. (On main the agent would have its own pair: see the test below.)
         let mut sh = recorded();
-        sh.plans
-            .insert(C1.into(), vec!["orbit-gateway", "orbit-agent"]);
+        sh.plans.insert(C1.into(), vec!["orbit-agent"]);
         let mut builds = Builds {
-            pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C1.into())],
+            pairs: vec![(Binary::Hub, C1.into()), (Binary::Agent, C1.into())],
             ..Builds::default()
         };
         let out = converge(
@@ -3182,10 +3246,11 @@ systemctl() {{
             &fleet(),
             C2,
             &records(),
-            trusting(&[C1, C2], &mut builds),
+            trusting(&[C1], &mut builds),
         )
         .unwrap();
         assert_eq!(sh.built, ["orbit-agent"]);
+        assert_eq!(builds.fetched, [Binary::Hub.asset(C1)]);
         assert_eq!(
             out["runtime"]["agent"],
             json!({"from": "build", "commit": C2})
@@ -3198,32 +3263,96 @@ systemctl() {{
         assert!(at(&sh, "su - agent -c cd /srv/workspace && nice") < at(&sh, "mv -f -T"));
     }
 
-    /// A pair that is unreadable or fails a check is never installed: its binary builds and the answer says why.
+    /// A pair that does not verify (the agent's download, the Hub's check in the container) is never installed, and
+    /// nothing is built in its place: the phase fails, names each, and leaves the record and the runtime as they were.
     #[test]
-    fn an_unverifiable_pair_is_never_installed_and_its_binary_builds() {
+    fn an_unverifiable_pair_is_never_installed_and_fails_the_phase_unbuilt() {
         let mut sh = recorded();
         sh.plans
             .insert(C1.into(), vec!["orbit-gateway", "orbit-agent"]);
         sh.bad_staged = vec![Binary::Hub];
+        let before = sh.provenance.clone();
         let mut builds = Builds {
             pairs: vec![(Binary::Hub, C2.into()), (Binary::Agent, C2.into())],
             corrupt: vec![Binary::Agent],
             ..Builds::default()
         };
-        let out = converge(
+        let err = converge(
             &mut sh,
             &fleet(),
             C2,
             &records(),
             trusting(&[C1, C2], &mut builds),
         )
+        .unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        let said = err.message();
+        assert!(
+            said.contains("published: builds-main did not give a verified build")
+                && said.contains("does not verify")
+                && said.contains("SHA-256")
+                && said.contains("nothing is built in its place"),
+            "{said}"
+        );
+        assert!(sh.built.is_empty() && sh.installed.is_empty());
+        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
+        assert_eq!(sh.provenance, before);
+        assert!(sh.pending.is_empty());
+    }
+
+    /// A `main` commit whose release inputs changed has its own pair once CI has published it. Until then (right after
+    /// the merge, or for a commit CI never published) the phase fails and says so. The same tree on a branch, where
+    /// the commit is not on `main`, builds what changed.
+    #[test]
+    fn a_main_commit_ci_has_not_published_fails_and_only_a_branch_builds_it() {
+        let changed = || {
+            let mut sh = recorded();
+            sh.plans.insert(C1.into(), vec!["orbit-hub", "orbit-agent"]);
+            sh
+        };
+        let pairs = || Builds {
+            pairs: vec![(Binary::Hub, C1.into()), (Binary::Agent, C1.into())],
+            ..Builds::default()
+        };
+        let mut sh = changed();
+        let before = sh.provenance.clone();
+        let mut builds = pairs();
+        let err = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert_eq!(
+            err.message(),
+            format!(
+                "{UNHEALTHY}: published: builds-main has no build for {C2} (orbit-hub: its release inputs changed since {C1}; orbit-agent: its release inputs changed since {C1}); the commit is on main, so nothing is built here, and a retry reads the release again"
+            )
+        );
+        assert!(sh.built.is_empty() && builds.fetched.is_empty());
+        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
+        assert_eq!(sh.provenance, before);
+
+        let mut sh = changed();
+        let mut builds = pairs();
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1], &mut builds),
+        )
         .unwrap();
         assert_eq!(sh.built, ["orbit-gateway,orbit-agent"]);
-        assert!(sh.installed.is_empty());
-        let notes = out["runtime"]["notes"].to_string();
+        assert!(builds.fetched.is_empty());
+        assert_eq!(out["runtime"]["gateway"]["from"], "build");
         assert!(
-            notes.contains("does not verify") && notes.contains("SHA-256"),
-            "{notes}"
+            out["runtime"]["notes"]
+                .to_string()
+                .contains("its release inputs changed since")
         );
     }
 
