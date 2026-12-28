@@ -108,7 +108,7 @@ _UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z
 API_SECONDS = 60
 # One more look at a proof GitHub could not show yet, or could not answer for.
 PROOF_RETRY_SECONDS = 2.5
-# A 154 MB Hub usually uploads in 5 to 30 seconds.
+# A 154 MB asset usually uploads in 5 to 30 seconds.
 UPLOAD_SECONDS = 120
 UPLOAD_ATTEMPTS = 3
 UPLOAD_RETRY_SECONDS = 3
@@ -770,6 +770,10 @@ def publish(directory, sha, packages, *, channel=MAIN):
                 f"{package}-{sha}-linux-x86_64.tar.gz",
                 f"{package}-{sha}-darwin-arm64.zip",
             }
+        elif package == "orbit-hub":
+            # An archive of the one binary. The Hub and the nested-fleet agent unpack it; both still read the bare
+            # binary of a commit published before this.
+            expected.add(f"{package}-{sha}-linux-x86_64.tar.gz")
         else:
             expected.add(f"{package}-{sha}-linux-x86_64")
     if (not binaries or binaries != expected or len(names) != len(files)

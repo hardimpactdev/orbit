@@ -46,7 +46,7 @@ pub enum Binary {
     Hub,
     Agent(Platform),
     ConnServer(Platform),
-    /// The standalone private DNS server, `orbit-dns`, a bare Linux binary like the Hub's.
+    /// The standalone private DNS server, `orbit-dns`, a bare Linux binary.
     Dns,
 }
 
@@ -927,6 +927,42 @@ mod tests {
             file,
             sha256: String::new(),
         }
+    }
+
+    /// The archive as CI packs it (`ci.yml`'s release build, GNU tar): the binary's own header comes first, with no
+    /// extended header before it. A `pax` archive of the same file begins with one and is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hub_archive_ci_packs_unpacks_and_one_with_an_extended_header_does_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let built = directory.path().join("release");
+        std::fs::create_dir(&built).unwrap();
+        std::fs::write(built.join("orbit-hub"), b"hub bytes").unwrap();
+        let pack = |options: &[&str]| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let packed = std::process::Command::new("tar")
+                .args(options)
+                .arg("-czf")
+                .arg(file.path())
+                .arg("-C")
+                .arg(&built)
+                .arg("orbit-hub")
+                .status()
+                .unwrap();
+            assert!(packed.success(), "{options:?}");
+            Download {
+                file,
+                sha256: String::new(),
+            }
+        };
+        let hub = unpack_hub(&pack(&["--format=ustar"]), directory.path(), 9).unwrap();
+        assert_eq!(std::fs::read(hub.file.path()).unwrap(), b"hub bytes");
+        assert_eq!(hub.sha256, format!("{:x}", Sha256::digest(b"hub bytes")));
+        let extended = pack(&["--format=pax", "--pax-option=comment=x"]);
+        assert_eq!(
+            unpack_hub(&extended, directory.path(), 9).unwrap_err(),
+            INVALID_ARCHIVE
+        );
     }
 
     #[test]

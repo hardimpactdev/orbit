@@ -11,19 +11,13 @@
     )
 )]
 
-/// The commit a release build is stamped with: `ORBIT_HUB_BUILD_COMMIT`, else `ORBIT_GATEWAY_BUILD_COMMIT`.
-pub const BUILD_COMMIT: Option<&str> = match option_env!("ORBIT_HUB_BUILD_COMMIT") {
-    Some(commit) => Some(commit),
-    None => option_env!("ORBIT_GATEWAY_BUILD_COMMIT"),
-};
-
-// Cargo unifies features across selected packages. A stamped Hub must never
-// ship the loopback-only provider client from a test dependency.
-#[cfg(feature = "test-fixtures")]
-const _: () = assert!(
-    BUILD_COMMIT.is_none(),
-    "build the Hub release without test-fixtures"
-);
+/// Whether this build of the crate has its `test-fixtures` feature. Cargo unifies features across the selected
+/// packages, so a test dependency can turn it on for a binary built beside it. `orbit-hub` refuses to be stamped as
+/// a release with it (its `hub_release::BUILD_COMMIT`).
+///
+/// The build commit is read there and not in this crate. Cargo rebuilds a crate when a variable it reads at compile
+/// time changes, and with it every crate that depends on it: read here, each release rebuilt every Hub crate.
+pub const TEST_FIXTURES: bool = cfg!(feature = "test-fixtures");
 
 pub mod api;
 pub mod app;

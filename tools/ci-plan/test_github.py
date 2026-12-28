@@ -951,7 +951,7 @@ class GitHubTests(unittest.TestCase):
     def test_publish_retry_pairs_checksum_with_the_immutable_published_binary(self):
         sha, digest = "a" * 40, "b" * 64
         package = "orbit-hub"
-        name = f"{package}-{sha}-linux-x86_64"
+        name = f"{package}-{sha}-linux-x86_64.tar.gz"
         old = {"state": "uploaded", "digest": f"sha256:{digest}", "name": name}
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -968,7 +968,7 @@ class GitHubTests(unittest.TestCase):
                 self.assertEqual(checksum.read_text(), f"{digest}  {name}\n")
 
     def test_an_upload_that_hangs_or_drops_is_finished_from_what_it_left(self):
-        repo, name, data = "hardimpactdev/orbit", f"orbit-hub-{'a' * 40}-linux-x86_64", b"hub build"
+        repo, name, data = "hardimpactdev/orbit", f"orbit-hub-{'a' * 40}-linux-x86_64.tar.gz", b"hub build"
         timeout = subprocess.TimeoutExpired("gh", github.UPLOAD_SECONDS)
         dropped = subprocess.CalledProcessError(1, "gh", stderr="read: connection reset by peer")
         refused = subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
@@ -1263,8 +1263,8 @@ class GitHubTests(unittest.TestCase):
                 "repos/example/orbit/releases/assets/101", "repos/example/orbit/releases/assets/100"])
 
     def hub_directory(self, directory, sha):
-        """The Hub's one build, as ci.yml stages it."""
-        hub = f"orbit-hub-{sha}-linux-x86_64"
+        """The Hub's one build, as ci.yml stages it: an archive of the binary."""
+        hub = f"orbit-hub-{sha}-linux-x86_64.tar.gz"
         self.publish_directory(directory, sha, [hub])
         return hub
 
@@ -1272,6 +1272,11 @@ class GitHubTests(unittest.TestCase):
         sha = "a" * 40
         for label, mutate in (
                 ("no Hub", lambda d, hub: [(d / f"{hub}{ext}").unlink() for ext in ("", ".sha256")]),
+                # The bare binary, as CI staged it before the archive: a build step that still makes one is refused.
+                ("the bare binary", lambda d, hub: [(d / f"{hub}{ext}").unlink() for ext in ("", ".sha256")]
+                 + [self.publish_directory(d, sha, [hub.removesuffix(".tar.gz")])]),
+                ("the archive and the bare binary",
+                 lambda d, hub: self.publish_directory(d, sha, [hub.removesuffix(".tar.gz")])),
                 ("a second name", lambda d, hub: self.publish_directory(d, sha, [f"orbit-other-{sha}-linux-x86_64"]))):
             with self.subTest(label), tempfile.TemporaryDirectory() as directory:
                 directory = Path(directory)
@@ -1345,7 +1350,7 @@ class GitHubTests(unittest.TestCase):
 
     def test_first_publish_uploads_only_linux_assets_and_preserves_historical_darwin(self):
         sha = "a" * 40
-        hub = f"orbit-hub-{sha}-linux-x86_64"
+        hub = f"orbit-hub-{sha}-linux-x86_64.tar.gz"
         linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
         darwin = f"orbit-agent-{sha}-darwin-arm64.zip"
 
@@ -2663,7 +2668,7 @@ class RehearsalChannelTests(unittest.TestCase):
         """Both releases exist; builds-main already holds this commit's Hub pair and a full
         retention window, so any cross-channel read, retry or prune would show."""
         fake = TwoReleases()
-        hub = f"orbit-hub-{self.SHA}-linux-x86_64"
+        hub = f"orbit-hub-{self.SHA}-linux-x86_64.tar.gz"
         main_bytes = b"production hub"
         fake.add(github.TAG, hub, main_bytes)
         fake.add(github.TAG, f"{hub}.sha256",
@@ -2680,7 +2685,7 @@ class RehearsalChannelTests(unittest.TestCase):
 
     def stage_hub(self, data=b"rehearsal hub"):
         folder = Path(tempfile.mkdtemp(dir=self.tmp))
-        name = f"orbit-hub-{self.SHA}-linux-x86_64"
+        name = f"orbit-hub-{self.SHA}-linux-x86_64.tar.gz"
         (folder / name).write_bytes(data)
         (folder / f"{name}.sha256").write_text(f"{github.hashlib.sha256(data).hexdigest()}  {name}\n")
         return folder
