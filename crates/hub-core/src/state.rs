@@ -782,6 +782,8 @@ pub struct Hooks {
     /// Starts again enabled replica refreshes that missed a deployment or failed with a readiness error
     /// after a blocking Hub release settles (never bypassing the non-startup readiness allowlist).
     pub retry_deferred_replicas: Option<fn(AppState)>,
+    /// Settles the grants of the split worker releases of these Instances, which the worker node reports as unsettled.
+    pub settle_split_grants: Option<fn(AppState, String, std::collections::BTreeSet<u64>)>,
     /// Called once after a changed Hub or Project allow list commits.
     pub egress_changed: Option<fn(db::egress::Scope) -> BoxFuture<'static, ()>>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,

@@ -942,6 +942,10 @@ async fn finish_move(
             worker_cutover(plan, release, SplitCutoverPhase::RestoreQuiesced, &services),
         )
         .await?;
+        // The destination serves: the source needs the worker's services no more.
+        let step = attempt_step("worker-grants", attempt);
+        let (id, web) = (plan.instance_id, &plan.destination);
+        super::production::settle_rebind(state, id, web, worker, &step).await;
         record_step(STEP_WORKER_RESTORE, &json!({})).await?;
     }
     if let Some(port) = plan.conn_to {
@@ -1235,6 +1239,8 @@ async fn roll_back(
             worker_cutover(plan, release, SplitCutoverPhase::RestoreQuiesced, &services),
         )
         .await?;
+        let (id, step) = (plan.instance_id, "rollback-worker-grants");
+        super::production::settle_rebind(state, id, &plan.source, worker, step).await;
         record_step(STEP_ROLLBACK_WORKER_RESTORE, &json!({})).await?;
     }
     // The exported source still held these subjects, including any whose node was removed during the move.

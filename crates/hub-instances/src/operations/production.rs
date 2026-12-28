@@ -10,20 +10,23 @@
 //! - `instance.rollback`: the retained `old` serves again (`instance.rollback`), then the readback.
 //!
 //! The readback (`instance.release_read`) runs after every deploy and rollback, also a failed one, so the Hub
-//! records what really serves.
+//! records what really serves. The worker node of a split Instance is told too: it keeps the grants of the release that
+//! serves and ends the others ([`settle_grants`]).
 //!
 //! Each release carries the Instance's Processes, Schedules and the access its attachments need, so all of them follow
 //! the live container (Orbit's handover).
 
 use crate::operations::JobError;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use orbit_proto::action;
 use orbit_proto::production::{
-    Capacity, ExposedService, HEALTH_PATH, Memory, SplitCutoverPhase, SplitPushTarget,
-    SplitWebAction,
+    Capacity, ExposedService, HEALTH_PATH, Memory, SettleGrants, SplitCutoverPhase,
+    SplitPushTarget, SplitWebAction,
 };
 use serde_json::{Value, json};
 
@@ -796,6 +799,121 @@ pub(crate) async fn converge_peer_trust(
     })
 }
 
+/// Settles the grants of split Instance `id` on `worker` by `live`, the release that its web node really serves: the one a
+/// readback of `web_node` just named, or none. A worker whose agent keeps no such grants is not asked. A failure is no failure of the
+/// release: the grants stay open and unsettled, and the worker's next report brings the Hub back to them
+/// ([`settle_reported_grants`]).
+async fn settle_grants(
+    state: &AppState,
+    id: i64,
+    (web_node, worker): (Option<&str>, &str),
+    live: Option<&str>,
+    order: String,
+) {
+    let known = state.node_states.known_roles(worker);
+    if !known.supports(orbit_proto::FIREWALL_GRANTS_CAPABILITY) {
+        return;
+    }
+    let settled = async {
+        let web_peer = match web_node {
+            Some(web_node) => {
+                let peers = split_services::resolve_split_peers(web_node, worker).await?;
+                Some(peers.web_peer_v4)
+            }
+            None => None,
+        };
+        let params = SettleGrants {
+            phase: SplitCutoverPhase::SettleGrants,
+            instance_id: u64::try_from(id).map_err(|_| "the Instance id is negative")?,
+            live: live.map(str::to_owned),
+            web_peer,
+        };
+        let kind = action::INSTANCE_SPLIT_WORKER_CUTOVER;
+        crate::operations::send_order(state, worker, kind, json!(params), order).await
+    };
+    if let Err(error) = super::cancel::settling(settled).await {
+        tracing::warn!(instance = id, worker, %error, "the worker's grants stay unsettled until its next report");
+    }
+}
+
+/// [`settle_grants`] after a split web transfer or its rollback, from what `web_node` serves now, as the steps
+/// `<step>-read` and `<step>-settle` of the current Operation.
+pub(crate) async fn settle_rebind(
+    state: &AppState,
+    id: i64,
+    web_node: &str,
+    worker: &str,
+    step: &str,
+) {
+    let (kind, params) = (action::INSTANCE_RELEASE_READ, json!({"instance_id": id}));
+    let read_step = format!("{step}-read");
+    let read = send_step(state, web_node, kind, &read_step, params);
+    match super::cancel::settling(read).await {
+        Ok(read) => {
+            let kind = action::INSTANCE_SPLIT_WORKER_CUTOVER;
+            let order = crate::operations::step_order_id(kind, &format!("{step}-settle"));
+            let nodes = (Some(web_node), worker);
+            settle_grants(state, id, nodes, read["live"].as_str(), order).await;
+        }
+        Err(error) => {
+            tracing::warn!(instance = id, web_node, %error, "the worker's grants stay unsettled until its next report");
+        }
+    }
+}
+
+/// How long the Hub waits before it follows another report about the same Instance's grants.
+const SETTLE_AGAIN: Duration = Duration::from_secs(60);
+
+/// Settles what `worker` reports as unsettled: an Operation was interrupted before it could, its order was lost, or the
+/// worker took the grants over from an earlier agent. An Operation that still runs settles its own Instance at its end, and
+/// none can start in between.
+pub fn settle_reported_grants(state: AppState, worker: String, instances: BTreeSet<u64>) {
+    static ASKED: Mutex<BTreeMap<(String, u64), Instant>> = Mutex::new(BTreeMap::new());
+    for id in instances {
+        let key = Key::new(ResourceKind::Instance, id.to_string());
+        let Ok(claim) = state.locks.try_claim([key]) else {
+            continue;
+        };
+        {
+            let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+            asked.retain(|_, at| at.elapsed() < SETTLE_AGAIN);
+            if asked.insert((worker.clone(), id), Instant::now()).is_some() {
+                continue;
+            }
+        }
+        let (state, worker) = (state.clone(), worker.clone());
+        laravel::task::spawn(async move {
+            let _claim = claim;
+            if let Err(error) = settle_reported(&state, &worker, id).await {
+                tracing::warn!(instance = id, %worker, %error, "the worker's grants stay unsettled until its next report");
+            }
+        });
+    }
+}
+
+async fn settle_reported(state: &AppState, worker: &str, id: u64) -> Result<(), JobError> {
+    let id = i64::try_from(id).map_err(|_| "the Instance id is out of range")?;
+    let order = |what: &str| format!("grants-{what}-{}", uuid::Uuid::new_v4());
+    // An Instance that is gone, or runs its work elsewhere, serves nothing from this worker.
+    let web_node = idb::get(id)
+        .await
+        .map_err(db_err)?
+        .filter(|i| i.worker_node.as_deref() == Some(worker))
+        .map(|i| i.node);
+    let live = match &web_node {
+        Some(web_node) => {
+            let kind = action::INSTANCE_RELEASE_READ;
+            let params = json!({"instance_id": id});
+            let read = crate::operations::send_order(state, web_node, kind, params, order("read"));
+            read.await?["live"].as_str().map(str::to_owned)
+        }
+        None => None,
+    };
+    let nodes = (web_node.as_deref(), worker);
+    settle_grants(state, id, nodes, live.as_deref(), order("settle")).await;
+    Ok(())
+}
+
 /// Executes a 4-stage split deploy across `worker_node` and web `i.node`.
 #[expect(
     clippy::too_many_arguments,
@@ -1465,6 +1583,13 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
     })
     .await
     .map_err(db_err)?;
+    // Whatever became of the release and of the worker's activation: what the web node serves needs its services.
+    if let (Some(worker), Some(read)) = (ctx.instance.worker_node.as_deref(), read_ok) {
+        let kind = action::INSTANCE_SPLIT_WORKER_CUTOVER;
+        let order = crate::operations::step_order_id(kind, "worker-settle");
+        let nodes = (Some(ctx.instance.node.as_str()), worker);
+        settle_grants(state, instance_id, nodes, read["live"].as_str(), order).await;
+    }
     let out = match res {
         Ok(out) => out,
         Err(e) => {
@@ -1704,6 +1829,33 @@ mod tests {
             live,
             live_build_bytes: Some(2 * GIB),
         }
+    }
+
+    /// The web node lets the worker in once, before the build. That lasts for as long as every order of the Operation may
+    /// take, one after the other, whatever way it goes.
+    #[test]
+    fn the_incus_peer_grant_outlasts_a_split_deploy() {
+        let orders = [
+            // The runtimes of both nodes.
+            action::NODE_CONVERGE,
+            action::NODE_CONVERGE,
+            action::INSTANCE_CAPACITY_READ,
+            action::INSTANCE_CAPACITY_READ,
+            action::INCUS_PEER_CLIENT_IDENTITY,
+            action::INCUS_PEER_TRUST_ENSURE,
+            action::INSTANCE_RELEASE_READ,
+            action::INSTANCE_SPLIT_WORKER_PREPARE,
+            // To quiesce, activate, abort and settle.
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+            action::INSTANCE_SPLIT_WEB_DEPLOY,
+            action::INSTANCE_RELEASE_READ,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+        ];
+        let limit: Duration = orders.map(crate::operations::action_timeout).iter().sum();
+        let grant = orbit_proto::production::INCUS_PEER_GRANT;
+        assert!(limit < grant, "{limit:?} {grant:?}");
     }
 
     /// A static panel's release builds `dist/` from its frozen lockfile before the Instance's own steps and serves it

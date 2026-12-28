@@ -4,22 +4,22 @@
 //!   certificate and key under `<state>/incus-peer/{client.crt,client.key}` (`0700` dir, `0600`
 //!   key, `0644` cert) and returns only the public certificate PEM and SHA-256 fingerprint.
 //! - `incus.peer_trust_ensure`: binds the local Incus HTTPS listener on a non-Caddy address,
-//!   registers a scoped `/32` private LAN firewall rule when the peer connects over RFC1918 LAN,
-//!   trusts the peer's client certificate restricted to the node's production release project, and
+//!   lets the peer in to that address for a fixed time ([`INCUS_PEER_GRANT`]), trusts the peer's client certificate restricted to the node's production release project, and
 //!   returns the server's HTTPS address, PEM certificate, and SHA-256 fingerprint.
 
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use orbit_firewall::policy::LanPeerPort;
+use chrono::Utc;
 use orbit_host::FileMode;
 use orbit_incus::{Local, certificate_fingerprint_pem};
 use orbit_proto::ActionError;
+use orbit_proto::production::INCUS_PEER_GRANT;
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
@@ -30,8 +30,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use super::super::Context;
+use super::super::firewall::grants::{self, End, Tuple};
 use super::super::roles::{Settings, instances, runtime::Flavor};
-use super::super::{Context, firewall};
 
 /// Serializes peer keypair creation and local Incus trust-store mutations within the agent process.
 static PEER_LOCK: Mutex<()> = Mutex::new(());
@@ -182,8 +183,8 @@ struct PeerTrustEnsureParams {
     client_cert_pem: String,
 }
 
-/// `incus.peer_trust_ensure`: binds Incus HTTPS on a dedicated non-Caddy port, opens the scoped
-/// private LAN firewall rule when needed, and trusts the peer client certificate restricted to
+/// `incus.peer_trust_ensure`: binds Incus HTTPS on a dedicated non-Caddy port, lets the peer in to it for
+/// [`INCUS_PEER_GRANT`] from now, and trusts the peer client certificate restricted to
 /// this node's production release project.
 pub fn peer_trust_ensure(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let _guard = PEER_LOCK
@@ -193,7 +194,7 @@ pub fn peer_trust_ensure(ctx: &Context, params: &Value) -> Result<Value, ActionE
     peer_trust_ensure_with(
         &ctx.roles,
         &local,
-        |key, peer| firewall::set_lan_peer(&ctx.roles, key, peer).map(drop),
+        |owner, tuple, end| grants::grant(&ctx.roles, owner, &[tuple], end),
         params,
     )
 }
@@ -201,7 +202,7 @@ pub fn peer_trust_ensure(ctx: &Context, params: &Value) -> Result<Value, ActionE
 fn peer_trust_ensure_with(
     settings: &Settings,
     local: &Local,
-    mut set_lan_peer: impl FnMut(&str, LanPeerPort) -> Result<(), String>,
+    grant: impl FnOnce(&str, Tuple, End) -> Result<(), String>,
     params: &Value,
 ) -> Result<Value, ActionError> {
     let p: PeerTrustEnsureParams = serde_json::from_value(params.clone()).map_err(|err| {
@@ -214,12 +215,15 @@ fn peer_trust_ensure_with(
             "bind_address must be a valid <ip>:<port> socket address",
         )
     })?;
-    if bind_addr.ip().is_unspecified() || bind_addr.ip().is_multicast() {
-        return Err(ActionError::coded(
-            "incus.input_invalid",
-            "bind_address IP must be a unicast address",
-        ));
-    }
+    let destination = match bind_addr.ip() {
+        IpAddr::V4(ip) if !(ip.is_unspecified() || ip.is_multicast()) => ip,
+        _ => {
+            return Err(ActionError::coded(
+                "incus.input_invalid",
+                "bind_address IP must be a unicast IPv4 address",
+            ));
+        }
+    };
     let port = NonZeroU16::new(bind_addr.port()).ok_or_else(|| {
         ActionError::coded("incus.input_invalid", "bind_address port must be non-zero")
     })?;
@@ -260,17 +264,14 @@ fn peer_trust_ensure_with(
     }
     certificate_fingerprint_pem(&p.client_cert_pem).map_err(incus_error)?;
 
-    if peer_ip.is_private() {
-        let key = format!("incus-peer:{}", p.client_name);
-        set_lan_peer(
-            &key,
-            LanPeerPort {
-                source: peer_ip,
-                port,
-            },
-        )
+    let tuple = Tuple {
+        source: peer_ip,
+        destination,
+        port,
+    };
+    let owner = format!("incus-peer:{}", p.client_name);
+    grant(&owner, tuple, End::Until(Utc::now() + INCUS_PEER_GRANT))
         .map_err(|err| ActionError::coded("firewall.apply_failed", err))?;
-    }
 
     let deadline = Instant::now() + INCUS_TRUST_TIMEOUT;
     let release_project = instances::project(settings, Flavor::Production);
@@ -383,7 +384,7 @@ mod tests {
         let err = peer_trust_ensure_with(
             &ctx.roles,
             &local,
-            |key, peer| kernel.set_lan_peer(&ctx.roles, key, Some(peer)).map(drop),
+            |owner, tuple, end| kernel.grant(&ctx.roles, owner, &[tuple], end),
             &json!({
                 "bind_address": "192.168.6.10:8443",
                 "peer_source_ip": "192.168.6.11",
@@ -395,11 +396,11 @@ mod tests {
         assert_eq!(err.code(), "incus.input_invalid");
         assert!(fake.calls().is_empty());
 
-        // Valid request configures core.https_address, trusts restricted client cert, and opens /32 LAN rule.
+        // Valid request configures core.https_address, trusts restricted client cert, and lets the peer in.
         let out = peer_trust_ensure_with(
             &ctx.roles,
             &local,
-            |key, peer| kernel.set_lan_peer(&ctx.roles, key, Some(peer)).map(drop),
+            |owner, tuple, end| kernel.grant(&ctx.roles, owner, &[tuple], end),
             &json!({
                 "bind_address": "192.168.6.10:8444",
                 "peer_source_ip": "192.168.6.11",
@@ -420,21 +421,24 @@ mod tests {
         assert_eq!(stored_cert["restricted"], true);
         assert_eq!(stored_cert["projects"], json!(["orbit-releases"]));
 
-        assert!(
-            kernel
-                .ruleset()
-                .rules
-                .iter()
-                .any(|r| r.chain == "input" && r.comment == "floor:lan-peer"),
-            "private peer IP must register a floor:lan-peer input rule"
-        );
+        let grants = kernel.grants();
+        let [(tuple, Some(left))] = grants[..] else {
+            panic!("{grants:?}");
+        };
+        let expected = Tuple {
+            source: [192, 168, 6, 11].into(),
+            destination: [192, 168, 6, 10].into(),
+            port: NonZeroU16::new(8444).unwrap(),
+        };
+        assert_eq!(tuple, expected);
+        assert!(left <= INCUS_PEER_GRANT && left > INCUS_PEER_GRANT - Duration::from_secs(60));
 
         // Second call is idempotent on Incus (no PATCH /1.0, no POST/PUT /1.0/certificates).
         let before = fake.calls().len();
         let out2 = peer_trust_ensure_with(
             &ctx.roles,
             &local,
-            |key, peer| kernel.set_lan_peer(&ctx.roles, key, Some(peer)).map(drop),
+            |owner, tuple, end| kernel.grant(&ctx.roles, owner, &[tuple], end),
             &json!({
                 "bind_address": "192.168.6.10:8444",
                 "peer_source_ip": "192.168.6.11",
@@ -500,7 +504,7 @@ mod tests {
             let err = peer_trust_ensure_with(
                 &ctx.roles,
                 &local,
-                |key, peer| kernel.set_lan_peer(&ctx.roles, key, Some(peer)).map(drop),
+                |owner, tuple, end| kernel.grant(&ctx.roles, owner, &[tuple], end),
                 &json!({
                     "bind_address": colliding,
                     "peer_source_ip": "192.168.6.11",
@@ -517,7 +521,7 @@ mod tests {
         let out = peer_trust_ensure_with(
             &ctx.roles,
             &local,
-            |key, peer| kernel.set_lan_peer(&ctx.roles, key, Some(peer)).map(drop),
+            |owner, tuple, end| kernel.grant(&ctx.roles, owner, &[tuple], end),
             &json!({
                 "bind_address": "192.168.6.10:8445",
                 "peer_source_ip": "192.168.6.11",

@@ -25,7 +25,7 @@
 
 mod flow;
 mod node;
-mod split;
+pub(in crate::executor) mod split;
 mod stability;
 mod transfer;
 

@@ -43,6 +43,8 @@ pub const MSG_GETSET: u16 = 10;
 pub const MSG_NEWSETELEM: u16 = 12;
 /// `NFT_MSG_GETSETELEM`.
 pub const MSG_GETSETELEM: u16 = 13;
+/// `NFT_MSG_DELSETELEM`.
+pub const MSG_DELSETELEM: u16 = 14;
 
 // NFTA_TABLE_*, NFTA_CHAIN_*, NFTA_HOOK_*, NFTA_RULE_*, NFTA_LIST_ELEM,
 // NFTA_EXPR_*, NFTA_DATA_*, NFTA_VERDICT_*, NFTA_SET_*, NFTA_SET_DESC_*,
@@ -97,6 +99,11 @@ pub(crate) const TYPE_IPV4: u32 = 7;
 pub(crate) const TYPE_IPV6: u32 = 8;
 /// `nft`'s number for an interface name as a set's key.
 pub(crate) const TYPE_IFNAME: u32 = 41;
+/// `nft`'s number for `inet_service` as a set's key.
+pub(crate) const TYPE_PORT: u32 = 13;
+/// `nft`'s number for `ifname . ipv4_addr . ipv4_addr . inet_service`: six bits for each part.
+pub(crate) const TYPE_GRANT: u32 =
+    ((TYPE_IFNAME * 64 + TYPE_IPV4) * 64 + TYPE_IPV4) * 64 + TYPE_PORT;
 /// libnftnl's user-data TLV that says a set's keys are in host byte order (type 0, `BYTEORDER_HOST_ENDIAN`). Without it
 /// `nft list` shows an interface name as nothing.
 const HOST_ORDER: [u8; 2] = [0, 4];
@@ -603,25 +610,15 @@ pub(crate) fn replace_family(
             w.end();
         }
         for elements in ruleset.elements.chunk_by(|a, b| a.0 == b.0) {
-            w.begin(
-                SUBSYS | MSG_NEWSETELEM,
-                nl::F_REQUEST | nl::F_ACK | nl::F_CREATE,
+            let set = &elements[0].0;
+            let elements = elements.iter().map(|(_, element)| element);
+            set_elements(
+                &mut w,
+                MSG_NEWSETELEM,
+                (family, table, set),
                 next(),
-                &nfgen(family, 0),
+                elements,
             );
-            w.string(ELEMENTS_TABLE, table);
-            w.string(ELEMENTS_SET, &elements[0].0);
-            w.open(ELEMENTS_LIST);
-            for (_, element) in elements {
-                w.open(LIST_ELEM);
-                data(&mut w, ELEMENT_KEY, &element.key);
-                if let Some(left) = element.expires_ms {
-                    w.be64(ELEMENT_TIMEOUT, left);
-                }
-                w.close();
-            }
-            w.close();
-            w.end();
         }
         for chain in &ruleset.chains {
             w.begin(
@@ -658,6 +655,78 @@ pub(crate) fn replace_family(
             w.close();
             w.bytes(RULE_USERDATA, &comment_tlv(&rule.comment));
             w.end();
+        }
+    }
+    let end = next();
+    w.begin(BATCH_END, nl::F_REQUEST, end, &nfgen(0, 10));
+    w.end();
+    (w.finish(), end)
+}
+
+/// One message that adds `elements` to a set, or deletes them.
+fn set_elements<'a>(
+    w: &mut Writer,
+    kind: u16,
+    (family, table, set): (u8, &str, &str),
+    seq: u32,
+    elements: impl IntoIterator<Item = &'a Element>,
+) {
+    let create = if kind == MSG_NEWSETELEM {
+        nl::F_CREATE
+    } else {
+        0
+    };
+    w.begin(
+        SUBSYS | kind,
+        nl::F_REQUEST | nl::F_ACK | create,
+        seq,
+        &nfgen(family, 0),
+    );
+    w.string(ELEMENTS_TABLE, table);
+    w.string(ELEMENTS_SET, set);
+    w.open(ELEMENTS_LIST);
+    for element in elements {
+        w.open(LIST_ELEM);
+        data(w, ELEMENT_KEY, &element.key);
+        if let Some(left) = element.expires_ms.filter(|_| kind == MSG_NEWSETELEM) {
+            w.be64(ELEMENT_TIMEOUT, left);
+        }
+        w.close();
+    }
+    w.close();
+    w.end();
+}
+
+/// The one transaction that puts `add` into a set and takes `remove` out, and leaves every other element and the rest of
+/// the table alone. An added element takes the place of one with its key, whose time would otherwise stay. Each deletion
+/// follows an addition of the same key: so it never fails because the kernel took the element out a moment ago.
+#[must_use]
+pub fn elements_batch(
+    table: &str,
+    set: &str,
+    add: &[Element],
+    remove: &[Element],
+    first_seq: u32,
+) -> (Vec<u8>, u32) {
+    let mut w = Writer::new();
+    let mut seq = first_seq;
+    let mut next = || {
+        let s = seq;
+        seq += 1;
+        s
+    };
+    w.begin(BATCH_BEGIN, nl::F_REQUEST, next(), &nfgen(0, 10));
+    w.end();
+    let to = (FAMILY_INET, table, set);
+    for (element, stays) in remove
+        .iter()
+        .map(|element| (element, false))
+        .chain(add.iter().map(|element| (element, true)))
+    {
+        set_elements(&mut w, MSG_NEWSETELEM, to, next(), [element]);
+        set_elements(&mut w, MSG_DELSETELEM, to, next(), [element]);
+        if stays {
+            set_elements(&mut w, MSG_NEWSETELEM, to, next(), [element]);
         }
     }
     let end = next();
@@ -1023,10 +1092,11 @@ fn os_error(code: i32) -> std::io::Error {
 /// Reads one netfilter dump, checking `NLMSG_DONE`'s 4-byte errno and retrying up to
 /// [`DUMP_ATTEMPTS`] times when the kernel sets [`nl::F_DUMP_INTR`] on any message.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn collect_dump<R>(
+pub(crate) fn collect_dump<R, T>(
     mut next_seq: impl FnMut() -> u32,
     mut start: impl FnMut(u32) -> std::io::Result<R>,
-) -> Result<Vec<Dumped>, crate::Failure>
+    parse: impl Fn(u16, &[u8]) -> Result<Option<T>, &'static str>,
+) -> Result<Vec<T>, crate::Failure>
 where
     R: FnMut(&mut [u8]) -> std::io::Result<usize>,
 {
@@ -1417,7 +1487,7 @@ mod tests {
         datagram.extend(done_msg(5, 0, 0));
         let (_, start) = feed_datagrams(vec![vec![datagram]]);
         assert_eq!(
-            collect_dump(|| 5, start).unwrap(),
+            collect_dump(|| 5, start, parse).unwrap(),
             elements.map(|element| Dumped::Elements(vec![element]))
         );
         // An element without a counter has no zero packets, and one without an expiry stays.
@@ -1484,7 +1554,7 @@ mod tests {
         let mut ok_datagram = table_msg(11, 0, "orbit_firewall");
         ok_datagram.extend_from_slice(&done_msg(11, 0, 0));
         let (_, start) = feed_datagrams(vec![vec![ok_datagram]]);
-        let dumped = collect_dump(next, start).unwrap();
+        let dumped = collect_dump(next, start, parse).unwrap();
         assert_eq!(
             dumped,
             vec![Dumped::Table {
@@ -1496,7 +1566,7 @@ mod tests {
         let mut err_datagram = table_msg(12, 0, "orbit_firewall");
         err_datagram.extend_from_slice(&done_msg(12, 0, -12)); // -ENOMEM
         let (_, start) = feed_datagrams(vec![vec![err_datagram]]);
-        let err = collect_dump(|| 12, start).unwrap_err();
+        let err = collect_dump(|| 12, start, parse).unwrap_err();
         assert_eq!(err.code, "firewall.read_failed");
         assert!(
             err.detail.contains("12"),
@@ -1525,7 +1595,7 @@ mod tests {
 
         let (calls, start) =
             feed_datagrams(vec![vec![attempt_1], vec![attempt_2], vec![attempt_3]]);
-        let dumped = collect_dump(next, start).unwrap();
+        let dumped = collect_dump(next, start, parse).unwrap();
         assert_eq!(calls.get(), 3);
         assert_eq!(
             dumped,
@@ -1547,6 +1617,7 @@ mod tests {
                 s
             },
             start,
+            parse,
         )
         .unwrap_err();
         assert_eq!(calls.get(), DUMP_ATTEMPTS);

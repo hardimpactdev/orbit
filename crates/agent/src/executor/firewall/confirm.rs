@@ -40,6 +40,15 @@ pub(super) fn ask(applied: Applied, until: Instant) -> Result<(), String> {
         .ask(applied, until.saturating_duration_since(Instant::now()))
 }
 
+/// The port of the broker the node uses now.
+pub(super) fn hub_port() -> Result<u16, String> {
+    let hub = HUB.get().ok_or("this process does not know its Hub")?;
+    let switch = hub.switch.load().map_err(|error| format!("{error:#}"))?;
+    crate::nats_port(effective_nats_url(&hub.bootstrap, switch.as_ref()))
+        .map(std::num::NonZeroU16::get)
+        .ok_or_else(|| "the Hub's address names no port".into())
+}
+
 impl Hub {
     fn of(config: &crate::Config) -> Self {
         Self {
@@ -120,4 +129,4 @@ impl Hub {
 
 #[cfg(test)]
 #[path = "confirm_tests.rs"]
-mod tests;
+pub(super) mod tests;

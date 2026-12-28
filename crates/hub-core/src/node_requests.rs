@@ -517,7 +517,7 @@ mod tests {
             Snapshot::new(revision, Vec::new(), ports, Vec::new()).applied()
         };
         for (revision, port) in [(1, 4251), (2, 4252)] {
-            crate::db::firewall::number("a", applied(revision, port), None)
+            crate::db::firewall::number("a", applied(revision, port), &Default::default(), None)
                 .await
                 .unwrap();
         }
@@ -572,12 +572,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(answer("a", applied(3, 4253)).await, Some(true));
-        crate::db::firewall::number("a", applied(4, 4254), None)
+        crate::db::firewall::number("a", applied(4, 4254), &Default::default(), None)
             .await
             .unwrap();
         assert_eq!(answer("a", applied(3, 4253)).await, Some(true));
         // A node this far behind has to take a newer one first.
-        crate::db::firewall::number("a", applied(150, 4255), None)
+        crate::db::firewall::number("a", applied(150, 4255), &Default::default(), None)
             .await
             .unwrap();
         assert_eq!(answer("a", applied(4, 4254)).await, None);

@@ -1,5 +1,6 @@
 //! The firewall snapshot the Hub sends a node, and the policy and table a node reports.
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
@@ -241,7 +242,7 @@ impl TransportPorts {
 }
 
 /// The local firewall configuration and the latest check of its external owner and kernel table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallState {
     /// The persisted mode used to render the Orbit table.
     pub mode: PolicyMode,
@@ -263,6 +264,14 @@ pub struct FirewallState {
     /// The emergency opening an operator started on the node's console, while the kernel holds it open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_open: Option<EmergencyOpen>,
+    /// The Instances whose split worker release holds a grant that the Hub has yet to settle
+    /// ([`crate::production::SplitCutoverPhase::SettleGrants`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsettled: BTreeSet<u64>,
+    /// Access was taken away, and the node could not yet end the connections it had let in. The agent tries it again with
+    /// its next change or start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoking: bool,
 }
 
 /// A table that the node's facts or orders ask for and the Hub has not confirmed.
@@ -287,7 +296,7 @@ pub struct EmergencyOpen {
 
 impl FirewallState {
     /// Whether the node needs a converge: its table, its mode or an unconfirmed change.
-    pub fn needs_reconcile(self) -> bool {
+    pub fn needs_reconcile(&self) -> bool {
         self.detected_mode.is_some_and(|mode| mode != self.mode)
             || self.in_sync != Some(true)
             || self.unconfirmed.is_some()
@@ -295,7 +304,7 @@ impl FirewallState {
 
     /// Whether the agent has something to do by itself: load the confirmed table again, or try a changed one once. A
     /// waiting one counts too: it is another change's, which has its turn, or one that a crash left behind.
-    pub fn repairs_itself(self) -> bool {
+    pub fn repairs_itself(&self) -> bool {
         self.in_sync != Some(true)
             || matches!(
                 self.unconfirmed,
@@ -318,14 +327,14 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.wireguard_listen_port, None);
-        let encoded = serde_json::to_value(legacy).unwrap();
+        let encoded = serde_json::to_value(&legacy).unwrap();
         assert!(encoded.get("wireguard_listen_port").is_none());
 
         let with_port = FirewallState {
             wireguard_listen_port: NonZeroU16::new(34106),
             ..legacy
         };
-        let encoded = serde_json::to_value(with_port).unwrap();
+        let encoded = serde_json::to_value(&with_port).unwrap();
         assert_eq!(encoded["wireguard_listen_port"], 34106);
         assert_eq!(
             serde_json::from_value::<FirewallState>(encoded).unwrap(),

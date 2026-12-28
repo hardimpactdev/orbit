@@ -6,24 +6,27 @@
 //! web node (`instance.node`) runs slim FrankenPHP containers backed by local Btrfs CoW workspace
 //! volumes cloned from snapshots incrementally pushed over Incus `:8444`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use orbit_firewall::policy::LanPeerPort;
 use orbit_incus::{
     DeviceRequest, Local, PeerTls, State, VolumeCopyScope, VolumePushRefresh, VolumeRequest,
 };
 use orbit_proto::ActionError;
 use orbit_proto::production::{
-    ExposedService, ExposedServiceKind, SplitCutoverPhase, SplitPushTarget, SplitWebAction,
+    ExposedService, ExposedServiceKind, SettleGrants, SplitCutoverPhase, SplitPushTarget,
+    SplitWebAction,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::super::super::roles::instances;
-use super::super::super::{Context, firewall};
+use super::super::super::Context;
+use super::super::super::firewall::grants::{self, End, Tuple};
+use super::super::super::roles::{Settings, instances};
 use super::super::phases::{Outcome, Phases, Step};
 use super::super::render::Web;
 use super::super::{
@@ -34,7 +37,7 @@ use super::flow::{
     Inventory, Record, Releases as _, Unit, UnitState, production_step_digest, short,
 };
 use super::node::{
-    FLAVOR, KEY, LinkCheck, Node, ORBIT_RELEASE_STAMP_FILE, StepMount, attach_shared,
+    FLAVOR, KEY, LinkCheck, Node, ORBIT_RELEASE_STAMP_FILE, Paths, StepMount, attach_shared,
     delete_container, ensure_volume, format_release_stamp, probe_public_rounds,
 };
 use super::{RouteSpec, is_commit, valid_shared};
@@ -207,14 +210,101 @@ pub(super) fn split_proxy_device_name(kind: ExposedServiceKind) -> String {
     format!("orbit-split-{}", kind.as_str())
 }
 
-/// Prefix of all `lan_peers.json` firewall rule keys owned by split Instance `id`.
-pub(super) fn split_lan_peer_prefix(id: u64) -> String {
-    format!("split-svc:{id}:")
+/// What the owners of all grants of split Instance `id` start with.
+pub(in crate::executor) fn grant_prefix(id: u64) -> String {
+    format!("{}{id}:", grants::SPLIT)
 }
 
-/// Key in `lan_peers.json` for one split worker exposed service rule.
-pub(super) fn split_lan_peer_key(id: u64, kind: ExposedServiceKind, host_port: u16) -> String {
-    format!("split-svc:{id}:{}:{host_port}", kind.as_str())
+/// What the owners of the grants of its release `sha` start with.
+pub(in crate::executor) fn release_grants(id: u64, sha: &str) -> String {
+    format!("{}{}:", grant_prefix(id), short(sha))
+}
+
+/// The Instance whose split worker release `owner` stands for.
+pub(in crate::executor) fn grant_instance(owner: &str) -> Option<u64> {
+    let rest = owner.strip_prefix(grants::SPLIT)?;
+    rest.split(':').next()?.parse().ok()
+}
+
+/// The grants that let the web node reach `services` of release `sha`, each with its owner. The owner names the web node's
+/// address too: while a rebind is unsettled, the former web node keeps its own.
+pub(in crate::executor) fn service_grants(
+    id: u64,
+    sha: &str,
+    services: &[ExposedService],
+) -> Result<Vec<(String, Tuple)>, ActionError> {
+    services
+        .iter()
+        .filter_map(|svc| Some((svc, svc.web_peer_ip?)))
+        .map(|(svc, source)| {
+            let port = NonZeroU16::new(svc.host_port)
+                .ok_or("exposed service host_port must be non-zero")?;
+            let owner = format!("{}{}:{source}", release_grants(id, sha), svc.kind.as_str());
+            let tuple = Tuple {
+                source,
+                destination: svc.listen_ip,
+                port,
+            };
+            Ok((owner, tuple))
+        })
+        .collect()
+}
+
+/// Where this node keeps what it knows of Instance `id`'s releases.
+pub(in crate::executor) fn release_folder(s: &Settings, id: u64) -> PathBuf {
+    Paths::new(s, id).private
+}
+
+/// The grants of the split services that an agent from before grants had open, as the records of their releases say. That
+/// agent kept them by Instance, service and port: `peers` are its entries. `folder` holds an Instance's records
+/// ([`release_folder`]).
+pub(in crate::executor) fn earlier_grants(
+    folder: &dyn Fn(u64) -> PathBuf,
+    peers: &BTreeMap<String, (Ipv4Addr, NonZeroU16)>,
+) -> Result<Vec<(String, Tuple)>, String> {
+    let instances: BTreeSet<u64> = peers.keys().filter_map(|key| grant_instance(key)).collect();
+    let mut out = Vec::new();
+    for id in instances {
+        let folder = folder(id);
+        let failed = |error: &dyn std::fmt::Display| format!("read {}: {error}", folder.display());
+        let files = match std::fs::read_dir(&folder) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(failed(&error)),
+        };
+        let releases = format!("instance-{id}-");
+        for file in files {
+            let file = file.map_err(|error| failed(&error))?;
+            let name = file.file_name().to_string_lossy().into_owned();
+            let Some(sha) = name
+                .strip_prefix(&releases)
+                .and_then(|rest| rest.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let bytes = std::fs::read(file.path()).map_err(|error| failed(&error))?;
+            let record: Record = serde_json::from_slice(&bytes).map_err(|error| failed(&error))?;
+            let open = |svc: &&ExposedService| {
+                let key = format!(
+                    "{}{}:{}",
+                    grant_prefix(id),
+                    svc.kind.as_str(),
+                    svc.host_port
+                );
+                peers
+                    .get(&key)
+                    .is_some_and(|(source, _)| svc.web_peer_ip == Some(*source))
+            };
+            let services: Vec<_> = record
+                .exposed_services
+                .iter()
+                .filter(open)
+                .cloned()
+                .collect();
+            out.extend(service_grants(id, sha, &services).map_err(|error| error.to_string())?);
+        }
+    }
+    Ok(out)
 }
 
 /// Snapshots in `existing` that are not in `keep` and may be pruned from `workspace-stage-<id>`.
@@ -532,6 +622,8 @@ fn check_worker_cutover(p: &WorkerCutoverParams) -> Result<(), String> {
             Err("params.transfer is required to restore quiesced work".into())
         }
         SplitCutoverPhase::QuiescePrevious | SplitCutoverPhase::RestoreQuiesced => Ok(()),
+        // It has params of its own.
+        SplitCutoverPhase::SettleGrants => Err("params.phase does not fit the others".into()),
         _ if p.transfer.is_some() => {
             Err("params.transfer belongs only to quiesce_previous and restore_quiesced".into())
         }
@@ -584,18 +676,21 @@ fn remove_device(project: &str, container: &str, device: &str) -> Result<(), Act
     .map_err(|f| ActionError::from(incus::incus_error(f)))
 }
 
+/// Attaches the proxy devices of release `sha`'s services and lets the web node reach them. The grants stay unsettled, and
+/// open, until the Hub knows which release the web node serves ([`settle_grants`]).
 fn install_exposed_services(
     node: &Node<'_>,
-    container: &str,
+    sha: &str,
     services: &[ExposedService],
 ) -> Result<(), ActionError> {
+    let container = node.name(sha);
     for svc in services {
         let dev_name = split_proxy_device_name(svc.kind);
         let listen = format!("tcp:{}:{}", svc.listen_ip, svc.host_port);
         let connect = format!("tcp:127.0.0.1:{}", svc.container_port);
         orbit_incus::device_ensure(&DeviceRequest {
             project: node.project_name().into(),
-            instance: container.into(),
+            instance: container.clone(),
             device: dev_name,
             timeout_ms: 60_000,
             config: Some(
@@ -611,23 +706,37 @@ fn install_exposed_services(
             ..DeviceRequest::default()
         })
         .map_err(incus::incus_error)?;
-
-        if let Some(web_ip) = svc.web_peer_ip
-            && web_ip.is_private()
-        {
-            let port = NonZeroU16::new(svc.host_port)
-                .ok_or("exposed service host_port must be non-zero")?;
-            let key = split_lan_peer_key(node.id(), svc.kind, svc.host_port);
-            firewall::set_lan_peer(
-                node.s(),
-                &key,
-                LanPeerPort {
-                    source: web_ip,
-                    port,
-                },
-            )?;
-        }
     }
+    for (owner, tuple) in service_grants(node.id(), sha, services)? {
+        grants::grant(node.s(), &owner, &[tuple], End::Unsettled)?;
+    }
+    Ok(())
+}
+
+/// Settles the grants of the Instance's worker releases by `live`, the release its web node at `web` really serves. A release that
+/// has a record here gets what the record says, so the grants of the one that serves come back if they were lost.
+fn settle_grants(
+    node: &mut Node<'_>,
+    live: Option<&str>,
+    web: Option<Ipv4Addr>,
+) -> Result<(), ActionError> {
+    let id = node.id();
+    let record = match live {
+        Some(live) => node.record(live)?,
+        None => None,
+    };
+    let services = match (live, &record) {
+        (Some(live), Some(record)) => Some(service_grants(id, live, &record.exposed_services)?),
+        _ => None,
+    };
+    let live = live.map(|live| release_grants(id, live));
+    grants::settle(
+        node.s(),
+        &grant_prefix(id),
+        live.as_deref(),
+        web,
+        services.as_deref(),
+    )?;
     Ok(())
 }
 
@@ -644,8 +753,8 @@ fn same_service_ports(current: &[ExposedService], next: &[ExposedService]) -> bo
 
 /// Rebinds the exposed services of the retained live worker release `sha` to the node its web release serves from: a
 /// split web transfer sends the release's own services with the listen and web peer addresses of the new web node.
-/// Ports never change. The proxy devices, the LAN firewall rules (keyed by port, so the new web peer replaces the
-/// old) and the release record follow, so a later rollback of this release reinstalls the moved peer.
+/// Ports never change. The proxy devices, the grants and the release record follow, so a later rollback of this release
+/// reinstalls the moved peer. The former web node keeps its grant until the Hub settles the move.
 fn rebind_exposed_services(
     node: &mut Node<'_>,
     sha: &str,
@@ -663,7 +772,7 @@ fn rebind_exposed_services(
             "the exposed services differ from the worker's live release beyond their peer addresses",
         ));
     }
-    install_exposed_services(node, &node.name(sha), services)?;
+    install_exposed_services(node, sha, services)?;
     if record.exposed_services != services {
         record.exposed_services = services.to_vec();
         node.save_record(sha, &record)?;
@@ -693,23 +802,6 @@ fn remove_exposed_proxy_devices(project: &str, container: &str) -> Result<(), Ac
     }
     for kind in [ExposedServiceKind::Ssr, ExposedServiceKind::Nightwatch] {
         remove_device(project, container, &split_proxy_device_name(kind))?;
-    }
-    Ok(())
-}
-
-fn remove_exposed_firewall_rules(
-    node: &Node<'_>,
-    removing: &[ExposedService],
-    keep: &[ExposedService],
-) -> Result<(), ActionError> {
-    let kept: BTreeSet<(ExposedServiceKind, u16)> =
-        keep.iter().map(|s| (s.kind, s.host_port)).collect();
-    for svc in removing {
-        if kept.contains(&(svc.kind, svc.host_port)) {
-            continue;
-        }
-        let key = split_lan_peer_key(node.id(), svc.kind, svc.host_port);
-        firewall::remove_lan_peer(node.s(), &key)?;
     }
     Ok(())
 }
@@ -855,15 +947,8 @@ pub fn split_worker_prepare(ctx: &Context, params: &Value) -> Result<Value, Acti
     })?;
 
     let candidate_name = node.name(&p.commit);
-    let prev_exposed = match &inventory.live {
-        Some(prev) => node
-            .record(prev)?
-            .map(|r| r.exposed_services)
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
 
-    // Clone candidate worker container, attach proxy devices + LAN firewall rules, and pre-warm exposed services.
+    // Clone candidate worker container, attach proxy devices + grants, and pre-warm exposed services.
     let prepare_candidate: Result<(String, String), ActionError> = (|| {
         phases.run("clone", || {
             // Clear any stale candidate left by an earlier failed attempt of this commit.
@@ -882,7 +967,7 @@ pub fn split_worker_prepare(ctx: &Context, params: &Value) -> Result<Value, Acti
         })?;
 
         phases.run("expose", || {
-            install_exposed_services(&node, &candidate_name, &p.exposed_services)?;
+            install_exposed_services(&node, &p.commit, &p.exposed_services)?;
             prewarm_exposed_services(node.project_name(), &candidate_name, &p.exposed_services)?;
             Ok(Outcome::Done(()))
         })?;
@@ -1017,8 +1102,7 @@ fi"#;
     let (staging_vol, snap) = match prepare_candidate {
         Ok(res) => res,
         Err(err) => {
-            // Best-effort cleanup of failed candidate worker & candidate LAN rules so worker stays clean.
-            let _ = remove_exposed_firewall_rules(&node, &p.exposed_services, &prev_exposed);
+            // Best-effort cleanup of the failed candidate worker. Its grants end when the Hub settles this deploy.
             let _ = delete_container(None, node.project_name(), &candidate_name);
             let _ = node.discard_seal(&p.operation);
             let _ = node.park_preparation();
@@ -1465,6 +1549,16 @@ pub fn split_web_deploy(ctx: &Context, params: &Value) -> Result<Value, ActionEr
 
 /// `instance.split_worker_cutover` (runs on `worker_node`).
 pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    if params["phase"] == json!(SplitCutoverPhase::SettleGrants) {
+        let p: SettleGrants = parse(params)?;
+        if p.live.as_deref().is_some_and(|live| !is_commit(live)) {
+            return Err("params.live must be a full commit id".into());
+        }
+        let mut node = Node::new(ctx, p.instance_id, None)?;
+        let _lock = node.lock()?;
+        settle_grants(&mut node, p.live.as_deref(), p.web_peer)?;
+        return Ok(json!({"settled": p.live}));
+    }
     let p: WorkerCutoverParams = parse(params)?;
     check_worker_cutover(&p)?;
 
@@ -1538,7 +1632,7 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
             })?;
             let old_container = node.name(&p.commit);
             node.resume(&p.commit)?;
-            install_exposed_services(&node, &old_container, &old_record.exposed_services)?;
+            install_exposed_services(&node, &p.commit, &old_record.exposed_services)?;
             prewarm_exposed_services(
                 node.project_name(),
                 &old_container,
@@ -1571,6 +1665,7 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                 "units": old_record.units,
             }))
         }
+        SplitCutoverPhase::SettleGrants => unreachable!("answered before"),
         SplitCutoverPhase::ActivateCandidate => {
             let candidate_name = node.name(&p.commit);
             let record = node.record(&p.commit)?;
@@ -1579,15 +1674,6 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
             } else {
                 p.units.clone()
             };
-            let candidate_exposed = if p.exposed_services.is_empty() {
-                record
-                    .as_ref()
-                    .map(|r| r.exposed_services.clone())
-                    .unwrap_or_default()
-            } else {
-                p.exposed_services.clone()
-            };
-
             node.resume(&p.commit)?;
             let active_units: Vec<String> = units
                 .iter()
@@ -1627,10 +1713,6 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
             if let Some(prev) = &previous
                 && prev != &p.commit
             {
-                let prev_exposed = node
-                    .record(prev)?
-                    .map(|r| r.exposed_services)
-                    .unwrap_or_default();
                 if !node.parked(prev)? {
                     node.thaw_if_frozen(prev)?;
                     if node.running(prev)? {
@@ -1644,7 +1726,6 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                     node.retire(prev)?;
                 }
                 remove_exposed_proxy_devices(node.project_name(), &node.name(prev))?;
-                remove_exposed_firewall_rules(&node, &prev_exposed, &candidate_exposed)?;
             }
 
             Ok(json!({
@@ -1655,13 +1736,6 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
         }
         SplitCutoverPhase::AbortCandidate => {
             let previous = p.previous.clone().or(inventory.live.clone());
-            let prev_exposed = match &previous {
-                Some(prev) => node
-                    .record(prev)?
-                    .map(|r| r.exposed_services)
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
             if let Some(prev) = &previous
                 && !p.previous_work.is_empty()
             {
@@ -1688,7 +1762,6 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                     let _ = node.stop_work(&p.commit, &candidate_units);
                 }
             }
-            remove_exposed_firewall_rules(&node, &candidate_exposed, &prev_exposed)?;
 
             let is_retained_old = p.action == Some(SplitWebAction::Rollback)
                 || inventory.old.as_deref() == Some(p.commit.as_str());
@@ -1733,20 +1806,30 @@ mod tests {
             split_proxy_device_name(ExposedServiceKind::Nightwatch),
             "orbit-split-nightwatch"
         );
-        assert_eq!(split_lan_peer_prefix(42), "split-svc:42:");
-        assert_eq!(
-            split_lan_peer_key(42, ExposedServiceKind::Ssr, 20_084),
-            "split-svc:42:ssr:20084"
-        );
-        assert_eq!(
-            split_lan_peer_key(42, ExposedServiceKind::Nightwatch, 24_084),
-            "split-svc:42:nightwatch:24084"
-        );
+        assert_eq!(release_grants(42, sha), "split-svc:42:abcdef012345:");
+        assert!(release_grants(42, sha).starts_with(&grant_prefix(42)));
+        assert_eq!(grant_instance(&release_grants(42, sha)), Some(42));
+        assert_eq!(grant_instance("bulk:42"), None);
         assert_eq!(ORBIT_RELEASE_STAMP_FILE, ".orbit-release");
         assert_eq!(
             format_release_stamp(sha, 42),
             format!("commit={sha}\ninstance_id=42\n")
         );
+    }
+
+    /// The Hub names the release that serves, or that none does, and nothing else.
+    #[test]
+    fn settling_refuses_anything_but_a_commit_or_none() {
+        let ctx = crate::executor::tests::ctx();
+        let mut params =
+            json!({"phase": "settle_grants", "instance_id": 7, "live": "main", "web_peer": null});
+        let error = split_worker_cutover(&ctx, &params).unwrap_err();
+        assert_eq!(error.message(), "params.live must be a full commit id");
+        params["live"] = json!(null);
+        params["commit"] = json!("a".repeat(40));
+        let error = split_worker_cutover(&ctx, &params).unwrap_err();
+        assert!(error.message().contains("commit"), "{error}");
+        assert!(!std::path::Path::new(&ctx.roles.state).exists());
     }
 
     #[test]

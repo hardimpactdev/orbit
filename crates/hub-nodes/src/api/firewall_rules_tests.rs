@@ -912,6 +912,8 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
             in_sync: Some(true),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
             wireguard_listen_port: NonZeroU16::new(port),
             applied: None,
         }),

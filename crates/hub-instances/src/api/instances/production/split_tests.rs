@@ -180,6 +180,7 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
                         "aborted": true,
                         "restored": st.worker_live,
                     })),
+                    "settle_grants" => Ok(json!({"settled": params["live"]})),
                     other => Err(orbit_proto::ActionError::from(format!(
                         "unexpected cutover phase {other}"
                     ))),
@@ -1532,4 +1533,171 @@ async fn split_deploy_bumps_incus_peer_port_past_coexistence_caddy_https_port(ap
         prepare[0].params["push_target"]["target_base_url"],
         format!("https://{WEB_LAN}:8445")
     );
+}
+
+/// The worker's agent keeps grants, as its first report says.
+fn keeps_grants(s: &crate::AppState, node: &str) {
+    let known = orbit_proto::state::KnownRoles {
+        capabilities: vec![orbit_proto::FIREWALL_GRANTS_CAPABILITY.into()],
+        ..Default::default()
+    };
+    s.node_states.record_known_roles(node, known);
+}
+
+/// What each settlement so far named as the release that serves, and the phase the worker was in last before it.
+fn settlements(agent: &Agent) -> Vec<(Value, String)> {
+    let runs = agent.runs();
+    let mut out = Vec::new();
+    let mut before = String::new();
+    for run in find_runs(&runs, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER) {
+        let phase = run.params["phase"].as_str().unwrap().to_owned();
+        if phase == "settle_grants" {
+            let sent: orbit_proto::production::SettleGrants =
+                serde_json::from_value(run.params.clone()).expect("the agent reads it");
+            assert_eq!(sent.web_peer, sent.live.is_some().then_some(WEB_LAN));
+            out.push((run.params["live"].clone(), before.clone()));
+        } else {
+            before = phase;
+        }
+    }
+    out
+}
+
+async fn release(s: &orbit_hub_core::testing::TestState, id: i64, commit: Option<&str>) -> Value {
+    let (what, body) = match commit {
+        Some(commit) => ("deploy", Some(json!({"commit": commit}))),
+        None => ("rollback", None),
+    };
+    let path = format!("/api/v1/instances/{id}/{what}");
+    let (status, body) = call(s, Method::POST, &path, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    wait_op(s, &body).await
+}
+
+#[laravel::test(app = split_app)]
+async fn every_split_deploy_and_rollback_ends_with_a_settlement_by_the_web_node(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+    // An earlier agent refuses the phase, so it is never asked.
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    assert_eq!(settlements(agent), []);
+
+    keeps_grants(&s, "worker");
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "succeeded");
+    assert_eq!(release(&s, id, None).await["status"], "succeeded");
+    let activated = "activate_candidate".to_owned();
+    assert_eq!(
+        settlements(agent),
+        [
+            (json!(COMMIT_2), activated.clone()),
+            (json!(COMMIT_1), activated)
+        ]
+    );
+}
+
+#[laravel::test(app = split_failing_web_app)]
+async fn an_abandoned_candidate_is_settled_by_the_release_that_still_serves(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+    keeps_grants(&s, "worker");
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
+    let (live, before) = settlements(agent).pop().unwrap();
+    assert_eq!(
+        (live, before.as_str()),
+        (json!(COMMIT_1), "abort_candidate")
+    );
+}
+
+#[laravel::test(app = split_worker_activate_fails_app)]
+async fn a_failed_activation_is_settled_by_the_release_the_web_node_switched_to(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+    keeps_grants(&s, "worker");
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
+    let (live, before) = settlements(agent).pop().unwrap();
+    assert_eq!(
+        (live, before.as_str()),
+        (json!(COMMIT_2), "activate_candidate")
+    );
+}
+
+#[laravel::test(app = split_web_unreachable_deploy_app)]
+async fn nothing_is_settled_while_nobody_knows_what_the_web_node_serves(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+    keeps_grants(&s, "worker");
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    assert_eq!(settlements(agent).len(), 1);
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
+    assert_eq!(settlements(agent).len(), 1);
+}
+
+/// A Hub that stopped in the middle of a deploy runs it again, and settles at its end. What it could not settle, the
+/// worker reports.
+#[laravel::test(app = split_app)]
+async fn an_interrupted_deploy_is_settled_after_a_hub_restart(app: Application) {
+    use crate::operations::{self, production::settle_reported_grants};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+    let input = json!({"instance_id": id, "commit": COMMIT_1, "origin": "manual"});
+    let op = operations::record("web", operations::kinds::instances::DEPLOY, input)
+        .await
+        .unwrap();
+    s.locks.release(op.id);
+    keeps_grants(&s, "worker");
+    operations::resume(&s, |state, op| {
+        operations::resumable(state, op).map(Into::into)
+    })
+    .await
+    .unwrap();
+    let ended = operations::wait_settled(&s, op.id, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(ended.status, db::Status::Succeeded, "{:?}", ended.error);
+    assert_eq!(settlements(agent).pop().unwrap().0, COMMIT_1);
+
+    let reports = |id: i64| {
+        let instances = std::collections::BTreeSet::from([u64::try_from(id).unwrap()]);
+        settle_reported_grants(crate::AppState::clone(&s), "worker".into(), instances);
+    };
+    let settled = async |count: usize| {
+        for _ in 0..100 {
+            if settlements(agent).len() == count {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(settlements(agent).len(), count);
+        settlements(agent).pop().unwrap().0
+    };
+    // While an Operation holds the Instance, what it is about to serve is not known, and it settles that itself.
+    let key = crate::locks::Key::new(crate::locks::ResourceKind::Instance, id.to_string());
+    let running = s.locks.try_claim([key]).unwrap();
+    reports(id);
+    drop(running);
+    reports(id);
+    assert_eq!(settled(2).await, COMMIT_1);
+    // A repeated report does not repeat the question at once.
+    reports(id);
+    // An Instance that is gone serves nothing.
+    reports(id + 1000);
+    assert_eq!(settled(3).await, Value::Null);
 }

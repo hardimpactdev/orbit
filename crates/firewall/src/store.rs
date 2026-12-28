@@ -15,7 +15,7 @@ pub use orbit_proto::firewall::Report;
 use crate::Failure;
 pub use crate::nft::Rule as LiveRule;
 use crate::nft::{Chain, Element, Ruleset, Set};
-use crate::policy;
+use crate::policy::{self, grants, grants::Grant};
 use crate::rules::{self, FirewallRule, Verdict};
 
 /// What the kernel holds of one table, read back.
@@ -58,6 +58,19 @@ pub trait Netfilter {
     ///
     /// `firewall.read_failed`.
     fn read(&self, table: &str) -> Result<Live, Failure>;
+    /// Puts `add` into one set of a table, in place of elements with the same keys, and takes `remove` out, in one
+    /// transaction that changes nothing else.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.apply_failed` when the kernel refuses the batch; nothing changed then.
+    fn change_elements(
+        &self,
+        table: &str,
+        set: &str,
+        add: &[Element],
+        remove: &[Element],
+    ) -> Result<(), Failure>;
 }
 
 /// The firewall of one node. The caller serializes access across policy selection and mutation.
@@ -73,6 +86,8 @@ pub struct Firewall<N> {
     pub policy: policy::HostPolicy,
     /// What is left of an emergency opening, which every load of the table takes along.
     pub emergency: Option<policy::emergency::Opening>,
+    /// The temporary grants with the time each has left, which every load of the table takes along.
+    pub grants: Vec<Grant>,
 }
 
 /// How the node's own policy answers a rule an operator adds.
@@ -147,10 +162,11 @@ impl<N> Firewall<N> {
         }
         let (input, forward) = rules::table_rules(&self.rules);
         let mut ruleset = policy::render_with_policy(&self.table, &input, &forward, &self.policy)?;
-        if self.policy.mode == policy::PolicyMode::Enforce
-            && let Some(emergency) = &self.emergency
-        {
-            ruleset.elements.extend(emergency.elements()?);
+        if self.policy.mode == policy::PolicyMode::Enforce {
+            if let Some(emergency) = &self.emergency {
+                ruleset.elements.extend(emergency.elements()?);
+            }
+            ruleset.elements.extend(grants::elements(&self.grants)?);
         }
         Ok(Some(ruleset))
     }
@@ -227,6 +243,49 @@ impl<N: Netfilter> Firewall<N> {
         }
     }
 
+    /// Makes the kernel hold exactly [`Self::grants`], and answers whether it changed anything. Only the elements that
+    /// differ change, never the table. A table that has no set for them, because it is another build's or was never
+    /// loaded, is loaded whole.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sync`].
+    pub fn sync_grants(&self) -> Result<bool, Failure> {
+        let live = self.netfilter.read(&self.table)?;
+        if live.sets.contains(&grants::set()) {
+            self.place_grants(&live)
+        } else {
+            self.sync()
+        }
+    }
+
+    fn place_grants(&self, live: &Live) -> Result<bool, Failure> {
+        let wanted = grants::elements(&self.grants)?;
+        let held: Vec<&Element> = live
+            .elements
+            .iter()
+            .filter(|(set, element)| set == grants::SET && element.expires_ms != Some(0))
+            .map(|(_, element)| element)
+            .collect();
+        let add: Vec<Element> = wanted
+            .iter()
+            .map(|(_, element)| element)
+            .filter(|element| !held.iter().any(|held| lasts_as_long(held, element)))
+            .cloned()
+            .collect();
+        let remove: Vec<Element> = held
+            .into_iter()
+            .filter(|held| !wanted.iter().any(|(_, wanted)| wanted.key == held.key))
+            .cloned()
+            .collect();
+        if add.is_empty() && remove.is_empty() {
+            return Ok(false);
+        }
+        self.netfilter
+            .change_elements(&self.table, grants::SET, &add, &remove)?;
+        Ok(true)
+    }
+
     fn load(&self, ruleset: &Ruleset) -> Result<(), Failure> {
         self.netfilter.replace(ruleset)?;
         if matches(&self.netfilter.read(&self.table)?, ruleset) {
@@ -238,8 +297,8 @@ impl<N: Netfilter> Firewall<N> {
         ))
     }
 
-    /// Makes the kernel's table match the policy and rules, and answers whether it changed anything. A table that already
-    /// matches is left as it is, so its counters stay.
+    /// Makes the kernel's table match the policy, rules and grants, and answers whether it changed anything. A table that
+    /// already matches is left as it is, so its counters stay.
     ///
     /// # Errors
     ///
@@ -267,7 +326,12 @@ impl<N: Netfilter> Firewall<N> {
             }
             Some(ruleset) => {
                 if matches(&live, &ruleset) {
-                    return Ok(false);
+                    // A match says nothing about the grants that end.
+                    return if ruleset.sets.contains(&grants::set()) {
+                        self.place_grants(&live)
+                    } else {
+                        Ok(false)
+                    };
                 }
                 self.load(&ruleset)?;
                 Ok(true)
@@ -276,10 +340,21 @@ impl<N: Netfilter> Firewall<N> {
     }
 }
 
+/// Whether the kernel's element `held` is `wanted` with the same end. Both count down, and are read a moment apart.
+fn lasts_as_long(held: &Element, wanted: &Element) -> bool {
+    const APART_MS: u64 = 2_000;
+    held.key == wanted.key
+        && match (held.expires_ms, wanted.expires_ms) {
+            (None, None) => true,
+            (Some(held), Some(wanted)) => held.abs_diff(wanted) <= APART_MS,
+            _ => false,
+        }
+}
+
 /// Chain dump order is immaterial. Rule order within each chain affects packet verdicts.
 /// The decoder represents a counter by its presence, independent of packet and byte totals.
-/// An element that expires is an emergency opening and no part of the policy. Those that stay are the wanted ones, each
-/// in its own set.
+/// An element that expires is an emergency opening or a temporary grant and no part of the policy. Those that stay are the
+/// wanted ones, each in its own set.
 pub fn matches(live: &Live, ruleset: &Ruleset) -> bool {
     // The kernel may dump an element twice.
     fn fixed(elements: &[(String, Element)]) -> BTreeSet<(&str, &[u8])> {

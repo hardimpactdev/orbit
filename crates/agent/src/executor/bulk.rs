@@ -1,34 +1,40 @@
 //! This node's part of a transfer over the bulk lane ([`orbit_agent::lane`]): the Hub's public key it pins, and
 //! `bulk.offer`, `bulk.fetch` and `bulk.release`. The node serves an artifact it staged to the one node the Hub's ticket
-//! names, or reads one as that node and holds it for the order that uses it. While an artifact is offered, the firewall
-//! admits that node's addresses to the bulk port. The offer is stored beside the artifact, so a restarted agent goes on
-//! with it.
+//! names, or reads one as that node and holds it for the order that uses it. Until its ticket ends, the firewall admits
+//! that node's addresses to the bulk port ([`grants`]). The offer is stored beside the artifact, so a restarted agent goes
+//! on with it.
+//!
+//! The bulk port is open only on the addresses that the Hub's snapshot names for peers ([`Listeners`]).
 //!
 //! `node.converge` and `role.add` carry the key ([`HubKey`]). A node without one takes no ticket, so the Hub sends it none
 //! of these orders until it reports the key it pinned.
 
-use std::net::Ipv4Addr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::DateTime;
 use orbit_agent::lane::{HubKey, Lane, mismatch};
 use orbit_bulk::Error;
 use orbit_bulk::staging::Stored;
-use orbit_firewall::policy::LanPeerPort;
 use orbit_proto::ActionError;
 use orbit_proto::bulk::{Fetch, HUB_KEY_VAR, Offer, PEER_PATH, Release, parse_hub_key};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use super::firewall::grants::{self, BULK, End, Tuple};
 use super::{Context, firewall, role::parse_env_file, roles::Settings};
 
 /// In a staged artifact's folder: its [`Offer`].
 const OFFER: &str = "offer.json";
 /// The longest one fetch may take.
 const FETCH: Duration = Duration::from_secs(3600);
-/// How long this node waits before it opens its bulk port again.
-const REOPEN: Duration = Duration::from_secs(60);
+/// How long this node waits before it tries an address again that is not up.
+const REOPEN: Duration = Duration::from_secs(5);
+/// How often it looks after open ones.
+const LOOK: Duration = Duration::from_secs(60);
 
 /// This node's end of the bulk lane.
 pub(super) fn lane(ctx: &Context) -> Result<&Arc<Lane>, String> {
@@ -67,28 +73,44 @@ fn read<T: DeserializeOwned>(params: &Value, order: &str) -> Result<T, ActionErr
     T::deserialize(params).map_err(|_| format!("the params are none of a {order} order").into())
 }
 
-/// `lan_peers.json`'s entries of the addresses an offer of `artifact` admits. An artifact's name holds no colon.
-fn peers_of(artifact: &str) -> String {
-    format!("{}{artifact}:", firewall::BULK_LAN_PEER_PREFIX)
-}
-
-fn admit(settings: &Settings, artifact: &str, from: &[Ipv4Addr]) -> Result<(), String> {
+/// Lets `from` in to this node's addresses for `artifact` until its ticket ends. An address that the Hub names later is
+/// added then ([`serve`]).
+fn admit(
+    settings: &Settings,
+    artifact: &str,
+    from: &[Ipv4Addr],
+    expires_at: i64,
+) -> Result<(), String> {
     let port = firewall::bulk_port(settings);
-    let peers: Vec<_> = from
-        .iter()
-        .map(|&source| {
-            let key = format!("{}{source}", peers_of(artifact));
-            (key, LanPeerPort { source, port })
+    let tuples: Vec<_> = grants::peer_addresses(settings)
+        .into_iter()
+        .flat_map(|destination| {
+            from.iter().map(move |&source| Tuple {
+                source,
+                destination,
+                port,
+            })
         })
         .collect();
-    firewall::set_lan_peers(settings, &peers)
+    let until = DateTime::from_timestamp(expires_at, 0).ok_or("the ticket has no readable end")?;
+    grants::grant(
+        settings,
+        &format!("{BULK}{artifact}"),
+        &tuples,
+        End::Until(until),
+    )
 }
 
-/// Removes a staged artifact, its offer and its firewall rules. Every part may be gone already.
-fn drop_staged(lane: &Lane, settings: &Settings, artifact: &str) -> Result<(), Error> {
+/// Removes a staged artifact and its offer. Every part may be gone already.
+fn drop_staged(lane: &Lane, artifact: &str) -> Result<(), Error> {
     lane.stop_offer(artifact);
-    let removed = lane.staged().remove(artifact);
-    firewall::remove_lan_peers_with_prefix(settings, &peers_of(artifact)).map_err(Error::Local)?;
+    lane.staged().remove(artifact)
+}
+
+/// [`drop_staged`], and ends what the offer admitted.
+fn withdraw(lane: &Lane, settings: &Settings, artifact: &str) -> Result<(), Error> {
+    let removed = drop_staged(lane, artifact);
+    grants::release(settings, &format!("{BULK}{artifact}")).map_err(Error::Local)?;
     removed
 }
 
@@ -96,12 +118,13 @@ fn drop_staged(lane: &Lane, settings: &Settings, artifact: &str) -> Result<(), E
 fn admit_offer(lane: &Arc<Lane>, settings: &Settings, offer: &Offer) -> Result<String, Error> {
     let ticket = lane.check_offer(&offer.ticket)?;
     let artifact = ticket.artifact_id.clone();
-    admit(settings, &artifact, &offer.from).map_err(Error::Local)?;
+    admit(settings, &artifact, &offer.from, ticket.expires_at).map_err(Error::Local)?;
     let ended = {
-        let (lane, settings, artifact) = (Arc::clone(lane), settings.clone(), artifact.clone());
+        let (lane, artifact) = (Arc::clone(lane), artifact.clone());
         move || {
             tracing::info!(%artifact, "a bulk ticket expired; dropping its artifact");
-            if let Err(error) = drop_staged(&lane, &settings, &artifact) {
+            // The grant ends by itself: a transfer that still runs goes on.
+            if let Err(error) = drop_staged(&lane, &artifact) {
                 tracing::warn!(%artifact, %error, "drop an expired artifact");
             }
         }
@@ -114,11 +137,16 @@ fn admit_offer(lane: &Arc<Lane>, settings: &Settings, offer: &Offer) -> Result<S
 pub fn offer(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let offer: Offer = read(params, "bulk.offer")?;
     let lane = lane(ctx)?;
-    let artifact = admit_offer(lane, &ctx.roles, &offer).map_err(|e| error(&e))?;
-    let dir = lane.staged().dir(&artifact).map_err(|e| error(&e))?;
-    let path = dir.join(OFFER);
+    let ticket = lane.check_offer(&offer.ticket).map_err(|e| error(&e))?;
+    let staged = lane.staged().dir(&ticket.artifact_id);
+    let path = staged.map_err(|e| error(&e))?.join(OFFER);
+    // First: whoever follows a change of this node's addresses must find it.
     orbit_atomic_file::publish_file(&path, json!(offer).to_string().as_bytes(), 0o600)
         .map_err(|e| format!("write {}: {e}", path.display()))?;
+    let artifact = admit_offer(lane, &ctx.roles, &offer).map_err(|e| {
+        let _ = std::fs::remove_file(&path);
+        error(&e)
+    })?;
     Ok(json!({"artifact": artifact}))
 }
 
@@ -141,39 +169,136 @@ pub fn release(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let release: Release = read(params, "bulk.release")?;
     let lane = lane(ctx)?;
     lane.discard(&release.artifact);
-    drop_staged(lane, &ctx.roles, &release.artifact).map_err(|e| error(&e))?;
+    withdraw(lane, &ctx.roles, &release.artifact).map_err(|e| error(&e))?;
     Ok(json!({"artifact": release.artifact}))
 }
 
-/// Opens the bulk port on every address: a peer on the same LAN reads over that, and the firewall lets in only the peer
-/// of an offer.
-fn bind(settings: &Settings) -> std::io::Result<std::net::TcpListener> {
-    let port = firewall::bulk_port(settings);
-    let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port.get()))?;
+/// The bulk port on each of this node's addresses that peers dial, and on no other. A transfer goes on over its connection
+/// when its listener closes.
+#[derive(Default)]
+struct Listeners(BTreeMap<SocketAddrV4, Listening>);
+
+enum Listening {
+    Open(tokio::task::JoinHandle<()>),
+    /// Why it is not, so that the log says it once.
+    Closed(String),
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        if let Self::Open(task) = self {
+            task.abort();
+        }
+    }
+}
+
+impl Listeners {
+    /// Opens what of `wanted` is not open and closes everything else. One that cannot open keeps none of the others
+    /// waiting. Answers whether it opened any.
+    fn follow(
+        &mut self,
+        wanted: &BTreeSet<SocketAddrV4>,
+        serve: impl Fn(TcpListener) -> tokio::task::JoinHandle<()>,
+    ) -> bool {
+        self.0.retain(|address, _| wanted.contains(address));
+        let mut opened = false;
+        for &address in wanted {
+            let held = self.0.get(&address);
+            if matches!(held, Some(Listening::Open(task)) if !task.is_finished()) {
+                continue;
+            }
+            let now = match bind(address) {
+                Ok(listener) => {
+                    tracing::info!(%address, "the bulk port is open");
+                    opened = true;
+                    Listening::Open(serve(listener))
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    if !matches!(held, Some(Listening::Closed(known)) if *known == error) {
+                        tracing::warn!(%address, %error, "no peer can read from this node at this address yet");
+                    }
+                    Listening::Closed(error)
+                }
+            };
+            self.0.insert(address, now);
+        }
+        opened
+    }
+
+    fn complete(&self) -> bool {
+        let mut all = self.0.values();
+        all.all(|listening| matches!(listening, Listening::Open(_)))
+    }
+}
+
+fn bind(address: SocketAddrV4) -> std::io::Result<TcpListener> {
+    if address.ip().is_unspecified() {
+        return Err(std::io::Error::other(
+            "a wildcard is none of this node's addresses",
+        ));
+    }
+    let listener = TcpListener::bind(address)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
 
-/// Serves this node's staged artifacts for as long as the agent runs. A port that cannot open, or closes, is logged and
-/// opened again: no peer reads from this node until then, and its other work goes on.
+/// Where this node listens for its peers now. Nowhere before the first snapshot that names its addresses.
+fn addresses(settings: &Settings) -> BTreeSet<SocketAddrV4> {
+    let port = firewall::bulk_port(settings).get();
+    grants::peer_addresses(settings)
+        .into_iter()
+        .map(|ip| SocketAddrV4::new(ip, port))
+        .collect()
+}
+
+/// Serves this node's staged artifacts for as long as the agent runs, on the addresses that the Hub names. It follows
+/// their changes, for the offers that run too, and tries one that is not up again.
 pub async fn serve(lane: Arc<Lane>, settings: Settings) {
+    let mut listeners = Listeners::default();
+    let mut last = BTreeSet::new();
     loop {
-        let ended = match bind(&settings) {
-            Ok(listener) => Arc::clone(&lane).listen(listener).await,
-            Err(error) => format!("open the bulk port: {error}"),
-        };
-        tracing::error!(error = %ended, "no peer can read from this node; opening the bulk port again in a minute");
-        tokio::time::sleep(REOPEN).await;
+        let mut changed = std::pin::pin!(grants::changed());
+        changed.as_mut().enable();
+        let wanted = addresses(&settings);
+        let opened = listeners.follow(&wanted, |listener| {
+            let lane = Arc::clone(&lane);
+            tokio::spawn(async move {
+                let ended = lane.listen(listener).await;
+                tracing::error!(error = %ended, "a bulk listener ended");
+            })
+        });
+        if opened || wanted != last {
+            let (lane, settings) = (Arc::clone(&lane), settings.clone());
+            let done = tokio::task::spawn_blocking(move || readmit(&lane, &settings)).await;
+            match done.map_err(|e| e.to_string()).flatten() {
+                Ok(()) => last = wanted,
+                Err(error) => {
+                    tracing::warn!(%error, "let peers in at this node's changed addresses");
+                }
+            }
+        }
+        let pause = if listeners.complete() { LOOK } else { REOPEN };
+        let _ = tokio::time::timeout(pause, changed).await;
     }
 }
 
-/// Goes on with the offers a former run of the agent stored, and drops the expired ones with their firewall rules.
-pub fn resume(lane: &Arc<Lane>, settings: &Settings) {
-    if let Err(error) =
-        firewall::remove_lan_peers_with_prefix(settings, firewall::BULK_LAN_PEER_PREFIX)
-    {
-        tracing::warn!(%error, "close the bulk port to former peers");
+/// Admits the peer of every stored offer to the addresses this node has now.
+fn readmit(lane: &Lane, settings: &Settings) -> Result<(), String> {
+    for artifact in lane.staged().names().unwrap_or_default() {
+        let stored = lane.staged().dir(&artifact).ok();
+        if let Some(offer) = stored.and_then(|dir| read_offer(&dir.join(OFFER)))
+            && let Ok(ticket) = lane.check_offer(&offer.ticket)
+        {
+            admit(settings, &artifact, &offer.from, ticket.expires_at)?;
+        }
     }
+    grants::refresh(settings)
+}
+
+/// Goes on with the offers a former run of the agent stored, and drops the expired ones with what they admitted.
+pub fn resume(lane: &Arc<Lane>, settings: &Settings) {
+    let mut offered = BTreeSet::new();
     for artifact in lane.staged().names().unwrap_or_default() {
         let stored = lane.staged().dir(&artifact).ok();
         let Some(offer) = stored.and_then(|dir| read_offer(&dir.join(OFFER))) else {
@@ -181,14 +306,21 @@ pub fn resume(lane: &Arc<Lane>, settings: &Settings) {
             continue;
         };
         match admit_offer(lane, settings, &offer) {
-            Ok(_) => tracing::info!(%artifact, "offering a staged artifact again"),
+            Ok(_) => {
+                tracing::info!(%artifact, "offering a staged artifact again");
+                offered.insert(format!("{BULK}{artifact}"));
+            }
             Err(error) => {
                 tracing::info!(%artifact, %error, "dropping a staged artifact whose offer ended");
-                if let Err(error) = drop_staged(lane, settings, &artifact) {
+                if let Err(error) = drop_staged(lane, &artifact) {
                     tracing::warn!(%artifact, %error, "drop a staged artifact");
                 }
             }
         }
+    }
+    let former = |owner: &str| owner.starts_with(BULK) && !offered.contains(owner);
+    if let Err(error) = grants::release_all(settings, former) {
+        tracing::warn!(%error, "close the bulk port to former peers");
     }
 }
 
@@ -343,9 +475,9 @@ mod tests {
         }
     }
 
-    /// A staged export stays offered across a restart, which closes the bulk port to former peers first, and goes with its
-    /// rules on release. What a failed or finished transfer left on a destination goes with the same order. This node's
-    /// firewall was never restored, so no rule reaches the host's.
+    /// A staged export stays offered across a restart, which closes the bulk port to former peers, and goes with its grant
+    /// on release. What a failed or finished transfer left on a destination goes with the same order. This node's
+    /// firewall was never restored, so no grant reaches the host's.
     #[test]
     fn an_offer_survives_a_restart_and_a_release_leaves_nothing() {
         use orbit_bulk::identity::Principal;
@@ -392,18 +524,20 @@ mod tests {
             };
             SignedTicket(ticket.sign(&hub))
         };
-        let port = orbit_proto::firewall::BULK_PEER_PORT;
-        let stored = |keys: &[&str]| {
-            let peer = LanPeerPort {
-                source: Ipv4Addr::new(10, 44, 0, 2),
-                port,
-            };
-            let rules: std::collections::BTreeMap<_, _> =
-                keys.iter().map(|key| (*key, peer)).collect();
-            let body = serde_json::to_vec(&rules).unwrap();
-            std::fs::write(state.join("lan_peers.json"), body).unwrap();
+        let stored = |owners: &[&str]| {
+            let until = json!({"until": DateTime::from_timestamp(now + 600, 0)});
+            let owners: serde_json::Map<_, _> = owners
+                .iter()
+                .map(|owner| ((*owner).to_owned(), until.clone()))
+                .collect();
+            let tuple = json!({
+                "source": "10.44.0.2", "destination": "10.44.0.1", "port": 4460, "owners": owners,
+            });
+            let body = json!({"grants": [tuple]}).to_string();
+            std::fs::create_dir_all(state.join("firewall")).unwrap();
+            std::fs::write(state.join("firewall/grants.json"), body).unwrap();
         };
-        let peers = || std::fs::read_to_string(state.join("lan_peers.json")).unwrap();
+        let owners = || std::fs::read_to_string(state.join("firewall/grants.json")).unwrap();
         let staged = |ctx: &Context| ctx.lane.as_ref().unwrap().staged().names().unwrap();
 
         let answer = offer(
@@ -413,27 +547,125 @@ mod tests {
         .unwrap();
         assert_eq!(answer, json!({"artifact": "transfer-1"}));
 
-        stored(&["bulk:former:10.44.0.2", "incus-peer:w"]);
+        stored(&["bulk:former", "bulk:transfer-1", "incus-peer:w"]);
         ctx.lane = Some(lane());
         resume(ctx.lane.as_ref().unwrap(), &ctx.roles);
         assert_eq!(staged(&ctx), ["transfer-1"]);
-        assert!(!peers().contains("bulk:") && peers().contains("incus-peer:w"));
+        assert!(!owners().contains("bulk:former") && owners().contains("incus-peer:w"));
+        assert!(
+            owners().contains("bulk:transfer-1"),
+            "it stays open meanwhile"
+        );
 
-        stored(&[
-            "bulk:transfer-1:10.44.0.2",
-            "bulk:transfer-2:10.44.0.2",
-            "incus-peer:w",
-        ]);
+        stored(&["bulk:transfer-1", "bulk:transfer-2", "incus-peer:w"]);
 
         let received = ctx.lane.as_ref().unwrap().received().clone();
         received.incoming("transfer-1", artifact.clone()).unwrap();
         for _ in 0..2 {
             release(&ctx, &json!({"artifact": "transfer-1"})).unwrap();
             assert!(staged(&ctx).is_empty() && received.names().unwrap().is_empty());
-            assert!(!peers().contains("bulk:transfer-1:"), "{}", peers());
-            assert!(peers().contains("bulk:transfer-2:") && peers().contains("incus-peer:w"));
+            assert!(!owners().contains("bulk:transfer-1"), "{}", owners());
+            assert!(owners().contains("bulk:transfer-2") && owners().contains("incus-peer:w"));
         }
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn listeners() -> (
+        Listeners,
+        impl Fn(TcpListener) -> tokio::task::JoinHandle<()>,
+    ) {
+        // Greets whoever connects, and keeps the connection for as long as they do.
+        let serve = |listener: TcpListener| {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (mut read, mut write) = stream.split();
+                        let _ = tokio::io::copy(&mut read, &mut write).await;
+                    });
+                }
+            })
+        };
+        (Listeners::default(), serve)
+    }
+
+    async fn echoes(stream: &mut tokio::net::TcpStream) -> bool {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut byte = [7];
+        stream.write_all(&byte).await.is_ok() && stream.read_exact(&mut byte).await.is_ok()
+    }
+
+    /// The addresses of a node with WireGuard only, with WireGuard and a LAN, and with a private host address only, as the
+    /// Hub names them. Here they are loopback ones, which the machine holds.
+    #[tokio::test]
+    async fn the_bulk_port_is_open_on_the_named_addresses_and_follows_them() {
+        let port = {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let [wireguard, lan, host] = [2, 3, 4].map(|last| Ipv4Addr::new(127, 0, 0, last));
+        let set = |ips: &[Ipv4Addr]| -> BTreeSet<_> {
+            ips.iter().map(|ip| SocketAddrV4::new(*ip, port)).collect()
+        };
+        let connect = async |ip| tokio::net::TcpStream::connect((ip, port)).await;
+        let (mut listeners, serve) = listeners();
+        assert!(!listeners.follow(&set(&[]), &serve) && listeners.complete());
+        for named in [vec![wireguard], vec![wireguard, lan], vec![host]] {
+            assert!(listeners.follow(&set(&named), &serve) && listeners.complete());
+            tokio::task::yield_now().await;
+            for ip in [Ipv4Addr::LOCALHOST, wireguard, lan, host] {
+                assert_eq!(
+                    connect(ip).await.is_ok(),
+                    named.contains(&ip),
+                    "{named:?} {ip}"
+                );
+            }
+            assert!(!listeners.follow(&set(&named), &serve), "a repeat");
+        }
+        // A transfer that runs finishes on its connection when the address goes.
+        let mut running = connect(host).await.unwrap();
+        assert!(echoes(&mut running).await);
+        assert!(listeners.follow(&set(&[lan]), &serve));
+        tokio::task::yield_now().await;
+        assert!(connect(host).await.is_err() && echoes(&mut running).await);
+    }
+
+    #[tokio::test]
+    async fn one_missing_address_does_not_stop_the_others() {
+        let here = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let taken = here.local_addr().unwrap().port();
+        // No interface holds this one, and the other is taken for now.
+        let missing = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), taken);
+        let busy = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), taken);
+        let free = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), taken);
+        let wanted = BTreeSet::from([missing, busy, free]);
+        let (mut listeners, serve) = listeners();
+        assert!(listeners.follow(&wanted, &serve));
+        assert!(!listeners.complete());
+        assert!(tokio::net::TcpStream::connect(free).await.is_ok());
+        drop(here);
+        assert!(listeners.follow(&wanted, &serve), "tried again");
+        assert!(tokio::net::TcpStream::connect(busy).await.is_ok());
+        assert!(!listeners.complete());
+    }
+
+    #[test]
+    fn bulk_never_binds_a_wildcard() {
+        let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+        assert!(bind(any).is_err());
+        // Before the first snapshot that names an address, it listens nowhere.
+        let ctx = crate::executor::tests::ctx();
+        assert!(addresses(&ctx.roles).is_empty());
+        let folder = Path::new(&ctx.roles.state).join("firewall");
+        std::fs::create_dir_all(&folder).unwrap();
+        let held = json!({
+            "mode": "enforce", "revision": 3, "rules": [], "transport_ports": null, "cluster_lan": [],
+            "peer_addresses": ["10.44.0.1", "192.168.6.10"],
+        });
+        std::fs::write(folder.join("rules.json"), held.to_string()).unwrap();
+        let named = ["10.44.0.1:4460", "192.168.6.10:4460"].map(|text| text.parse().unwrap());
+        assert_eq!(addresses(&ctx.roles), BTreeSet::from(named));
+        let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
 
     #[test]

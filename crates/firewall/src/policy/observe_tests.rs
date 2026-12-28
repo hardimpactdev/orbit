@@ -43,6 +43,16 @@ impl Netfilter for Kernel {
                 ..Live::default()
             }))
     }
+
+    fn change_elements(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[Element],
+        _: &[Element],
+    ) -> Result<(), Failure> {
+        unreachable!("rules fill the observation")
+    }
 }
 
 impl Observer for Kernel {

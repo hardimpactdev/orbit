@@ -12,6 +12,8 @@ use super::*;
 struct Kernel {
     tables: RefCell<Vec<Ruleset>>,
     replaces: Cell<u32>,
+    /// The elements added or removed without a new table.
+    changes: Cell<usize>,
     removes: Cell<u32>,
     refuse: Cell<bool>,
 }
@@ -25,6 +27,29 @@ impl Netfilter for &Kernel {
         let mut tables = self.tables.borrow_mut();
         tables.retain(|t| t.table != ruleset.table);
         tables.push(ruleset.clone());
+        Ok(())
+    }
+
+    fn change_elements(
+        &self,
+        table: &str,
+        set: &str,
+        add: &[Element],
+        remove: &[Element],
+    ) -> Result<(), Failure> {
+        self.changes
+            .set(self.changes.get() + add.len() + remove.len());
+        let mut tables = self.tables.borrow_mut();
+        let table = tables.iter_mut().find(|t| t.table == table).unwrap();
+        table.elements.retain(|(name, held)| {
+            name != set
+                || !add
+                    .iter()
+                    .chain(remove)
+                    .any(|changed| changed.key == held.key)
+        });
+        let add = add.iter().map(|element| (set.to_owned(), element.clone()));
+        table.elements.extend(add);
         Ok(())
     }
 
@@ -63,6 +88,7 @@ fn enforce_firewall(kernel: &Kernel, policy: policy::HostPolicy) -> Firewall<&Ke
         rules: Vec::new(),
         policy,
         emergency: None,
+        grants: Vec::new(),
     }
 }
 
@@ -498,4 +524,50 @@ fn an_element_that_expires_is_no_difference_and_one_that_stays_is() {
     assert_eq!(fw.observe().unwrap(), observed(true, false));
     kernel.tables.borrow_mut()[0].sets.pop();
     assert!(!fw.observe().unwrap().in_sync);
+}
+
+fn granted(last: u8, left: Option<u64>) -> Grant {
+    Grant {
+        interface: "wg0".into(),
+        source: [10, 44, 0, last].into(),
+        destination: [10, 44, 0, 1].into(),
+        port: 4460.try_into().unwrap(),
+        left: left.map(std::time::Duration::from_secs),
+    }
+}
+
+#[test]
+fn grant_change_does_not_replace_the_table() {
+    let kernel = Kernel::default();
+    let mut firewall = firewall(&kernel);
+    firewall.policy = policy::HostPolicy::enforce();
+    assert!(firewall.sync().unwrap());
+    for (grants, changes) in [
+        (vec![granted(2, Some(60))], 1),
+        (vec![granted(2, Some(60)), granted(3, None)], 2),
+        // A repeat finds them as they are. Another end changes that one alone.
+        (vec![granted(2, Some(59)), granted(3, None)], 2),
+        (vec![granted(2, Some(600)), granted(3, None)], 3),
+        (vec![granted(3, None)], 4),
+        // One whose time is over is none.
+        (vec![granted(3, None), granted(4, Some(0))], 4),
+        (vec![], 5),
+    ] {
+        let before = kernel.changes.get();
+        firewall.grants = grants;
+        assert_eq!(firewall.sync_grants().unwrap(), changes > before);
+        assert_eq!((kernel.changes.get(), kernel.replaces.get()), (changes, 1));
+        assert!(firewall.observe().unwrap().in_sync);
+    }
+    // Only one that stays belongs to the table. A repair brings the others back all the same, on their own.
+    firewall.grants = vec![granted(5, Some(60))];
+    assert!(firewall.observe().unwrap().in_sync);
+    assert!(firewall.sync().unwrap() && !firewall.sync().unwrap());
+    assert_eq!((kernel.changes.get(), kernel.replaces.get()), (6, 1));
+    firewall.grants = vec![granted(5, None)];
+    assert!(!firewall.observe().unwrap().in_sync);
+    assert!(firewall.sync().unwrap() && kernel.replaces.get() == 2);
+    // A table of another build has no set for them.
+    kernel.tables.borrow_mut()[0].sets.clear();
+    assert!(firewall.sync_grants().unwrap() && kernel.replaces.get() == 3);
 }

@@ -45,6 +45,9 @@ sequenceDiagram
     N->>GW: Ask to confirm the revision<br/>new connection · orbit.agent.{node}.firewall_confirm
     %%> Failure:
     %%> - without an answer within 20 seconds the node loads the former table again and fails with `firewall.unconfirmed`
+    Note over N: Save the snapshot<br/>End the connections it admitted
+    %%> - only the ones that no exposure, other rule or grant still admits, also to a container's published port. The node's own connection to the Hub is never one of them
+    %%> - when that fails the rule is gone all the same: the node shows the drift `firewall.revoking` and tries again with its next change or start
   end
   alt removed or already gone
     %% outcome: removed | N | succeeded | removed | The Node removed the rule.

@@ -307,7 +307,9 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     .statement()
     .await
     .unwrap();
-    fdb::number("n1", backup, None).await.unwrap();
+    fdb::number("n1", backup, &BTreeSet::new(), None)
+        .await
+        .unwrap();
 
     let state = &restarted(state);
     let sent = orders(state);
@@ -370,7 +372,7 @@ async fn an_old_report_never_lets_a_restored_hub_reopen_a_revoked_allow(app: App
             let shown = async || {
                 let record = db::get_node(name).await.unwrap().unwrap();
                 let (report, _) = state.node_states.newest(name).unwrap();
-                assert_eq!(report.firewall.unwrap().applied, Some(backup));
+                assert_eq!(report.firewall.as_ref().unwrap().applied, Some(backup));
                 let desired = crate::converge::desired(&record, &[], None, None);
                 let items = crate::converge::items(&desired, Some(&report), None);
                 let item = items.into_iter().find(|item| item.family == "firewall");
@@ -877,7 +879,9 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             .unwrap();
         let ports = state.firewall_ports.transport();
         let first = Snapshot::new(1, Vec::new(), ports, Vec::new());
-        fdb::number(name, first.applied(), None).await.unwrap();
+        fdb::number(name, first.applied(), &BTreeSet::new(), None)
+            .await
+            .unwrap();
     }
     let fields = clusters::Fields {
         name: "Pair".into(),
@@ -891,7 +895,7 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             let numbered = numbered(name).await;
             if numbered.stale {
                 marked.push_str(name);
-                fdb::number(name, numbered.wanted.unwrap(), None)
+                fdb::number(name, numbered.wanted.unwrap(), &BTreeSet::new(), None)
                     .await
                     .unwrap();
             }
@@ -1197,4 +1201,94 @@ async fn only_an_agent_that_renders_strict_access_gets_its_members(app: Applicat
         (numbered_before.wanted, false)
     );
     held(state, "a", "allow", "8082").await;
+}
+
+/// The snapshot names exactly what tickets name, for each kind of node, and follows it. The digest leaves the addresses
+/// out, so an agent that an update rolled back is in no conflict.
+#[laravel::test(app = app)]
+async fn peer_addresses_follow_the_tickets_and_get_a_number_of_their_own(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let announces = |name: &str, grants: bool| {
+        let mut capabilities = vec![FIREWALL_SNAPSHOT_CAPABILITY.to_owned()];
+        capabilities.extend(grants.then(|| FIREWALL_GRANTS_CAPABILITY.to_owned()));
+        let known = orbit_proto::state::KnownRoles {
+            capabilities,
+            ..Default::default()
+        };
+        state.node_states.record_known_roles(name, known);
+    };
+    let wireguard = async |name: &str, last: u8| {
+        db::vpn::set_wireguard_ip(name, Some([10, 44, 0, last].into()))
+            .await
+            .unwrap();
+    };
+    let lan = async |name: &str, last: u8| {
+        let ip = Some([192, 168, 6, last].into());
+        db::node_settings::set_lan_ip(name, ip).await.unwrap();
+    };
+    node(state, "a", Node::default()).await;
+    announces("a", true);
+    let named = async || {
+        deliver(state, "a").await.unwrap();
+        let addresses = numbered("a").await.peer_addresses;
+        (
+            addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            revision("a").await,
+        )
+    };
+    // A node without a tunnel is reached at its private host address.
+    assert_eq!(named().await, (vec!["10.0.0.5".into()], 1));
+    db::insert_node("b", "10.0.0.6", &[], Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(named().await, (vec!["10.0.0.5".into()], 1));
+    wireguard("a", 1).await;
+    assert_eq!(named().await, (vec!["10.44.0.1".into()], 2));
+    lan("a", 10).await;
+    assert_eq!(
+        named().await,
+        (vec!["10.44.0.1".into()], 2),
+        "nobody is on its LAN"
+    );
+    // It is the other node's address that changes, in no Cluster of `a`.
+    lan("b", 11).await;
+    assert!(numbered("a").await.stale, "no node is in sync meanwhile");
+    let both = vec!["10.44.0.1".to_owned(), "192.168.6.10".into()];
+    assert_eq!(named().await, (both.clone(), 3));
+    assert_eq!(named().await, (both, 3), "a repeat");
+    let sent = state.bus.agent().unwrap().runs();
+    let sent = sent
+        .iter()
+        .rfind(|run| run.kind == action::FIREWALL_APPLY)
+        .unwrap();
+    assert_eq!(
+        sent.params["snapshot"]["peer_addresses"],
+        json!(["10.44.0.1", "192.168.6.10"])
+    );
+
+    // The update rolls back: the earlier agent forgets the addresses of the snapshot it finds.
+    let before = numbered("a").await;
+    let state = &restarted(state);
+    announce(state, "a");
+    let kept: Snapshot = serde_json::from_value(sent.params["snapshot"].clone()).unwrap();
+    let forgot = Snapshot::new(
+        kept.revision,
+        kept.rules,
+        kept.transport_ports,
+        kept.cluster_lan,
+    );
+    assert_eq!(before.wanted, Some(forgot.applied()));
+    state
+        .bus
+        .agent()
+        .unwrap()
+        .firewall("a", |firewall| firewall.held = Some(forgot));
+    reports(state, "a").await;
+    let after = numbered("a").await;
+    assert!(!after.conflict && after.peer_addresses.is_empty());
+    // It got a number without them. So an update that comes later is told them again.
+    assert_eq!(revision("a").await, 4);
 }
