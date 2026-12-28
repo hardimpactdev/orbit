@@ -22,7 +22,8 @@ sequenceDiagram
   %%> - unknown fields and values are refused, and never repeated (`422 validation.failed`)
   G->>D: Take the run for its cleanup<br/>project_schedule_runs
   %%> What it does:
-  %%> - one conditional update moves `lifecycle_phase` from `queued` or `running` to `cleaning_up`, only without a `task_id`. A deadline, a publication or a repair that was first keeps the run
+  %%> - first applies the run's own deadline, as the loop below does: a request at or after `queue_expires_at` or `timeout_at` never replaces `workflow.queue_timeout` or `workflow.timeout`, also when no look came in between
+  %%> - one conditional update moves `lifecycle_phase` from `queued` or `running` to `cleaning_up`, only without a `task_id` and before the deadline. A deadline, a publication or a repair that was first keeps the run
   %%> - stores the outcome, and `summary` and `error` redacted and cut to 500 characters
   alt it was queued or running
     G-->>C: 200 OK<br/>data (the run)
@@ -37,7 +38,7 @@ sequenceDiagram
     %%> - `404 not_found`
     %%> - `409 workflow.run_required`: the run of another target
     %%> - `409 workflow.run_owned`: it is `publishing` or `handed_off`, or has a `task_id`. Its Instance stays
-    %%> - `409 workflow.run_ended`: it ended, or ends, another way
+    %%> - `409 workflow.run_ended`: it ended, or ends, another way, or its deadline has passed
   end
   loop every 15 seconds, and at the start of the Hub
     G->>D: End the runs that are overdue<br/>project_schedule_runs

@@ -74,6 +74,7 @@ description: "Create and start a development Instance in an Incus container on a
 | `409` | `instance.host_unavailable` | The target node does not have an active `app-dev` role. |
 | `409` | `instance.placement_conflict` | An Instance with this resolved name already exists on the Project with different placement (`node`, `root`, `branch`, `domain`, or production flavor). |
 | `409` | `workflow.run_claimed`, `workflow.run_ended`, `workflow.queue_timeout` | The run in `schedule_run_id` is claimed already, has ended, or waited too long. |
+| `409` | `workflow.publish_branch_default` | The `publish_branch` of the run has become the Project's default branch. |
 | `409` | `instance.no_eligible_task_node` | No node may take a restricted Instance of this Project. |
 | `422` | `tasks.github_app_required` | The Project reads its repository through the GitHub CLI, so it cannot have a workflow. |
 | `429` | `instance.task_capacity_reached` | Every node that may take a restricted Instance is full or offline. Try again later. |

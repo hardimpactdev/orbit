@@ -41,6 +41,7 @@ use crate::{
     api::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit},
     db::{
         idempotency::is_valid_key,
+        instances::default_branch,
         parse_time,
         projects::Project,
         schedules::{self as sdb, Concurrency, ProjectSchedule, ProjectScheduleSpec, TargetKind},
@@ -51,7 +52,7 @@ use crate::{
 use orbit_hub_core::operations::kinds::SCHEDULABLE;
 use orbit_hub_schedules::{
     api::schedules::{RUN_ACTIVE, run_project_schedule, set_project_timers},
-    scheduler::check_workflow_project,
+    scheduler::check_workflow,
 };
 
 const ENVIRONMENTS: [&str; 2] = ["production", "development"];
@@ -233,7 +234,7 @@ async fn validate(
         }
         TargetKind::Operation => operation_spec(b.spec)?,
         TargetKind::Task => task_spec(project.id, b.spec).await?,
-        TargetKind::Workflow => workflow_spec(project, b.spec)?,
+        TargetKind::Workflow => workflow_spec(project, b.spec).await?,
     };
     Ok(match stored {
         Some(stored) => {
@@ -375,7 +376,7 @@ fn valid_workflow(name: &str) -> bool {
 }
 
 /// The messages never repeat what was sent, as in [`operation_spec`].
-fn workflow_spec(project: &Project, mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
+async fn workflow_spec(project: &Project, mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
     let refused = |message: &str| ApiError::validation("spec", message);
     let task = spec.take_task();
     let (Some(workflow), None, None, true) =
@@ -409,7 +410,7 @@ fn workflow_spec(project: &Project, mut spec: Spec) -> ApiResult<ProjectSchedule
         if !super::rules::valid_branch(branch) {
             return Err(refused("publish_branch is not a valid Git branch name"));
         }
-        if project.default_branch.as_ref() == Some(branch) {
+        if default_branch(project).await?.as_ref() == Some(branch) {
             return Err(refused(
                 "publish_branch must not be the Project's default branch",
             ));
@@ -428,7 +429,9 @@ fn workflow_spec(project: &Project, mut spec: Spec) -> ApiResult<ProjectSchedule
 async fn check_target(state: &AppState, d: &ProjectSchedule) -> ApiResult<()> {
     let operation = match &d.spec {
         ProjectScheduleSpec::Operation { operation, .. } => operation,
-        ProjectScheduleSpec::Workflow { .. } => return check_workflow_project(d.project_id).await,
+        ProjectScheduleSpec::Workflow { publish_branch, .. } => {
+            return check_workflow(d.project_id, publish_branch.as_deref()).await;
+        }
         ProjectScheduleSpec::Command { .. } | ProjectScheduleSpec::Task { .. } => return Ok(()),
     };
     match state.hooks.check_scheduled_operation {

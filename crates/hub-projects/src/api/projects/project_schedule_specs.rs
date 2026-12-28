@@ -384,6 +384,42 @@ async fn a_workflow_that_cannot_run_is_refused_when_saved(app: Application) {
     assert_eq!(runs["data"], json!([]), "a refused request records none");
 }
 
+/// A Project that names no default branch has the one its default Instance follows.
+#[laravel::test(app = crate::app::testing)]
+async fn a_workflow_never_publishes_to_the_effective_default_branch(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let name_branch = async |branch: Option<&str>| {
+        db::sql("UPDATE projects SET default_branch = ?1")
+            .unwrap()
+            .bind(branch)
+            .update()
+            .await
+            .unwrap();
+    };
+    name_branch(None).await;
+    let one = format!("{SCHEDULES}/nightly");
+    let to = |branch: &str| Some(workflow(json!({"publish_branch": branch})));
+    let (status, res) = post(&s, SCHEDULES, to("main")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert!(res["error"]["details"]["spec"].is_array(), "{res}");
+    let (status, res) = post(&s, SCHEDULES, to("orbit/upgrade")).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+    let (status, res) = call(&s, Method::PUT, &one, to("main")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert!(res["error"]["details"]["spec"].is_array(), "{res}");
+    let (status, res) = call(&s, Method::PUT, &one, to("orbit/other")).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+
+    // The branch became the default after it was saved: no run is queued for it.
+    name_branch(Some("orbit/other")).await;
+    let (status, res) = post(&s, &format!("{one}/run"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "workflow.publish_branch_default");
+    let (_, runs) = call(&s, Method::GET, &format!("{one}/runs"), None).await;
+    assert_eq!(runs["data"], json!([]));
+}
+
 /// A request queues a run and starts nothing. Its key answers the same run, and `forbid` skips the next.
 #[laravel::test(app = crate::app::testing)]
 async fn a_workflow_run_by_hand_waits_for_its_workflow(app: Application) {

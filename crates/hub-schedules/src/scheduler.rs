@@ -157,8 +157,9 @@ fn queue(spec: &ProjectScheduleSpec, now: DateTime<Utc>) -> Option<WorkflowRun> 
     Some(WorkflowRun::queued(expires, publish_branch.clone()))
 }
 
-/// Refuses a Project that may have no `workflow`: the result of one is published through the GitHub App.
-pub async fn check_workflow_project(project: i64) -> ApiResult<()> {
+/// Refuses a Project that may have no `workflow` whose result goes to `publish_branch`: it is published through the GitHub
+/// App, and never to the default branch, which can have changed since the Project schedule was saved.
+pub async fn check_workflow(project: i64, publish_branch: Option<&str>) -> ApiResult<()> {
     let project = db::projects::get_project_by_id(project)
         .await?
         .ok_or_else(|| ApiError::not_found("Project"))?;
@@ -167,6 +168,14 @@ pub async fn check_workflow_project(project: i64) -> ApiResult<()> {
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             "tasks.github_app_required",
             "Workflows publish through the GitHub App, and this Project reads its repository through the GitHub CLI.",
+        ));
+    }
+    if publish_branch.is_some()
+        && db::instances::default_branch(&project).await?.as_deref() == publish_branch
+    {
+        return Err(ApiError::conflict(
+            "workflow.publish_branch_default",
+            "The publish_branch of this workflow is the Project's default branch.",
         ));
     }
     Ok(())
@@ -186,7 +195,9 @@ async fn dispatch(
             create_task(definition.project_id, task, run).await
         }
         // It is queued already. Its workflow comes for it.
-        ProjectScheduleSpec::Workflow { .. } => check_workflow_project(definition.project_id).await,
+        ProjectScheduleSpec::Workflow { publish_branch, .. } => {
+            check_workflow(definition.project_id, publish_branch.as_deref()).await
+        }
         ProjectScheduleSpec::Command { .. } => Err(unsupported()),
     }
 }

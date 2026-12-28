@@ -344,6 +344,33 @@ async fn a_run_that_is_not_the_projects_or_no_longer_waits_is_not_claimed(app: A
         .await
         .unwrap();
 
+    // Its branch has become the default, which the Project names or its default Instance follows.
+    for (named, branch) in [(Some("release"), "release"), (None, "main")] {
+        db::sql("UPDATE projects SET default_branch = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(project)
+            .bind(named)
+            .update()
+            .await
+            .unwrap();
+        db::sql("UPDATE project_schedule_runs SET publish_branch = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(&own)
+            .bind(branch)
+            .update()
+            .await
+            .unwrap();
+        let (status, answer) = create(&s, ask(&own)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(code(&answer), "workflow.publish_branch_default");
+    }
+    db::sql("UPDATE project_schedule_runs SET publish_branch = 'orbit/upgrade' WHERE id = ?1")
+        .unwrap()
+        .bind(&own)
+        .update()
+        .await
+        .unwrap();
+
     // The fleet cannot place it now: the run waits on, and a later request gets it.
     db::set_role("dev", "app-dev", "failed", Utc::now())
         .await

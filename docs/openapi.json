@@ -5133,7 +5133,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (for a run: `workflow.run_claimed`, `workflow.queue_timeout` or `workflow.run_ended`; for a restricted Instance `instance.no_eligible_task_node`; `project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight` (retryable; `error.details.reason` is `seeding`, `refreshing` (a deploy of the default runs or is queued), `refresh_failed` (the newest deploy of the default failed; held until a deploy succeeds, whether or not automatic deployment is on) or `catching_up` (only while automatic deployment is on)), `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`). A staged or nested create also answers `project.nested_fleet_required`, `instance.nested_fleet_unavailable` (the node's settings do not name `nested_fleet` or it has not applied them), `instance.nested_fleet_source_missing` and `instance.default_candidate_exists`.",
+            "description": "Conflict (for a run: `workflow.run_claimed`, `workflow.queue_timeout`, `workflow.run_ended` or `workflow.publish_branch_default`, when its `publish_branch` has become the Project's default branch; for a restricted Instance `instance.no_eligible_task_node`; `project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight` (retryable; `error.details.reason` is `seeding`, `refreshing` (a deploy of the default runs or is queued), `refresh_failed` (the newest deploy of the default failed; held until a deploy succeeds, whether or not automatic deployment is on) or `catching_up` (only while automatic deployment is on)), `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`). A staged or nested create also answers `project.nested_fleet_required`, `instance.nested_fleet_unavailable` (the node's settings do not name `nested_fleet` or it has not applied them), `instance.nested_fleet_source_missing` and `instance.default_candidate_exists`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -16003,7 +16003,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "No Instance can run it now: none has a Schedule recorded from it, or each is asleep, busy, not `active`, on an offline node or without a live release (`schedule.target_unavailable`). For a `task` and `provider.check`: Tasks is off (`extension.disabled`). For `provider.check`: the Project does not read Orbit's release repository through the GitHub App (`provider.check_project_ineligible`).",
+            "description": "No Instance can run it now: none has a Schedule recorded from it, or each is asleep, busy, not `active`, on an offline node or without a live release (`schedule.target_unavailable`). For a `task` and `provider.check`: Tasks is off (`extension.disabled`). For `provider.check`: the Project does not read Orbit's release repository through the GitHub App (`provider.check_project_ineligible`). For a `workflow`: its `publish_branch` has become the Project's default branch (`workflow.publish_branch_default`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -16153,7 +16153,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The run is not one of a `workflow` (`workflow.run_required`), it is being published or a task has taken it over (`workflow.run_owned`), or it has ended another way (`workflow.run_ended`).",
+            "description": "The run is not one of a `workflow` (`workflow.run_required`), it is being published or a task has taken it over (`workflow.run_owned`), or it has ended another way or its deadline has passed (`workflow.run_ended`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -38364,7 +38364,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 255,
-            "description": "The branch the result of the workflow goes to. Never the Project's default branch.",
+            "description": "The branch the result of the workflow goes to. Never the Project's `default_branch`, or the branch of its `default` Instance when the Project names none.",
             "example": "orbit/upgrade"
           },
           "timeout_seconds": {

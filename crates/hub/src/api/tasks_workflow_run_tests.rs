@@ -335,6 +335,76 @@ async fn an_unclaimed_run_expires_and_holds_nothing_up(app: Application) {
     assert_eq!(crate::api::tests::operation_count().await, 0);
 }
 
+/// A completion that comes after the deadline and before the next look at the runs is too late, whatever it says.
+#[laravel::test(app = hub)]
+async fn a_late_completion_never_replaces_the_timeout(app: Application) {
+    let (s, ..) = fleet(&app).await;
+    let past = db::ts(Utc::now() - TimeDelta::seconds(5));
+    let pass = async |statement: &'static str, id: &str| {
+        let query = db::sql(statement).unwrap().bind(id).bind(&past);
+        assert_eq!(query.update().await.unwrap(), 1);
+    };
+    const QUEUE: &str = "UPDATE project_schedule_runs SET queue_expires_at = ?2 WHERE id = ?1";
+    const TIMEOUT: &str = "UPDATE project_schedule_runs SET timeout_at = ?2 WHERE id = ?1";
+    let late = async |id: &str| {
+        for word in ["noop", "ineligible", "cancelled"] {
+            let (status, reply) = complete(&s, id, json!({"outcome": word})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{word}: {reply}");
+            assert_eq!(code(&reply), "workflow.run_ended", "{word}");
+        }
+        assert_eq!(run(id).await.1.outcome, None);
+    };
+
+    let id = queued(&s, "unclaimed").await;
+    pass(QUEUE, &id).await;
+    // The update itself holds the deadline too.
+    let why = wdb::Cleanup::Completed {
+        outcome: wdb::Outcome::Noop,
+        summary: None,
+        error: None,
+    };
+    assert!(!wdb::begin_cleanup(&id, why, Utc::now()).await.unwrap());
+    late(&id).await;
+    assert_eq!(
+        outcome(&run(&id).await.0),
+        ("failed", Some("workflow.queue_timeout"))
+    );
+    assert_eq!(run_now(&s, "unclaimed").await["status"], "queued");
+
+    let id = queued(&s, "claimed").await;
+    let instance = claimed(&s, &id).await;
+    pass(TIMEOUT, &id).await;
+    assert!(!wdb::begin_cleanup(&id, why, Utc::now()).await.unwrap());
+    let agent = s.bus.agent().unwrap().clone();
+    agent.hold_kind(action::INSTANCE_DESTROY);
+    late(&id).await;
+    agent.wait_for_held_receipt().await;
+    let (open, workflow) = run(&id).await;
+    assert_eq!(open.status, "running");
+    assert_eq!(workflow.lifecycle_phase, Phase::CleaningUp);
+    assert_eq!(run_now(&s, "claimed").await["status"], "skipped");
+    s.bus.release_held();
+    agent.hold(false);
+    assert_eq!(
+        outcome(&ended(&id).await),
+        ("failed", Some("workflow.timeout"))
+    );
+    assert!(!exists(instance.id).await);
+
+    // What was accepted in time stays, and is answered again after the deadline.
+    let id = queued(&s, "in-time").await;
+    claimed(&s, &id).await;
+    let body = json!({"outcome": "noop"});
+    let (status, reply) = complete(&s, &id, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    pass(TIMEOUT, &id).await;
+    let (status, reply) = complete(&s, &id, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(outcome(&ended(&id).await), ("succeeded", None));
+    let (status, reply) = complete(&s, &id, body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
 /// Claims run `id` as a Hub that stopped right after the claim leaves it.
 async fn interrupted(id: &str, name: &str, at: DateTime<Utc>) {
     let timeout = at + TimeDelta::hours(1);

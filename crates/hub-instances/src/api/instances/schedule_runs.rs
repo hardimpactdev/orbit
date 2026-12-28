@@ -19,7 +19,7 @@ use axum::{
 use chrono::{DateTime, TimeDelta, Utc};
 use laravel::container::Inject;
 use orbit_extension::task_groups::TaskGroups;
-use orbit_hub_schedules::scheduler::{TICK, check_workflow_project};
+use orbit_hub_schedules::scheduler::{TICK, check_workflow};
 use orbit_proto::rpc::{CancelOrder, CancelOrderReply};
 use serde::Deserialize;
 use serde_json::Value;
@@ -107,7 +107,7 @@ async fn claimable(project: &Project, id: &str, now: DateTime<Utc>) -> ApiResult
     if workflow.lifecycle_phase == Phase::Terminal {
         return Err(ended());
     }
-    check_workflow_project(project.id).await?;
+    check_workflow(project.id, workflow.publish_branch.as_deref()).await?;
     Ok(TimeDelta::seconds(timeout_seconds))
 }
 
@@ -227,7 +227,7 @@ async fn find(id: &str) -> ApiResult<(ProjectScheduleRun, WorkflowRun)> {
 }
 
 /// Ends a run as its workflow says. Answers the run, which is `cleaning_up` until its Instance is gone. The same outcome
-/// again answers the run as it is now.
+/// again answers the run as it is now. A request after the run's deadline changes nothing: the deadline ends the run.
 pub(super) async fn complete(
     state: Inject<AppState>,
     Path(id): Path<String>,
@@ -238,9 +238,13 @@ pub(super) async fn complete(
     let Cleanup::Completed { outcome, .. } = why else {
         unreachable!("a completion has an outcome");
     };
+    let now = Utc::now();
+    // On its own, so that the refusal below does not take it back.
+    if db::transaction(async |_| wdb::enforce_deadline(&id, now).await).await? {
+        clean(&state, &id);
+    }
     let (run, phase) = transaction(async || {
         let (_, workflow) = find(&id).await?;
-        let now = Utc::now();
         if wdb::begin_cleanup(&id, why, now).await? {
             // Nobody claimed it, so there is nothing to clean up.
             if workflow.instance_name.is_none() {

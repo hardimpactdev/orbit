@@ -150,7 +150,7 @@ pub async fn record_base_commit(instance_id: i64) -> Result<()> {
 /// Why a run goes to `cleaning_up`: [`finish`] ends it so once its Instance is gone.
 #[derive(Debug, Clone, Copy)]
 pub enum Cleanup<'a> {
-    /// Its workflow said so. The only one that may also end a run nobody claimed.
+    /// Its workflow said so, before the run's deadline. The only one that may also end a run nobody claimed.
     Completed {
         outcome: Outcome,
         summary: Option<&'a str>,
@@ -207,6 +207,7 @@ pub async fn begin_cleanup(id: &str, why: Cleanup<'_>, now: DateTime<Utc>) -> Re
          SET lifecycle_phase = 'cleaning_up', outcome = ?2, error_code = ?3, summary = ?4, error = ?5
          WHERE id = ?1 AND task_id IS NULL
              AND (lifecycle_phase = 'running' OR (?6 AND lifecycle_phase = 'queued'))
+             AND (NOT ?6 OR CASE lifecycle_phase WHEN 'queued' THEN queue_expires_at ELSE timeout_at END > ?9)
              AND (NOT ?7 OR timeout_at <= ?9)
              AND (NOT ?8 OR instance_id IS NULL)")?
     .bind(id)
@@ -238,16 +239,28 @@ pub async fn finish(id: &str, now: DateTime<Utc>) -> Result<bool> {
     Ok(!ended.is_empty())
 }
 
+/// Applies the deadline of run `id` when it is reached at `now`: ends a run nobody claimed, and takes a claimed one for its
+/// cleanup. Answers whether it did either.
+pub async fn enforce_deadline(id: &str, now: DateTime<Utc>) -> Result<bool> {
+    Ok(expire(Some(id), now).await? > 0 || begin_cleanup(id, Cleanup::TimedOut, now).await?)
+}
+
 /// Ends every run that nobody claimed by its `queue_expires_at`, so that one never holds up the next.
 pub async fn expire_queued(now: DateTime<Utc>) -> Result<usize> {
+    expire(None, now).await
+}
+
+async fn expire(only: Option<&str>, now: DateTime<Utc>) -> Result<usize> {
     let ended = sql("UPDATE project_schedule_runs
          SET lifecycle_phase = 'terminal', status = 'failed', error_code = ?2, summary = ?3, error = ?3,
              finished_at = ?1
          WHERE lifecycle_phase = 'queued' AND task_id IS NULL AND queue_expires_at <= ?1
+             AND (?4 IS NULL OR id = ?4)
          RETURNING project_schedule_id, status")?
     .bind(ts(now))
     .bind(QUEUE_TIMEOUT)
     .bind("No workflow claimed the run in time.")
+    .bind(only)
     .select()
     .await?;
     record_ends(&ended, now).await?;

@@ -25,7 +25,7 @@ sequenceDiagram
     %%> - the Operation's end ends the run
     %%> - for a `task`: one transaction creates the task with `source_link` `orbit:schedule-run:<run id>` and gives the run its `task_id` and `running`. A refusal, such as `tasks.github_app_required` or `extension.disabled`, creates no task and ends the run `failed`
     %%> - the task's end ends the run that created it
-    %%> - for a `workflow`: starts nothing. The run stays `queued` until `instance:create` claims it or its `queue_expires_at` passes (`schedule-run:complete`), and is `failed` with `tasks.github_app_required` when the Project reads its repository through the GitHub CLI
+    %%> - for a `workflow`: starts nothing. The run stays `queued` until `instance:create` claims it or its `queue_expires_at` passes (`schedule-run:complete`), and is `failed` with `tasks.github_app_required` when the Project reads its repository through the GitHub CLI, or `workflow.publish_branch_default` when `publish_branch` has become its default branch
   end
   opt the Hub starts, before its first look
     G->>D: Bring open operation and task runs in line<br/>project_schedule_runs · operations · tasks

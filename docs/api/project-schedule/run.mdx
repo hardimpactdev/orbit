@@ -40,6 +40,7 @@ description: "Start one run of a Project schedule on each of its Instances now."
 | `409` | `extension.disabled`, `provider.check_project_ineligible` | For `provider.check`: Tasks is off, or the Project no longer reads Orbit's release repository through the GitHub App. |
 | `409` | `extension.disabled` | For a `task`: Tasks is off. |
 | `422` | `tasks.github_app_required`, `tasks.brief_invalid`, `validation_failed`, `validation.failed` | For a `task`: the Project or the stored `spec` no longer meets the rules of [`project:schedule:create`](/api/project-schedule/create). |
+| `409` | `workflow.publish_branch_default` | For a `workflow`: its `publish_branch` has become the Project's default branch. |
 | `422` | `tasks.github_app_required` | For a `workflow`: the Project reads its repository through the GitHub CLI. |
 | `422` | `validation.failed` | The key is invalid, or the body has an unknown field. |
 | `500` | `internal` | Internal database error. |

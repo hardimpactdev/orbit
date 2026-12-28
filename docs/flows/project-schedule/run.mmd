@@ -67,7 +67,7 @@ sequenceDiagram
       G->>D: Record a queued run<br/>project_schedule_runs
       %%> What it does:
       %%> - `lifecycle_phase: queued`, the `publish_branch` of the spec, and `queue_expires_at` in `timeout_seconds`
-      %%> - checks again that the Project uses the GitHub App. A refusal takes the queued run back, so the key can be used again
+      %%> - checks again that the Project uses the GitHub App and that `publish_branch` is not its default branch. A refusal takes the queued run back, so the key can be used again
       %%> Not included:
       %%> - no Operation and no call to anything outside Orbit. Whoever runs the workflow claims the run with `instance:create` and ends it with `schedule-run:complete`
     end
@@ -98,7 +98,7 @@ sequenceDiagram
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `422 validation.failed`, or `500 internal`
     %%> - `409 schedule.target_unavailable` when no Instance has a run: none is linked, or every one is unavailable. The message names each with its code, and nothing is recorded
     %%> - for `provider.check`: `409 extension.disabled` when Tasks is off, or `409 provider.check_project_ineligible` when the Project no longer reads Orbit's release repository through the GitHub App
-    %%> - for a `workflow`: `422 tasks.github_app_required` when the Project now reads its repository through the GitHub CLI
+    %%> - for a `workflow`: `422 tasks.github_app_required` when the Project now reads its repository through the GitHub CLI, or `409 workflow.publish_branch_default` when `publish_branch` has become its default branch
     %%> - for a `task`: `409 extension.disabled` when Tasks is off, `422 tasks.github_app_required` when the Project now reads its repository through the GitHub CLI, or another refusal of `task:create`, such as `422 tasks.brief_invalid`
   else at least one run
     G-->>C: 200 OK<br/>runs[] · unavailable[]

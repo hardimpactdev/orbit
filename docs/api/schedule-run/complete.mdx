@@ -20,6 +20,7 @@ curl -s -X POST "$HUB/api/v1/schedule-runs/$RUN/complete" \
   - `summary`: what happened, at most 4,096 bytes.
   - `error`: why it failed, at most 4,096 bytes, only with `upgrade_failed` or `cancelled`.
 - **Execution**: The run becomes `cleaning_up`, and the answer does not wait. The Hub cancels every command that may still run in the run's Instance, then destroys the Instance as [`instance:destroy`](/api/instance/destroy) does. Once the node confirmed that, the run is `terminal`: `succeeded` for `noop` and `ineligible`, `failed` for the others. A run that was never claimed has no Instance and is `terminal` at once.
+- **Deadline**: A request at or after the run's `queue_expires_at` or `timeout_at` comes too late, also when the Hub has not ended the run yet. It answers `409 workflow.run_ended`, and the run ends `failed` with `workflow.queue_timeout` or `workflow.timeout`.
 - **Unreachable node**: The run stays `cleaning_up`, and `concurrency: "forbid"` keeps skipping the next run. The Hub tries again after 15 seconds and doubles the pause up to 10 minutes. It also goes on after a restart.
 - **Retry**: Repeat the request with the same `outcome` to read the run as it is now. The first texts stay. Another `outcome` is refused.
 - **Text**: The run keeps `summary` and `error` with recognized credentials redacted, at most 500 characters each. Do not send secrets.
