@@ -895,7 +895,6 @@ fn render_tools_panel(
         .min_h_0()
         .border_l_1()
         .border_color(divider)
-        .bg(to_hsla(tokens.shell_card))
         .child(header)
         .child(
             div()

@@ -1697,7 +1697,7 @@ impl Render for IsolatedSurface {
 mod tests {
     use super::*;
     use crate::shots;
-    use conn_ui::chrome::{CardClip, CardJoin};
+    use conn_ui::chrome::{CardClip, card_corners};
     use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
     use gpui_kit::{Bounds, MouseButton, point};
 
@@ -1762,7 +1762,7 @@ mod tests {
                 let clip = CardClip::default();
                 clip.set(
                     Bounds::new(Point::default(), w.viewport_size()),
-                    CardJoin::default().corners(&Default::default()),
+                    card_corners(&Default::default()),
                 );
                 IsolatedSurface::new_url(
                     String::new(),

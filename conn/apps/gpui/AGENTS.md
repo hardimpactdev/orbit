@@ -15,7 +15,7 @@ Paths here start in `conn/apps/gpui/`. Read [scope](docs/scope.md), [architectur
 ## Design & accessibility rules
 
 - Follow `docs/design-spec.md` and `conn/tools/design-labs/lab-gpui`. Read semantic tokens from `conn-theme`; never hardcode hex colors in views.
-- **Shell geometry:** 18px window radius, 4px shell inset, 14px concentric card corner (`--shell-corner`), 44px transparent glass header (`--shell-header-height`), macOS traffic lights centered on 44px, 0.5px inner edge borders, 1px two-tone dividers switching at 44px, no top highlight.
+- **Shell geometry:** 18px window radius, 4px shell inset, separate cards with 24px top and 14px bottom corners (`--shell-corner`) and a 4px gap of bare outer shell between them, 44px transparent glass header (`--shell-header-height`), macOS traffic lights centered on 44px, a 0.5px edge on every side of a card, no divider between cards, no top highlight.
 - **Typography & icons:** `13px` (`text-ui`, `20px` line height) for chrome/tree/controls, `tabular-nums` for aligned numbers, no uppercase section labels. Icons are superheroicons 16/solid mapped through `crates/conn-assets/src/superhero.rs` (do not hand-patch glyphs).
 - **Accessibility:** Every new interactive element, card, row or section gets an AX element through `crates/conn-app/src/a11y.rs` (`.id(...)` + `a11y_button` / `a11y_group` / `a11y_tab` / ...) with a stable dotted id and human label. Nest separately selectable controls inside their row's group.
 

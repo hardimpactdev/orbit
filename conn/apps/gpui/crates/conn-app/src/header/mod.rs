@@ -37,14 +37,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     Context, Entity, InteractiveElement as _, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
 use crate::app::ConnMacApp;
 use crate::icons;
 use crate::panels::chrome::ConnTooltipExt as _;
-use crate::shell::MACOS_TRAFFIC_LIGHTS_INSET_PX;
+use crate::shell::{MACOS_TRAFFIC_LIGHTS_INSET_PX, muted_on_outer_shell, window_drag_area};
 use crate::sidebar::ThreadProject;
 use crate::theme::{hsla, hsla_alpha};
 
@@ -127,8 +127,9 @@ pub(crate) fn render_chat_header(
         props.geometry,
     );
     let fg = hsla(tokens.foreground);
-    let muted = hsla(tokens.muted_foreground);
-    let separator_color = hsla_alpha(tokens.muted_foreground, 0.55);
+    let muted_foreground = muted_on_outer_shell(tokens, tokens.muted_foreground);
+    let muted = hsla(muted_foreground);
+    let separator_color = hsla_alpha(muted_foreground, 0.55);
     let sidebar_hover_bg = hsla(tokens.sidebar_row_hover);
 
     let active_thread = layout.selected_thread_id.as_deref().and_then(|id| {
@@ -516,7 +517,7 @@ pub(crate) fn render_chat_header(
     let menu_thread = active_thread
         .filter(|_| draft_project_id.is_none())
         .map(|t| t.id().to_owned());
-    div()
+    let bar = div()
         .id("chat-header-bar")
         .a11y(gpui_kit::Role::Toolbar, "header.bar", "Thread header")
         .flex()
@@ -528,15 +529,8 @@ pub(crate) fn render_chat_header(
         .h(px(geometry.header_height_px))
         .flex_shrink_0()
         .pl(left_pad)
-        .pr(px(geometry.workspace_controls_right_px))
-        .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |event, window, _| {
-            if event.click_count == 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
-        })
+        .pr(px(geometry.workspace_controls_right_px));
+    window_drag_area(bar)
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
