@@ -1860,6 +1860,10 @@ async fn converge_locked(
     candidate: Option<&Route>,
     step: Option<&str>,
 ) -> JobResult {
+    // A rule left from a Cluster the node is no member of any more would refuse the visitors of a new site.
+    if let Some(clear) = state.hooks.clear_departed_clusters {
+        clear(state, node).await?;
+    }
     let current = operations::current_operation();
     let (sites, keep) = {
         // After a stage drops out, its sites are gone or already in the committed Routes.

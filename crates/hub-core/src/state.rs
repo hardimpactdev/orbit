@@ -722,6 +722,8 @@ pub struct Hooks {
     pub verify_darwin_agent_pin: Option<VerifyDarwinAgentPin>,
     pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
+    /// Has a node drop the configuration of a Cluster it left, if an earlier attempt failed.
+    pub clear_departed_clusters: Option<ClearDepartedClusters>,
     /// Whether the `dns` holder has yet to apply the private DNS zone as the records give it now.
     pub dns_outstanding: Option<DnsOutstanding>,
     pub refresh_vpn: Option<RefreshVpn>,
@@ -772,6 +774,8 @@ pub type RefreshClusterRoutes = for<'a> fn(
     &'a AppState,
     &'a std::collections::BTreeMap<i64, Vec<&'a str>>,
 ) -> BoxFuture<'a, Result<(), JobError>>;
+pub type ClearDepartedClusters =
+    for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Result<(), JobError>>;
 /// Takes the Operation kind and the Project's id.
 pub type CheckScheduledOperation = for<'a> fn(&'a str, i64) -> BoxFuture<'a, api::ApiResult<()>>;
 /// Takes the Operation kind, the Project's id and the run. Links the run to the Operation in the transaction that records

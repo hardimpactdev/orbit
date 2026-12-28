@@ -1459,6 +1459,51 @@ pub async fn sync_cluster_lan_for(state: &AppState, node: &str) {
     }
 }
 
+async fn lan_listen_port(state: &AppState) -> db::Result<u16> {
+    Ok(match store::settings().await? {
+        Some(settings) => settings.listen_port,
+        None => state
+            .firewall_ports
+            .transport()
+            .wireguard
+            .map_or(crate::firewall::DEFAULT_WIREGUARD_PORT, NonZeroU16::get),
+    })
+}
+
+/// `node`'s Cluster LAN allow rules, with `planned` in place of the Cluster's record.
+async fn lan_allows_for(
+    node: &str,
+    listen_port: u16,
+    planned: Option<db::clusters::Cluster>,
+) -> db::Result<Vec<ClusterLanAllow>> {
+    let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
+    let removing = store::removing_nodes().await?;
+    nodes.retain(|n| !removing.contains(&n.name));
+    let mut clusters = db::clusters::list().await?;
+    if let Some(planned) = planned {
+        clusters.retain(|cluster| cluster.id != planned.id);
+        clusters.push(planned);
+    }
+    Ok(cluster_lan_allows(&nodes, &clusters, listen_port)
+        .remove(node)
+        .unwrap_or_default())
+}
+
+/// Has `node`'s firewall admit the Routers of the Cluster as `planned`, before a Router depends on reaching it over the
+/// LAN. Unlike [`sync_cluster_lan_firewall_for`] a refusal is an error: a node without a role that opens Caddy's ports,
+/// such as one that only holds `mail-dev`, has no other way in.
+pub(crate) async fn admit_cluster_routers(
+    state: &AppState,
+    node: &str,
+    planned: db::clusters::Cluster,
+) -> JobResult {
+    let listen_port = lan_listen_port(state).await.map_err(db_err)?;
+    let allows = lan_allows_for(node, listen_port, Some(planned))
+        .await
+        .map_err(db_err)?;
+    send_cluster_lan_firewall(state, node, &allows).await
+}
+
 /// Syncs `node`'s Cluster LAN allow rules directly (including clearing them to empty when the node leaves a Cluster
 /// or clears its `lan_ip`). Skips offline, non-Linux, or agentless nodes.
 pub async fn sync_cluster_lan_firewall_for(state: &AppState, node: &str) {
@@ -1473,21 +1518,8 @@ pub async fn sync_cluster_lan_firewall_for(state: &AppState, node: &str) {
         {
             return Ok(());
         }
-        let listen_port = match store::settings().await? {
-            Some(settings) => settings.listen_port,
-            None => state
-                .firewall_ports
-                .transport()
-                .wireguard
-                .map_or(crate::firewall::DEFAULT_WIREGUARD_PORT, NonZeroU16::get),
-        };
-        let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
-        let removing = store::removing_nodes().await?;
-        nodes.retain(|n| !removing.contains(&n.name));
-        let clusters = db::clusters::list().await?;
-        let allows = cluster_lan_allows(&nodes, &clusters, listen_port)
-            .remove(node)
-            .unwrap_or_default();
+        let listen_port = lan_listen_port(state).await?;
+        let allows = lan_allows_for(node, listen_port, None).await?;
         if let Err(error) = send_cluster_lan_firewall(state, node, &allows).await {
             tracing::warn!(
                 %node,

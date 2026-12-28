@@ -347,6 +347,50 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     .collect()
 }
 
+/// Records that `node` holds, or is about to get, a configuration of Cluster `id` it is no member of.
+pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "INSERT INTO cluster_departures (node, cluster_id, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (node, cluster_id) DO NOTHING",
+    )?
+    .bind(node)
+    .bind(id)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
+    sql("DELETE FROM cluster_departures WHERE node = ?1 AND cluster_id = ?2")?
+        .bind(node)
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The Clusters whose configuration `node` has yet to drop.
+pub async fn departures(node: &str) -> Result<Vec<i64>> {
+    sql("SELECT cluster_id FROM cluster_departures WHERE node = ?1 ORDER BY cluster_id")?
+        .bind(node)
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect()
+}
+
+/// The nodes that have yet to drop a former Cluster's configuration.
+pub async fn departing_nodes() -> Result<Vec<String>> {
+    sql("SELECT DISTINCT node FROM cluster_departures ORDER BY node")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect()
+}
+
 /// The private domains the Cluster's members are withdrawing now.
 pub async fn removing_private_domains(id: i64) -> Result<Vec<String>> {
     sql(

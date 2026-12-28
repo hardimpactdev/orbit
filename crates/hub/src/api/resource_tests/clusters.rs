@@ -356,9 +356,59 @@ enum Listener {
 /// Keep probe faults local to the test Hub. Concurrent Clusters can use the same Router addresses.
 type Listeners = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, &'static str, Listener)>>>;
 
-/// The node of the test Hub that refuses every Cluster configuration and every zone sent in `dns.converge`.
+/// What the test Hub's fleet refuses: `<node>` every Cluster configuration and every zone sent in `dns.converge`,
+/// `clear <node>` only dropping a Cluster configuration, `lan <node>` every Cluster LAN firewall rule.
 #[derive(Clone, Default)]
 struct Refuses(std::sync::Arc<std::sync::Mutex<Option<&'static str>>>);
+
+impl Refuses {
+    fn set(&self, what: Option<&'static str>) {
+        *self.0.lock().unwrap() = what;
+    }
+
+    fn refuses(&self, node: &str, kind: &str, params: &Value) -> bool {
+        use orbit_proto::action;
+        let refused = self.0.lock().unwrap();
+        let Some(what) = *refused else {
+            return false;
+        };
+        match kind {
+            action::DNS_CONVERGE => what == node,
+            action::CLUSTER_CADDY_CONFIGURE => {
+                what == node
+                    || params["config"].is_null() && what.strip_prefix("clear ") == Some(node)
+            }
+            action::FIREWALL_CLUSTER_LAN => what.strip_prefix("lan ") == Some(node),
+            _ => false,
+        }
+    }
+}
+
+/// The LAN sources `mmail`'s firewall admits to its Caddy. The member only holds `mail-dev`, which opens no port.
+type LanDoor = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// The sources of a Cluster LAN firewall order that reach the node's HTTPS port.
+fn https_sources(params: &Value) -> Vec<String> {
+    let allows = params["allows"].as_array().unwrap();
+    allows
+        .iter()
+        .filter(|allow| allow["protocol"] == "tcp" && allow["port"] == 443)
+        .map(|allow| allow["source"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Whether `router` probes `mmail` over the LAN while that member's firewall is closed to it.
+fn hits_closed_door(door: &LanDoor, router: &str, probes: &[Value]) -> bool {
+    let source = match router {
+        "mrouter" => "192.168.6.10",
+        "mmember" => "192.168.6.11",
+        _ => return false,
+    };
+    let over_lan = probes
+        .iter()
+        .any(|probe| probe["address"] == "192.168.6.12:443");
+    over_lan && !door.lock().unwrap().iter().any(|open| open == source)
+}
 /// The hub refuses the next DNS answer naming this Router address once.
 static REFUSE_DNS_FOR: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 
@@ -539,6 +589,7 @@ fn router_agent() -> Application {
     crate::app::testing_builder(move |state| {
         let listeners = listeners.clone();
         let refuses = refuses.clone();
+        let door = LanDoor::default();
         let fail_join = AtomicBool::new(true);
         let fail_detach = AtomicBool::new(true);
         let agent = Agent::new_with_node(move |node, kind, params| match kind {
@@ -568,13 +619,13 @@ fn router_agent() -> Application {
                     "test refused DNS",
                 ))
             }
-            action::CLUSTER_CADDY_CONFIGURE | action::DNS_CONVERGE
-                if *refuses.0.lock().unwrap() == Some(node) =>
-            {
-                Err(orbit_proto::ActionError::coded(
-                    "test.refused",
-                    "test refused the order",
-                ))
+            _ if refuses.refuses(node, kind, params) => Err(orbit_proto::ActionError::coded(
+                "test.refused",
+                "test refused the order",
+            )),
+            action::FIREWALL_CLUSTER_LAN if node == "mmail" => {
+                *door.lock().unwrap() = https_sources(params);
+                Ok(json!({"changed": true}))
             }
             action::DNS_CONVERGE => Ok(json!({
                 "digest": orbit_hub_core::vpn_zone::expected_digest(kind, params).unwrap()
@@ -611,7 +662,7 @@ fn router_agent() -> Application {
                 if let Some(answer) = probe_listeners(&listeners, node, probes) {
                     return answer;
                 }
-                if refuses_upstream(probes) {
+                if refuses_upstream(probes) || hits_closed_door(&door, node, probes) {
                     return Err(orbit_proto::ActionError::coded(
                         "route.probe_failed",
                         "test upstream refused TLS",
@@ -2235,7 +2286,7 @@ async fn the_cluster_router_serves_the_fleet_mailpit_until_mail_dev_goes(app: Ap
 
     // The Router refuses the withdrawal: the Route stays `removing`, so the retry still finds it.
     let refuses = app.resolve::<Refuses>().await;
-    *refuses.0.lock().unwrap() = Some("mrouter");
+    refuses.set(Some("mrouter"));
     let remove = async || {
         router_operation(
             &s,
@@ -2252,7 +2303,7 @@ async fn the_cluster_router_serves_the_fleet_mailpit_until_mail_dev_goes(app: Ap
     assert_eq!(route.status, "removing");
     assert!(!proxies(&s, INBOX), "sent while the row reads removing");
 
-    *refuses.0.lock().unwrap() = None;
+    refuses.set(None);
     let before = agent.runs().len();
     let op = remove().await;
     assert_eq!(op["status"], "succeeded", "{op}");
@@ -2422,13 +2473,13 @@ async fn another_members_change_routes_an_older_mailpit_only_with_its_holders_ru
     let desired = || crate::api::routes::mailpit::Desired::new(&s, &holder).unwrap();
 
     let refuses = app.resolve::<Refuses>().await;
-    *refuses.0.lock().unwrap() = Some("mmail");
+    refuses.set(Some("mmail"));
     private_route(&s, "mmember", "one.orbit").await;
     assert!(proxies(&s, "one.orbit") && answers("one.orbit").await);
     assert!(!proxies(&s, INBOX) && !answers(INBOX).await);
     assert!(desired().needs_converge(&s).await.unwrap());
 
-    *refuses.0.lock().unwrap() = None;
+    refuses.set(None);
     let before = agent.runs().len();
     private_route(&s, "mmember", "two.orbit").await;
     let runs = agent.runs().split_off(before);
@@ -2478,6 +2529,16 @@ async fn the_fleet_mailpit_answers_on_both_paths_while_dns_moves(app: Applicatio
         assert_eq!(configs.len(), 2, "{kind}: {configs:?}");
         assert!(configs[0].0 < moved && moved < configs[1].0, "{kind}");
         assert_both_paths(&configs[0].1);
+        // The holder's firewall lets the Router in over the LAN before its readiness probe, and until the end.
+        let doors = lan_doors(&runs);
+        let probed = runs
+            .iter()
+            .position(|run| run.kind == orbit_proto::action::CLUSTER_ROUTER_PROBE)
+            .unwrap();
+        assert!(doors[0].0 < probed && probed < moved, "{kind}");
+        for (_, sources) in &doors {
+            assert_eq!(sources, &["192.168.6.10"], "{kind}: {doors:?}");
+        }
         assert_eq!(
             configs[1].1["member_sources"],
             json!(["10.44.0.10", "192.168.6.10"])
@@ -2504,7 +2565,179 @@ async fn the_fleet_mailpit_answers_on_both_paths_while_dns_moves(app: Applicatio
         assert!(configs[0].0 < moved && moved < configs[1].0, "{kind}");
         assert_both_paths(&configs[0].1);
         assert!(configs[1].1.is_null(), "{kind}: {configs:?}");
+        if kind == "cluster.node_remove" {
+            let doors = lan_doors(&runs);
+            assert!(doors[0].0 > configs[1].0, "closed after grace: {doors:?}");
+            assert!(doors.last().unwrap().1.is_empty(), "{doors:?}");
+            assert!(clusters::departing_nodes().await.unwrap().is_empty());
+        }
     }
+}
+
+/// The Cluster LAN firewall orders `mmail` got in `runs`: position, and the sources that reach its Caddy.
+fn lan_doors(runs: &Runs) -> Vec<(usize, Vec<String>)> {
+    runs.iter()
+        .enumerate()
+        .filter(|(_, run)| {
+            run.node == "mmail" && run.kind == orbit_proto::action::FIREWALL_CLUSTER_LAN
+        })
+        .map(|(at, run)| (at, https_sources(&run.params)))
+        .collect()
+}
+
+/// `mmail` holds the fleet's Mailpit in an active Cluster behind `mrouter`.
+async fn routed_mail_member(s: &TestState) {
+    routed_cluster(s, "direct-shop.orbit").await;
+    mail_member(s, Some(1)).await;
+    super::mailpit::seed_fleet_route(s, "mmail").await;
+    activate(s).await;
+}
+
+async fn detach_mail_member(s: &TestState) -> Value {
+    router_operation(
+        s,
+        Method::DELETE,
+        "/api/v1/clusters/1/nodes/mmail",
+        Some(json!({"force": true})),
+        "cluster.node_remove",
+    )
+    .await
+}
+
+/// The last Cluster configuration `mmail` took, and the position of its last site order.
+fn mail_config(s: &TestState) -> (usize, Value, usize) {
+    let runs = s.bus.agent().unwrap().runs();
+    let (at, config) = configurations(&runs, "mmail").pop().unwrap();
+    let sites = runs
+        .iter()
+        .rposition(|run| {
+            run.node == "mmail" && run.kind == orbit_proto::action::ROUTE_CADDY_CONVERGE
+        })
+        .unwrap_or_default();
+    (at, config, sites)
+}
+
+/// The Router refuses its configuration after a holder's detach grace: the node still lets go of the former Cluster, so a
+/// new private Route on it answers directly.
+#[laravel::test(app = router_agent)]
+async fn a_detached_mailpit_holder_drops_the_cluster_whatever_the_router_answers(app: Application) {
+    let s = state(&app).await;
+    routed_mail_member(&s).await;
+    let refuses = app.resolve::<Refuses>().await;
+    refuses.set(Some("mrouter"));
+    let before = s.bus.agent().unwrap().runs().len();
+    let op = detach_mail_member(&s).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    let runs = s.bus.agent().unwrap().runs().split_off(before);
+    let configs = configurations(&runs, "mmail");
+    // Cached answers still reached it through the Router until DNS had moved.
+    assert_both_paths(&configs[0].1);
+    let moved = announced(&runs, "10.44.0.12");
+    assert!(configs[0].0 < moved && moved < configs[1].0);
+    assert!(configs[1].1.is_null());
+    assert!(lan_doors(&runs).last().unwrap().1.is_empty());
+    assert!(clusters::departing_nodes().await.unwrap().is_empty());
+
+    private_route(&s, "mmail", "fresh.orbit").await;
+    let (_, config, _) = mail_config(&s);
+    assert!(config.is_null(), "{config}");
+    assert_eq!(
+        zone_answer(&s).await["records"]["fresh.orbit"],
+        "10.44.0.12"
+    );
+}
+
+/// The detached node itself does not take the change: the departure stays recorded. No new Route is published over the
+/// old rule, and the next Route change, or a Hub restart, finishes it without the node rejoining.
+#[laravel::test(app = router_agent)]
+async fn an_unfinished_departure_ends_before_the_next_route_or_after_a_restart(app: Application) {
+    let s = state(&app).await;
+    routed_mail_member(&s).await;
+    let refuses = app.resolve::<Refuses>().await;
+    let departing = async || clusters::departing_nodes().await.unwrap();
+    refuses.set(Some("clear mmail"));
+    let op = detach_mail_member(&s).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert!(!proxies(&s, INBOX), "the Router let go of it all the same");
+    assert_eq!(departing().await, ["mmail"]);
+
+    let (_, _, sites) = mail_config(&s);
+    let create = async |domain: &str| {
+        let body = Some(route_body("mmail", domain));
+        router_operation(&s, Method::POST, "/api/v1/routes", body, "route.create").await
+    };
+    let op = create("early.orbit").await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(
+        mail_config(&s).2,
+        sites,
+        "no site was sent over the old rule"
+    );
+
+    refuses.set(None);
+    let op = create("fresh.orbit").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let (cleared, config, sites) = mail_config(&s);
+    assert!(config.is_null() && cleared < sites, "{config}");
+    assert!(departing().await.is_empty());
+
+    // A Hub that stopped before the node let go finishes at its start.
+    clusters::record_departure(1, "mmail", Utc::now())
+        .await
+        .unwrap();
+    crate::operations::clusters::resume_departures(crate::AppState::clone(&s)).await;
+    assert!(mail_config(&s).0 > cleared);
+    assert!(departing().await.is_empty());
+}
+
+/// Direct mode closes the holder's LAN door with the Router, and leaving direct mode opens it before the Router's probe.
+#[laravel::test(app = router_agent)]
+async fn a_mode_change_opens_the_mailpit_holder_to_its_router_and_closes_it(app: Application) {
+    let s = state(&app).await;
+    routed_mail_member(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let set = async |body: Value| {
+        let before = agent.runs().len();
+        let op = mode_set(&s, body).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+        agent.runs().split_off(before)
+    };
+    let runs = set(json!({"mode": "direct"})).await;
+    assert!(lan_doors(&runs).last().unwrap().1.is_empty());
+    assert_eq!(zone_answer(&s).await["records"][INBOX], "10.44.0.12");
+
+    let runs = set(json!({"mode": "router", "router": "mrouter"})).await;
+    let doors = lan_doors(&runs);
+    let probed = runs
+        .iter()
+        .position(|run| run.kind == orbit_proto::action::CLUSTER_ROUTER_PROBE)
+        .unwrap();
+    assert!(doors[0].0 < probed && probed < announced(&runs, "10.44.0.10"));
+    assert_eq!(doors.last().unwrap().1, ["192.168.6.10"]);
+}
+
+/// A holder whose firewall stays closed to the Router never joins: the Router's probe would fail, and DNS never moves.
+#[laravel::test(app = router_agent)]
+async fn a_mailpit_holder_closed_to_the_router_does_not_join(app: Application) {
+    let s = state(&app).await;
+    routed_cluster(&s, "direct-shop.orbit").await;
+    mail_member(&s, None).await;
+    super::mailpit::seed_fleet_route(&s, "mmail").await;
+    activate(&s).await;
+    let refuses = app.resolve::<Refuses>().await;
+    refuses.set(Some("lan mmail"));
+    let path = "/api/v1/clusters/1/nodes/mmail";
+    let op = router_operation(&s, Method::PUT, path, None, "cluster.node_add").await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert!(!proxies(&s, INBOX) && !answers(INBOX).await);
+    assert!(mail_config(&s).1.is_null());
+    assert!(clusters::departing_nodes().await.unwrap().is_empty());
+    assert_eq!(zone_answer(&s).await["records"][INBOX], "10.44.0.12");
+
+    refuses.set(None);
+    let op = router_operation(&s, Method::PUT, path, None, "cluster.node_add").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(zone_answer(&s).await["records"][INBOX], "10.44.0.10");
 }
 
 /// Replacing a Router that holds the inbox itself: until cached answers expired, the old and the new Router may each
@@ -2645,14 +2878,14 @@ async fn a_holder_converge_retries_private_dns_the_hub_refused(app: Application)
         (op, sent)
     };
     let refuses = app.resolve::<Refuses>().await;
-    *refuses.0.lock().unwrap() = Some("vpn");
+    refuses.set(Some("vpn"));
     for attempt in 1..=2 {
         let (op, runs) = converge().await;
         assert_eq!(op["status"], "failed", "{attempt}: {op}");
         assert!(runs.iter().any(|run| run.kind == action::DNS_CONVERGE));
         assert!(proxies(&s, INBOX) && answers(INBOX).await);
     }
-    *refuses.0.lock().unwrap() = None;
+    refuses.set(None);
     let (op, runs) = converge().await;
     assert_eq!(op["status"], "succeeded", "{op}");
     let zone = runs

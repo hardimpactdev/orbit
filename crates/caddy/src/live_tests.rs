@@ -1575,4 +1575,46 @@ async fn a_router_brings_a_site_only_visitors_from_its_own_networks() {
             assert_eq!(visit(visitor, "shop.orbit").await, "shop", "{visitor}");
         }
     }
+    // The holder leaves the Cluster. While it keeps the rule for both paths, a private site published since has no entry
+    // there and refuses direct visitors; once it drops the rule, that site answers them and the Router is a stranger.
+    let https = holder.caddy.base().https_port;
+    let fresh = Live::site(
+        json!({"id": 3, "domain": "fresh.orbit", "publication": "private",
+        "upstream": format!("http://127.0.0.1:{shop}")}),
+    );
+    let inbox = Live::site(
+        json!({"id": 1, "domain": "mailpit.orbit", "publication": "private",
+        "upstream": format!("http://127.0.0.1:{inbox}"), "clients": ["127.0.9.0/24"]}),
+    );
+    let both = vec![policy("mailpit.orbit", &["127.0.9.0/24"])];
+    let mut stale = rule(both);
+    stale.config.as_mut().unwrap().member_sources = vec!["192.0.2.16".into()];
+    holder.caddy.configure_cluster(stale).await.unwrap();
+    holder
+        .caddy
+        .reconcile(vec![inbox, fresh], &[])
+        .await
+        .unwrap();
+    let direct = async || {
+        let out = Command::new("curl")
+            .args(["-sk", "--noproxy", "*", "-m", "5"])
+            .args(["--resolve", &format!("fresh.orbit:{https}:{lan}")])
+            .arg(format!("https://fresh.orbit:{https}/"))
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(direct().await, "", "the rule of the former Cluster");
+    let cleared = Configure {
+        cluster_id: 1,
+        config: None,
+    };
+    holder.caddy.configure_cluster(cleared).await.unwrap();
+    assert_eq!(direct().await, "shop");
+    assert_eq!(
+        visit(WIREGUARD, "mailpit.orbit").await,
+        "",
+        "the former Router"
+    );
 }

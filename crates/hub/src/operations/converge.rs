@@ -763,6 +763,9 @@ async fn apply(
     } else {
         WebsocketActivation::Immediate
     };
+    if state.presence.is_online(&target.node) {
+        super::clusters::clear_departed(state, &target.node).await?;
+    }
     let rebind = Rebind::of(state, target).await?;
     let holder = target
         .roles
