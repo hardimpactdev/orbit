@@ -38,7 +38,8 @@ pub(crate) struct OrbitFetchResult {
     pub(crate) node: OrbitNode,
     pub(crate) profiles: Vec<OrbitProfile>,
     pub(crate) settings: Option<OrbitProfileSettings>,
-    /// Absent on periodic profile checks. Fleet changes have their own realtime event.
+    /// Absent on periodic profile checks (fleet changes have their own realtime event) and when
+    /// the read failed.
     pub(crate) fleet: Option<OrbitFleet>,
     /// The Hub's `project-sync` read that went with this fetch: `None` when none was asked for,
     /// an error when it failed (the last valid snapshot stays applied).
@@ -590,8 +591,11 @@ pub(crate) struct OrbitSyncState {
     pub(crate) fleet: OrbitFleet,
     /// How many times [`Self::fleet`] was read, for a view that must not apply one read twice.
     pub(crate) fleet_reads: u64,
-    /// Orbit has neither listed the fleet nor failed to since the launch, so nobody knows yet
-    /// whether it has an agent. `false` with Orbit off.
+    /// [`Self::fleet`] is what the Hub last listed, an empty list included. `false` before the
+    /// first whole read (or for another Hub identity): the empty fleet then says nothing.
+    pub(crate) fleet_known: bool,
+    /// The fleet is not known and Orbit is on, so whether it has an agent is open. A failed read
+    /// leaves it so.
     pub(crate) fleet_pending: bool,
     /// Shared by event-driven fleet refreshes and per-viewer token requests.
     pub(crate) fleet_client: Option<OrbitFleetClient>,
@@ -665,6 +669,7 @@ impl Default for OrbitSyncState {
             profiles: Vec::new(),
             fleet: OrbitFleet::default(),
             fleet_reads: 0,
+            fleet_known: false,
             fleet_pending: orbit_sync_enabled_by_env(),
             fleet_client: None,
             fleet_generation: 0,
@@ -867,8 +872,22 @@ impl OrbitSyncState {
             fleet.include_saved_node(&session.server_id, &session.label, &session.url);
         }
         self.fleet = fleet;
+        self.fleet_known = true;
         self.fleet_pending = false;
         self.fleet_reads += 1;
+    }
+
+    /// Drops the fleet of another Hub identity: this one's was not read yet.
+    pub(crate) fn forget_fleet(&mut self) {
+        self.fleet = OrbitFleet::default();
+        self.fleet_known = false;
+        self.fleet_pending = orbit_sync_enabled_by_env();
+    }
+
+    /// Whether this Mac has used Orbit: it is a node of one, or holds or runs on a session one
+    /// handed out.
+    pub(crate) fn is_used_here(&self) -> bool {
+        self.node.is_some() || self.active_server_id.is_some() || !self.sessions.sessions.is_empty()
     }
 
     /// Applies the node registry alone. The connection targets and Instances stay as the last whole read had them.
@@ -1353,9 +1372,9 @@ pub(crate) async fn fetch_orbit_profile(
 /// once on the `hub` that answered. The Hub and account that answer confirmed are read before
 /// any of them, so no later connection's chain can stand in for the one that answered. The
 /// settings read decides the outcome, and `project-sync` starts only once it succeeded: a fetch
-/// that fails leaves the Project identity cache as it was. The profile list and the fleet fall
-/// back as before.
-async fn read_after_me(
+/// that fails leaves the Project identity cache as it was. A failed profile list reads as empty,
+/// and a failed fleet read as none.
+pub(crate) async fn read_after_me(
     hub: Arc<dyn HubTransport>,
     node: OrbitNode,
     me_ms: u128,
@@ -1394,12 +1413,8 @@ async fn read_after_me(
             if matches!(trigger, ProfileTrigger::Renewal | ProfileTrigger::Realtime) {
                 None
             } else {
-                Some(
-                    fleet_client
-                        .list_fleet(Some(&node.name))
-                        .await
-                        .unwrap_or_default(),
-                )
+                // A read that failed is no empty fleet: the last one known stays.
+                fleet_client.list_fleet(Some(&node.name)).await.ok()
             }
         }),
         settings_then_project_sync,
@@ -2431,6 +2446,52 @@ pub(crate) mod tests {
             assert!(result.fleet.is_none());
             assert_eq!(hub.reads(), 1, "only the profiles request");
         }
+    }
+
+    /// A Hub that answers a node's reads with empty lists, but fails the registry named.
+    struct RegistryDown(&'static str);
+
+    impl conn_desktop::orbit::HubTransport for RegistryDown {
+        fn send(
+            &self,
+            request: conn_desktop::orbit::HubRequest,
+        ) -> conn_desktop::orbit::hub::BoxFuture<
+            '_,
+            Result<HubResponse, conn_desktop::orbit::HubError>,
+        > {
+            let down = request.root && request.path == self.0;
+            Box::pin(async move {
+                if down {
+                    return Err(conn_desktop::orbit::HubError::Timeout);
+                }
+                Ok(HubResponse {
+                    status: 200,
+                    body: json!({"data": []}).to_string(),
+                })
+            })
+        }
+    }
+
+    /// One registry that does not answer leaves the fleet unread. It is never an empty fleet,
+    /// which would say that there is no agent.
+    #[test]
+    fn a_failed_registry_read_is_no_empty_fleet() {
+        let read = |down| {
+            let mut node = panel_fetch(7, 1, json!([])).node;
+            node.profile = None;
+            let hub = Arc::new(RegistryDown(down));
+            futures::executor::block_on(read_after_me(hub, node, 0, None, ProfileTrigger::Settings))
+                .expect("the profile read itself succeeds")
+        };
+        for registry in ["/nodes", "/instances", "/projects"] {
+            assert!(read(registry).fleet.is_none(), "{registry}");
+        }
+        assert!(
+            read("none")
+                .fleet
+                .is_some_and(|fleet| fleet.nodes.is_empty()),
+            "an empty list that was read"
+        );
     }
 
     /// A fetch whose settings read fails never reaches `project-sync`: the reader's cache is

@@ -435,6 +435,15 @@ impl ConnMacApp {
         self.delete_thread_now(thread_id, &std::collections::HashSet::new(), cx);
     }
 
+    /// Ends a profile read as `outcome`, a failed one included.
+    pub(crate) fn finish_profile_read_for_test(
+        &mut self,
+        outcome: Result<crate::orbit_sync::OrbitFetchResult, conn_desktop::orbit::ProfileError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.finish_orbit_fetch(outcome, false, cx);
+    }
+
     /// Starts as a Mac with Orbit on that has not listed the fleet yet, or ends that wait with
     /// `fleet`, as a fleet read does.
     pub(crate) fn await_fleet_for_test(
@@ -443,7 +452,10 @@ impl ConnMacApp {
         cx: &mut Context<'_, Self>,
     ) {
         match fleet {
-            None => self.orbit.fleet_pending = true,
+            None => {
+                self.orbit.forget_fleet();
+                self.orbit.fleet_pending = true;
+            }
             Some(fleet) => {
                 self.orbit.apply_fleet(fleet);
                 self.sync_linked_environments(cx);

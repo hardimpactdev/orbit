@@ -44,6 +44,11 @@ pub struct LinkedShellSnapshot {
     /// `environment_id` or is known at all. A file without it says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_environment_id: Option<String>,
+    /// The folder of the environment's General (scratch) project, from its server config, so its
+    /// General threads are told apart before that server answers again. A file without it says
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_workspace_root: Option<String>,
 }
 
 impl LinkedShellSnapshot {
@@ -62,6 +67,7 @@ impl LinkedShellSnapshot {
             sequence: shell.sequence,
             older: None,
             configured_environment_id: None,
+            scratch_workspace_root: None,
         }
     }
 
@@ -108,6 +114,8 @@ struct LinkedShell {
     shell: ShellState,
     /// The id this environment's server config reports for itself, once known (or cached).
     configured_id: Option<String>,
+    /// The folder of its General project, once its server config named one (or cached).
+    scratch_root: Option<String>,
 }
 
 /// One shell per linked environment, in the order the environments were first seen.
@@ -133,8 +141,28 @@ impl LinkedShells {
                 label: label.to_owned(),
                 shell: ShellState::default(),
                 configured_id: None,
+                scratch_root: None,
             },
         );
+    }
+
+    /// Records the General project's folder `environment_id`'s server config names, for the next
+    /// [`Self::snapshot`]. Ignored for an environment not held. Returns whether it changed.
+    pub fn set_scratch_root(&mut self, environment_id: &str, root: Option<&str>) -> bool {
+        let Some(linked) = self.shells.get_mut(environment_id) else {
+            return false;
+        };
+        if linked.scratch_root.as_deref() == root {
+            return false;
+        }
+        linked.scratch_root = root.map(str::to_owned);
+        true
+    }
+
+    /// The General project's folder of a held environment, live or from its saved copy.
+    #[must_use]
+    pub fn scratch_root(&self, environment_id: &str) -> Option<&str> {
+        self.shells.get(environment_id)?.scratch_root.as_deref()
     }
 
     /// Records the environment id `environment_id`'s server config reports for itself. A task's
@@ -248,6 +276,9 @@ impl LinkedShells {
         snapshot
             .configured_environment_id
             .clone_from(&linked.configured_id);
+        snapshot
+            .scratch_workspace_root
+            .clone_from(&linked.scratch_root);
         Some(snapshot)
     }
 
@@ -262,6 +293,11 @@ impl LinkedShells {
             linked
                 .configured_id
                 .clone_from(&snapshot.configured_environment_id);
+        }
+        if linked.scratch_root.is_none() {
+            linked
+                .scratch_root
+                .clone_from(&snapshot.scratch_workspace_root);
         }
         if linked.shell.sequence.is_some() {
             return;
@@ -1184,6 +1220,32 @@ mod tests {
             ..saved
         });
         assert_eq!(linked.shell("mini").map(|s| s.threads.len()), current);
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_general_folder_and_an_older_file_says_nothing_of_it() {
+        let mut running = linked();
+        assert!(running.set_scratch_root("mini", Some("/home/mini/scratch")));
+        assert!(!running.set_scratch_root("mini", Some("/home/mini/scratch")));
+        assert!(!running.set_scratch_root("gone", Some("/x")), "not held");
+        let bytes = running
+            .snapshot("mini")
+            .expect("a shell")
+            .to_json()
+            .expect("serializes");
+        let read = |bytes: &[u8]| {
+            let mut fresh = LinkedShells::default();
+            fresh.restore_snapshot(LinkedShellSnapshot::from_json(bytes).expect("a snapshot"));
+            fresh.scratch_root("mini").map(str::to_owned)
+        };
+        assert_eq!(read(&bytes).as_deref(), Some("/home/mini/scratch"));
+
+        let mut older: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+        older
+            .as_object_mut()
+            .expect("an object")
+            .remove("scratchWorkspaceRoot");
+        assert_eq!(read(older.to_string().as_bytes()), None);
     }
 
     #[test]

@@ -363,10 +363,9 @@ impl ConnMacApp {
                 self.shell
                     .find_thread(thread_id)
                     .filter(|t| {
-                        !self.is_scratch_project_in_environment(
+                        !self.is_general_project(
                             self.linked_environment_of_thread(thread_id),
                             &t.project_id,
-                            None,
                         )
                     })
                     .map(|t| t.project_id.clone()),

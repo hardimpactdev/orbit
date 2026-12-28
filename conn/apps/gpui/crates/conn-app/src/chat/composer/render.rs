@@ -41,8 +41,8 @@ use super::{
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::ConnTooltipExt as _;
 
-/// Why Send waits while a stashed draft brought files another server holds.
-const FOREIGN_FILES_REASON: &str = "Remove and reattach the files uploaded to another machine";
+/// Why Send waits while the draft has files its machine is not known to hold.
+const FOREIGN_FILES_REASON: &str = "Remove and reattach the marked files";
 
 impl Composer {
     fn render_context_strip(&self, tokens: &Tokens, cx: &mut Context<'_, Self>) -> AnyElement {
@@ -662,6 +662,10 @@ impl Render for Composer {
                     }
                 };
                 let tooltip = match &att.status {
+                    _ if foreign && att.server.is_none() => format!(
+                        "{}: Conn doesn’t know which machine has it. Remove it and attach it again.",
+                        att.name
+                    ),
                     _ if foreign => format!(
                         "{}: uploaded to another machine. Remove it and attach it again.",
                         att.name
@@ -678,7 +682,7 @@ impl Render for Composer {
                         .a11y_group(
                             format!("composer.attachment.{local_id}"),
                             if foreign {
-                                "Attachment from another machine: remove and reattach"
+                                "Attachment not on this machine: remove and reattach"
                             } else {
                                 "Attachment"
                             },

@@ -34,6 +34,11 @@ pub(crate) struct DraftThreadState {
     /// which launches where its project lives, and for General without a fleet agent.
     #[serde(default)]
     pub(crate) machine: Option<DraftMachine>,
+    /// The linked environment a project draft's project lives on, noted while its shell lists the
+    /// project: the draft stays there when that shell goes (a link turned off, a machine gone).
+    /// `None` on the primary connection.
+    #[serde(default)]
+    pub(crate) home: Option<DraftMachine>,
     pub(crate) created_at_ms: u64,
     pub(crate) model_instance_id: Option<String>,
     pub(crate) model_slug: Option<String>,
@@ -53,8 +58,9 @@ pub(crate) struct DraftThreadState {
     /// `projects.ensureScratch` is out for the current pick.
     #[serde(skip)]
     pub(crate) scratch_requested: bool,
-    /// General was opened before Orbit said which machine is the fleet's agent.
-    #[serde(skip)]
+    /// General was opened before Orbit said which machine is the fleet's agent. Saved, so a
+    /// restart does not turn the wait into a choice of the primary connection.
+    #[serde(default)]
     pub(crate) awaits_fleet: bool,
     #[serde(skip)]
     pub(crate) launching: bool,
@@ -260,7 +266,7 @@ pub(crate) struct DraftAttachment {
     pub(crate) size_bytes: usize,
     pub(crate) attachment: ChatAttachment,
     /// The server (environment key) that issued the attachment's id. Files saved before this was
-    /// kept have none; their draft never changed machine.
+    /// kept have none, and no server is known to hold them.
     #[serde(default)]
     pub(crate) server: Option<String>,
 }
@@ -343,6 +349,7 @@ mod tests {
             environment_id: "env".to_owned(),
             project_id: project.to_owned(),
             machine: None,
+            home: None,
             created_at_ms: 1,
             model_instance_id: None,
             model_slug: None,

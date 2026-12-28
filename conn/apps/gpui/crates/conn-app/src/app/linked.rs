@@ -1164,6 +1164,16 @@ impl ConnMacApp {
         self.linked.opened_scratch.insert(environment, project_id);
     }
 
+    /// The General project's folder of linked `environment`: as its server config says, or said
+    /// when its shell was saved.
+    pub(super) fn linked_scratch_root(&self, environment: &str) -> Option<&str> {
+        self.linked
+            .scratch_roots
+            .get(environment)
+            .map(String::as_str)
+            .or_else(|| self.linked.shells.scratch_root(environment))
+    }
+
     /// Classifies whether `project_id` is a General (scratch) project in linked `environment`,
     /// using that environment's own shell and canonical project root.
     pub(super) fn is_linked_scratch_project(
@@ -1187,13 +1197,7 @@ impl ConnMacApp {
             .and_then(|shell| shell.project(project_id))
             .map(|project| project.workspace_root.as_str())
             .or(fallback_root);
-        match (
-            self.linked
-                .scratch_roots
-                .get(environment)
-                .map(String::as_str),
-            canonical_root,
-        ) {
+        match (self.linked_scratch_root(environment), canonical_root) {
             (Some(scratch), Some(root)) => {
                 scratch.trim_end_matches('/') == root.trim_end_matches('/')
             }
@@ -1343,7 +1347,7 @@ impl ConnMacApp {
     /// The scratch workspace root of the environment `project_id` lives on.
     pub(crate) fn scratch_root_for_project(&self, project_id: &str) -> Option<String> {
         match self.linked_environment_of_project(project_id) {
-            Some(environment) => self.linked.scratch_roots.get(environment).cloned(),
+            Some(environment) => self.linked_scratch_root(environment).map(str::to_owned),
             None => self.scratch_workspace_root.clone(),
         }
     }
@@ -1368,7 +1372,7 @@ impl ConnMacApp {
             return None;
         }
         match environment {
-            Some(environment) => self.linked.scratch_roots.get(environment).cloned(),
+            Some(environment) => self.linked_scratch_root(environment).map(str::to_owned),
             None => self.scratch_workspace_root.clone(),
         }
     }
@@ -1539,7 +1543,10 @@ impl ConnMacApp {
         let connection = self.context_connection();
         let linked = connection.clone().filter(|_| environment.is_some());
         let machine_draft = self.layout.selected_thread_id.is_none()
-            && self.draft.as_ref().is_some_and(|d| d.machine.is_some());
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.machine.is_some() || d.home.is_some());
         let same_connection = match (&self.linked.chat_connection, &linked) {
             (Some(shown), Some(now)) => shown.same_connection(now),
             (None, None) => true,
@@ -2237,7 +2244,26 @@ impl ConnMacApp {
     #[cfg(test)]
     pub(crate) fn set_fleet_for_test(&mut self, fleet: conn_desktop::orbit::OrbitFleet) {
         self.orbit.fleet = fleet;
+        self.orbit.fleet_known = true;
         self.orbit.fleet_reads += 1;
+    }
+
+    /// Test helper: what is saved of a linked environment's shell between launches.
+    #[cfg(test)]
+    pub(crate) fn linked_snapshot_for_test(&self, environment_id: &str) -> Option<Vec<u8>> {
+        self.linked.shells.snapshot(environment_id)?.to_json().ok()
+    }
+
+    /// Test helper: lists a saved linked shell, as a launch does before its server answers.
+    #[cfg(test)]
+    pub(crate) fn restore_linked_snapshot_for_test(
+        &mut self,
+        bytes: &[u8],
+        cx: &mut Context<'_, Self>,
+    ) {
+        restore_saved_shell(bytes, &self.linked.settings, &mut self.linked.shells);
+        self.remerge_linked_shells();
+        cx.notify();
     }
 
     /// Test helper: the saved Orbit session IDs.
@@ -3833,6 +3859,14 @@ impl ConnMacApp {
                             .insert(environment_id.clone(), root.to_owned()),
                         None => self.linked.scratch_roots.remove(&environment_id),
                     };
+                    // Saved with the shell, for a start before this server answers.
+                    if self
+                        .linked
+                        .shells
+                        .set_scratch_root(&environment_id, config.scratch_workspace_root())
+                    {
+                        self.linked.dirty.insert(environment_id.clone());
+                    }
                     self.sync_environment_aliases();
                 }
                 // The composer and the right panel read the catalog of the open thread's

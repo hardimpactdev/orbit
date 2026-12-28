@@ -795,6 +795,8 @@ impl ConnMacApp {
             // The startup server is the primary environment: its key scopes banner dismissals,
             // drafts' uploads and kept attachment bytes, as a later connect sets it.
             chat.set_environment_key(server_url.clone());
+            // The composer learns the key with the connection.
+            chat.set_connection(connection.clone(), cx);
             chat
         });
         cx.subscribe_in(

@@ -87,7 +87,7 @@ pub(crate) struct MachineChoice {
 /// The open draft's machine and the ones it can move to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MachinePicker {
-    /// The Orbit server id of the draft's machine.
+    /// The Orbit server id of the draft's machine; empty while Orbit has not named the agent.
     pub(crate) selected: String,
     pub(crate) label: String,
     pub(crate) icon: &'static str,
@@ -297,6 +297,17 @@ fn render_menu(
                         .child(detail)
                 }))
                 .when(selected, |el| el.child(icons::icon(icons::CHECK, 14.0, fg))),
+        );
+    }
+    if picker.choices.is_empty() {
+        list = list.child(
+            div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(muted)
+                .child("Orbit lists no machines"),
         );
     }
     popover_surface("composer-machine-menu", tokens)

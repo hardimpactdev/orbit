@@ -9,6 +9,9 @@ use crate::drafts::{DraftContent, DraftThreadState, new_draft_id, now_ms};
 use super::draft_machine::LaunchTarget;
 use super::{ConnMacApp, DiscardedDraft, draft_workspace_strategy};
 
+/// The title Conn Server gives the General project it makes (`projects.ensureScratch`).
+const GENERAL_PROJECT_TITLE: &str = "No project";
+
 impl ConnMacApp {
     /// Sets the runtime mode (`approval-required`, `full-access`, ...) for the active draft.
     #[cfg(feature = "automation")]
@@ -116,7 +119,7 @@ impl ConnMacApp {
             Some(thread_id) => self.linked_environment_of_thread(thread_id),
             None => self.linked_environment_of_project(&project_id),
         };
-        if self.is_scratch_project_in_environment(environment, &project_id, None) {
+        if self.is_general_project(environment, &project_id) {
             self.start_general_draft(Some(window), cx).detach();
         } else {
             self.open_project_draft(project_id, Some(window), cx);
@@ -199,6 +202,7 @@ impl ConnMacApp {
             environment_id: self.environment_id(),
             project_id,
             machine: None,
+            home: None,
             created_at_ms: now_ms(),
             model_instance_id,
             model_slug,
@@ -221,7 +225,7 @@ impl ConnMacApp {
     /// the draft it replaced comes back from the parked set.
     pub(super) fn activate_draft(
         &mut self,
-        session: DraftThreadState,
+        mut session: DraftThreadState,
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
@@ -231,6 +235,9 @@ impl ConnMacApp {
         self.layout.selected_thread_id = None;
         let frozen = self.sidebar_row_of_opening_draft(&session, cx);
         self.drafts.set_frozen_active(frozen);
+        if session.machine.is_none() && session.home.is_none() {
+            session.home = self.project_home(&session.project_id);
+        }
         let machine = session.machine.as_ref().map(|m| m.server_id.clone());
         self.draft = Some(session);
         self.machine_problem = None;
@@ -715,6 +722,29 @@ impl ConnMacApp {
         }
     }
 
+    /// Whether `project_id` is General in `environment`, to tell where New thread goes. Before that
+    /// environment's server said which folder is General's (its config can be slower than its
+    /// shell, and an older saved shell lacks it), the name its server gives the project decides.
+    /// Nothing launches into a project on that name alone.
+    pub(super) fn is_general_project(&self, environment: Option<&str>, project_id: &str) -> bool {
+        if self.is_scratch_project_in_environment(environment, project_id, None) {
+            return true;
+        }
+        let (root, project) = match environment {
+            Some(environment) => (
+                self.linked_scratch_root(environment),
+                self.linked
+                    .shell_for_cache(environment)
+                    .and_then(|shell| shell.project(project_id)),
+            ),
+            None => (
+                self.scratch_workspace_root.as_deref(),
+                self.shell.project(project_id),
+            ),
+        };
+        root.is_none() && project.is_some_and(|project| project.title == GENERAL_PROJECT_TITLE)
+    }
+
     /// Toggles whether the active new-thread draft launches in a fresh git worktree or local root.
     pub(crate) fn set_draft_workspace_strategy(
         &mut self,
@@ -819,6 +849,8 @@ impl ConnMacApp {
                     self.machine_problem = Some(message);
                     self.connect_for_draft(&machine.server_id, cx);
                     self.sync_machine_picker(cx);
+                } else if draft.awaits_fleet && self.orbit.fleet_pending {
+                    self.refresh_orbit_fleet(cx);
                 }
                 return;
             }
@@ -1069,7 +1101,11 @@ impl ConnMacApp {
 
     /// The General draft just opened on the primary connection follows the fleet's agent once
     /// Orbit names it: at once when it did meanwhile, not at all when it named none.
+    /// While Orbit has not listed the fleet, this asks it again.
     fn await_fleet_agent(&mut self, cx: &mut Context<'_, Self>) {
+        if self.orbit.fleet_pending {
+            self.refresh_orbit_fleet(cx);
+        }
         if let Some(draft) = self.draft.as_mut().filter(|d| d.machine.is_none()) {
             draft.awaits_fleet = true;
         }

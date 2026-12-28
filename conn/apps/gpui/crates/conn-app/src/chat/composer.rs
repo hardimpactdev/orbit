@@ -122,13 +122,11 @@ struct UploadQueue {
 }
 
 impl PendingAttachment {
-    /// Uploaded to another server than `server`, which does not know its id: it can't be sent
-    /// there, only removed and attached again (or stashed until its own server shows). A file
-    /// saved before its server was kept has none, and its draft never left it.
+    /// Not known to be on `server`: uploaded to another one, or saved before Conn kept which
+    /// server holds a file. It can't be sent there, only removed and attached again (or stashed
+    /// until its own server shows).
     fn is_foreign_to(&self, server: Option<&str>) -> bool {
-        matches!(self.status, AttachmentUploadStatus::Ready(_))
-            && self.server.is_some()
-            && self.server.as_deref() != server
+        matches!(self.status, AttachmentUploadStatus::Ready(_)) && self.server.as_deref() != server
     }
 }
 

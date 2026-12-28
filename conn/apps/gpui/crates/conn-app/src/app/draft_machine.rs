@@ -96,11 +96,12 @@ impl ConnMacApp {
     /// How machine `server_id` stands: what Orbit says of the Node, then its connection here.
     fn machine_state(&self, server_id: &str) -> MachineState {
         let Some(node) = self.fleet_node(server_id) else {
-            // An empty list says nothing about one machine: Orbit was not read, or is off.
-            return if self.orbit.fleet.nodes.is_empty() {
-                self.connection_state(server_id)
-            } else {
+            // Orbit listed the fleet without it, whatever its connection does. Before that (or
+            // with Orbit off) only the connection says anything.
+            return if self.orbit.fleet_known {
                 MachineState::Unavailable
+            } else {
+                self.connection_state(server_id)
             };
         };
         if node.cleanup_pending || node.status != OrbitTargetStatus::Registered {
@@ -122,10 +123,42 @@ impl ConnMacApp {
         }
     }
 
+    /// The machine a draft can be put on under `server_id`: a Node of the fleet, or, while Orbit
+    /// has not listed one, the primary connection, so a New thread that waits for Orbit can still
+    /// be sent on purpose.
+    fn pickable_machine(&self, server_id: &str) -> Option<DraftMachine> {
+        if let Some(node) = self.fleet_node(server_id) {
+            return Some(DraftMachine {
+                server_id: node.server_id.clone(),
+                label: node.label.clone(),
+            });
+        }
+        (self.orbit.fleet_pending && server_id == self.primary_environment_id()).then(|| {
+            DraftMachine {
+                server_id: server_id.to_owned(),
+                label: self.primary_environment_label(),
+            }
+        })
+    }
+
+    /// The linked environment that lists `project_id` now, as a project draft keeps it.
+    pub(super) fn project_home(&self, project_id: &str) -> Option<DraftMachine> {
+        let environment = self.linked_environment_of_project(project_id)?;
+        let label = self.orbit.fleet.find_by_server_id(environment).map_or_else(
+            || self.linked_environment_label(environment),
+            OrbitServerTarget::display_title,
+        );
+        Some(DraftMachine {
+            server_id: environment.to_owned(),
+            label,
+        })
+    }
+
     /// The linked environment `draft` lives on; `None` is the primary one. A General draft's
-    /// machine decides, whether its General project is known yet or not.
+    /// machine decides, whether its General project is known yet or not. A project draft's home
+    /// does, whether that environment still lists the project or not.
     pub(super) fn linked_environment_of_draft(&self, draft: &DraftThreadState) -> Option<String> {
-        match &draft.machine {
+        match draft.machine.as_ref().or(draft.home.as_ref()) {
             Some(machine) => (machine.server_id != self.primary_environment_id())
                 .then(|| machine.server_id.clone()),
             None => self
@@ -250,13 +283,9 @@ impl ConnMacApp {
         if self.draft_holds_files(&draft.draft_id, cx) {
             return;
         }
-        let Some(node) = self.fleet_node(server_id) else {
+        let Some(machine) = self.pickable_machine(server_id) else {
             self.sync_machine_picker(cx);
             return;
-        };
-        let machine = DraftMachine {
-            server_id: node.server_id.clone(),
-            label: node.label.clone(),
         };
         let state = self.machine_state(server_id);
         let moved = draft.machine.as_ref().map(|m| &m.server_id) != Some(&machine.server_id);
@@ -307,6 +336,7 @@ impl ConnMacApp {
             return;
         };
         draft.machine = Some(machine);
+        draft.home = None;
         draft.machine_pick = draft.machine_pick.wrapping_add(1);
         draft.scratch_requested = false;
         draft.awaits_fleet = false;
@@ -337,9 +367,8 @@ impl ConnMacApp {
         self.sync_machine_picker(cx);
     }
 
-    /// A General draft opened before Orbit answered moves to the agent Orbit names. With files
-    /// already uploaded it stays where they are, on the primary connection, which the picker then
-    /// names.
+    /// A General draft opened before Orbit answered moves to the agent Orbit names. Files it
+    /// already uploaded to the primary connection come along marked: the agent does not know them.
     fn settle_awaited_agent(&mut self, cx: &mut Context<'_, Self>) {
         if self.orbit.fleet_pending {
             return;
@@ -352,13 +381,9 @@ impl ConnMacApp {
             return;
         };
         draft.awaits_fleet = false;
-        let draft_id = draft.draft_id.clone();
         let Some(agent) = self.agent_machine() else {
             return;
         };
-        if self.draft_holds_files(&draft_id, cx) {
-            return;
-        }
         let server_id = agent.server_id.clone();
         self.put_draft_on(agent, cx);
         self.connect_for_draft(&server_id, cx);
@@ -518,7 +543,8 @@ impl ConnMacApp {
     ) -> Result<LaunchTarget, String> {
         if draft.awaits_fleet && self.orbit.fleet_pending {
             return Err(
-                "Orbit has not said which machine runs new threads yet. Try again in a moment."
+                "Orbit has not said which machine runs new threads yet. Try again in a moment, or \
+                 choose a machine."
                     .to_owned(),
             );
         }
@@ -534,6 +560,12 @@ impl ConnMacApp {
                 None => Err(machine_problem(&machine.label, state)),
             };
         }
+        // A project draft waits for its own machine, never for another one that is there.
+        if let (Some(home), Some(home_id)) = (&draft.home, &environment)
+            && (connection.is_none() || self.connection_state(home_id) == MachineState::TurnedOff)
+        {
+            return Err(machine_problem(&home.label, self.connection_state(home_id)));
+        }
         connection
             .map(|connection| LaunchTarget {
                 environment,
@@ -548,8 +580,24 @@ impl ConnMacApp {
     /// to choose: General stays on the primary connection.
     fn machine_picker(&self) -> Option<MachinePicker> {
         let draft = self.draft.as_ref()?;
-        if draft.machine.is_none() && self.agent_machine().is_none() {
+        let undecided = draft.awaits_fleet && self.orbit.fleet_pending;
+        if draft.machine.is_none() && self.agent_machine().is_none() && !undecided {
             return None;
+        }
+        if undecided {
+            let primary = self.primary_environment_id();
+            return Some(MachinePicker {
+                selected: String::new(),
+                label: "Waiting for Orbit".to_owned(),
+                icon: "superhero/server.svg",
+                state: MachineState::Ready,
+                choices: vec![MachineChoice {
+                    label: self.primary_environment_label(),
+                    icon: self.primary_machine_icon(),
+                    state: self.machine_state(&primary),
+                    server_id: primary,
+                }],
+            });
         }
         let environment = self.linked_environment_of_draft(draft);
         let selected = environment
@@ -565,7 +613,10 @@ impl ConnMacApp {
         let label = self
             .fleet_node(&selected)
             .map(|node| node.label.clone())
-            .or_else(|| draft.machine.as_ref().map(|m| m.label.clone()))
+            .or_else(|| {
+                let machine = draft.machine.as_ref().or(draft.home.as_ref())?;
+                Some(machine.label.clone())
+            })
             .unwrap_or_else(|| match &environment {
                 Some(environment) => self.linked_environment_label(environment),
                 None => self.primary_environment_label(),

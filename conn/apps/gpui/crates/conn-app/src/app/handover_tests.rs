@@ -1175,6 +1175,7 @@ mod prewarm {
             environment_id: "env".to_owned(),
             project_id: project.to_owned(),
             machine: None,
+            home: None,
             created_at_ms: 1,
             model_instance_id: None,
             model_slug: None,
