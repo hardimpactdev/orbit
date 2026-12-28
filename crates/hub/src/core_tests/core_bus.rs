@@ -499,3 +499,46 @@ async fn a_device_replaced_before_the_first_bus_gets_its_ticket(app: Application
         .await
         .unwrap();
 }
+
+/// The certificate of a bus ends while the Hub is on it. An app could not trust the bus any more, so it is told of none until
+/// the bus runs with another certificate.
+#[laravel::test(app = with_bus_hook)]
+async fn realtime_names_no_bus_whose_certificate_ended(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let serving = SERVING_IP.octets();
+    let mut bus = LiveBus::down(&s, BUS).await;
+    holder().await;
+    bus.lasts(chrono::TimeDelta::seconds(8)).await;
+    bus.start().await;
+    laravel::task::spawn(bus_link::follow(s.clone()));
+    until(&s, true).await;
+    assert!(show(&app).await["bus"].is_object());
+    let ticket = grant(&app, &s, serving, SERVING_NODE).await.unwrap();
+    let client = bus.dial(Credentials::Ticket(ticket.clone()));
+    tokio::time::timeout(LIMIT, client.connected())
+        .await
+        .unwrap();
+
+    until(&s, false).await;
+    assert!(client.status().borrow().connected.is_some(), "the bus runs");
+    assert_eq!(show(&app).await.get("bus"), Some(&Value::Null));
+    // TLS takes the certificate through its last second, in which the Hub names the bus no more.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let late = bus.dial(Credentials::Ticket(ticket));
+    let let_in = tokio::time::timeout(Duration::from_millis(500), late.connected()).await;
+    assert!(let_in.is_err());
+    assert_eq!(show(&app).await.get("bus"), Some(&Value::Null));
+    assert_eq!(grant(&app, &s, serving, SERVING_NODE).await, None);
+    // The Hub is still on it, for what is revoked.
+    let told = bus_link::sync(&s).await;
+    assert!(matches!(told, Ok(bus_link::Told::Confirmed(_))), "{told:?}");
+
+    bus.converge().await;
+    until(&s, true).await;
+    assert!(show(&app).await["bus"].is_object());
+    let ticket = grant(&app, &s, serving, SERVING_NODE).await.unwrap();
+    let client = bus.dial(Credentials::Ticket(ticket));
+    tokio::time::timeout(LIMIT, client.connected())
+        .await
+        .unwrap();
+}

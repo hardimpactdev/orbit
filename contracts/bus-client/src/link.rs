@@ -75,6 +75,13 @@ pub struct Link {
 }
 
 impl Link {
+    /// The certificate the other end proved itself with, DER. None for one that presented none.
+    pub(crate) fn peer_certificate(&self) -> Option<Vec<u8>> {
+        let chain = self.connection.peer_identity()?;
+        let chain = chain.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>();
+        chain.ok()?.first().map(|own| own.to_vec())
+    }
+
     /// The server's end of a connection.
     #[must_use]
     pub const fn accepted(connection: quinn::Connection) -> Self {

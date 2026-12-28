@@ -31,7 +31,7 @@ use crate::{AppState, bus_role, db, pki};
 
 /// How long the Hub's certificate lasts. Each client gets a new one, and makes way for the next after half of that.
 const HUB_CERTIFICATE: TimeDelta = TimeDelta::days(365);
-/// How long a node's certificate lasts. Its agent asks for a new one well before.
+/// How long a node's certificate lasts, unless the Fleet Root CA ends sooner. Its agent asks for a new one well before.
 const NODE_CERTIFICATE: TimeDelta = TimeDelta::hours(24);
 /// How many bytes may wait for the Hub, which talks to the whole fleet over one connection.
 const HUB_WINDOW: usize = 4 * CONNECTION_WINDOW;
@@ -66,6 +66,15 @@ impl Dialed {
         let status = self.client.status();
         let status = status.borrow();
         status.connected.as_ref().map(|c| c.connection_id)
+    }
+
+    /// Whether whoever connects at `now` can still trust the server's certificate, as the Hub did when its own connection
+    /// began. True without a connection: nothing says otherwise.
+    fn server_counts(&self, now: DateTime<Utc>) -> bool {
+        let status = self.client.status();
+        let status = status.borrow();
+        let certificate = status.connected.as_ref().map(|c| &c.server_certificate);
+        certificate.is_none_or(|der| pki::ends_at_der(der).is_ok_and(|end| now < end))
     }
 }
 
@@ -287,8 +296,14 @@ pub async fn follow(state: AppState) {
 /// - The Fleet Root CA was replaced, and the client lost the bus. Until then the bus runs under the former root as well, and
 ///   takes the Hub's revocations on the connection it has. The node's converge restarts it under the new one.
 async fn outdated(state: &AppState, dialed: &Dialed) {
+    let mut counted = true;
     loop {
         tokio::time::sleep(LOOK).await;
+        let counts = dialed.server_counts(Utc::now());
+        if counted && !counts {
+            tracing::warn!(endpoint = %dialed.at, "the message bus's certificate ended; it takes nobody new until it has another one");
+        }
+        counted = counts;
         match endpoint(state).await {
             Ok(now) if now.as_ref() != Some(&dialed.at) => return,
             Ok(_) => {}
@@ -389,13 +404,19 @@ pub struct Usable {
 }
 
 /// The bus, if it can be used now: the Hub is connected to the one the records name, that one runs under the fleet's root of
-/// this moment, and it holds the list of who may connect.
+/// this moment with a certificate that has not ended, and it holds the list of who may connect.
+///
+/// The Hub's own connection outlives the server's certificate. It stays, to pass on what is revoked, and the server's restart
+/// with another one ends it.
 pub async fn usable(state: &AppState) -> Option<Usable> {
     let dialed = state.bus_link.client()?;
     let serves = dialed
         .connection()
         .is_some_and(|connection| state.bus_access.holds(connection));
-    if !serves || endpoint(state).await.ok().flatten().as_ref() != Some(&dialed.at) {
+    if !serves
+        || !dialed.server_counts(Utc::now())
+        || endpoint(state).await.ok().flatten().as_ref() != Some(&dialed.at)
+    {
         return None;
     }
     let root = db::pki::root_certificate().await.ok().flatten();
@@ -466,12 +487,14 @@ pub async fn certify(
         pki::Error::Key(why) => CertifyError::KeyInvalid(why),
         other => failed(&other),
     })?;
+    // Not 24 hours from now: the root may end before that, and the certificate with it.
+    let expires_at = pki::ends_at(&certificate).map_err(|error| failed(&error))?;
     let key = db::hub_key::signing_key().await?;
     let certified = Certified {
         certificate,
         root: root.certificate,
         endpoints: vec![endpoint.to_string()],
-        expires_at: (now + NODE_CERTIFICATE).timestamp(),
+        expires_at: expires_at.timestamp(),
         signature: String::new(),
     }
     .sign(&key, request);
@@ -1210,6 +1233,69 @@ mod tests {
         assert_eq!(Some(root), db::pki::root_certificate().await.unwrap());
         // It holds the whole list again.
         on(&agent(&bus, &state, "a", &key).await).await;
+    }
+
+    /// The bus outlives its certificate. The Hub keeps its connection and revokes over it, and names the bus to nobody until
+    /// that one runs again with another certificate.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_bus_whose_certificate_ended_is_not_usable_until_it_has_another(app: Application) {
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        let mut bus = LiveBus::down(&state, "10.44.0.21").await;
+        bus.lasts(TimeDelta::seconds(3)).await;
+        hold("a").await;
+        bus.start().await;
+        laravel::task::spawn(follow(state.clone()));
+        until(&state, Some("10.44.0.21")).await;
+        let connection = state.bus_link.client().unwrap().connection();
+        assert!(connection.is_some());
+
+        until(&state, None).await;
+        assert_eq!(state.bus_link.client().unwrap().connection(), connection);
+        assert!(matches!(sync(&state).await, Ok(Told::Confirmed(_))));
+        bus.converge().await;
+        until(&state, Some("10.44.0.21")).await;
+        assert_ne!(state.bus_link.client().unwrap().connection(), connection);
+    }
+
+    /// The signed answer says when the certificate in it ends: after a day, or with the root when that ends sooner.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_certified_node_is_told_when_its_certificate_really_ends(app: Application) {
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        hold("a").await;
+        let key = NodeKey::generate().unwrap();
+        db::set_nats_key("a", &key.public()).await.unwrap();
+        let hub = db::hub_key::signing_key().await.unwrap();
+        let hub = hub.verifying_key().to_bytes();
+        let own = rcgen::KeyPair::generate().unwrap().public_key_pem();
+        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let ask = async || {
+            let request = Certify::sign(&key, "a", &own, now.timestamp());
+            let peer = "10.44.0.21".parse().unwrap();
+            let certified = certify(&state, &request, peer, now).await.unwrap();
+            let end = pki::ends_at(&certified.certificate).unwrap().timestamp();
+            assert_eq!(certified.expires_at, end);
+            assert!(certified.verify(&hub, &request, end - 1));
+            assert!(!certified.verify(&hub, &request, end));
+            end - now.timestamp()
+        };
+        assert_eq!(ask().await, 24 * 3600);
+
+        let root = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::default();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(1));
+        ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let at = |time: DateTime<Utc>| {
+            time::OffsetDateTime::from_unix_timestamp(time.timestamp()).unwrap()
+        };
+        ca.not_before = at(now - TimeDelta::days(30));
+        ca.not_after = at(now + TimeDelta::hours(6));
+        let certificate = ca.self_signed(&root).unwrap().pem();
+        pki::import(&certificate, &root.serialize_pem(), true)
+            .await
+            .unwrap();
+        assert_eq!(ask().await, 6 * 3600);
     }
 
     /// The Hub outlives its own certificate: the bus takes it also after that one ended.

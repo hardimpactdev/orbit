@@ -43,7 +43,7 @@
       "    %%> - the certificate names the generation of the node's key. The bus lets in only the generation the Hub's list has, so a new key ends every certificate before it, also one that expired",
       "    G-->>N: 200 Certificate, signed by the Hub (Cache-Control: no-store)<br/>certificate · root · endpoints · expires_at · signature",
       "    %%> What you get:",
-      "    %%> - `certificate`: PEM under the Fleet Root CA, good for 24 hours",
+      "    %%> - `certificate`: PEM under the Fleet Root CA, good for 24 hours, or until the root ends when that is sooner",
       "    %%> - `root`: the Fleet Root CA certificate, PEM",
       "    %%> - `endpoints`: where the message bus is now, such as `quic://10.6.0.1:4470`",
       "    %%> - `expires_at`: when the certificate ends, in Unix seconds",

@@ -29427,7 +29427,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "For `orbit-agent` only. The node signs the request with its own key and gets a certificate for the message bus that lasts 24 hours, the Fleet Root CA certificate, and where the bus is, also while the bus is down. The certificate counts only while the node keeps that key and its name. NATS serves the fleet beside the bus for now, so a node without a certificate loses nothing.",
+        "description": "For `orbit-agent` only. The node signs the request with its own key and gets a certificate for the message bus that lasts 24 hours, or until the root ends when that is sooner, the Fleet Root CA certificate, and where the bus is, also while the bus is down. The certificate counts only while the node keeps that key and its name. NATS serves the fleet beside the bus for now, so a node without a certificate loses nothing.",
         "requestBody": {
           "required": true,
           "content": {

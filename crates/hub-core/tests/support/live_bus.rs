@@ -23,7 +23,7 @@ fn endpoint(address: SocketAddr) -> Endpoint {
 }
 
 /// What the Hub sends a node that runs the bus: a certificate under the fleet's root of this moment.
-async fn config(listen: SocketAddr) -> Config {
+async fn config(listen: SocketAddr, lifetime: TimeDelta) -> Config {
     let root = pki::root().await.unwrap();
     let key = rcgen::KeyPair::generate().unwrap();
     let certificate = pki::issue_bus(
@@ -31,7 +31,7 @@ async fn config(listen: SocketAddr) -> Config {
         &Principal::Bus("one".into()),
         &["127.0.0.1"],
         &key.public_key_pem(),
-        TimeDelta::days(1),
+        lifetime,
         Utc::now(),
     )
     .unwrap();
@@ -58,7 +58,7 @@ impl LiveBus {
         let listen = free.local_addr().unwrap();
         let live = Self {
             bus: None,
-            config: config(listen).await,
+            config: config(listen, TimeDelta::days(1)).await,
             hub: Arc::new(AtomicBool::new(true)),
         };
         let cable = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -67,6 +67,11 @@ impl LiveBus {
             .listens(address, endpoint(cable.local_addr().unwrap()));
         tokio::spawn(carry(Arc::new(cable), listen, Arc::clone(&live.hub)));
         live
+    }
+
+    /// Gives the bus a new certificate that ends after `lifetime`, for its next start.
+    pub async fn lasts(&mut self, lifetime: TimeDelta) {
+        self.config = config(self.config.listen, lifetime).await;
     }
 
     pub async fn start(&mut self) {
@@ -85,10 +90,10 @@ impl LiveBus {
         self.bus.take().unwrap().stop().await;
     }
 
-    /// The node's converge after the fleet's root was replaced: the bus runs again, under the new one.
+    /// The node's converge: the bus runs again with a new certificate, under the fleet's root of now.
     pub async fn converge(&mut self) {
         self.stop().await;
-        self.config = config(self.config.listen).await;
+        self.lasts(TimeDelta::days(1)).await;
         self.start().await;
     }
 
