@@ -67,6 +67,8 @@ const DesktopRequestDock = lazy(async () => ({
 const ChatLayoutShift = lazy(() => import("./ChatLayoutShift"));
 
 interface PanelLocation {
+  /** Mission Control's open section. */
+  view?: string;
   item?: string;
   section?: string;
   file?: string;
@@ -89,6 +91,7 @@ function readRoute() {
   return {
     thread: allThreads.find((t) => t.id === id) ?? delegationThread,
     panel,
+    view: params.get("view") ?? "",
     item: params.get("item") ?? "",
     section: params.get("section") ?? "",
     file,
@@ -101,7 +104,7 @@ function panelUrl(id: string, panel: Panel | null, location: PanelLocation = {})
   url.searchParams.delete("thread");
   url.hash = "/environment-render/" + id;
   url.searchParams.set("panel", panel ? panelSlug(panel) : "none");
-  for (const key of ["item", "section", "file", "start", "end", "details"] as const) {
+  for (const key of ["view", "item", "section", "file", "start", "end", "details"] as const) {
     const value = location[key];
     if (value) url.searchParams.set(key, value === true ? "1" : String(value));
     else url.searchParams.delete(key);
@@ -303,6 +306,7 @@ function DesktopLab() {
   }
   function setDetails(open: boolean) {
     navigate(thread.id, panel, {
+      view: route.view,
       item: route.item,
       section: route.section,
       file: route.file,
@@ -977,6 +981,8 @@ function DesktopLab() {
             onSection={(section, file = "") =>
               navigate(thread.id, panel, { item: route.item, section, file })
             }
+            view={route.view}
+            onMissionControl={(next) => navigate(thread.id, "Mission Control", next)}
             seam={
               <Seam
                 label="Resize right panel"

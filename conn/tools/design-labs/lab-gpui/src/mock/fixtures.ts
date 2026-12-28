@@ -559,5 +559,6 @@ export const panels = [
   "Database",
   "MCP",
   "API",
+  "Mission Control",
 ] as const;
 export type Panel = (typeof panels)[number];

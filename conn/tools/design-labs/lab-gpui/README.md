@@ -7,7 +7,7 @@ Its dark palette and 16px icons come from the native client. Composer messages
 stay in the page and never start an agent run.
 
 The default is the conversation with the right panel closed. Use `?panel=tasks`,
-`?panel=files`, `?panel=pull-requests`, `?panel=devices`, `?panel=database`, `?panel=mcp`, or `?panel=api` to open a panel. Use `?theme=light` for the light appearance. Select a
+`?panel=files`, `?panel=pull-requests`, `?panel=devices`, `?panel=database`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. Use `?theme=light` for the light appearance. Select a
 thread to update the link, or pass its fixture ID in `?thread=`.
 
 ## Shell
@@ -23,7 +23,8 @@ The thread list, the thread and the right panel are separate cards on the outer 
 ## Panel references
 
 - [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). Command-click a PHP symbol or Laravel view, or focus it and press Enter. Select text in the editor, then choose Add selection. Right-click a tree row for its menu. The source link in chat reveals the Blade template.
-- [Pull requests](http://127.0.0.1:5800/?panel=pull-requests) and [PR #1931 changed files](http://127.0.0.1:5800/?panel=pull-requests&item=hardimpactdev%2Forbit%231931&section=code).
+- [Mission Control](http://127.0.0.1:5800/?panel=mission-control). The shipped panel as a baseline: Tasks and Pull requests work, the other sections are only listed. `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab, `file` the file of the Code tab. The State inspector's Mission Control section opens each state: a task that [contradicts itself](http://127.0.0.1:5800/?panel=mission-control&view=tasks&item=503), waits for checks (`476`), asks a question (`459`), is deployed (`465`) or failed (`468`), and pull requests with checks running, ready, failing, with conflicts, draft, merged and with a very long title. `missionControlTasks.ts` and `pullRequestFixture.ts` hold them. The pull request page is a port of `apps/gpui/panels/pull-request`; it lays out for a phone up to 640px of page width, as that panel does, so maximize the right panel for its wide layout.
+- [Pull requests](http://127.0.0.1:5800/?panel=pull-requests), its [Closed view](http://127.0.0.1:5800/?panel=pull-requests&section=closed) ([design](#pull-request-overview-design)) and [PR #1931 changed files](http://127.0.0.1:5800/?panel=pull-requests&item=hardimpactdev%2Forbit%231931&section=code).
 - [Thread details](http://127.0.0.1:5800/?thread=stalled-threads&details=1) and [task ORB-287 objectives](http://127.0.0.1:5800/?thread=stalled-threads&panel=tasks&item=476&section=objectives).
 
 - [Tasks overview](http://127.0.0.1:5800/?panel=tasks). Open a statistic for its history or use board settings to change the period. Fixtures live in `tasksFixture.ts`: cards show the per-project ID (`ORB-287`), `?item=` takes the database ID (`476`), and search finds either. ORB-287 waits for its checks; `state.tasks.instance=awake|asleep|waking` (default `asleep`) switches its instance, which its card badge and the detail page's Instance row show. Hover ORB-294, ORB-295 or ORB-281 for the error callout; the rules are in [Tasks board design](#tasks-board-design).
@@ -44,6 +45,16 @@ The reference for the real board. Values are CSS pixels.
 - **Numbers:** below 1,000 in full; then K or M with one decimal, rounded down, no `.0` (`1.1K`, `999.9K`, `2K`, `12.4M`). Line diff `+842 −113`. Tooltips and labels give exact values.
 - **Fit rule** for the bottom line: tighten the gap between values from 4px to 3px, then hide the tokens, then the line diff. Objectives and the pull request always stay; nothing wraps and no number is cut. Hidden values stay in the accessible description and on the detail page.
 - **Error callout:** on hover or keyboard focus on an error card, after 100ms (none when moving from another error card), only the short cause. Over the pull request number or another value with its own tooltip, that tooltip shows instead. White 12px/16px semibold text on the badge red deepened to 4.5:1 (`oklch(0.59 0.2 23.47)` dark, `oklch(0.59 0.205 25.33)` light). Width follows the text, at most 220px or the card's width, centred on the card and kept 8px inside the window. 26px body, 10px side padding, cap height centred (`text-box: trim-both cap alphabetic`), 7px radius, arrow 12×6px with a 1.5px tip at the card's centre, tip 3px above the card (below it, pointing up, when there is no room). Shadow `0 1px 2px rgb(0 0 0 / .35), 0 6px 16px -4px rgb(0 0 0 / .45)`. In over 140ms (`cubic-bezier(0.16, 1, 0.3, 1)`, fade, rise 4px, scale from 0.97 at the arrow tip), out over 90ms; a fade only with reduced motion. It never takes the pointer and closes on leave, scroll, pointer down and Escape. The detail page shows the cause, and the explanation when there is one.
+
+## Pull request overview design
+
+The reference for the shipped overview, in `?panel=pull-requests` and in Mission Control. It follows its own page width. Values are CSS pixels.
+
+- **Toolbar:** 32px pills, 8px padding and gap, a hairline below. In order: the open choices with their count (a menu), 6px, Closed, the search field (the remaining width, at least 140px), Project, Author, and Clear once two of project, author and search are set. Below 640px the search takes its own line above the rest, which never wraps. Below 400px an unused filter is a round icon. `section` holds the view: `closed`, `draft`, `in-progress`, `checks-passed`, `checks-failed`, or nothing for all open.
+- **List:** flat, edge to edge, one hairline between rows, no groups; only the list scrolls. Hover and keyboard focus tint the row with 5% of the foreground.
+- **Row from 600px:** `16px | 1fr | auto`, gaps 12px and 2px, padding 10px 8px. The project's letter with its state badge; title (14px/20px) and age; then `owner/repo · #number · author · checks · Conflicts · review` (12px/20px) and the line diff. When that line does not fit, the owner shortens first, then the author, which then goes.
+- **Row below 600px:** a title of up to two lines beside the age; repository, number and author with the diff; checks, Conflicts and review on a line of their own when there are any. Column gap 10px.
+- **Values:** checks read `4/12`, or `Failures` once one fails, always muted. Conflicts and Changes requested are amber, Approved is green, Review required is muted. A missing value leaves no gap.
 
 ## Live GPUI states
 

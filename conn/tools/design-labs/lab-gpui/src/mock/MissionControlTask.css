@@ -1,0 +1,401 @@
+/* Mission Control's task page: what it adds to the Tasks panel's page (`.td`, TaskDetailPanel.css). */
+.mc-task {
+  --mc-info: var(--status-info);
+  --mc-success: var(--status-success);
+}
+.mc-task .td-back {
+  color: var(--ink);
+}
+.mc-live {
+  margin-inline-start: auto;
+  color: color-mix(in srgb, var(--muted) 70%, transparent);
+}
+.mc-task-head {
+  flex: none;
+}
+.mc-tone {
+  display: inline-flex;
+  flex: none;
+  color: var(--muted);
+}
+.mc-tone .icon {
+  width: 14px;
+  height: 14px;
+}
+.mc-tone[data-tone="working"] {
+  color: var(--mc-info);
+}
+.mc-tone[data-tone="working"] svg {
+  animation: working-turn 8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mc-tone[data-tone="working"] svg {
+    animation: none;
+  }
+}
+.mc-tone[data-tone="question"] {
+  color: var(--native-warning);
+}
+.mc-tone[data-tone="attention"] {
+  color: var(--native-error);
+}
+.mc-tone[data-tone="open"] {
+  color: var(--mc-success);
+}
+.mc-tone[data-tone="idle"] {
+  color: color-mix(in srgb, var(--muted) 40%, transparent);
+}
+
+/* Actions, under the title or the problem. */
+.mc-task-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: -2px;
+  padding: 0 var(--td-pad) 14px;
+}
+.mc-task-actions [role="toolbar"],
+.mc-task-prompt > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mc-task-prompt {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--raised);
+}
+.panel .mc-task-prompt p {
+  margin: 0;
+  padding: 0;
+}
+.mc-task-prompt textarea {
+  width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  resize: vertical;
+}
+.mc-task .td-button[data-destructive] {
+  border-color: transparent;
+  background: var(--native-error);
+  color: #fff;
+}
+
+/* Key-value rows. Values are in the foreground colour unless they are marked quiet. */
+.panel .mc-task .td-meta dd span:not(.td-quiet, .mc-tone, .td-glyph, [data-kind]) {
+  color: inherit;
+}
+.mc-fixed {
+  flex: none;
+}
+.mc-wrap {
+  overflow-wrap: anywhere;
+}
+.mc-mono {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 13px;
+}
+
+/* Delivery: a card per revision, eight equal stages in one row at every width. */
+.mc-delivery {
+  display: grid;
+  gap: 8px;
+  padding: 0 var(--td-pad) 16px;
+}
+.mc-delivery h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.mc-revision {
+  padding: 10px 12px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.mc-revision header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: auto;
+  min-height: 20px;
+  margin-bottom: 10px;
+  padding: 0;
+  border: 0;
+}
+.mc-revision header strong {
+  font-weight: 500;
+}
+.mc-revision header code {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+.mc-revision header time {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.mc-current {
+  flex: none;
+  padding-inline: 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mc-info) 16%, transparent);
+  color: var(--td-info);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+}
+.mc-revision ol {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mc-revision li {
+  --stage: var(--muted);
+  display: grid;
+  justify-items: start;
+  padding: 6px 5px 5px;
+  border: 1px solid color-mix(in srgb, var(--stage) 22%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--stage) 11%, transparent);
+  font-size: 12px;
+  line-height: 16px;
+}
+.mc-revision li .icon {
+  width: 14px;
+  height: 14px;
+  margin-bottom: 3px;
+  color: var(--stage);
+}
+.mc-revision li > :is(strong, span:not(.icon)) {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-revision li strong {
+  font-weight: 500;
+}
+.mc-revision li span:not(.icon) {
+  color: var(--stage);
+  font-size: 11px;
+}
+.mc-revision li[data-state="passed"] {
+  --stage: var(--td-added);
+}
+.mc-revision li[data-state="failed"] {
+  --stage: var(--td-removed);
+}
+.mc-revision li[data-state="active"] {
+  --stage: var(--td-info);
+}
+.mc-revision li[data-state="blocked"] {
+  --stage: var(--td-warning);
+}
+.mc-revision li:is([data-state="pending"], [data-state="superseded"]) {
+  border-color: var(--line);
+  background: var(--raised);
+}
+.mc-revision li[data-state="not-applicable"] {
+  border: 1px dashed color-mix(in srgb, var(--muted) 45%, transparent);
+  background: none;
+}
+.mc-revision li[data-state="not-applicable"] strong {
+  color: var(--muted);
+}
+
+/* What a person must answer, above the brief. */
+.mc-attention {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 20px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--native-warning) 10%, transparent);
+  color: var(--native-warningForeground);
+  overflow-wrap: anywhere;
+}
+.mc-attention .mc-tone {
+  margin-top: 3px;
+}
+.mc-attention > span:not(.mc-tone) {
+  flex: 1;
+  min-width: 0;
+}
+.mc-attention strong {
+  font-weight: 500;
+}
+.mc-attention time {
+  flex: none;
+  color: var(--muted);
+}
+
+.mc-agents,
+.mc-evidence ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mc-agents li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 46px;
+  padding-block: 8px;
+}
+.mc-agents li:first-child {
+  padding-top: 0;
+}
+.mc-agent-mark {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--muted);
+}
+.mc-agent-mark[data-provider="claudeAgent"] {
+  color: #d97757;
+}
+.mc-agent-mark > .icon {
+  width: 14px;
+  height: 14px;
+}
+/* The thread list's badge: a 13px disc in the background with a 10px glyph over the mark's corner. */
+.mc-agent-mark > .mc-tone {
+  position: absolute;
+  top: -5.5px;
+  right: -5.5px;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--bg);
+}
+.mc-agent-mark > .mc-tone .icon {
+  width: 10px;
+  height: 10px;
+}
+.mc-agent-copy {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.mc-agent-copy strong {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 21px;
+  overflow-wrap: anywhere;
+}
+.mc-agent-copy small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  line-height: 19px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-agent-copy .mc-agent-attention {
+  color: var(--native-warningForeground);
+  white-space: normal;
+}
+.mc-agent-copy .mc-agent-attention[data-tone="attention"] {
+  color: var(--native-errorForeground);
+}
+.mc-agent-state {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
+.mc-agent-state[data-tone="question"] {
+  color: var(--native-warningForeground);
+  font-weight: 500;
+}
+.mc-agent-state[data-tone="attention"] {
+  color: var(--native-errorForeground);
+}
+
+.mc-evidence {
+  display: grid;
+  gap: 24px;
+}
+.mc-evidence section {
+  display: grid;
+  gap: 8px;
+}
+.panel .mc-evidence :is(h3, h4, p) {
+  margin: 0;
+  padding: 0;
+}
+.mc-evidence h3 {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.mc-evidence :is(h4, p, small) {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.mc-evidence h4 {
+  font-weight: 500;
+}
+.mc-evidence strong {
+  font-weight: 500;
+}
+.mc-evidence strong[data-failed] {
+  color: var(--native-errorForeground);
+}
+.mc-evidence ul {
+  display: grid;
+  gap: 6px;
+}
+.mc-evidence li {
+  display: grid;
+  min-width: 0;
+}
+.mc-evidence-lead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.mc-evidence-lead strong {
+  flex: none;
+}
+.mc-evidence-lead small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-evidence .mc-finding {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--muted);
+}
+.mc-evidence .mc-finding[data-open] {
+  background: color-mix(in srgb, var(--native-error) 10%, transparent);
+  color: var(--native-errorForeground);
+}

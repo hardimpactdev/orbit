@@ -660,6 +660,38 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     ),
     agents: [implementer("Working"), reviewer("Idle")],
   },
+  // Contradicts itself, as the shipped panel can: it runs again after a failed review while its
+  // checks passed and its pull request is open. `missionControlTasks.ts` holds the rest.
+  {
+    id: 503,
+    created_at: "2026-12-24T06:02:00Z",
+    todo_at: "2026-12-24T06:10:00Z",
+    started_at: "2026-12-24T07:21:00Z",
+    project: "Orbit",
+    number: 303,
+    title: "Keep a task’s card in its lane while its checks run again",
+    lane: "In progress",
+    status: "Working",
+    node: "node-2",
+    pr: 4893,
+    agent_minutes: 118,
+    tokens: 4_100_000,
+    workspace: "orbit-stable-lanes",
+    branch: "orbit/503-stable-lanes",
+    brief:
+      "A rerun of a task’s checks moves its card out of In progress and back again. Keep the card where it is until the task itself moves.\n\n## Outcome\nA card changes lanes only when its task does.\n\n## Constraints\n- Compute the lane in one place, in the Hub.\n- Remove the old lane resolver with its fixtures.",
+    objectives: objectives(
+      ["one-lane", "The Hub reports one lane per task", true, { area: "hub" }],
+      ["rerun", "A rerun of the checks keeps the card in its lane", true, {
+        area: "board",
+        verify_note: "Rerun a finished check on an open pull request and watch the board.",
+      }],
+    ),
+    agents: [
+      { ...implementer("Working"), provider: "claudeAgent", model: "claude-opus-5-6" },
+      { ...reviewer("Done"), provider: "codex", model: "gpt-5.5-codex" },
+    ],
+  },
   // A full To do lane, to check that lanes scroll without a visible scrollbar.
   {
     id: 473,

@@ -36,11 +36,11 @@ function parseSection(section: string | undefined): TaskDetailSection {
 
 const glyphPath = "../../../../../apps/gpui/crates/conn-assets/assets/icons/superhero/16/solid/";
 const glyphs = import.meta.glob<string>(
-  "../../../../../apps/gpui/crates/conn-assets/assets/icons/superhero/16/solid/{chevron-left,chevron-right,chevron-down,server,branch,pull-request,pull-request-closed,merge,usage,file-diff,check,circle,circle-dashed,close,question,agent,unplug}.svg",
+  "../../../../../apps/gpui/crates/conn-assets/assets/icons/superhero/16/solid/{chevron-left,chevron-right,chevron-down,server,branch,pull-request,pull-request-closed,merge,usage,file-diff,check,circle,circle-dashed,close,question,agent,unplug,lock,help}.svg",
   { eager: true, import: "default", query: "?url" },
 );
 
-function Glyph({ name, tone, size = 14 }: { name: string; tone?: Tone; size?: number }) {
+export function Glyph({ name, tone, size = 14 }: { name: string; tone?: Tone; size?: number }) {
   const src = glyphs[`${glyphPath}${name}.svg`];
   return (
     <span
@@ -98,14 +98,14 @@ function Usage({ task }: { task: BoardTask }) {
 
 const DASH = "–";
 
-const prIcons = {
+export const prIcons = {
   open: { name: "pull-request", label: "Open" },
   merged: { name: "merge", label: "Merged" },
   closed: { name: "pull-request-closed", label: "Closed" },
 } as const;
 
 /** Lines added and removed in the compact form; the tooltip and label give the exact numbers. */
-function DiffStat({ added, removed }: { added: number; removed: number }) {
+export function DiffStat({ added, removed }: { added: number; removed: number }) {
   const label = `${exact(added)} lines added, ${exact(removed)} removed`;
   return (
     <span className="td-diff" data-tip={label}>
@@ -135,7 +135,7 @@ function Inline({ text }: { text: string }) {
 }
 
 /** Headings, paragraphs and bullet lists: all a task brief uses. Headings stay at body size. */
-function Brief({ source }: { source: string }) {
+export function Brief({ source }: { source: string }) {
   if (!source.trim()) return <p className="td-empty">No brief.</p>;
   const blocks: ReactNode[] = [];
   let list: { line: number; text: string }[] = [];
@@ -180,12 +180,12 @@ function Brief({ source }: { source: string }) {
   return <div className="td-brief">{blocks}</div>;
 }
 
-function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
+export function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
   return (
     <div className="td-meta-row">
       <dt>
         <Glyph name={icon} />
-        {label}
+        <span className="td-meta-label">{label}</span>
       </dt>
       <dd>{children}</dd>
     </div>
@@ -200,12 +200,15 @@ interface PanelProps {
   onNavigate?: ((section: string) => void) | undefined;
 }
 
-function Nav({
+export function Nav({
   task,
   onBack,
+  children,
 }: {
   task?: { id: number; key: string } | undefined;
   onBack: () => void;
+  /** What stands at the right end of the bar. */
+  children?: ReactNode;
 }) {
   return (
     <nav className="td-nav" aria-label="Task breadcrumbs">
@@ -224,6 +227,7 @@ function Nav({
           <DatabaseId id={task.id} />
         </>
       )}
+      {children}
     </nav>
   );
 }
@@ -253,7 +257,7 @@ function DatabaseId({ id }: { id: number }) {
   );
 }
 
-function Unavailable({ id, onBack }: Pick<PanelProps, "id" | "onBack">) {
+export function Unavailable({ id, onBack }: Pick<PanelProps, "id" | "onBack">) {
   return (
     <section className="td" aria-label={`Task #${id}`} data-state="unavailable">
       <Nav onBack={onBack} />
@@ -272,7 +276,7 @@ function Unavailable({ id, onBack }: Pick<PanelProps, "id" | "onBack">) {
 }
 
 /** Acceptance criteria in position order. They have no status, agent, branch or page of their own. */
-function ObjectivesList({ objectives }: { objectives: readonly TaskObjective[] }) {
+export function ObjectivesList({ objectives }: { objectives: readonly TaskObjective[] }) {
   if (!objectives.length) return <p className="td-empty">No objectives yet.</p>;
   const ordered = [...objectives].sort((a, b) => a.position - b.position);
   return (

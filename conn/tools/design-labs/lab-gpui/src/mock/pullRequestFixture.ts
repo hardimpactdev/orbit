@@ -593,6 +593,15 @@ export const PULL_REQUESTS: readonly PullRequestRecord[] = (
       labels: [label("export", color.sync)],
       reviewers: [],
       body: "Writes every record and attachment to one archive that only the ledger key opens.",
+      commits: [
+        { sha: "e5a07b3c91", title: "feat(export): write an encrypted archive", minutesAgo: 7 * DAY },
+        { sha: "20cf84d6ab", title: "wip: restore into an empty ledger", minutesAgo: 6 * DAY },
+      ],
+      files: [
+        { path: "src/export/archive.ts", change: "Added", added: 402, removed: 0 },
+        { path: "src/export/archive.test.ts", change: "Added", added: 181, removed: 0 },
+        { path: "src/export/index.ts", change: "Modified", added: 28, removed: 27 },
+      ],
     },
     {
       project: "Compass",

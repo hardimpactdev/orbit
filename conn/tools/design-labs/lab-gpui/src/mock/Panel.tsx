@@ -32,6 +32,7 @@ import {
 import { taskInstance, useInstanceState } from "./TaskInstance";
 import { ErrorCallout } from "./ErrorCallout";
 import { FilesPanel, type FileLocation, type FileSelection } from "./FilesPanel";
+import { MissionControlPanel, type MissionControlRoute } from "./MissionControlPanel";
 import { PullRequestsPanel } from "./PullRequestsPanel";
 import { PullRequestDetailPanel } from "./PullRequestDetailPanel";
 import { TaskInsights, metricOptions, periods, type Period } from "./TaskInsights";
@@ -60,6 +61,7 @@ const panelIcons: Record<Panel, string> = {
   Database: "database",
   MCP: "mcp",
   API: "webhook",
+  "Mission Control": "orbit",
 };
 
 type Surface = Panel | `file:${string}`;
@@ -79,6 +81,8 @@ export function SidePanel({
   onTask,
   onPr,
   onSection,
+  view,
+  onMissionControl,
   seam,
   onPanel,
   onClose,
@@ -95,6 +99,9 @@ export function SidePanel({
   onTask: (id: number | null) => void;
   onPr: (id: string | null) => void;
   onSection: (section: string, file?: string) => void;
+  /** Mission Control's open section. */
+  view: string;
+  onMissionControl: (route: MissionControlRoute) => void;
   seam: import("react").ReactNode;
   onPanel: (panel: Panel) => void;
   onClose: () => void;
@@ -231,6 +238,16 @@ export function SidePanel({
           ) : (
             <PullRequestsPanel onOpen={onPr} view={section} onView={onSection} />
           ))}
+        {shown === "Mission Control" && (
+          <MissionControlPanel
+            view={view}
+            item={item}
+            section={section}
+            file={file}
+            onRoute={onMissionControl}
+            board={(open) => <TaskBoard {...open} />}
+          />
+        )}
         {shown === "Files" && (
           <FilesPanel file={activeFile} reveal={reveal} onOpen={onFile} onAddSelection={onAddSelection} />
         )}
