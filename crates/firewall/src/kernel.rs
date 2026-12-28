@@ -208,7 +208,6 @@ mod tests {
         // SAFETY: unshare takes only flags and changes the calling test thread's namespace.
         let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
         assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-        let dir = tempfile::tempdir().unwrap();
         let mut policy = policy::HostPolicy::enforce();
         policy.wireguard_interface = Some("wg0".into());
         policy.incus_bridge = Some("incus0".into());
@@ -220,29 +219,28 @@ mod tests {
         let firewall = crate::store::Firewall {
             netfilter: NodeNetfilter,
             table: "test_firewall".into(),
-            dir: dir.path().into(),
+            rules: vec![rules::FirewallRule {
+                id: 1,
+                action: rules::Verdict::Allow,
+                port: "2000:2010".into(),
+                protocol: rules::Transport::Any,
+                source: "2001:db8::/64".into(),
+            }],
             policy,
         };
-        let rules = [rules::FirewallRule {
-            id: 1,
-            action: rules::Verdict::Allow,
-            port: "2000:2010".into(),
-            protocol: rules::Transport::Any,
-            source: "2001:db8::/64".into(),
-        }];
-        let (input, forward) = rules::table_rules(&rules);
+        let (input, forward) = rules::table_rules(&firewall.rules);
         let mut changed =
             policy::render_with_policy(&firewall.table, &input, &forward, &firewall.policy)
                 .unwrap();
         // Another inet table can have chains with the same names.
         let other = policy::render("other_table", &[], &[]).unwrap();
         firewall.netfilter.replace(&other).unwrap();
-        assert!(firewall.converge(&rules).unwrap());
-        assert!(!firewall.converge(&rules).unwrap());
+        assert!(firewall.sync().unwrap());
+        assert!(!firewall.sync().unwrap());
         changed.chains[1].base.as_mut().unwrap().2 = false;
         firewall.netfilter.replace(&changed).unwrap();
-        assert!(firewall.converge(&rules).unwrap());
-        assert!(!firewall.converge(&rules).unwrap());
+        assert!(firewall.sync().unwrap());
+        assert!(!firewall.sync().unwrap());
     }
 
     #[test]

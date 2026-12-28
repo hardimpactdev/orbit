@@ -2,7 +2,6 @@ import {
   lazy,
   Suspense,
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -16,7 +15,12 @@ import { useHasProject } from "./LabProjectContext";
 import { ZedFileIcon } from "./ZedIcon";
 import "./PanelTabs.css";
 import { prProjectMark } from "./pullRequestBadge";
-import { RowStatusBadge, type BadgeStatus } from "./RowStatusBadge";
+import { IconButton } from "./Button";
+import { SearchField } from "./Field";
+import { Menu } from "./Menu";
+import { ConnectionStatus } from "./MissionControlConnection";
+import { ordinal } from "./pullRequestFixture";
+import { StateBadge, StateIcon, type StateName } from "./StateIcon";
 import {
   BOARD_LANES,
   BOARD_TASKS,
@@ -32,6 +36,7 @@ import {
 import { taskInstance, useInstanceState } from "./TaskInstance";
 import { ErrorCallout } from "./ErrorCallout";
 import { FilesPanel, type FileLocation, type FileSelection } from "./FilesPanel";
+import { MissionControlPanel, type MissionControlRoute } from "./MissionControlPanel";
 import { PullRequestsPanel } from "./PullRequestsPanel";
 import { PullRequestDetailPanel } from "./PullRequestDetailPanel";
 import { TaskInsights, metricOptions, periods, type Period } from "./TaskInsights";
@@ -60,6 +65,7 @@ const panelIcons: Record<Panel, string> = {
   Database: "database",
   MCP: "mcp",
   API: "webhook",
+  "Mission Control": "orbit",
 };
 
 type Surface = Panel | `file:${string}`;
@@ -79,6 +85,8 @@ export function SidePanel({
   onTask,
   onPr,
   onSection,
+  view,
+  onMissionControl,
   seam,
   onPanel,
   onClose,
@@ -95,6 +103,9 @@ export function SidePanel({
   onTask: (id: number | null) => void;
   onPr: (id: string | null) => void;
   onSection: (section: string, file?: string) => void;
+  /** Mission Control's open section. */
+  view: string;
+  onMissionControl: (route: MissionControlRoute) => void;
   seam: import("react").ReactNode;
   onPanel: (panel: Panel) => void;
   onClose: () => void;
@@ -229,8 +240,18 @@ export function SidePanel({
               onOpenTask={onTask}
             />
           ) : (
-            <PullRequestsPanel onOpen={onPr} />
+            <PullRequestsPanel onOpen={onPr} view={section} onView={onSection} />
           ))}
+        {shown === "Mission Control" && (
+          <MissionControlPanel
+            view={view}
+            item={item}
+            section={section}
+            file={file}
+            onRoute={onMissionControl}
+            board={(open) => <TaskBoard {...open} />}
+          />
+        )}
         {shown === "Files" && (
           <FilesPanel file={activeFile} reveal={reveal} onOpen={onFile} onAddSelection={onAddSelection} />
         )}
@@ -268,24 +289,22 @@ function matchesTask(task: BoardTask, query: string) {
 }
 /** The card's one status badge: what needs a person (a question, an error) wins, then what the
  *  task's instance is doing while it waits for checks or the merge, then working agents. */
-function cardBadge(task: BoardTask, instance: InstanceState): { status: BadgeStatus; label: string } | null {
-  if (task.attention) return { status: "question", label: `Needs you · ${task.attention}` };
+function cardBadge(task: BoardTask, instance: InstanceState): { state: StateName; label: string } | null {
+  if (task.attention) return { state: "question", label: `Needs you · ${task.attention}` };
   // Red: "Needs attention" while the task still runs, "Failed" once it ended failed.
-  if (task.failed_at) return { status: "failed", label: "Failed" };
-  if (task.error) return { status: "failed", label: "Needs attention" };
+  if (task.failed_at) return { state: "failed", label: "Failed" };
+  if (task.error) return { state: "failed", label: "Needs attention" };
   if (task.waitingOn && task.changesCode !== false) {
     const waiting = task.waitingOn === "checks" ? "waiting for checks" : "waiting to merge";
-    if (instance === "asleep") return { status: "asleep", label: `Asleep · ${waiting}` };
-    if (instance === "waking") return { status: "waiting", label: "Waking" };
-    return { status: "waiting", label: waiting === "waiting for checks" ? "Waiting for checks" : "Waiting to merge" };
+    if (instance === "asleep") return { state: "asleep", label: `Asleep · ${waiting}` };
+    if (instance === "waking") return { state: "paused", label: "Waking" };
+    return { state: "paused", label: waiting === "waiting for checks" ? "Waiting for checks" : "Waiting to merge" };
   }
   if (task.lane === "In progress" && task.agents.some((agent) => agent.state === "Working"))
-    return { status: "working", label: "Working" };
+    return { state: "running", label: "Working" };
   return null;
 }
 const boardLanes: readonly string[] = BOARD_LANES;
-
-const prIcons = { open: "pull-request", merged: "merge", closed: "pull-request-closed" } as const;
 
 /** objectives · tokens · line diff · pull request on one line. A property without a value is
  *  left out with its separator. When the line does not fit, it first tightens the spacing, then
@@ -350,14 +369,14 @@ function CardMeta({
   }
   if (pr) {
     const label =
-      `Pull request #${pr.number} · ${pr.state}` + (pr.state === "open" && checks ? `, ${checks}` : "");
+      `Pull request #${pr.number} · ` +
+      (pr.queue ? `${ordinal(pr.queue)} in the merge queue` : pr.state + (pr.state === "open" && checks ? `, ${checks}` : ""));
     parts.push({
       key: "pr",
       value: (
         <button
           type="button"
           className="board-card-pr"
-          data-state={pr.state}
           aria-label={label}
           data-tip={label}
           onClick={(event) => {
@@ -365,7 +384,7 @@ function CardMeta({
             onPr(pr.id);
           }}
         >
-          <Icon name={prIcons[pr.state]} />
+          <StateIcon state={pr.queue ? "queued" : pr.state} small />
           {pr.number}
         </button>
       ),
@@ -458,8 +477,6 @@ function TaskBoard({
   onPr: (id: string) => void;
 }) {
   const [filter, setFilter] = useState("");
-  const menuId = useId();
-  const [settings, setSettings] = useState(false);
   const [preferences, setPreferences] = useState(readBoard);
   const data = useLabChoice("Tasks", "data", "Board", taskStates);
   const instance = useInstanceState();
@@ -483,68 +500,43 @@ function TaskBoard({
     <div className="task-board" ref={boardRef}>
       <ErrorCallout root={boardRef} />
       <header>
-        <label className="search">
-          <Icon name="search" />
-          <input
-            value={filter}
-            aria-label="Search tasks"
-            placeholder="Search tasks"
-            onChange={(e) => setFilter(e.target.value)}
-          />
-        </label>
-        <Tool
+        <SearchField label="Search tasks" value={filter} onChange={setFilter} />
+        <ConnectionStatus />
+        <Menu
           label="Board settings"
-          icon="filter"
-          aria-expanded={settings}
-          popoverTarget={menuId}
-        />
-        <div
-          className="board-settings-menu"
-          id={menuId}
-          popover="auto"
-          onToggle={(e) => setSettings(e.newState === "open")}
+          entries={[
+            { heading: "Lanes" },
+            ...boardLanes.map((lane) => {
+              const shown = !preferences.lanes.includes(lane);
+              return {
+                label: lane,
+                checked: shown,
+                keepOpen: true,
+                // One lane always stays.
+                disabled: shown && preferences.lanes.length === boardLanes.length - 1,
+                run: () => toggle("lanes", lane),
+              };
+            }),
+            "separator",
+            { heading: "Insights" },
+            ...metricOptions.map(({ id, label }) => ({
+              label,
+              checked: !preferences.metrics.includes(id),
+              keepOpen: true,
+              run: () => toggle("metrics", id),
+            })),
+            "separator",
+            { heading: "Insights period" },
+            ...Object.entries(periods).map(([key, label]) => ({
+              label,
+              checked: preferences.period === key,
+              keepOpen: true,
+              run: () => update({ ...preferences, period: key as Period }),
+            })),
+          ]}
         >
-          <div className="board-settings-label">Lanes</div>
-          {boardLanes.map((lane) => (
-            <button
-              type="button"
-              key={lane}
-              aria-pressed={!preferences.lanes.includes(lane)}
-              disabled={
-                !preferences.lanes.includes(lane) &&
-                preferences.lanes.length === boardLanes.length - 1
-              }
-              onClick={() => toggle("lanes", lane)}
-            >
-              {lane}
-              {!preferences.lanes.includes(lane) && <Icon name="check" />}
-            </button>
-          ))}
-          <div className="board-settings-label">Insights</div>
-          {metricOptions.map(({ id, label }) => (
-            <button
-              type="button"
-              key={id}
-              aria-pressed={!preferences.metrics.includes(id)}
-              onClick={() => toggle("metrics", id)}
-            >
-              {label}
-              {!preferences.metrics.includes(id) && <Icon name="check" />}
-            </button>
-          ))}
-          <div className="board-settings-label">Insights period</div>
-          {Object.entries(periods).map(([key, label]) => (
-            <button
-              type="button"
-              key={key}
-              aria-pressed={preferences.period === key}
-              onClick={() => update({ ...preferences, period: key as Period })}
-            >
-              {label}
-              {preferences.period === key && <Icon name="check" />}
-            </button>
-          ))}
-        </div>
+          {(opener) => <IconButton icon="filter" label="Board settings" {...opener} />}
+        </Menu>
       </header>
       {data !== "tasks" ? (
         <TaskNotice data={data} />
@@ -600,12 +592,7 @@ function TaskBoard({
                                 <i className={mark.className} data-tone={mark.tone}>
                                   {mark.monogram}
                                 </i>
-                                {badge &&
-                                  (t.error ? (
-                                    <RowStatusBadge status={badge.status} title="" />
-                                  ) : (
-                                    <RowStatusBadge status={badge.status} tip={badge.label} />
-                                  ))}
+                                {badge && <StateBadge state={badge.state} {...(t.error ? {} : { tip: badge.label })} />}
                               </span>
                               <span className="board-card-key">{taskKey(t)}</span>
                               {badge && <span className="board-sr">{badge.label}.</span>}

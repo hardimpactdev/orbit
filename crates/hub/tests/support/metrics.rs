@@ -15,7 +15,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
-use laravel::{Application, crypt::Encrypted};
+use laravel::{Application, crypt::Encrypted, testing::TestResponse};
 use orbit_extension::{Host, OperationStatus};
 use orbit_proto::{action, rpc};
 use serde_json::{Value, json};
@@ -159,6 +159,13 @@ async fn tool(app: &Application, name: &str, arguments: Value) -> Value {
     response.assert_ok();
     let result = response.json();
     serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// The Operation `response` accepted. Any other answer panics at the caller with its status and body.
+#[track_caller]
+fn accepted(response: &TestResponse) -> Value {
+    response.assert_status(202);
+    response.json()["data"].clone()
 }
 
 async fn outcome(app: &Application, body: &Value, kind: &str) -> OperationStatus {
@@ -405,8 +412,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .request(Method::DELETE, METRICS)
         .header("Idempotency-Key", "teardown")
         .await;
-    response.assert_status(202);
-    settled(&app, &response.json()["data"], "metrics.disable").await;
+    settled(&app, &accepted(&response), "metrics.disable").await;
     let replay = app
         .request(Method::DELETE, METRICS)
         .header("Idempotency-Key", "teardown")
@@ -653,8 +659,7 @@ async fn metrics_discovers_an_offline_agentless_exporter_and_checks_its_endpoint
     let (port, server) = start_exporter("text/plain; version=0.0.4; charset=utf-8").await;
     let input = json!({"mode": "external", "port": port});
     let enabled = put().json(input.clone()).await;
-    enabled.assert_status(202);
-    settled(&app, &enabled.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&enabled), "metrics.exporter_enable").await;
     let mut groups = baseline.as_array().unwrap().clone();
     groups.push(json!({
         "targets": [format!("127.0.0.1:{port}")],
@@ -686,17 +691,14 @@ async fn metrics_discovers_an_offline_agentless_exporter_and_checks_its_endpoint
         .await
         .assert_json_path("data.exporters.0.node_exporter", "stopped");
     let retry = put().json(input.clone()).await;
-    retry.assert_status(202);
-    assert_exporter_probe_failed(&app, &retry.json()["data"]).await;
+    assert_exporter_probe_failed(&app, &accepted(&retry)).await;
     discover().await.assert_exact_json(json!(groups));
 
     let deleted = app.request(Method::DELETE, MINI).await;
-    deleted.assert_status(202);
-    settled(&app, &deleted.json()["data"], "metrics.exporter_disable").await;
+    settled(&app, &accepted(&deleted), "metrics.exporter_disable").await;
     discover().await.assert_exact_json(baseline);
     let retry = put().json(input).await;
-    retry.assert_status(202);
-    assert_exporter_probe_failed(&app, &retry.json()["data"]).await;
+    assert_exporter_probe_failed(&app, &accepted(&retry)).await;
     app.get(METRICS_STATUS)
         .await
         .assert_json_path("data.exporters.0.node", "mini")
@@ -741,8 +743,7 @@ async fn metrics_switches_between_docker_and_external_exporters(app: Application
         .request(Method::PUT, EXPORTERS)
         .json(json!({"mode": "external", "port": wrong_port}))
         .await;
-    rejected.assert_status(202);
-    assert_exporter_probe_failed(&app, &rejected.json()["data"]).await;
+    assert_exporter_probe_failed(&app, &accepted(&rejected)).await;
     wrong_server.abort();
     assert_eq!(agent.runs().len(), before);
     discover().await.assert_exact_json(docker_groups);
@@ -809,8 +810,7 @@ async fn metrics_switches_between_docker_and_external_exporters(app: Application
         .request(Method::PUT, EXPORTERS)
         .json(json!({"mode": "docker"}))
         .await;
-    docker.assert_status(202);
-    settled(&app, &docker.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&docker), "metrics.exporter_enable").await;
     app.get(METRICS_STATUS).await.assert_json_path(
         "data.exporters",
         json!([{
@@ -1132,12 +1132,12 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
 
     let deploy = || app.post(METRICS).json(json!({"node": NODE}));
     let stack = deploy().await;
-    settled(&app, &stack.json()["data"], "metrics.enable").await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
     let docker = app
         .request(Method::PUT, EXPORTERS)
         .json(json!({"mode": "docker"}))
         .await;
-    settled(&app, &docker.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&docker), "metrics.exporter_enable").await;
     let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
     let legacy = discover().await.json();
     let state = state(&app).await;
@@ -1157,6 +1157,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
             .json(json!({"port": port}))
     };
     let old_agent = put_host().await;
+    old_agent.assert_status(202);
     let old_operation = old_agent.json();
     assert_eq!(
         outcome(&app, &old_operation["data"], "metrics.exporter_enable").await,
@@ -1179,7 +1180,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     discover().await.assert_exact_json(legacy);
 
     let host = put_host().await;
-    settled(&app, &host.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&host), "metrics.exporter_enable").await;
 
     app.get(METRICS_STATUS)
         .await
@@ -1237,7 +1238,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     );
 
     let stack = app.request(Method::DELETE, METRICS).await;
-    settled(&app, &stack.json()["data"], "metrics.disable").await;
+    settled(&app, &accepted(&stack), "metrics.disable").await;
     let clear = agent
         .runs()
         .into_iter()
@@ -1252,7 +1253,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     );
 
     let stack = deploy().await;
-    settled(&app, &stack.json()["data"], "metrics.enable").await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
     let mut without_web_targets = groups.as_array().unwrap().clone();
     without_web_targets.retain(|group| {
         group["labels"]["orbit_instance"].is_null() && group["labels"]["job"] != "caddy"
@@ -1263,7 +1264,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     orbit_hub_core::extensions::node_converged(EXPORTER).await;
     discover().await.assert_exact_json(&groups);
     let disable = app.request(Method::DELETE, EXPORTERS).await;
-    settled(&app, &disable.json()["data"], "metrics.exporter_disable").await;
+    settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
     assert!(
         agent
             .runs()
@@ -1294,7 +1295,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     discover().await.assert_exact_json(json!(without_exporter));
 
     let reenable = put_host().await;
-    settled(&app, &reenable.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&reenable), "metrics.exporter_enable").await;
     app.get(METRICS_STATUS)
         .await
         .assert_json_path("data.exporters.0.enabled", true);
@@ -1313,8 +1314,8 @@ async fn metrics_stack_changes_skip_offline_host_exporters(app: Application) {
         app.request(Method::PUT, EXPORTERS)
             .json(json!({"port": port}))
     };
-    settled(&app, &enable().await.json()["data"], "metrics.enable").await;
-    settled(&app, &put().await.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&enable().await), "metrics.enable").await;
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
 
     let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
@@ -1330,14 +1331,14 @@ async fn metrics_stack_changes_skip_offline_host_exporters(app: Application) {
         .assert_json_path("data.exporters.0.enabled", true)
         .assert_json_path("data.exporters.0.online", false);
 
-    settled(&app, &disable().await.json()["data"], "metrics.disable").await;
+    settled(&app, &accepted(&disable().await), "metrics.disable").await;
     app.get(METRICS_STATUS)
         .await
         .assert_json_path("data.enabled", false);
-    settled(&app, &enable().await.json()["data"], "metrics.enable").await;
+    settled(&app, &accepted(&enable().await), "metrics.enable").await;
     app.get(CREDENTIALS).await.assert_ok();
 
-    settled(&app, &disable().await.json()["data"], "metrics.disable").await;
+    settled(&app, &accepted(&disable().await), "metrics.disable").await;
     assert!(
         !agent
             .runs()
@@ -1374,7 +1375,7 @@ async fn metrics_probes_native_exporter_and_removes_stale_docker_processes(app: 
         .request(Method::PUT, EXPORTERS)
         .json(json!({"mode": "docker"}))
         .await;
-    settled(&app, &docker.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&docker), "metrics.exporter_enable").await;
     assert_eq!(
         db::processes::list_processes(&processes, None, 10)
             .await
@@ -1388,7 +1389,7 @@ async fn metrics_probes_native_exporter_and_removes_stale_docker_processes(app: 
         .request(Method::PUT, EXPORTERS)
         .json(json!({"port": port}))
         .await;
-    settled(&app, &enabled.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&enabled), "metrics.exporter_enable").await;
     app.get(METRICS_STATUS)
         .await
         .assert_json_path("data.exporters.0.mode", "host")
@@ -1415,7 +1416,7 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
     let _grafana = Grafana::start(&app, false).await;
     seed_metrics_node(&app).await;
     let stack = app.post(METRICS).json(json!({"node": NODE})).await;
-    settled(&app, &stack.json()["data"], "metrics.enable").await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
 
     let ip = Ipv4Addr::LOCALHOST;
     let port = orbit_proto::metrics::NODE_EXPORTER_PORT;
@@ -1469,6 +1470,9 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
             .filter(|run| run.kind == action::METRICS_EXPORTER_CONVERGE)
             .count()
     };
+    // The Mac reports the Hub's key as pinned. Otherwise each check-in also starts a background `node.converge`, whose
+    // hook takes the exporter lock at any later moment and refuses the requests below with `extension.busy`.
+    let hub_key = db::hub_key::public_key().await.unwrap();
     let node_state = |node: &str| -> orbit_proto::state::NodeState {
         serde_json::from_value(json!({
             "node": node,
@@ -1480,6 +1484,7 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
                 "version": "0.1.0",
                 "started_at": now,
                 "seal_key": agent.seal_key(node),
+                "hub_public_key": hub_key,
             },
         }))
         .unwrap()
@@ -1512,13 +1517,9 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
         .assert_json_path("data.exporters.0.cadvisor", "missing");
 
     let disabled = app.request(Method::DELETE, MAC_EXPORTERS).await;
-    settled(&app, &disabled.json()["data"], "metrics.exporter_disable").await;
+    settled(&app, &accepted(&disabled), "metrics.exporter_disable").await;
     let runs = agent.runs();
-    // This Mac also gets the Hub's key to pin, which it never reports here.
-    let mac_runs: Vec<_> = runs
-        .iter()
-        .filter(|run| run.node == MAC && run.kind != action::NODE_CONVERGE)
-        .collect();
+    let mac_runs: Vec<_> = runs.iter().filter(|run| run.node == MAC).collect();
     assert_eq!(mac_runs.len(), 2);
     assert_eq!(mac_runs[0].kind, action::METRICS_EXPORTER_CONVERGE);
     assert_eq!(
@@ -1546,7 +1547,7 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
         .assert_status(StatusCode::CONFLICT);
     for mode in [json!({}), json!({"mode": "host"})] {
         let enabled = app.request(Method::PUT, MAC_EXPORTERS).json(mode).await;
-        settled(&app, &enabled.json()["data"], "metrics.exporter_enable").await;
+        settled(&app, &accepted(&enabled), "metrics.exporter_enable").await;
     }
     discover().await.assert_exact_json(&groups);
     let converges_before_wake = exporter_converges();
@@ -1555,12 +1556,12 @@ async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(
     assert_eq!(exporter_converges(), converges_before_wake);
 
     let disabled = app.request(Method::DELETE, MAC_EXPORTERS).await;
-    settled(&app, &disabled.json()["data"], "metrics.exporter_disable").await;
+    settled(&app, &accepted(&disabled), "metrics.exporter_disable").await;
     let external = app
         .request(Method::PUT, MAC_EXPORTERS)
         .json(json!({"mode": "external"}))
         .await;
-    settled(&app, &external.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&external), "metrics.exporter_enable").await;
     let converges_before_skip = exporter_converges();
     for (node, ip, platform) in [
         ("offline-mac", "10.44.0.42", "macos"),
@@ -1634,16 +1635,14 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
             "image": format!("redis@sha256:{}", "b".repeat(64)),
         }))
         .await;
-    unrelated.assert_status(202);
-    settled(&app, &unrelated.json()["data"], "process.create").await;
+    settled(&app, &accepted(&unrelated), "process.create").await;
 
     let put = || {
         app.request(Method::PUT, EXPORTERS)
             .json(json!({"port": port}))
     };
     let initial = put().await;
-    initial.assert_status(202);
-    settled(&app, &initial.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&initial), "metrics.exporter_enable").await;
 
     // Rewrite the stored cAdvisor process spec to the pre-fix shape (no --docker_only=true or healthcheck_command).
     let owner = db::processes::Owner::Node(EXPORTER.into());
@@ -1725,9 +1724,8 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
 
     // Negative: first explicit enable update rolls back -> operation fails, stored spec keeps legacy shape.
     let rolled_back = put().await;
-    rolled_back.assert_status(202);
     assert_eq!(
-        outcome(&app, &rolled_back.json()["data"], "metrics.exporter_enable").await,
+        outcome(&app, &accepted(&rolled_back), "metrics.exporter_enable").await,
         OperationStatus::Failed
     );
     let after_rollback = db::processes::get_process(cadvisor.id)
@@ -1744,8 +1742,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
 
     // Positive: explicit host enable applies in-place to the same Process ID with private /healthz.
     let applied = put().await;
-    applied.assert_status(202);
-    settled(&app, &applied.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&applied), "metrics.exporter_enable").await;
     let updated = db::processes::get_process(cadvisor.id)
         .await
         .unwrap()
@@ -1776,8 +1773,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
     // Idempotence: a subsequent explicit host enable does not recreate or update cAdvisor again.
     let after_apply = agent.runs().len();
     let repeat = put().await;
-    repeat.assert_status(202);
-    settled(&app, &repeat.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&repeat), "metrics.exporter_enable").await;
     let repeat_runs = &agent.runs()[after_apply..];
     assert!(
         !repeat_runs.iter().any(|run| matches!(
@@ -1794,18 +1790,16 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
             .json(json!({"mode": "docker"}))
     };
     let switched = put_docker().await;
-    switched.assert_status(202);
-    settled(&app, &switched.json()["data"], "metrics.exporter_enable").await;
+    settled(&app, &accepted(&switched), "metrics.exporter_enable").await;
     db::processes::set_spec(cadvisor.id, &all_cgroups_spec, Utc::now())
         .await
         .unwrap();
 
     let before_docker_reconcile = agent.runs().len();
     let docker_reconciled = put_docker().await;
-    docker_reconciled.assert_status(202);
     settled(
         &app,
-        &docker_reconciled.json()["data"],
+        &accepted(&docker_reconciled),
         "metrics.exporter_enable",
     )
     .await;
@@ -1840,13 +1834,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
 
     let after_docker_reconcile = agent.runs().len();
     let docker_repeat = put_docker().await;
-    docker_repeat.assert_status(202);
-    settled(
-        &app,
-        &docker_repeat.json()["data"],
-        "metrics.exporter_enable",
-    )
-    .await;
+    settled(&app, &accepted(&docker_repeat), "metrics.exporter_enable").await;
     let docker_repeat_runs = &agent.runs()[after_docker_reconcile..];
     assert!(
         !docker_repeat_runs.iter().any(|run| matches!(
@@ -1858,13 +1846,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
 
     // Automatic repair via node_converged recreates a failed cAdvisor with the private /healthz probe.
     let back_to_host = put().await;
-    back_to_host.assert_status(202);
-    settled(
-        &app,
-        &back_to_host.json()["data"],
-        "metrics.exporter_enable",
-    )
-    .await;
+    settled(&app, &accepted(&back_to_host), "metrics.exporter_enable").await;
     db::processes::set_state(cadvisor.id, "failed", None, None, Utc::now())
         .await
         .unwrap();

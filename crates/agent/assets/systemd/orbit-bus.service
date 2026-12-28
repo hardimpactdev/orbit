@@ -1,0 +1,36 @@
+# Managed by Orbit. The bus role rewrites this file.
+# The fleet's message bus on the bus role owner: it connects the Hub, the nodes and people's apps over QUIC, on the
+# node's own WireGuard address. Everything it knows is in memory, so the unit has no state folder. It depends on neither
+# orbit-agent, NATS nor the Hub, and keeps every connection while they are down. No unit may name this one in Wants= or
+# Requires=: a restart of that unit would start a bus that a relocation stopped. After= is enough.
+[Unit]
+Description=Orbit message bus ({{prefix}})
+After=network-online.target
+Wants=network-online.target
+# A WireGuard address that is not up yet is retried by restarts, and no start limit ever stops those restarts.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=ORBIT_BUS_CONFIG={{config}}
+ExecStart={{binary}}
+Restart=always
+RestartSec=1
+# Root owns the private config; the empty bounding set leaves the server no other right.
+User=root
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

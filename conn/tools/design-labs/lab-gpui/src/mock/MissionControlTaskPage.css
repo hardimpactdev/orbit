@@ -1,0 +1,19 @@
+/* A provider's mark is as large as the icons around it. */
+.mc-agent-mark {
+  display: grid;
+  place-items: center;
+  width: 16px;
+}
+.mc-agent-mark[data-provider="claudeAgent"] {
+  color: #d97757;
+}
+.mc-agent-mark > .icon {
+  width: 14px;
+  height: 14px;
+}
+.panel .mc-objectives-note {
+  margin: 8px 0 0;
+  padding: 0 var(--page-pad);
+  color: var(--muted);
+  font-size: 12px;
+}

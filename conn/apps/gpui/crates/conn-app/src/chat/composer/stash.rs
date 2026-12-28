@@ -32,13 +32,21 @@ const ICON_BOOKMARK: &str = "superhero/bookmark.svg";
 const ICON_FILE_TEXT: &str = "superhero/file-text.svg";
 const ICON_FILE: &str = "superhero/file.svg";
 
+/// An uploaded attachment in the stash, with the server (environment key) that issued its id: the
+/// stash is shared by every thread and draft, and only that server knows the id.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StashedAttachment {
+    pub(crate) attachment: ChatAttachment,
+    pub(crate) server: Option<String>,
+}
+
 /// One stashed draft.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StashEntry {
     pub(crate) id: u64,
     pub(crate) prompt: String,
     /// Uploaded attachments carried with the draft.
-    pub(crate) attachments: Vec<ChatAttachment>,
+    pub(crate) attachments: Vec<StashedAttachment>,
     /// Unix milliseconds when stashed.
     pub(crate) created_at_ms: i64,
 }
@@ -59,7 +67,7 @@ impl StashEntry {
         let images = self
             .attachments
             .iter()
-            .filter(|a| matches!(a, ChatAttachment::Image(_)))
+            .filter(|a| matches!(a.attachment, ChatAttachment::Image(_)))
             .count();
         let files = self.attachments.len() - images;
         let total = images + files;
@@ -99,7 +107,7 @@ impl PromptStash {
     pub(crate) fn push(
         &mut self,
         prompt: String,
-        attachments: Vec<ChatAttachment>,
+        attachments: Vec<StashedAttachment>,
         now_ms: i64,
     ) -> Option<StashEntry> {
         self.next_id = self.next_id.wrapping_add(1);
@@ -321,7 +329,7 @@ pub(super) fn render_stash_menu(
         let files = entry
             .attachments
             .iter()
-            .filter(|a| !matches!(a, ChatAttachment::Image(_)))
+            .filter(|a| !matches!(a.attachment, ChatAttachment::Image(_)))
             .count();
         let images = entry.attachments.len() - files;
         let mut actions = div()

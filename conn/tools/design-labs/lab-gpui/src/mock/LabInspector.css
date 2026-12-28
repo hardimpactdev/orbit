@@ -247,16 +247,14 @@
     linear-gradient(140deg, oklch(0.78 0.028 244), oklch(0.74 0.024 226) 52%, oklch(0.77 0.026 276));
 }
 .lab-shell[data-frame="framed"] .lab-stage > .desktop {
-  border-radius: 28px;
+  /* The native macOS window corner (GPUI `ShellGeometry::window_radius_px`). */
+  border-radius: 18px;
   overflow: hidden;
   box-shadow:
     0 0 0 0.5px rgb(255 255 255 / 0.16),
     0 0 0 1px rgb(0 0 0 / 0.45),
     0 24px 68px rgb(0 0 0 / 0.45),
     0 8px 24px rgb(0 0 0 / 0.25);
-}
-.lab-shell[data-frame="framed"] .lab-stage > .desktop[data-corners="current"] {
-  border-radius: 18px;
 }
 .lab-shell[data-frame="framed"] .lab-stage > .desktop[data-theme="light"] {
   box-shadow:
@@ -272,7 +270,6 @@
     background: none;
   }
   .lab-shell[data-frame="framed"] .lab-stage > .desktop,
-  .lab-shell[data-frame="framed"] .lab-stage > .desktop[data-corners="current"],
   .lab-shell[data-frame="framed"] .lab-stage > .desktop[data-theme="light"] {
     border-radius: 0;
     box-shadow: none;

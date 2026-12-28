@@ -34,9 +34,10 @@ const MAX_PUSH: usize = 8;
 pub struct Needs {
     pub hub: bool,
     pub agent: bool,
-    pub dns: bool,
+    /// `orbit-dns` or `orbit-bus`: a server the node that holds its role takes when it converges for a Hub.
+    pub server: bool,
     /// A runtime the Hub does not deploy, or one CI could not name. When a commit needs only this (and no Hub,
-    /// Agent or `orbit-dns` runtime), a Hub release records it `untracked` instead of verifying or blaming it.
+    /// Agent, `orbit-dns` or `orbit-bus` runtime), a Hub release records it `untracked` instead of verifying or blaming it.
     pub other: bool,
 }
 
@@ -143,7 +144,7 @@ impl RecordedCommit {
             match release.as_str() {
                 "orbit-hub" => needs.hub = true,
                 "orbit-agent" => needs.agent = true,
-                "orbit-dns" => needs.dns = true,
+                "orbit-dns" | "orbit-bus" => needs.server = true,
                 _ => return None,
             }
         }
@@ -172,7 +173,7 @@ impl Plan {
 
 impl Settings {
     /// The newest main commit whose Hub is deployed while the Hub serves `hub`: `hub` itself, or a later one that
-    /// passed [`LINUX_CHECK`] and [`Self::check`] when no push since `hub` needs another Hub or `orbit-dns`. An Agent
+    /// passed [`LINUX_CHECK`] and [`Self::check`] when no push since `hub` needs another Hub, `orbit-dns` or `orbit-bus`. An Agent
     /// or another runtime that a push needs does not end the walk: [`Self::needs`] answers for each merge.
     pub async fn deployed_through(&self, api: &str, hub: &str) -> Result<String> {
         let source = Source::open(self, api).await?;
@@ -190,7 +191,12 @@ impl Settings {
                 Lookup::Missing | Lookup::Later => break,
             };
             let covers = plan.base == at && plan.commits.iter().map(|(sha, _)| sha).eq(&push);
-            if !covers || plan.commits.iter().any(|(_, needs)| needs.hub || needs.dns) {
+            if !covers
+                || plan
+                    .commits
+                    .iter()
+                    .any(|(_, needs)| needs.hub || needs.server)
+            {
                 break;
             }
             push.clear();

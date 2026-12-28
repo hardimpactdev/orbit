@@ -23,6 +23,11 @@ def pair(binary, sha):
     return [{"name": name + ext, "state": "uploaded", "size": 42} for ext in ("", ".sha256")]
 
 
+def servers(sha):
+    """Current pairs of the two servers a runtime plan ignores."""
+    return pair("orbit-dns", sha) + pair("orbit-bus", sha)
+
+
 OLD_PAIRS = pair(HUB, OLD) + pair(AGENT, OLD)
 REAL_RELEASES = gate.releases
 # A planner from before 3P-9a still reads the manifest that 3P-9a deleted.
@@ -78,12 +83,12 @@ class PlannerTests(unittest.TestCase):
                 with fake_git({OLD: source}):
                     self.assertEqual(gate.releases(OLD, self.deadline), [])
 
-    def test_candidate_planner_ignores_dns_only_changes(self):
-        for package, expected in [(HUB, [HUB]), ("orbit-dns", [])]:
+    def test_candidate_planner_ignores_dns_and_bus_only_changes(self):
+        for package, expected in [(HUB, [HUB]), ("orbit-dns", []), ("orbit-bus", [])]:
             with self.subTest(package=package), fake_git({OLD: planner([package])}):
                 gate.releases.cache_clear()
                 self.assertEqual(gate.releases(OLD, self.deadline), expected)
-                if package == "orbit-dns":
+                if package != HUB:
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
 
     def test_only_its_own_name_counts_as_the_hub(self):
@@ -95,11 +100,11 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(gate.missing_pairs(CHAIN, others, self.deadline), {HUB: 3})
 
     def test_supplement_selects_the_hub_only_without_its_pair(self):
-        others = pair(AGENT, HEAD) + pair("orbit-dns", HEAD)
-        plan = gate.supplement_plan(CHAIN, pair(HUB, HEAD) + others, [], {}, False, False, False, self.deadline)
-        self.assertEqual(plan, ([], {}, False, False, False, ""))
-        plan = gate.supplement_plan(CHAIN, others, [], {}, False, False, False, self.deadline)
-        self.assertEqual(plan, ([HUB], {HUB: "orbit-hub"}, True, False, False, ""))
+        others = pair(AGENT, HEAD) + servers(HEAD)
+        plan = gate.supplement_plan(CHAIN, pair(HUB, HEAD) + others, [], {}, False, False, False, False, self.deadline)
+        self.assertEqual(plan, ([], {}, False, False, False, False, ""))
+        plan = gate.supplement_plan(CHAIN, others, [], {}, False, False, False, False, self.deadline)
+        self.assertEqual(plan, ([HUB], {HUB: "orbit-hub"}, True, False, False, False, ""))
 
     def test_layout_checked_before_accepting_empty_or_dns_only_plans(self):
         bumped = b"PLANNER_LAYOUT_VERSION = 1\n"
@@ -408,36 +413,35 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_supplement_plan_recovers_stale_agent_after_earlier_failed_push(self):
-        # Hub already matches HEAD, DNS matches OLD with no changes, Agent at OLD is stale.
-        dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-                    for ext in ("", ".sha256")]
+        # Hub already matches HEAD, DNS and the bus match OLD with no changes, Agent at OLD is stale.
+        dns_pair = servers(OLD)
         assets = pair(HUB, HEAD) + pair(AGENT, OLD) + dns_pair
         self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
         with patch.object(gate, "all_releases", return_value=[]):
-            rels, pkgs, gw, ag, dns, agent_base = gate.supplement_plan(
-                CHAIN, assets, [], {}, False, False, False, 900
+            rels, pkgs, gw, ag, dns, bus, agent_base = gate.supplement_plan(
+                CHAIN, assets, [], {}, False, False, False, False, 900
             )
         self.assertEqual(rels, [AGENT])
         self.assertEqual(pkgs, {AGENT: AGENT})
         self.assertFalse(gw)
         self.assertTrue(ag)
-        self.assertFalse(dns)
+        self.assertFalse(dns or bus)
         self.assertEqual(agent_base, OLD)
 
-    def test_supplement_plan_ignores_partial_upload_and_catches_up_dns(self):
-        # Partial agent upload (no .sha256) at HEAD must not mask missing agent; missing DNS is added.
+    def test_supplement_plan_ignores_partial_upload_and_catches_up_dns_and_bus(self):
+        # Partial agent upload (no .sha256) at HEAD must not mask missing agent; missing DNS and bus are added.
         partial_agent = [{"name": f"orbit-agent-{HEAD}-linux-x86_64.tar.gz", "state": "uploaded", "size": 42}]
         assets = pair(HUB, HEAD) + partial_agent
         self.plan.side_effect = lambda sha, deadline: []
         with patch.object(gate, "all_releases", return_value=[]):
-            rels, pkgs, gw, ag, dns, agent_base = gate.supplement_plan(
-                CHAIN, assets, [], {}, False, False, False, 900
+            rels, pkgs, gw, ag, dns, bus, agent_base = gate.supplement_plan(
+                CHAIN, assets, [], {}, False, False, False, False, 900
             )
-        self.assertEqual(rels, [AGENT, "orbit-dns"])
-        self.assertEqual(pkgs, {AGENT: AGENT, "orbit-dns": "orbit-dns"})
+        self.assertEqual(rels, [AGENT, "orbit-dns", "orbit-bus"])
+        self.assertEqual(pkgs, {AGENT: AGENT, "orbit-dns": "orbit-dns", "orbit-bus": "orbit-bus"})
         self.assertFalse(gw)
         self.assertTrue(ag)
-        self.assertTrue(dns)
+        self.assertTrue(dns and bus)
         self.assertEqual(agent_base, "")
 
     def test_a_compressed_hub_counts_and_a_pair_never_mixes_archive_and_binary(self):
@@ -460,8 +464,7 @@ class DeploymentTests(unittest.TestCase):
     def test_active_compatible_ancestor_skips_redundant_supplement(self):
         # PARENT changed orbit-agent and is actively building it across its lifecycle. HEAD changed
         # only orbit-hub, so HEAD must not queue a redundant orbit-agent rebuild on orbit-linux-release.
-        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-               for ext in ("", ".sha256")]
+        dns = servers(HEAD)
         env = {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_HUB_CHANGED": "true",
                "GITHUB_SHA": HEAD}
         self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
@@ -499,8 +502,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse([p for p in self.api_paths if "runs" in p])
 
     def test_active_compatible_ancestor_skips_dns_supplement(self):
-        dns_old = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-                   for ext in ("", ".sha256")]
+        dns_old = servers(OLD)
         self.plan.side_effect = lambda sha, deadline: []
         self.current_plan.side_effect = lambda sha, deadline: ["orbit-dns"] if sha == OLD else []
         self.recent_runs = [{"id": 12, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
@@ -516,8 +518,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn(f"skipping orbit-dns supplement; active ancestor run 12 at {PARENT}", err)
 
     def test_self_heal_when_boundary_ancestor_failed_or_cancelled(self):
-        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-               for ext in ("", ".sha256")]
+        dns = servers(HEAD)
         self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
         for conclusion in ("failure", "cancelled"):
@@ -530,8 +531,7 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual((outputs["agent_changed"], outputs["supplement_agent_base"]), ("true", OLD))
 
     def test_active_ancestor_with_failed_release_path_job_still_supplements(self):
-        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-               for ext in ("", ".sha256")]
+        dns = servers(HEAD)
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
         cases = [
             (HUB, [{"name": "Plan", "conclusion": "failure"}], True),
@@ -563,8 +563,7 @@ class DeploymentTests(unittest.TestCase):
         # Chain: C (HEAD, docs-only) -> B (still active) -> A (changed Hub and already failed) -> OLD.
         c, b, a, old = "c0000001", "b0000001", "a0000001", OLD
         chain = [c, b, a, old]
-        dns = [{"name": f"orbit-dns-{c}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-               for ext in ("", ".sha256")]
+        dns = servers(c)
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": c}
 
         # Case 1: B is docs-only and still active; A changed Hub and failed. B must not mask A.
@@ -613,8 +612,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(json.loads(outputs["releases"]), [HUB])
 
     def test_own_commit_changes_are_never_removed_by_active_ancestor(self):
-        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-               for ext in ("", ".sha256")]
+        dns = servers(HEAD)
         self.plan.side_effect = lambda sha, deadline: [HUB] if sha in (OLD, PARENT) else []
         self.recent_runs = [{"id": 7, "run_attempt": 1, "head_sha": PARENT, "status": "in_progress"}]
         env = {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_RELEASE_PACKAGES": "{}", "PLAN_HUB_CHANGED": "true",
@@ -625,8 +623,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse([p for p in self.api_paths if "runs" in p])
 
     def test_active_boundary_ancestor_recovered_via_head_sha_on_branch_listing_lag(self):
-        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-               for ext in ("", ".sha256")]
+        dns = servers(HEAD)
         self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
 
@@ -656,10 +653,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn(f"skipping {AGENT} supplement; active ancestor run 10 at {PARENT}", err)
 
     def test_reruns_never_suppress_supplement_and_skip_attempt_jobs_lookup(self):
-        dns_head = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-                    for ext in ("", ".sha256")]
-        dns_old = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-                   for ext in ("", ".sha256")]
+        dns_head = servers(HEAD)
+        dns_old = servers(OLD)
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
 
         carried_over_partial = [
@@ -721,8 +716,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn(f"skipping {HUB} supplement; active ancestor run 19 at {PARENT}", err)
 
     def test_malformed_run_status_and_job_records_fail_closed(self):
-        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-               for ext in ("", ".sha256")]
+        dns = servers(HEAD)
         self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
 
@@ -790,8 +784,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn(f"skipping {HUB} supplement; active ancestor run 42 at {PARENT}", err)
 
     def test_active_ancestor_check_failures_fail_closed(self):
-        dns = [{"name": f"orbit-dns-{HEAD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-               for ext in ("", ".sha256")]
+        dns = servers(HEAD)
         self.plan.side_effect = lambda sha, deadline: [HUB] if sha == OLD else []
         env = {"PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}", "GITHUB_SHA": HEAD}
 
@@ -845,25 +838,24 @@ class DeploymentTests(unittest.TestCase):
 
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            rels, pkgs, gw, ag, dns_changed, _ = gate.supplement_plan(
-                CHAIN, OLD_PAIRS + dns, [], {}, False, False, False, 900, active_builds=expired
+            rels, pkgs, gw, ag, dns_changed, bus_changed, _ = gate.supplement_plan(
+                CHAIN, OLD_PAIRS + dns, [], {}, False, False, False, False, 900, active_builds=expired
             )
         self.assertEqual(rels, [HUB])
         self.assertEqual(pkgs, {HUB: HUB})
         self.assertTrue(gw)
-        self.assertFalse(ag or dns_changed)
+        self.assertFalse(ag or dns_changed or bus_changed)
         self.assertIn("could not check active ancestor runs", err.getvalue())
 
     def test_supplement_plan_leaves_compatible_pairs_unchanged(self):
-        dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
-                    for ext in ("", ".sha256")]
+        dns_pair = servers(OLD)
         assets = OLD_PAIRS + dns_pair
         self.plan.side_effect = lambda sha, deadline: []
         with patch.object(gate, "all_releases", return_value=[]):
-            rels, pkgs, gw, ag, dns, agent_base = gate.supplement_plan(
-                CHAIN, assets, [], {}, False, False, False, 900
+            rels, pkgs, gw, ag, dns, bus, agent_base = gate.supplement_plan(
+                CHAIN, assets, [], {}, False, False, False, False, 900
             )
         self.assertEqual(rels, [])
         self.assertEqual(pkgs, {})
-        self.assertFalse(gw or ag or dns)
+        self.assertFalse(gw or ag or dns or bus)
         self.assertEqual(agent_base, "")

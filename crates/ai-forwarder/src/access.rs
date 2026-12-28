@@ -72,9 +72,6 @@ pub struct AccessVersion {
 pub struct HeldCredential {
     /// The [`InstanceCredential::digest`].
     pub digest: String,
-    /// Always false from this Hub. An agent of the previous release does not decode a credential without it.
-    #[serde(default)]
-    pub guarded: bool,
 }
 
 /// A node's complete access state. It replaces everything the node held.
@@ -82,8 +79,7 @@ pub struct HeldCredential {
 pub struct AccessState {
     /// Orders the state against the updates.
     pub version: AccessVersion,
-    /// The Hub's private HTTP origin, for the annotation and device routes. A Hub of the previous release does not send
-    /// it.
+    /// The Hub's private HTTP origin, for the annotation and device routes. None until the Hub has a serving address.
     #[serde(default)]
     pub origin: Option<SocketAddr>,
     /// The AI router with the node's key.
@@ -125,13 +121,6 @@ pub enum AccessChange {
         instance_id: i64,
         /// The new credential.
         credential: HeldCredential,
-    },
-    /// An Instance got or lost its guard tag. Only a Hub of the previous release sends it, and it changes nothing.
-    Tagged {
-        /// The Instance.
-        instance_id: i64,
-        /// The tag from now on.
-        guarded: bool,
     },
     /// An Instance's credential ended.
     Revoked {
@@ -272,7 +261,6 @@ impl Access {
                     state.credentials.insert(instance_id, credential);
                     true
                 }
-                AccessChange::Tagged { .. } => true,
                 AccessChange::Revoked { instance_id } => {
                     state.unissued.remove(&instance_id);
                     state.credentials.remove(&instance_id);
@@ -364,9 +352,9 @@ pub(crate) mod tests {
     use super::*;
 
     const HUB: Uuid = Uuid::from_u128(1);
-    /// What a Hub at `437e9493` serialized: no `origin`, and `guarded` for a task Instance.
-    const PREVIOUS_STATE: &str = include_str!("../testdata/437e9493/access-state.json");
-    const PREVIOUS_ISSUED: &str = include_str!("../testdata/437e9493/access-issued.json");
+    /// What a Hub at `60f6ad36` serialized: each credential still says that it is not guarded.
+    const PREVIOUS_STATE: &str = include_str!("../testdata/60f6ad36/access-state.json");
+    const PREVIOUS_ISSUED: &str = include_str!("../testdata/60f6ad36/access-issued.json");
 
     pub(crate) fn key(id: i64, letter: char) -> InstanceCredential {
         InstanceCredential::new(format!("instance-{id}.{}", letter.to_string().repeat(43)))
@@ -375,7 +363,6 @@ pub(crate) mod tests {
     fn held(key: &InstanceCredential) -> HeldCredential {
         HeldCredential {
             digest: key.digest(),
-            guarded: false,
         }
     }
 
@@ -606,37 +593,42 @@ pub(crate) mod tests {
         refused(&access, &key(8, 'A'), CredentialDecision::Revoked);
     }
 
-    /// The exact documents a Hub at `437e9493` sends, for a task Instance it tags as guarded. It names no origin.
+    /// The exact documents a Hub at `60f6ad36` sends, which this node reads after a Hub rollback.
     #[test]
     fn the_previous_hubs_state_and_issue_keep_direct_routing() {
         let access = Access::default();
         let state: AccessState = serde_json::from_str(PREVIOUS_STATE).unwrap();
         assert!(access.replace(state, &open), "nothing is missing");
-        assert_eq!(access.origin(), None);
+        assert_eq!(access.origin(), Some("10.44.0.1:8080".parse().unwrap()));
         admitted(&access, &key(7, 'A'));
         let issued: AccessUpdate = serde_json::from_str(PREVIOUS_ISSUED).unwrap();
         assert!(access.apply(issued, &open));
         refused(&access, &key(7, 'A'), CredentialDecision::Unknown);
         admitted(&access, &key(7, 'B'));
-        // It also sends guard tags, which change nothing here.
-        let tag = AccessChange::Tagged {
-            instance_id: 7,
-            guarded: true,
-        };
-        assert!(access.apply(update(3, tag), &open));
-        admitted(&access, &key(7, 'B'));
     }
 
-    /// Both are what an agent at `437e9493` decodes, where `guarded` has no default.
+    /// An agent at `60f6ad36` has a default for `guarded`, and needs everything else it was sent before.
     #[test]
-    fn a_credential_always_says_that_it_is_not_guarded() {
-        let sent = serde_json::to_value(state(1, &[&key(7, 'A')])).unwrap();
-        assert_eq!(sent["credentials"]["7"]["guarded"], false);
-        let sent = serde_json::to_value(update(2, issued(&key(7, 'A')))).unwrap();
-        assert_eq!(sent["change"]["credential"]["guarded"], false);
-        // The next Hub drops it.
-        let next: HeldCredential = serde_json::from_str(r#"{"digest":"d"}"#).unwrap();
-        assert!(!next.guarded);
+    fn this_hub_sends_the_previous_documents_without_the_guard() {
+        let without_guard = |document: &str, credential: &str| {
+            let mut document: serde_json::Value = serde_json::from_str(document).unwrap();
+            let held = document.pointer_mut(credential).unwrap();
+            assert_eq!(
+                held.as_object_mut().unwrap().remove("guarded"),
+                Some(false.into())
+            );
+            document
+        };
+        let mut sent = state(1, &[&key(7, 'A')]);
+        sent.origin = Some("10.44.0.1:8080".parse().unwrap());
+        assert_eq!(
+            serde_json::to_value(sent).unwrap(),
+            without_guard(PREVIOUS_STATE, "/credentials/7")
+        );
+        assert_eq!(
+            serde_json::to_value(update(2, issued(&key(7, 'B')))).unwrap(),
+            without_guard(PREVIOUS_ISSUED, "/change/credential")
+        );
     }
 
     #[test]

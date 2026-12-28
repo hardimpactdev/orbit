@@ -32,9 +32,10 @@ RELEASE_PACKAGES = {
     "orbit-hub": "orbit-hub",
     "orbit-agent": "orbit-agent",
     "orbit-dns": "orbit-dns",
+    "orbit-bus": "orbit-bus",
 }
 BINARIES = tuple(RELEASE_PACKAGES)
-# The standalone DNS server reads no NATS and stays out of the agent shard.
+# The standalone DNS server and message bus read no NATS and stay out of the agent shard.
 NATS_PACKAGES = {
     "orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects",
     "orbit-hub-schedules", "orbit-hub-websockets", "orbit-proto",
@@ -403,6 +404,7 @@ class Plan:
             "hub_changed": "orbit-hub" in self.releases,
             "agent_changed": "orbit-agent" in self.releases,
             "dns_changed": "orbit-dns" in self.releases,
+            "bus_changed": "orbit-bus" in self.releases,
             "docs": self.docs,
             "proof": self.proof,
             "core_yaml_nightly": self.nightly,

@@ -17,14 +17,12 @@ pub use orbit_hub_core::vpn_zone as zone;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::num::NonZeroU16;
 
 use chrono::Utc;
 use futures::future::join_all;
 use orbit_proto::action;
-use orbit_proto::firewall::{ClusterLanAllow, ClusterLanProtocol, ClusterLanRules};
+use orbit_proto::firewall::ClusterLanAllow;
 use orbit_proto::lan_route::{LanPeer, WireGuardLanPeers};
-use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::state::wireguard_peer_input_digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -364,8 +362,12 @@ async fn desired(
         node_states,
     );
     let departing = db::clusters::departing_nodes().await?;
-    let cluster_lan_allows =
-        cluster_lan_allows(&nodes, &clusters, &departing, settings.listen_port);
+    let cluster_lan_allows = crate::firewall::snapshot::cluster_lan_allows(
+        &nodes,
+        &clusters,
+        &departing,
+        settings.listen_port,
+    );
     let peers = imported_peers
         .into_iter()
         .chain(nodes.into_iter().filter_map(|n| {
@@ -473,98 +475,6 @@ fn cluster_lan_peers(
         }
     }
     out
-}
-
-/// Inbound LAN allow rules for each Cluster member with a private `lan_ip`:
-/// - UDP on `listen_port` from every other Cluster member's `lan_ip`;
-/// - TCP on the member's effective Caddy HTTP and HTTPS ports from the Cluster Router's `lan_ip`.
-///
-/// A node in `departing` (with the Cluster) is no member, but the Router may still bring it visitors: it keeps the TCP
-/// rules until its departure ends.
-fn cluster_lan_allows(
-    nodes: &[db::Node],
-    clusters: &[db::clusters::Cluster],
-    departing: &[(String, i64)],
-    listen_port: u16,
-) -> BTreeMap<String, Vec<ClusterLanAllow>> {
-    let by_name: BTreeMap<&str, &db::Node> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
-    let mut out: BTreeMap<String, BTreeSet<ClusterLanAllow>> = BTreeMap::new();
-    let wg_port = NonZeroU16::new(listen_port);
-    for cluster in clusters {
-        let members: Vec<(&db::Node, Ipv4Addr)> = cluster
-            .nodes
-            .iter()
-            .filter_map(|name| {
-                let node = *by_name.get(name.as_str())?;
-                let lan = crate::lan::private_host(node.lan_ip.as_deref()?)?;
-                Some((node, lan))
-            })
-            .collect();
-        let routers: Vec<(&str, Ipv4Addr)> = cluster
-            .router
-            .iter()
-            .chain(cluster.retiring_router.iter())
-            .filter_map(|name| {
-                let node = *by_name.get(name.as_str())?;
-                let lan = crate::lan::private_host(node.lan_ip.as_deref()?)?;
-                Some((name.as_str(), lan))
-            })
-            .collect();
-        for &(member, _) in &members {
-            if let Some(port) = wg_port {
-                for &(other, other_lan) in &members {
-                    if other.name != member.name {
-                        out.entry(member.name.clone())
-                            .or_default()
-                            .insert(ClusterLanAllow {
-                                source: other_lan,
-                                protocol: ClusterLanProtocol::Udp,
-                                port,
-                            });
-                    }
-                }
-            }
-        }
-        let departing = departing
-            .iter()
-            .filter(|(_, id)| *id == cluster.id)
-            .filter_map(|(name, _)| by_name.get(name.as_str()).copied())
-            .filter(|node| {
-                node.lan_ip
-                    .as_deref()
-                    .and_then(crate::lan::private_host)
-                    .is_some()
-            });
-        for member in members.iter().map(|&(member, _)| member).chain(departing) {
-            let caddy_http = member
-                .settings
-                .caddy_http_port
-                .unwrap_or(DEFAULT_CADDY_HTTP_PORT);
-            let caddy_https = member
-                .settings
-                .caddy_https_port
-                .unwrap_or(DEFAULT_CADDY_HTTPS_PORT);
-            for &(router_name, router_lan) in &routers {
-                if router_name != member.name {
-                    for port in [caddy_http, caddy_https]
-                        .into_iter()
-                        .filter_map(NonZeroU16::new)
-                    {
-                        out.entry(member.name.clone())
-                            .or_default()
-                            .insert(ClusterLanAllow {
-                                source: router_lan,
-                                protocol: ClusterLanProtocol::Tcp,
-                                port,
-                            });
-                    }
-                }
-            }
-        }
-    }
-    out.into_iter()
-        .map(|(node, allows)| (node, allows.into_iter().collect()))
-        .collect()
 }
 
 /// The members of active Clusters, whose private Routes only a stored Cluster answer may publish.
@@ -1323,12 +1233,7 @@ pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> 
         let removing = db::node_removal::claimed(node).await.map_err(db_err)?;
         if record.platform == "linux" && record.agent && state.presence.is_online(node) && !removing
         {
-            let allows = desired
-                .cluster_lan_allows
-                .get(node)
-                .cloned()
-                .unwrap_or_default();
-            out["cluster_lan_firewall"] = send_cluster_lan_firewall(state, node, &allows)
+            out["cluster_lan_firewall"] = crate::firewall::snapshot::deliver(state, node)
                 .await
                 .unwrap_or_else(|e| json!({"error": e.message()}));
         } else if macos_order_eligible(state, &hub, &record, removing) {
@@ -1345,28 +1250,6 @@ pub async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> 
         out["hub_update"] = publish_hub(state, Push::Changed).await?;
     }
     Ok(out)
-}
-
-async fn send_cluster_lan_firewall(
-    state: &AppState,
-    node: &str,
-    allows: &[ClusterLanAllow],
-) -> JobResult {
-    let input = params(ClusterLanRules {
-        allows: allows.to_vec(),
-    })?;
-    let step = format!(
-        "{:x}",
-        Sha256::digest(format!("{node}/cluster-lan/{}", digest(&input)?))
-    );
-    operations::send_step(
-        state,
-        node,
-        action::FIREWALL_CLUSTER_LAN,
-        &step[..32],
-        input,
-    )
-    .await
 }
 
 async fn send_macos_lan_peers(state: &AppState, node: &str, order: WireGuardLanPeers) -> JobResult {
@@ -1418,7 +1301,8 @@ async fn sync_linux_peer_on_reconnect(state: &AppState, node: &str) -> Result<()
 }
 
 /// Catches up one reconnecting node even if the fleet policy was acknowledged while it was offline.
-/// A former member must receive empty LAN peers and firewall rules.
+/// A former member must receive empty LAN peers. Its firewall follows its next state report
+/// ([`crate::firewall::snapshot`]).
 pub async fn sync_cluster_lan_for(state: &AppState, node: &str) {
     let result = async {
         let Some(record) = db::get_node(node).await? else {
@@ -1431,7 +1315,6 @@ pub async fn sync_cluster_lan_for(state: &AppState, node: &str) {
             if let Err(error) = sync_linux_peer_on_reconnect(state, node).await {
                 tracing::warn!(%node, error = %error.message(), "could not sync Linux WireGuard peers on reconnect");
             }
-            sync_cluster_lan_firewall_for(state, node).await;
             return Ok(());
         }
 
@@ -1479,56 +1362,20 @@ pub async fn sync_cluster_lan_for(state: &AppState, node: &str) {
     }
 }
 
-async fn lan_listen_port(state: &AppState) -> db::Result<u16> {
-    Ok(match store::settings().await? {
-        Some(settings) => settings.listen_port,
-        None => state
-            .firewall_ports
-            .transport()
-            .wireguard
-            .map_or(crate::firewall::DEFAULT_WIREGUARD_PORT, NonZeroU16::get),
-    })
-}
-
-/// `node`'s Cluster LAN allow rules, with `planned` in place of the Cluster's record.
-async fn lan_allows_for(
-    node: &str,
-    listen_port: u16,
-    planned: Option<db::clusters::Cluster>,
-) -> db::Result<Vec<ClusterLanAllow>> {
-    let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
-    let removing = store::removing_nodes().await?;
-    nodes.retain(|n| !removing.contains(&n.name));
-    let mut clusters = db::clusters::list().await?;
-    if let Some(planned) = planned {
-        clusters.retain(|cluster| cluster.id != planned.id);
-        clusters.push(planned);
-    }
-    let departing = db::clusters::departing_nodes().await?;
-    Ok(
-        cluster_lan_allows(&nodes, &clusters, &departing, listen_port)
-            .remove(node)
-            .unwrap_or_default(),
-    )
-}
-
 /// Has `node`'s firewall admit the Routers of the Cluster as `planned`, before a Router depends on reaching it over the
 /// LAN. Unlike [`sync_cluster_lan_firewall_for`] a refusal is an error: a node without a role that opens Caddy's ports,
-/// such as one that only holds `mail-dev`, has no other way in.
+/// such as one that only holds `mail-dev`, has no other way in. An agent that takes no firewall snapshots keeps the table
+/// it has, and the Router's own probe decides.
 pub(crate) async fn admit_cluster_routers(
     state: &AppState,
     node: &str,
     planned: db::clusters::Cluster,
 ) -> JobResult {
-    let listen_port = lan_listen_port(state).await.map_err(db_err)?;
-    let allows = lan_allows_for(node, listen_port, Some(planned))
-        .await
-        .map_err(db_err)?;
-    send_cluster_lan_firewall(state, node, &allows).await
+    crate::firewall::snapshot::admit(state, node, planned).await
 }
 
-/// Syncs `node`'s Cluster LAN allow rules directly (including clearing them to empty when the node leaves a Cluster
-/// or clears its `lan_ip`). Skips offline, non-Linux, or agentless nodes.
+/// Brings `node`'s firewall to the Cluster LAN peers it has now, or none once it left its Cluster or cleared its
+/// `lan_ip`. Skips offline, non-Linux, or agentless nodes.
 pub async fn sync_cluster_lan_firewall_for(state: &AppState, node: &str) {
     let result = async {
         let Some(record) = db::get_node(node).await? else {
@@ -1541,9 +1388,7 @@ pub async fn sync_cluster_lan_firewall_for(state: &AppState, node: &str) {
         {
             return Ok(());
         }
-        let listen_port = lan_listen_port(state).await?;
-        let allows = lan_allows_for(node, listen_port, None).await?;
-        if let Err(error) = send_cluster_lan_firewall(state, node, &allows).await {
+        if let Err(error) = crate::firewall::snapshot::deliver(state, node).await {
             tracing::warn!(
                 %node,
                 error = %error.message(),
@@ -1732,7 +1577,7 @@ async fn publish_peer_policy(
         publish_hub(state, Push::Changed).await?;
     }
     let removing = store::removing_nodes().await.map_err(db_err)?;
-    let firewall_targets: Vec<(&str, Vec<ClusterLanAllow>)> = nodes
+    let firewall_targets: Vec<&str> = nodes
         .iter()
         .filter(|n| {
             n.agent
@@ -1740,21 +1585,14 @@ async fn publish_peer_policy(
                 && state.presence.is_online(&n.name)
                 && !removing.contains(&n.name)
         })
-        .map(|n| {
-            let allows = desired
-                .cluster_lan_allows
-                .get(&n.name)
-                .cloned()
-                .unwrap_or_default();
-            (n.name.as_str(), allows)
-        })
+        .map(|n| n.name.as_str())
         .collect();
     let mut firewall_ok = true;
     if !firewall_targets.is_empty() {
         let fw_results = join_all(
             firewall_targets
                 .iter()
-                .map(|(node, allows)| send_cluster_lan_firewall(state, node, allows)),
+                .map(|node| crate::firewall::snapshot::deliver(state, node)),
         )
         .await;
         firewall_ok = fw_results.iter().all(Result::is_ok);
@@ -1762,7 +1600,7 @@ async fn publish_peer_policy(
             firewall_targets
                 .into_iter()
                 .zip(fw_results)
-                .map(|((node, _), result)| {
+                .map(|(node, result)| {
                     (
                         node.to_owned(),
                         result.unwrap_or_else(|e| json!({"error": e.message()})),

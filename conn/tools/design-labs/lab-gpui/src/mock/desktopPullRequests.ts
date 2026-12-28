@@ -4,6 +4,7 @@ import {
   type LabPullRequest as SharedRequest,
 } from "../../../lab-ios/src/data/pullRequests";
 import { sidebarSweep } from "../pr/sidebarSweep";
+import { checksSummary, formatAge, PULL_REQUESTS } from "./pullRequestFixture";
 
 const desktopRequest = {
   number: sidebarSweep.number,
@@ -23,120 +24,37 @@ const desktopRequest = {
   totalChecks: null,
   passedChecks: null,
 } as const;
-/** The Tasks board's own pull requests: each one's state and checks match its task. */
-const boardRequests = [
-  {
-    project: "Orbit",
-    repo: "hardimpactdev/orbit",
-    number: 4867,
-    title: "Move task receipts to the objective evidence format",
-    author: "orbit-agent",
-    environment: "ci-runner-europe-west-12",
-    updated: "1h",
-    state: "Open",
-    checks: "Checks running",
-    label: "hub",
-    passedChecks: 4,
-    totalChecks: 12,
-    added: 2340,
-    removed: 1180,
-    branch: "orbit/485-objective-evidence",
-    body: "Receipts report evidence per objective, and old receipts still parse.",
-  },
-  {
-    project: "Orbit",
-    repo: "hardimpactdev/orbit",
-    number: 4871,
-    title: "Collapse repeated tool calls in the timeline",
-    author: "orbit-agent",
-    environment: "node-1",
-    updated: "3h",
-    state: "Open",
-    checks: "Checks passed",
-    label: "timeline",
-    passedChecks: 10,
-    totalChecks: 10,
-    added: 318,
-    removed: 74,
-    branch: "orbit/487-tool-call-groups",
-    body: "Group runs of the same tool call into one row that expands.",
-  },
-  {
-    project: "Orbit",
-    repo: "hardimpactdev/orbit",
-    number: 4874,
-    title: "Show each node’s uptime in Devices",
-    author: "orbit-agent",
-    environment: "node-2",
-    updated: "6h",
-    state: "Open",
-    checks: "Checks passed",
-    label: "devices",
-    passedChecks: 8,
-    totalChecks: 8,
-    added: 142,
-    removed: 19,
-    branch: "orbit/489-node-uptime",
-    body: "Each node card shows how long the node has been up.",
-  },
-  {
-    project: "Orbit",
-    repo: "hardimpactdev/orbit",
-    number: 4879,
-    title: "Offer Retry on a failed deploy",
-    author: "orbit-agent",
-    environment: "node-1",
-    updated: "50m",
-    state: "Open",
-    checks: "Checks passed",
-    label: "deploy",
-    passedChecks: 9,
-    totalChecks: 9,
-    added: 96,
-    removed: 21,
-    branch: "orbit/491-deploy-retry",
-    body: "A failed deploy offers Retry, which runs the deploy step once.",
-  },
-  {
-    project: "Orbit",
-    repo: "hardimpactdev/orbit",
-    number: 4882,
-    title: "Restore the last open thread on launch",
-    author: "orbit-agent",
-    environment: "node-2",
-    updated: "10h",
-    state: "Open",
-    checks: "Checks passed",
-    label: "desktop",
-    passedChecks: 7,
-    totalChecks: 7,
-    added: 72,
-    removed: 16,
-    branch: "feat/restore-thread",
-    body: "Reopen the last open thread at its saved scroll position.",
-  },
-  {
-    project: "Orbit",
-    repo: "hardimpactdev/orbit",
-    number: 4890,
-    title: "Renew the Hub certificate on the serving node",
-    author: "orbit-agent",
-    environment: "node-2",
-    updated: "40m",
-    state: "Open",
-    checks: "Checks running",
-    label: "hub",
-    passedChecks: 6,
-    totalChecks: 10,
-    added: 64,
-    removed: 18,
-    branch: "orbit/476-tls-renewal",
-    body: "Renew the Hub certificate before expiry and verify it on the serving node.",
-  },
+/** The overview's pull requests in the shape of the shared records, for the Tasks board's links. */
+const boardRequests = PULL_REQUESTS.map((pr) => {
+  const checks = checksSummary(pr);
+  return {
+    project: pr.project,
+    repo: pr.repo,
+    number: pr.number,
+    title: pr.title,
+    author: pr.author,
+    environment: "",
+    updated: formatAge(pr.updated).replace(" ago", ""),
+    state: { open: "Open", draft: "Draft", merged: "Merged", closed: "Closed" }[pr.state],
+    checks: checks ? { passed: "Checks passed", failed: "Checks failed", running: "Checks running" }[checks.result] : "",
+    label: pr.labels[0]?.name ?? "",
+    passedChecks: checks?.passed ?? null,
+    totalChecks: checks?.total ?? null,
+    added: pr.added,
+    removed: pr.removed,
+    branch: pr.branch,
+    body: pr.body,
+    queue: pr.queue,
+  };
   // The shared records' type is their literal values; these have the same shape with their own.
-] as unknown as readonly SharedRequest[];
+}) as unknown as readonly SharedRequest[];
 export type LabPullRequest = SharedRequest | typeof desktopRequest;
-export const requests: readonly LabPullRequest[] = [...sharedRequests, desktopRequest, ...boardRequests];
+/** The board finds a task's pull request by number, so its own records come first. */
+export const requests: readonly LabPullRequest[] = [
+  ...boardRequests,
+  ...sharedRequests.filter((pr) => !PULL_REQUESTS.some((own) => own.repo === pr.repo && own.number === pr.number)),
+  desktopRequest,
+];
 export function reviewSample(pr: LabPullRequest) {
   return pr.number === desktopRequest.number ? undefined : reviewSamples[pr.number];
 }

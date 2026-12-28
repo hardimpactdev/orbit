@@ -36,6 +36,7 @@ mod details;
 pub(crate) mod details_schedules;
 pub(crate) mod details_tasks;
 mod draft_actions;
+mod draft_machine;
 mod events;
 mod handover_flow;
 #[cfg(test)]
@@ -218,8 +219,9 @@ impl ThreadUndoKind {
 enum ForwardNavigation {
     /// The next thread.
     Thread(String),
-    /// A new thread in this project, when no thread is left.
-    NewThread(Option<String>),
+    /// A new thread when no thread is left: in this project of this linked environment (`None`:
+    /// the primary one), else in General.
+    NewThread(Option<(String, Option<String>)>),
 }
 
 /// What `Undo` and `⌘Z` bring back.
@@ -336,6 +338,10 @@ pub(crate) struct ConnMacApp {
     /// The new-thread drafts behind the open one, and which draft each project opens. Their text
     /// and attachments wait in the composer's draft store, under the draft's id.
     drafts: DraftBook,
+    /// Who waits for an open draft's General project, by draft id; dropped when the lookup ends.
+    scratch_waiters: Vec<(String, futures::channel::oneshot::Sender<()>)>,
+    /// The error shown about the open draft's machine: it goes once that machine is connected.
+    machine_problem: Option<String>,
     /// The discards and settles `Undo` and `⌘Z` bring back, until their notice expires.
     discards: conn_state::DiscardUndo<UndoEntry>,
     /// The search result the arrow keys highlighted, by thread id (`searchHighlightKey`); the
@@ -790,6 +796,8 @@ impl ConnMacApp {
             // The startup server is the primary environment: its key scopes banner dismissals,
             // drafts' uploads and kept attachment bytes, as a later connect sets it.
             chat.set_environment_key(server_url.clone());
+            // The composer learns the key with the connection.
+            chat.set_connection(connection.clone(), cx);
             chat
         });
         cx.subscribe_in(
@@ -958,6 +966,9 @@ impl ConnMacApp {
                 crate::chat::ChatEvent::OpenFile(link) => app.open_chat_file(link.clone(), cx),
                 crate::chat::ChatEvent::OpenInBrowser(url) => {
                     app.open_browser_tab(url.clone(), false, cx);
+                }
+                crate::chat::ChatEvent::MachineSelected(server_id) => {
+                    app.select_draft_machine(server_id, cx);
                 }
                 crate::chat::ChatEvent::RuntimeModeSelected(mode) => {
                     app.set_runtime_mode(mode, cx);
@@ -1225,6 +1236,8 @@ impl ConnMacApp {
             scratch_workspace_root: None,
             scratch_project_id: None,
             drafts: DraftBook::default(),
+            scratch_waiters: Vec::new(),
+            machine_problem: None,
             discards: conn_state::DiscardUndo::default(),
             sidebar_search_highlight: None,
             jump_hints: false,

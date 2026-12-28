@@ -1,0 +1,41 @@
+.mc-said {
+  margin-top: 4px;
+}
+.mc-reply {
+  margin-top: 8px;
+}
+/* The reactions' line is 24px high, as a value with its inline button is. */
+.mc-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+/* The button's icon, not its circle, starts where the words do. */
+.mc-reactions > .lab-inline-button {
+  margin-inline-start: -5px;
+}
+.mc-reactions > button:not(.lab-inline-button) {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.mc-reactions > button:first-child:not(.lab-inline-button) {
+  margin-inline-start: -8px;
+}
+.mc-reactions > button:not(.lab-inline-button) ~ .lab-inline-button {
+  margin-inline-start: 0;
+}
+.mc-reactions > button[aria-pressed="true"] {
+  color: var(--ink);
+}
+.mc-reactions > button:hover {
+  background: var(--hover);
+}
+.mc-reactions > button:focus-visible {
+  outline: 1px solid var(--native-focus);
+}

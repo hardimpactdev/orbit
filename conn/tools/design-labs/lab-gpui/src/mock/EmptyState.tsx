@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Button } from "./Button";
 import { Icon } from "./Icon";
 import "./EmptyState.css";
 
@@ -27,10 +28,9 @@ export function EmptyState({
       <h3>{title}</h3>
       <p>{children}</p>
       {action && (
-        <button type="button" className="lab-empty-action" onClick={action.onClick}>
-          {action.icon && <Icon name={action.icon} />}
+        <Button icon={action.icon} onClick={action.onClick}>
           {action.label}
-        </button>
+        </Button>
       )}
       {extra}
     </div>

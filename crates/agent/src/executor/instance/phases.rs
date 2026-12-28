@@ -193,6 +193,10 @@ pub trait Machine {
     fn stop_units(&mut self) -> Result<Vec<String>, ActionError>;
     /// Starts `units` again and waits until they are active.
     fn resume_units(&mut self, units: &[String]) -> Result<(), ActionError>;
+    /// Rewrites the closed Raft segments of the stopped inner guests that hold more disk than data
+    /// ([`super::fleet::compact_segments`]); only called when [`Self::nested`], between [`Self::stop_units`] and the
+    /// snapshot. Answers what it rewrote.
+    fn compact_segments(&mut self) -> Result<Value, ActionError>;
     /// Trims the workspace's compilation intermediates before a nested seed's snapshot ([`super::fleet::trim`]); only
     /// called when [`Self::nested`]. Answers what it did, also when a running build made it leave everything.
     fn trim_target(&mut self) -> Result<Value, ActionError>;
@@ -228,10 +232,14 @@ fn fleet(
         .map(Some)
 }
 
-/// Adds what the seed take's trim did to the `fleet` answer, which the Hub carries whole into the Operation's result.
-fn report_trim(fleet: &mut Option<Value>, seed: &Value) {
-    if let (Some(fleet), Some(trim)) = (fleet, seed.get("target_trim")) {
-        fleet["target_trim"] = trim.clone();
+/// Adds what a nested seed take reclaimed to the `fleet` answer, which the Hub carries whole into the Operation's
+/// result.
+fn report_reclaimed(fleet: &mut Option<Value>, seed: &Value) {
+    let Some(fleet) = fleet else { return };
+    for key in ["raft_compaction", "target_trim"] {
+        if let Some(reclaimed) = seed.get(key) {
+            fleet[key] = reclaimed.clone();
+        }
     }
 }
 
@@ -394,7 +402,7 @@ fn create_phases(
         let seed = phases.run("seed", || {
             seed(m, &commit, false, plan.attachments, indexed)
         })?;
-        report_trim(&mut fleet, &seed);
+        report_reclaimed(&mut fleet, &seed);
         Some(seed)
     } else {
         None
@@ -534,7 +542,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
             let seed = phases.run("seed", || {
                 seed(m, &commit, false, plan.attachments, Some(indexed))
             })?;
-            report_trim(&mut proved, &seed);
+            report_reclaimed(&mut proved, &seed);
         }
         return Ok(json!({
             "deployed": false,
@@ -566,7 +574,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
     let mut fleet = fleet(m, &mut phases, &commit)?;
     let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
     let seed = phases.run("seed", || seed(m, &commit, true, plan.attachments, indexed))?;
-    report_trim(&mut fleet, &seed);
+    report_reclaimed(&mut fleet, &seed);
     Ok(json!({
         "deployed": true,
         "commit": commit,
@@ -774,8 +782,8 @@ fn promote(
 /// `retake` takes a new seed although `seed-<commit>` exists (every deploy); a create keeps it. Older seeds go last.
 /// `detach` takes the attachments out for the snapshot ([`Machine::detach`]) and gives them back before any
 /// unit starts again.
-/// A nested take trims the workspace's compilation intermediates first ([`Machine::trim_target`]); a trim that fails is
-/// a failed take.
+/// A nested take first compacts the stopped inner guests' closed Raft segments ([`Machine::compact_segments`]) and trims
+/// the workspace's compilation intermediates ([`Machine::trim_target`]); either one failing is a failed take.
 fn seed(
     m: &mut impl Machine,
     commit: &str,
@@ -811,6 +819,7 @@ fn seed(
     {
         m.snapshot_delete(stale)?;
     }
+    let mut compacted = None;
     let mut trimmed = None;
     let take = indexed.is_some() || (!finished_earlier && (retake || !names.contains(&seed)));
     if take {
@@ -818,6 +827,7 @@ fn seed(
         let taken = (if detach { m.detach() } else { Ok(()) })
             .and_then(|()| {
                 if m.nested() {
+                    compacted = Some(m.compact_segments()?);
                     trimmed = Some(m.trim_target()?);
                 }
                 Ok(())
@@ -883,6 +893,9 @@ fn seed(
         tracing::warn!(%commit, %error, "could not mark the Phpactor index as seeded");
     }
     let mut out = json!({"snapshot": seed, "commit": commit});
+    if let Some(compacted) = compacted {
+        out["raft_compaction"] = compacted;
+    }
     if let Some(trimmed) = trimmed {
         out["target_trim"] = trimmed;
     }
@@ -933,6 +946,8 @@ mod tests {
         calls: Vec<String>,
         /// A nested-fleet Instance: the `fleet` phase gates its seed.
         nested: bool,
+        /// What a nested take's compaction answers.
+        compaction: Value,
         /// What a nested take's trim answers.
         trim: Value,
         replica: Option<Box<fleet_failure::ReplicaCopy>>,
@@ -1140,6 +1155,10 @@ mod tests {
             self.call("resume_units")?;
             self.units_active = true;
             Ok(())
+        }
+        fn compact_segments(&mut self) -> Result<Value, ActionError> {
+            self.call("compact_segments")?;
+            Ok(self.compaction.clone())
         }
         fn trim_target(&mut self) -> Result<Value, ActionError> {
             self.call("trim_target")?;
@@ -1740,6 +1759,86 @@ mod tests {
         }
     }
 
+    /// A nested take compacts the stopped guests' Raft segments before the inner volume is flushed and answers what it
+    /// rewrote in `fleet`. Nothing else does: no plain Instance, no copy, no deploy that takes no seed.
+    #[test]
+    fn only_a_nested_seed_take_compacts_raft_segments_between_the_stop_and_the_sync() {
+        let compacts = |m: &Fake| m.calls.iter().any(|c| c == "compact_segments");
+        let mut m = Fake {
+            nested: true,
+            compaction: json!({"rewritten": 3, "freed_bytes": 9}),
+            ..fresh()
+        };
+        for origin in ["c1", "c2"] {
+            m.calls.clear();
+            m.origin = origin.into();
+            let out = if origin == "c1" {
+                create(&mut m, &plan(&[]))
+            } else {
+                deploy(&mut m, &deploy_plan(&[]))
+            }
+            .unwrap();
+            assert_eq!(out["fleet"]["raft_compaction"], m.compaction);
+            let at = |call: &str| m.calls.iter().position(|c| c == call).expect(call);
+            assert!(at("stop_guests") < at("compact_segments"));
+            assert!(at("compact_segments") < at("sync -f /srv/inner-pool"));
+        }
+        m.calls.clear();
+        deploy(&mut m, &deploy_plan(&[])).unwrap();
+        assert!(!compacts(&m), "an unchanged deploy takes no seed");
+
+        let mut copy = Fake {
+            nested: true,
+            ..fresh()
+        };
+        let feature = CreatePlan {
+            source_instance_id: Some(1),
+            seed: false,
+            ..plan(&[])
+        };
+        create(&mut copy, &feature).unwrap();
+        assert!(!compacts(&copy));
+
+        let mut plain = fresh();
+        let out = create(&mut plain, &plan(&[])).unwrap();
+        assert_eq!(plain.snapshots, ["seed-c1"]);
+        assert!(!compacts(&plain));
+        assert!(out["seed"].get("raft_compaction").is_none());
+    }
+
+    #[test]
+    fn a_failed_compaction_keeps_the_previous_seed_and_resumes_the_guests_and_units() {
+        let mut m = Fake {
+            nested: true,
+            attached: true,
+            snapshots: vec!["seed-c1".into()],
+            fail_at: Some("compact_segments".into()),
+            ..fresh()
+        };
+        let Err(err) = seed(&mut m, "c2", true, true, None) else {
+            panic!("the compaction failed");
+        };
+        assert_eq!(err.code(), "instance.container_seed_failed");
+        assert!(err.message().contains("compact_segments broke"), "{err}");
+        assert!(err.message().contains("The old seed stays."), "{err}");
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert!(m.attached && m.units_active);
+        assert_eq!(
+            m.calls,
+            [
+                "stop_units",
+                "stop_guests",
+                "detach",
+                "compact_segments",
+                "attach",
+                "snapshot_delete:next-c2",
+                "resume_units",
+            ]
+        );
+        seed(&mut m, "c2", true, true, None).unwrap();
+        assert!(m.snapshots.contains(&"seed-c2".into()));
+    }
+
     #[test]
     fn a_failed_trim_keeps_the_previous_seed_and_resumes_the_attachments_and_units() {
         let mut m = Fake {
@@ -1763,6 +1862,7 @@ mod tests {
                 "stop_units",
                 "stop_guests",
                 "detach",
+                "compact_segments",
                 "trim_target",
                 "attach",
                 "snapshot_delete:next-c1",

@@ -176,6 +176,13 @@
   width: 120px;
   color: var(--muted);
 }
+/* The label column is fixed, so a long label ends in an ellipsis. */
+.td-meta-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .td-meta-row dd {
   display: flex;
   flex: 1;

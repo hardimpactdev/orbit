@@ -329,11 +329,27 @@ impl Composer {
         cx.notify();
     }
 
-    /// Whether every attached file has the reference a send needs.
+    /// Whether every attached file has the reference a send needs, issued by the server the
+    /// send goes to.
     pub(super) fn attachments_ready(&self) -> bool {
+        self.attachments.iter().all(|a| {
+            matches!(a.status, AttachmentUploadStatus::Ready(_))
+                && !a.is_foreign_to(self.server.as_deref())
+        })
+    }
+
+    /// The uploaded files as the stash keeps them, each with the server that knows its id.
+    fn stashable_attachments(&self) -> Vec<stash::StashedAttachment> {
         self.attachments
             .iter()
-            .all(|a| matches!(a.status, AttachmentUploadStatus::Ready(_)))
+            .filter_map(|a| match &a.status {
+                AttachmentUploadStatus::Ready(attachment) => Some(stash::StashedAttachment {
+                    attachment: attachment.clone(),
+                    server: a.server.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// What the pending question's panel needs from the composer (`pendingPanelActions`).
@@ -491,14 +507,7 @@ impl Composer {
             return;
         }
         let text = self.textarea.read(cx).value().to_string();
-        let ready: Vec<ChatAttachment> = self
-            .attachments
-            .iter()
-            .filter_map(|a| match &a.status {
-                AttachmentUploadStatus::Ready(att) => Some(att.clone()),
-                _ => None,
-            })
-            .collect();
+        let ready = self.stashable_attachments();
         if text.trim().is_empty() && ready.is_empty() {
             self.toggle_stash_menu(cx);
             return;
@@ -546,7 +555,8 @@ impl Composer {
         }
     }
 
-    /// Restores a stashed draft; a non-empty current draft swaps into the stash.
+    /// Restores a stashed draft; a non-empty current draft swaps into the stash. Files of another
+    /// server come back marked: they hold the send until they are removed.
     pub(super) fn restore_stash_entry(
         &mut self,
         id: u64,
@@ -557,30 +567,23 @@ impl Composer {
             return;
         };
         let current = self.textarea.read(cx).value().to_string();
-        let current_ready: Vec<ChatAttachment> = self
-            .attachments
-            .iter()
-            .filter_map(|a| match &a.status {
-                AttachmentUploadStatus::Ready(att) => Some(att.clone()),
-                _ => None,
-            })
-            .collect();
+        let current_ready = self.stashable_attachments();
         if !current.trim().is_empty() || !current_ready.is_empty() {
             self.stash.push(current, current_ready, stash::now_ms());
         }
         self.attachments = entry
             .attachments
             .into_iter()
-            .map(|att| {
+            .map(|stash::StashedAttachment { attachment, server }| {
                 let local_id = self.next_attachment_id;
                 self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
                 PendingAttachment {
                     local_id,
-                    name: chat_attachment_name(&att).to_owned(),
-                    size_bytes: chat_attachment_size(&att),
-                    status: AttachmentUploadStatus::Ready(att),
+                    name: chat_attachment_name(&attachment).to_owned(),
+                    size_bytes: chat_attachment_size(&attachment),
+                    status: AttachmentUploadStatus::Ready(attachment),
                     source: None,
-                    server: self.server.clone(),
+                    server,
                 }
             })
             .collect();

@@ -1,0 +1,152 @@
+/* Mission Control's navigation. Values are measured on the running app; hover is the lab's. */
+.mc-nav,
+.mc-bar {
+  --mc-current: light-dark(rgb(0 0 0 / 0.04), rgb(255 255 255 / 0.06));
+  --mc-row-hover: light-dark(rgb(0 0 0 / 0.02), rgb(255 255 255 / 0.03));
+}
+.mc-nav {
+  display: none;
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+  width: 208px;
+  /* 8px from the card's edge, its border (`--shell-edge`) included: with the rows' 16px corner that
+     makes the first row concentric with the card's 24px corner. */
+  --mc-edge: 0.5px;
+  padding: calc(8px - var(--mc-edge)) 8px 8px calc(8px - var(--mc-edge));
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  scrollbar-width: none;
+}
+.mc-nav h3,
+.mc-bar-menu h3 {
+  flex: none;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 20px;
+}
+.mc-nav h3 {
+  padding: 8px 14px 0 calc(14px + var(--mc-edge));
+}
+.mc-nav-group {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+}
+.mc-nav-group button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 8px;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  white-space: nowrap;
+}
+.mc-nav-group button:hover {
+  background: var(--mc-row-hover);
+}
+.mc-nav-group button[aria-current] {
+  background: var(--mc-current);
+}
+.mc-nav-group button:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -1px;
+}
+/* A 1x screen draws the half pixel as a whole one. */
+@media (resolution < 2dppx) {
+  .mc-nav {
+    --mc-edge: 1px;
+  }
+}
+/* A row of the sidebar is a full pill. Its content starts where it did, 22px from the border. */
+.mc-nav .mc-nav-group button {
+  padding-inline-start: calc(14px + var(--mc-edge));
+  border-radius: 16px;
+}
+.mc-nav-group .icon {
+  width: 14px;
+  height: 14px;
+}
+.mc-nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mc-nav-count {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mc-nav-count i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--native-warning);
+}
+.mc-nav-count i[data-tone="error"] {
+  background: var(--native-error);
+}
+
+/* The bar on top of the content, below 720px. */
+.mc-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  height: 49px;
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.mc-bar-sections {
+  display: flex;
+  anchor-name: --mc-bar-sections;
+}
+.mc-bar-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-bar-menu:popover-open {
+  position-anchor: --mc-bar-sections;
+  inset: calc(anchor(bottom) + 4px) auto auto anchor(left);
+  width: 200px;
+  max-height: calc(100vh - 160px);
+}
+.mc-bar-menu h3 {
+  margin: 4px -4px 0;
+  padding: 4px 12px;
+  border-top: 1px solid var(--line);
+}
+.mc-bar-menu .mc-nav-group .mc-nav-count {
+  flex: none;
+}
+.mc-bar-menu .mc-nav-group button {
+  height: 28px;
+  padding: 0 8px;
+}
+
+@container mc (min-width: 720px) {
+  .mc-nav {
+    display: flex;
+  }
+  .mc-bar {
+    display: none;
+  }
+}

@@ -49,6 +49,9 @@ pub enum ResourceKind {
     RouteSend,
     /// A full VPN snapshot and its delivery to the hub.
     VpnSend,
+    /// A node's firewall snapshot, from its building until the order that carried it is settled
+    /// ([`crate::firewall::snapshot`]). A sender waits for it, never refused.
+    FirewallSend,
     /// Downloads and validates one agent release into the bootstrap cache.
     BootstrapAgent,
     /// A connection being attached to an Instance or destroyed (named by slug).

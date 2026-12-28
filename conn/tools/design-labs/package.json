@@ -8,6 +8,7 @@
     "lab:ios": "vite lab-ios",
     "build:gpui": "vite build lab-gpui",
     "build:ios": "vite build lab-ios",
+    "check:mission-control": "node lab-gpui/scripts/check-mission-control.mjs",
     "typecheck": "tsc -p lab-gpui && tsc -p lab-ios"
   },
   "dependencies": {

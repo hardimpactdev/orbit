@@ -428,6 +428,7 @@ mod tests {
         let policy = HostPolicy {
             mode: policy::PolicyMode::Enforce,
             confined_process_ports: true,
+            bus_port: None,
             ssh_ports: vec![22, 2222],
             wireguard_interface: Some("orbit".into()),
             wireguard_ports: vec![51820],

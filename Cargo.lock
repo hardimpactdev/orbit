@@ -3437,6 +3437,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "zeroize",
  "zip",
 ]
@@ -3964,13 +3965,11 @@ name = "orbit-firewall"
 version = "0.1.0"
 dependencies = [
  "libc",
- "orbit-atomic-file",
  "orbit-command",
  "orbit-proto",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "zeroize",
 ]
 
@@ -4175,6 +4174,7 @@ dependencies = [
  "orbit-atomic-file",
  "orbit-broker-inspect",
  "orbit-bulk",
+ "orbit-bus-proto",
  "orbit-command",
  "orbit-extension",
  "orbit-github-api",

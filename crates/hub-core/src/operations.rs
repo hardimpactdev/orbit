@@ -1225,7 +1225,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Hub restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Hub release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 13] = [
+pub const DURABLE: [&str; 16] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -1240,6 +1240,10 @@ pub const DURABLE: [&str; 13] = [
     kinds::MACOS_IOS_DELIVERY,
     // Only a task instance's freeze-only sleep resumes; every other sleep still ends `failed` at a restart.
     kinds::INSTANCE_SLEEP,
+    // Sends its change no second time: the node's report says how it ended.
+    kinds::firewall::ALLOW,
+    kinds::firewall::DENY,
+    kinds::firewall::REMOVE,
 ];
 
 /// After a Hub restart: every running durable Operation runs again and waits for the orders it already sent;
@@ -1513,7 +1517,12 @@ pub async fn send_order_receipt_outcome(
             format_args!("order id {id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    state.firewall_ports.configure_order(kind, &mut params.0)?;
+    // Held until the order ended: no other sender numbers a firewall snapshot while this one is under way.
+    let firewall = Box::pin(crate::firewall::snapshot::beside(state, node, kind)).await?;
+    let snapshot = firewall.as_ref().map(|(_, snapshot)| snapshot);
+    state
+        .firewall_ports
+        .configure_order(kind, &mut params.0, snapshot)?;
     crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.

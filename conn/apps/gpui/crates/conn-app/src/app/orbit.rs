@@ -498,7 +498,7 @@ impl ConnMacApp {
                     self.orbit.fleet_generation += 1;
                     self.orbit.fleet_client = None;
                     if result.fleet.is_none() {
-                        self.orbit.fleet = Default::default();
+                        self.orbit.forget_fleet();
                         self.refresh_orbit_fleet(cx);
                     }
                     self.refresh_project_sync(cx);
@@ -569,6 +569,10 @@ impl ConnMacApp {
                     self.withdraw_project_identity(cx);
                 }
                 self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Offline(err.to_string());
+                // No answer does not say that there is no agent. Only a Mac that never used Orbit
+                // has none to wait for.
+                self.orbit.fleet_pending &= self.orbit.is_used_here();
+                self.advance_draft_machine(cx);
             }
         }
         // Another profile, Hub or account hides the brief submissions made under the old one.
