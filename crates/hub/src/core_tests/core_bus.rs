@@ -343,11 +343,24 @@ async fn a_lost_holder_is_removed_and_replaced(app: Application) {
 
     lost.reachable(false);
     until(&s, false).await;
-    let removal = app
-        .delete("/api/v1/nodes/holder")
-        .with_ip(SERVING_IP)
-        .json(json!({"offline": true, "force": true}))
-        .await;
+    let retire = async || {
+        app.delete("/api/v1/nodes/holder")
+            .with_ip(SERVING_IP)
+            .json(json!({"offline": true, "force": true}))
+            .await
+    };
+    // The lost bus may still have the holder's own app, but not for longer than its ticket.
+    let waits = retire().await;
+    assert_eq!(waits.status(), StatusCode::BAD_GATEWAY);
+    let refused: Value = waits.json();
+    assert_eq!(refused["error"]["code"], "node_access.revoke_failed");
+    assert!(db::get_node("holder").await.unwrap().is_some());
+    db::sql("UPDATE bus_tickets SET until = 0 WHERE node = 'holder'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let removal = retire().await;
     assert_eq!(removal.status(), StatusCode::ACCEPTED, "{}", removal.text());
     let body: Value = removal.json();
     let operation = body["data"]["id"].as_str().unwrap();
@@ -381,4 +394,59 @@ async fn a_lost_holder_is_removed_and_replaced(app: Application) {
     let mut status = there.status();
     let cut = status.wait_for(|now| now.connected.is_none());
     tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
+}
+
+/// A device gets another name, and then another machine has its place. Whoever was on the bus as the former one is off once
+/// the request answers, also when the Hub loses the bus right then.
+#[laravel::test(app = with_bus_hook)]
+async fn a_changed_identity_leaves_nobody_on_the_bus(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::access::add_grant("laptop", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let mut bus = LiveBus::down(&s, BUS).await;
+    holder().await;
+    bus.start().await;
+    laravel::task::spawn(bus_link::follow(s.clone()));
+    until(&s, true).await;
+    let settings = async |node: &str, body: Value| {
+        let path = format!("/api/v1/nodes/{node}");
+        app.patch(&path).with_ip(SERVING_IP).json(body).await
+    };
+    let out = async |client: &orbit_bus_client::Client| {
+        let mut status = client.status();
+        let cut = status.wait_for(|now| now.connected.is_none());
+        tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
+        let back = tokio::time::timeout(Duration::from_millis(500), client.connected()).await;
+        assert!(back.is_err());
+    };
+    let on = async |node: &str| {
+        let ticket = grant(&app, &s, LAPTOP, node).await.unwrap();
+        let client = bus.dial(Credentials::Ticket(ticket));
+        tokio::time::timeout(LIMIT, client.connected())
+            .await
+            .unwrap();
+        client
+    };
+    let first = on("laptop").await;
+    let renamed = settings("laptop", json!({"name": "desk"})).await;
+    assert_eq!(renamed.status(), StatusCode::OK, "{}", renamed.text());
+    out(&first).await;
+
+    // The new one is let in at once, not only when the Hub looks again.
+    let second = on("desk").await;
+    bus.reachable(false);
+    let refused = settings("desk", json!({"name": "tower"})).await;
+    assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(refused.json()["error"]["code"], "node_access.revoke_failed");
+    assert!(second.status().borrow().connected.is_some());
+    assert!(db::get_node("desk").await.unwrap().is_some());
+    bus.reachable(true);
+    until(&s, true).await;
+    let renamed = settings("desk", json!({"name": "tower"})).await;
+    assert_eq!(renamed.status(), StatusCode::OK, "{}", renamed.text());
+    out(&second).await;
 }

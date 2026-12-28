@@ -25,6 +25,8 @@ pub struct Access {
     /// The connection over which the bus holds what the records say; none before it took them, and after it did not take a
     /// change. Read without waiting for a change that is on its way.
     serving_over: Lock<Option<Id>>,
+    /// Nodes that no bus lets in while their identity changes or they are removed, whatever the records still say.
+    barred: Lock<BTreeSet<String>>,
     /// The records changed, or the bus did not confirm it. [`Self::retry`] says when to give them to it again.
     unconfirmed: Notify,
 }
@@ -71,39 +73,6 @@ fn records(error: impl std::fmt::Display) -> SyncError {
     SyncError::Records(error.to_string())
 }
 
-/// Everybody who may use the bus `at` now: each node that holds a key, and each node whose person's app may read the Hub.
-async fn principals(
-    serving: Option<&str>,
-    at: &Endpoint,
-) -> Result<BTreeMap<Principal, Acl>, SyncError> {
-    let mut all = BTreeMap::new();
-    for (node, generation) in db::bus_access::nodes().await.map_err(records)? {
-        match fleet::node_acl(&node) {
-            Some(acl) => drop(all.insert(Principal::Node(node), Acl { generation, ..acl })),
-            None => tracing::error!(%node, "the node's name is no subject; it gets no bus access"),
-        }
-    }
-    for (name, user) in db::bus_access::users(serving).await.map_err(records)? {
-        let generation = user.tickets(at);
-        let acl = fleet::user_acl();
-        all.insert(Principal::ConnUser(name), Acl { generation, ..acl });
-    }
-    Ok(all)
-}
-
-async fn directory(
-    serving: Option<&str>,
-    at: &Endpoint,
-    version: u64,
-) -> Result<Directory, SyncError> {
-    let key = db::hub_key::signing_key().await.map_err(records)?;
-    Ok(Directory {
-        version,
-        principals: principals(serving, at).await?,
-        hub_keys: BTreeSet::from([key.verifying_key().to_bytes()]),
-    })
-}
-
 /// What leads from `held` to `wanted`; none when nothing does.
 fn changes(held: &Directory, wanted: &Directory) -> Option<Changes> {
     let changes = Changes {
@@ -131,10 +100,12 @@ fn tickets<'a>(directory: &'a Directory, user: &str) -> Option<&'a Generation> {
     directory.principals.get(&user).map(|acl| &acl.generation)
 }
 
-/// Forgets the tickets that ended with the `directory` which the bus `at` confirmed.
-async fn settle(at: &Endpoint, directory: &Directory) {
+/// Forgets the tickets that ended with the `directory` which the bus `at` confirmed. Those of a `barred` node may count again:
+/// what barred it can fail, and leave the node as it was.
+async fn settle(at: &Endpoint, directory: &Directory, barred: &BTreeSet<String>) {
     let settled = db::bus_access::confirmed(at, |node, generation| {
-        tickets(directory, node).is_some_and(|own| HEXLOWER.encode(own) == generation)
+        barred.contains(node)
+            || tickets(directory, node).is_some_and(|own| HEXLOWER.encode(own) == generation)
     });
     if let Err(error) = settled.await {
         // They end by themselves. A revocation may wait for that while the Hub is away from the bus.
@@ -150,6 +121,7 @@ impl Access {
             serving,
             held: Mutex::default(),
             serving_over: Lock::default(),
+            barred: Lock::default(),
             unconfirmed: Notify::new(),
         }
     }
@@ -171,6 +143,70 @@ impl Access {
         held.connection = Some(connection);
         self.serves_over(held.connection);
         Ok(())
+    }
+
+    /// Everybody who may use the bus `at` now: each node that holds a key, and each node whose person's app may read the Hub.
+    /// None of them is `barred`.
+    async fn principals(
+        &self,
+        at: &Endpoint,
+        barred: &BTreeSet<String>,
+    ) -> Result<BTreeMap<Principal, Acl>, SyncError> {
+        let mut all = BTreeMap::new();
+        let mut nodes = db::bus_access::nodes().await.map_err(records)?;
+        nodes.retain(|node, _| !barred.contains(node));
+        for (node, generation) in nodes {
+            match fleet::node_acl(&node) {
+                Some(acl) => drop(all.insert(Principal::Node(node), Acl { generation, ..acl })),
+                None => {
+                    tracing::error!(%node, "the node's name is no subject; it gets no bus access");
+                }
+            }
+        }
+        let users = db::bus_access::users(self.serving.as_deref());
+        let mut users = users.await.map_err(records)?;
+        users.retain(|node, _| !barred.contains(node));
+        for (node, user) in users {
+            let generation = user.tickets(at);
+            let acl = fleet::user_acl();
+            all.insert(Principal::ConnUser(node), Acl { generation, ..acl });
+        }
+        Ok(all)
+    }
+
+    async fn directory(
+        &self,
+        at: &Endpoint,
+        version: u64,
+        barred: &BTreeSet<String>,
+    ) -> Result<Directory, SyncError> {
+        let key = db::hub_key::signing_key().await.map_err(records)?;
+        Ok(Directory {
+            version,
+            principals: self.principals(at, barred).await?,
+            hub_keys: BTreeSet::from([key.verifying_key().to_bytes()]),
+        })
+    }
+
+    /// Keeps `node` off every bus from the next list on, so that a change of who it is finds nobody there.
+    pub fn bar(&self, node: &str) {
+        self.lock_barred().insert(node.to_owned());
+        // Whoever barred it may be gone before it ends that.
+        self.unconfirmed();
+    }
+
+    /// Lets `node` in again, as the records have it by now. Someone has to tell the bus.
+    pub fn unbar(&self, node: &str) {
+        self.lock_barred().remove(node);
+    }
+
+    /// The nodes that are kept off.
+    pub fn barred(&self) -> BTreeSet<String> {
+        self.lock_barred().clone()
+    }
+
+    fn lock_barred(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.barred.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn serves_over(&self, connection: Option<Id>) {
@@ -228,12 +264,13 @@ impl Access {
         held.directory = None;
         held.at = Some(at.clone());
         db::bus_access::listed(at).await.map_err(records)?;
-        let wanted = directory(self.serving.as_deref(), at, held.version + 1).await?;
+        let barred = self.barred();
+        let wanted = self.directory(at, held.version + 1, &barred).await?;
         held.version = wanted.version;
         let update = Update::Snapshot(wanted.clone());
         match bus.sync_directory(wanted.stamp(), &update).await? {
             Synced::Holds(_) => {
-                settle(at, &wanted).await;
+                settle(at, &wanted, &barred).await;
                 held.directory = Some(wanted);
                 Ok(())
             }
@@ -266,7 +303,8 @@ impl Access {
         let Some(current) = current.filter(|_| held.at.as_ref() == Some(at)) else {
             return self.whole(bus, at, held).await;
         };
-        let wanted = directory(self.serving.as_deref(), at, current.version).await?;
+        let barred = self.barred();
+        let wanted = self.directory(at, current.version, &barred).await?;
         let Some(changes) = changes(&current, &wanted) else {
             return Ok(());
         };
@@ -279,7 +317,7 @@ impl Access {
             .await?
         {
             Synced::Holds(_) => {
-                settle(at, &next).await;
+                settle(at, &next, &barred).await;
                 held.directory = Some(next);
                 Ok(())
             }

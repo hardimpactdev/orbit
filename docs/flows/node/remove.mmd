@@ -96,7 +96,7 @@ sequenceDiagram
       %%> - the database refuses to delete a node that still owns any record above, so no removal takes them along
       %%> - marks `node.remove` as `succeeded` with `contacted` (`true` or `false`), `roles_removed` (ordered list of roles removed on the node), and `agent` output (or `null`)
       %%> Message bus:
-      %%> - the node that holds the `bus` role can be removed offline when it is lost: nobody but its own bus could confirm the end of its access there, and that goes with it. Another node may then take the role, and the Hub gives its bus the whole list
+      %%> - the node that holds the `bus` role can be removed offline when it is lost: the certificate for its own bus does not count, as nobody but that bus could confirm its end. A ticket of its own person's app does until it ends (`node_access.revoke_failed`, at most 16 minutes). Another node may then take the role, and the Hub gives its bus the whole list
       %%> - tickets for the lost bus stay outstanding for `node:access:remove` until they end, at most 16 minutes
     else online agent fails or times out
       B--xGW: Receipt error or timeout

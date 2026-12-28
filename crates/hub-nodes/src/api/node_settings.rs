@@ -1035,8 +1035,7 @@ async fn update_node(
         );
     }
     if name.is_some() || address.is_some() || key.is_some() {
-        // Its former name, address and key end on the bus once the records hold the new ones.
-        crate::bus_link::changed(state, "a node's new identity").await;
+        crate::bus_link::reidentified(state, &current.name).await;
     }
     // The `dns` holder's `lan_ip` is a listen address of the private DNS: a change or a clear republishes it.
     let dns_lan_changed = lan_ip.is_some()
