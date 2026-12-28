@@ -6,7 +6,7 @@ use laravel::config::Env;
 use orbit_extension::{
     Host, HostResult,
     task_merge::{
-        ConflictCheck, FailedCheck, FeedbackAdmission, FeedbackSource, GitHubFeedback,
+        ConflictCheck, Eviction, FailedCheck, FeedbackAdmission, FeedbackSource, GitHubFeedback,
         TRUSTED_REVIEWERS_ENV, TaskPublicationMatch, TaskReviews,
     },
 };
@@ -205,8 +205,9 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         location: None,
         commit: Some(red.head.clone()),
         eviction: match red.checked {
-            Checked::Group(group) => red.ci.eviction(group),
-            Checked::Head | Checked::Evicted(_) => None,
+            Checked::Head => None,
+            Checked::Group(group) => Some(red.ci.eviction(group)),
+            Checked::Evicted(_) => Some(Eviction::default()),
         },
     };
     // Shared repairs and job logs cost GitHub reads: only red CI on the task's own publication that the task would act

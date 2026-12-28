@@ -64,11 +64,11 @@ pub(crate) async fn charge(task: i64, source: &str, charge: CiCharge) -> HostRes
 }
 
 /// Ends the count of the repairs that green checks GitHub reported on the published `head` prove done. A head without any
-/// check proves nothing. The rows stay, so no head gets a second repair and none counts twice.
+/// check proves nothing, and neither does the head itself about a merge queue eviction. The rows stay, so no head gets a second repair and none counts twice.
 pub(crate) async fn recovered(task: i64, head: &Commit) -> HostResult<()> {
     store::sql(
         "UPDATE task_feedback_fixups SET ci_charge = 'recovered'
-         WHERE task_id = ?1 AND (ci_charge = 'draft' OR (ci_charge = 'ready' AND source = ?2))",
+         WHERE task_id = ?1 AND (ci_charge = 'draft' OR (ci_charge = 'ready' AND source = ?2 AND ci_eviction IS NULL))",
     )?
     .bind(task)
     .bind(FeedbackSource::Checks(head.clone()).key())
@@ -78,7 +78,8 @@ pub(crate) async fn recovered(task: i64, head: &Commit) -> HostResult<()> {
     Ok(())
 }
 
-/// Keeps the red merge group checks the repair recorded as `source` is for.
+/// Marks the repair recorded as `source` as one of a merge queue eviction, with the red checks it is for. From then on only
+/// [`eviction_recovered`] ends its count.
 pub(crate) async fn record_eviction(
     task: i64,
     source: &str,

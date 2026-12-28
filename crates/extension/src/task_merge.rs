@@ -213,16 +213,18 @@ pub struct GitHubFeedback {
     pub location: Option<(String, Option<u64>)>,
     /// Commit the review or diff comment targets, when GitHub supplies one.
     pub commit: Option<Commit>,
-    /// The red checks of the merge group GitHub evicted a green head with.
+    /// Set when GitHub evicted the green head from its merge queue for red CI.
     pub eviction: Option<Eviction>,
 }
 
-/// The checks that were red on a merge group GitHub destroyed. Only a newer green attempt of each proves the failure over.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// GitHub's eviction of a green head for red CI. Only a newer green attempt of each red check on the merge group proves the
+/// failure over. The head was green all along, so its own checks prove nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Eviction {
-    /// The head of the merge group.
-    pub group: Commit,
-    /// At least one red check.
+    /// The head of the merge group that shows the red checks. `None` when none can be told apart from a newer attempt, so
+    /// nothing proves the failure over.
+    pub group: Option<Commit>,
+    /// The red checks. Empty without a `group`.
     pub checks: Vec<EvictedCheck>,
 }
 

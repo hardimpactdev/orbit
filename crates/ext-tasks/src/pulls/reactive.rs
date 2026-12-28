@@ -942,8 +942,12 @@ async fn carry_approval(
 /// counts on, and the next pass reads it again.
 async fn evictions_recovered(repository: &Repository, task: i64, base: &str) -> HostResult<()> {
     for (source, eviction) in crate::feedback::counted_evictions(task).await? {
-        match Ci::read(repository, base, eviction.group.clone()).await {
-            Ok(ci) if ci.repairs(&eviction) => {
+        // Without a red check to look for, the repair counts on.
+        let Some(group) = eviction.group else {
+            continue;
+        };
+        match Ci::read(repository, base, group).await {
+            Ok(ci) if ci.repairs(&eviction.checks) => {
                 crate::feedback::eviction_recovered(task, &source).await?;
             }
             Ok(_) => {}

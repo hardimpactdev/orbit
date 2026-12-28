@@ -6,8 +6,9 @@ use laravel::db::Transaction;
 /// - `ci_charge` is `none` until the repair's turn reached the implementer. `draft` counts until green CI on a published
 ///   head, and `ready` until a green rerun of what failed. `recovered` counts no more. Every row from before this column,
 ///   or from a Hub without it, counted for good, so `ready` is the default. Only `checks:` rows are counted.
-/// - `ci_eviction` keeps the red checks of the merge group the repair is for, so a newer attempt of them can be told from
-///   the one that failed.
+/// - `ci_eviction` marks the repair of a merge queue eviction, which no check of the head itself proves done. It keeps the
+///   merge group's red checks, so a newer attempt of them can be told from the one that failed, or none when GitHub named
+///   none.
 pub(crate) const STATEMENTS: [&str; 2] = [
     "ALTER TABLE task_feedback_fixups ADD COLUMN ci_charge TEXT NOT NULL DEFAULT 'ready' CHECK (ci_charge IN ('none', 'draft', 'ready', 'recovered'))",
     "ALTER TABLE task_feedback_fixups ADD COLUMN ci_eviction TEXT",

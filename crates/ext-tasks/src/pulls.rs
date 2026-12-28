@@ -724,6 +724,8 @@ struct Ci {
     statuses: Vec<CommitStatus>,
     /// Explain a failed required workflow without adding jobs to the gate or review evidence.
     failed_siblings: Vec<CheckRun>,
+    /// Every check run GitHub reported, also those the base branch does not require. Admission ignores this field.
+    reported: Vec<CheckRun>,
     /// Completed non-infrastructure failures across the head, preserved even while a required
     /// aggregate check is still pending. Admission ignores this field.
     early_failures: Vec<CheckRun>,
@@ -794,17 +796,21 @@ impl Ci {
         (!required || aggregate) && self.failure().is_some()
     }
 
-    /// The attempts that were red on this destroyed merge `group`. When none finished red, as in a timeout, those that
-    /// had not finished. `None` when nothing could later prove them repaired.
-    fn eviction(&self, group: &Commit) -> Option<Eviction> {
+    /// The attempts that were red on this destroyed merge `group`, as the repair's brief lists them. When none finished
+    /// red, as in a timeout, those that had not finished.
+    fn eviction(&self, group: &Commit) -> Eviction {
         let attempts = |red: fn(&CheckRun) -> bool| {
-            self.runs.iter().filter(move |run| red(run)).map(|run| {
-                Some(EvictedCheck {
-                    name: run.name.clone(),
-                    app: run.app.as_ref().map(|app| app.id),
-                    id: Some(run.id?),
+            self.runs
+                .iter()
+                .chain(&self.failed_siblings)
+                .filter(move |run| red(run))
+                .map(|run| {
+                    Some(EvictedCheck {
+                        name: run.name.clone(),
+                        app: run.app.as_ref().map(|app| app.id),
+                        id: Some(run.id?),
+                    })
                 })
-            })
         };
         let statuses = self
             .statuses
@@ -817,28 +823,41 @@ impl Ci {
                     id: None,
                 })
             });
-        let mut checks: Vec<_> = attempts(CheckRun::failed)
+        let red = attempts(CheckRun::failed)
             .chain(statuses)
-            .collect::<Option<_>>()?;
-        if checks.is_empty() {
-            checks = attempts(|run| run.status != "completed").collect::<Option<_>>()?;
+            .collect::<Option<Vec<_>>>()
+            .and_then(|red| {
+                if red.is_empty() {
+                    attempts(|run| run.status != "completed").collect()
+                } else {
+                    Some(red)
+                }
+            })
+            .filter(|red: &Vec<_>| !red.is_empty());
+        match red {
+            Some(checks) => Eviction {
+                group: Some(group.clone()),
+                checks,
+            },
+            None => Eviction::default(),
         }
-        (!checks.is_empty()).then(|| Eviction {
-            group: group.clone(),
-            checks,
-        })
     }
 
-    /// Whether this read of `eviction`'s merge group is green because a newer attempt of each red check succeeded.
-    fn repairs(&self, eviction: &Eviction) -> bool {
+    /// Whether this read of the merge group is green because a newer attempt of each of `checks` succeeded. Jobs the base
+    /// branch does not require are looked up among all the checks GitHub reported.
+    fn repairs(&self, checks: &[EvictedCheck]) -> bool {
+        let passed = |run: &CheckRun| run.conclusion.as_deref() == Some("success");
         self.green
-            && eviction.checks.iter().all(|red| match red.id {
-                Some(id) => self.runs.iter().any(|run| {
-                    run.name == red.name
-                        && run.app.as_ref().map(|app| app.id) == red.app
-                        && run.id.is_some_and(|newer| newer > id)
-                        && run.conclusion.as_deref() == Some("success")
-                }),
+            && !checks.is_empty()
+            && checks.iter().all(|red| match red.id {
+                Some(id) => {
+                    let mut attempts = self.reported.iter().filter(|run| {
+                        run.name == red.name && run.app.as_ref().map(|app| app.id) == red.app
+                    });
+                    // Another workflow can have a job of the same name, which must not stand in for this one.
+                    attempts.clone().all(passed)
+                        && attempts.any(|run| run.id.is_some_and(|newer| newer > id))
+                }
                 None => self
                     .statuses
                     .iter()
@@ -912,6 +931,7 @@ impl Ci {
             })
             .cloned()
             .collect();
+        let reported = runs.clone();
         let mut failed_siblings = Vec::<CheckRun>::new();
         let required_runs = runs
             .iter()
@@ -976,6 +996,7 @@ impl Ci {
             runs,
             statuses,
             failed_siblings,
+            reported,
             early_failures,
             required: required.to_vec(),
             required_runs,
