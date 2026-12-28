@@ -432,6 +432,12 @@ pub trait Resources: Send + Sync + 'static {
 
     fn export_task_branch(&self, id: i64, commit: Commit) -> BoxFuture<'_, HostResult<Vec<u8>>>;
 
+    fn preserve_task_branch(
+        &self,
+        id: i64,
+        commit: Commit,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskBranchBundle>>;
+
     fn push_task_branch(
         &self,
         id: i64,
@@ -1269,6 +1275,14 @@ impl<S: Resources> Host for HubHost<S> {
 
     fn export_task_branch(&self, id: i64, commit: Commit) -> BoxFuture<'_, HostResult<Vec<u8>>> {
         self.resources.export_task_branch(id, commit)
+    }
+
+    fn preserve_task_branch(
+        &self,
+        id: i64,
+        commit: Commit,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskBranchBundle>> {
+        self.resources.preserve_task_branch(id, commit)
     }
 
     fn push_task_branch(

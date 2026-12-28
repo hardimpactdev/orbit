@@ -1,0 +1,44 @@
+sequenceDiagram
+  %% command: task:recovery-bundle
+  %% scope: a passive read of the commits a cancelled task never published; how they are stored is in task/cancel
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Hub<br/>tasks extension
+  participant D as Database<br/>task records · recovery bundles
+  C->>G: task:recovery-bundle<br/>GET /api/v1/tasks/{task}/recovery-bundle
+  %%> Request:
+  %%> - `GET /api/v1/tasks/{task}/recovery-bundle` with an optional `commit`, the full ID of the stored branch head
+  %%> - with `Accept: application/json` the reply describes the bundles; otherwise it is the Git bundle itself
+  %%> - MCP: `tools/call` `task-recovery-bundle` with `{ "task": <id> }` and the same optional argument, always JSON
+  Note over G: Authenticate and check the arguments<br/>switch · task ID · commit · Hub access
+  %%> Checks:
+  %%> - WireGuard peer identity and Hub access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - a valid task ID and `commit`, and no other argument (`422 validation_failed`)
+  %%> - the caller's Hub access again inside the extension, because the answer holds source code (`403 node_access.required`)
+  alt refused
+    G--xC: Error reply<br/>403 · 409 · 422
+  else admitted
+    G->>D: Read the task's bundles<br/>newest first
+    %%> Not included:
+    %%> - no node contact, no GitHub request, no Operation and no event: the read changes nothing
+    alt the task does not exist, or the bytes of a bundle it does not have were asked for
+      D-->>G: No rows
+      G--xC: Error reply<br/>404 not_found
+    else the stored bytes are not the ones Orbit verified
+      D-->>G: Bundle with another SHA-256
+      G--xC: Error reply<br/>500 tasks.recovery_damaged
+    else JSON was asked for
+      D-->>G: Bundle records
+      G-->>C: 200 OK<br/>repository · branch · base and head commit · SHA-256 · restore commands
+      %%> Returns:
+      %%> - an empty list for a task whose cancellation stored nothing
+    else found
+      D-->>G: Bundle with its SHA-256
+      G-->>C: 200 OK<br/>application/octet-stream · task-{task}.bundle
+      %%> Returns:
+      %%> - the newest bundle, or the one at `commit`
+    end
+  end

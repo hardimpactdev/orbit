@@ -454,6 +454,15 @@ pub trait TaskMergeQueue: Send + Sync + 'static {
         })
     }
 
+    /// Reads a task pull request for `task:cancel` and changes nothing: open, merged, or closed. A pull request Orbit can
+    /// never close answers [`PullRequestState::ClosedUnmerged`], as [`Self::close_pull_request`] does. GitHub that cannot
+    /// be reached refuses with `503 github.unavailable`.
+    fn cancellable_pull_request(
+        &self,
+        project: i64,
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<PullRequestState>>;
+
     /// Closes a task pull request for `task:cancel`, after taking it out of GitHub's merge queue when it is queued. A
     /// merged pull request is never closed: the answer is its merge, which wins over the cancel. A pull request already
     /// closed, or one Orbit can never close (no GitHub connection, gone, outside the Project's repository or not opened by

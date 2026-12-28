@@ -120,8 +120,8 @@ pub use host::{
     InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OperationFacts, OperationOutput,
     OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, PublishedPullRequest,
     RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget,
-    Secret, StartProcess, TaskPageAsk, TaskPageFacts, TaskPullRequest, TaskTurnStatus,
-    Transactions,
+    Secret, StartProcess, TaskBranchBundle, TaskPageAsk, TaskPageFacts, TaskPullRequest,
+    TaskTurnStatus, Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]

@@ -275,6 +275,9 @@ pub(crate) struct Fake {
     pub(super) work_failure: Mutex<Option<Refusal>>,
     /// What Conn Server's unsaved-work read answers, while set; otherwise the task checkout is clean.
     pub(super) work_reply: Mutex<Option<HostResult<orbit_proto::conn::Work>>>,
+    /// How the Hub refuses to keep the task branch, while set, and what the checkout holds after each export, in order.
+    pub(super) preserve_refusal: Mutex<Option<Refusal>>,
+    pub(super) work_after_export: Mutex<std::collections::VecDeque<orbit_proto::conn::Work>>,
     /// How many unsaved-work reads were made, and the power of the task instance at each.
     pub(super) work_reads: Mutex<Vec<String>>,
     /// The result of each internal Operation whose job succeeded, by ID.
@@ -1134,6 +1137,30 @@ impl Host for Fake {
         })
     }
 
+    fn preserve_task_branch(
+        &self,
+        _instance: i64,
+        commit: Commit,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskBranchBundle>> {
+        Box::pin(async move {
+            self.awake("tasks.instance_unavailable")?;
+            self.called("preserve_task_branch");
+            if let Some(work) = self.work_after_export.lock().unwrap().pop_front() {
+                *self.work_reply.lock().unwrap() = Some(Ok(work));
+            }
+            if let Some(refusal) = self.preserve_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            Ok(orbit_extension::TaskBranchBundle {
+                repository: "https://github.com/acme/shop.git".into(),
+                branch: NAME.into(),
+                base_branch: "main".into(),
+                base: Commit::parse(BASE).unwrap(),
+                bundle: format!("bundle of {}", commit.as_str()).into_bytes(),
+            })
+        })
+    }
+
     fn push_task_branch(
         &self,
         _instance: i64,
@@ -1745,8 +1772,12 @@ struct MergeQueue {
     state: Mutex<Option<HostResult<orbit_extension::task_merge::PullRequestState>>>,
     /// How many times `pull_state` read the pull request.
     state_reads: Mutex<usize>,
+    /// GitHub's answer to `cancellable_pull_request`; unset, the pull request is open.
+    cancellable: Mutex<Option<HostResult<orbit_extension::task_merge::PullRequestState>>>,
     /// GitHub's answer to `close_pull_request`; unset, the pull request closes.
     close: Mutex<Option<HostResult<orbit_extension::task_merge::PullRequestState>>>,
+    /// Runs once while the next pull request closes, as an agent that is still at work does.
+    during_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Each pull request `close_pull_request` closed, in order, with the Host steps called before it.
     closed: Mutex<Vec<(u64, Vec<&'static str>)>>,
 }
@@ -1832,6 +1863,20 @@ impl TaskMergeQueue for MergeQueue {
         })
     }
 
+    fn cancellable_pull_request(
+        &self,
+        _project: i64,
+        _number: u64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::PullRequestState>> {
+        Box::pin(async move {
+            self.cancellable
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(Ok(orbit_extension::task_merge::PullRequestState::Open))
+        })
+    }
+
     fn close_pull_request(
         &self,
         _project: i64,
@@ -1840,6 +1885,9 @@ impl TaskMergeQueue for MergeQueue {
         Box::pin(async move {
             let before = laravel::container::resolve::<Fake>().await.unwrap().calls();
             self.closed.lock().unwrap().push((number, before));
+            if let Some(meanwhile) = self.during_close.lock().unwrap().take() {
+                meanwhile();
+            }
             self.close.lock().unwrap().clone().unwrap_or(Ok(
                 orbit_extension::task_merge::PullRequestState::ClosedUnmerged,
             ))

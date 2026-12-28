@@ -1,7 +1,7 @@
 //! Task publication services exposed only through the typed extension Host.
 
 use orbit_extension::{
-    HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest,
+    HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest, TaskBranchBundle,
     task_merge::{BaseUpdate, BaseUpdateVerdict},
 };
 use orbit_proto::{
@@ -257,6 +257,55 @@ async fn verify(state: &AppState, target: &Target) -> HostResult<()> {
     .await
     .map_err(node_failure)?;
     Ok(())
+}
+
+/// Exports the task branch at `commit` and proves that the bundle restores it onto the repository's default branch. The
+/// token is read-only and nothing is pushed: work nobody reviewed never reaches a branch that CI or a merge looks at.
+pub(crate) async fn preserve(
+    state: &AppState,
+    id: i64,
+    commit: Commit,
+) -> HostResult<TaskBranchBundle> {
+    let bundle = export(state, id, commit.clone()).await?;
+    let target = target(id, commit).await?;
+    let token = crate::github::token::repository_token(
+        &state.github_api,
+        &target.repository,
+        crate::github::Access::Read,
+    )
+    .await
+    .map_err(|_| {
+        Refusal::conflict(
+            "tasks.github_token_unavailable",
+            "Could not read the Project's default branch.",
+        )
+    })?;
+    let token = zeroize::Zeroizing::new(token.token);
+    let url = target.repository.https_url();
+    let remote = git_push::Remote::GitHub {
+        url: &url,
+        token: &token,
+    };
+    #[cfg(test)]
+    let remote = state
+        .task_git_remote
+        .as_deref()
+        .map_or(remote, git_push::Remote::Local);
+    git_push::recovery::prove(
+        &bundle,
+        &target.base_commit,
+        &target.base_branch,
+        &target.checkout,
+        remote,
+    )
+    .await?;
+    Ok(TaskBranchBundle {
+        repository: url,
+        branch: target.checkout.branch,
+        base_branch: target.base_branch,
+        base: target.base_commit,
+        bundle,
+    })
 }
 
 pub(crate) async fn push(

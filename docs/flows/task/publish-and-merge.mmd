@@ -355,7 +355,7 @@ sequenceDiagram
     GH-)G: pull_request closed · not merged<br/>or the reconciliation tick reads it closed
     %%> Checks:
     %%> - with or without `auto_merge`; a pull request no open task published, or one whose task recorded a merge, matches nothing
-    %%> - in the background, under the task lock once it is free: a task that ended or merged meanwhile, or whose end already waits for its safety wake, is left alone, so it ends once
+    %%> - in the background, under the task lock once it is free: a task that ended or merged meanwhile, whose end already waits for its safety wake, or whose cancel is held for unsaved work, is left alone, so it ends once and nothing repeats a held cancel
     %%> - GitHub is read live again: a pull request reopened by then changes nothing, and one that merged into the default branch records the merge and ends the task as merged instead; a read that fails changes nothing until the next delivery or tick
     G->>GH: Confirm the close under the task lock
     G->>I: If still closed unmerged, guard removal and destroy<br/>tasks.cancel · see task/cancel
