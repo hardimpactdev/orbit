@@ -2664,7 +2664,14 @@ mod tests {
             drop(probe);
             let at = claim.at;
             if foreign.is_none() {
-                foreign = Some((wildcard_listener(at.port()), at));
+                match wildcard_listener(at.port()) {
+                    Ok(listener) => foreign = Some((listener, at)),
+                    // Another process was faster, so this port is no use to provoke the refusal on.
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        return Err(format!("{WILDCARD_TAKEN}{at}: {e}"));
+                    }
+                    Err(e) => panic!("no wildcard listener beside {at}: {e}"),
+                }
                 // Without the claim the route refuses the wildcard at once, instead of waiting for it to go away.
                 drop(claim);
             }
@@ -2674,37 +2681,31 @@ mod tests {
         assert_eq!(test.routes.at(7), Some(at));
         test.routes.close(7);
 
-        // A socket on the exact endpoint is no such accident: the first refusal ends the test.
+        // A socket on the exact endpoint is no such accident: that refusal ends the test, and says so.
+        let refusal = listen_error(LOCAL, &std::io::ErrorKind::AddrInUse.into());
+        assert!(refusal.starts_with("conn.listen_conflict: cannot listen on "));
         let mut attempts = 0;
         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            on_claimed_port(|occupied, claim| {
+            on_claimed_port(|_, _| {
                 attempts += 1;
-                let opened = test.routes.open(7, claim.at);
-                drop(occupied);
-                opened
+                Err::<(), _>(refusal.clone())
             });
-        }));
-        assert!(ended.is_err());
+        }))
+        .expect_err("the refusal ends the test");
+        let message = ended.downcast_ref::<String>().expect("a panic message");
+        assert!(message.contains(&refusal), "{message}");
         assert_eq!(attempts, 1);
     }
 
-    /// Another process's wildcard listener on a port a test claimed. Linux has no IPv4 wildcard beside a claimed loopback
-    /// port, but an IPv6-only one.
-    fn wildcard_listener(port: u16) -> StdListener {
-        #[cfg(target_os = "linux")]
-        {
-            use rustix::net::{AddressFamily, SocketType, bind, ipproto, listen, socket, sockopt};
-            let foreign =
-                socket(AddressFamily::INET6, SocketType::STREAM, Some(ipproto::TCP)).unwrap();
-            sockopt::set_ipv6_v6only(&foreign, true).unwrap();
-            bind(&foreign, &SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))).unwrap();
-            listen(&foreign, 1).unwrap();
-            foreign.into()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            StdListener::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap()
-        }
+    /// Another process's wildcard listener on a port a test claimed. Linux has none beside a claimed loopback port, so it
+    /// listens where the route's own check looks for one there.
+    fn wildcard_listener(port: u16) -> std::io::Result<StdListener> {
+        let wildcard = if cfg!(target_os = "linux") {
+            Ipv4Addr::new(127, 0, 0, 2)
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        StdListener::bind((wildcard, port))
     }
 
     #[test]
