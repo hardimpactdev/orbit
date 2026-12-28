@@ -64,7 +64,7 @@ fi
 
 /// Marker prefix written by [`LAUNCH`] on stderr when invoked in `status` mode.
 const STATUS_MARKER: &str = "orbit-check-status:";
-/// Maximum byte length of a sanitized Incus failure detail surfaced in an [`ActionError`].
+/// Maximum byte length of a sanitized Incus failure detail in the agent's log.
 const INCUS_DETAIL_BYTES: usize = 256;
 
 /// Open without following links or blocking on a FIFO. Check the opened descriptor before reading.
@@ -376,26 +376,19 @@ fn parse_launched_status(ran: ExecOutput) -> Result<(i64, Vec<u8>), ActionError>
     }
 }
 
-/// Maps a genuine Incus exec failure to an [`ActionError`], logging and surfacing a bounded,
-/// secret-redacted diagnostic without leaking credentials or raw multiline output.
+/// Maps a genuine Incus exec failure to an [`ActionError`] with its code. Its detail is for the executor's log only
+/// ([`orbit_incus::Failure::detail`]), where it goes bounded and redacted.
 fn incus_exec_error(instance_id: u64, error: &orbit_incus::Failure) -> ActionError {
-    let detail = sanitize_incus_detail(&error.detail);
     tracing::warn!(
         instance_id,
         code = error.code,
-        detail = %detail,
+        detail = %sanitize_incus_detail(&error.detail),
         "Incus exec failed during task check"
     );
-    if detail.is_empty() {
-        ActionError::coded(error.code, "Could not run the task check in the Instance.")
-    } else {
-        ActionError::coded(
-            error.code,
-            format!("Could not run the task check in the Instance ({detail})."),
-        )
-    }
+    ActionError::coded(error.code, "Could not run the task check in the Instance.")
 }
 
+/// An Incus failure's detail as one redacted line of at most [`INCUS_DETAIL_BYTES`], plus a mark when cut.
 fn sanitize_incus_detail(detail: &str) -> String {
     let redacted = orbit_redact::redact_credentials(detail);
     let single_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -443,7 +436,7 @@ mod tests {
 
     use super::{
         ExecOutput, Instance, LAUNCH, agent_argv, incus_exec_error, output_tail,
-        parse_launched_status, runtime_profile,
+        parse_launched_status, runtime_profile, sanitize_incus_detail,
     };
 
     fn git(folder: &Path, args: &[&str]) -> String {
@@ -1159,7 +1152,7 @@ ln -sf "$PWD/report.json" "$ORBIT_CHECK_REPORT_PATH""#,
     }
 
     #[test]
-    fn genuine_incus_api_errors_preserve_code_and_sanitized_diagnostic_without_secrets() {
+    fn genuine_incus_api_errors_keep_their_code_and_leave_the_detail_to_the_log() {
         let secret_detail = "POST /1.0/instances/instance-7/exec: HTTP 500\nAuthorization: Bearer sk-ant-secret1234567890abcdef";
         let failure = orbit_incus::Failure {
             code: "incus.api_failed",
@@ -1167,28 +1160,21 @@ ln -sf "$PWD/report.json" "$ORBIT_CHECK_REPORT_PATH""#,
         };
         let err = incus_exec_error(7, &failure);
         assert_eq!(err.code(), "incus.api_failed");
-        assert!(
-            err.message()
-                .contains("POST /1.0/instances/instance-7/exec: HTTP 500"),
-            "{}",
-            err.message()
-        );
-        assert!(
-            !err.message().contains("sk-ant-secret1234567890abcdef"),
-            "{}",
-            err.message()
-        );
-        assert!(!err.message().contains('\n'), "{}", err.message());
-
-        let empty = orbit_incus::Failure {
-            code: "incus.operation_timeout",
-            detail: "   ".to_owned(),
-        };
-        let timeout_err = incus_exec_error(7, &empty);
-        assert_eq!(timeout_err.code(), "incus.operation_timeout");
         assert_eq!(
-            timeout_err.message(),
-            "incus.operation_timeout: Could not run the task check in the Instance."
+            err.message(),
+            "incus.api_failed: Could not run the task check in the Instance."
         );
+
+        let logged = sanitize_incus_detail(secret_detail);
+        assert!(
+            logged.contains("POST /1.0/instances/instance-7/exec: HTTP 500"),
+            "{logged}"
+        );
+        assert!(
+            !logged.contains("sk-ant-secret1234567890abcdef"),
+            "{logged}"
+        );
+        assert!(!logged.contains('\n'), "{logged}");
+        assert!(sanitize_incus_detail(&"é ".repeat(500)).len() <= super::INCUS_DETAIL_BYTES + 3);
     }
 }
