@@ -23,7 +23,7 @@ The thread list, the thread and the right panel are separate cards on the outer 
 ## Panel references
 
 - [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). Command-click a PHP symbol or Laravel view, or focus it and press Enter. Select text in the editor, then choose Add selection. Right-click a tree row for its menu. The source link in chat reveals the Blade template.
-- [Mission Control](http://127.0.0.1:5800/?panel=mission-control). The shipped panel as a baseline: Tasks and Pull requests work, the other sections are only listed. `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab, `file` the file of the Code tab. The State inspector's Mission Control section opens each state: a task that [contradicts itself](http://127.0.0.1:5800/?panel=mission-control&view=tasks&item=503), waits for checks (`476`), asks a question (`459`), is deployed (`465`) or failed (`468`), and pull requests with checks running, ready, failing, with conflicts, draft, merged and with a very long title. `missionControlTasks.ts` and `pullRequestFixture.ts` hold them. The pull request page is a port of `apps/gpui/panels/pull-request`; it lays out for a phone up to 640px of page width, as that panel does, so maximize the right panel for its wide layout.
+- [Mission Control](http://127.0.0.1:5800/?panel=mission-control). The shipped panel as a baseline: Tasks and Pull requests work, the other sections are only listed. `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab, `file` the file of the Code tab. The State inspector's Mission Control section opens each state: a task that [contradicts itself](http://127.0.0.1:5800/?panel=mission-control&view=tasks&item=503), waits for checks (`476`), asks a question (`459`), is deployed (`465`) or failed (`468`), and pull requests with checks running, ready, failing, with conflicts, draft, merged and with a very long title. `missionControlTasks.ts` and `pullRequestFixture.ts` hold them. The pull request page is a port of `apps/gpui/panels/pull-request`; it lays out for a phone up to 640px of page width, as that panel does, so maximize the right panel for its wide layout. The task page's values and what is still a guess are in [Mission Control task page](#mission-control-task-page).
 - [Pull requests](http://127.0.0.1:5800/?panel=pull-requests), its [Closed view](http://127.0.0.1:5800/?panel=pull-requests&section=closed) ([design](#pull-request-overview-design)) and [PR #1931 changed files](http://127.0.0.1:5800/?panel=pull-requests&item=hardimpactdev%2Forbit%231931&section=code).
 - [Thread details](http://127.0.0.1:5800/?thread=stalled-threads&details=1) and [task ORB-287 objectives](http://127.0.0.1:5800/?thread=stalled-threads&panel=tasks&item=476&section=objectives).
 
@@ -55,6 +55,25 @@ The reference for the shipped overview, in `?panel=pull-requests` and in Mission
 - **Row from 600px:** `16px | 1fr | auto`, gaps 12px and 2px, padding 10px 8px. The project's letter with its state badge; title (14px/20px) and age; then `owner/repo · #number · author · checks · Conflicts · review` (12px/20px) and the line diff. When that line does not fit, the owner shortens first, then the author, which then goes.
 - **Row below 600px:** a title of up to two lines beside the age; repository, number and author with the diff; checks, Conflicts and review on a line of their own when there are any. Column gap 10px.
 - **Values:** checks read `4/12`, or `Failures` once one fails, always muted. Conflicts and Changes requested are amber, Approved is green, Review required is muted. A missing value leaves no gap.
+
+## Mission Control task page
+
+A baseline of the shipped page, not a redesign. Mission Control's code is not in this repository. Values are CSS pixels.
+
+- **Delivery heading:** 13px medium, muted, 14px above and 8px below.
+- **Revision card:** 1px hairline, 8px radius, padding 8px 10px, 6px gap, 13px/18px text. Its header holds "Revision 1" (regular, foreground), the muted mono SHA, a pill (11px, padding 0 6px) and the muted age at the right. The pill is "Current" in info on 14% info, or a neutral "Superseded".
+- **Order:** the newest revision comes first and is open. Older ones are collapsed at 80% opacity with their header and a short summary; a click shows their stages (ATL-14, `?item=465`).
+- **Stages:** one-line chips in `repeat(auto-fill, minmax(132px, 1fr))` with a 4px gap: a 12px icon, the label (foreground, never shortened) and the state (in the tone's colour, ends in an ellipsis). 5px gap, padding 2px 6px, 6px radius, no border.
+- **Tones:** 12% of the success, info, warning or danger colour behind the chip, and that colour for icon and state. Pending is muted on the control background. Not applicable and Superseded are transparent with a 1px dashed hairline.
+- **Icons:** passed tick, active dashed circle with a dot, warning question mark, failed error circle, pending and not applicable dashed circle. PR draws its pull request in its state's colour, green while open.
+- **Instance row:** name, machine and state in the foreground colour; an alarming state is red (ORB-295, `?item=489`).
+
+Still a guess:
+
+- **Delivery:** the summary's words ("Review failed · Checks passed") and that it hides once the stages show, 80% opacity also while an older card is open, 8px between cards, the merge icon for a merged pull request, and the dashed circle for Superseded.
+- **Navigation:** the sidebar from 800px of panel width, its 176px, its icons, and the scrolling bar below that.
+- **Agents, Evidence and the prompts under the actions** follow the Tasks panel this repository held until 20 December 2026 (`c1e5b5f82^:conn/apps/gpui/panels/tasks`).
+- **Words of the task that waits for checks:** "Waiting for checks" and "Checks have not passed".
 
 ## Live GPUI states
 

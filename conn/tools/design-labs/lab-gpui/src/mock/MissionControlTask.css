@@ -86,11 +86,15 @@
 }
 
 /* Key-value rows. Values are in the foreground colour unless they are marked quiet. */
-.panel .mc-task .td-meta dd span:not(.td-quiet, .mc-tone, .td-glyph, [data-kind]) {
+.panel .mc-task .td-meta dd span:not(.td-quiet, .mc-tone, .mc-alarm, .td-glyph, [data-kind]) {
   color: inherit;
 }
 .mc-fixed {
   flex: none;
+  white-space: nowrap;
+}
+.panel .mc-task dd .mc-alarm {
+  color: var(--native-errorForeground);
 }
 .mc-wrap {
   overflow-wrap: anywhere;
@@ -100,63 +104,100 @@
   font-size: 13px;
 }
 
-/* Delivery: a card per revision, eight equal stages in one row at every width. */
+/* Delivery, in the shipped values: a card per revision, its stages as one-line chips that wrap. */
+.panel .mc-task .td-meta:has(+ .mc-delivery) {
+  padding-bottom: 0;
+}
 .mc-delivery {
   display: grid;
   gap: 8px;
-  padding: 0 var(--td-pad) 16px;
+  padding: 14px var(--td-pad) 16px;
 }
 .mc-delivery h3 {
   margin: 0;
-  font-size: 14px;
+  color: var(--muted);
+  font-size: 13px;
   font-weight: 500;
-  line-height: 20px;
 }
 .mc-revision {
-  padding: 10px 12px 12px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
+  font-size: 13px;
+  line-height: 18px;
+}
+article.mc-revision {
+  display: grid;
+  gap: 6px;
+}
+details.mc-revision {
+  opacity: 0.8;
+}
+.mc-revision > summary {
+  display: grid;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+}
+.mc-revision > summary::-webkit-details-marker {
+  display: none;
+}
+.mc-revision > summary:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+.panel .mc-revision > summary p {
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+}
+.mc-revision[open] > summary p {
+  display: none;
+}
+.mc-revision[open] > ol {
+  margin-top: 6px;
 }
 .mc-revision header {
   display: flex;
   align-items: center;
   gap: 8px;
   height: auto;
-  min-height: 20px;
-  margin-bottom: 10px;
+  min-height: 0;
   padding: 0;
   border: 0;
 }
-.mc-revision header strong {
-  font-weight: 500;
+.mc-revision header > span {
+  flex: none;
 }
 .mc-revision header code {
   min-width: 0;
   overflow: hidden;
   color: var(--muted);
   font-family: "JetBrains Mono", ui-monospace, monospace;
-  font-size: 12px;
+  font-size: inherit;
   text-overflow: ellipsis;
 }
 .mc-revision header time {
   margin-inline-start: auto;
   color: var(--muted);
-  font-size: 12px;
   white-space: nowrap;
 }
-.mc-current {
-  flex: none;
-  padding-inline: 7px;
+.mc-revision-pill {
+  padding: 0 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--mc-info) 16%, transparent);
-  color: var(--td-info);
-  font-size: 12px;
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 11px;
   font-weight: 500;
-  line-height: 18px;
+}
+.mc-revision-pill[data-current] {
+  background: color-mix(in srgb, var(--mc-info) 14%, transparent);
+  color: var(--mc-info);
 }
 .mc-revision ol {
   display: grid;
-  grid-template-columns: repeat(8, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
   gap: 4px;
   margin: 0;
   padding: 0;
@@ -164,56 +205,47 @@
 }
 .mc-revision li {
   --stage: var(--muted);
-  display: grid;
-  justify-items: start;
-  padding: 6px 5px 5px;
-  border: 1px solid color-mix(in srgb, var(--stage) 22%, transparent);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 6px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--stage) 11%, transparent);
-  font-size: 12px;
-  line-height: 16px;
-}
-.mc-revision li .icon {
-  width: 14px;
-  height: 14px;
-  margin-bottom: 3px;
-  color: var(--stage);
-}
-.mc-revision li > :is(strong, span:not(.icon)) {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  background: var(--raised);
   white-space: nowrap;
 }
-.mc-revision li strong {
-  font-weight: 500;
-}
-.mc-revision li span:not(.icon) {
+.mc-revision li > .icon {
+  width: 12px;
+  height: 12px;
   color: var(--stage);
-  font-size: 11px;
+}
+.mc-stage-name {
+  flex: none;
+}
+.mc-stage-state {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--stage);
+  text-overflow: ellipsis;
+}
+.mc-revision li:is([data-state="passed"], [data-state="failed"], [data-state="active"], [data-state="blocked"]) {
+  background: color-mix(in srgb, var(--stage) 12%, transparent);
 }
 .mc-revision li[data-state="passed"] {
-  --stage: var(--td-added);
+  --stage: var(--mc-success);
 }
 .mc-revision li[data-state="failed"] {
-  --stage: var(--td-removed);
+  --stage: var(--native-error);
 }
 .mc-revision li[data-state="active"] {
-  --stage: var(--td-info);
+  --stage: var(--mc-info);
 }
 .mc-revision li[data-state="blocked"] {
-  --stage: var(--td-warning);
+  --stage: var(--native-warning);
 }
-.mc-revision li:is([data-state="pending"], [data-state="superseded"]) {
-  border-color: var(--line);
-  background: var(--raised);
-}
-.mc-revision li[data-state="not-applicable"] {
-  border: 1px dashed color-mix(in srgb, var(--muted) 45%, transparent);
+.mc-revision li:is([data-state="not-applicable"], [data-state="superseded"]) {
+  border: 1px dashed var(--line);
   background: none;
-}
-.mc-revision li[data-state="not-applicable"] strong {
-  color: var(--muted);
 }
 
 /* What a person must answer, above the brief. */

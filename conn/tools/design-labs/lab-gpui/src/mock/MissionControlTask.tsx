@@ -47,14 +47,22 @@ const Tone = ({ tone }: { tone: TaskTone }) => (
 );
 
 const stageStates: Record<StageState, { label: string; icon: string }> = {
-  passed: { label: "Passed", icon: "check-circle" },
+  passed: { label: "Passed", icon: "check" },
   failed: { label: "Failed", icon: "error-circle" },
   active: { label: "Active", icon: "circle-dashed-dot" },
-  pending: { label: "Pending", icon: "clock" },
-  blocked: { label: "Blocked", icon: "lock" },
-  superseded: { label: "Superseded", icon: "clear-circle" },
+  pending: { label: "Pending", icon: "circle-dashed" },
+  blocked: { label: "Blocked", icon: "help" },
+  superseded: { label: "Superseded", icon: "circle-dashed" },
   "not-applicable": { label: "Not applicable", icon: "circle-dashed" },
 };
+/** The PR stage draws its pull request instead, as the Pull request row does. */
+const stagePullRequests: Partial<Record<StageState, keyof typeof prIcons>> = {
+  active: "open",
+  passed: "merged",
+  failed: "closed",
+};
+const stageLabel = (stage: string, state: StageState) =>
+  stage === "PR" && state === "active" ? "Open" : stageStates[state].label;
 
 const short = (commit: string) => commit.slice(0, 12);
 
@@ -128,6 +136,8 @@ function KeyValues({
   const pr = taskPullRequest(task);
   const changes = taskChanges(task);
   const running = task.lane === "In progress" && task.workspace;
+  const instance =
+    record.instance ?? (running ? { label: instanceStateText[taskInstance(task, switched)], alarming: false } : undefined);
   return (
     <dl className="td-meta">
       <MetaRow icon="circle" label="Status">
@@ -147,9 +157,10 @@ function KeyValues({
         {task.workspace ? (
           <>
             <span className="td-truncate">{task.workspace}</span>
-            <span className="td-quiet">
+            <span className="mc-fixed">
               {task.node && `on ${task.node}`}
-              {running && ` · ${instanceStateText[taskInstance(task, switched)]}`}
+              {instance && " · "}
+              {instance && <span className={instance.alarming ? "mc-alarm" : undefined}>{instance.label}</span>}
             </span>
           </>
         ) : (
@@ -214,29 +225,64 @@ function KeyValues({
   );
 }
 
-function RevisionCard({ revision }: { revision: Revision }) {
+function StageIcon({ stage, state }: { stage: string; state: StageState }) {
+  if (stage !== "PR") return <Icon name={stageStates[state].icon} />;
+  const pr = stagePullRequests[state];
+  if (!pr) return <Glyph name="pull-request" size={12} tone="muted" />;
+  return <Glyph name={prIcons[pr].name} size={12} tone={pr === "open" ? "success" : pr} />;
+}
+
+function Stages({ revision }: { revision: Revision }) {
   return (
-    <article className="mc-revision" aria-label={`Revision ${revision.number}`}>
-      <header>
-        <strong>Revision {revision.number}</strong>
-        <code data-tip={revision.commit}>{short(revision.commit)}</code>
-        {revision.current && <span className="mc-current">Current</span>}
-        <time>{formatAge(revision.minutesAgo)}</time>
-      </header>
-      <ol>
-        {STAGES.map((stage, index) => {
-          const state = revision.stages[index]!;
-          const label = stage === "PR" && state === "active" ? "Open" : stageStates[state].label;
-          return (
-            <li key={stage} data-state={state} aria-label={`${stage}: ${label}`}>
-              <Icon name={stageStates[state].icon} />
-              <strong>{stage}</strong>
-              <span>{label}</span>
-            </li>
-          );
-        })}
-      </ol>
-    </article>
+    <ol>
+      {STAGES.map((stage, index) => {
+        const state = revision.stages[index]!;
+        const label = stageLabel(stage, state);
+        return (
+          <li key={stage} data-state={state} aria-label={`${stage}: ${label}`} data-tip={`${stage}: ${label}`}>
+            <StageIcon stage={stage} state={state} />
+            <span className="mc-stage-name">{stage}</span>
+            <span className="mc-stage-state">{label}</span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** The current revision is open. An older one shows its results in words until it is opened. */
+function RevisionCard({ revision }: { revision: Revision }) {
+  const header = (
+    <header>
+      <span>Revision {revision.number}</span>
+      <code data-tip={revision.commit}>{short(revision.commit)}</code>
+      <span className="mc-revision-pill" data-current={revision.current || undefined}>
+        {revision.current ? "Current" : "Superseded"}
+      </span>
+      <time>{formatAge(revision.minutesAgo)}</time>
+    </header>
+  );
+  if (revision.current)
+    return (
+      <article className="mc-revision" aria-label={`Revision ${revision.number}`}>
+        {header}
+        <Stages revision={revision} />
+      </article>
+    );
+  const results = STAGES.flatMap((stage, index) => {
+    const state = revision.stages[index]!;
+    return state === "passed" || state === "failed" || state === "blocked"
+      ? [`${stage} ${stageLabel(stage, state).toLowerCase()}`]
+      : [];
+  });
+  return (
+    <details className="mc-revision" aria-label={`Revision ${revision.number}`}>
+      <summary>
+        {header}
+        <p>{results.join(" · ")}</p>
+      </summary>
+      <Stages revision={revision} />
+    </details>
   );
 }
 
@@ -465,7 +511,7 @@ export function MissionControlTask({
         {record.revisions.length > 0 && (
           <section className="mc-delivery" aria-labelledby="mc-delivery">
             <h3 id="mc-delivery">Delivery</h3>
-            {record.revisions.map((revision) => (
+            {[...record.revisions].reverse().map((revision) => (
               <RevisionCard key={revision.number} revision={revision} />
             ))}
           </section>

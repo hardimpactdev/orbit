@@ -84,8 +84,11 @@ export interface TaskRecord {
   readonly problem?: { readonly cause: string; readonly detail?: string };
   readonly actions: readonly string[];
   readonly blockedBy?: string;
+  /** The instance's situation when it is not the board's awake, asleep or waking. */
+  readonly instance?: { readonly label: string; readonly alarming: boolean };
   readonly usage?: RecordedUsage;
   readonly reviewed?: string;
+  /** Oldest first, as the Hub sends them; the page shows the newest first. */
   readonly revisions: readonly Revision[];
   readonly agents: readonly AgentRecord[];
   readonly checks: readonly EvidenceCheck[];
@@ -326,6 +329,8 @@ const explicit: Record<number, (task: BoardTask) => Partial<TaskRecord>> = {
       ],
     };
   },
+  // Its instance could not wake because it is gone: an alarming state.
+  489: () => ({ instance: { label: "Missing", alarming: true } }),
   // It ended before anything was published, so there is no revision and no pull request.
   468: (task) => {
     const sha = commit(task, 1);

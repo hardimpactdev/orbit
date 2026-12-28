@@ -689,7 +689,7 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     ),
     agents: [
       { ...implementer("Working"), provider: "claudeAgent", model: "claude-opus-5-6" },
-      { ...reviewer("Done"), provider: "codex", model: "gpt-5.5-codex" },
+      { ...reviewer("Done"), provider: "codex", model: "gpt-6.3-astra" },
     ],
   },
   // A full To do lane, to check that lanes scroll without a visible scrollbar.
