@@ -78,6 +78,7 @@ mod request_order;
 mod seams;
 #[cfg(target_os = "macos")]
 mod selection_perf;
+mod shell_cards;
 mod sidebar;
 mod sidebar_keys;
 mod status_badges;

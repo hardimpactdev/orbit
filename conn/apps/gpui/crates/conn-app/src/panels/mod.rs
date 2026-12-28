@@ -4931,7 +4931,6 @@ impl RightPanel {
                 if count == 1 { "" } else { "s" },
                 owner.environment
             );
-            let bg = to_hsla(self.tokens.shell_card);
             let border = to_hsla(self.tokens.shell_divider);
             let fg = to_hsla(self.tokens.foreground);
             let muted = to_hsla(self.tokens.muted_foreground);
@@ -5030,7 +5029,6 @@ impl RightPanel {
                 .px_3()
                 .py_2()
                 .gap_1()
-                .bg(bg)
                 .border_b_1()
                 .border_color(border)
                 .child(
@@ -5458,6 +5456,7 @@ impl RightPanel {
                         address: None,
                     },
                     &self.registration_retry_focus,
+                    &self.card_clip,
                     &self.tokens,
                     cx.listener(|_, _, _, cx| cx.emit(RightPanelEvent::RetryPanelRegistration)),
                 ))

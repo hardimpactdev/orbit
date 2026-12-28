@@ -11,9 +11,10 @@ pub(crate) use conn_ui::theme::{
 pub(crate) use conn_ui::theme::{MONO_FONT, disabled_primary, hsla, hsla_alpha};
 use gpui_kit::App;
 
-/// Reduce transparency: the shell paints opaque panel colors instead of its translucent fills.
+/// Reduce transparency: the shell paints opaque colors instead of its translucent fills. The outer
+/// shell keeps its own color, as it shows between the cards.
 pub(crate) fn reduce_transparency(tokens: &mut Tokens) {
-    tokens.shell_fill = tokens.sidebar;
+    tokens.shell_fill = tokens.shell_fill.with_alpha(1.0);
     tokens.shell_inner_fill = tokens.shell_card;
 }
 

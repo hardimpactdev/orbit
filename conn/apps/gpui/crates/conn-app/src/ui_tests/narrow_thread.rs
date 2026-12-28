@@ -13,8 +13,10 @@ use super::{TEST_WINDOW_WIDTH, linked_mini_shell, mount_app, server_config_of};
 
 const LONG_TITLE: &str =
     "Let the thread shrink beside a wide right panel without the title running into the controls";
-/// The default sidebar and the two 1px seams beside the chat.
-const BESIDE_CHAT_PX: f32 = conn_state::SIDEBAR_DEFAULT_WIDTH + 2.0;
+/// The hairline edge of the thread's card, which its content starts inside.
+const EDGE_PX: f32 = crate::shell::INNER_BORDER_PX;
+/// The default sidebar and the two 4px gaps beside the chat.
+const BESIDE_CHAT_PX: f32 = conn_state::SIDEBAR_DEFAULT_WIDTH + 8.0;
 
 fn long_thread() -> ThreadState {
     let mut thread = ThreadState::new("thread-mini");
@@ -148,17 +150,17 @@ fn a_thread_of_360_or_less_has_16px_sides_and_leaves_out_the_project_and_effort_
         let card = must(cx, window, "chat-composer-card");
         assert_eq!(
             f32::from(card.left() - column.left()),
-            padding,
+            EDGE_PX + padding,
             "at {chat_px}"
         );
         assert_eq!(
             f32::from(column.right() - card.right()),
-            padding,
+            EDGE_PX + padding,
             "at {chat_px}"
         );
         assert_eq!(
             lane_px,
-            chat_px - 2.0 * padding,
+            chat_px - 2.0 * (EDGE_PX + padding),
             "rows measured at {chat_px}"
         );
         assert_eq!(f32::from(card.size.width), lane_px, "at {chat_px}");
@@ -179,7 +181,7 @@ fn a_thread_of_360_or_less_has_16px_sides_and_leaves_out_the_project_and_effort_
         let rail_left = if narrow { 4.0 } else { 12.0 };
         assert_eq!(
             f32::from(rail.left() - column.left()),
-            rail_left,
+            EDGE_PX + rail_left,
             "at {chat_px}"
         );
         assert!(
@@ -347,7 +349,7 @@ fn a_narrow_minimap_takes_presses_in_the_gutter_and_leaves_the_messages_theirs(
     let (window, app) = mount_thread(cx);
     set_chat_width(cx, window, &app, 280.0);
     let column = must(cx, window, "conn-chat-column");
-    let gutter_end = column.left() + gpui_kit::px(16.0);
+    let gutter_end = column.left() + gpui_kit::px(EDGE_PX + 16.0);
     let tick = must(cx, window, "chat-toc-tick-1");
     for id in [
         "chat-toc-tick-1",
@@ -438,8 +440,8 @@ fn mount_sidebarless(
             if app.layout().sidebar_open {
                 app.toggle_sidebar(cx);
             }
-            // The window less the thread and the panel's seam.
-            app.set_right_panel_width_for_test(width - chat_px - 1.0, cx);
+            // The window less the thread and the panel's gap.
+            app.set_right_panel_width_for_test(width - chat_px - 4.0, cx);
         });
     });
     cx.simulate_window_resize(
@@ -649,8 +651,9 @@ fn the_context_popover_stays_in_the_window_beside_a_280px_thread(cx: &mut TestAp
 
     let popup = must(cx, window, "composer-context-meter-popup");
     assert_eq!(f32::from(popup.size.width), 240.0);
+    // GPUI moves it in by whole points from a place on a half one.
     assert!(
-        f32::from(popup.left()) >= 8.0,
+        f32::from(popup.left()) >= 7.5,
         "{popup:?} inside the window"
     );
     assert!(f32::from(popup.right()) <= 900.0 - 8.0, "{popup:?}");

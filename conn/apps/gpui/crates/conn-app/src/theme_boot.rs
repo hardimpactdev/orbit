@@ -271,7 +271,11 @@ mod tests {
             ..BootTheme::default()
         };
         let (_, tokens) = startup_theme(&boot, None, None);
-        assert_eq!(tokens.shell_fill, tokens.sidebar);
+        assert_eq!(tokens.shell_fill.a, 1.0);
+        assert_ne!(
+            tokens.shell_fill, tokens.shell_card,
+            "the gaps between the cards still show"
+        );
         assert_eq!(tokens.shell_inner_fill, tokens.shell_card);
     }
 }

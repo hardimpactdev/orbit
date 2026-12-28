@@ -2446,6 +2446,7 @@ impl DiffPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .mb(px(conn_ui::chrome::CARD_BOTTOM_CLEAR_PX))
                     .overflow_hidden()
                     .child(virtual_list)
                     .when_some(sticky, |el, header| el.child(header))

@@ -2962,6 +2962,7 @@ impl WebPanelHost {
                 address: Some(self.resting_url()),
             },
             &self.retry_focus,
+            &self.card_clip,
             &self.tokens,
             cx.listener(|host, _, _, cx| host.reload(cx)),
         ))

@@ -247,6 +247,11 @@ impl ConnMacApp {
         cx.notify();
     }
 
+    /// The focus of the resize handle beside the sidebar or the right panel.
+    pub(crate) fn seam_focus_for_test(&self, right_panel: bool) -> gpui_kit::FocusHandle {
+        self.seam_focus[usize::from(right_panel)].clone()
+    }
+
     pub(crate) fn browser_weak_for_test(
         &self,
         id: conn_state::BrowserTabId,

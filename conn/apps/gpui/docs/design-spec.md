@@ -10,19 +10,20 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 | --- | --- | --- |
 | Window outer corner radius | `18px` | Native macOS `NSWindow` mask (`--window-radius`) |
 | Shell inset | `4px` | Gap between inset cards and window outer edge (`--shell-inset`, left/right/bottom) |
-| Inset card exposed corner radius | `24px` top / `14px` bottom | Top corners `24px` (concentric with `32px` pill toolbars + `8px` inset); bottom corners `14px` (`18px - 4px` concentric with native outer `NSWindow`); joined interior seams `0px` |
+| Card corner radius | `24px` top / `14px` bottom | On every card, whatever stands beside it. Top corners are concentric with `32px` pill toolbars + `8px` inset; bottom corners with the native outer `NSWindow` (`18px - 4px`) |
 | Header height | `44px` | Transparent over frosted frame (`--shell-header-height`); all header icon/action buttons use `8px` radius matching panel tabs |
 | macOS traffic lights center Y | `22px` | Centered on `44px` header, **not** macOS's default `52px` titlebar |
 | Fixed right header controls inset | `11px` | `--workspace-controls-right`; aligns last header toggle over panel's last group button |
-| Inner panel border | `0.5px` | `8%` black (light) / `8%` white (dark); no top highlight |
-| Panel seam divider | `1px` | Replaces both adjacent `0.5px` inner borders; two-tone (switches color at `44px` header height) |
+| Card edge | `0.5px` | `8%` black (light) / `8%` white (dark) on every side, drawn on the outer shell around the card's fill; no top highlight |
+| Gap between cards | `4px` | Bare outer shell over the full height, the `44px` header included; no line. Its resize handle takes the gap and `4px` of each card, below the header. A `--muted-foreground` stripe fills the gap on hover, keyboard focus and drag; the arrow keys move it by `8px` |
+| Narrow window | below `760px` | The thread list (`233px`) and the right panel (`310px`, at most `82%`) lie over the thread on their own opaque piece of the outer shell, without resize handles. The app's minimum width is `760px`, so only `CONN_GPUI_WINDOW` opens one |
 | Sidebar minimum width | `208px` | Railless sidebar (`SIDEBAR_MIN_WIDTH = 208px`); `Hide`/`Show sidebar` locked at `x = 90px`, update button and `Settings` in header, all `28px` with `20px` clearance |
 | User chat bubble & details/hover cards | `14px` / `16px` | `ThreadDetailsCard` and `ThreadHoverCard` both use `14px`; user bubble uses `14px` (`--radius-bubble`) |
 | Floating surface (`dropdown-glass`) corner | `12px` (`rounded-xl`) | Rows inside: `8px` (`rounded-lg`), dividers: `--glass-divider` (`fg` @ 8%) |
 | Inset scrollbar | `16px` lane, `6px` thumb | Fully pill-rounded thumb, `5px` inset from card edges |
 
 ### Frosted macOS Surfaces
-- **Outer frame (`--shell-fill`):** macOS native vibrancy material tinted with `--shell-fill` (`60%` opacity on macOS; `sidebar 92% + fg` in dark mode).
+- **Outer frame:** in dark, the macOS native vibrancy material tinted with `--shell-fill` (`sidebar 92% + fg` at `60%`). In light, opaque `sidebar 95% + fg` (`#eeeeee`), so the gaps between light cards show over any wallpaper; the shared `--shell-fill` token, which Conn for iPhone reads too, is unchanged. Muted text and icons in the headers are `8%` darker in light, for `4.5:1`. Reduce Transparency makes the dark fill opaque.
 - **Inner cards (`shell-inner-panel`):** Chat card, right-panel card, and Settings content card paint a `76%` tint of `--shell-card` (`= --sidebar`) over the frosted outer frame. Reduce Transparency falls back to opaque `--shell-card`.
 - Nested controls, editors, and toolbar sheets stay opaque (`--shell-card` / `--shell-control`).
 - Chat, right panel, and Settings re-root `--background`, `--terminal-background`, and (right panel) `--code-background` to `--shell-card` so file viewer, diffs, explorer, terminal, and chat share one continuous surface. Chat fenced code blocks keep their own `--code-background`.

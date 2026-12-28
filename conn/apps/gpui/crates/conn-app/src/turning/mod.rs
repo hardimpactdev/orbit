@@ -67,7 +67,7 @@ pub(crate) struct Slot {
 #[derive(Clone, Default)]
 pub(crate) struct TurningSlots {
     slots: Rc<RefCell<Vec<Slot>>>,
-    cover: Rc<Cell<Option<Bounds<Pixels>>>>,
+    covers: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// A deferred popover paints after the host. Register in prepaint instead, and let the
     /// host hand the still phase back to the slot to draw above the popover's surface.
     deferred_phase: Option<Rc<Cell<Option<f64>>>>,
@@ -77,13 +77,14 @@ impl TurningSlots {
     /// Starts the region's render: the slots it paints now replace the old ones.
     pub(crate) fn begin(&self) {
         self.slots.borrow_mut().clear();
-        self.cover.set(None);
+        self.covers.borrow_mut().clear();
     }
 
-    /// The composer covers the transcript before the host paints. Draw a glyph scrolling
-    /// underneath it in place so the composer occludes it just like the rest of the card.
+    /// The composer covers the transcript before the host paints, and a narrow window's side
+    /// cards cover the thread. Draw a glyph underneath in place, so what covers it occludes it
+    /// just like the rest of the card.
     pub(crate) fn cover(&self, bounds: Bounds<Pixels>) {
-        self.cover.set(Some(bounds));
+        self.covers.borrow_mut().push(bounds);
     }
 
     /// The place of a turning glyph `size` square.
@@ -117,9 +118,10 @@ impl TurningSlots {
                         paint_still(&[slot], turns, window, cx);
                     }
                 } else if slots
-                    .cover
-                    .get()
-                    .is_some_and(|cover| cover.intersects(&bounds))
+                    .covers
+                    .borrow()
+                    .iter()
+                    .any(|cover| cover.intersects(&bounds))
                 {
                     paint_still(&[slot], 0.0, window, cx);
                 } else {

@@ -235,21 +235,24 @@ impl BrowserPanel {
         // `RightPanelTabs.tsx` re-roots `--background` to `--shell-card` for the preview, so the
         // page and its list are `shell_card`. The page is drawn over a view that forwards its
         // clicks to Chromium: keep them here.
-        v_flex()
+        let page = v_flex()
             .id("browser-recent-page")
             .test_support()
             .a11y_group("browser.recent-page", "New tab")
-            .absolute()
-            .inset_0()
+            .size_full()
             .items_center()
             .px(px(PAGE_PAD_X_PX))
             .py(px(PAGE_PAD_Y_PX))
-            .bg(to_hsla(self.tokens.shell_card))
             .overflow_y_scroll()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .child(content)
+            .child(content);
+        div()
+            .absolute()
+            .inset_0()
+            .child(self.card_clip.background(to_hsla(self.tokens.shell_card)))
+            .child(page)
             .into_any_element()
     }
 

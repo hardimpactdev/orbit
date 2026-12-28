@@ -1,5 +1,5 @@
 //! The `Render` impl and the regions it assembles: the sidebar, the header, the chat column, the
-//! right panel and the seams between them.
+//! right panel and the gaps between them.
 
 use conn_state::RightPanelTab;
 use gpui_kit::{
@@ -13,7 +13,10 @@ use crate::header::details_card::{
     DETAILS_CARD_WIDTH_PX, DetailsCardProps, THREAD_DETAILS_CARD_GAP_PX, render_thread_details_card,
 };
 use crate::header::{ChatHeaderProps, render_chat_header};
-use crate::shell::{CardJoin, inset_card, two_tone_divider};
+use crate::shell::{
+    Beside, GAP_GRAB_PX, OverlayEdge, PANEL_GAP_PX, card_content_corners, inset_card, is_narrow,
+    narrow_overlay, narrow_panel_bounds, narrow_sidebar_bounds, outer_shell_fill, panel_gap,
+};
 use crate::sidebar::drafts::{DraftRowView, DraftSidebar, UndoNotice};
 use crate::sidebar::thread_list::{SidebarMarks, ThreadHoverView, render_thread_sidebar};
 use crate::sidebar::thread_menu::render_thread_action_menu;
@@ -25,26 +28,42 @@ use super::{
     ToggleSidebar, ToggleTerminal, clamp_terminal_drawer_height, regions,
 };
 
+/// How far one arrow key press moves a focused gap.
+const GAP_KEY_STEP_PX: f32 = 8.0;
+
 impl ConnMacApp {
-    /// A full-height seam with a `16px` (`w-4`) drag handle over it (Conn's `SidebarRail`):
-    /// a `1px` stripe lights on hover, dragging resizes, and double-click resets the width.
-    pub(super) fn render_seam(
+    /// The resize handle over the gap beside the sidebar or the right panel: it takes the gap and
+    /// [`GAP_GRAB_PX`] of the card on either side, below the header. A stripe fills the gap on
+    /// hover, keyboard focus and while dragging. Dragging resizes, a double-click resets the
+    /// width, and the left and right arrow keys move the gap.
+    ///
+    /// The root draws it over the cards, so what a card shows under it (a web page) does not take
+    /// the press.
+    fn render_gap_handle(
         &self,
         right_panel: bool,
-        viewport_w: f32,
+        viewport: (f32, f32),
+        window: &Window,
         cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         use crate::panels::chrome::ConnTooltipExt as _;
-        use gpui_kit::{CursorStyle, MouseButton, MouseDownEvent};
-        let stripe = hsla(self.tokens.sidebar_border);
+        use gpui_kit::{CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent};
+        let stripe = hsla(self.tokens.muted_foreground);
         // The panel as drawn, which may be narrower than the width kept for it: the drag starts
         // from what the user sees.
-        let panel_width_now = self.right_panel_effective_width(viewport_w);
+        let panel_width_now = self.right_panel_effective_width(viewport.0);
         let dragging = matches!(
             (self.seam_drag, right_panel),
             (Some(SeamDrag::RightPanel { .. }), true) | (Some(SeamDrag::Sidebar { .. }), false)
         );
-        let handle = div()
+        let focus = &self.seam_focus[usize::from(right_panel)];
+        let shown = dragging || (focus.is_focused(window) && window.last_input_was_keyboard());
+        let gap_left = if right_panel {
+            self.chat_column_left(viewport.0) + self.chat_column_width(viewport.0)
+        } else {
+            self.layout.sidebar_width
+        };
+        div()
             .id(if right_panel {
                 "seam-right-panel"
             } else {
@@ -63,13 +82,14 @@ impl ConnMacApp {
                     "Resize sidebar"
                 },
             )
+            .track_focus(focus)
             .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(-8.0))
-            .w(px(16.0))
-            .flex()
-            .justify_center()
+            .top(px(self.geometry.header_height_px))
+            .bottom(px(self.geometry.shell_inset_px))
+            .left(px(gap_left - GAP_GRAB_PX))
+            .w(px(PANEL_GAP_PX + 2.0 * GAP_GRAB_PX))
+            .px(px(GAP_GRAB_PX))
+            .block_mouse_except_scroll()
             .group("seam-handle")
             .cursor(CursorStyle::ResizeLeftRight)
             .conn_tooltip(
@@ -82,15 +102,27 @@ impl ConnMacApp {
             )
             .child(
                 div()
-                    .h_full()
-                    .w(px(1.0))
-                    .when(dragging, move |s| s.bg(stripe))
+                    .size_full()
+                    .when(shown, move |s| s.bg(stripe))
                     .group_hover("seam-handle", move |s| s.bg(stripe)),
             )
+            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, _, cx| {
+                let by = match event.keystroke.key.as_str() {
+                    "left" => -GAP_KEY_STEP_PX,
+                    "right" => GAP_KEY_STEP_PX,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                app.move_seam_by(right_panel, by, viewport);
+                app.save_thread_panels(cx);
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |app, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    // A drag leaves the keyboard where it is, in the composer or a web page.
+                    window.prevent_default();
                     let x = f32::from(event.position.x);
                     if event.click_count >= 2 {
                         // `resetSidebarWidth`: back to the default, which is then not kept.
@@ -119,13 +151,7 @@ impl ConnMacApp {
                     }
                     cx.notify();
                 }),
-            );
-        div()
-            .relative()
-            .h_full()
-            .flex_shrink_0()
-            .child(two_tone_divider(&self.tokens, &self.geometry))
-            .child(handle)
+            )
     }
 
     /// The thread header: the [`regions::ShellRegion`] that draws it renders through here.
@@ -167,26 +193,21 @@ impl ConnMacApp {
     ) -> impl IntoElement {
         let header = regions::header_region(&self.regions.header, self.geometry.header_height_px);
 
-        let join = CardJoin {
-            left: self.layout.sidebar_open,
-            right: self.layout.right_panel_open,
+        let beside = Beside {
+            left: self.sidebar_beside_chat(viewport_w),
+            right: self.right_panel_beside_chat(viewport_w),
         };
 
-        // Matches real Conn (`ChatView.tsx`): the chat card re-roots `--background` to opaque
-        // `--shell-card` (`bg-background`), keeping the chat surface deeper than the glossy outer
-        // shell and slightly deeper than the translucent sidebar card.
-        let chat_card =
-            inset_card(&self.tokens, &self.geometry, join).bg(hsla(self.tokens.shell_card));
         // Conn hosts the terminal as a bottom sheet in the chat card (`ThreadTerminalDrawer`).
         // The right panel's Terminal tab shows the same view, so the drawer yields to it.
         let drawer_visible = self.terminal_drawer_open
             && !(self.layout.right_panel_open
                 && self.layout.right_panel_tab == RightPanelTab::Terminal);
-        let chat_card = if drawer_visible {
+        let chat = if drawer_visible {
             let terminal = self.right_panel.read(cx).terminal_entity();
             // A thread shown again with its drawer open starts the shell here, as the tab does.
             terminal.update(cx, |terminal, cx| terminal.ensure_started(cx));
-            chat_card
+            div()
                 .child(
                     div()
                         .flex()
@@ -203,8 +224,18 @@ impl ConnMacApp {
                     cx,
                 ))
         } else {
-            chat_card.child(self.chat.clone())
+            div().child(self.chat.clone())
         };
+        // Matches real Conn (`ChatView.tsx`): the chat card re-roots `--background` to opaque
+        // `--shell-card` (`bg-background`), keeping the chat surface deeper than the glossy outer
+        // shell and slightly deeper than the translucent sidebar card.
+        let chat_card = inset_card(
+            &self.tokens,
+            &self.geometry,
+            beside,
+            self.tokens.shell_card,
+            chat,
+        );
 
         let mut column = div()
             .id("conn-chat-column")
@@ -236,9 +267,9 @@ impl ConnMacApp {
                 .unwrap_or_default();
             // Sits inside the chat card with Conn's `THREAD_DETAILS_CARD_GAP` (12px) from its
             // top and right edges (`threadDetailsCardLayout.ts`); the card has no right margin
-            // when the right panel is joined to it. A thread narrower than the card and its gaps
-            // narrows the card to fit.
-            let card_right_margin = if self.layout.right_panel_open {
+            // when the gap to the right panel follows it. A thread narrower than the card and its
+            // gaps narrows the card to fit.
+            let card_right_margin = if beside.right {
                 0.0
             } else {
                 self.geometry.shell_inset_px
@@ -503,21 +534,16 @@ impl ConnMacApp {
         // Matches real Conn (`RightPanelTabs.tsx`): right-panel cards paint opaque `--shell-card`
         // (`[--background:var(--shell-card)]`), preserving crisp contrast against the lighter
         // glossy outer shell.
-        let join = CardJoin {
-            left: !owns_window_leading_edge,
-            right: false,
-        };
-        let corners = join.corners(&self.geometry);
+        let narrow = is_narrow(viewport_w);
+        let corners = card_content_corners(&self.geometry);
         let clip = self.right_panel.read(cx).card_clip.clone();
-        let card = inset_card(&self.tokens, &self.geometry, join)
-            .bg(hsla(self.tokens.shell_card))
-            .on_children_prepainted(move |children, _, _| {
-                if let [content] = children.as_slice() {
-                    clip.set(*content, corners);
-                }
-            });
-        let card = if self.right_panel_shows_launcher() {
-            card.child(crate::panels::header::render_panel_launcher(
+        let content = div().on_children_prepainted(move |children, _, _| {
+            if let [content] = children.as_slice() {
+                clip.set(*content, corners);
+            }
+        });
+        let content = if self.right_panel_shows_launcher() {
+            content.child(crate::panels::header::render_panel_launcher(
                 &self.tokens,
                 &available_tabs,
                 &self.panel_addons,
@@ -530,8 +556,18 @@ impl ConnMacApp {
                 }),
             ))
         } else {
-            card.child(self.right_panel.clone())
+            content.child(self.right_panel.clone())
         };
+        let card = inset_card(
+            &self.tokens,
+            &self.geometry,
+            Beside {
+                left: !owns_window_leading_edge && !narrow,
+                right: false,
+            },
+            self.tokens.shell_card,
+            content,
+        );
 
         let column = div()
             .id("conn-right-panel-column")
@@ -893,7 +929,7 @@ impl Render for ConnMacApp {
             .flex_row()
             .size_full()
             .overflow_hidden()
-            .bg(hsla(self.tokens.shell_fill))
+            .bg(hsla(outer_shell_fill(&self.tokens)))
             .font_family(".SystemUIFont")
             .text_size(px(self.geometry.ui_font_size_px))
             .line_height(px(self.geometry.ui_line_height_px))
@@ -914,11 +950,12 @@ impl Render for ConnMacApp {
         self.apply_restored_view(window, cx);
         self.apply_pending_go(window, cx);
         self.sync_sidebar_inputs(window, cx);
-        if self.layout.sidebar_open {
+        let narrow = is_narrow(viewport_w);
+        if self.sidebar_beside_chat(viewport_w) {
             let width = self.layout.sidebar_width;
             root = root
                 .child(regions::sidebar_region(&self.regions.sidebar, width))
-                .child(self.render_seam(false, viewport_w, cx));
+                .child(panel_gap(&self.geometry));
         }
 
         let maximized = self.layout.right_panel_open && self.right_panel_maximized;
@@ -934,11 +971,38 @@ impl Render for ConnMacApp {
             ));
         }
 
+        // What a narrow window's side cards hide of the thread and the panel under them.
+        let mut covered_chat = Vec::new();
+        let mut covered_panel = Vec::new();
         if self.layout.right_panel_open {
-            if !maximized {
-                root = root.child(self.render_seam(true, viewport_w, cx));
-            }
-            root = root.child(self.render_right_panel_column(viewport_w, cx));
+            let column = self.render_right_panel_column(viewport_w, cx);
+            root = if narrow && !maximized {
+                let bounds = narrow_panel_bounds(viewport, &self.geometry);
+                covered_chat.push(bounds);
+                root.child(
+                    narrow_overlay(&self.tokens, &self.geometry, OverlayEdge::Trailing, bounds)
+                        .child(column),
+                )
+            } else {
+                root.when(!maximized, |root| root.child(panel_gap(&self.geometry)))
+                    .child(column)
+            };
+        }
+        if narrow && self.layout.sidebar_open {
+            let bounds = narrow_sidebar_bounds(viewport);
+            covered_chat.push(bounds);
+            covered_panel.push(bounds);
+            root = root.child(
+                narrow_overlay(&self.tokens, &self.geometry, OverlayEdge::Leading, bounds).child(
+                    regions::sidebar_region(&self.regions.sidebar, f32::from(bounds.size.width)),
+                ),
+            );
+        }
+        if self.sidebar_beside_chat(viewport_w) {
+            root = root.child(self.render_gap_handle(false, (viewport_w, viewport_h), window, cx));
+        }
+        if self.right_panel_beside_chat(viewport_w) {
+            root = root.child(self.render_gap_handle(true, (viewport_w, viewport_h), window, cx));
         }
 
         // Every pointer press, release, move and scroll anywhere in the window is user activity
@@ -1113,6 +1177,13 @@ impl Render for ConnMacApp {
         self.regions.task_badges.begin();
         self.regions.details_badges.begin();
         self.regions.details_cover.begin();
+        for bounds in covered_chat {
+            self.regions.goal_glyph.cover(bounds);
+            self.regions.chat_badges.cover(bounds);
+        }
+        for bounds in covered_panel {
+            self.regions.task_badges.cover(bounds);
+        }
         let turning = &self.regions.turning;
         turning.read(cx).set_covered(!overlays.is_empty());
         root = root.child(turning.clone());

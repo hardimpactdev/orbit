@@ -2670,6 +2670,7 @@ impl FilesPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .mb(px(conn_ui::chrome::CARD_BOTTOM_CLEAR_PX))
                     .child(
                         Editor::new(editor)
                             .font_family(family)

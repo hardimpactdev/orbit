@@ -13,13 +13,14 @@ use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
-    Window, WindowControlArea, div, px,
+    Window, div, px,
 };
 
 use super::addons::{DEFAULT_ADDON_ICON, PanelAddon};
 use super::color::to_hsla;
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
+use crate::shell::{muted_on_outer_shell, window_drag_area};
 
 /// Header height (`--shell-header-height`, 44px).
 pub(crate) const HEADER_HEIGHT_PX: f32 = 44.0;
@@ -362,7 +363,10 @@ pub(crate) fn render_panel_header(
     callbacks: PanelHeaderCallbacks,
 ) -> impl IntoElement {
     let fg = to_hsla(props.tokens.foreground);
-    let muted = to_hsla(props.tokens.muted_foreground);
+    let muted = to_hsla(muted_on_outer_shell(
+        props.tokens,
+        props.tokens.muted_foreground,
+    ));
     let highlight = to_hsla(props.tokens.shell_highlight);
 
     let mut tab_strip = h_flex()
@@ -661,7 +665,7 @@ pub(crate) fn render_panel_header(
             on_toggle,
         ));
 
-    h_flex()
+    let bar = h_flex()
         .id("right-panel-header-bar")
         .a11y(
             gpui_kit::Role::Toolbar,
@@ -678,15 +682,8 @@ pub(crate) fn render_panel_header(
         }))
         .pr(px(HEADER_PAD_END_PX))
         .items_center()
-        .gap(px(4.0))
-        .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |event, window, _| {
-            if event.click_count == 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
-        })
+        .gap(px(4.0));
+    window_drag_area(bar)
         .child(left_strip)
         .child(right_controls)
 }
@@ -735,10 +732,12 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         format!("Route: {} (click to switch)", switcher.active_url)
     };
     let on_toggle = switcher.on_toggle_menu.clone();
+    // The trigger stands on the outer shell, its menu on a surface of its own.
+    let trigger_muted = to_hsla(muted_on_outer_shell(tokens, tokens.muted_foreground));
     let trigger_color = if switcher.is_preview || switcher.menu_open {
         fg
     } else {
-        muted
+        trigger_muted
     };
 
     let trigger = h_flex()
@@ -784,7 +783,7 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
                 .bg(warning)
                 .into_any_element()
         } else {
-            superhero_icon("superhero/globe.svg", 12.0, muted).into_any_element()
+            superhero_icon("superhero/globe.svg", 12.0, trigger_muted).into_any_element()
         })
         .child(div().min_w_0().truncate().child(pill_label));
 

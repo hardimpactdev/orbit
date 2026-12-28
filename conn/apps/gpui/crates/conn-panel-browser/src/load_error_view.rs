@@ -61,11 +61,13 @@ impl LoadErrorText {
 /// The error state, covering its parent (which must be `relative`). It takes the pointer, so
 /// nothing under it receives a click. `on_retry` runs for a click and for Enter or Space while
 /// Retry has keyboard focus. `retry_focus` is the owner's handle for Retry, a tab stop
-/// (`cx.focus_handle().tab_index(0).tab_stop(true)`), so Tab reaches it.
+/// (`cx.focus_handle().tab_index(0).tab_stop(true)`), so Tab reaches it. `card_clip` is the clip
+/// of the shell card it stands in.
 pub fn render_load_error(
     ids: LoadErrorIds,
     text: LoadErrorText,
     retry_focus: &FocusHandle,
+    card_clip: &conn_ui::chrome::CardClip,
     tokens: &Tokens,
     on_retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -86,8 +88,8 @@ pub fn render_load_error(
         .justify_center()
         .gap(px(GAP_PX))
         .px(px(SIDE_PAD_PX))
-        .bg(to_hsla(tokens.background))
         .occlude()
+        .child(card_clip.background(to_hsla(tokens.background)))
         .child(
             line()
                 .font_weight(FontWeight::MEDIUM)
