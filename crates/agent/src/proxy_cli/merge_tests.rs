@@ -1,4 +1,9 @@
 use super::*;
+use crate::proxy_checks::Checks;
+use orbit_ai_forwarder::{
+    CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Router, RouterKey,
+    Upstream, Upstreams,
+};
 use std::fs;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -8,6 +13,29 @@ use tokio::{
 
 const ANNOTATIONS: &str = "GET /api/v1/annotations HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer instance-7.original\r\nConnection: close\r\n\r\n";
 const MODEL: &str = "POST /v1/messages HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer instance-7.original\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"model\":\"m\"}";
+
+/// What the agent knows: Instance 7's credential, and the router at this address.
+struct Node(SocketAddr);
+
+impl CredentialVerifier for Node {
+    fn verify<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
+        assert_eq!(key.expose(), "instance-7.original");
+        Box::pin(std::future::ready(CredentialDecision::Verified {
+            instance_id: 7,
+            guarded: false,
+        }))
+    }
+}
+
+impl Upstreams for Node {
+    fn upstream<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, Upstream> {
+        assert_eq!(key.expose(), "instance-7.original");
+        Box::pin(std::future::ready(Upstream::Direct(Router {
+            url: format!("http://{}/router", self.0),
+            key: RouterKey::new("node-key".into()),
+        })))
+    }
+}
 
 struct Pair {
     _dir: tempfile::TempDir,
@@ -40,26 +68,15 @@ impl Pair {
         let policy =
             serde_json::json!({"origin":origin, "revision":1, "instances":{"7":{"allow":[]}}});
         fs::write(dir.path().join("egress.json"), policy.to_string()).unwrap();
-        let checks = UnixListener::bind(owners.with_extension("checks.sock")).unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = checks.accept().await.unwrap();
-                let mut request = String::new();
-                socket.read_to_string(&mut request).await.unwrap();
-                let result = if request == "\"State\"" {
-                    serde_json::to_string(&(models, Some(origin))).unwrap()
-                } else if request == r#"{"Upstream":"instance-7.original"}"# {
-                    serde_json::json!({"Direct":{
-                        "url":format!("http://{origin}/router"),"key":"node-key"
-                    }})
-                    .to_string()
-                } else {
-                    assert_eq!(request, r#"{"Verify":"instance-7.original"}"#);
-                    r#"{"decision":"verified","instance_id":7,"guarded":false}"#.into()
-                };
-                socket.write_all(result.as_bytes()).await.unwrap();
-            }
-        });
+        // The agent's own end of the socket, so what the door reads is what an agent writes.
+        let checks = Checks {
+            credentials: Node(origin),
+            upstreams: Node(origin),
+            origin: move || std::future::ready(Some(origin)),
+            active: move || std::future::ready(models),
+        };
+        let socket = UnixListener::bind(owners.with_extension("checks.sock")).unwrap();
+        tokio::spawn(checks.serve(socket));
         let internet = bind("127.0.0.2:0".parse().unwrap()).unwrap();
         let listener = bind("127.0.0.2:0".parse().unwrap()).unwrap();
         let services = listener.local_addr().unwrap();

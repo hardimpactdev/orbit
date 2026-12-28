@@ -10,6 +10,8 @@
 //!   never gets the old key; a renamed node keeps its key;
 //! - over a live broker, a node hears of each real change at once, and one that was offline starts from the complete
 //!   state;
+//! - a destroy ends the Instance's access on its node as soon as it is accepted, also beside a Hub at `437e9493`, which only
+//!   says that an Instance changed;
 //! - an agent at `437e9493` still gets every message it cannot do without: no credential is guarded, its guard snapshot is
 //!   empty and its guard check answers `Allow`.
 //!
@@ -876,8 +878,13 @@ impl Following {
 
     /// Opens the door's own forwarder on the node's copy, and answers its URL for a model request.
     async fn door(&self) -> String {
+        self.door_of(&self.access).await
+    }
+
+    /// [`Self::door`] on `access`.
+    async fn door_of(&self, access: &Arc<Access>) -> String {
         let verifier = CredentialClient::new(self.client.clone(), PREFIX, "first");
-        let door = Forwarder::new(verifier, Arc::clone(&self.access), || {
+        let door = Forwarder::new(verifier, Arc::clone(access), || {
             Box::pin(std::future::ready(Some(BridgeState {
                 models: true,
                 origin: None,
@@ -1270,6 +1277,115 @@ async fn live_nats_a_cancelled_destroy_gives_model_access_back_unless_the_node_s
             until("the next credential", || node.admits(&next)).await;
             let revoked = Upstream::Refused(CredentialDecision::Revoked);
             assert_eq!(node.upstream(&key), revoked);
+        })
+        .await;
+}
+
+/// The part of a Hub at `437e9493` that a node follows, over this Hub's records: the complete state without an origin, and
+/// a notice after each change of an Instance. It says nothing more about a destroy until the extension's teardown.
+async fn previous_hub(node: &Following) -> Arc<Access> {
+    const PREVIOUS: &str = "previous";
+    let nats = node.live.hub.clone();
+    let mut asked = nats
+        .subscribe(orbit_ai_forwarder::access_subject(PREVIOUS, "first"))
+        .await
+        .unwrap();
+    let mut changed = nats
+        .subscribe(orbit_proto::conn::inventory_changed(PREFIX))
+        .await
+        .unwrap();
+    nats.flush().await.unwrap();
+    let host = node.app.resolve::<dyn Host>().await;
+    let fixture = node.app.resolve::<NodeAccessFixture>().await;
+    laravel::task::spawn(crate::realtime::run((*state(&node.app).await).clone()));
+    laravel::task::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(request) = asked.next() => {
+                    let mut state = (fixture.state)(&*host, "first").await.unwrap();
+                    state.origin = None;
+                    let state = serde_json::to_vec(&state).unwrap();
+                    nats.publish(request.reply.unwrap(), state.into()).await.unwrap();
+                }
+                Some(_) = changed.next() => {
+                    let notice = orbit_proto::conn::inventory_changed(PREVIOUS);
+                    nats.publish(notice, "".into()).await.unwrap();
+                }
+            }
+        }
+    });
+    let access = Arc::<Access>::default();
+    let (client, held) = (node.live.hub.clone(), Arc::clone(&access));
+    let connection = node.connection.clone();
+    let agent = Arc::clone(state(&node.app).await.bus.agent().unwrap());
+    tokio::spawn(async move {
+        let open = move |sealed: &str| String::from_utf8(agent.open_sealed("first", sealed)?).ok();
+        follow_access(&client, PREVIOUS, "first", connection, &held, &open).await
+    });
+    access
+}
+
+/// After a Hub rollback the Hub announces no revocation when it accepts a destroy. The node hears that an Instance changed
+/// and asks for its state again, so it refuses the Instance while its destroy waits in the queue or for its Route, and
+/// admits it again after a cancel. Its sibling and the answer it already receives go on.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_node_beside_the_previous_hub_refuses_an_instance_once_its_destroy_is_accepted()
+{
+    use orbit_proto::action::{NODE_CONVERGE, ROUTE_CADDY_CONVERGE};
+
+    let agent = crate::bus::fake::Agent::new(orbit_hub_test_support::routes::answer);
+    let node = Following::start_with_agent(&agent).await;
+    let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    node.app
+        .scope(async || {
+            let [(task, key), (_, other)] = node.routed_task_and_sibling(&agent, &url).await;
+            let access = previous_hub(&node).await;
+            let admits = |key| matches!(access.upstream(key, |_| false), Upstream::Direct(_));
+            until("the node's state", || admits(&key) && admits(&other)).await;
+            assert!(access.origin().is_none());
+            let at = node.door_of(&access).await;
+            let mut running = ask_model(&at, &key).await;
+            assert_eq!(running.chunk().await.unwrap().unwrap(), "first ");
+            let reached = || router.answers.lock().unwrap().len();
+            let refused = async || {
+                until("the destroy ends the access", || !admits(&key)).await;
+                let before = reached();
+                let answer = ask_model(&at, &key).await;
+                assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(reached(), before, "the router was reached");
+                assert_eq!(ask_model(&at, &other).await.status(), StatusCode::OK);
+                let status = db::instances::get(task).await.unwrap().unwrap().status;
+                assert_eq!(status, "destroying");
+            };
+
+            let s = state(&node.app).await;
+            agent.hold_kind(NODE_CONVERGE);
+            let uri = "/api/v1/nodes/first/converge";
+            let (code, body) = call(&s, Method::POST, uri, None).await;
+            assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+            agent.wait_for_held_receipt().await;
+            let queued = destroy(&node.app, task, "queued").await;
+            refused().await;
+            cancel(&node.app, queued).await;
+            until("a cancel gives the access back", || admits(&key)).await;
+            agent.hold(false);
+            s.bus.release_held();
+            let host = node.app.resolve::<dyn Host>().await;
+            let converge = body["data"]["id"].as_str().unwrap().parse().unwrap();
+            host.wait_operation(converge, LIMIT).await.unwrap();
+
+            agent.hold_kind(ROUTE_CADDY_CONVERGE);
+            let withdrawing = destroy(&node.app, task, "running").await;
+            agent.wait_for_held_receipt().await;
+            refused().await;
+            let end = router.answers.lock().unwrap().remove(0);
+            end.send("last").unwrap();
+            assert_eq!(running.text().await.unwrap(), "last");
+            agent.hold(false);
+            s.bus.release_held();
+            host.wait_operation(withdrawing, LIMIT).await.unwrap();
+            assert!(!admits(&key) && admits(&other));
         })
         .await;
 }

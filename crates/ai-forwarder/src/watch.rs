@@ -3,8 +3,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use async_nats::{Client, ConnectOptions, Event, ServerError};
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use hyper::body::Bytes;
+use orbit_proto::conn::inventory_changed;
 use tokio::sync::watch;
 
 use crate::{
@@ -121,6 +122,10 @@ const ACCESS_RETRY: Duration = Duration::from_secs(2);
 /// state, so no change falls between them. A Hub that restarts leaves the node what it holds, and has it ask again. A lost
 /// connection drops it: the node cannot hear of a revocation then, and starts from the complete state once it is back.
 ///
+/// A Hub of the previous release says nothing here when it accepts the destroy of an Instance, or when that destroy fails.
+/// Beside one, which is known by the origin it does not name, the node also asks again whenever the Hub notifies its nodes
+/// that an Instance changed: the complete state leaves out an Instance that is being destroyed.
+///
 /// # Errors
 ///
 /// Returns an error when the connection's state can no longer be read.
@@ -173,8 +178,11 @@ async fn access_session(
 ) -> Result<()> {
     let mut changed = client.subscribe(access_changed(prefix)).await?;
     let mut updates = client.subscribe(access_updates(prefix, node)).await?;
+    let mut instances = client.subscribe(inventory_changed(prefix)).await?;
     client.flush().await?;
     loop {
+        // The state asked for next holds every change these told of.
+        while instances.next().now_or_never().flatten().is_some() {}
         let reply = client
             .request(access_subject(prefix, node), Bytes::new())
             .await?;
@@ -196,6 +204,12 @@ async fn access_session(
                     let current = serde_json::from_slice::<AccessUpdate>(&message.payload)
                         .is_ok_and(|update| access.apply(update, open));
                     if !current {
+                        break;
+                    }
+                }
+                message = instances.next() => {
+                    message.context("the Instance notifications ended")?;
+                    if access.origin().is_none() {
                         break;
                     }
                 }
