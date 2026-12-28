@@ -246,12 +246,14 @@ pub(super) async fn refresh(
         return Ok(());
     }
     let mut ci = Ci::read(target.repository, base_branch, target.head.clone()).await?;
+    let mut using_evicted_group = false;
     // A green published head evicted for a red merge group is judged by that group's CI so a
     // merge-group attention or pending rerun is not cleared on the very next read.
     if ci.green
         && let Some(evicted) = evicted_group
     {
         ci = Ci::read(target.repository, base_branch, evicted.clone()).await?;
+        using_evicted_group = true;
     }
     // A claim is written and answered under this lock, so one still open here has lost its answer.
     let _lock = host.lock(TASKS, &target.task.to_string()).await?;
@@ -289,13 +291,17 @@ pub(super) async fn refresh(
             target.leave_queue().await?;
             target.ask(NOT_FINISHED, &row.evidence, "").await
         }
-        row => {
-            if row.is_some_and(|row| row.state == State::Claimed) {
+        Some(row) => {
+            if row.state == State::Claimed {
                 // The answer was lost, yet the checks run again.
                 retry::settle(target.pull(), target.head.as_str(), State::Pending).await?;
             }
             withdraw_question(target.task).await
         }
+        // A destroyed merge group with unfinished checks is already settled by GitHub's eviction;
+        // preserve its attention until the group genuinely recovers or the PR head changes.
+        None if using_evicted_group => Ok(()),
+        None => withdraw_question(target.task).await,
     }
 }
 

@@ -100,7 +100,7 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
     if !auto_merge {
         standalone.clear();
     }
-    record(&*host, project, &event, &published, &standalone).await?;
+    record(&*host, &*reviews, project, &event, &published, &standalone).await?;
     let named = match &event {
         MergeEvent::Checks {
             head,
@@ -248,6 +248,7 @@ async fn open_at(host: &dyn Host, project: i64, head: &Commit) -> HostResult<Vec
 /// destroyed merge group, and a reopening, which ends a manual dequeue's hold.
 async fn record(
     host: &dyn Host,
+    reviews: &dyn TaskReviews,
     project: i64,
     event: &MergeEvent,
     published: &[(i64, u64)],
@@ -266,6 +267,11 @@ async fn record(
             ..
         } if numbers().next().is_some() => {
             state::release_dequeue(project, *number).await?;
+            for &(task, pr) in published {
+                if pr == *number {
+                    clear_merge_refusal_state(reviews, task).await?;
+                }
+            }
         }
         MergeEvent::Dequeued {
             number,
@@ -1004,7 +1010,7 @@ async fn reconcile_task(
     let recorded = state::observe(project, number, &head).await?;
     problem::observe_head(task, &head).await?;
     if !recorded.holds_merge_refusal(&head) {
-        clear_merge_refused(task).await?;
+        clear_merge_refusal_state(&**reviews, task).await?;
     }
     record_named(project, number, &head, named).await?;
     // A failure the delivery named on the live head is recorded, though a rerun may already show it green. On a ready
@@ -1259,6 +1265,8 @@ async fn red_ci(
             (Checked::Group(&group.head), group)
         }
         // A merge-group rerun that cleared a non-PR failure turned the group green: do not fall back to a bare eviction wake.
+        // Require the cleared retry's workflow run to belong to the evicted group (and not the PR head itself)
+        // so an earlier cleared PR-head retry never suppresses recovery for a later bare eviction.
         (Some(group), true)
             if group.green
                 && super::retry::read(
@@ -1269,7 +1277,17 @@ async fn red_ci(
                     &ci.head,
                 )
                 .await?
-                .is_some_and(|row| row.state == super::retry::State::Cleared) =>
+                .is_some_and(|row| {
+                    row.state == super::retry::State::Cleared
+                        && group
+                            .reported
+                            .iter()
+                            .any(|check| check.workflow_run() == Some(row.run))
+                        && !ci
+                            .reported
+                            .iter()
+                            .any(|check| check.workflow_run() == Some(row.run))
+                }) =>
         {
             return Ok(Red::Not);
         }
@@ -1683,6 +1701,21 @@ async fn refuse(reviews: &dyn TaskReviews, task: i64, code: &str) -> HostResult<
     reviews
         .set_admission_refusal(task, Some(code.to_owned()))
         .await
+}
+
+/// Clears a task's `MergeRefused` attention and any matching stored permanent merge/enqueue
+/// admission refusal once its head-scoped hold is released (e.g. reopen or new commit).
+async fn clear_merge_refusal_state(reviews: &dyn TaskReviews, task: i64) -> HostResult<()> {
+    clear_merge_refused(task).await?;
+    if reviews
+        .admission_refusal(task)
+        .await?
+        .as_deref()
+        .is_some_and(is_permanent_merge_refusal_code)
+    {
+        reviews.set_admission_refusal(task, None).await?;
+    }
+    Ok(())
 }
 
 /// Whether no task, open or ended, published pull request `number`.

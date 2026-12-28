@@ -1323,3 +1323,138 @@ async fn permanent_enqueue_refusal_records_refusal_flags_needs_attention_and_sto
     })
     .await;
 }
+
+/// Standalone trusted-author pull requests record a permanent enqueue refusal hold instead of
+/// failing the post-error reread with `outside_author`, so repeated ticks issue only one enqueue.
+#[tokio::test]
+async fn standalone_trusted_author_permanent_enqueue_refusal_holds_the_head_after_one_attempt() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        standalone_without_a_queue(&s, &github, owner()).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.no_merge_queue = false;
+            gh.enqueue_error = Some(json!({
+                "type": "UNPROCESSABLE",
+                "message": "Pull request refusing to allow a GitHub App to create or update workflow .github/workflows/ci.yml without workflows permission"
+            }));
+        }
+        delivered(&s, "opened", false).await;
+        assert_eq!(enqueues(&github), [70]);
+
+        // Repeated ticks must not retry the permanently refused head.
+        for _ in 0..3 {
+            tick().await;
+            assert_eq!(enqueues(&github), [70]);
+        }
+        assert!(merges(&github).is_empty());
+        assert!(operations("tasks.pr_merge").await.is_empty());
+    })
+    .await;
+}
+
+/// Direct merge HTTP 408 (timeout) and 429 (including local rate-limit shedding) remain transient
+/// retries without setting `merge_refused`, recording an admission refusal, or holding the head.
+#[tokio::test]
+async fn direct_merge_408_and_429_stay_transient_and_retry_without_merge_refused() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        let mut results = Vec::new();
+        for status in [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS] {
+            github.lock().unwrap().merge_status = status;
+            let op = tick_operation(&app, task).await;
+            assert_eq!(op.error_code.as_deref(), Some("tasks.pr_merge.github"));
+            results.push(op.result);
+            assert_eq!(admission_refusal(&s, task).await, Value::Null);
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(shown["data"]["needs_attention"], false, "{shown}");
+            assert_eq!(shown["data"]["attention"], Value::Null, "{shown}");
+        }
+        assert_eq!(
+            results,
+            [
+                Some(json!({"mutation":"direct_merge","reason":"timeout","status":408})),
+                Some(json!({"mutation":"direct_merge","reason":"rate_limited","status":429})),
+            ]
+        );
+        // Wait for the 1s `retry-after` backoff recorded by `orbit_github_api` on HTTP 429.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        github.lock().unwrap().merge_status = StatusCode::OK;
+        assert_eq!(
+            tick_operation(&app, task).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(
+            merges(&github),
+            [
+                (61, HEAD.to_owned()),
+                (61, HEAD.to_owned()),
+                (61, HEAD.to_owned()),
+            ]
+        );
+    })
+    .await;
+}
+
+/// Reopening a pull request on the same head releases its permanent merge-refusal hold, clears
+/// `merge_refused` attention, and clears the stored permanent `last_admission_refusal` so a
+/// subsequent transient error does not keep surfacing the old permanent refusal in `problem`.
+#[tokio::test]
+async fn reopening_same_head_clears_permanent_refusal_even_if_next_attempt_fails_transiently() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.no_merge_queue = false;
+            gh.enqueue_error = Some(json!({
+                "type": "UNPROCESSABLE",
+                "message": "Pull request refusing to allow a GitHub App to create or update workflow .github/workflows/ci.yml without workflows permission"
+            }));
+        }
+        let op = tick_operation(&app, task).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.pr_merge.enqueue_refused")
+        );
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.enqueue_refused"
+        );
+        let (_, before) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(before["data"]["needs_attention"], true, "{before}");
+        assert_eq!(
+            before["data"]["problem"]["cause"], "GitHub refused the merge",
+            "{before}"
+        );
+
+        // Switch to a transient enqueue error, then reopen the PR on the same head.
+        github.lock().unwrap().enqueue_error = Some(json!({
+            "type": "UNPROCESSABLE",
+            "message": "Checks pending."
+        }));
+        let reopen = json!({
+            "action": "reopened",
+            "pull_request": {"number": 61, "head": {"sha": HEAD}}
+        });
+        accepted(&s, "pull_request", &reopen, "scheduled").await;
+        let latest = operations("tasks.pr_merge").await[0].id;
+        let retry = settled(&app, latest, task).await;
+        assert_eq!(retry.error_code.as_deref(), Some("tasks.pr_merge.github"));
+        assert_eq!(enqueues(&github), [61, 61]);
+
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        let (_, after) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(after["data"]["needs_attention"], false, "{after}");
+        assert_eq!(after["data"]["attention"], Value::Null, "{after}");
+        assert_eq!(after["data"]["problem"], Value::Null, "{after}");
+    })
+    .await;
+}

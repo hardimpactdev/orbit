@@ -639,6 +639,9 @@ async fn merge_pull(
         pull["merged"] = json!(true);
         pull["state"] = json!("closed");
     }
+    if github.merge_status == StatusCode::TOO_MANY_REQUESTS {
+        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")]).into_response();
+    }
     github.merge_status.into_response()
 }
 

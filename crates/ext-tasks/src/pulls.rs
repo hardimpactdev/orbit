@@ -1108,8 +1108,9 @@ async fn direct_merge(
         .await
     {
         Ok(()) => Ok(()),
-        // A 409 means the expected head changed. Let the next read check its review and CI.
-        Err(Error::Http(status)) if status.is_client_error() && status != StatusCode::CONFLICT => {
+        // A 409 means the expected head changed; 408 and 429 (including local rate-limit shedding)
+        // are transient and should retry rather than permanently holding the head.
+        Err(Error::Http(status)) if is_permanent_direct_merge_status(status) => {
             state::record_dequeue(
                 repository.project,
                 pull.number,
@@ -1165,6 +1166,16 @@ pub(super) fn is_permanent_enqueue_refusal(failure: &QueueError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether an HTTP status from GitHub's direct merge endpoint is a permanent refusal rather than a
+/// transient timeout (`408`), head conflict (`409`), rate limit (`429`), or server error (`5xx`).
+pub(super) fn is_permanent_direct_merge_status(status: StatusCode) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS
+        )
 }
 
 /// Whether `code` is a permanent GitHub merge or merge-queue refusal that should flag `needs_attention`.
@@ -1289,7 +1300,12 @@ async fn enqueue(
         Ok(_) => state::release_dequeue(repository.project, pull.number).await,
         Err(failure) if failure.error == Error::GraphQl => {
             // Mergeability can be unknown on the first read or change as the base advances.
-            let current = repository.pull(pull.number).await?;
+            // Use an author-compatible reread so standalone trusted-author PRs reach the permanent
+            // refusal hold instead of failing with `outside_author`.
+            let current = repository.pull_any(pull.number).await?;
+            if current.user.id != pull.user.id || current.user.kind != pull.user.kind {
+                return Err(outside_author());
+            }
             if current.state == "open"
                 && !current.draft
                 && !current.merged
@@ -1337,6 +1353,10 @@ fn mutation_details(mutation: &str, failure: &QueueError) -> serde_json::Value {
         Error::Http(status) => {
             let reason = if mutation == "direct_merge" && status == StatusCode::CONFLICT {
                 "head_changed"
+            } else if status == StatusCode::TOO_MANY_REQUESTS {
+                "rate_limited"
+            } else if status == StatusCode::REQUEST_TIMEOUT {
+                "timeout"
             } else if status.is_server_error() {
                 "server_error"
             } else {
@@ -1970,5 +1990,48 @@ mod tests {
         let direct_msg = merge_refusal_attention_message("hardimpactdev/orbit", 42, &head, &direct);
         assert!(direct_msg.contains("HTTP 405"), "{direct_msg}");
         assert!(direct_msg.contains("pull request #42"), "{direct_msg}");
+    }
+
+    #[test]
+    fn direct_merge_status_classifies_transient_408_409_429_and_5xx_as_retryable() {
+        for permanent in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(
+                is_permanent_direct_merge_status(permanent),
+                "expected permanent: {permanent}"
+            );
+        }
+        for transient in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::CONFLICT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(
+                !is_permanent_direct_merge_status(transient),
+                "expected transient: {transient}"
+            );
+        }
+
+        let rate_limited = mutation_details(
+            "direct_merge",
+            &QueueError::from(Error::Http(StatusCode::TOO_MANY_REQUESTS)),
+        );
+        assert_eq!(rate_limited["reason"], "rate_limited");
+        assert_eq!(rate_limited["status"], 429);
+
+        let timeout = mutation_details(
+            "direct_merge",
+            &QueueError::from(Error::Http(StatusCode::REQUEST_TIMEOUT)),
+        );
+        assert_eq!(timeout["reason"], "timeout");
+        assert_eq!(timeout["status"], 408);
     }
 }

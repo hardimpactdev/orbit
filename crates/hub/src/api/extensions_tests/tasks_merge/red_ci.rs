@@ -4362,3 +4362,142 @@ async fn a_merge_group_eviction_matching_base_branch_failure_holds_for_shared_re
     })
     .await;
 }
+
+/// An evicted merge group with unfinished checks is already settled by GitHub's eviction: repeated
+/// ticks must preserve its `check_failed` attention timestamp and event count without flapping
+/// until the merge group genuinely recovers.
+#[tokio::test]
+async fn evicted_group_with_unfinished_checks_preserves_attention_timestamp_and_event_count() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions.clear();
+            gh.commits
+                .insert(GROUP, vec![failure("lint"), ("test", "in_progress", None)]);
+            gh.ci.raw_logs = HashMap::from([(
+                "lint",
+                format!(
+                    "thread 'tests::unrelated' (1) panicked at crates/other/src/other.rs:42:5:\n{}",
+                    actions::failed("orbit-agent", "tests::unrelated")
+                ),
+            )]);
+        }
+        evict(&s, true).await;
+        rounds_settled(&app, &[task]).await;
+        crate::extensions::settle_background().await;
+
+        let (_, initial) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(initial["data"]["needs_attention"], true, "{initial}");
+        assert_eq!(
+            initial["data"]["attention"]["reason"], "check_failed",
+            "{initial}"
+        );
+        let initial_since = initial["data"]["attention"]["since"].clone();
+        let initial_events: i64 =
+            db::sql("SELECT COUNT(*) FROM task_attention_events WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(initial_events, 1);
+
+        // Wait briefly so any withdraw+reflag cycle would alter `attention.since` and open a new event.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        for _ in 0..2 {
+            tick().await;
+            crate::extensions::settle_background().await;
+            let (_, after) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(after["data"]["needs_attention"], true, "{after}");
+            assert_eq!(
+                after["data"]["attention"]["since"], initial_since,
+                "{after}"
+            );
+            let events: i64 =
+                db::sql("SELECT COUNT(*) FROM task_attention_events WHERE task_id = ?1")
+                    .unwrap()
+                    .bind(task)
+                    .scalar()
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(events, initial_events);
+            assert!(repairs(&s, task).await.is_empty());
+        }
+
+        // Once the merge group genuinely recovers green, refresh clears the eviction attention.
+        github.lock().unwrap().commits.insert(
+            GROUP,
+            vec![
+                ("lint", "completed", Some("success")),
+                ("test", "completed", Some("success")),
+            ],
+        );
+        tick().await;
+        crate::extensions::settle_background().await;
+        let (_, cleared) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(cleared["data"]["needs_attention"], false, "{cleared}");
+        assert_eq!(cleared["data"]["attention"], Value::Null, "{cleared}");
+    })
+    .await;
+}
+
+/// A cleared retry from earlier PR-head CI must not suppress recovery when a later bare merge-queue
+/// eviction reports green group checks; only a cleared retry belonging to the evicted group's own
+/// workflow run suppresses the bare eviction round.
+#[tokio::test]
+async fn cleared_pr_head_retry_does_not_suppress_later_bare_eviction_recovery() {
+    for (retry_run, expect_round) in [(7_i64, true), (12_i64, false)] {
+        let github = MockGitHub::default();
+        let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = feedback_group(&s, &github).await[0].0;
+            {
+                let mut gh = github.lock().unwrap();
+                gh.actions = vec![("lint", "completed", Some("success"))];
+                gh.commits
+                    .insert(GROUP, vec![("merge_check", "completed", Some("success"))]);
+                gh.logs = BTreeMap::from([
+                    ("lint", Ok("ok\n".into())),
+                    ("merge_check", Ok("ok\n".into())),
+                ]);
+                gh.workflow_runs.insert("lint", 7);
+                gh.workflow_runs.insert("merge_check", 12);
+            }
+            db::sql(
+                "INSERT INTO task_ci_retries
+                    (project_id, pull_request, head_sha, task_id, run_id, attempt, state,
+                     signatures, evidence, claimed_at, updated_at)
+                 SELECT project_id, 61, ?2, id, ?3, 1, 'cleared', '[]', 'earlier retry', ?4, ?4
+                 FROM tasks WHERE id = ?1",
+            )
+            .unwrap()
+            .bind(task)
+            .bind(HEAD)
+            .bind(retry_run)
+            .bind(db::ts(Utc::now()))
+            .statement()
+            .await
+            .unwrap();
+
+            evict(&s, true).await;
+            tick().await;
+            rounds_settled(&app, &[task]).await;
+            crate::extensions::settle_background().await;
+
+            let work = repairs(&s, task).await;
+            assert_eq!(
+                work.len(),
+                usize::from(expect_round),
+                "retry_run={retry_run}: {work:?}"
+            );
+        })
+        .await;
+    }
+}
