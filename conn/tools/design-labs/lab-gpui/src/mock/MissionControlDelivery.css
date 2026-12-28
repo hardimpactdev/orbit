@@ -70,19 +70,28 @@
 .mc-stage-word[data-tone="warning"] {
   color: var(--mc-warn);
 }
-.mc-stages[data-compact] li:not([data-speaks], [data-reached]) .mc-stage-label {
+/* The steps of a line that does not fit: no quiet labels, then short words, then one word. */
+.mc-stages:not([data-step="0"]) li:not([data-speaks], [data-reached]) .mc-stage-label,
+.mc-stages:is([data-step="0"], [data-step="1"]) [data-short],
+.mc-stages:is([data-step="2"], [data-step="3"]) [data-long],
+.mc-stages[data-step="3"] :is(.mc-stage-label, li:not([data-loudest]) .mc-stage-word) {
   display: none;
 }
-/* Close to its limit the line gets a size smaller before it gives up its labels. */
+.mc-stages[data-step="3"] .mc-stage-rule {
+  margin-inline: 2px;
+}
+/* Close to its limit the line moves together, then gets a size smaller, before it gives up its labels. */
+@container mc-page (max-width: 719.98px) {
+  .mc-stages:not([data-step="3"]) .mc-stage-rule {
+    margin-inline: 4px;
+  }
+}
 @container mc-page (max-width: 639.98px) {
   .mc-stages {
     font-size: 12px;
   }
   .mc-stages :is(button, .mc-stage) {
     gap: 4px;
-  }
-  .mc-stages .mc-stage-rule {
-    margin-inline: 4px;
   }
 }
 .mc-delivery-line summary {

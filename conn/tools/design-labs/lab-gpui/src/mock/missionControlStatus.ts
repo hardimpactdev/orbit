@@ -1,8 +1,8 @@
 // What Mission Control's redesigned pages say about a task: one state, in plain words.
 import type { StateName } from "./MissionControlProperties";
-import type { TaskRecord } from "./missionControlTasks";
-import { formatAge } from "./pullRequestFixture";
-import type { BoardTask } from "./tasksFixture";
+import type { Revision, TaskRecord } from "./missionControlTasks";
+import { findPullRequest, formatAge, type PullRequestRecord } from "./pullRequestFixture";
+import { taskPullRequest, type BoardTask } from "./tasksFixture";
 
 export interface PlainStatus {
   readonly text: string;
@@ -17,6 +17,26 @@ export const isRunning = (task: BoardTask) =>
   !task.attention &&
   !task.error &&
   task.agents.some((agent) => agent.state === "Working");
+
+/** Where a revision's review stands. The Status row and the delivery line both read this. */
+export type ReviewState = "waiting" | "in-progress" | "approved" | "changes-requested" | "blocked" | "none";
+
+/** Nothing more is reviewed or checked on a revision that is replaced, merged or closed. */
+export const isOver = (revision: Revision, pr: PullRequestRecord | undefined) =>
+  !revision.current || revision.stages[5] === "passed" || pr?.state === "merged" || pr?.state === "closed";
+
+export function reviewState(revision: Revision, record: TaskRecord, pr: PullRequestRecord | undefined): ReviewState {
+  const over = isOver(revision, pr);
+  if (!over && record.agents.some((agent) => agent.role === "Reviewer" && agent.state === "Working"))
+    return "in-progress";
+  const [recorded] = revision.stages;
+  if (recorded === "passed") return "approved";
+  if (recorded === "failed") return "changes-requested";
+  if (recorded === "blocked") return "blocked";
+  // Someone may have reviewed the pull request itself, without a record on the task.
+  if (revision.current && (pr?.review === "approved" || pr?.review === "changes-requested")) return pr.review;
+  return over ? "none" : "waiting";
+}
 
 export function plainStatus(task: BoardTask, record: TaskRecord, now: string): PlainStatus {
   if (task.attention) return { text: "Waiting for your answer", state: "question" };
@@ -36,12 +56,16 @@ export function plainStatus(task: BoardTask, record: TaskRecord, now: string): P
         state: "passed",
       };
     }
-    case "In progress":
+    case "In progress": {
       if (task.waitingOn === "checks") return { text: "Waiting for checks", state: "paused" };
       if (task.waitingOn === "merge") return { text: "Waiting to merge", state: "paused" };
       if (record.doing) return { text: `Working · ${record.doing}`, state: "working" };
-      if (task.agents.some((agent) => agent.role === "Reviewer" && agent.state === "Working"))
-        return { text: "In review", state: "working" };
+      const revision = record.revisions.at(-1);
+      const linked = taskPullRequest(task);
+      const review = revision && reviewState(revision, record, linked && findPullRequest(linked.id));
+      if (review === "in-progress") return { text: "In review", state: "working" };
+      if (review === "changes-requested") return { text: "Working · fixing review findings", state: "working" };
       return { text: "Working", state: "working" };
+    }
   }
 }

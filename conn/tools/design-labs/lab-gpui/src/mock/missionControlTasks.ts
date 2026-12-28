@@ -87,7 +87,7 @@ export interface TaskRecord {
   readonly blockedBy?: string;
   /** The task it waits for before it can start. */
   readonly waitsFor?: number;
-  /** What an agent does now, in plain words: "fixing review findings". */
+  /** What an agent does now, in plain words, when the review does not say it: "resolving a merge conflict". */
   readonly doing?: string;
   /** The instance's situation when it is not the board's awake, asleep or waking. */
   readonly instance?: { readonly label: string; readonly alarming: boolean };
@@ -111,6 +111,14 @@ export const TASK_STATES = {
   failed: 468,
   "to do": 474,
   blocked: 478,
+} as const;
+/** The five states of a task's review, by the task that shows each. */
+export const REVIEW_STATES = {
+  waiting: 471,
+  reviewing: 482,
+  approved: 476,
+  changes: 503,
+  "no review": 464,
 } as const;
 
 /** A made-up commit that stays the same for the same task and revision. */
@@ -142,7 +150,8 @@ const withReviewer = (task: BoardTask, history: "Complete" | "Unavailable"): rea
 ];
 const TWO_AGENTS: RecordedUsage = { input: 4_000_000, output: 20_000, cost: 2.49 };
 
-const PASSED: Stages = ["passed", "passed", "not-applicable", "passed", "passed", "passed", "passed", "passed"];
+const PASSED_AFTER_REVIEW = ["passed", "not-applicable", "passed", "passed", "passed", "passed", "passed"] as const;
+const PASSED: Stages = ["passed", ...PASSED_AFTER_REVIEW];
 const REPLACED: Stages = [
   "failed",
   "passed",
@@ -160,7 +169,6 @@ const explicit: Record<number, (task: BoardTask) => Partial<TaskRecord>> = {
     const sha = commit(task, 1);
     return {
       status: { label: "Working", tone: "working" },
-      doing: "fixing review findings",
       actions: ["Start", "Cancel task"],
       blockedBy: "Merge refused for now",
       usage: { input: 22_100_000, output: 97_000, cost: 12.88 },
@@ -413,7 +421,10 @@ function derived(task: BoardTask): TaskRecord {
   const approved = task.waitingOn !== undefined;
   const rejected = task.error?.cause === "Review limit reached";
   const sha = commit(task, 1);
-  const published = Math.max(8, Math.round(minutesSince(task.started_at) * 0.4));
+  // A merged revision was published shortly before its merge.
+  const published = task.merged_at
+    ? minutesSince(task.merged_at) + 12
+    : Math.max(8, Math.round(minutesSince(task.started_at) * 0.4));
   // Recorded usage counts every turn's whole input, so it is far above the board's tokens.
   const share = (part: number): RecordedUsage => ({
     input: Math.round((task.tokens ?? 0) * 5.3 * part),
@@ -429,7 +440,8 @@ function derived(task: BoardTask): TaskRecord {
           minutesAgo: published,
           current: true,
           stages: ended
-            ? PASSED
+            ? // A task can merge without a reviewer.
+              [reviewer ? "passed" : "not-applicable", ...PASSED_AFTER_REVIEW]
             : [
                 approved ? "passed" : rejected ? "failed" : "not-applicable",
                 "passed",

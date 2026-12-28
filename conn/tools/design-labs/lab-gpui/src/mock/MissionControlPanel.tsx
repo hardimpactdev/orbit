@@ -8,7 +8,7 @@ import { MissionControlPullRequestPage, pullRequestCrumb } from "./MissionContro
 import { MissionControlTask } from "./MissionControlTask";
 import { MissionControlTaskPage, taskCrumb } from "./MissionControlTaskPage";
 import { PROPERTY_ICONS, PropertyIconsContext, type PropertyIcons } from "./MissionControlProperties";
-import { TASK_STATES } from "./missionControlTasks";
+import { REVIEW_STATES, TASK_STATES } from "./missionControlTasks";
 import { PullRequestsPanel } from "./PullRequestsPanel";
 import "./MissionControlPanel.css";
 
@@ -52,6 +52,14 @@ export function MissionControlPanel({
     Object.keys(TASK_STATES),
     active === "tasks" ? stateOf(TASK_STATES, item) : "",
     (state) => onTask(TASK_STATES[state as keyof typeof TASK_STATES]),
+  );
+  useLabRoute(
+    "Mission Control",
+    "review",
+    "Task review",
+    Object.keys(REVIEW_STATES),
+    active === "tasks" ? stateOf(REVIEW_STATES, item) : "",
+    (state) => onTask(REVIEW_STATES[state as keyof typeof REVIEW_STATES]),
   );
   useLabRoute(
     "Mission Control",

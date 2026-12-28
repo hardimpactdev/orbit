@@ -1,17 +1,20 @@
 // A task's way from review to a verified deployment, as one quiet line of stages.
-import { Fragment, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useLayoutEffect, useRef } from "react";
 import { Icon } from "./Icon";
 import { StateIcon, toneOf, type StateName } from "./MissionControlProperties";
-import { STAGES, type Revision, type StageState, type TaskRecord } from "./missionControlTasks";
+import { isOver, reviewState } from "./missionControlStatus";
+import { STAGES, type Revision, type TaskRecord } from "./missionControlTasks";
 import { checksSummary, formatAge, type PullRequestRecord } from "./pullRequestFixture";
 import "./MissionControlDelivery.css";
 
 export type StageName = (typeof STAGES)[number];
 interface Stage {
   readonly name: StageName;
-  readonly state: Exclude<StageState, "superseded" | "not-applicable">;
+  readonly state: "passed" | "active" | "failed" | "blocked" | "pending" | "skipped";
   /** Shown only while the stage is active, failed or blocked. */
-  readonly word: string;
+  readonly word?: string;
+  /** The word where the line has no room for the whole one. */
+  readonly short?: string;
   readonly tip: string;
 }
 
@@ -21,58 +24,98 @@ const looks: Record<Stage["state"], StateName> = {
   failed: "failed",
   blocked: "attention",
   pending: "waiting",
+  skipped: "skipped",
 };
 
 /** A stage that is under way, failed or blocked says so in words. */
-const speaks = (stage: Stage) => stage.state !== "passed" && stage.state !== "pending";
+const speaks = (stage: Stage) => stage.state === "active" || stage.state === "failed" || stage.state === "blocked";
 
-/** The stages that apply, with what is known about each. */
+/** The stages a project may not have. Every other one keeps its place in the line. */
+const OPTIONAL: readonly StageName[] = ["Preview", "Deploy", "Verify"];
+
+/** The stages of a revision, with what is known about each. */
 function stagesOf(revision: Revision, record: TaskRecord, pr: PullRequestRecord | undefined): Stage[] {
-  const at = (minutesAgo: number) => `${formatAge(minutesAgo)} · commit ${revision.commit.slice(0, 12)}`;
-  const review = record.reviews.find((entry) => entry.commit === revision.commit);
-  const check = record.checks.find((entry) => entry.commit === revision.commit);
-  const checks = revision.current && pr ? checksSummary(pr) : undefined;
-  return STAGES.flatMap((name, index): Stage[] => {
-    const state = revision.stages[index]!;
-    if (state === "superseded" || state === "not-applicable") return [];
-    if (name === "Review")
-      return [
-        {
+  const sha = `commit ${revision.commit.slice(0, 12)}`;
+  const at = (minutesAgo: number) => `${formatAge(minutesAgo)} · ${sha}`;
+  const over = isOver(revision, pr);
+  /** How the revision ended before a stage had its turn. */
+  const ended = !revision.current ? "Replaced" : pr?.state === "closed" ? "Closed" : "Merged";
+
+  const review = (): Stage => {
+    const recorded = record.reviews.find((entry) => entry.commit === revision.commit);
+    const verdict = (words: string) => {
+      if (recorded) return `${words} ${at(recorded.minutesAgo)}`;
+      return revision.stages[0] === "not-applicable" && pr ? `${words} on #${pr.number}` : `${words} · ${sha}`;
+    };
+    const name = "Review";
+    switch (reviewState(revision, record, pr)) {
+      case "waiting":
+        return { name, state: "pending", tip: "Not reviewed yet" };
+      case "in-progress":
+        return { name, state: "active", word: "In progress", tip: `In progress · ${sha}` };
+      case "approved":
+        return { name, state: "passed", tip: verdict("Approved") };
+      case "changes-requested":
+        return {
           name,
-          state,
-          word: "Failed",
-          tip: review
-            ? `${review.verdict} ${at(review.minutesAgo)}`
-            : state === "passed"
-              ? `Approved · commit ${revision.commit.slice(0, 12)}`
-              : "Not reviewed yet",
-        },
-      ];
-    if (name === "Checks") {
-      // The pull request knows its running checks before the revision records a result.
-      if (state === "pending" && checks?.result === "running")
-        return [
-          {
-            name,
-            state: "active",
-            word: `${checks.passed}/${checks.total}`,
-            tip: `${checks.passed} of ${checks.total} checks passed, the rest still run`,
-          },
-        ];
-      return [
-        { name, state, word: "Failed", tip: check ? `${check.summary} ${at(check.minutesAgo)}` : "No result yet" },
-      ];
+          state: "failed",
+          word: "Changes requested",
+          short: "Changes",
+          tip: verdict("Changes requested"),
+        };
+      case "blocked":
+        return { name, state: "blocked", word: "Blocked", tip: verdict("Blocked") };
+      case "none":
+        return { name, state: "skipped", tip: `${ended} without a review` };
+    }
+  };
+
+  const checks = (): Stage => {
+    const name = "Checks";
+    const state = revision.stages[1];
+    const recorded = record.checks.find((entry) => entry.commit === revision.commit);
+    const live = !over && pr ? checksSummary(pr) : undefined;
+    if (state === "failed")
+      return {
+        name,
+        state,
+        word: "Failed",
+        tip: recorded ? `${recorded.summary} ${at(recorded.minutesAgo)}` : `Failed · ${sha}`,
+      };
+    // The pull request knows about its running checks before the revision records their result.
+    if (live?.result === "running")
+      return {
+        name,
+        state: "active",
+        word: `${live.passed}/${live.total}`,
+        tip: `${live.passed} of ${live.total} checks passed, the rest still run`,
+      };
+    if (state === "passed")
+      return { name, state, tip: recorded ? `${recorded.summary} ${at(recorded.minutesAgo)}` : `Passed · ${sha}` };
+    return over
+      ? { name, state: "skipped", tip: `${ended} without checks` }
+      : { name, state: "pending", tip: "Not started" };
+  };
+
+  return STAGES.flatMap((name, index): Stage[] => {
+    if (name === "Review") return [review()];
+    if (name === "Checks") return [checks()];
+    const state = revision.stages[index]!;
+    // An earlier revision ends where the next one replaced it.
+    if (state === "superseded") return [];
+    if (state === "not-applicable") {
+      if (OPTIONAL.includes(name)) return [];
+      return over
+        ? [{ name, state: "skipped", tip: `${ended} without this step` }]
+        : [{ name, state: "pending", tip: "Not started" }];
     }
     if (name === "PR") {
       const number = pr ? `#${pr.number} ` : "";
-      return [
-        {
-          name,
-          state,
-          word: state === "failed" ? "Closed" : "Open",
-          tip: state === "passed" ? `${number}merged` : `${number}${state === "failed" ? "closed" : "open"} · published ${at(revision.minutesAgo)}`,
-        },
-      ];
+      const published = `published ${at(revision.minutesAgo)}`;
+      if (state === "passed") return [{ name, state, tip: `${number}merged` }];
+      return state === "failed" || pr?.state === "closed"
+        ? [{ name, state: "failed", word: "Closed", tip: `${number}closed · ${published}` }]
+        : [{ name, state, word: "Open", tip: `${number}open · ${published}` }];
     }
     const done = { Queue: "Passed the merge queue", Merge: "Merged", Deploy: "Deployed", Verify: "Verified" };
     return [
@@ -80,7 +123,12 @@ function stagesOf(revision: Revision, record: TaskRecord, pr: PullRequestRecord 
         name,
         state,
         word: state === "active" ? "Now" : state === "blocked" ? "Blocked" : "Failed",
-        tip: state === "passed" ? (done[name as keyof typeof done] ?? "Passed") : state === "pending" ? "Not started" : "Look at the task’s evidence",
+        tip:
+          state === "passed"
+            ? (done[name as keyof typeof done] ?? "Passed")
+            : state === "pending"
+              ? "Not started"
+              : "Look at the task’s evidence",
       },
     ];
   });
@@ -96,27 +144,26 @@ function StageLine({
   onStage?: ((stage: StageName) => (() => void) | undefined) | undefined;
 }) {
   const line = useRef<HTMLOListElement>(null);
-  const [compact, setCompact] = useState(false);
-  const full = useRef(0);
   // With nothing under way or failed, the line names the last stage it reached.
   const reached = stages.some(speaks) ? undefined : stages.findLast((stage) => stage.state === "passed");
-  // Drops the quiet labels when the whole line does not fit, and brings them back when it does
+  const loudest = stages.find((stage) => stage.state === "failed" || stage.state === "blocked") ?? stages.find(speaks);
+  // Takes the first step whose line fits: every label, no quiet labels, short words, only the loudest word
   useLayoutEffect(() => {
     const element = line.current;
     if (!element) return;
     const fit = () => {
-      setCompact((now) => {
-        if (!now) full.current = element.scrollWidth;
-        return now ? element.clientWidth < full.current : element.scrollWidth > element.clientWidth;
-      });
+      for (let step = 0; step < 4; step++) {
+        element.dataset.step = String(step);
+        if (element.scrollWidth <= element.clientWidth) return;
+      }
     };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [stages]);
+  });
   return (
-    <ol className="mc-stages" ref={line} data-compact={compact || undefined} aria-label={label}>
+    <ol className="mc-stages" ref={line} aria-label={label}>
       {stages.map((stage, index) => {
         const look = looks[stage.state];
         const open = onStage?.(stage.name);
@@ -126,7 +173,14 @@ function StageLine({
             <span className="mc-stage-label">{stage.name}</span>
             {speaks(stage) && (
               <span className="mc-stage-word" data-tone={toneOf(look)}>
-                {stage.word}
+                {stage.short ? (
+                  <>
+                    <span data-long>{stage.word}</span>
+                    <span data-short>{stage.short}</span>
+                  </>
+                ) : (
+                  stage.word
+                )}
               </span>
             )}
           </>
@@ -138,6 +192,7 @@ function StageLine({
             <li
               data-state={stage.state}
               data-speaks={speaks(stage) || undefined}
+              data-loudest={stage === loudest || undefined}
               data-reached={stage === reached || undefined}
             >
               {open ? (
