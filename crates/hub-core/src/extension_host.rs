@@ -1239,6 +1239,7 @@ impl<S: Resources> Host for HubHost<S> {
                     instance_id: uid,
                     thread_id: thread_id.to_owned(),
                     run_id: Some(run_id.to_owned()),
+                    base_commit: None,
                 },
             )
             .await

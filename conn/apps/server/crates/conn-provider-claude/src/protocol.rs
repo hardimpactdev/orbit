@@ -351,6 +351,8 @@ pub enum StreamEvent {
 pub struct StreamMessage {
     pub id: String,
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub usage: Option<Usage>,
 }
 
@@ -460,6 +462,25 @@ impl Usage {
         }
     }
 
+    /// Takes over the counts a `message_delta` names. They are the message's totals so far, not
+    /// increments.
+    pub fn update(&mut self, delta: UsageDelta) {
+        self.input_tokens = delta.input_tokens.unwrap_or(self.input_tokens);
+        self.output_tokens = delta.output_tokens.unwrap_or(self.output_tokens);
+        self.cache_creation_input_tokens = delta
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+        self.cache_read_input_tokens = delta
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+        if delta.iterations.is_some() {
+            self.iterations = delta.iterations;
+        }
+        if delta.output_tokens_details.is_some() {
+            self.output_tokens_details = delta.output_tokens_details;
+        }
+    }
+
     /// `claudeMessageInputTokens`: fresh + cache-creation + cache-read input.
     pub fn input_total(&self) -> u64 {
         self.input_tokens
@@ -488,6 +509,8 @@ pub struct UsageDelta {
     pub cache_creation_input_tokens: Option<u64>,
     #[serde(default)]
     pub cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens_details: Option<OutputTokensDetails>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

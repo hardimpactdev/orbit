@@ -39,6 +39,7 @@ pub mod review;
 pub mod setup;
 pub mod status;
 pub mod work;
+pub mod workspace_diff;
 pub mod worktree;
 
 pub use error::{VcsError, VcsResult};

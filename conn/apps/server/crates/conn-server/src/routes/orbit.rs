@@ -4,7 +4,8 @@
 //! - `GET /api/orbit/events`: thread and turn events as server-sent events
 //!   ([`crate::orbit_events`]).
 //! - `GET /api/orbit/threads/{threadId}/usage`: tokens by provider and model.
-//! - `GET /api/orbit/threads/{threadId}/line-diff`: lines added and removed by the thread.
+//! - `GET /api/orbit/threads/{threadId}/line-diff`: lines added and removed by the thread's
+//!   completed turns, or with `?base=<commit>` in its checkout as it is now.
 //! - `GET /api/orbit/threads/{threadId}/runs/{runId}`: one run's status and why it failed.
 //! - `GET /api/orbit/work`: unpushed work in every checkout this server knows.
 //! - `GET /api/orbit/threads/{threadId}/export`: the task history export, one redacted page
@@ -48,7 +49,7 @@ use axum::{
 };
 use conn_contract::{SubscribeShellInput, from_json, to_json};
 use conn_engine::{
-    Engine, directory,
+    Engine, WorkspaceLineDiff, directory,
     task_history::{TASK_HISTORY_DEFAULT_LIMIT, TASK_HISTORY_MAX_LIMIT, TaskHistoryPage},
 };
 use serde_json::{Value, json};
@@ -192,19 +193,38 @@ async fn run(
     }
 }
 
-/// `GET /api/orbit/threads/{threadId}/line-diff`.
+/// `GET /api/orbit/threads/{threadId}/line-diff?base=`: with `base`, the checkout as it is now
+/// against that commit; without it, the thread's completed turns.
 async fn line_diff(
     State(state): State<AppState>,
     Path(thread_id): Path<String>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(response) = authorize(&state, &headers).await {
         return response;
     }
+    let Ok(Query(query)) = query else {
+        return invalid("invalid_query");
+    };
     let engine = match engine(&state) {
         Ok(engine) => engine,
         Err(response) => return response,
     };
+    if let Some(base) = query.get("base") {
+        return match engine.thread_workspace_line_diff(&thread_id, base).await {
+            Ok(WorkspaceLineDiff::Diff(diff)) => Json(diff).into_response(),
+            Ok(WorkspaceLineDiff::ThreadNotFound) => thread_not_found(),
+            Ok(WorkspaceLineDiff::InvalidBase) => invalid("invalid_base"),
+            Ok(WorkspaceLineDiff::BaseNotFound) => crate::http::error(
+                StatusCode::NOT_FOUND,
+                "OrbitBaseNotFoundError",
+                "not_found",
+                "base_not_found",
+            ),
+            Err(error) => failed("orbit_line_diff_failed", &error),
+        };
+    }
     match engine.thread_line_diff(&thread_id).await {
         Ok(Some(diff)) => Json(diff).into_response(),
         Ok(None) => thread_not_found(),

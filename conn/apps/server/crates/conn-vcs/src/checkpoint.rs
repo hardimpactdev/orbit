@@ -198,8 +198,8 @@ pub async fn is_repository(cwd: &Path) -> VcsResult<bool> {
     Ok(out.stdout_text().trim() == "true")
 }
 
-/// The commit a ref names, `None` when the ref does not exist.
-async fn resolve_commit(cwd: &Path, reference: &str) -> VcsResult<Option<String>> {
+/// The commit a ref or object ID names, `None` when it does not exist.
+pub(crate) async fn resolve_commit(cwd: &Path, reference: &str) -> VcsResult<Option<String>> {
     let out = git(
         "GitVcsDriver.checkpoints.resolveCheckpointCommit",
         cwd,

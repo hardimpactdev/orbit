@@ -1933,6 +1933,7 @@ impl<E: Env> Mapper<E> {
             usage,
         );
         let now = self.env.now();
+        let model = self.current_model(turn_id);
         let Some(turn) = self.turns.get(turn_id) else {
             return;
         };
@@ -1948,6 +1949,15 @@ impl<E: Env> Mapper<E> {
             "reasoningOutputTokens": n(&last["reasoningOutputTokens"]),
             "updatedAt": now,
         });
+        // What the turn used so far; `finalize` replaces it with the whole turn's.
+        if let Some(acc) = self
+            .usage
+            .get(thread)
+            .and_then(|state| state.acc.get(turn_id))
+            .filter(|acc| acc.observed)
+        {
+            provider_turn["turnTokenUsage"] = turn_usage(acc, "partial", model.as_deref());
+        }
         push_event(
             out,
             json!({"type": "provider_turn.updated", "threadId": turn.thread_id, "providerTurn": provider_turn}),
@@ -2730,8 +2740,15 @@ impl<E: Env> Mapper<E> {
     /// reported for its thread, else the one a root turn asked for. A child turn carries its
     /// root's selection, which need not be its own, so it names only a reported model.
     fn reported_model(&mut self, native_turn: &str) -> Option<String> {
-        if let Some(model) = self.rerouted_turn_models.remove(native_turn) {
-            return Some(model);
+        let model = self.current_model(native_turn);
+        self.rerouted_turn_models.remove(native_turn);
+        model
+    }
+
+    /// [`Self::reported_model`] while the turn runs.
+    fn current_model(&self, native_turn: &str) -> Option<String> {
+        if let Some(model) = self.rerouted_turn_models.get(native_turn) {
+            return Some(model.clone());
         }
         let turn = self.turns.get(native_turn)?;
         if let Some(selection) = self.selections.get(&turn.native_thread_id) {
@@ -4103,26 +4120,31 @@ fn complete_usage(
     if state.active_turn.as_deref() == Some(turn_id) {
         state.active_turn = None;
     }
-    let mut out = match acc.filter(|a| a.observed) {
-        None => {
-            json!({"usageStatus": "unavailable", "usageScope": "main_agent", "hasSubagents": has_subagents})
-        }
-        Some(a) => {
-            let mut v = json!({
-                "usageStatus": if completed { "complete" } else { "partial" },
-                "usageScope": "main_agent",
-                "inputTokens": a.input,
-                "cachedInputTokens": a.cached.min(a.input),
-                "outputTokens": a.output,
-                "reasoningTokens": a.reasoning.min(a.output),
-                "hasSubagents": a.has_subagents,
-            });
-            if let Some(c) = a.cache_creation {
-                v["cacheCreationTokens"] = json!(c.min(a.input));
-            }
-            v
-        }
-    };
+    if let Some(acc) = acc.filter(|a| a.observed) {
+        let status = if completed { "complete" } else { "partial" };
+        return turn_usage(&acc, status, model);
+    }
+    let mut out = json!({"usageStatus": "unavailable", "usageScope": "main_agent", "hasSubagents": has_subagents});
+    if let Some(model) = model {
+        out["models"] = json!([model]);
+    }
+    out
+}
+
+/// The `turnTokenUsage` of the counts a turn gathered.
+fn turn_usage(acc: &UsageAcc, status: &str, model: Option<&str>) -> Value {
+    let mut out = json!({
+        "usageStatus": status,
+        "usageScope": "main_agent",
+        "inputTokens": acc.input,
+        "cachedInputTokens": acc.cached.min(acc.input),
+        "outputTokens": acc.output,
+        "reasoningTokens": acc.reasoning.min(acc.output),
+        "hasSubagents": acc.has_subagents,
+    });
+    if let Some(cache_creation) = acc.cache_creation {
+        out["cacheCreationTokens"] = json!(cache_creation.min(acc.input));
+    }
     if let Some(model) = model {
         out["models"] = json!([model]);
     }

@@ -1365,3 +1365,196 @@ async fn a_bounded_thread_read_is_the_streams_bounded_snapshot() {
 
     assert_eq!(get("nope?bounded=1").await, (404, Value::Null));
 }
+
+impl Server {
+    /// Starts a turn on `thread` that runs until the test ends it, and returns its provider turn
+    /// row as the provider would send it again.
+    async fn running_turn(&self, thread: &str, n: u32) -> Value {
+        self.send(thread, n, "hang").await;
+        self.wait_shell(thread, "status", "running").await;
+        for _ in 0..500 {
+            let projection = self
+                .engine
+                .get_thread_projection(thread.into())
+                .await
+                .unwrap();
+            let turns = projection["providerTurns"].as_array().unwrap();
+            if let Some(turn) = turns.iter().find(|turn| turn["status"] == "running") {
+                return turn.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("thread {thread} never had a running provider turn");
+    }
+
+    /// Sends `event` as the thread's live provider session.
+    async fn provide(&self, event: Value) {
+        let events = conn_support::lock(&self.fake.last_events)
+            .as_ref()
+            .and_then(tokio::sync::mpsc::WeakSender::upgrade)
+            .expect("the thread's session");
+        events.send(from_json(event).unwrap()).await.unwrap();
+    }
+
+    /// The usage answer once `done` holds for it.
+    async fn usage_when(&self, thread: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let path = format!("/api/orbit/threads/{thread}/usage");
+        let mut last = Value::Null;
+        for _ in 0..500 {
+            let (status, usage) = self.get(&path, Some(&self.token)).await;
+            assert_eq!(status, 200, "{usage}");
+            if done(&usage) {
+                return usage;
+            }
+            last = usage;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the usage never got there: {last}");
+    }
+}
+
+/// A turn counts while it runs, once however often its provider reports, and its final usage
+/// replaces what it reported before. Without a report it changes no count of the turns before it.
+#[tokio::test(flavor = "current_thread")]
+async fn usage_follows_a_running_turn_and_ends_exact() {
+    let server = serve_folder().await;
+    server.create("t1").await;
+    server.send("t1", 1, "usage").await;
+    server.wait_shell("t1", "status", "completed").await;
+    let completed = server
+        .usage_when("t1", |usage| usage["totals"]["turns"] == 1)
+        .await;
+    assert_eq!(completed["totals"]["inputTokens"], 1200);
+
+    let mut turn = server.running_turn("t1", 2).await;
+    let waiting = server
+        .usage_when("t1", |usage| usage["turnsWithoutUsage"] == 1)
+        .await;
+    assert_eq!(waiting["totals"], completed["totals"]);
+    assert_eq!(waiting["models"], completed["models"]);
+
+    turn["model"] = json!("fake-model");
+    let report = |turn: &Value, status: &str, input: u64, output: u64| {
+        let mut turn = turn.clone();
+        turn["turnTokenUsage"] = json!({"usageScope": "main_agent", "hasSubagents": false,
+            "usageStatus": status, "inputTokens": input, "outputTokens": output});
+        json!({"type": "provider_turn.updated", "threadId": "t1", "providerTurn": turn})
+    };
+    for (input, output) in [(100, 10), (100, 10), (250, 40)] {
+        server
+            .provide(report(&turn, "partial", input, output))
+            .await;
+        let live = server
+            .usage_when("t1", |u| u["totals"]["inputTokens"] == 1200 + input)
+            .await;
+        assert_eq!(live["totals"]["outputTokens"], 300 + output);
+        assert_eq!(live["totals"]["turns"], 2);
+        assert_eq!(live["turnsWithoutUsage"], 0);
+        assert_eq!(live["models"].as_array().unwrap().len(), 1);
+    }
+
+    turn["status"] = json!("completed");
+    turn["completedAt"] = turn["startedAt"].clone();
+    server.provide(report(&turn, "complete", 240, 41)).await;
+    let ended = server
+        .usage_when("t1", |usage| usage["totals"]["inputTokens"] == 1440)
+        .await;
+    assert_eq!(ended["totals"]["outputTokens"], 341);
+    assert_eq!(ended["totals"]["turns"], 2);
+}
+
+/// With `?base=` the line diff is the checkout as it is now, from the first turn on, and `turns`
+/// stays the completed turns. Without it the answer is as before.
+#[tokio::test(flavor = "current_thread")]
+async fn line_diff_against_a_base_is_live_and_net() {
+    let server = serve().await;
+    let root = &server.root;
+    let read = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let base = read(&["rev-parse", "HEAD"]).trim().to_owned();
+    let plain = "/api/orbit/threads/t1/line-diff";
+    let live = format!("{plain}?base={base}");
+    let answer = |turns: u64, files: u64, additions: u64, deletions: u64| {
+        json!({"threadId": "t1", "turns": turns, "files": files, "additions": additions,
+            "deletions": deletions})
+    };
+    let (status, body) = server.get(&live, Some(&server.token)).await;
+    assert_eq!((status, &body["reason"]), (404, &json!("thread_not_found")));
+
+    server.create("t1").await;
+    server.running_turn("t1", 1).await;
+    // `a.txt` changes in a commit, in the index and on disk; `b.txt` is untracked.
+    std::fs::write(root.join("a.txt"), "ONE\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "work"]);
+    std::fs::write(root.join("a.txt"), "ONE\ntwo\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    std::fs::write(root.join("a.txt"), "ONE\nTWO\nthree\n").unwrap();
+    std::fs::write(root.join("b.txt"), "b\n").unwrap();
+    std::fs::write(root.join("c.log"), "ignored\n").unwrap();
+    let before = read(&["status", "--porcelain=v2"]);
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    let got = server.get(&live, Some(&server.token)).await;
+    assert_eq!(got, (200, answer(0, 3, 5, 1)));
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(read(&["status", "--porcelain=v2"]), before);
+    let got = server.get(plain, Some(&server.token)).await;
+    assert_eq!(got, (200, answer(0, 0, 0, 0)));
+
+    // Edits that cancel out, the staged one still in the index.
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    std::fs::remove_file(root.join("b.txt")).unwrap();
+    let got = server.get(&live, Some(&server.token)).await;
+    assert_eq!(got, (200, answer(0, 1, 1, 0)));
+
+    let get = async |base: &str| {
+        let path = format!("{plain}?base={base}");
+        let (status, body) = server.get(&path, Some(&server.token)).await;
+        (status, body["reason"].clone())
+    };
+    for invalid in ["", "HEAD", "--output=x", "-p", "main", &base[..10]] {
+        assert_eq!(
+            get(invalid).await,
+            (400, json!("invalid_base")),
+            "{invalid}"
+        );
+    }
+    let unknown = "1".repeat(40);
+    assert_eq!(get(&unknown).await, (404, json!("base_not_found")));
+    // Git that cannot read the checkout is a failure, not an empty diff.
+    std::fs::rename(root.join(".git"), root.join("moved")).unwrap();
+    let failed = (500, json!("orbit_line_diff_failed"));
+    assert_eq!(get(&base).await, failed);
+    std::fs::rename(root.join("moved"), root.join(".git")).unwrap();
+}
+
+/// After completed turns `turns` counts them with and without a base, and only the live diff
+/// shows what changed since the last one.
+#[tokio::test(flavor = "current_thread")]
+async fn line_diff_against_a_base_keeps_the_completed_turns() {
+    let server = serve().await;
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&server.root)
+        .output()
+        .unwrap();
+    let base = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+    server.create("t1").await;
+    server.send("t1", 1, "usage").await;
+    server.wait_turns("t1", 1).await;
+    std::fs::write(server.root.join("b.txt"), "b\n").unwrap();
+    for (query, files) in [(String::new(), 0), (format!("?base={base}"), 1)] {
+        let path = format!("/api/orbit/threads/t1/line-diff{query}");
+        let (status, diff) = server.get(&path, Some(&server.token)).await;
+        assert_eq!(status, 200, "{diff}");
+        assert_eq!((&diff["turns"], &diff["files"]), (&json!(1), &json!(files)));
+    }
+}
