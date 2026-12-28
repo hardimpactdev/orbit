@@ -1,6 +1,7 @@
 // The desktop Tasks panel's fixture: board cards and task details in one place.
 // `id` is Orbit's global database ID (the `?item=` route); `key` is the per-project ID cards show.
 import { requests } from "./desktopPullRequests";
+import { generatedName } from "./generatedName";
 
 /** Each Orbit project has a unique three-letter code; its tasks are numbered per project. */
 export const PROJECT_CODES = {
@@ -52,6 +53,7 @@ export interface BoardTask {
   /** The machine the task runs on; Backlog and To do tasks have none yet. */
   readonly node?: string;
   readonly pr: number | null;
+  /** The task's instance and its branch, both with the name Orbit generates. */
   readonly workspace?: string;
   readonly branch?: string;
   /** Agent time and tokens spent so far. */
@@ -197,8 +199,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 1931,
     agent_minutes: 52,
     tokens: 1_820_000,
-    workspace: "conn-attachments",
-    branch: "orbit/482-image-attachments",
+    workspace: generatedName(482),
+    branch: generatedName(482),
     brief:
       "Let users attach images to a message in the composer on desktop and iOS.\n\n## Outcome\nA user can paste, drop or pick an image. It appears as a chip above the input and travels with the message to providers that accept images.\n\n## Constraints\n- Check the selected model’s image limits before upload.\n- Keep the input responsive while generating thumbnails.\n- Keep attachments with the draft when switching threads.",
     objectives: objectives(
@@ -229,8 +231,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 1928,
     agent_minutes: 12,
     tokens: 310_000,
-    workspace: "conn-paste-perf",
-    branch: "orbit/479-paste-performance",
+    workspace: generatedName(479),
+    branch: generatedName(479),
     brief:
       "Pasting into a long thread stalls the composer. Find the slow call and keep paste under one frame.",
     objectives: objectives(
@@ -256,8 +258,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 4890,
     agent_minutes: 38,
     tokens: 640_000,
-    workspace: "orbit-hub",
-    branch: "orbit/476-tls-renewal",
+    workspace: generatedName(476),
+    branch: generatedName(476),
     brief:
       "Renew the Hub certificate before expiry and verify the renewed certificate on the serving node.",
     objectives: objectives(
@@ -287,8 +289,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 4882,
     agent_minutes: 58,
     tokens: 1_340_000,
-    workspace: "conn-restore-thread",
-    branch: "feat/restore-thread",
+    workspace: generatedName(481),
+    branch: generatedName(481),
     brief: "Reopen the thread a user had open when the desktop app quit, scrolled to where they left it.",
     objectives: objectives(
       ["reopen", "The last open thread reopens on launch", true, { area: "desktop" }],
@@ -315,8 +317,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 4871,
     agent_minutes: 146,
     tokens: 3_420_000,
-    workspace: "conn-tool-groups",
-    branch: "orbit/487-tool-call-groups",
+    workspace: generatedName(487),
+    branch: generatedName(487),
     brief: "Group runs of the same tool call into one row that expands, so long turns stay readable.",
     objectives: objectives(
       ["group", "Three or more identical tool calls in a row show as one group", true, { area: "timeline" }],
@@ -347,8 +349,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 4874,
     agent_minutes: 37,
     tokens: 860_000,
-    workspace: "orbit-node-uptime",
-    branch: "orbit/489-node-uptime",
+    workspace: generatedName(489),
+    branch: generatedName(489),
     brief: "Show how long each node has been up on its Devices card.",
     objectives: objectives(
       ["uptime", "Each node card shows its uptime", true, { area: "devices" }],
@@ -373,8 +375,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 4879,
     agent_minutes: 49,
     tokens: 1_120_000,
-    workspace: "orbit-deploy-retry",
-    branch: "orbit/491-deploy-retry",
+    workspace: generatedName(491),
+    branch: generatedName(491),
     brief: "Let a person retry a failed deploy from its task without starting the task again.",
     objectives: objectives(
       ["retry", "A failed deploy offers Retry", true, { area: "deploy" }],
@@ -398,7 +400,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 1924,
     agent_minutes: 66,
     tokens: 2_300_000,
-    workspace: "conn-question-context",
+    workspace: generatedName(471),
+    branch: generatedName(471),
     brief:
       "Keep the agent’s last message visible when a question opens so the user can read the context before choosing an answer.",
     objectives: objectives(
@@ -429,7 +432,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     agent_minutes: 41,
     tokens: 1_260_000,
     diff: { added: 18, removed: 2 },
-    workspace: "orbit-deploy",
+    workspace: generatedName(468),
+    branch: generatedName(468),
     brief:
       "Retry deployment after a sleeping node becomes ready. The last attempt ended before the node accepted a connection.",
     objectives: objectives(
@@ -462,8 +466,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 211,
     agent_minutes: 47,
     tokens: 1_100_000,
-    workspace: "atlas-map",
-    branch: "feat/map-view",
+    workspace: generatedName(465),
+    branch: generatedName(465),
     brief: "Show the household inventory on a map and open the items stored at a selected location.",
     objectives: objectives(
       ["load-locations", "Every storage location appears on the map", true, { area: "map" }],
@@ -488,7 +492,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     agent_minutes: 31,
     tokens: 520_000,
     diff: { added: 131, removed: 44 },
-    workspace: "ledger-sync",
+    workspace: generatedName(459),
+    branch: generatedName(459),
     brief:
       "Preserve both edits after a sync conflict and identify the device that wrote each copy.",
     objectives: objectives(
@@ -582,8 +587,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     agent_minutes: 167,
     tokens: 4_600_000,
     diff: { added: 486, removed: 97 },
-    workspace: "conn-thread-search",
-    branch: "orbit/470-thread-search",
+    workspace: generatedName(470),
+    branch: generatedName(470),
     brief:
       "Search connected environments and open a matching thread.\n\n## Outcome\nOne search box finds threads in every connected environment. Picking a result opens the thread in its own environment.\n\n## Constraints\n- Keep results responsive while an environment is slow or offline.\n- Show which environment each match comes from.",
     objectives: objectives(
@@ -611,8 +616,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     agent_minutes: 96,
     tokens: 2_900_000,
     diff: { added: 1460, removed: 312 },
-    workspace: "quill-anchors",
-    branch: "orbit/490-remark-anchors",
+    workspace: generatedName(490),
+    branch: generatedName(490),
     brief: "A remark stays on the element it describes when the page reflows or the window resizes.",
     objectives: objectives(
       ["reflow", "A remark follows its element when the page reflows", true, { area: "overlay" }],
@@ -638,8 +643,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 4867,
     agent_minutes: 412,
     tokens: 12_400_000,
-    workspace: "orbit-receipts",
-    branch: "orbit/485-objective-evidence",
+    workspace: generatedName(485),
+    branch: generatedName(485),
     brief:
       "Receipts report evidence per objective instead of per step. Keep reading old receipts until every task instance writes the new format.",
     objectives: objectives(
@@ -676,8 +681,8 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     pr: 4893,
     agent_minutes: 118,
     tokens: 4_100_000,
-    workspace: "orbit-stable-lanes",
-    branch: "orbit/503-stable-lanes",
+    workspace: generatedName(503),
+    branch: generatedName(503),
     brief:
       "A rerun of a task’s checks moves its card out of In progress and back again. Keep the card where it is until the task itself moves.\n\n## Outcome\nA card changes lanes only when its task does.\n\n## Constraints\n- Compute the lane in one place, in the Hub.\n- Remove the old lane resolver with its fixtures.",
     objectives: objectives(
@@ -815,7 +820,7 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     changesCode: false,
     agent_minutes: 44,
     tokens: 940_000,
-    workspace: "orbit-disk-audit",
+    workspace: generatedName(466),
     brief:
       "Measure what fills each node’s disk and write a report that ranks what can be removed safely.\n\n## Outcome\nOne report per fleet: free space per node, the largest directories, and a cleanup list with the space each step frees.\n\n## Constraints\n- Read only: change nothing on the nodes.\n- Leave shared build caches and other checkouts’ targets alone.",
     objectives: objectives(
@@ -846,7 +851,7 @@ export const BOARD_TASKS: readonly BoardTask[] = [
     changesCode: false,
     agent_minutes: 54,
     tokens: 1_460_000,
-    workspace: "lumen-research",
+    workspace: generatedName(462),
     brief:
       "Compare how memory and search tools rank a recent match against an older, closer one, and recommend a rule for Lumen.\n\n## Outcome\nA short report with each tool’s rule, an example query, and one recommended rule with its trade-offs.",
     objectives: objectives(

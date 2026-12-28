@@ -1,6 +1,7 @@
 // What Mission Control's task page shows beyond the board's fixture: status, delivery revisions,
 // recorded usage and evidence. The states and their words come from the Hub's contract
 // (`contracts/hub-operations/src/task.rs`, `crates/ext-tasks/src/{evidence/delivery,problem}.rs`).
+import { hexOf } from "./generatedName";
 import { BOARD_NOW, findTask, taskPullRequest, type BoardTask, type TaskAgent } from "./tasksFixture";
 
 /** `DeliveryStageState`. An open pull request is `active` and reads "Open". */
@@ -84,6 +85,10 @@ export interface TaskRecord {
   readonly problem?: { readonly cause: string; readonly detail?: string };
   readonly actions: readonly string[];
   readonly blockedBy?: string;
+  /** The task it waits for before it can start. */
+  readonly waitsFor?: number;
+  /** What an agent does now, in plain words: "fixing review findings". */
+  readonly doing?: string;
   /** The instance's situation when it is not the board's awake, asleep or waking. */
   readonly instance?: { readonly label: string; readonly alarming: boolean };
   readonly usage?: RecordedUsage;
@@ -104,18 +109,12 @@ export const TASK_STATES = {
   question: 459,
   deployed: 465,
   failed: 468,
+  "to do": 474,
+  blocked: 478,
 } as const;
 
 /** A made-up commit that stays the same for the same task and revision. */
-function commit(task: BoardTask, revision: number) {
-  let seed = task.id * 7919 + revision * 104_729;
-  let sha = "";
-  while (sha.length < 40) {
-    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
-    sha += Math.floor(seed / 65_536).toString(16).padStart(4, "0").slice(-4);
-  }
-  return sha.slice(0, 40);
-}
+const commit = (task: BoardTask, revision: number) => hexOf(task.id * 7919 + revision * 104_729, 40);
 
 const minutesSince = (iso: string | undefined) =>
   iso === undefined ? 0 : Math.round((Date.parse(BOARD_NOW) - Date.parse(iso)) / 60_000);
@@ -161,6 +160,7 @@ const explicit: Record<number, (task: BoardTask) => Partial<TaskRecord>> = {
     const sha = commit(task, 1);
     return {
       status: { label: "Working", tone: "working" },
+      doing: "fixing review findings",
       actions: ["Start", "Cancel task"],
       blockedBy: "Merge refused for now",
       usage: { input: 22_100_000, output: 97_000, cost: 12.88 },
@@ -329,6 +329,13 @@ const explicit: Record<number, (task: BoardTask) => Partial<TaskRecord>> = {
       ],
     };
   },
+  481: () => ({ doing: "resolving a merge conflict" }),
+  // To do, and it cannot start before another task is done.
+  478: () => ({
+    status: { label: "Waiting to start", tone: "waiting" },
+    blockedBy: "ORB-295 is not completed",
+    waitsFor: 489,
+  }),
   // Its instance could not wake because it is gone: an alarming state.
   489: () => ({ instance: { label: "Missing", alarming: true } }),
   // It ended before anything was published, so there is no revision and no pull request.
