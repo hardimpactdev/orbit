@@ -2659,7 +2659,7 @@ async fn an_unfinished_departure_ends_before_the_next_route_or_after_a_restart(a
     let op = detach_mail_member(&s).await;
     assert_eq!(op["status"], "failed", "{op}");
     assert!(!proxies(&s, INBOX), "the Router let go of it all the same");
-    assert_eq!(departing().await, ["mmail"]);
+    assert_eq!(departing().await, [("mmail".to_owned(), 1)]);
 
     let (_, _, sites) = mail_config(&s);
     let create = async |domain: &str| {
@@ -2688,6 +2688,66 @@ async fn an_unfinished_departure_ends_before_the_next_route_or_after_a_restart(a
     crate::operations::clusters::resume_departures(crate::AppState::clone(&s)).await;
     assert!(mail_config(&s).0 > cleared);
     assert!(departing().await.is_empty());
+}
+
+/// The hub serves the new zone and the detach waits for cached answers to expire: converging the holder's sites, or a
+/// peer policy push, leaves the Router's way in open. The detach closes it itself.
+#[laravel::test(app = router_agent)]
+async fn a_converge_during_a_detach_leaves_both_mailpit_paths_open(app: Application) {
+    let s = state(&app).await;
+    routed_mail_member(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let before = agent.runs().len();
+    agent.hold_kind(orbit_proto::action::VPN_CONVERGE);
+    let body = Some(json!({"force": true}));
+    let path = "/api/v1/clusters/1/nodes/mmail";
+    let (status, detach) = call(&s, Method::DELETE, path, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{detach}");
+    agent.wait_for_held_receipt().await;
+    // The hub took the holder's own address, and the membership is gone.
+    announced(&agent.runs().split_off(before), "10.44.0.12");
+    assert!(clusters::for_member("mmail").await.unwrap().is_none());
+
+    let converge = async || {
+        let body = Some(json!({"node": "mmail"}));
+        let path = "/api/v1/routes/converge";
+        let op = router_operation(&s, Method::POST, path, body, "route.caddy_converge").await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    };
+    converge().await;
+    crate::vpn::sync_cluster_peers_now(&s).await;
+    let runs = agent.runs().split_off(before);
+    let configs = configurations(&runs, "mmail");
+    assert_eq!(configs.len(), 1, "{configs:?}");
+    assert_both_paths(&configs[0].1);
+    let doors = lan_doors(&runs);
+    assert!(!doors.is_empty(), "the policy push reached the holder");
+    for (_, sources) in &doors {
+        assert_eq!(sources, &["192.168.6.10"], "{doors:?}");
+    }
+    assert!(!clusters::departing_nodes().await.unwrap().is_empty());
+
+    s.bus.release_held();
+    let id = detach["data"]["id"].as_str().unwrap();
+    let op = crate::api::tests::finished(&s, id).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = agent.runs().split_off(before);
+    let configs = configurations(&runs, "mmail");
+    assert_eq!(configs.len(), 2, "{configs:?}");
+    assert!(configs[1].1.is_null());
+    assert!(lan_doors(&runs).last().unwrap().1.is_empty());
+    assert!(clusters::departing_nodes().await.unwrap().is_empty());
+
+    // A departure a failed change left is a converge's to finish, with the firewall rule.
+    clusters::record_departure(1, "mmail", Utc::now())
+        .await
+        .unwrap();
+    let before = agent.runs().len();
+    converge().await;
+    let runs = agent.runs().split_off(before);
+    assert!(configurations(&runs, "mmail")[0].1.is_null());
+    assert!(lan_doors(&runs).last().unwrap().1.is_empty());
+    assert!(clusters::departing_nodes().await.unwrap().is_empty());
 }
 
 /// Direct mode closes the holder's LAN door with the Router, and leaving direct mode opens it before the Router's probe.

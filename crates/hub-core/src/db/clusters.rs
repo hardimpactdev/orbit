@@ -381,13 +381,13 @@ pub async fn departures(node: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
-/// The nodes that have yet to drop a former Cluster's configuration.
-pub async fn departing_nodes() -> Result<Vec<String>> {
-    sql("SELECT DISTINCT node FROM cluster_departures ORDER BY node")?
+/// The nodes that have yet to drop a former Cluster's configuration, each with that Cluster.
+pub async fn departing_nodes() -> Result<Vec<(String, i64)>> {
+    sql("SELECT node, cluster_id FROM cluster_departures ORDER BY node, cluster_id")?
         .select()
         .await?
         .iter()
-        .map(|r| r.try_get(0))
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
         .collect()
 }
 

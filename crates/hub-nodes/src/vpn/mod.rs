@@ -363,7 +363,9 @@ async fn desired(
         settings.listen_port,
         node_states,
     );
-    let cluster_lan_allows = cluster_lan_allows(&nodes, &clusters, settings.listen_port);
+    let departing = db::clusters::departing_nodes().await?;
+    let cluster_lan_allows =
+        cluster_lan_allows(&nodes, &clusters, &departing, settings.listen_port);
     let peers = imported_peers
         .into_iter()
         .chain(nodes.into_iter().filter_map(|n| {
@@ -476,13 +478,17 @@ fn cluster_lan_peers(
 /// Inbound LAN allow rules for each Cluster member with a private `lan_ip`:
 /// - UDP on `listen_port` from every other Cluster member's `lan_ip`;
 /// - TCP on the member's effective Caddy HTTP and HTTPS ports from the Cluster Router's `lan_ip`.
+///
+/// A node in `departing` (with the Cluster) is no member, but the Router may still bring it visitors: it keeps the TCP
+/// rules until its departure ends.
 fn cluster_lan_allows(
     nodes: &[db::Node],
     clusters: &[db::clusters::Cluster],
+    departing: &[(String, i64)],
     listen_port: u16,
 ) -> BTreeMap<String, Vec<ClusterLanAllow>> {
     let by_name: BTreeMap<&str, &db::Node> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, BTreeSet<ClusterLanAllow>> = BTreeMap::new();
     let wg_port = NonZeroU16::new(listen_port);
     for cluster in clusters {
         let members: Vec<(&db::Node, Ipv4Addr)> = cluster
@@ -505,18 +511,31 @@ fn cluster_lan_allows(
             })
             .collect();
         for &(member, _) in &members {
-            let mut allows = BTreeSet::new();
             if let Some(port) = wg_port {
                 for &(other, other_lan) in &members {
                     if other.name != member.name {
-                        allows.insert(ClusterLanAllow {
-                            source: other_lan,
-                            protocol: ClusterLanProtocol::Udp,
-                            port,
-                        });
+                        out.entry(member.name.clone())
+                            .or_default()
+                            .insert(ClusterLanAllow {
+                                source: other_lan,
+                                protocol: ClusterLanProtocol::Udp,
+                                port,
+                            });
                     }
                 }
             }
+        }
+        let departing = departing
+            .iter()
+            .filter(|(_, id)| *id == cluster.id)
+            .filter_map(|(name, _)| by_name.get(name.as_str()).copied())
+            .filter(|node| {
+                node.lan_ip
+                    .as_deref()
+                    .and_then(crate::lan::private_host)
+                    .is_some()
+            });
+        for member in members.iter().map(|&(member, _)| member).chain(departing) {
             let caddy_http = member
                 .settings
                 .caddy_http_port
@@ -531,20 +550,21 @@ fn cluster_lan_allows(
                         .into_iter()
                         .filter_map(NonZeroU16::new)
                     {
-                        allows.insert(ClusterLanAllow {
-                            source: router_lan,
-                            protocol: ClusterLanProtocol::Tcp,
-                            port,
-                        });
+                        out.entry(member.name.clone())
+                            .or_default()
+                            .insert(ClusterLanAllow {
+                                source: router_lan,
+                                protocol: ClusterLanProtocol::Tcp,
+                                port,
+                            });
                     }
                 }
             }
-            if !allows.is_empty() {
-                out.insert(member.name.clone(), allows.into_iter().collect());
-            }
         }
     }
-    out
+    out.into_iter()
+        .map(|(node, allows)| (node, allows.into_iter().collect()))
+        .collect()
 }
 
 /// The members of active Clusters, whose private Routes only a stored Cluster answer may publish.
@@ -1484,9 +1504,12 @@ async fn lan_allows_for(
         clusters.retain(|cluster| cluster.id != planned.id);
         clusters.push(planned);
     }
-    Ok(cluster_lan_allows(&nodes, &clusters, listen_port)
-        .remove(node)
-        .unwrap_or_default())
+    let departing = db::clusters::departing_nodes().await?;
+    Ok(
+        cluster_lan_allows(&nodes, &clusters, &departing, listen_port)
+            .remove(node)
+            .unwrap_or_default(),
+    )
 }
 
 /// Has `node`'s firewall admit the Routers of the Cluster as `planned`, before a Router depends on reaching it over the

@@ -722,7 +722,8 @@ pub struct Hooks {
     pub verify_darwin_agent_pin: Option<VerifyDarwinAgentPin>,
     pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
-    /// Has a node drop the configuration of a Cluster it left, if an earlier attempt failed.
+    /// Has a node drop the configuration of a Cluster it left, if an earlier attempt failed. Leaves a membership change
+    /// that still runs alone.
     pub clear_departed_clusters: Option<ClearDepartedClusters>,
     /// Whether the `dns` holder has yet to apply the private DNS zone as the records give it now.
     pub dns_outstanding: Option<DnsOutstanding>,
