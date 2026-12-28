@@ -4501,3 +4501,140 @@ async fn cleared_pr_head_retry_does_not_suppress_later_bare_eviction_recovery() 
         .await;
     }
 }
+
+/// On an evicted merge group with an unfinished sibling check, a denied rerun leaves `Claimed` and
+/// `check_failed` attention: repeated ticks must not promote `Claimed` to `Pending` or withdraw and
+/// re-raise attention without evidence of a newer attempt, and must clear once a newer attempt is
+/// confirmed or the group recovers green.
+#[tokio::test]
+async fn evicted_group_denied_rerun_with_unfinished_sibling_keeps_claimed_and_attention_stable() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = feedback_group(&s, &github).await[0].0;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions.clear();
+            gh.commits.insert(
+                GROUP,
+                vec![failure("lint"), ("sibling", "in_progress", None)],
+            );
+            gh.workflow_runs.insert("lint", 7);
+            gh.workflow_runs.insert("sibling", 8);
+            // Make `lint` fail during checkout (`Whose::Infrastructure`) so Orbit claims a rerun,
+            // while GitHub denies the rerun (403) leaving `Claimed` + `check_failed` attention.
+            gh.ci.raw_logs = HashMap::from([(
+                "lint",
+                "fatal: unable to access: The requested URL returned error: 503\n##[error]exit 128\n"
+                    .into(),
+            )]);
+            gh.ci.steps = Some(json!([
+                {"name": "Set up job", "conclusion": "success"},
+                {"name": "Run actions/checkout@v7", "conclusion": "failure"},
+                {"name": "Test", "conclusion": "skipped"},
+            ]));
+            gh.ci.rerun_status = Some(403);
+        }
+        evict(&s, true).await;
+        rounds_settled(&app, &[task]).await;
+        for op in operations("tasks.ci_retry").await {
+            settled(&app, op.id, task).await;
+        }
+        crate::extensions::settle_background().await;
+
+        let retry_state = async || -> String {
+            db::sql("SELECT state FROM task_ci_retries WHERE pull_request = 61 AND head_sha = ?1")
+                .unwrap()
+                .bind(HEAD)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let attention_events = async || -> i64 {
+            db::sql("SELECT COUNT(*) FROM task_attention_events WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        assert_eq!(retry_state().await, "claimed");
+        let (_, initial) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(initial["data"]["needs_attention"], true, "{initial}");
+        assert_eq!(
+            initial["data"]["attention"]["reason"], "check_failed",
+            "{initial}"
+        );
+        let initial_since = initial["data"]["attention"]["since"].clone();
+        let initial_message = initial["data"]["attention"]["message"].clone();
+        assert!(
+            initial_message
+                .as_str()
+                .unwrap()
+                .contains("GitHub refused to run"),
+            "{initial_message}"
+        );
+        assert_eq!(attention_events().await, 1);
+
+        // Wait briefly so any withdraw+reflag cycle would alter `attention.since` or open a new event.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        for _ in 0..2 {
+            tick().await;
+            crate::extensions::settle_background().await;
+            assert_eq!(retry_state().await, "claimed");
+            let (_, after) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            assert_eq!(after["data"]["needs_attention"], true, "{after}");
+            assert_eq!(
+                after["data"]["attention"]["since"], initial_since,
+                "{after}"
+            );
+            assert_eq!(
+                after["data"]["attention"]["message"], initial_message,
+                "{after}"
+            );
+            assert_eq!(attention_events().await, 1);
+            assert!(repairs(&s, task).await.is_empty());
+        }
+
+        // Once a newer attempt (attempt 2) is actually running on run 7, `Claimed` promotes to
+        // `Pending` and the denied-rerun attention withdraws while it runs.
+        {
+            let mut gh = github.lock().unwrap();
+            gh.ci.reruns = 1;
+            gh.commits.insert(
+                GROUP,
+                vec![
+                    failure("lint"),
+                    ("build", "in_progress", None),
+                    ("sibling", "in_progress", None),
+                ],
+            );
+            gh.workflow_runs.insert("build", 7);
+        }
+        tick().await;
+        crate::extensions::settle_background().await;
+        assert_eq!(retry_state().await, "pending");
+        let (_, running) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(running["data"]["needs_attention"], false, "{running}");
+
+        // When the merge group turns green, the retry settles to `cleared`.
+        github.lock().unwrap().commits.insert(
+            GROUP,
+            vec![
+                ("lint", "completed", Some("success")),
+                ("build", "completed", Some("success")),
+                ("sibling", "completed", Some("success")),
+            ],
+        );
+        tick().await;
+        crate::extensions::settle_background().await;
+        assert_eq!(retry_state().await, "cleared");
+        let (_, cleared) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(cleared["data"]["needs_attention"], false, "{cleared}");
+    })
+    .await;
+}

@@ -96,10 +96,16 @@ impl<'a> Target<'a> {
                 retry::settle(self.pull(), self.head.as_str(), State::Pending).await?;
             }
             if !row.overdue(Utc::now()) {
+                withdraw_question(self.task).await?;
                 return Ok(());
             }
             NOT_FINISHED
         } else if row.state == State::Claimed {
+            // Preserve an existing `check_failed` question (such as a denied rerun explanation)
+            // rather than overwriting it with the generic lost-answer headline on later ticks.
+            if asked(&tasks::find(self.task).await?) {
+                return Ok(());
+            }
             "Orbit asked GitHub to run a failure this change did not cause once more and got no clear answer. It does not ask again. Look at the run on GitHub, and give the GitHub App Actions write access if it lacks it."
         } else if row.overdue(Utc::now()) {
             "the one rerun of a failure this change did not cause has not started. Look at the run on GitHub."
@@ -291,6 +297,11 @@ pub(super) async fn refresh(
             target.leave_queue().await?;
             target.ask(NOT_FINISHED, &row.evidence, "").await
         }
+        // A destroyed merge group can keep unfinished sibling checks from before GitHub evicted it,
+        // so `!ci.settled()` alone is not evidence of a newer attempt. Preserve `Claimed` and any
+        // `check_failed` attention until `route` confirms a newer attempt, the group turns green,
+        // or the PR head changes.
+        _ if using_evicted_group => Ok(()),
         Some(row) => {
             if row.state == State::Claimed {
                 // The answer was lost, yet the checks run again.
@@ -298,9 +309,6 @@ pub(super) async fn refresh(
             }
             withdraw_question(target.task).await
         }
-        // A destroyed merge group with unfinished checks is already settled by GitHub's eviction;
-        // preserve its attention until the group genuinely recovers or the PR head changes.
-        None if using_evicted_group => Ok(()),
         None => withdraw_question(target.task).await,
     }
 }

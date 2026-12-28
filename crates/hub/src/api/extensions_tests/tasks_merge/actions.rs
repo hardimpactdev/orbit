@@ -199,8 +199,9 @@ pub(super) fn head_job(github: &GitHub, name: &str) -> Option<u64> {
 
 /// The job the fixture's merge-group run reports on [`GROUP`].
 pub(super) fn group_job(github: &GitHub, name: &str) -> Option<u64> {
+    let attempt = u64::from(attempt(github) - 1) * PER_ATTEMPT;
     if let Some(job) = job_id(github, name) {
-        return Some(job);
+        return Some(job + attempt);
     }
     let index = github
         .commits
@@ -211,7 +212,7 @@ pub(super) fn group_job(github: &GitHub, name: &str) -> Option<u64> {
         .check_apps
         .get(name)
         .is_none_or(|app| app["id"] == 15368);
-    own_app.then(|| JOB + UNLOGGED + u64::try_from(index).unwrap())
+    own_app.then(|| JOB + UNLOGGED + attempt + u64::try_from(index).unwrap())
 }
 
 fn attempt(github: &GitHub) -> u32 {
@@ -245,7 +246,7 @@ fn group_run_json(github: &GitHub, id: u64) -> Value {
     });
     let ended = if failed { "failure" } else { "success" };
     json!({
-        "id": id, "run_attempt": 1, "repository": {"id": 1}, "workflow_id": 2, "path": WORKFLOW,
+        "id": id, "run_attempt": attempt(github), "repository": {"id": 1}, "workflow_id": 2, "path": WORKFLOW,
         "head_sha": GROUP, "head_branch": "gh-readonly-queue/main/pr-61-0123", "event": "merge_group",
         "status": if working { "in_progress" } else { "completed" },
         "conclusion": (!working).then_some(ended), "pull_requests": [],
@@ -417,7 +418,7 @@ async fn jobs(State(github): State<MockGitHub>, Path((id, read)): Path<(u64, u32
         job["completed_at"] = json!(Utc::now() - TimeDelta::hours(peer.hours_ago));
         vec![job]
     } else if serving_group(&github, id) {
-        if read != 1 {
+        if read != attempt(&github) {
             return StatusCode::NOT_FOUND.into_response();
         }
         github
