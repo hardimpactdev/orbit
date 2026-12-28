@@ -53,6 +53,22 @@ pub fn valid_egress(grants: &[EgressGrant]) -> bool {
         })
 }
 
+/// The most arguments a container command may carry.
+pub const MAX_COMMAND_ARGS: usize = 64;
+/// The most bytes one container command argument may carry.
+pub const MAX_COMMAND_ARG_BYTES: usize = 4096;
+
+/// Whether `command` can replace an image's `CMD`: 1 to 64 literal single-line arguments of at most 4096 bytes, the
+/// first not empty. The image's `ENTRYPOINT` decides what the arguments mean, so the first may be a subcommand, a flag
+/// or a relative path, and a later one may be empty.
+pub fn valid_command(command: &[String]) -> bool {
+    command.first().is_some_and(|first| !first.is_empty())
+        && command.len() <= MAX_COMMAND_ARGS
+        && command
+            .iter()
+            .all(|arg| arg.len() <= MAX_COMMAND_ARG_BYTES && !arg.contains(['\0', '\r', '\n']))
+}
+
 /// Startup configuration supplied by an extension for a trusted Docker image.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DockerStartup {
@@ -268,6 +284,31 @@ mod tests {
             format!("@{d}"),
         ] {
             assert_eq!(pinned_reference(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_container_command_is_literal_argv_within_the_limits() {
+        let argv = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        for good in [
+            argv(&["serve"]),
+            argv(&["--config", "/etc/app.toml"]),
+            argv(&["bin/x", "", "$HOME; `id`", "a b"]),
+            vec!["a".repeat(MAX_COMMAND_ARG_BYTES)],
+            vec!["a".to_owned(); MAX_COMMAND_ARGS],
+        ] {
+            assert!(valid_command(&good), "{good:?}");
+        }
+        for bad in [
+            vec![],
+            argv(&["", "serve"]),
+            argv(&["serve", "a\nb"]),
+            argv(&["serve", "a\rb"]),
+            argv(&["serve\0"]),
+            vec!["a".repeat(MAX_COMMAND_ARG_BYTES + 1)],
+            vec!["a".to_owned(); MAX_COMMAND_ARGS + 1],
+        ] {
+            assert!(!valid_command(&bad), "{bad:?}");
         }
     }
 

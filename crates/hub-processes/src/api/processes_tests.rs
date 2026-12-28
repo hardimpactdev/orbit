@@ -160,7 +160,8 @@ async fn create_validates_the_body_and_target(app: Application) {
     }
     let mut docker = body();
     docker["runtime"] = json!("docker");
-    // A container runs its image's own command, and needs a pinned image.
+    docker["command"] = json!([]);
+    // A container's command is left out or has arguments, and its image is pinned.
     let (status, res) = call(&s, Method::POST, P, Some(docker)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(res["error"]["code"], "validation.failed");
@@ -664,7 +665,7 @@ async fn a_docker_update_needs_a_pinned_image(app: Application) {
     for body in [
         json!({"image": "redis:8"}),
         json!({"image": "redis@sha256:ABC"}),
-        json!({"command": ["/bin/true"]}),
+        json!({"command": []}),
         json!({"restart_policy": "on-failure"}),
         json!({"health_check": {"command": []}}),
         json!({"ports": "6379"}),
@@ -931,7 +932,7 @@ async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
     let id = res["data"]["input"]["process"].as_i64().unwrap();
     let p = db::processes::get_process(id).await.unwrap().unwrap();
     assert_eq!(p.runtime, "docker");
-    // What process.create sends the agent: its docker shape, never a command.
+    // What process.create sends the agent: its docker shape, and no command when none is given.
     let params = crate::operations::processes::docker_params(&p);
     assert_eq!(params["runtime"], orbit_proto::docker::CONFINED_RUNTIME);
     assert_eq!(params["egress"], json!([]));
@@ -1933,4 +1934,204 @@ async fn stop_and_destroy_refuse_while_attached(app: Application) {
         );
         refuses(&s, id, Method::DELETE, "", None, destroy).await;
     }
+}
+
+/// Whether `node`'s agent says it runs a docker `command`.
+fn runs_commands(s: &TestState, node: &str, yes: bool) {
+    let capability = orbit_proto::PROCESS_DOCKER_COMMAND_CAPABILITY;
+    s.node_states.record_known_roles(
+        node,
+        orbit_proto::state::KnownRoles {
+            capabilities: orbit_proto::CAPABILITIES
+                .iter()
+                .filter(|c| yes || **c != capability)
+                .map(|c| (*c).to_owned())
+                .collect(),
+            ..Default::default()
+        },
+    );
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn a_docker_process_takes_replaces_and_clears_its_command(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    runs_commands(&s, "n1", true);
+    let agent = s.bus.agent().unwrap();
+    let make = async |name: &str, command: Option<Value>| {
+        let mut b = docker_body();
+        b["name"] = json!(name);
+        if let Some(command) = command {
+            b["command"] = command;
+        }
+        call(&s, Method::POST, P, Some(b)).await
+    };
+
+    // Left out or null, the image's CMD runs and nothing is stored.
+    for (name, command) in [("absent", None), ("null", Some(json!(null)))] {
+        let (status, res) = make(name, command).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let spec = stored_spec(res["data"]["input"]["process"].as_i64().unwrap()).await;
+        assert!(spec.get("command").is_none(), "{name}");
+        assert!(agent.runs().last().unwrap().params.get("command").is_none());
+    }
+    let recorded = operation_count().await;
+    for bad in [
+        json!([]),
+        json!([""]),
+        json!(["serve", "a\nb"]),
+        json!("serve"),
+    ] {
+        let (status, res) = make("bad", Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {res}");
+        assert_eq!(code(&res), "validation.failed");
+        assert!(
+            res["error"]["details"]["command"].is_array(),
+            "{bad}: {res}"
+        );
+    }
+    assert_eq!(operation_count().await, recorded);
+
+    let serve = json!(["serve", "--name=a b"]);
+    let (status, res) = make("served", Some(serve.clone())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(
+        wait(&s, res["data"]["id"].as_str().unwrap()).await["status"],
+        "succeeded"
+    );
+    let id = res["data"]["input"]["process"].as_i64().unwrap();
+    assert_eq!(agent.runs().last().unwrap().params["command"], serve);
+    let uri = format!("{P}/{id}");
+    let (_, shown) = call(&s, Method::GET, &uri, None).await;
+    let config = &shown["data"]["runtime_config"];
+    assert_eq!(config["command"], serve);
+    assert_eq!(config["environment"]["REDIS_PASSWORD"], "[REDACTED]");
+
+    // Each update: the patch, the command stored after it, and whether the node gets an order.
+    let other = json!(["bin/other"]);
+    for (patch, stored, sent) in [
+        (json!({"restart_on_deploy": false}), Some(&serve), false),
+        (json!({"command": serve}), Some(&serve), false),
+        (json!({"restart_policy": "never"}), Some(&serve), true),
+        (json!({"command": other}), Some(&other), true),
+        (json!({"command": null}), None, true),
+        (json!({"command": null}), None, false),
+    ] {
+        let before = agent.runs().len();
+        updates(&s, id, patch.clone()).await;
+        assert_eq!(stored_spec(id).await.get("command"), stored, "{patch}");
+        let runs = agent.runs();
+        assert_eq!(runs.len() - before, usize::from(sent), "{patch}");
+        if sent {
+            let run = runs.last().unwrap();
+            assert_eq!(run.kind, orbit_proto::action::PROCESS_UPDATE);
+            assert_eq!(run.params.get("command"), stored, "{patch}");
+        }
+    }
+    let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"command": []}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    crate::api::tests::assert_operations_hold_none_of(&["hunter2"]).await;
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn a_docker_command_is_refused_unchanged_for_an_agent_that_cannot_run_it(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    let agent = s.bus.agent().unwrap();
+    let id = recorded(
+        "docker",
+        json!({"image": service_image("a"), "command": ["serve"]}),
+    )
+    .await;
+    db::processes::set_state(id, "active", None, Some("running"), Utc::now())
+        .await
+        .unwrap();
+    let uri = format!("{P}/{id}");
+    let mut create = docker_body();
+    create["command"] = json!(["serve"]);
+    let before = (stored_spec(id).await, operation_count().await);
+
+    // An agent that never reported is refused as one that reported no such capability.
+    for reported in [false, true] {
+        if reported {
+            runs_commands(&s, "n1", false);
+        }
+        for (method, uri, body) in [
+            (Method::POST, P, create.clone()),
+            (Method::PATCH, uri.as_str(), json!({"command": ["other"]})),
+            (
+                Method::PATCH,
+                uri.as_str(),
+                json!({"image": service_image("b")}),
+            ),
+        ] {
+            let (status, res) = call(&s, method, uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}: {res}");
+            assert_eq!(code(&res), "process.docker_command_unsupported");
+            let message = res["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with("node n1's orbit-agent"), "{message}");
+        }
+    }
+    assert_eq!((stored_spec(id).await, operation_count().await), before);
+    let owner = db::processes::Owner::Node("n1".into());
+    assert!(
+        db::processes::find_by_name(&owner, "redis")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The order itself is held back too, when the agent changed after the request was admitted.
+    let mut spec = before.0.clone();
+    spec["command"] = json!(["other"]);
+    let state = app.resolve::<crate::AppState>().await;
+    let refused = crate::operations::processes::update((*state).clone(), json!({"spec": spec}), id)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "process.docker_command_unsupported");
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    assert_eq!(
+        (Value::Object(p.spec), p.status.as_str()),
+        (before.0, "active")
+    );
+    assert!(agent.runs().is_empty(), "{:?}", agent.runs());
+
+    // What sends no command still works: metadata alone, and back to the image's CMD.
+    updates(
+        &s,
+        id,
+        json!({"restart_on_deploy": false, "command": ["serve"]}),
+    )
+    .await;
+    assert!(agent.runs().is_empty());
+    updates(&s, id, json!({"command": null})).await;
+    assert_eq!(agent.runs().len(), 1);
+    // A systemd Process always has a command, and every agent runs it.
+    let (status, res) = call(&s, Method::POST, P, Some(body())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn an_extension_managed_container_refuses_a_command(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    runs_commands(&s, "n1", true);
+    let id = recorded(
+        "docker",
+        json!({"image": service_image("a"),
+               "startup": {"command": ["--managed"], "files": {}, "host_network": false}}),
+    )
+    .await;
+    let before = (stored_spec(id).await, operation_count().await);
+    for command in [json!(["serve"]), json!(null)] {
+        let uri = format!("{P}/{id}");
+        let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"command": command}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert!(res["error"]["details"]["command"].is_array(), "{res}");
+    }
+    assert_eq!((stored_spec(id).await, operation_count().await), before);
 }

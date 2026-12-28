@@ -161,6 +161,28 @@ export async function dockerEgress(w: World, observations: Observations, node: N
   expect(show(actor).runtime_config.egress).toEqual([]);
   await check(false, "revoked");
 
+  // A command replaces the image's CMD word for word, survives a restart and a failed update, and null brings the
+  // CMD back. The entrypoint stays.
+  const argv = () => ["Entrypoint", "Cmd"].map((key) => JSON.parse(inspect(mine, `{{json .Config.${key}}}`)));
+  const stock = argv();
+  const command = ["httpd", "-f", "-vv", "-p", "80", "-r", "$HOME; `id`", "-h", "/www"];
+  await update({ command });
+  expect(argv()).toEqual([stock[0], command]);
+  expect(show(actor).runtime_config.command).toEqual(command);
+  expect(page()).toBe("two");
+  const kept = inspect(mine, "{{.Id}}");
+  await update({ command });
+  await step(actor, "stop");
+  await step(actor, "start");
+  await update({ command: ["false"] }, { status: "failed", code: "process.upgrade_rolled_back" });
+  expect(inspect(mine, "{{.Id}}")).toBe(kept);
+  expect(argv()).toEqual([stock[0], command]);
+  expect(show(actor).runtime_config.command).toEqual(command);
+  await update({ command: null });
+  expect(argv()).toEqual(stock);
+  expect(show(actor).runtime_config).not.toHaveProperty("command");
+  expect(page()).toBe("two");
+
   const parked = await make("parked", { start: false, egress: grants.slice(0, 1) });
   expect(inspect(container(parked, "parked"), "{{.State.Status}}")).toBe("created");
   for (const id of [actor, sibling, parked]) {

@@ -640,6 +640,9 @@ async fn create_operation(
         if let Owner::Instance(i) = body.owner {
             check_instance_port_conflict(i, None, &body.spec).await?;
         }
+        if body.runtime == "docker" {
+            require_docker_command(state, &node, &body.spec)?;
+        }
         let (target_type, target_id, instance_id) = match &body.owner {
             Owner::Node(n) => ("node", json!(n), None),
             Owner::Instance(i) => ("instance", json!(i), Some(*i)),
@@ -840,6 +843,12 @@ fn docker_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String
             "Provide a list for an ordinary Docker Process.",
         ));
     }
+    if body.contains_key("command") && p.spec.contains_key("startup") {
+        return Err(ApiError::validation(
+            "command",
+            "is not allowed: the owning extension sets this Process's command",
+        ));
+    }
     let mut spec = p.spec.clone();
     for (k, v) in body.iter().filter(|(k, _)| *k != "runtime" && *k != "tool") {
         if v.is_null() {
@@ -947,7 +956,7 @@ pub async fn reconcile_docker(
             spec: spec.clone(),
             ..p.clone()
         };
-        if p.status == "active" && !jobs::agent_spec_changed(&p, &candidate) {
+        if !jobs::contacts_node(&p, &candidate) {
             return Ok(None);
         }
         guard_process(&p, Some(&spec), false).await?;
@@ -977,6 +986,21 @@ pub async fn reconcile_docker(
     };
     operations::run(state, op.clone(), move |s| jobs::update(s, payload, id));
     Ok(Some(op))
+}
+
+/// `409 process.docker_command_unsupported` when `spec` has a `command` and `node`'s agent cannot run it: refused before
+/// anything is recorded.
+fn require_docker_command(
+    state: &AppState,
+    node: &str,
+    spec: &Map<String, Value>,
+) -> ApiResult<()> {
+    if spec.contains_key("command")
+        && let Some(reason) = jobs::docker_command_refusal(state, node)
+    {
+        return Err(ApiError::conflict(jobs::DOCKER_COMMAND_UNSUPPORTED, reason));
+    }
+    Ok(())
 }
 
 async fn update_operation(
@@ -1041,6 +1065,15 @@ async fn update_operation(
             },
         );
         guard_process(&p, Some(&spec), false).await?;
+        if p.runtime == "docker" {
+            let candidate = Process {
+                spec: spec.clone(),
+                ..p.clone()
+            };
+            if jobs::contacts_node(&p, &candidate) {
+                require_docker_command(state, &p.node, &spec)?;
+            }
+        }
         if let Some(i) = p.instance_id {
             check_instance_port_conflict(i, Some(p.id), &spec).await?;
         }

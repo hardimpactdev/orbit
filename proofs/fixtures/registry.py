@@ -58,7 +58,8 @@ def build(folder, name):
         'architecture': 'amd64', 'os': 'linux', 'rootfs': {'type': 'layers', 'diff_ids': [digest(plain)]},
         # Foreground, with one line per request on stderr. As the first process of a container busybox ignores a
         # polite signal, and every stop would wait ten seconds for the other one.
-        'config': {'StopSignal': 'SIGKILL', 'Cmd': ['/bin/busybox', 'httpd', '-f', '-vv', '-p', '80', '-h', '/www'], 'Env': ['PATH=/bin']},
+        # The entrypoint takes a subcommand, so a Process `command` replaces only what follows it.
+        'config': {'StopSignal': 'SIGKILL', 'Entrypoint': ['/bin/busybox'], 'Cmd': ['httpd', '-f', '-vv', '-p', '80', '-h', '/www'], 'Env': ['PATH=/bin']},
     }).encode()
     describe = lambda kind, data: {'mediaType': kind, 'digest': digest(data), 'size': len(data)}
     manifest = json.dumps({

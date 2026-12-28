@@ -163,10 +163,35 @@ pub fn target(p: &Process) -> Value {
     t
 }
 
+/// The code of a docker `command` for an agent that cannot run it.
+pub const DOCKER_COMMAND_UNSUPPORTED: &str = "process.docker_command_unsupported";
+
+/// Why `node` cannot be sent a docker `command`: its agent has not said in its last report that it runs one
+/// ([`orbit_proto::PROCESS_DOCKER_COMMAND_CAPABILITY`]). Asked before a change is recorded and again before its order is
+/// sent.
+pub fn docker_command_refusal(state: &AppState, node: &str) -> Option<String> {
+    let runs = state
+        .node_states
+        .known_roles(node)
+        .supports(orbit_proto::PROCESS_DOCKER_COMMAND_CAPABILITY);
+    (!runs).then(|| {
+        format!(
+            "node {node}'s orbit-agent has not reported that it runs a Docker command; update the agent, then try again"
+        )
+    })
+}
+
 // Older agents parse a confined order as a systemd request and refuse it. Keep the
 // refusal (and previous spec), and identify the target prerequisite in the Operation.
 async fn send_spec(state: &AppState, node: &str, action: &str, params: Value) -> JobResult {
     let confined = params["runtime"] == orbit_proto::docker::CONFINED_RUNTIME;
+    // A systemd order names no runtime, and every agent runs its command.
+    if (confined || params["runtime"] == "docker")
+        && params.get("command").is_some()
+        && let Some(reason) = docker_command_refusal(state, node)
+    {
+        return Err(JobError::coded(DOCKER_COMMAND_UNSUPPORTED, reason));
+    }
     send_action(state, node, action, params).await.map_err(|error| {
         let older_agent = error.message().contains("missing field `command`")
             || error.message().contains("process.update changes a docker Process");
@@ -248,7 +273,7 @@ pub fn docker_update_params(previous: &Process, candidate: &Process) -> Value {
 /// Whether changing `previous` to `candidate` alters any field the node agent applies to the unit
 /// or container. Hub-only fields (`restart_on_deploy`, `health_check`, `tool`, and similar)
 /// need no node contact when the Process is already `active`.
-pub(crate) fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
+fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
     if previous.runtime == "docker" {
         let normalize = |spec: &Map<String, Value>| {
             let mut m = crate::api::processes::docker::agent_spec(spec);
@@ -287,6 +312,12 @@ pub(crate) fn agent_spec_changed(previous: &Process, candidate: &Process) -> boo
     }
 }
 
+/// Whether changing `previous` to `candidate` sends the node an order: an `active` Process whose agent spec stays the
+/// same is only recorded.
+pub(crate) fn contacts_node(previous: &Process, candidate: &Process) -> bool {
+    previous.status != "active" || agent_spec_changed(previous, candidate)
+}
+
 /// process.update: sends the candidate spec in `payload` (`{spec, tool?}`, held only in this task) to the agent
 /// and writes it (and any Tool change) to the Process record only when the agent reports success.
 /// A systemd Process's unit converges through `process.create`; a docker Process's container is
@@ -316,7 +347,7 @@ pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
             apply_update(id, &spec, tool, out["state"].as_str()).await?;
             return Ok(out);
         }
-        if p.status == "active" && !agent_spec_changed(&p, &candidate) {
+        if !contacts_node(&p, &candidate) {
             apply_update(id, &spec, tool, p.runtime_status.as_deref()).await?;
             return Ok(json!({"changed": false, "state": p.runtime_status}));
         }
@@ -335,7 +366,7 @@ pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
         }
         return res.map_err(|e| e.map_message(|text| format!("process {}: {text}", p.name)));
     }
-    if p.status == "active" && !agent_spec_changed(&p, &candidate) {
+    if !contacts_node(&p, &candidate) {
         apply_update(id, &spec, tool, p.runtime_status.as_deref()).await?;
         return Ok(json!({"changed": false, "state": p.runtime_status}));
     }
@@ -395,10 +426,11 @@ async fn apply_update(
     .map_err(db_err)
 }
 
-/// The agent's codes for a `process.create` or `process.update` that left the Process as it was: refused before any
-/// change (a request, account, unit or target that does not pass its checks), or a replaced unit put back with its
-/// previous state (`process.activation_failed`).
+/// The codes of a `process.create` or `process.update` that left the Process as it was: never sent
+/// ([`DOCKER_COMMAND_UNSUPPORTED`]), refused by the agent before any change (a request, account, unit or target that does
+/// not pass its checks), or a replaced unit put back with its previous state (`process.activation_failed`).
 const UNCHANGED: &[&str] = &[
+    DOCKER_COMMAND_UNSUPPORTED,
     "process.invalid",
     "process.candidate_invalid",
     "process.name_collision",
@@ -1260,6 +1292,35 @@ mod tests {
             runtime_status: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_docker_command_added_changed_or_cleared_is_an_agent_change() {
+        let with = |command: Option<Value>| {
+            let mut p = process(None);
+            p.runtime = "docker".into();
+            p.status = "active".into();
+            p.spec = Map::from_iter([("image".to_owned(), json!("redis"))]);
+            if let Some(command) = command {
+                p.spec.insert("command".into(), command);
+            }
+            p
+        };
+        let (none, one, two) = (
+            with(None),
+            with(Some(json!(["serve"]))),
+            with(Some(json!(["serve", "-v"]))),
+        );
+        for (from, to, changed) in [
+            (&none, &one, true),
+            (&one, &two, true),
+            (&one, &none, true),
+            (&none, &none, false),
+            (&one, &one, false),
+        ] {
+            assert_eq!(agent_spec_changed(from, to), changed);
+            assert_eq!(contacts_node(from, to), changed);
         }
     }
 

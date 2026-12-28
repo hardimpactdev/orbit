@@ -24,8 +24,8 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation.fai
 | `target_type` | yes | `node` or `instance`. |
 | `target_id` | yes | The node name, or the numeric Instance ID. |
 | `name` | yes | 1 to 63 lowercase letters, digits, or inner hyphens. Unique per owner. |
-| `runtime` | yes | `systemd` (on a node or in an Instance) or `docker` (on a node only; requires a pinned `image` and runs the image's own command). |
-| `command` | yes (`systemd`) | 1 to 64 argument strings (at most 4096 characters each, without line breaks or NUL bytes), starting with an absolute path. For an Instance, the first argument may be a program name such as `php`, which resolves to the node's PHP build or the container's `PATH`. Refused for `docker` (a container runs its image's own command). |
+| `runtime` | yes | `systemd` (on a node or in an Instance) or `docker` (on a node only; requires a pinned `image`). |
+| `command` | yes (`systemd`) | 1 to 64 argument strings (at most 4096 bytes each, without line breaks or NUL bytes). For `systemd`, the first is an absolute path; for an Instance, it may also be a program name such as `php`, which resolves to the node's PHP build or the container's `PATH`. For `docker`, optional literal arguments that replace the image's `CMD`; see [Docker command](#docker-command). |
 | `image` | yes (`docker`) | Pinned image reference (`repository@sha256:<64 lowercase hex>`). Allowed only for `docker` on a node. A tag before the digest (`redis:7@sha256:…`) is dropped, since Docker pulls by the digest alone; only the registry host may carry a `:port`. |
 | `working_directory` | no | A canonical absolute path: no empty, `.` or `..` segment (so no trailing slash or `//`) and no control characters, at most 4096 bytes. Defaults to the home folder of the unit's account on a node, and to the application folder (such as `/srv/workspace`) in an Instance. `systemd` only. An Instance's Process also reads the application's `.env` (`APP_URL`, `DB_*`, `REVERB_*` and the rest) when it exists; its own `environment` values come after and win. |
 | `environment` | no | Up to 100 variables (valid identifier names; values at most 4096 characters without line breaks or NUL bytes). Orbit stores them encrypted at rest, seals them to the node's X25519 key in the NATS order, writes them to a root-only file (mode `0600`) on the node or in the container, never puts them in the unit file, and redacts them in every answer and in logs. |
@@ -40,7 +40,24 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation.fai
 | `start` | no | `true` (default) starts and enables the Process. `false` installs it stopped and disabled. |
 | `tool` | no | The [Tool](/concepts/tools) this Process runs: its numeric ID, or its package name when the node has one Tool with that package. The Tool must be on the Process's node and cannot be the agent Tool. A write that changes the Tool cycles and checks this Process, and [`tool:remove`](/api/tool/remove) refuses the Tool while the Process names it. Only a systemd Process takes a Tool: a docker Process upgrades through its image. |
 
-`image`, `ports`, and `volumes` belong to Docker Processes and are refused for `systemd`. `command`, `working_directory`, `user`, and `required_mount_paths` belong to `systemd` Processes and are refused for `docker`.
+`image`, `ports`, and `volumes` belong to Docker Processes and are refused for `systemd`. `working_directory`, `user`, and `required_mount_paths` belong to `systemd` Processes and are refused for `docker`.
+
+## Docker command
+
+Some images have an `ENTRYPOINT` that expects a subcommand. Send `command` to give it one:
+
+```sh
+curl -H "Content-Type: application/json" \
+  -d '{"target_type":"node","target_id":"node-1","name":"api","runtime":"docker",
+       "image":"ghcr.io/acme/api@sha256:<64 hex>","command":["serve","--port","8080"]}' \
+  https://hub.example/api/v1/processes
+```
+
+The list replaces the image's `CMD` and keeps its `ENTRYPOINT`. Docker gets every argument exactly as you send it: no shell runs, and `$NAME`, quotes and globs have no special meaning. The first argument must not be empty, but it may be a flag or a relative path, and later arguments may be empty. Leave `command` out, or send `null`, to run the image's own `CMD`. An empty list is refused (`422 validation.failed`).
+
+- **Shell-form `ENTRYPOINT`:** Docker ignores `CMD` when an image declares its `ENTRYPOINT` as a shell string (`ENTRYPOINT serve`) instead of a list (`ENTRYPOINT ["serve"]`), so `command` has no effect on such an image.
+- **Not secret:** API responses show `command` as stored, and `docker inspect` shows it on the node. Put secrets in `environment`.
+- **Agent support:** The node's `orbit-agent` must report the capability `process.docker_command`. Otherwise the request is refused with `409 process.docker_command_unsupported` and nothing is recorded.
 
 ## Processes in an Instance container
 
@@ -99,6 +116,7 @@ The node has up to 25 minutes to pull the image and create a `docker` Process; a
 | `409` | `process.name_taken` | Another Process of this owner already uses this name. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.create` request. |
 | `409` | `process.container_port_conflict` | The Process would use port 5173 in an Instance container that already runs a development-server preset Process, or a second development-server preset; one container holds one dev server. |
+| `409` | `process.docker_command_unsupported` | The body has a Docker `command`, and the node's `orbit-agent` has not reported that it can run one. Update the agent first. |
 | `409` | `process.operation_busy` | Another change of the Instance or of another of its Processes ran for the whole 30-second wait. Retry the request. |
 | `409` | `process.target_inactive` | The target Instance is asleep or not `active`. Wake the Instance before running Process actions. |
 | `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object, has duplicate or unsupported keys, names `runtime: "docker"` on an Instance, one or more fields are invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
