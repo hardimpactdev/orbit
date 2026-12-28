@@ -620,6 +620,39 @@ class BuildsTest(unittest.TestCase):
 
     # ---- a publish
 
+    def test_a_reserve_prints_one_json_value_also_when_it_fetches_nats(self):
+        # The pinned nats-server is not cached yet, only an earlier one: a synthetic archive stands in for the release.
+        script = (self.box / "refresh").read_text()
+        name = "nats-server-v" + next(l for l in script.splitlines() if l.startswith("NATS_VERSION="))[13:] + "-linux-amd64"
+        served = self.box / "served"
+        self.executable(served / name / "nats-server", "fetched nats")
+        subprocess.run(["tar", "-czf", f"{name}.tar.gz", name], cwd=served, check=True)
+        sums = f"{self.digest(served / f'{name}.tar.gz')}  {name}.tar.gz\n"
+        self.executable(self.box / "bin/curl", '#!/bin/sh\necho x >>"$BOX/fetched"\ncp "$BOX/served/${2##*/}" .\n')
+        self.converted()
+        cached = self.rt / "cache/nats-server"
+        cached.rename(self.rt / "cache/nats-server-v1.0.0")
+        self.record(self.NOW, self.NOW)
+        self.executable(self.box / "release/orbit-hub", "next")
+        self.executable(self.box / "release/orbit-agent", "next")
+        proved = {"runtime_id": self.NOW, "agent_id": self.NOW}
+
+        (served / "SHA256SUMS").write_text(sums.replace(sums[:8], "00000000"))
+        self.refresh("reserve", *NODES, code=1)
+        self.assertFalse(cached.exists())
+        (served / "SHA256SUMS").write_text(sums)
+        # The outer agent parses all of stdout. Its first publish then goes through.
+        self.assertEqual(json.loads(self.refresh("reserve", *NODES)), proved)
+        self.assertEqual(cached.read_text(), "fetched nats")
+        fetched = (self.box / "fetched").read_text()
+        self.assertEqual(json.loads(self.refresh("reserve", *NODES)), proved)
+        self.assertEqual((self.box / "fetched").read_text(), fetched, "the second one finds it cached")
+        cached.unlink()
+        rt, ag = self.outer_publish("next", "next")
+        self.assertEqual(json.loads((self.box / "pending").read_text())["proved"], proved)
+        self.assertEqual((self.held(self.rt), self.held(self.ag)), ({self.NOW, rt}, {self.NOW, ag}))
+        self.assertEqual((self.rt / rt / "bin/nats-server").read_text(), "fetched nats")
+
     def test_the_first_publish_of_an_earlier_orbit_agent_changes_no_mount(self):
         self.outer("cccccccccccc")  # Three builds, as that agent kept. The guests and the Hub run the second one.
         self.link(self.ag, self.NOW)

@@ -141,7 +141,7 @@
       "contracts/test_hub_inventory.py": {"gateway": 1},
       "crates/agent/src/executor/instance/fleet.rs": {"gateway": 41, "ncurrent_orbit-gateway": 2, "nrunning_orbit-gateway": 2, "orbit-gateway": 13, "running_orbit-gateway": 2, "state_orbit-gateway": 3},
       "crates/agent/src/executor/instance/fleet/published.rs": {"orbit-gateway": 2, "orbit-gateway-x": 6},
-      "crates/agent/src/executor/instance/fleet/runtime.rs": {"gateway": 15, "gateway_sha256": 2, "orbit-gateway": 20},
+      "crates/agent/src/executor/instance/fleet/runtime.rs": {"gateway": 16, "gateway_sha256": 2, "orbit-gateway": 20},
       "crates/hub-core/src/db/nested_fleets.rs": {"gateway": 2},
       "crates/hub-core/src/operations.rs": {"gateway": 1},
       "crates/hub-instances/src/api/instances/lifecycle_tests.rs": {"gateway": 1},

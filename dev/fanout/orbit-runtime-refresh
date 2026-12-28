@@ -579,7 +579,9 @@ mode=${1:-publish}
 [ $# -eq 0 ] || shift
 [ $# -gt 0 ] || set -- app-dev app-prod
 case "$mode" in
-  publish | reserve) ;;
+  publish) ;;
+  # The caller parses all of stdout: only the answer goes there, whatever a step on the way prints.
+  reserve) exec 3>&1 1>&2 ;;
   agents | collect) builds "$mode" "$@"; exit ;;
   resume) builds resume "$commit" "$SRC"; exit ;;
   *) echo "usage: orbit-runtime-refresh [reserve|resume|agents|collect [node...]]" >&2; exit 2 ;;
@@ -621,7 +623,7 @@ build_id() { (cd "$1" && sha256sum bin/* | sha256sum | cut -c1-12); }
 rt=$(build_id "$rt_stage")
 ag=$(build_id "$ag_stage")
 last=$(builds reserve "$rt" "$ag" "$@")
-[ "$mode" = publish ] || { echo "$last"; exit 0; }
+[ "$mode" = publish ] || { echo "$last" >&3; exit 0; }
 # From here until the proof the publish is pending: a retry finishes it, and the previous build stays.
 builds note "$commit" "$(sha256sum "$rt_stage/bin/orbit-hub" | cut -d' ' -f1)" "$(sha256sum "$ag_stage/bin/orbit-agent" | cut -d' ' -f1)"
 

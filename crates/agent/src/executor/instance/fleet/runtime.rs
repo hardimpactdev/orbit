@@ -3053,6 +3053,180 @@ systemctl() {{
 
     const HUB_MANIFEST: &str = "[package]\nname = \"orbit-hub\"\n\n[[bin]]\nname = \"orbit-hub\"\n";
 
+    /// A container that runs the real script over a folder: its two build folders, an Incus that holds only the Hub's
+    /// guest, and a synthetic NATS release that `curl` serves. Every other command is only recorded.
+    #[cfg(target_os = "linux")]
+    struct Script {
+        dir: tempfile::TempDir,
+        ran: Vec<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Script {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            // A child writes the stubs: no process another test forks can hold one open for writing.
+            let setup = r##"set -e
+mkdir -p bin rt/cache/ rt/0123456789ab/bin ag/0123456789ab/bin release served/$1
+echo 1.0.0 >rt/cache/nats-server-v1.0.0
+echo hub >rt/0123456789ab/bin/orbit-hub; echo agent >ag/0123456789ab/bin/orbit-agent
+ln -s 0123456789ab rt/current; ln -s 0123456789ab ag/current
+echo next >release/orbit-hub; echo next >release/orbit-agent
+echo nats >served/$1/nats-server
+(cd served && tar -czf $1.tar.gz $1 && sha256sum $1.tar.gz >SHA256SUMS)
+printf '#!/bin/sh\ncp "%s/served/${2##*/}" .\n' "$PWD" >bin/curl
+printf '#!/bin/sh\n[ "$1" != query ] || echo '\''[{"name": "gateway", "expanded_devices": {}}]'\''\n' >bin/incus
+chmod 0755 bin/curl bin/incus"##;
+            let archive = format!(
+                "nats-server-v{}-linux-amd64",
+                orbit_proto::nats::NATS_SERVER_VERSION
+            );
+            let out = std::process::Command::new("sh")
+                .current_dir(dir.path())
+                .args(["-c", setup, "sh", &archive])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Self {
+                dir,
+                ran: Vec::new(),
+            }
+        }
+
+        fn publish(&mut self) -> Result<Runtime, ActionError> {
+            let build = Built::Build {
+                commit: COMMIT.into(),
+            };
+            let budget = Budget(Instant::now() + Duration::from_secs(600));
+            let path = self.dir.path().join("pending");
+            let pending = Pending {
+                commit: COMMIT.into(),
+                hub_sha256: "b".repeat(64),
+                agent_sha256: "c".repeat(64),
+                hub: build.clone(),
+                agent: build,
+                proved: None,
+            };
+            let tools = Default::default();
+            publish(
+                self,
+                &budget,
+                &[],
+                path.to_str().unwrap(),
+                pending,
+                Vec::new(),
+                &tools,
+            )
+        }
+
+        fn pending(&self) -> Option<Pending> {
+            let text = std::fs::read_to_string(self.dir.path().join("pending")).ok()?;
+            Some(serde_json::from_str(&text).unwrap())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Inside for Script {
+        fn guests(&mut self, _: &[&str]) -> Result<Vec<Option<String>>, String> {
+            unreachable!()
+        }
+        fn set_running(&mut self, _: &str, _: bool) -> Result<(), String> {
+            unreachable!()
+        }
+        fn in_guest(&mut self, _: &str, _: u64, _: &[&str]) -> Result<String, String> {
+            unreachable!()
+        }
+        fn push(&mut self, _: &Path, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn push_tool(&mut self, _: &str, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn pause(&mut self, _: Duration) {
+            unreachable!()
+        }
+        fn outer(&mut self, _: u64, args: &[&str]) -> Result<String, String> {
+            let root = self.dir.path().to_str().unwrap();
+            let mut args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            match (args[0].as_str(), args.last().unwrap().as_str()) {
+                ("bash", mode) => {
+                    self.ran.push(mode.to_owned());
+                    for (name, folder) in [
+                        ("RT", "rt"),
+                        ("AG", "ag"),
+                        ("SRC", "release"),
+                        ("RECORD", "record"),
+                        ("PENDING", "pending"),
+                        ("LOCK", "lock"),
+                    ] {
+                        let line = args[2]
+                            .lines()
+                            .find(|l| l.starts_with(&format!("{name}=")))
+                            .unwrap()
+                            .to_owned();
+                        args[2] = args[2].replacen(&line, &format!("{name}={root}/{folder}"), 1);
+                    }
+                }
+                ("sh", _) if args[2] == super::super::PERSIST => {}
+                _ => {
+                    self.ran.push(args.join(" "));
+                    return Ok(String::new());
+                }
+            }
+            let path = std::env::var("PATH").unwrap();
+            let out = std::process::Command::new(&args[0])
+                .args(&args[1..])
+                .env("PATH", format!("{root}/bin:{path}"))
+                .output()
+                .unwrap();
+            if out.status.success() {
+                Ok(String::from_utf8(out.stdout).unwrap())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).into_owned())
+            }
+        }
+    }
+
+    /// The first publish on a node whose cache lacks the pinned `nats-server`: the download and its checksum print
+    /// nothing into the answer the agent parses, so the pending record names the proved builds and the publish follows. An
+    /// archive that does not verify stops it before either.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_publish_that_fetches_nats_records_the_proved_builds_at_the_first_attempt() {
+        let proved = json!({"runtime_id": "0123456789ab", "agent_id": "0123456789ab"});
+        let mut sh = Script::new();
+        for cache in ["cold", "warm"] {
+            sh.ran.clear();
+            let runtime = sh.publish().unwrap_or_else(|e| panic!("{cache}: {e}"));
+            assert!(runtime.published);
+            assert_eq!(
+                sh.pending().unwrap().proved,
+                Some(proved.clone()),
+                "{cache}"
+            );
+            assert!(sh.ran.iter().any(|r| r == "reserve"));
+            assert_eq!(sh.ran.last().unwrap(), RUNTIME_REFRESH, "{cache}");
+        }
+
+        let mut sh = Script::new();
+        std::fs::write(
+            sh.dir.path().join("served/SHA256SUMS"),
+            format!(
+                "{}  nats-server-v{}-linux-amd64.tar.gz\n",
+                "0".repeat(64),
+                orbit_proto::nats::NATS_SERVER_VERSION
+            ),
+        )
+        .unwrap();
+        assert!(sh.publish().is_err());
+        assert!(sh.pending().is_none());
+        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
+    }
+
     fn found(identity: &Identity) -> Found<'_> {
         Found {
             version: None,
