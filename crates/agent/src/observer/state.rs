@@ -759,12 +759,14 @@ pub async fn run(
             broker.clone(),
             facts.clone(),
         );
-        let resolution = probes.latest();
+        let probed = probes.latest();
         let st = conn_servers.clone();
         let mut state = match tokio::task::spawn_blocking(move || {
             let mut state = with_instance_conn_servers(observe(&s, &n, &k), &st);
             state.broker = Some(b.observe(chrono::Utc::now()));
-            state.dns_resolution = resolution;
+            if let Some(probed) = probed {
+                probed.report(&mut state);
+            }
             state.agent = Some(f.agent_state());
             state
         })

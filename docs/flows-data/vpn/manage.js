@@ -45,7 +45,7 @@
       "    end",
       "  end",
       "  opt Convergence or refresh",
-      "    G->>H: Send verified hub policy, with the zone only when the hub holds dns and has not reported dns.converge",
+      "    G->>H: Send verified hub policy with the split DNS of its own host, and with the zone only when the hub holds dns and has not reported dns.converge",
       "    Note over H: Open the hub's own WireGuard listener with the step<br/>Any other firewall change is kept only once the Hub confirmed it over a new connection, or the order fails with firewall.unconfirmed",
       "    H-->>G: Public key, the zone digest when the zone was sent, or Operation error",
       "    alt dns holder reports dns.converge",

@@ -775,6 +775,12 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
         assert_eq!(dns["overrides"], json!({}));
     }
 
+    // The hub is no peer, so its own order carries the split DNS every peer gets.
+    assert_eq!(
+        hub_runs[0].params["split_dns"],
+        json!({"server": "10.44.0.1", "domains": ["beast", "lab", "mesh", "orbit"]})
+    );
+
     // Application Reverb (`websocket` role on `services` / `reverb.orbit`) is distinct from NATS transport
     // (`/api/v1/realtime` and `agent_nats_url`).
     let realtime_res = app

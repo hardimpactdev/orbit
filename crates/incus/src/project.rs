@@ -1,15 +1,23 @@
 //! Converge the configuration of one Incus project.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::api::{Answer, API_FAILED, TIMEOUT};
+use crate::exec::encoded;
 use crate::instance::count;
 use crate::read::string_map;
 use crate::{connect, not_converged, Failure, NAME};
 
 const UNSET_KEY: &str = "restricted.devices.disk.paths";
+/// The servers a restricted project's migrations may connect to, comma-separated.
+const MIGRATION_SERVERS_KEY: &str = "restricted.migrations.servers";
+/// The API extension of an Incus that has [`MIGRATION_SERVERS_KEY`] (7.8). An Incus without it restricts no migration
+/// and refuses the key.
+const MIGRATION_SERVERS_EXTENSION: &str = "projects_restricted_migrations_servers";
 
 /// Project request parameters for the Incus client.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -36,7 +44,8 @@ pub struct EnsureInput {
 ///
 /// A present update sends `PUT` with the description from the read and the complete configuration that will be
 /// stored: the keys already stored, the order's keys written over them, and each `unset` key removed. A repeat
-/// that finds every requested key right changes nothing. This project's own default profile does not count as a user.
+/// that finds every requested key right changes nothing. An update that another writer overtakes starts again from the
+/// project it left. This project's own default profile does not count as a user.
 ///
 /// # Errors
 ///
@@ -51,6 +60,7 @@ pub fn project_ensure(input: &EnsureInput) -> Result<u32, Failure> {
     }
     let client = connect(input.socket.as_deref(), input.timeout_ms, &[&input.name])?;
     let path = format!("/1.0/projects/{}", input.name);
+    let _held = Held::take(&client, &input.name)?;
     let found = client.get(&path)?;
     match input.state {
         crate::State::Absent => remove(&client, &path, input, found),
@@ -121,33 +131,143 @@ fn apply(
     input: &EnsureInput,
     found: Option<(Value, Option<String>)>,
 ) -> Result<u32, Failure> {
-    let change = match found {
+    match found {
         None => client.change(
             "POST",
             "/1.0/projects",
             Some(&json!({ "name": input.name, "config": input.config })),
             None,
-        ),
-        Some((project, etag)) => {
-            owned(&project, &input.name)?;
-            if holds(&project, input) {
+        )?,
+        Some(found) => {
+            let changed = rewrite(client, path, &input.name, found, |config| {
+                config.extend(input.config.clone());
+                for key in &input.unset {
+                    config.remove(key);
+                }
+            })?;
+            if !changed {
                 return Ok(0);
             }
-            client.change(
-                "PUT",
-                path,
-                Some(&json!({
-                    "description": description_of(&project)?,
-                    "config": complete(&project, input)?,
-                })),
-                etag.as_deref(),
-            )
         }
-    };
-    change?;
+    }
     match client.get(path)? {
         Some((project, _)) if holds(&project, input) => Ok(1),
         _ => Err(not_converged(&input.name)),
+    }
+}
+
+/// Lets migrations of `project` connect to `server`, the `host[:port]` of the operation URL they dial.
+///
+/// Incus compares each listed server with that authority as a whole, ignoring case. Servers already listed stay.
+pub(crate) fn allow_migration_server(
+    client: &crate::NodeSystem,
+    project: &str,
+    server: &str,
+) -> Result<(), Failure> {
+    let missing = |path: &str| Failure::new(API_FAILED, format!("GET {path}: not found"));
+    let (incus, _) = client.get("/1.0")?.ok_or_else(|| missing("/1.0"))?;
+    let restricts = incus["api_extensions"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|name| name == MIGRATION_SERVERS_EXTENSION));
+    if !restricts {
+        return Ok(());
+    }
+    let path = format!("/1.0/projects/{}", encoded(project));
+    let _held = Held::take(client, project)?;
+    let found = client.get(&path)?.ok_or_else(|| missing(&path))?;
+    rewrite(client, &path, project, found, |config| {
+        let servers = config.entry(MIGRATION_SERVERS_KEY.to_owned()).or_default();
+        let mut listed: Vec<&str> = split_servers(servers).collect();
+        if !listed.iter().any(|name| name.eq_ignore_ascii_case(server)) {
+            listed.push(server);
+            *servers = listed.join(",");
+        }
+    })
+    .map(drop)
+}
+
+/// The servers in one [`MIGRATION_SERVERS_KEY`] value, as Incus splits it.
+pub(crate) fn split_servers(servers: &str) -> impl Iterator<Item = &str> {
+    servers
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// The projects this process changes now.
+static HELD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static FREED: Condvar = Condvar::new();
+
+/// The hold on one project from the read of its configuration to the end of the write; dropping it lets the next change
+/// of that project start.
+///
+/// The `ETag` alone does not keep two writers apart: Incus checks it in one transaction and stores the new configuration
+/// in another, so two writes of one version can both succeed and the later one drops the keys of the first.
+#[must_use = "the project is free again as soon as the hold drops"]
+struct Held<'a>(&'a str);
+
+impl<'a> Held<'a> {
+    /// Waits for the project until the client's deadline.
+    fn take(client: &crate::NodeSystem, project: &'a str) -> Result<Self, Failure> {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.contains(project) {
+            let left = client.remaining().ok_or_else(|| {
+                Failure::new(
+                    TIMEOUT,
+                    format!("another change of project {project} still runs"),
+                )
+            })?;
+            held = FREED
+                .wait_timeout(held, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        held.insert(project.to_owned());
+        Ok(Self(project))
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.0);
+        FREED.notify_all();
+    }
+}
+
+/// Stores what `edit` makes of a project's complete configuration, and answers whether that changed anything. The caller
+/// holds the project ([`Held`]) since before it read `found`.
+///
+/// Incus persists the map of a `PUT` as it is, so a key left out is deleted: `edit` gets every stored key. The write
+/// carries the `ETag` of its read. When a writer outside this process came first (412), `edit` runs again on what that
+/// writer stored, until the client's deadline; each round means that some writer succeeded.
+fn rewrite(
+    client: &crate::NodeSystem,
+    path: &str,
+    name: &str,
+    mut found: (Value, Option<String>),
+    edit: impl Fn(&mut BTreeMap<String, String>),
+) -> Result<bool, Failure> {
+    loop {
+        let (project, etag) = found;
+        owned(&project, name)?;
+        let stored = config_of(&project)?;
+        let mut config = stored.clone();
+        edit(&mut config);
+        if config == stored {
+            return Ok(false);
+        }
+        let etag = etag.ok_or_else(|| Failure::new(API_FAILED, format!("GET {path}: no ETag")))?;
+        let body = json!({ "description": description_of(&project)?, "config": config });
+        match client.send("PUT", path, Some(&body), Some(&etag))?.0 {
+            Answer::Sync(_) => return Ok(true),
+            Answer::Error(412, _) => {}
+            answer => return Err(Failure::new(API_FAILED, format!("PUT {path}: {answer:?}"))),
+        }
+        found = client
+            .get(path)?
+            .ok_or_else(|| Failure::new(API_FAILED, format!("GET {path}: not found")))?;
     }
 }
 
@@ -163,22 +283,12 @@ fn description_of(project: &Value) -> Result<String, Failure> {
     }
 }
 
-/// The configuration Incus will store: the map from this GET, the order's keys written over it, and each
-/// unset key removed. Incus 7.0.2 persists the decoded map of the write, so a key left out of the body is deleted.
-fn complete(project: &Value, input: &EnsureInput) -> Result<BTreeMap<String, String>, Failure> {
-    let mut config = match project.get("config") {
-        None | Some(Value::Null) => BTreeMap::new(),
-        Some(value) => string_map(value).ok_or_else(|| {
-            Failure::new("incus.api_failed", "a config value that is not a string")
-        })?,
-    };
-    for (key, value) in &input.config {
-        config.insert(key.clone(), value.clone());
+fn config_of(project: &Value) -> Result<BTreeMap<String, String>, Failure> {
+    match project.get("config") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(value) => string_map(value)
+            .ok_or_else(|| Failure::new(API_FAILED, "a config value that is not a string")),
     }
-    for key in &input.unset {
-        config.remove(key);
-    }
-    Ok(config)
 }
 
 fn holds(project: &Value, input: &EnsureInput) -> bool {
@@ -387,6 +497,160 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn an_update_overtaken_by_another_writer_keeps_what_that_writer_stored() {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0/projects/inst",
+            json!({ "name": "inst", "description": "", "config": { "restricted": "true" }, "used_by": [] }),
+        );
+        fake.overtake_next_write(
+            "/1.0/projects/inst",
+            json!({ MIGRATION_SERVERS_KEY: "10.0.0.7:8444" }),
+        );
+        let body = order(
+            &fake.socket(),
+            "present",
+            &json!({ "restricted.snapshots": "allow" }),
+            &json!([]),
+        );
+        assert_eq!(incus_fixture!(project_ensure, &body).expect("put"), 1);
+        assert_eq!(
+            fake.doc("/1.0/projects/inst").expect("stored")["config"],
+            json!({
+                "restricted": "true",
+                "restricted.snapshots": "allow",
+                MIGRATION_SERVERS_KEY: "10.0.0.7:8444"
+            })
+        );
+        let writes: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == "PUT")
+            .map(|call| call.if_match)
+            .collect();
+        assert_eq!(writes, [Some("\"t1\"".into()), Some("\"t2\"".into())]);
+    }
+
+    /// The servers `inst` lists after one grant of `server` over `stored`, and how many writes that took.
+    fn granted(stored: Option<&str>, server: &str) -> (Value, usize) {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0",
+            json!({ "api_extensions": [MIGRATION_SERVERS_EXTENSION] }),
+        );
+        let mut config = json!({ "restricted": "true" });
+        if let Some(stored) = stored {
+            config[MIGRATION_SERVERS_KEY] = json!(stored);
+        }
+        fake.insert(
+            "/1.0/projects/inst",
+            json!({ "name": "inst", "description": "", "config": config, "used_by": [] }),
+        );
+        let client = connect(Some(&fake.socket()), 5000, &["inst"]).expect("client");
+        allow_migration_server(&client, "inst", server).expect("granted");
+        let config = &fake.doc("/1.0/projects/inst").expect("stored")["config"];
+        assert_eq!(config["restricted"], "true");
+        let writes = fake.calls().iter().filter(|c| c.method == "PUT").count();
+        (config[MIGRATION_SERVERS_KEY].clone(), writes)
+    }
+
+    #[test]
+    fn a_migration_server_is_listed_once_beside_the_servers_already_there() {
+        let web = "10.0.0.7:8444";
+        for (stored, listed, writes) in [
+            (None, "10.0.0.7:8444", 1),
+            (Some("10.0.0.7:8444"), "10.0.0.7:8444", 0),
+            (
+                Some("backup.lan, 10.0.0.7:8444"),
+                "backup.lan, 10.0.0.7:8444",
+                0,
+            ),
+            (Some("backup.lan, ,"), "backup.lan,10.0.0.7:8444", 1),
+            // Incus compares the port too, so the same host on another port is another server.
+            (
+                Some("10.0.0.7,10.0.0.7:84"),
+                "10.0.0.7,10.0.0.7:84,10.0.0.7:8444",
+                1,
+            ),
+        ] {
+            assert_eq!(granted(stored, web), (json!(listed), writes), "{stored:?}");
+        }
+        assert_eq!(
+            granted(Some("Web.lan:8444"), "web.LAN:8444"),
+            (json!("Web.lan:8444"), 0)
+        );
+    }
+
+    #[test]
+    fn concurrent_grants_and_ensures_of_one_project_all_stay() {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0",
+            json!({ "api_extensions": [MIGRATION_SERVERS_EXTENSION] }),
+        );
+        fake.insert(
+            "/1.0/projects/inst",
+            json!({ "name": "inst", "description": "", "config": {}, "used_by": [] }),
+        );
+        let client = connect(Some(&fake.socket()), 30_000, &["inst"]).expect("client");
+        let servers: Vec<String> = (1..=6).map(|n| format!("10.0.0.{n}:8444")).collect();
+        std::thread::scope(|scope| {
+            for server in &servers {
+                scope.spawn(|| allow_migration_server(&client, "inst", server).expect("granted"));
+            }
+            for key in ["restricted.snapshots", "restricted.backups"] {
+                let body = order(
+                    &fake.socket(),
+                    "present",
+                    &json!({ key: "allow" }),
+                    &json!([]),
+                );
+                scope.spawn(move || incus_fixture!(project_ensure, &body).expect("ensured"));
+            }
+        });
+        let stored = fake.doc("/1.0/projects/inst").expect("stored");
+        assert_eq!(stored["config"]["restricted.snapshots"], "allow");
+        assert_eq!(stored["config"]["restricted.backups"], "allow");
+        let mut listed: Vec<_> = split_servers(
+            stored["config"][MIGRATION_SERVERS_KEY]
+                .as_str()
+                .expect("servers"),
+        )
+        .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, servers);
+    }
+
+    #[test]
+    fn a_change_waits_for_a_held_project_until_its_deadline() {
+        let fake = Fake::new();
+        let within = |ms| {
+            crate::NodeSystem::new(
+                fake.socket(),
+                std::time::Instant::now() + std::time::Duration::from_millis(ms),
+            )
+        };
+        let held = Held::take(&within(5000), "held").expect("free");
+        assert_eq!(
+            Held::take(&within(20), "held").err().expect("held").code,
+            TIMEOUT
+        );
+        drop(Held::take(&within(5000), "other").expect("another project is free"));
+        drop(held);
+        drop(Held::take(&within(5000), "held").expect("free again"));
+    }
+
+    #[test]
+    fn an_incus_without_the_restriction_gets_no_key() {
+        let fake = Fake::new();
+        fake.insert("/1.0", json!({ "api_extensions": ["projects"] }));
+        let client = connect(Some(&fake.socket()), 5000, &["inst"]).expect("client");
+        allow_migration_server(&client, "inst", "10.0.0.7:8444").expect("nothing to grant");
+        let targets: Vec<_> = fake.calls().into_iter().map(|call| call.target).collect();
+        assert_eq!(targets, ["/1.0"]);
     }
 
     #[test]

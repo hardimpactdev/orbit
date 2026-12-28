@@ -1,5 +1,6 @@
 //! Bounded file downloads through the Node's configured HTTP egress relay.
 
+use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -118,9 +119,24 @@ fn client(
         .map_err(|_| "cannot initialize download client".into())
 }
 
+/// `what` and why: the text of every cause behind `error`, such as the failed name lookup, the refused connection or
+/// the full disk. A [`reqwest::Error`] is passed over for its causes, since only its own text can hold the URL.
+fn failure(what: &str, error: &(dyn Error + 'static)) -> String {
+    let holds_url = |cause: &(dyn Error + 'static)| {
+        let wrapped = cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref);
+        cause.is::<reqwest::Error>()
+            || matches!(wrapped, Some(inner) if inner.is::<reqwest::Error>())
+    };
+    std::iter::successors(Some(error), |&cause| cause.source())
+        .filter(|&cause| !holds_url(cause))
+        .fold(what.to_owned(), |text, cause| format!("{text}: {cause}"))
+}
+
 /// Creates a new file at `destination`, removing it if the download fails.
 ///
-/// Call from a blocking executor. Errors omit the URL and proxy settings.
+/// Call from a blocking executor. Errors name their cause and omit the URL and proxy settings.
 ///
 /// # Errors
 /// Invalid URL or egress settings, request failure, an oversized response, or file I/O failure.
@@ -139,13 +155,15 @@ fn fetch_with_client(
         return Err("invalid download URL".into());
     }
     let response = client.get(url).send().map_err(|error| {
-        if error.is_timeout() {
+        if error.is_redirect() {
+            return "download redirect refused".to_owned();
+        }
+        let what = if error.is_timeout() {
             "download timed out"
-        } else if error.is_redirect() {
-            "download redirect refused"
         } else {
             "download request failed"
-        }
+        };
+        failure(what, &error)
     })?;
     if response.status().as_u16() != 200 {
         return Err(format!(
@@ -167,7 +185,7 @@ fn fetch_with_client(
         .open(destination)
         .map_err(|error| format!("create download file: {error}"))?;
     let result = io::copy(&mut response.take(limit.saturating_add(1)), &mut file)
-        .map_err(|_| "could not read or write download body".to_owned())
+        .map_err(|error| failure("could not read or write download body", &error))
         .and_then(|written| {
             if written > limit {
                 return Err(format!("response exceeds {limit} byte limit"));
@@ -228,11 +246,70 @@ mod tests {
         })
         .unwrap();
         let failure = fetch_with_client(&client, &request, &dest).unwrap_err();
-        assert_eq!(failure, "download request failed");
+        assert!(
+            failure.starts_with("download request failed: "),
+            "{failure}"
+        );
+        assert!(
+            failure.contains("tunnel"),
+            "names the proxy's refusal: {failure}"
+        );
+        for hidden in ["private", "download.example.invalid", proxy.as_str()] {
+            assert!(!failure.contains(hidden), "{failure}");
+        }
         let sent = received.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(sent.starts_with("CONNECT download.example.invalid:443 HTTP/1.1\r\n"));
         assert!(!sent.contains("private"), "the URL query stays inside TLS");
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn a_failed_download_names_its_cause_without_the_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = |url: &str, timeout: Duration| {
+            let request = Download {
+                url,
+                timeout,
+                max_bytes: 10,
+                transport: Transport::HttpOrHttps,
+            };
+            let client = client(&request, |_| None).unwrap();
+            let failure =
+                fetch_with_client(&client, &request, &dir.path().join("file")).unwrap_err();
+            assert!(!failure.contains("private"), "{failure}");
+            assert!(!failure.contains("http"), "{failure}");
+            failure
+        };
+        let ample = Duration::from_secs(30);
+
+        // `.invalid` never resolves (RFC 6761).
+        let lookup = fail("http://hub.invalid/release?token=private", ample);
+        assert!(lookup.contains("dns error: "), "{lookup}");
+
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let refused = fail(&format!("http://{closed}/release?token=private"), ample);
+        assert!(refused.contains("Connection refused"), "{refused}");
+
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = fail(
+            &format!(
+                "http://{}/release?token=private",
+                silent.local_addr().unwrap()
+            ),
+            Duration::from_millis(200),
+        );
+        assert!(slow.starts_with("download timed out"), "{slow}");
+
+        // The connection ends inside the body: the reader's error wraps one that can hold the URL.
+        let (origin, _received) = http_peer(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nbody");
+        let cut = fail(&format!("{origin}/release?token=private"), ample);
+        assert!(
+            cut.starts_with("could not read or write download body: "),
+            "{cut}"
+        );
     }
 
     #[test]
