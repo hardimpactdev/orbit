@@ -1208,6 +1208,8 @@ if [ -n "$runtime_conf" ] && [ -r "$runtime_conf" ]; then
     if grep -Fq "CARGO_INCREMENTAL=0" "$runtime_conf"; then
         grep -zFxq "CARGO_INCREMENTAL=0" "$env" || { test "$?" -eq 1; status=old; }
     fi
+    # Match Linux x86-64 app-dev Cargo parity from roles/instances.rs; gated on runtime_conf so
+    # production and non-x86-64 configs without this entry are never marked old.
     cargo_flags="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold -C link-arg=-B$root/bin"
     if grep -Fq "$cargo_flags" "$runtime_conf"; then
         grep -zFxq "$cargo_flags" "$env" || { test "$?" -eq 1; status=old; }
@@ -1370,6 +1372,8 @@ case "$active" in
             if grep -Fq "CARGO_INCREMENTAL=0" "$runtime_conf"; then
                 grep -zFxq "CARGO_INCREMENTAL=0" "$env" || { test "$?" -eq 1; status=old; }
             fi
+            # Match Linux x86-64 app-dev Cargo parity from roles/instances.rs; gated on runtime_conf so
+            # production and non-x86-64 configs without this entry are never marked old.
             cargo_flags="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold -C link-arg=-B$root/bin"
             if grep -Fq "$cargo_flags" "$runtime_conf"; then
                 grep -zFxq "$cargo_flags" "$env" || { test "$?" -eq 1; status=old; }

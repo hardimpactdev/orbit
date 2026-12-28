@@ -144,24 +144,20 @@ rust_checks() {
   run test 900 "cargo test" check_tests
 }
 
-check_fmt() {
-  if [ "$group" = fast-lint ] && [ -n "${CONN_SERVER_FMT_FILES:-}" ]; then
-    local fmt_files=() line
-    while IFS= read -r line; do
-      [ -n "$line" ] && fmt_files+=("$line")
-    done <<< "$CONN_SERVER_FMT_FILES"
-    if [ "${#fmt_files[@]}" -gt 0 ]; then
-      HOME="$canary_cargo_home" rustfmt --edition 2024 --check "${fmt_files[@]}"
-      return
-    fi
-  fi
-  cargo fmt --check
-}
-
 run lint 30 "timeout wrapper" bash tools/check-timeout.test.sh
 run fast-lint 60 "toolchain pin" toolchain_pin
-if [ "$group" != fast-lint ] || [ "${CONN_SERVER_FMT_FILES:-}" != "__NONE__" ]; then
-  run fast-lint 120 "cargo fmt --check" check_fmt
+if [ "$group" = fast-lint ] && [ "${CONN_SERVER_FMT_PACKAGES:-}" = "__NONE__" ]; then
+  :
+elif [ "$group" = fast-lint ] && [ -n "${CONN_SERVER_FMT_PACKAGES:-}" ]; then
+  fmt_args=()
+  for pkg in $CONN_SERVER_FMT_PACKAGES; do fmt_args+=(-p "$pkg"); done
+  if [ "${#fmt_args[@]}" -gt 0 ]; then
+    run fast-lint 120 "cargo fmt --check" cargo fmt "${fmt_args[@]}" -- --check
+  else
+    run fast-lint 120 "cargo fmt --check" cargo fmt --check
+  fi
+else
+  run fast-lint 120 "cargo fmt --check" cargo fmt --check
 fi
 rust_checks
 run lint 300 "decode check" decode_check

@@ -951,17 +951,21 @@ fn conn_login_ensures_runtime_bin_on_path_for_login_and_non_login_shells() {
     fs::write(&login, LOGIN).unwrap();
     fs::set_permissions(&login, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Fake account shell: mimics /etc/profile + ~/.profile prepending /user/bin on login shells
-    // (`-ilc` / `-lc`) and prints the final PATH plus received arguments.
+    // Fake account shell: for login command shells (`-ilc` / `-lc`), sets PATH to TEST_PROFILE_PATH
+    // (simulating /etc/profile + ~/.profile) and runs `$2` via `/bin/sh -c` forwarding positional args.
+    // For non-login invocations, prints the received arguments, PATH, and SHELL.
     let fake_shell = dir.path().join("fake-shell");
     fs::write(
         &fake_shell,
         r#"#!/bin/sh
-if [ "$#" = 2 ] && { [ "$1" = -ilc ] || [ "$1" = -lc ]; }; then
-    PATH="/user/bin:$PATH"
-    export PATH
-    eval "$2"
-    exit $?
+if [ "$#" -ge 2 ] && { [ "$1" = -ilc ] || [ "$1" = -lc ]; }; then
+    cmd=$2
+    shift 2
+    if [ -n "${TEST_PROFILE_PATH+x}" ]; then
+        PATH=$TEST_PROFILE_PATH
+        export PATH
+    fi
+    exec /bin/sh -c "$cmd" "$@"
 fi
 printf 'args=%s|path=%s|shell=%s\n' "$*" "$PATH" "$SHELL"
 "#,
@@ -969,14 +973,16 @@ printf 'args=%s|path=%s|shell=%s\n' "$*" "$PATH" "$SHELL"
     .unwrap();
     fs::set_permissions(&fake_shell, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let run = |path: &str, args: &[&str]| {
-        let out = std::process::Command::new(&login)
-            .args(args)
+    let run = |path: &str, profile_path: Option<&str>, args: &[&str]| {
+        let mut cmd = std::process::Command::new(&login);
+        cmd.args(args)
             .env_clear()
             .env("PATH", path)
-            .env("ORBIT_CONN_SHELL", &fake_shell)
-            .output()
-            .unwrap();
+            .env("ORBIT_CONN_SHELL", &fake_shell);
+        if let Some(p) = profile_path {
+            cmd.env("TEST_PROFILE_PATH", p);
+        }
+        let out = cmd.output().unwrap();
         assert!(
             out.status.success(),
             "args={args:?} stderr={}",
@@ -985,18 +991,99 @@ printf 'args=%s|path=%s|shell=%s\n' "$*" "$PATH" "$SHELL"
         String::from_utf8(out.stdout).unwrap()
     };
 
+    let root_str = runtime.display().to_string();
     let bin_str = bin.display().to_string();
+    let php_bin = format!("{root_str}/php/8.5/bin");
+    let bun_bin = format!("{root_str}/bun/1.3/bin");
+
     for flag in ["-ilc", "-lc"] {
-        let got = run("/usr/bin:/bin", &[flag, "printf '%s' \"$PATH\""]);
+        // 1. Profile already placed per-container runtime tools ahead of $bin: keep order, zero duplicates.
+        let runtime_ordered = format!("{php_bin}:{bun_bin}:{bin_str}:/usr/bin:/bin");
+        let got = run(
+            "/usr/bin:/bin",
+            Some(&runtime_ordered),
+            &[flag, "printf '%s' \"$PATH\""],
+        );
         assert_eq!(
-            got.split(':').next(),
-            Some(bin_str.as_str()),
-            "{flag} must place runtime bin first after profile evaluation: {got}"
+            got, runtime_ordered,
+            "{flag} must keep runtime php/bun ahead of bin without duplicating bin"
+        );
+
+        // 2. Profile prepended a shadow before $bin: move $bin to front with zero duplicates.
+        let shadowed = format!("/shadow:{bin_str}:/usr/bin:/bin");
+        let got = run(
+            "/usr/bin:/bin",
+            Some(&shadowed),
+            &[flag, "printf '%s' \"$PATH\""],
+        );
+        assert_eq!(
+            got,
+            format!("{bin_str}:/shadow:/usr/bin:/bin"),
+            "{flag} must defeat non-runtime shadows without duplicating bin"
+        );
+
+        // 3. Profile dropped $bin completely: prepend $bin once.
+        let dropped = "/shadow:/usr/bin:/bin";
+        let got = run(
+            "/usr/bin:/bin",
+            Some(dropped),
+            &[flag, "printf '%s' \"$PATH\""],
+        );
+        assert_eq!(
+            got,
+            format!("{bin_str}:/shadow:/usr/bin:/bin"),
+            "{flag} must restore dropped runtime bin at the front"
+        );
+
+        // 3b. Profile duplicated $bin: collapse to a single leading $bin.
+        let duplicated = format!("{php_bin}:{bin_str}:/usr/bin:{bin_str}:/bin");
+        let got = run(
+            "/usr/bin:/bin",
+            Some(&duplicated),
+            &[flag, "printf '%s' \"$PATH\""],
+        );
+        assert_eq!(
+            got,
+            format!("{bin_str}:{php_bin}:/usr/bin:/bin"),
+            "{flag} must remove duplicate runtime bin entries"
+        );
+
+        // 4. Positional arguments ($0, $1) and leading comments work identically to 2-arg form.
+        let got = run(
+            "/usr/bin:/bin",
+            Some(&runtime_ordered),
+            &[
+                flag,
+                "# comment before command\nprintf '%s|%s|%s' \"$0\" \"$1\" \"$PATH\"",
+                "arg0",
+                "arg1",
+            ],
+        );
+        assert_eq!(
+            got,
+            format!("arg0|arg1|{runtime_ordered}"),
+            "{flag} must forward positional arguments and keep PATH intact"
+        );
+        let got = run(
+            "/usr/bin:/bin",
+            Some(&shadowed),
+            &[
+                flag,
+                "printf '%s|%s|%s' \"$0\" \"$1\" \"$PATH\"",
+                "arg0",
+                "arg1",
+            ],
+        );
+        assert_eq!(
+            got,
+            format!("arg0|arg1|{bin_str}:/shadow:/usr/bin:/bin"),
+            "{flag} with positional args must still defeat shadows without duplicating bin"
         );
     }
 
+    // 5. Non-login invocations ensure $bin is on PATH without duplication.
     for args in [&["-c", "echo hi"][..], &["-ic", "echo hi"][..], &[][..]] {
-        let got = run("/usr/bin:/bin", args);
+        let got = run("/usr/bin:/bin", None, args);
         assert!(
             got.contains(&format!("|path={bin_str}:/usr/bin:/bin|")),
             "non-login invocation {args:?} must add runtime bin: {got}"
@@ -1008,9 +1095,8 @@ printf 'args=%s|path=%s|shell=%s\n' "$*" "$PATH" "$SHELL"
         );
     }
 
-    // When runtime bin is already in PATH (e.g. after a selected PHP minor), keep order without duplicating.
-    let existing = format!("/opt/orbit-runtime/php/8.5/bin:{bin_str}:/usr/bin:/bin");
-    let got = run(&existing, &["-c", "echo hi"]);
+    let existing = format!("{php_bin}:{bin_str}:/usr/bin:/bin");
+    let got = run(&existing, None, &["-c", "echo hi"]);
     assert!(
         got.contains(&format!("|path={existing}|")),
         "existing runtime bin must stay deduplicated and in place: {got}"

@@ -63,6 +63,20 @@ grep -Fq 'fast-lint 600 cargo clippy cargo clippy --locked -p conn-server --all-
 fast_only=$(awk '$1 == "fast-lint" { print $3, $4 }' <<< "$fast_commands")
 expected_fast=$'toolchain pin\ncargo fmt\ncargo clippy'
 [ "$fast_only" = "$expected_fast" ]
+fast_scoped=$(test_os=Linux CONN_SERVER_TASK_CHECK=1 CONN_SERVER_DEFER_RELEASE_TOOLS=1 \
+  CONN_SERVER_PACKAGES=conn-server CONN_SERVER_FMT_PACKAGES="conn-app-db conn-server" \
+  bash "$scratch/check.sh" --group fast-lint)
+grep -Fq 'fast-lint 120 cargo fmt --check cargo fmt -p conn-app-db -p conn-server -- --check' <<< "$fast_scoped"
+fast_none=$(test_os=Linux CONN_SERVER_TASK_CHECK=1 CONN_SERVER_DEFER_RELEASE_TOOLS=1 \
+  CONN_SERVER_PACKAGES=conn-server CONN_SERVER_FMT_PACKAGES="__NONE__" \
+  bash "$scratch/check.sh" --group fast-lint)
+if grep -Fq 'cargo fmt' <<< "$fast_none"; then
+  echo "Unexpectedly scheduled cargo fmt when CONN_SERVER_FMT_PACKAGES=__NONE__" >&2
+  exit 1
+fi
+fast_none_only=$(awk '$1 == "fast-lint" { print $3, $4 }' <<< "$fast_none")
+expected_fast_none=$'toolchain pin\ncargo clippy'
+[ "$fast_none_only" = "$expected_fast_none" ]
 printf 'PASS: feature, fast-lint, and release-tool selection in all six profiles\n'
 
 # Verify the doctest crate selector keeps blockquoted/inner-doc/indented/mixed-fence examples and skips plain text fences.

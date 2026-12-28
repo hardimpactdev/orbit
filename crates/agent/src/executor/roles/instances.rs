@@ -455,15 +455,19 @@ const OVERLAY_TEST_CHROME_ENV: &str = "CONN_OVERLAY_TEST_CHROME";
 /// Disables Cargo's incremental compilation cache in development containers, matching `dev/cargo.sh` and CI.
 const CARGO_INCREMENTAL_ENV: &str = "CARGO_INCREMENTAL";
 
-/// Target-scoped Linux GNU `mold` linker flags so raw `cargo`, `dev/cargo.sh`, and `monorepo/task-check.sh` share
-/// identical Cargo build fingerprints without affecting `musl` or cross-target builds.
-const CARGO_LINUX_GNU_RUSTFLAGS_ENV: &str = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS";
+/// Target-scoped Linux x86-64 GNU `mold` linker flags matching `runtime::MOLD` (Orbit's Linux x86-64
+/// `app-dev` container runtime tools), so raw `cargo`, `dev/cargo.sh`, and `monorepo/task-check.sh`
+/// share identical Cargo build fingerprints without affecting `musl` or cross-target builds.
+const CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV: &str =
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS";
 
 pub(crate) fn runtime_conf_path(prefix: &str) -> String {
     format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf")
 }
 
-fn cargo_linux_gnu_rustflags(root: &str) -> String {
+/// Linker flags pairing the x86-64 `runtime::MOLD` binary in `root/bin` with Cargo's native
+/// `x86_64-unknown-linux-gnu` target.
+fn cargo_x86_64_linux_gnu_rustflags(root: &str) -> String {
     format!(
         "-C link-arg=-fuse-ld=mold -C link-arg=-B{}",
         runtime::shared_bin(root)
@@ -476,8 +480,9 @@ fn cargo_linux_gnu_rustflags(root: &str) -> String {
 /// `development` container's units and shells also get [`TEST_NATS_SERVER_ENV`] naming the runtime folder's pinned
 /// `nats-server` ([`test_nats_server`]), [`OVERLAY_TEST_CHROME_ENV`] naming its pinned `chrome-headless-shell`
 /// ([`runtime::chrome_headless_shell`]), and target-scoped Cargo build parity flags ([`CARGO_INCREMENTAL_ENV`] and
-/// [`CARGO_LINUX_GNU_RUSTFLAGS_ENV`]) so raw `cargo`, `dev/cargo.sh`, and `monorepo/task-check.sh` share one build
-/// fingerprint without affecting `musl` or production builds.
+/// [`CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV`]) matching the x86-64 `app-dev` `mold` toolchain so raw `cargo`,
+/// `dev/cargo.sh`, and `monorepo/task-check.sh` share one build fingerprint without affecting `musl` or production
+/// builds.
 fn runtime_env_files(
     prefix: &str,
     dirs: &str,
@@ -496,8 +501,8 @@ fn runtime_env_files(
             (OVERLAY_TEST_CHROME_ENV, chrome),
             (CARGO_INCREMENTAL_ENV, "0".to_owned()),
             (
-                CARGO_LINUX_GNU_RUSTFLAGS_ENV,
-                cargo_linux_gnu_rustflags(&root),
+                CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV,
+                cargo_x86_64_linux_gnu_rustflags(&root),
             ),
         ] {
             systemd_env.push(dev_env.clone());

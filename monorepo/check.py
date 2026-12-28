@@ -677,7 +677,7 @@ def write_report(report: str | None, results: list[dict], task_check: bool = Fal
 def static_step(s: Step) -> bool:
     if s.deferred:
         return False
-    if s.argv[:2] == ["cargo", "fmt"] or s.argv[:1] == ["rustfmt"]:
+    if s.argv[:2] == ["cargo", "fmt"]:
         return "--check" in s.argv
     return s.group == ALWAYS or (s.group, s.label) in {
         ("api-contract", "operations against docs/openapi.json"),
@@ -1001,55 +1001,26 @@ GENERATED_API = {f"{surfaces.HUB_API}/{name}" for name in
                  ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")}
 
 
-RUSTFMT_SKIP_MOD_RE = re.compile(
-    r"#\[rustfmt::skip\](?:\s*(?://[^\n]*|#\[[^\]]*\]))*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
-)
-INCLUDE_RS_RE = re.compile(r'\binclude!\s*\([^)]*"([^"]+\.rs)"')
+OTHER_WORKSPACES = ("conn/", "contracts/", "apps/")
 
 
-def rustfmt_config_changed(cwd: str, paths: list[str]) -> bool:
-    """Whether any changed path is a rustfmt.toml or .rustfmt.toml in `cwd` or an ancestor directory."""
-    cur = Path(cwd)
-    ancestors = {"." if cur == Path(".") else cur.as_posix()}
-    for parent in cur.parents:
-        ancestors.add("." if parent == Path(".") else parent.as_posix())
-    for p in paths:
-        folder, _, name = p.rpartition("/")
-        if name in ("rustfmt.toml", ".rustfmt.toml") and (folder or ".") in ancestors:
-            return True
-    return False
-
-
-def workspace_member_dirs(cwd: str) -> list[tuple[str, str]]:
-    """Return [(member_rel_to_root, edition), ...] for the Cargo workspace at `cwd`."""
+def workspace_members_and_excludes(cwd: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return ([(member_rel_to_root, package_name), ...], [excluded_rel_to_root, ...]) for `cwd`."""
     ws_root = ROOT if cwd == "." else ROOT / cwd
     manifest_path = ws_root / "Cargo.toml"
     if not manifest_path.is_file():
-        return []
+        return [], []
     manifest = ci_plan.read_toml(manifest_path)
     ws = manifest.get("workspace", {})
-    ws_edition = ws.get("package", {}).get("edition")
-    default_edition = ws_edition if isinstance(ws_edition, str) else None
-    if default_edition is None:
-        probe = ws_root
-        while True:
-            for cfg in ("rustfmt.toml", ".rustfmt.toml"):
-                cfg_path = probe / cfg
-                if cfg_path.is_file():
-                    ed = ci_plan.read_toml(cfg_path).get("edition")
-                    if isinstance(ed, str):
-                        default_edition = ed
-                        break
-            if default_edition is not None or probe == ROOT or probe.parent == probe:
-                break
-            probe = probe.parent
-    default_edition = default_edition or "2024"
 
-    excluded: set[Path] = set()
+    excluded_paths: list[Path] = []
+    excluded_rels: list[str] = []
     for pat in ws.get("exclude", ()):
-        for match in ws_root.glob(pat):
+        for match in sorted(ws_root.glob(pat)):
             if match.is_dir():
-                excluded.add(match.resolve())
+                resolved = match.resolve()
+                excluded_paths.append(resolved)
+                excluded_rels.append(match.relative_to(ROOT).as_posix())
 
     member_paths: list[Path] = []
     if "package" in manifest:
@@ -1058,7 +1029,7 @@ def workspace_member_dirs(cwd: str) -> list[tuple[str, str]]:
         for match in sorted(ws_root.glob(pat)):
             if match.is_dir() and (match / "Cargo.toml").is_file():
                 resolved = match.resolve()
-                if resolved not in excluded and not any(ex in resolved.parents for ex in excluded):
+                if resolved not in excluded_paths and not any(ex in resolved.parents for ex in excluded_paths):
                     member_paths.append(match)
 
     seen: set[str] = set()
@@ -1069,77 +1040,65 @@ def workspace_member_dirs(cwd: str) -> list[tuple[str, str]]:
             continue
         seen.add(rel)
         pkg_manifest = manifest if member_dir == ws_root else ci_plan.read_toml(member_dir / "Cargo.toml")
-        pkg_edition = pkg_manifest.get("package", {}).get("edition")
-        edition = pkg_edition if isinstance(pkg_edition, str) else default_edition
-        members.append((rel, edition))
-    return members
+        pkg_name = pkg_manifest.get("package", {}).get("name")
+        if isinstance(pkg_name, str) and pkg_name:
+            members.append((rel, pkg_name))
+    members.sort(key=lambda item: len(item[0]), reverse=True)
+    return members, excluded_rels
 
 
-def rustfmt_skipped_by_parent(path: str, member_rel: str) -> bool:
-    """Whether `path` is skipped by `cargo fmt` via parent `#[rustfmt::skip] mod ...;` or `include!(...)`."""
-    file_path = ROOT / path
-    member_dir = ROOT if member_rel == "." else ROOT / member_rel
-    filename = file_path.name
-    parent_dir = file_path.parent
-    if parent_dir.is_dir():
-        for sibling in parent_dir.glob("*.rs"):
-            if sibling == file_path:
-                continue
-            try:
-                text = sibling.read_text(errors="replace")
-            except OSError:
-                continue
-            if any(Path(m.group(1)).name == filename for m in INCLUDE_RS_RE.finditer(text)):
-                return True
-    cur = file_path
-    while cur != member_dir and member_dir in cur.parents:
-        stem = cur.parent.name if cur.name == "mod.rs" else cur.stem
-        search_dir = cur.parent.parent if cur.name == "mod.rs" else cur.parent
-        candidates = (
-            search_dir / "mod.rs",
-            search_dir / "lib.rs",
-            search_dir / "main.rs",
-            search_dir.with_suffix(".rs"),
-        )
-        for mod_file in candidates:
-            if mod_file == cur or not mod_file.is_file():
-                continue
-            try:
-                text = mod_file.read_text(errors="replace")
-            except OSError:
-                continue
-            if any(m.group(1) == stem for m in RUSTFMT_SKIP_MOD_RE.finditer(text)):
-                return True
-        cur = cur.parent
+def rustfmt_config_changed(cwd: str, paths: list[str], members: list[tuple[str, str]]) -> bool:
+    """Whether any changed path is a rustfmt.toml/.rustfmt.toml affecting `cwd`."""
+    cur = Path(cwd)
+    ancestors = {"." if cur == Path(".") else cur.as_posix()}
+    for parent in cur.parents:
+        ancestors.add("." if parent == Path(".") else parent.as_posix())
+    for p in paths:
+        folder, _, name = p.rpartition("/")
+        if name not in ("rustfmt.toml", ".rustfmt.toml"):
+            continue
+        folder = folder or "."
+        if folder in ancestors:
+            return True
+        if any(m != "." and (folder == m or folder.startswith(m + "/")) for m, _ in members):
+            return True
     return False
 
 
-def workspace_rust_files(cwd: str, paths: list[str]) -> dict[str, list[str]] | None:
-    """Existing changed `.rs` files in workspace `cwd`, grouped by Rust edition.
-    Returns None when a relevant rustfmt.toml/.rustfmt.toml changed (keep full cargo fmt)."""
-    if rustfmt_config_changed(cwd, paths):
-        return None
-    members = workspace_member_dirs(cwd)
+def workspace_fmt_packages(cwd: str, paths: list[str]) -> list[str] | None:
+    """Sorted unique Cargo package names in workspace `cwd` with changed `.rs` files.
+    Returns None when full workspace `cargo fmt` must run (rustfmt config changed, workspace
+    root Cargo.toml changed, or an unmapped `.rs` file inside `cwd`'s scope changed)."""
+    members, excluded = workspace_members_and_excludes(cwd)
     if not members:
-        return {}
-    members.sort(key=lambda item: len(item[0]), reverse=True)
-    by_edition: dict[str, list[str]] = {}
+        return None
+    if rustfmt_config_changed(cwd, paths, members):
+        return None
+    ws_manifest = "Cargo.toml" if cwd == "." else f"{cwd}/Cargo.toml"
+    if ws_manifest in paths:
+        return None
+    packages: set[str] = set()
     for p in sorted(set(paths)):
-        if not p.endswith(".rs") or not checkout_file(p):
+        if not p.endswith(".rs"):
+            continue
+        if cwd == ".":
+            if p.startswith(OTHER_WORKSPACES):
+                continue
+        elif not p.startswith(cwd + "/"):
+            continue
+        if any(p == ex or p.startswith(ex + "/") for ex in excluded):
             continue
         matched = None
-        for member_rel, edition in members:
+        for member_rel, pkg_name in members:
             if member_rel == "." or p.startswith(member_rel + "/"):
-                matched = (member_rel, edition)
+                matched = pkg_name
                 break
         if matched is None:
+            if checkout_file(p):
+                return None
             continue
-        member_rel, edition = matched
-        if rustfmt_skipped_by_parent(p, member_rel):
-            continue
-        rel = p if cwd == "." else Path(p).relative_to(cwd).as_posix()
-        by_edition.setdefault(edition, []).append(rel)
-    return by_edition
+        packages.add(matched)
+    return sorted(packages)
 
 
 def will_run_locally_on_linux(s: Step) -> bool:
@@ -1154,35 +1113,29 @@ def will_run_locally_on_linux(s: Step) -> bool:
 
 def scope_task_check_fmt(paths: list[str], steps: list[Step]) -> list[Step]:
     """Scope workspace-wide `cargo fmt --all -- --check` (and conn-server fast-lint fmt) to changed
-    existing `.rs` files in Linux --task-check mode. Keeps full cargo fmt when rustfmt config changed."""
+    Cargo packages in Linux --task-check mode. Keeps full cargo fmt when rustfmt config, workspace
+    Cargo.toml, or an unmapped `.rs` file changed."""
     out: list[Step] = []
     for idx, s in enumerate(steps):
         if s.deferred:
             out.append(s)
             continue
         if s.argv == ["cargo", "fmt", "--all", "--", "--check"]:
-            by_edition = workspace_rust_files(s.cwd, paths)
-            if by_edition is None:
+            pkgs = workspace_fmt_packages(s.cwd, paths)
+            if pkgs is None:
                 out.append(s)
-            elif not by_edition:
-                # Omit fmt when zero existing `.rs` files changed, unless it is the only runnable step left.
+            elif not pkgs:
+                # Omit fmt when zero workspace `.rs` files changed, unless it is the only runnable step left.
                 if not any(will_run_locally_on_linux(other) for other in (*out, *steps[idx + 1:])):
                     out.append(s)
-            elif len(by_edition) == 1:
-                ed, files = next(iter(by_edition.items()))
-                out.append(Step(s.group, s.label, s.cwd, ["rustfmt", "--edition", ed, "--check", *files],
-                                dict(s.env), s.needs, s.kind, list(s.strict_argv), s.deferred))
             else:
-                for ed, files in sorted(by_edition.items()):
-                    out.append(Step(s.group, f"{s.label} ({ed})", s.cwd, ["rustfmt", "--edition", ed, "--check", *files],
-                                    dict(s.env), s.needs, s.kind, list(s.strict_argv), s.deferred))
+                out.append(Step(s.group, s.label, s.cwd, ["cargo", "fmt", *package_args(pkgs), "--", "--check"],
+                                dict(s.env), s.needs, s.kind, list(s.strict_argv), s.deferred))
         elif s.group == "conn-server" and s.argv == ["tools/check.sh", "--group", "rust"]:
-            by_edition = workspace_rust_files(s.cwd, paths)
-            if by_edition is not None:
-                if not by_edition:
-                    s.env = {**s.env, "CONN_SERVER_FMT_FILES": "__NONE__"}
-                elif list(by_edition) == ["2024"] and all("\n" not in f for f in by_edition["2024"]):
-                    s.env = {**s.env, "CONN_SERVER_FMT_FILES": "\n".join(by_edition["2024"])}
+            pkgs = workspace_fmt_packages(s.cwd, paths)
+            if pkgs is not None:
+                value = "__NONE__" if not pkgs else " ".join(pkgs)
+                s.env = {**s.env, "CONN_SERVER_FMT_PACKAGES": value}
             out.append(s)
         else:
             out.append(s)
