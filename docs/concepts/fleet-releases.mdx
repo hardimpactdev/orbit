@@ -70,7 +70,7 @@ When the Hub dispatches a macOS `orbit-agent` Tool order (`tool.install`, `tool.
 
 ### Canary order and two-step fixed-path rollout
 
-Before any macOS Node performs its first signed fixed-path install, the selected commit must be `4397f0a3e78f52a436503c33f524f08c46c7cae3` or a proven descendant on protected `refs/heads/main` (transient GitHub ancestry lookup errors defer safely and retry after 60 seconds). Automation sequences canary `nick` strictly before signing host `mini`: `mini` waits until `nick` is online, idle, confirmed on the target commit, signed tarball digest, and signed binary digest, and durably recorded on the fixed path. The Hub never dispatches a macOS swap while the target Node holds an active exclusive Node, signing, CI Scale Set, or Polar lock, a non-FIFO open Operation, or a `Swapping` heartbeat; when only shared Hub FIFO work holds the macOS Node, automation queues `tool.update` behind it in Hub FIFO order without mutating the Tool pin until exclusive ownership is acquired.
+Before any macOS Node performs its first signed fixed-path install, the selected commit must be `4397f0a3e78f52a436503c33f524f08c46c7cae3` or a proven descendant on protected `refs/heads/main` (transient GitHub ancestry lookup errors defer safely and retry after 60 seconds). Automation sequences canary `nick` strictly before the [signing Node](/concepts/macos-release-signing#how-the-hub-picks-the-signing-node), which waits until `nick` is online, idle, confirmed on the target commit, signed tarball digest, and signed binary digest, and durably recorded on the fixed path. The Hub never dispatches a macOS swap while the target Node holds an active exclusive Node, signing, CI Scale Set, or Polar lock, a non-FIFO open Operation, or a `Swapping` heartbeat; when only shared Hub FIFO work holds the macOS Node, automation queues `tool.update` behind it in Hub FIFO order without mutating the Tool pin until exclusive ownership is acquired.
 
 An initial rollout on a macOS Node runs two passes with the same verified signed `(commit, pin)`:
 
@@ -85,4 +85,4 @@ Use [`hub:auto-release:status`](/api/hub/auto-release-status) to see the last su
 
 The [GitHub App](/concepts/github-app#webhook) wakes release automation on eligible check and release events; transient GitHub unavailability in webhook mode retries with bounded exponential backoff (60s, 120s, 300s, 900s) until recovery or the next wake. When release subscriptions are missing or unknown, the Hub also checks every five minutes.
 
-For Hub-dispatched macOS application bundle signing on `mini`, see [macOS release signing](/concepts/macos-release-signing).
+For Hub-dispatched macOS application bundle signing, see [macOS release signing](/concepts/macos-release-signing).

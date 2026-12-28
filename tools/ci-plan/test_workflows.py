@@ -160,13 +160,14 @@ def _self_hosted_release_mac_runs_on(flag_var, runner_label):
 
 ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 ORBIT_STUDIO_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-studio")
-ORBIT_MINI_VM_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm")
+# Retired route, kept only to prove the policy refuses it.
+RETIRED_MINI_VM_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm")
 ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LINUX_RELEASE_CI_ENABLED", "orbit-linux-release")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "macos-agent"): ORBIT_STUDIO_RUNS_ON,
     ("ci.yml", "release-agent-darwin"): ORBIT_STUDIO_RUNS_ON,
-    ("macos-ipc.yml", "swift"): ORBIT_MINI_VM_RUNS_ON,
+    ("macos-ipc.yml", "swift"): ORBIT_STUDIO_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_STUDIO_RUNS_ON,
     ("conn-ios-checks.yml", "apple"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-conn-server"): ORBIT_STUDIO_RUNS_ON,
@@ -918,7 +919,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_hosted_runners_only_and_no_secrets(self):
         # Every checked workflow stays secret-free and GitHub-hosted, except the nine reviewed
-        # macOS self-hosted opt-ins on orbit-nick behind ORBIT_NICK_CI_ENABLED.
+        # macOS self-hosted opt-ins on orbit-studio behind ORBIT_NICK_CI_ENABLED.
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-nick"))
         for path in WORKFLOWS.glob("*.yml"):
@@ -1069,8 +1070,8 @@ class WorkflowTests(unittest.TestCase):
         for workflow, key, job in signed:
             with self.subTest(workflow=workflow, job=key):
                 self.assertIsNone(signing_runner_problem(job["runs-on"]))
-        # A move to the Mini VMs or to a label the Hub does not know is refused.
-        for runner in (ORBIT_MINI_VM_RUNS_ON, _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-new"),
+        # A move to the retired Mini VMs or to a label the Hub does not know is refused.
+        for runner in (RETIRED_MINI_VM_RUNS_ON, _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-new"),
                        "orbit-mini-vm", "xcode-28", ["orbit-studio", "orbit-mini-vm"], "${{ inputs.runner }}"):
             with self.subTest(refused=runner):
                 self.assertIsNotNone(signing_runner_problem(runner))
@@ -1130,12 +1131,11 @@ class WorkflowTests(unittest.TestCase):
         )
         for (wf_name, job_name), expected_expr in REVIEWED_PR_SELF_HOSTED_RUNS_ON.items():
             is_linux = "'orbit-linux'" in expected_expr
-            is_mini_vm = "'orbit-mini-vm'" in expected_expr
             is_studio = "'orbit-studio'" in expected_expr
-            flag_var = "ORBIT_LINUX_CI_ENABLED" if is_linux else ("ORBIT_MINI_VM_ENABLED" if is_mini_vm else "ORBIT_NICK_CI_ENABLED")
-            other_flag_var = "ORBIT_NICK_CI_ENABLED" if (is_linux or is_mini_vm) else "ORBIT_MINI_VM_ENABLED"
-            runner_label = "orbit-linux" if is_linux else ("orbit-mini-vm" if is_mini_vm else ("orbit-studio" if is_studio else "orbit-nick"))
-            other_runner_label = "orbit-nick" if (is_linux or is_mini_vm) else "orbit-mini-vm"
+            flag_var = "ORBIT_LINUX_CI_ENABLED" if is_linux else "ORBIT_NICK_CI_ENABLED"
+            other_flag_var = "ORBIT_NICK_CI_ENABLED" if is_linux else "ORBIT_MINI_VM_ENABLED"
+            runner_label = "orbit-linux" if is_linux else ("orbit-studio" if is_studio else "orbit-nick")
+            other_runner_label = "orbit-nick" if is_linux else "orbit-mini-vm"
             self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
             # Never derive runner labels directly from caller inputs or upstream job outputs:
             # orbit-nick stays strictly static; orbit-linux only narrows the literal label via
@@ -1163,6 +1163,7 @@ class WorkflowTests(unittest.TestCase):
                 ["orbit-nick"],
                 ["self-hosted", "orbit-nick"],
                 "${{ vars.ORBIT_MINI_VM_RUNNER }}",
+                RETIRED_MINI_VM_RUNS_ON,
                 "${{ inputs.runner }}",
                 "${{ needs.plan.outputs.runner }}",
                 expected_expr.replace(f"vars.{flag_var} == 'true' && ", ""),
@@ -1370,7 +1371,7 @@ class WorkflowTests(unittest.TestCase):
         job_specs = (
             ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
-            ("macos-ipc.yml", "swift", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
+            ("macos-ipc.yml", "swift", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("apple-signing-inputs.yml", "build-conn-server", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
@@ -1584,7 +1585,7 @@ class WorkflowTests(unittest.TestCase):
                 )
 
                 # Negative cases -> hosted fallback
-                other_flag_key = "vars.ORBIT_NICK_CI_ENABLED" if flag_var != "ORBIT_NICK_CI_ENABLED" else "vars.ORBIT_MINI_VM_ENABLED"
+                other_flag_key = "vars.ORBIT_MINI_VM_ENABLED"
                 negatives = [
                     ("flag missing (PR)", {k: v for k, v in pr_base.items() if k != flag_key}),
                     ("flag empty (PR)", pr_base | {flag_key: ""}),
@@ -2064,9 +2065,9 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
 
-        # macos-agent routes to fast physical Macs (orbit-studio); light macos-ipc routes to orbit-mini-vm.
+        # macos-agent and macos-ipc route to fast physical Macs (orbit-studio).
         self.assertEqual(job["runs-on"], ORBIT_STUDIO_RUNS_ON)
-        self.assertEqual(load("macos-ipc.yml")["jobs"]["swift"]["runs-on"], ORBIT_MINI_VM_RUNS_ON)
+        self.assertEqual(load("macos-ipc.yml")["jobs"]["swift"]["runs-on"], ORBIT_STUDIO_RUNS_ON)
 
         # Repo-pinned Rust 1.100.1 verified against rust-toolchain.toml.
         pin = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
@@ -3171,7 +3172,7 @@ class WorkflowTests(unittest.TestCase):
                                  "macos-cache-warmup.yml gpui-cache", "macos-cache-warmup.yml ios-cache",
                                  "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio", "orbit-mini-vm", "orbit-proof"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio", "orbit-proof"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),

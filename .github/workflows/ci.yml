@@ -8,13 +8,12 @@ name: CI
 # workflows beside this file. Every job runs without secrets on a GitHub-hosted runner, except
 # the reviewed macOS self-hosted opt-ins on `orbit-studio` (fast physical Macs: Studio + Nick,
 # behind `ORBIT_NICK_CI_ENABLED`: `ci.yml`'s `macos-agent`, `conn-gpui-checks.yml`'s `macos`,
-# `ci.yml`'s `release-agent-darwin`, `conn-ios-checks.yml`'s `apple`, and
-# `apple-signing-inputs.yml`'s `build-conn-server`, `build-conn`, `build-orbit`, and `build-ios`)
-# and `orbit-mini-vm` (light Mini VM slots, behind `ORBIT_MINI_VM_ENABLED`: `macos-ipc.yml`'s
-# `swift`; never a build the Hub signs), plus the isolated main Linux release builder
+# `ci.yml`'s `release-agent-darwin`, `conn-ios-checks.yml`'s `apple`, `macos-ipc.yml`'s `swift`, and
+# `apple-signing-inputs.yml`'s `build-conn-server`, `build-conn`, `build-orbit`, and `build-ios`),
+# plus the isolated main Linux release builder
 # (`release-binaries` on `orbit-linux-release`). `screen-helpers` (`OrbitRemoteControlHelperTests`, which opens
 # VideoToolbox/ScreenCaptureKit sessions) stays on GitHub-hosted `xcode-27`.
-# All macOS opt-ins require their flag (`ORBIT_NICK_CI_ENABLED` or `ORBIT_MINI_VM_ENABLED`)
+# All macOS opt-ins require their flag (`ORBIT_NICK_CI_ENABLED`)
 # on hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs from `orbit-nckrtl[bot]`
 # (user ID 331678173) including reruns by owner `nckrtl`, canonical `main` `merge_group` checks
 # enqueued by owner `nckrtl` or `orbit-nckrtl[bot]`, human pushes to main, or verified
