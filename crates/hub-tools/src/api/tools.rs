@@ -817,61 +817,31 @@ struct ResolvedOrbitMacApp {
     display_name: Option<String>,
 }
 
-fn builtin_orbit_macos_app_display_name(slug: &str) -> Option<&'static str> {
-    match slug {
-        "conn" => Some("Conn for Mac"),
-        "conn_server" => Some("Conn Server"),
-        "orbit" => Some("Orbit"),
-        "remote-control" => Some("Orbit Remote Control"),
-        _ => None,
-    }
-}
-
 async fn resolve_orbit_macos_app(package: &str) -> ApiResult<ResolvedOrbitMacApp> {
-    let pipelines = orbit_hub_core::release_pipelines::list_enabled_release_pipelines()
+    use orbit_hub_core::release_pipelines::{MacAppLookup, find_managed_mac_app};
+
+    let pipelines: Vec<_> = orbit_hub_core::release_pipelines::list_enabled_release_pipelines()
         .await
-        .map_err(|err| ApiError::from(laravel::Error::msg(err.to_string())))?;
-    for record in pipelines {
-        let pipeline = record.pipeline;
-        if pipeline.kind != orbit_hub_core::release_pipelines::PipelineKind::MacosApp {
-            continue;
-        }
-        let matches = pipeline.effective_package() == package
-            || pipeline.id.as_str() == package
-            || pipeline
-                .delivery
-                .as_ref()
-                .is_some_and(|d| d.target_id.as_str() == package);
-        if !matches {
-            continue;
-        }
-        if pipeline.delivery.as_ref().is_some_and(|d| !d.enabled) {
-            return Err(invalid(
-                "tool.package_invalid",
-                format!("macOS app delivery is disabled for Orbit package {package:?}"),
-            ));
-        }
-        let canonical = pipeline.effective_package().to_owned();
-        let display_name = pipeline
-            .display_name
-            .or_else(|| builtin_orbit_macos_app_display_name(&canonical).map(str::to_owned));
-        return Ok(ResolvedOrbitMacApp {
-            package: canonical,
-            display_name,
-        });
+        .map_err(|err| ApiError::from(laravel::Error::msg(err.to_string())))?
+        .into_iter()
+        .map(|record| record.pipeline)
+        .collect();
+    match find_managed_mac_app(&pipelines, package) {
+        MacAppLookup::Managed(app) => Ok(ResolvedOrbitMacApp {
+            display_name: app.display_name(),
+            package: app.package,
+        }),
+        MacAppLookup::Disabled => Err(invalid(
+            "tool.package_invalid",
+            format!("macOS app delivery is disabled for Orbit package {package:?}"),
+        )),
+        MacAppLookup::Unknown => Err(invalid(
+            "tool.package_invalid",
+            format!(
+                "unknown Orbit macOS app package {package:?}; expected a built-in app (conn, conn_server, orbit, remote-control) or an enabled macos_app release pipeline"
+            ),
+        )),
     }
-    if let Some(display_name) = builtin_orbit_macos_app_display_name(package) {
-        return Ok(ResolvedOrbitMacApp {
-            package: package.to_owned(),
-            display_name: Some(display_name.to_owned()),
-        });
-    }
-    Err(invalid(
-        "tool.package_invalid",
-        format!(
-            "unknown Orbit macOS app package {package:?}; expected a built-in app (conn, conn_server, orbit, remote-control) or an enabled macos_app release pipeline"
-        ),
-    ))
 }
 
 async fn resolve_orbit_ios_app(package: &str) -> ApiResult<ResolvedOrbitMacApp> {

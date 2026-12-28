@@ -1124,6 +1124,131 @@ pub async fn list_release_pipelines() -> Result<Vec<ReleasePipelineRecord>, Pipe
     rows.iter().map(decode_pipeline_row).collect()
 }
 
+/// The name people see for a built-in Mac app.
+#[must_use]
+pub const fn builtin_display_name(app: ApprovedMacApp) -> &'static str {
+    match app {
+        ApprovedMacApp::ConnMac => "Conn for Mac",
+        ApprovedMacApp::ConnServer => "Conn Server",
+        ApprovedMacApp::Orbit => "Orbit",
+        ApprovedMacApp::RemoteControl => "Orbit Remote Control",
+    }
+}
+
+/// A Mac app the Hub delivers: a built-in one as it ships, or one as its release pipeline configures it.
+#[derive(Debug, Clone)]
+pub struct ManagedMacApp {
+    /// What a node's agent installs it as.
+    pub target: String,
+    /// What its Tools are recorded under.
+    pub package: String,
+    pub builtin: Option<ApprovedMacApp>,
+    /// The enabled pipeline that configures it.
+    pub pipeline: Option<ReleasePipeline>,
+}
+
+impl ManagedMacApp {
+    #[must_use]
+    pub fn display_name(&self) -> Option<String> {
+        self.pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.display_name.clone())
+            .or_else(|| self.builtin.map(|app| builtin_display_name(app).to_owned()))
+    }
+
+    fn is_of(&self, pipeline: &ReleasePipeline) -> bool {
+        self.package == pipeline.effective_package() || self.target == pipeline.delivery_target()
+    }
+}
+
+/// Every Mac app the Hub delivers under the enabled `pipelines`, in their order. A pipeline takes the place of the app
+/// with its target or its package, and one with a disabled delivery removes it.
+///
+/// Enrolling a Tool and delivering to it both ask this, so a Tool is always enrolled where its app is delivered.
+#[must_use]
+pub fn managed_mac_apps(pipelines: &[ReleasePipeline]) -> Vec<ManagedMacApp> {
+    let mut apps: Vec<ManagedMacApp> = ApprovedMacApp::ALL
+        .iter()
+        .map(|&app| ManagedMacApp {
+            target: app.slug().to_owned(),
+            package: app.slug().to_owned(),
+            builtin: Some(app),
+            pipeline: None,
+        })
+        .collect();
+    for pipeline in pipelines {
+        if pipeline.kind != PipelineKind::MacosApp {
+            continue;
+        }
+        if pipeline.delivery.as_ref().is_some_and(|d| !d.enabled) {
+            apps.retain(|app| !app.is_of(pipeline));
+            continue;
+        }
+        if !pipeline
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.parsed_artifact_key().is_ok())
+        {
+            continue;
+        }
+        let configured = ManagedMacApp {
+            target: pipeline.delivery_target().to_owned(),
+            package: pipeline.effective_package().to_owned(),
+            builtin: ApprovedMacApp::from_slug(pipeline.delivery_target()),
+            pipeline: Some(pipeline.clone()),
+        };
+        match apps.iter_mut().find(|app| app.is_of(pipeline)) {
+            Some(app) => *app = configured,
+            None => apps.push(configured),
+        }
+    }
+    apps
+}
+
+/// What a name for a Mac app stands for.
+#[derive(Debug, Clone)]
+pub enum MacAppLookup {
+    /// This app, whose Tools are recorded under its package.
+    Managed(Box<ManagedMacApp>),
+    /// An app that is not delivered, because a pipeline disables it.
+    Disabled,
+    Unknown,
+}
+
+/// Finds the Mac app `name` stands for: its package, its target, or the id of an enabled pipeline that configures it.
+#[must_use]
+pub fn find_managed_mac_app(pipelines: &[ReleasePipeline], name: &str) -> MacAppLookup {
+    let apps = managed_mac_apps(pipelines);
+    let mut named = pipelines
+        .iter()
+        .filter(|pipeline| pipeline.kind == PipelineKind::MacosApp);
+    let app = apps
+        .iter()
+        .find(|app| app.package == name)
+        .or_else(|| apps.iter().find(|app| app.target == name))
+        .or_else(|| {
+            let pipeline = named.clone().find(|p| p.id.as_str() == name)?;
+            apps.iter().find(|app| app.is_of(pipeline))
+        });
+    if let Some(app) = app {
+        return MacAppLookup::Managed(Box::new(app.clone()));
+    }
+    let known = ApprovedMacApp::from_slug(name).is_some()
+        || named.any(|pipeline| {
+            [
+                pipeline.effective_package(),
+                pipeline.delivery_target(),
+                pipeline.id.as_str(),
+            ]
+            .contains(&name)
+        });
+    if known {
+        MacAppLookup::Disabled
+    } else {
+        MacAppLookup::Unknown
+    }
+}
+
 /// Lists only enabled release pipelines ordered by `id ASC`.
 pub async fn list_enabled_release_pipelines()
 -> Result<Vec<ReleasePipelineRecord>, PipelineConfigError> {
@@ -1991,5 +2116,83 @@ max_releases = 1
         let phone = former("commander", "ios_device", None, "acme-app", None);
         assert!(phone.former_names().is_empty());
         assert_eq!(phone.effective_package(), "commander");
+    }
+
+    /// A name finds the very app that is delivered, under the package its deliveries look for.
+    #[test]
+    fn a_name_finds_the_app_its_pipeline_has_delivered() {
+        let found =
+            |pipelines: &[ReleasePipeline], name: &str| match find_managed_mac_app(pipelines, name)
+            {
+                MacAppLookup::Managed(app) => {
+                    let delivered = managed_mac_apps(pipelines);
+                    assert_eq!(
+                        delivered
+                            .iter()
+                            .filter(|d| d.package == app.package)
+                            .count(),
+                        1,
+                        "{name}"
+                    );
+                    format!("{} as {}", app.target, app.package)
+                }
+                MacAppLookup::Disabled => "disabled".to_owned(),
+                MacAppLookup::Unknown => "unknown".to_owned(),
+            };
+        let pipeline =
+            |id, package, delivery| former(id, "macos_app", package, "acme-app", delivery);
+        let disabled = |mut pipeline: ReleasePipeline| {
+            pipeline.delivery.as_mut().expect("delivery").enabled = false;
+            pipeline
+        };
+
+        assert_eq!(found(&[], "conn_server"), "conn_server as conn_server");
+        for name in ["station", "commander", "server-mac"] {
+            assert_eq!(found(&[], name), "unknown", "{name}");
+        }
+        // Without a delivery section the target follows from the id, and each name leads to the one package.
+        for config in [
+            pipeline("station", Some("server-mac"), None),
+            pipeline("station", Some("server-mac"), Some("conn_server")),
+        ] {
+            for name in ["conn_server", "server-mac", "station"] {
+                assert_eq!(
+                    found(std::slice::from_ref(&config), name),
+                    "conn_server as server-mac",
+                    "{name}"
+                );
+            }
+            assert_eq!(managed_mac_apps(&[config]).len(), ApprovedMacApp::ALL.len());
+        }
+        let config = [pipeline("commander", None, None)];
+        for name in ["conn", "commander"] {
+            assert_eq!(found(&config, name), "conn as conn", "{name}");
+        }
+        // Of two pipelines for one app the later one is delivered, whichever of them a name is of.
+        let config = [
+            pipeline("server-a", None, Some("conn_server")),
+            pipeline("server-b", None, Some("conn_server")),
+        ];
+        for name in ["conn_server", "server-a", "server-b"] {
+            assert_eq!(found(&config, name), "conn_server as server-b", "{name}");
+        }
+        // A disabled delivery takes the app away under all its names, and no other app.
+        let config = [disabled(pipeline(
+            "override",
+            Some("custom"),
+            Some("conn_server"),
+        ))];
+        for name in ["conn_server", "override", "custom"] {
+            assert_eq!(found(&config, name), "disabled", "{name}");
+        }
+        assert_eq!(found(&config, "conn"), "conn as conn");
+        let config = [disabled(pipeline(
+            "station",
+            Some("server-mac"),
+            Some("conn_server"),
+        ))];
+        for name in ["conn_server", "station", "server-mac"] {
+            assert_eq!(found(&config, name), "disabled", "{name}");
+        }
     }
 }

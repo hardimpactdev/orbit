@@ -61,6 +61,15 @@ fn test_opts(now: DateTime<Utc>) -> ReconcileOptions<'static> {
     }
 }
 
+/// How `app` is delivered while no pipeline configures it.
+fn builtin_spec(app: ApprovedMacApp) -> ManagedAppSpec {
+    managed_mac_apps(&[])
+        .into_iter()
+        .find(|managed| managed.builtin == Some(app))
+        .and_then(ManagedAppSpec::new)
+        .expect("built-in app")
+}
+
 async fn hub_with_agent(app: &Application, agent: Arc<Agent>) -> AppState {
     let mut app_state = (*state(app).await).clone();
     app_state.bus =
@@ -1026,6 +1035,111 @@ async fn a_file_managed_pipeline_stays_the_one_configuration_across_the_upgrade(
     assert!(!stands_for_a_product(&source, &pipeline));
 }
 
+/// A Hub whose Tool requests start no delivery of their own, so a test decides when one runs.
+fn without_delivery_wake() -> Application {
+    crate::app::testing_with(|state| state.orbit_app_delivery_wake = None)
+}
+
+/// A pipeline without a delivery section delivers only where its Tool is enrolled. One known by a former id installs that
+/// app, under a package of its own here, so enrolling the app by its present name has to find that package: on a Mac that
+/// has the Tool, and on a fresh one, which then gets the release.
+#[laravel::test(app = without_delivery_wake)]
+async fn enrolling_an_app_finds_the_package_its_pipeline_delivers(app: Application) {
+    const FRESH_HOST: &str = "fresh-mac";
+    let orders: Arc<Mutex<Vec<AppInstallOrder>>> = Arc::default();
+    let seen = Arc::clone(&orders);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        let receipt = ok_install_receipt(&order, None);
+        seen.lock().expect("lock").push(order);
+        Ok(receipt)
+    });
+    let app_state = hub_with_agent(&app, Arc::clone(&agent)).await;
+    crate::api::tests::record_serving().await;
+    let hub = state(&app).await;
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    register_offline_signing_identity(&app_state, &agent).await;
+    for (host, ip) in [(DELIVERY_HOST, "10.44.0.12"), (FRESH_HOST, "10.44.0.13")] {
+        setup_macos_node(&app_state, &agent, host, ip, true, Some(AGENT_COMMIT)).await;
+    }
+    let toml = conn_pipeline_toml("station", "macos/conn-server", true);
+    let mut pipeline = toml::from_str::<release_pipelines::ReleasePipelinesFile>(&toml)
+        .unwrap()
+        .pipelines
+        .remove(0);
+    pipeline.package = Some("server-mac".into());
+    pipeline.signing.as_mut().unwrap().target_id =
+        orbit_proto::macos_signing::TargetId::parse("conn_server").unwrap();
+    pipeline.delivery = None;
+    let pipelines = [pipeline];
+    let existing = tools::ensure_orbit_app_enrolled(DELIVERY_HOST, "server-mac", None, t0)
+        .await
+        .unwrap();
+    tools::mark_orbit_app_installed(existing.id, COMMIT_V1, None, false, t0)
+        .await
+        .unwrap();
+    tools::set_pinned(existing.id, true).await.unwrap();
+    publish_conn_server_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 50_000_000, t0, true).await;
+
+    orbit_hub_core::testing::upgrade_mac_app_names(&pipelines).await;
+    for hour in 1..=2 {
+        orbit_hub_core::testing::import_managed_pipelines(&pipelines).await;
+        let at = t0 + TimeDelta::hours(hour);
+        let report = reconcile_with_options(&app_state, &test_opts(at)).await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert!(report.installed.is_empty(), "{report:?}");
+        assert_eq!(report.skipped_pinned, [DELIVERY_HOST]);
+    }
+
+    let enroll = async |node: &str| {
+        crate::api::tests::call(
+            &hub,
+            axum::http::Method::POST,
+            "/api/v1/tools",
+            Some(json!({"node": node, "manager": "orbit", "package": "conn_server"})),
+        )
+        .await
+    };
+    let (status, answer) = enroll(DELIVERY_HOST).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["data"]["id"], existing.id);
+    let (status, answer) = enroll(FRESH_HOST).await;
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(answer["data"]["package"], "server-mac");
+    assert_eq!(answer["data"]["display_name"], "Conn Server");
+    let fresh = answer["data"]["id"].as_i64().unwrap();
+    assert_eq!(enroll(FRESH_HOST).await.1["data"]["id"], fresh);
+
+    orbit_hub_core::testing::import_managed_pipelines(&pipelines).await;
+    let report = reconcile_with_options(&app_state, &test_opts(t0 + TimeDelta::hours(3))).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.installed, [FRESH_HOST], "{report:?}");
+    assert_eq!(report.skipped_pinned, [DELIVERY_HOST]);
+    let orders = orders.lock().expect("lock");
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].app, ApprovedMacApp::ConnServer);
+    assert_eq!(orders[0].source_commit, COMMIT_V2);
+    let rows: BTreeSet<_> = tools::list_orbit_apps()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.id, t.node, t.package, t.installed_version))
+        .collect();
+    let row = |id: i64, node: &str, commit: &str| {
+        let installed = Some(commit.to_owned());
+        (id, node.to_owned(), "server-mac".to_owned(), installed)
+    };
+    assert_eq!(
+        rows,
+        BTreeSet::from([
+            row(existing.id, DELIVERY_HOST, COMMIT_V1),
+            row(fresh, FRESH_HOST, COMMIT_V2),
+        ])
+    );
+}
+
 /// A pipeline as an operator configured it before the upgrade.
 #[derive(Clone, Copy)]
 struct FormerPipeline {
@@ -1823,8 +1937,8 @@ fn extract_meta_from_json_rejects_cef_binding_on_conn_server() {
     )
     .expect("cef binding");
 
-    let conn_server_spec = ManagedAppSpec::from_builtin(ApprovedMacApp::ConnServer);
-    let conn_mac_spec = ManagedAppSpec::from_builtin(ApprovedMacApp::ConnMac);
+    let conn_server_spec = builtin_spec(ApprovedMacApp::ConnServer);
+    let conn_mac_spec = builtin_spec(ApprovedMacApp::ConnMac);
     let conn_server_ok = json!({
         "bundle_id": "dev.hardimpact.conn.server",
         "release_version": "0.8.1",

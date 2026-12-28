@@ -30,7 +30,7 @@ use orbit_hub_core::{
     locks::{Key, ResourceKind},
     macos_signing,
     operations::{self, JobError},
-    release_pipelines::{self, NodeSelector, PipelineKind},
+    release_pipelines::{self, ManagedMacApp, NodeSelector, managed_mac_apps},
     release_storage::{
         ArtifactKey, DEFAULT_PRESIGN_TTL_SECS, PruneOptions, PublicationRecord, ReleaseManifest,
         ReleaseStorageConfig, config as storage_config, http_client, run_prune_with_config,
@@ -93,23 +93,11 @@ const AUDIT_COMMAND: &str = "hub:auto-app-delivery:reconcile";
 /// Audit path recorded alongside [`AUDIT_COMMAND`].
 const AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 
-/// Approved macOS `.app` bundles reconciled automatically from UpCloud S3 onto enrolled Macs.
-const MANAGED_APPS: &[ApprovedMacApp] = ApprovedMacApp::ALL;
-
 /// Error code settled when an agent returns a malformed or mismatched `AppInstallReceipt`.
 const ERROR_BAD_RECEIPT: &str = "macos_app_install.bad_receipt";
 
 /// Error code settled when presigning the S3 archive download URL fails before dispatch.
 const ERROR_PRESIGN_FAILED: &str = "macos_app_install.presign_failed";
-
-fn builtin_display_name(app: ApprovedMacApp) -> &'static str {
-    match app {
-        ApprovedMacApp::ConnMac => "Conn for Mac",
-        ApprovedMacApp::ConnServer => "Conn Server",
-        ApprovedMacApp::Orbit => "Orbit",
-        ApprovedMacApp::RemoteControl => "Orbit Remote Control",
-    }
-}
 
 const fn signing_bundle_wire_for(app: ApprovedMacApp) -> &'static str {
     app.bundle().wire_name()
@@ -218,20 +206,67 @@ struct ManagedAppSpec {
 }
 
 impl ManagedAppSpec {
-    fn from_builtin(app: ApprovedMacApp) -> Self {
-        Self {
-            target_id: app.slug().to_owned(),
-            package_name: app.slug().to_owned(),
-            display_name: Some(builtin_display_name(app).to_owned()),
-            builtin: Some(app),
-            artifact_key: ArtifactKey::macos_app(app),
-            signing_bundle_wire: signing_bundle_wire_for(app).to_owned(),
-            signing_node_selector: NodeSelector::default(),
-            scope: MacAppInstallScope::Applications,
-            node_selector: NodeSelector::default(),
-            has_delivery_config: true,
-            restart_if_running: app == ApprovedMacApp::ConnServer,
-        }
+    /// How `app` is delivered. A pipeline without a storage key delivers nothing.
+    fn new(app: ManagedMacApp) -> Option<Self> {
+        let display_name = app.display_name();
+        let builtin = app.builtin;
+        let Some(pipeline) = app.pipeline else {
+            let app = builtin?;
+            return Some(Self {
+                target_id: app.slug().to_owned(),
+                package_name: app.slug().to_owned(),
+                display_name,
+                builtin,
+                artifact_key: ArtifactKey::macos_app(app),
+                signing_bundle_wire: signing_bundle_wire_for(app).to_owned(),
+                signing_node_selector: NodeSelector::default(),
+                scope: MacAppInstallScope::Applications,
+                node_selector: NodeSelector::default(),
+                has_delivery_config: true,
+                restart_if_running: app == ApprovedMacApp::ConnServer,
+            });
+        };
+        let artifact_key = pipeline.storage?.parsed_artifact_key().ok()?;
+        let has_delivery_config = pipeline.delivery.is_some();
+        let (scope, node_selector, restart_if_running) = pipeline.delivery.map_or_else(
+            || {
+                (
+                    MacAppInstallScope::Applications,
+                    NodeSelector::default(),
+                    false,
+                )
+            },
+            |delivery| {
+                (
+                    delivery.scope,
+                    delivery.node_selector,
+                    delivery.restart_if_running,
+                )
+            },
+        );
+        let (signing_bundle_wire, signing_node_selector) = match pipeline.signing {
+            Some(signing) => (signing.target_id.as_str().to_owned(), signing.node_selector),
+            None => (
+                builtin.map_or_else(
+                    || app.target.clone(),
+                    |app| signing_bundle_wire_for(app).to_owned(),
+                ),
+                NodeSelector::default(),
+            ),
+        };
+        Some(Self {
+            target_id: app.target,
+            package_name: app.package,
+            display_name,
+            builtin,
+            artifact_key: artifact_key.delivered(builtin),
+            signing_bundle_wire,
+            signing_node_selector,
+            scope,
+            node_selector,
+            has_delivery_config,
+            restart_if_running,
+        })
     }
 
     fn is_remote_control(&self) -> bool {
@@ -249,99 +284,19 @@ impl ManagedAppSpec {
 }
 
 async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
-    let mut specs: Vec<ManagedAppSpec> = MANAGED_APPS
-        .iter()
-        .copied()
-        .map(ManagedAppSpec::from_builtin)
-        .collect();
-
-    let records = match release_pipelines::list_enabled_release_pipelines().await {
-        Ok(records) => records,
+    let pipelines = match release_pipelines::list_enabled_release_pipelines().await {
+        Ok(records) => records.into_iter().map(|record| record.pipeline).collect(),
         Err(err) => {
             errors.push(format!(
                 "load release_pipelines for macOS app auto-delivery: {err}"
             ));
-            return specs;
+            Vec::new()
         }
     };
-
-    for record in records {
-        let pipeline = record.pipeline;
-        if pipeline.kind != PipelineKind::MacosApp {
-            continue;
-        }
-        let package_name = pipeline.effective_package().to_owned();
-        let target_id = pipeline.delivery_target().to_owned();
-        let (scope, node_selector, restart_if_running, has_delivery_config) =
-            match pipeline.delivery {
-                Some(delivery) => {
-                    if !delivery.enabled {
-                        // Allow a config row with the same target_id to disable a built-in app's delivery.
-                        specs.retain(|spec| {
-                            spec.target_id != target_id && spec.package_name != package_name
-                        });
-                        continue;
-                    }
-                    (
-                        delivery.scope,
-                        delivery.node_selector,
-                        delivery.restart_if_running,
-                        true,
-                    )
-                }
-                None => (
-                    MacAppInstallScope::Applications,
-                    NodeSelector::default(),
-                    false,
-                    false,
-                ),
-            };
-        let Some(storage) = pipeline.storage else {
-            continue;
-        };
-        let Ok(artifact_key) = storage.parsed_artifact_key() else {
-            continue;
-        };
-        let builtin = ApprovedMacApp::from_slug(&target_id);
-        let artifact_key = artifact_key.delivered(builtin);
-        let display_name = pipeline
-            .display_name
-            .or_else(|| builtin.map(|b| builtin_display_name(b).to_owned()));
-        let signing_node_selector = pipeline
-            .signing
-            .as_ref()
-            .map(|s| s.node_selector.clone())
-            .unwrap_or_default();
-        let signing_bundle_wire = pipeline
-            .signing
-            .as_ref()
-            .map(|s| s.target_id.as_str().to_owned())
-            .or_else(|| builtin.map(|b| signing_bundle_wire_for(b).to_owned()))
-            .unwrap_or_else(|| target_id.clone());
-        let configured = ManagedAppSpec {
-            target_id: target_id.clone(),
-            package_name: package_name.clone(),
-            display_name,
-            builtin,
-            artifact_key,
-            signing_bundle_wire,
-            signing_node_selector,
-            scope,
-            node_selector,
-            has_delivery_config,
-            restart_if_running,
-        };
-        if let Some(existing) = specs
-            .iter_mut()
-            .find(|s| s.target_id == target_id || s.package_name == package_name)
-        {
-            *existing = configured;
-        } else {
-            specs.push(configured);
-        }
-    }
-
-    specs
+    managed_mac_apps(&pipelines)
+        .into_iter()
+        .filter_map(ManagedAppSpec::new)
+        .collect()
 }
 
 fn idempotency_key_for_id(app_id: &str, node_name: &str, commit: &str) -> String {
