@@ -7802,6 +7802,8 @@ fn per_job_apple_cache_and_home_environment_is_scoped_inside_job_dirs() {
         r#"#!/bin/sh
 set -eu
 [ "$CFFIXED_USER_HOME" = "$HOME" ]
+[ "$RUSTUP_HOME" = "$HOME/.rustup" ]
+[ "$CARGO_HOME" = "$HOME/.cargo" ]
 [ -d "$HOME/Library/Caches" ]
 [ "$CLANG_MODULE_CACHE_PATH" = "$ORBIT_CI_CACHE_DIR/clang-module-cache" ]
 [ "$SWIFTPM_MODULECACHE_OVERRIDE" = "$ORBIT_CI_CACHE_DIR/swift-module-cache" ]

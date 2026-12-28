@@ -12,7 +12,7 @@ Auditable installation and verification assets for Orbit's opt-in native macOS C
   - `/opt/orbit-ci/lock/scaleset.lock` (`lock/` is `0700 root:wheel`; avoids `/private/var/run` which is group-writable `0775 root:daemon` on macOS)
   - `/opt/orbit-ci/libexec/orbit-ci-macos-bootstrap` (`0755 root:wheel`, exact SHA-256 verified at runtime)
   - `/opt/orbit-ci/runner/2.339.0/` (pristine `actions-runner-osx-arm64-2.339.0`, `root:wheel`, non-group/world-writable, verified via sibling `2.339.0.manifest.json` + pinned key-file & canonical tree SHA-256)
-  - `/opt/orbit-ci/jobs/` (`0711 root:wheel`; private per-job `0700` `work`, `home` + `home/Library/Caches`, `tmp`, `cache`, and staged `runner` directories deleted and verified absent on exit; `CFFIXED_USER_HOME`, `CLANG_MODULE_CACHE_PATH`, `SWIFTPM_MODULECACHE_OVERRIDE`, `HOMEBREW_CACHE`/`TEMP`/`LOGS`, `DOTNET_CLI_HOME`, `GIT_CONFIG_GLOBAL`, and `NPM_CONFIG_CACHE` are scoped inside per-job dirs)
+  - `/opt/orbit-ci/jobs/` (`0711 root:wheel`; private per-job `0700` `work`, `home` + `home/Library/Caches`, `tmp`, `cache`, and staged `runner` directories deleted and verified absent on exit; `CFFIXED_USER_HOME`, `RUSTUP_HOME`, `CARGO_HOME`, `CLANG_MODULE_CACHE_PATH`, `SWIFTPM_MODULECACHE_OVERRIDE`, `HOMEBREW_CACHE`/`TEMP`/`LOGS`, `DOTNET_CLI_HOME`, `GIT_CONFIG_GLOBAL`, and `NPM_CONFIG_CACHE` are scoped inside per-job dirs)
   - `/opt/orbit-ci/tools/bin/` (`0755 root:wheel`; optional independent root-owned CI tools prepended to `PATH`)
 
 ## Pinned Runner Release
