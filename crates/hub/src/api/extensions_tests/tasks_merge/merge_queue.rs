@@ -565,7 +565,8 @@ fn no_writes(github: &MockGitHub) {
 }
 
 /// Exercise both callers on the same live PR. An incomplete read fails the automatic pass
-/// without recording a decision, while the explicit Operation reports the GitHub error.
+/// without recording a decision, while the explicit Operation reports the GitHub error. Orbit's unread policy fails the
+/// pass too, and is recorded.
 async fn denied(app: &Application, github: &MockGitHub, task: i64, code: &str) {
     let queue = app.resolve::<dyn TaskMergeQueue>().await;
     let before = operations("tasks.pr_merge").await.len();
@@ -573,7 +574,11 @@ async fn denied(app: &Application, github: &MockGitHub, task: i64, code: &str) {
     if code == "tasks.pr_merge.github" {
         assert_eq!(result.unwrap_err().code, code);
     } else {
-        result.unwrap();
+        if code == UNREAD {
+            assert_eq!(result.unwrap_err().code, code);
+        } else {
+            result.unwrap();
+        }
         assert_eq!(admission_refusal(&state(app).await, task).await, code);
     }
     assert_eq!(operations("tasks.pr_merge").await.len(), before);
@@ -595,6 +600,7 @@ async fn orbit_repository(github: &MockGitHub) {
 const REQUIRED: &str = "Required checks";
 const PASS: ActionsRun = (REQUIRED, "completed", Some("success"));
 const CI: &str = "tasks.pr_merge.ci_not_green";
+const UNREAD: &str = "tasks.pr_merge.orbit_policy_unread";
 
 #[tokio::test]
 async fn orbit_waits_for_its_actions_aggregate_on_both_merge_paths() {
@@ -1655,6 +1661,20 @@ impl<'a> Orbit<'a> {
         })
     }
 
+    /// What `task:show` tells a person about the pull request. A manual attempt records nothing on the task, so a sweep
+    /// meets the same refusal first.
+    async fn explanation(&self) -> String {
+        let task = self.task.unwrap();
+        if self.entry == Entry::Manual {
+            tick().await;
+        }
+        let (_, shown) = call(&self.s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        shown["data"]["problem"]["explanation"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no problem: {shown}"))
+            .to_owned()
+    }
+
     async fn apply(&self, change: Change) {
         match change {
             Change::GitHub(change) => change(&mut self.github.lock().unwrap()),
@@ -1699,6 +1719,8 @@ async fn orbit_queue_only_across_paths() {
     const QUEUE: &str = "tasks.pr_merge.orbit_queue";
     const PROJECT: &str = "tasks.pr_merge.orbit_project";
     const OUTSIDE: &str = "tasks.pr_merge.outside_task";
+    const BASE: &str = "tasks.pr_merge.orbit_base";
+    const DEFAULT: &str = "tasks.pr_merge.orbit_default";
     let standing: [(&str, Change, &str); 14] = [
         ("no queue", Change::GitHub(no_queue), QUEUE),
         ("another queue", Change::GitHub(other_queue), QUEUE),
@@ -1717,23 +1739,23 @@ async fn orbit_queue_only_across_paths() {
             Change::GitHub(|gh| {
                 gh.target_patch = vec![("/repository/defaultBranchRef", Value::Null)];
             }),
-            QUEUE,
+            DEFAULT,
         ),
         (
             "another default branch on GitHub",
             Change::GitHub(|gh| {
                 gh.target_patch = vec![("/repository/defaultBranchRef/name", json!("trunk"))];
             }),
-            QUEUE,
+            DEFAULT,
         ),
         (
             "a renamed repository",
             Change::GitHub(|gh| {
                 gh.target_patch = vec![("/repository/nameWithOwner", json!("acme/orbit"))];
             }),
-            QUEUE,
+            DEFAULT,
         ),
-        ("a retarget", Change::GitHub(retarget), OUTSIDE),
+        ("a retarget", Change::GitHub(retarget), BASE),
         (
             "a draft",
             Change::GitHub(redraft),
@@ -1817,6 +1839,25 @@ async fn orbit_queue_only_across_paths() {
                 no_writes(&github);
                 if let Some(reason) = orbit.reason().await.filter(|_| !unknown) {
                     assert_eq!(reason, code, "{entry:?}: {name}");
+                    // What a person reads names the cause and who repairs it, and never a way around the queue.
+                    let words: &[&str] = match code {
+                        BASE => &[
+                            "merge queue of main",
+                            "author must change its target to main",
+                        ],
+                        DEFAULT => &["main as the default branch", "repository administrator"],
+                        QUEUE => &["merge queue of main", "repository administrator"],
+                        PROJECT => &["default branch main", "manages the Hub"],
+                        _ => &[],
+                    };
+                    if !words.is_empty() {
+                        let shown = orbit.explanation().await;
+                        assert!(!shown.contains("by hand"), "{entry:?}: {name}: {shown}");
+                        for word in words {
+                            assert!(shown.contains(word), "{entry:?}: {name}: {shown}");
+                        }
+                        assert_eq!(code == QUEUE, shown.contains("shows none"), "{shown}");
+                    }
                 }
                 orbit.undo(change).await;
             }
@@ -1899,19 +1940,19 @@ async fn orbit_policy_unreadable_blocks() {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({"message": secret}),
-            GITHUB,
+            UNREAD,
         ),
         (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"message": secret}),
-            GITHUB,
+            UNREAD,
         ),
         // No list, and a rule cut off before its checks.
-        (StatusCode::OK, json!({"message": secret}), GITHUB),
+        (StatusCode::OK, json!({"message": secret}), UNREAD),
         (
             StatusCode::OK,
             json!([queue, {"type": "required_status_checks"}]),
-            GITHUB,
+            UNREAD,
         ),
         (StatusCode::OK, json!([]), POLICY),
         (StatusCode::OK, json!([queue]), POLICY),
@@ -2017,4 +2058,203 @@ async fn orbit_policy_unreadable_blocks() {
         })
         .await;
     }
+}
+
+/// Makes GitHub fail a read, with a body that must never be shown.
+type Failure = fn(&mut GitHub, String);
+
+/// One failed read of what `main` requires is shown with who helps, on the task, on the manual Operation and in the log for
+/// a pull request without a task. It holds nothing, and the next pass clears it.
+#[tokio::test]
+async fn orbit_shows_an_unread_policy_until_it_recovers() {
+    let secret = json!({"message": format!("Bearer {TOKEN}")}).to_string();
+    let failures: [(&str, Failure); 4] = [
+        ("rules answer 503", |gh, body| {
+            gh.rules = Some((StatusCode::SERVICE_UNAVAILABLE, body));
+        }),
+        ("a rule without its checks", |gh, _| {
+            let rules = json!([{"type": "merge_queue"}, {"type": "required_status_checks"}]);
+            gh.rules = Some((StatusCode::OK, rules.to_string()));
+        }),
+        ("protection answers 503", |gh, body| {
+            gh.protection = Some((StatusCode::SERVICE_UNAVAILABLE, body));
+        }),
+        ("protection is malformed", |gh, body| {
+            gh.protection = Some((StatusCode::OK, body));
+        }),
+    ];
+    let named = |text: &str| {
+        text.contains("what main requires")
+            && text.contains("again by itself")
+            && text.contains("repository administrator")
+            && !text.contains(TOKEN)
+    };
+    for (name, fail) in failures {
+        for entry in [Entry::Sweep, Entry::Dependency, Entry::Trusted, Entry::App] {
+            let github = MockGitHub::default();
+            let app = merge_app(Arc::clone(&github));
+            app.scope(async || {
+                let orbit = Orbit::new(&app, &github, entry).await;
+                fail(&mut github.lock().unwrap(), secret.clone());
+                let logs = logged(tick()).await;
+                no_writes(&github);
+                assert!(!logs.contains(TOKEN), "{name}: {logs}");
+                if let Some(task) = orbit.task {
+                    assert_eq!(
+                        admission_refusal(&orbit.s, task).await,
+                        UNREAD,
+                        "{entry:?}: {name}"
+                    );
+                    let shown = orbit.explanation().await;
+                    assert!(named(&shown), "{entry:?}: {name}: {shown}");
+                    assert!(operations("tasks.pr_merge").await.is_empty());
+                    assert!(operations("tasks.dependency_merge").await.is_empty());
+                } else {
+                    let line = logs.lines().find(|line| {
+                        line.contains("Could not decide the pull request's admission")
+                    });
+                    assert!(line.is_some_and(named), "{entry:?}: {name}: {logs}");
+                }
+                if entry == Entry::Sweep {
+                    let queue = app.resolve::<dyn TaskMergeQueue>().await;
+                    let op = run(&app, &*queue, orbit.task.unwrap(), 61).await;
+                    assert_eq!(op.error_code.as_deref(), Some(UNREAD), "{name}");
+                    assert!(
+                        named(op.error.as_deref().unwrap()),
+                        "{name}: {:?}",
+                        op.error
+                    );
+                    assert_operations_hold_none_of(&[TOKEN]).await;
+                }
+
+                github.lock().unwrap().protection = None;
+                orbit.restore();
+                orbit.admit().await;
+                assert_eq!(enqueues(&github), [orbit.number], "{entry:?}: {name}");
+                assert!(merges(&github).is_empty());
+                let Some(task) = orbit.task else { return };
+                assert_eq!(admission_refusal(&orbit.s, task).await, Value::Null);
+
+                // A queued pull request waits for nothing.
+                fail(&mut github.lock().unwrap(), secret.clone());
+                tick().await;
+                assert_eq!(
+                    admission_refusal(&orbit.s, task).await,
+                    Value::Null,
+                    "{entry:?}: {name}"
+                );
+            })
+            .await;
+        }
+    }
+}
+
+/// A failed policy read says only what nothing else says already, also when it fails right before the queue request.
+#[tokio::test]
+async fn orbit_unread_policy_keeps_every_other_reason() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let orbit = Orbit::new(&app, &github, Entry::Sweep).await;
+        let task = orbit.task.unwrap();
+        let unavailable = Change::GitHub(|gh| {
+            gh.rules = Some((StatusCode::SERVICE_UNAVAILABLE, String::new()));
+        });
+        for (change, code) in [
+            (NO_APPROVAL, "tasks.pr_merge.review_required"),
+            (HELD, "tasks.pr_merge.manually_dequeued"),
+            (AUTO_MERGE_OFF, "tasks.pr_merge.auto_merge_off"),
+            (NO_DEFAULT, "tasks.pr_merge.orbit_project"),
+        ] {
+            orbit.apply(change).await;
+            orbit.apply(unavailable).await;
+            tick().await;
+            assert_eq!(admission_refusal(&orbit.s, task).await, code);
+            orbit.undo(change).await;
+        }
+        // The repair of the base branch and the reruns read their own refusal back.
+        for code in [
+            "main_red",
+            "ci_infra_failure",
+            "ci_retry",
+            "ci_repeated_failure",
+        ] {
+            let code: &'static str = format!("tasks.pr_merge.{code}").leak();
+            db::sql("UPDATE tasks SET admission_refusal = ?1, admission_refused_head = ?2")
+                .unwrap()
+                .bind(code)
+                .bind(HEAD)
+                .statement()
+                .await
+                .unwrap();
+            orbit.apply(unavailable).await;
+            tick().await;
+            assert_eq!(admission_refusal(&orbit.s, task).await, code);
+        }
+        sql("UPDATE tasks SET admission_refusal = NULL, admission_refused_head = NULL").await;
+        orbit.restore();
+        orbit
+            .interrupted(1, Moment::AnsweredBefore, unavailable)
+            .await;
+        assert_eq!(orbit.reason().await.unwrap(), UNREAD);
+        no_writes(&github);
+
+        // A failed read of the checks themselves stays what it was, and records nothing.
+        orbit.restore();
+        sql("UPDATE tasks SET admission_refusal = NULL, admission_refused_head = NULL").await;
+        github.lock().unwrap().check_page = Some(json!({"total_count": 1, "check_runs": []}));
+        denied(&app, &github, task, "tasks.pr_merge.github").await;
+        assert_eq!(admission_refusal(&orbit.s, task).await, Value::Null);
+    })
+    .await;
+}
+
+/// Another repository keeps its behavior: a failed read of its rules is any failed read, and hidden rules are none.
+#[tokio::test]
+async fn other_repositories_keep_their_answers_to_unread_and_hidden_rules() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        github.lock().unwrap().rules = Some((StatusCode::SERVICE_UNAVAILABLE, String::new()));
+        denied(&app, &github, task, "tasks.pr_merge.github").await;
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        github.lock().unwrap().rules = Some((StatusCode::FORBIDDEN, String::new()));
+        assert_eq!(
+            tick_operation(&app, task).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(merges(&github), [(61, HEAD.to_owned())]);
+    })
+    .await;
+}
+
+/// Everything `work` logs.
+async fn logged(work: impl Future<Output = ()>) -> String {
+    use tracing::instrument::WithSubscriber as _;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    work.with_subscriber(subscriber).await;
+    let logs = sink.0.lock().unwrap().clone();
+    String::from_utf8(logs).unwrap()
 }

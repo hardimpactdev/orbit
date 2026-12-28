@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use axum::http::StatusCode;
-use futures::future::BoxFuture;
+use futures::{TryFutureExt as _, future::BoxFuture};
 use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
     task_merge::{
@@ -519,7 +519,7 @@ async fn admit(
     repository: &Repository,
     pull: &PullRequest,
 ) -> HostResult<()> {
-    let head = admissible(host, reviews, task, repository, pull, None).await?;
+    let head = admissible(host, reviews, task, repository, pull, Ok(None)).await?;
     match admission_queue(host, repository, pull, &head).await? {
         QueueState::Queued => Ok(()),
         QueueState::Unavailable => {
@@ -590,14 +590,15 @@ async fn change_draft(
     Ok(after)
 }
 
-/// Manual, automatic and dependency admission use the same review, holds and CI for the live head.
+/// Manual, automatic and dependency admission use the same review, holds and CI for the live head. `cached` is the CI the
+/// caller read, or why it could not: that is the answer once every check before CI passed.
 async fn admissible(
     host: &dyn Host,
     reviews: &dyn TaskReviews,
     task: i64,
     repository: &Repository,
     pull: &PullRequest,
-    cached: Option<&Ci>,
+    cached: Result<Option<&Ci>, &Refusal>,
 ) -> HostResult<Commit> {
     if pull.state != "open" || pull.draft || pull.merged {
         return Err(not_ready());
@@ -626,7 +627,15 @@ async fn eligible(
     pull: &PullRequest,
     cached: Option<&Ci>,
 ) -> HostResult<Commit> {
-    eligible_with(reviews, task, repository, pull, cached, CiGate::Required).await
+    eligible_with(
+        reviews,
+        task,
+        repository,
+        pull,
+        Ok(cached),
+        CiGate::Required,
+    )
+    .await
 }
 
 async fn eligible_no_checks(
@@ -641,7 +650,7 @@ async fn eligible_no_checks(
         task,
         repository,
         pull,
-        cached,
+        Ok(cached),
         CiGate::AllowNoChecks,
     )
     .await
@@ -652,7 +661,7 @@ async fn eligible_with(
     task: i64,
     repository: &Repository,
     pull: &PullRequest,
-    cached: Option<&Ci>,
+    cached: Result<Option<&Ci>, &Refusal>,
     ci_gate: CiGate,
 ) -> HostResult<Commit> {
     let head = Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
@@ -686,8 +695,9 @@ async fn eligible_with(
     if ci_gate != CiGate::AllowNoChecks || hosted {
         let read;
         let ci = match cached {
-            Some(ci) if ci.head == head && ci.base == pull.base.name => ci,
-            _ => {
+            Err(unread) => return Err(unread.clone()),
+            Ok(Some(ci)) if ci.head == head && ci.base == pull.base.name => ci,
+            Ok(_) => {
                 read = Ci::read(repository, &pull.base.name, head.clone()).await?;
                 &read
             }
@@ -947,13 +957,13 @@ impl Ci {
 
     async fn read(repository: &Repository, base: &str, head: Commit) -> HostResult<Self> {
         let github = &repository.github;
+        let unread = |error| orbit::unread(repository, base, error);
         let (runs, statuses, ruleset, protection) = futures::try_join!(
-            github.check_runs(head.as_str()),
-            github.commit_statuses(head.as_str()),
-            github.ruleset(base),
-            github.protection_checks(base),
-        )
-        .map_err(github_error)?;
+            github.check_runs(head.as_str()).map_err(github_error),
+            github.commit_statuses(head.as_str()).map_err(github_error),
+            github.ruleset(base).map_err(unread),
+            github.protection_checks(base).map_err(unread),
+        )?;
         let mut required = ruleset
             .as_ref()
             .map_or_else(Vec::new, |rules| rules.checks.clone());

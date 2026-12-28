@@ -136,8 +136,10 @@ struct GitHub {
     merge_status: StatusCode,
     break_merge_response: bool,
     enqueue_error: Option<Value>,
-    /// How GitHub answers the rules of Orbit's `main`, in place of its live ones.
+    /// How GitHub answers the rules of the base branch, in place of the live ones.
     rules: Option<(StatusCode, String)>,
+    /// How GitHub answers the base branch's own protection, in place of [`GitHub::required_checks`].
+    protection: Option<(StatusCode, String)>,
     /// Parts of the answer to a `QueueTarget` read, by JSON pointer below `data`.
     target_patch: Vec<(&'static str, Value)>,
     target_reads: usize,
@@ -201,10 +203,15 @@ fn merge_app_on(
         .route(
             "/branches/{branch}",
             get(|State(github): State<MockGitHub>| async move {
+                use axum::response::IntoResponse as _;
                 let github = github.lock().unwrap();
+                if let Some(answer) = github.protection.clone() {
+                    return answer.into_response();
+                }
                 Json(json!({"protection": {
                     "required_status_checks": {"checks": github.required_checks}
                 }}))
+                .into_response()
             }),
         )
         .route("/commits/{reference}", get(tip))
@@ -215,12 +222,15 @@ fn merge_app_on(
             "/repos/acme/probe-project",
             repo.clone().route(
                 "/rules/branches/{branch}",
-                get(|| async { Json(json!([])) }),
+                get(|github, headers| branch_rules(github, headers, json!([]))),
             ),
         )
         .nest(
             "/repos/hardimpactdev/orbit",
-            repo.route("/rules/branches/main", get(orbit_rules)),
+            repo.route(
+                "/rules/branches/main",
+                get(|github, headers| branch_rules(github, headers, orbit_ruleset())),
+            ),
         )
         .route("/app/installations/5/access_tokens", post(mint))
         .route(
@@ -679,15 +689,16 @@ fn orbit_ruleset() -> Value {
     ])
 }
 
-async fn orbit_rules(
+async fn branch_rules(
     State(github): State<MockGitHub>,
     headers: HeaderMap,
+    live: Value,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     token_auth(&headers);
     match github.lock().unwrap().rules.clone() {
         Some(answer) => answer.into_response(),
-        None => Json(orbit_ruleset()).into_response(),
+        None => Json(live).into_response(),
     }
 }
 

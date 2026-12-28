@@ -174,9 +174,11 @@ Orbit sends the reviewed SHA to the base branch’s merge queue. Only when the d
 | Refusal | Cause | Who repairs it |
 | --- | --- | --- |
 | `tasks.pr_merge.orbit_project` | The Project does not use `hardimpactdev/orbit` with the default branch `main`. | Whoever manages the Hub |
-| `tasks.pr_merge.outside_task` | The pull request does not target `main` in that repository. | The pull request's author |
+| `tasks.pr_merge.orbit_base` | The pull request does not target `main` in that repository. | The pull request's author |
+| `tasks.pr_merge.orbit_default` | GitHub does not show `main` as the repository's default branch. | A repository administrator |
 | `tasks.pr_merge.orbit_queue` | `main` has no merge queue, or the pull request belongs to another one. | A repository administrator |
 | `tasks.pr_merge.orbit_policy` | GitHub does not show the rules of `main`, or they lack the merge queue or `Required checks` from GitHub Actions. | A repository administrator |
+| `tasks.pr_merge.orbit_policy_unread` | GitHub failed to answer the rules of `main` or answered them incompletely. | Nobody at first: Orbit reads them again by itself. A repository administrator if it stays |
 
 The same rule covers a pull request that no task published, if it targets the default branch from a branch in the same repository. It must be open and ready, with no queue hold and green CI on its head. Its author must be the trusted account (GitHub ID 18613261), or the Orbit GitHub App with a trusted reviewer's approval of that exact head. Orbit queues it, or squash-merges it directly when the default branch has no queue and GitHub confirms the head is mergeable.
 

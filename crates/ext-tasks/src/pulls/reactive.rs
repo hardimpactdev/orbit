@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-pub(crate) const RECORDED: [&str; 20] = [
+pub(crate) const RECORDED: [&str; 23] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -49,8 +49,11 @@ pub(crate) const RECORDED: [&str; 20] = [
     super::retry::CI_RETRY,
     super::retry::CI_REPEATED,
     orbit::PROJECT,
+    orbit::BASE,
+    orbit::DEFAULT,
     orbit::QUEUE,
     orbit::POLICY,
+    orbit::UNREAD,
 ];
 
 /// Whether a red CI eviction recorded without its merge group starts the head's eviction round on this read.
@@ -1000,7 +1003,7 @@ async fn reconcile_task(
     if pull.merged {
         merged(&**host, project, &pull).await?;
         // A merge may let the next task of a dependency group into the queue.
-        return admit_task(host, reviews, repository, task, pull, None).await;
+        return admit_task(host, reviews, repository, task, pull, Ok(None)).await;
     }
     // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
     if pull.state != "open" {
@@ -1185,7 +1188,16 @@ async fn reconcile_task(
     let ci = if pull.draft {
         None
     } else {
-        let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+        let ci = match Ci::read(repository, &pull.base.name, head.clone()).await {
+            Err(unread) if unread.code == orbit::UNREAD => {
+                // The task says why its pull request waits. The read still failed, so it comes again.
+                if !explained(&**reviews, task).await? {
+                    admit_task(host, reviews, repository, task, pull, Err(unread.clone())).await?;
+                }
+                return Err(unread);
+            }
+            ci => ci?,
+        };
         if let Some(failed) = ci.failure() {
             state::record_failure(project, number, &head, &failed).await?;
             state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
@@ -1234,7 +1246,7 @@ async fn reconcile_task(
         refuse(&**reviews, task, "tasks.pr_merge.auto_merge_off").await?;
         return Ok(acted);
     }
-    Ok(admit_task(host, reviews, repository, task, pull, ci).await? || acted)
+    Ok(admit_task(host, reviews, repository, task, pull, Ok(ci)).await? || acted)
 }
 
 /// Red CI on the task's published head, or, when the head is settled green but GitHub evicted it from its merge queue
@@ -1342,15 +1354,31 @@ async fn merged(host: &dyn Host, project: i64, pull: &PullRequest) -> HostResult
     Ok(())
 }
 
+/// Whether the task already shows why its pull request waits, or the pull request is queued, so a failed read of Orbit's
+/// rules adds nothing. The repairs, reruns and outages these refusals name are decided by reading them back.
+async fn explained(reviews: &dyn TaskReviews, task: i64) -> HostResult<bool> {
+    Ok(crate::publish::admitted(task).await?.is_some()
+        || matches!(
+            reviews.admission_refusal(task).await?.as_deref(),
+            Some(
+                super::repairs::MAIN_RED
+                    | super::red_ci::CI_INFRA_FAILURE
+                    | super::retry::CI_RETRY
+                    | super::retry::CI_REPEATED
+            )
+        ))
+}
+
 /// Admits the task's pull request, or the next one of its dependency group, to the merge queue, under the locks of every
-/// task in the group. A refusal is recorded on the task it concerns; a queued pull request clears it.
+/// task in the group. A refusal is recorded on the task it concerns; a queued pull request clears it. `ci` is what this
+/// pass read, or why it could not.
 async fn admit_task(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
     repository: &Repository,
     task: i64,
     pull: PullRequest,
-    ci: Option<Ci>,
+    ci: HostResult<Option<Ci>>,
 ) -> HostResult<bool> {
     let project = repository.project;
     let merged = pull.merged;
@@ -1382,6 +1410,12 @@ async fn admit_task(
         ci,
     };
     match Box::pin(admission.attempt(&mut target, pull, lock)).await {
+        Err(unread) if unread.code == orbit::UNREAD => {
+            if !explained(&**reviews, target).await? {
+                refuse(&**reviews, target, unread.code).await?;
+            }
+            Err(unread)
+        }
         Err(refusal) if RECORDED.contains(&refusal.code) => {
             refuse(&**reviews, target, refusal.code).await?;
             Ok(false)
@@ -1396,7 +1430,7 @@ struct Admission<'a> {
     reviews: &'a Arc<dyn TaskReviews>,
     repository: &'a Repository,
     group: &'a [i64],
-    ci: Option<Ci>,
+    ci: HostResult<Option<Ci>>,
 }
 
 impl Admission<'_> {
@@ -1522,7 +1556,7 @@ impl Admission<'_> {
             task,
             repository,
             pull,
-            self.ci.as_ref(),
+            self.ci.as_ref().map(Option::as_ref),
         )
         .await
     }
@@ -1575,7 +1609,10 @@ async fn reconcile_standalone(
     let head = commit(&pull.head.sha)?;
     state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
-    let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+    let ci = match Ci::read(repository, &pull.base.name, head.clone()).await {
+        Err(refusal) => return standalone_refused(repository, number, refusal),
+        Ok(ci) => ci,
+    };
     if let Some(failed) = ci.failure() {
         state::record_failure(project, number, &head, &failed).await?;
     }
@@ -1658,12 +1695,22 @@ pub(super) async fn unclaimed(
 }
 
 /// Ends the admission of a pull request no task published. There is no task to record a refusal on, so the log says why
-/// one of Orbit's own stays out and who can change that. Any other failure goes to the caller.
+/// one of Orbit's own stays out and who can change that. A failed read goes to the caller, also one the log explains.
 fn standalone_refused(repository: &Repository, number: u64, refusal: Refusal) -> HostResult<bool> {
     if !RECORDED.contains(&refusal.code) {
         return Err(refusal);
     }
     let (project, code) = (repository.project, refusal.code);
+    if code == orbit::UNREAD {
+        tracing::warn!(
+            project,
+            pr = number,
+            code,
+            reason = %refusal.message,
+            "Could not decide the pull request's admission"
+        );
+        return Err(refusal);
+    }
     if is_orbit(&repository.name) || code == orbit::PROJECT {
         tracing::info!(
             project,
@@ -1694,6 +1741,9 @@ async fn enqueue_standalone(
     let (project, pr) = (repository.project, pull.number);
     let gate = orbit::Gate::Standalone { reviews };
     match enqueue(host, repository, pull, head.clone(), gate).await {
+        Err(refusal) if refusal.code == orbit::UNREAD => {
+            standalone_refused(repository, pr, refusal)
+        }
         Ok(()) => {
             tracing::info!(
                 project,

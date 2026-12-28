@@ -367,6 +367,18 @@ fn refusal_text(code: &str) -> Refused {
             "Orbit's Project is set up wrong",
             "This Project must use Orbit's own repository with the default branch main. Whoever manages the Hub must correct that; the pull request then goes on.",
         )),
+        "tasks.pr_merge.orbit_base" => Refused::AtOnce(text(
+            "Pull request does not target main",
+            "Orbit's own pull requests merge only through the merge queue of main, and this one targets another branch or repository. The pull request's author must change its target to main on GitHub.",
+        )),
+        "tasks.pr_merge.orbit_default" => Refused::AtOnce(text(
+            "Default branch is not main",
+            "GitHub does not show main as the default branch of Orbit's own repository, so the pull request waits. A repository administrator must make main the default branch again.",
+        )),
+        "tasks.pr_merge.orbit_policy_unread" => Refused::AtOnce(text(
+            "Rules of main could not be read",
+            "GitHub did not completely answer what main requires, so the pull request waits and Orbit tries again by itself. If this stays, a repository administrator must check the rules of main and GitHub's status.",
+        )),
         "tasks.pr_merge.orbit_queue" => Refused::AtOnce(text(
             "No merge queue on main",
             "Orbit's own pull requests merge only through the merge queue of main, and GitHub shows none for this one. A repository administrator must restore it on GitHub.",

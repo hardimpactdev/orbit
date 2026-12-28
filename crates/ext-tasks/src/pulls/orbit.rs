@@ -21,10 +21,17 @@ const BRANCH: &str = "main";
 
 /// The Project does not name Orbit's repository and default branch.
 pub(super) const PROJECT: &str = "tasks.pr_merge.orbit_project";
+/// The pull request does not merge into `main` of Orbit's repository.
+pub(super) const BASE: &str = "tasks.pr_merge.orbit_base";
+/// GitHub does not show `main` as the default branch of Orbit's repository.
+pub(super) const DEFAULT: &str = "tasks.pr_merge.orbit_default";
 /// `main` has no merge queue, or the pull request belongs to another one.
 pub(super) const QUEUE: &str = "tasks.pr_merge.orbit_queue";
 /// The rules of `main` are unreadable or do not require what admission relies on.
 pub(super) const POLICY: &str = "tasks.pr_merge.orbit_policy";
+/// GitHub failed to answer the rules or the protection of `main`. A failed read like any other, so callers return it
+/// and the next delivery, event or tick reads again. Its own code only says what could not be read, and who helps.
+pub(super) const UNREAD: &str = "tasks.pr_merge.orbit_policy_unread";
 
 /// Whose admission the guard decides again right before the write.
 #[derive(Clone, Copy)]
@@ -104,6 +111,21 @@ pub(super) fn policy(ci: &Ci) -> HostResult<()> {
     ))
 }
 
+/// The failure `error` of reading what branch `base` requires: [`UNREAD`] for Orbit's `main`, and any other failed read
+/// elsewhere. `error` carries no words of GitHub.
+pub(super) fn unread(repository: &Repository, base: &str, error: Error) -> Refusal {
+    if !is_orbit(&repository.name) || base != BRANCH {
+        return github_error(error);
+    }
+    Refusal::new(
+        502,
+        UNREAD,
+        format!(
+            "Orbit could not read what {BRANCH} requires: {error}. It reads that again by itself. If this stays, a repository administrator of {ORBIT_REPOSITORY} must check the rules of {BRANCH} and GitHub's status."
+        ),
+    )
+}
+
 /// Whether `pull` is in the merge queue of `main` at `head` or may enter it. Its head, base and queue and the queue of
 /// `main` come from one read. Never [`QueueState::Unavailable`]: without that queue it refuses.
 pub(super) async fn queue(
@@ -126,7 +148,12 @@ pub(super) async fn queue(
         return Err(wrong_base());
     }
     if !is_orbit(&live.repository) || live.default_branch.as_deref() != Some(BRANCH) {
-        return Err(wrong_queue("is not the default branch on GitHub"));
+        return Err(Refusal::conflict(
+            DEFAULT,
+            format!(
+                "GitHub does not show {BRANCH} as the default branch of {ORBIT_REPOSITORY}. A repository administrator must make it the default branch again."
+            ),
+        ));
     }
     let Some(main) = live.branch_queue else {
         return Err(wrong_queue("has no merge queue"));
@@ -203,7 +230,7 @@ impl Gate<'_> {
                         "The task's dependency group changed during its admission.",
                     ));
                 }
-                admissible(host, reviews, task, repository, pull, Some(ci))
+                admissible(host, reviews, task, repository, pull, Ok(Some(ci)))
                     .await
                     .map(drop)
             }
@@ -240,7 +267,7 @@ pub(super) fn never_direct() -> Refusal {
 
 fn wrong_base() -> Refusal {
     Refusal::conflict(
-        "tasks.pr_merge.outside_task",
+        BASE,
         format!(
             "The pull request does not merge into {BRANCH} of {ORBIT_REPOSITORY}. Its author must retarget it."
         ),
