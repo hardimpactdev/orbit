@@ -11,14 +11,20 @@
 #
 #   orbit-runtime-refresh                    publish. It never changes an app guest's mount: an orbit-agent from before
 #                                            the shared mount runs this script and then writes to the guest's own folder.
-#   orbit-runtime-refresh agents [node...]   each node mounts /srv/orbit-agent and runs its current agent. Converts a node
-#                                            that still has its own /opt/orbit-agent, which stays as /opt/orbit-agent.local
-#                                            until `collect`. Prints `converted <node>` while that is unfinished, and
-#                                            `switched <node> <time the old agent had stopped>` for each restarted agent.
+#   orbit-runtime-refresh reserve [node...]  only the first step of a publish: room for the build in target/release.
+#   orbit-runtime-refresh resume             exit 0 when that build is a publish of the checkout's commit that is not proved
+#                                            yet: publish it again. 3 when such a publish needs a build first, 1 for none.
+#   orbit-runtime-refresh agents [node...]   each node mounts /srv/orbit-agent and runs its current agent. Checks the mounts
+#                                            of every guest before it stops anything. Moves a Hub or NATS that runs from a
+#                                            previous build (`moved <unit>`). Converts a node that still has its own
+#                                            /opt/orbit-agent, which stays as /opt/orbit-agent.local until `collect`. Prints
+#                                            `converted <node> <time>` while that is unfinished, and `switched <node> <time>`
+#                                            for each restarted agent: the old agent had stopped at that time.
 #   orbit-runtime-refresh collect [node...]  after the fleet is proved: finish the conversions and delete each build that
 #                                            nothing uses. Prints `deferred <build>` for one that is still in use.
 #
-# At rest each folder holds one build, and two from a publish until `collect`. A third is refused.
+# At rest each folder holds one build, and two from a publish until `collect`. The last proved build stays until the next
+# one is proved: a publish that finds both takes back the one that never was, or is refused.
 set -euo pipefail
 RT=/srv/orbit-runtime
 AG=/srv/orbit-agent
@@ -28,8 +34,11 @@ GW_ENV=/etc/orbit/hub.env
 GW_UNIT=/etc/systemd/system/orbit-hub.service
 NATS_CONF=/etc/nats/nats.conf
 NATS_AUTH=/etc/nats/nats-auth.conf
-# The publish that is not proved yet (crates/agent, instance/fleet/runtime.rs `Pending`).
+# What the outer orbit-agent proved last (crates/agent, instance/fleet/runtime.rs `Record`; none in a base or clone), and
+# the publish that is not proved yet (`Pending`, which this script writes itself where that agent did not).
+RECORD=/var/lib/orbit/nested-fleet-runtime
 PENDING=/var/lib/orbit/nested-fleet-runtime.pending
+FLEET_TOOL=/usr/local/sbin/fanout-fleet
 LOCK=/run/lock/orbit-runtime-refresh.lock
 
 # The builds in both folders, and the guests that run them.
@@ -38,10 +47,12 @@ BUILDS='
 from concurrent.futures import ThreadPoolExecutor
 import hashlib, json, os, re, shutil, stat, subprocess, sys, time
 
-RUNTIME, AGENT, PENDING, MODE, *ARGS = sys.argv[1:]
+RUNTIME, AGENT, RECORD, PENDING, FLEET_TOOL, MODE, *ARGS = sys.argv[1:]
 PROC = "/proc"
 HUB = "gateway"
 DRAIN_WAIT = 60
+# The members of the outer orbit-agent records that name a Hub and an agent.
+HUB_SHA, AGENT_SHA = "gateway_sha256", "agent_sha256"
 MOUNTS = {"runtime": (RUNTIME, "/opt/orbit-runtime"), "agent": (AGENT, "/opt/orbit-agent")}
 
 
@@ -154,8 +165,8 @@ def executable(pid):
 
 
 def used(root):
-    """The builds that a process runs or the publish that is not proved yet names. This container sees the processes of
-    every guest, a draining proxy included, and each mount shows the same files, so the file itself tells the build."""
+    """The builds that a process runs. This container sees the processes of every guest, a draining proxy included, and
+    each mount shows the same files, so the file itself tells the build."""
     files = {}
     for name in builds(root):
         for entry in os.scandir(f"{root}/{name}/bin"):
@@ -167,26 +178,53 @@ def used(root):
             found |= files.get(executable(pid), set())
     except OSError as error:
         raise Failed(f"cannot read the running processes ({type(error).__name__})") from None
-    return found | pending(root)
+    return found
 
 
-def pending(root):
-    binary, field = ("orbit-hub", "gateway_sha256") if root == RUNTIME else ("orbit-agent", "agent_sha256")
+def read(path, *more):
+    """The record, or None where there is none. One that cannot be read is no answer."""
     try:
-        with open(PENDING, opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW)) as file:
-            wanted = json.load(file)[field]
-        if not re.fullmatch("[0-9a-f]{64}", wanted):
-            raise ValueError
+        with open(path, opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as file:
+            record = json.load(file)
+        for field in (HUB_SHA, AGENT_SHA):
+            if not re.fullmatch("[0-9a-f]{64}", record[field]):
+                raise ValueError
+        for field in ("commit", *more):
+            if not isinstance(record[field], str):
+                raise ValueError
+        return record
     except FileNotFoundError:
-        return set()
+        return None
     except (OSError, KeyError, TypeError, ValueError):
-        raise Failed(f"cannot read the pending publish {PENDING}") from None
-    paths = {name: f"{root}/{name}/bin/{binary}" for name in builds(root)}
-    return {name for name, path in paths.items() if os.path.isfile(path) and digest(path) == wanted}
+        raise Failed(f"cannot read {path}") from None
+
+
+def names(root, record, build):
+    """Whether the record names this build."""
+    if root == RUNTIME and "runtime_id" in record:
+        return record["runtime_id"] == build
+    binary, field = ("orbit-hub", HUB_SHA) if root == RUNTIME else ("orbit-agent", AGENT_SHA)
+    path = f"{root}/{build}/bin/{binary}"
+    return os.path.isfile(path) and digest(path) == record[field]
+
+
+def proved(root):
+    """The last proved build: the one the outer agent recorded. Without such a record current is proved, unless the
+    pending publish names it: then the build beside it is."""
+    now, held = current(root), builds(root)
+    record = read(RECORD, "runtime_id")
+    if record:
+        found = {name for name in held if names(root, record, name)}
+        if found:
+            return found
+    publish = read(PENDING)
+    if publish and now and names(root, publish, now):
+        return held - {now}
+    return {now} & held
 
 
 def sweep(root, keep):
-    """Deletes every build that is not kept, not current and not used, and returns the ones that stay for their use."""
+    """Deletes every build that is not kept, not current and not used, and returns the other ones that stay."""
     for name in sorted(builds(root) - keep):
         # Read again for each one: a process can start while an earlier build is deleted.
         if name not in used(root) and name != current(root):
@@ -194,30 +232,85 @@ def sweep(root, keep):
     return builds(root) - keep
 
 
-def reserve(root, new, guests):
-    """Room for the build `new`: at most one other build stays."""
-    clear(root)
+def reserve(new, nodes):
+    """Room for the new builds: beside each at most the last proved one stays."""
+    for root in new:
+        clear(root)
     # At rest the only other build is current, and nothing has to be read.
-    if len(builds(root) - {new}) < 2 or len(sweep(root, {new})) < 2:
+    if all(len(builds(root) - {new[root]}) < 2 for root in new):
         return
-    now, busy = current(root), used(root)
-    others = builds(root) - {new}
-    if len(others) == 2 and now in others and now not in busy:
-        # An earlier publish failed before anything ran it. The build that runs takes its place again.
-        link(root, *(others - {now}))
-        remove(root, now)
+    held = devices()
+    shared = [node for node in nodes if mounted(node, held.get(node, {}), "agent")]
+    # The agents first: a role converge needs the Hub as it is.
+    room(AGENT, new[AGENT], lambda: withdraw_agents(shared))
+    room(RUNTIME, new[RUNTIME], lambda: run(HUB, "the switch to the proved build", SWITCH, "nats-server", "orbit-hub"))
+
+
+def room(root, new, move):
+    crowded = lambda: len(builds(root) - {new}) > 1
+    if not crowded():
         return
-    # An earlier switch stopped halfway, so units still run the predecessor. Nothing else would ever move them: the
-    # deploy that left them there is over. Then wait for the last connections of a draining proxy.
-    units = ["nats-server", "orbit-hub"] if root == RUNTIME else ["orbit-agent", "orbit-proxy"]
-    for guest in guests:
-        run(guest, "the switch to the current build", SWITCH, *units)
+    keep = proved(root)
+    sweep(root, keep | {new})
+    if not crowded():
+        return
+    if current(root) not in keep:
+        # An earlier publish was never proved. The proved build takes its place again and stays whatever follows.
+        if len(keep) != 1:
+            raise Failed(f"{root} has no single proved build beside an unproved one")
+        link(root, *keep)
+    move()
+    # Then wait for the last connections of a draining proxy.
     deadline = time.monotonic() + DRAIN_WAIT
-    while len(others := sweep(root, {new})) > 1:
+    while sweep(root, keep | {new}) and crowded():
         if time.monotonic() >= deadline:
-            names = " and ".join(sorted(others))
-            raise Failed(f"{root} already holds {names}, both in use: no third build")
+            both = " and ".join(sorted(builds(root) - {new}))
+            raise Failed(f"{root} already holds {both}, both in use: no third build")
         time.sleep(1)
+
+
+def withdraw_agents(nodes):
+    """Every agent and proxy on current. An agent restarts, as in every switch. A proxy serves live connections, so only
+    the role converge moves it: that probes the new listener and lets the old one drain. It proves the fleet, too."""
+    if not nodes:
+        return
+    _, errors = every(nodes, lambda node: run(node, "the switch to the proved agent", SWITCH, "orbit-agent"))
+    behind, unread = every(nodes, lambda node: "behind" in run(node, "reading its proxy", PROXY))
+    if errors or unread:
+        raise Failed("; ".join(errors + unread))
+    if any(behind) and subprocess.run([FLEET_TOOL, "converge"], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        raise Failed("the fleet did not converge on its proved agent: no third build")
+
+
+def note(commit, hub, agent):
+    """Records the publish that starts now, unless the outer orbit-agent did."""
+    try:
+        held = read(PENDING)
+    except Failed:
+        held = None
+    if held and (held["commit"], held[HUB_SHA], held[AGENT_SHA]) == (commit, hub, agent):
+        return
+    source = {"from": "build", "commit": commit}
+    os.makedirs(os.path.dirname(PENDING), exist_ok=True)
+    with open(f"{PENDING}.new", "w") as file:
+        json.dump({"commit": commit, HUB_SHA: hub, AGENT_SHA: agent, "gateway": source, "agent": source}, file)
+        file.flush()
+        os.fsync(file.fileno())
+    os.rename(f"{PENDING}.new", PENDING)
+
+
+def resume(commit, release):
+    """0 when the pending publish can run again as it was, 3 when there is one that cannot, 1 when there is none."""
+    try:
+        held = read(PENDING)
+    except Failed:
+        return 3
+    if not held:
+        return 1
+    files = {HUB_SHA: f"{release}/orbit-hub", AGENT_SHA: f"{release}/orbit-agent"}
+    whole = all(os.path.isfile(path) and digest(path) == held[field] for field, path in files.items())
+    return 0 if held["commit"] == commit and whole else 3
 
 
 # ---- the guests
@@ -268,6 +361,13 @@ fi
 mkdir -p "$A"
 """
 
+# Whether the proxy itself runs another file than the current one.
+PROXY = r"""
+loaded orbit-proxy.service || exit 0
+pid=$(systemctl show --value -p MainPID orbit-proxy.service)
+[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$(wanted orbit-proxy)" ] || echo behind
+"""
+
 # What the guest really sees: a read-only mount with the outer current build. Prints whether a conversion is unfinished.
 VALIDATE = r"""
 options=$(awk -v path="$A" "\$5 == path { found = \$6 } END { print found }" /proc/self/mountinfo)
@@ -277,9 +377,11 @@ case ",$options," in *,ro,*) ;; *) fail "$A is not mounted read-only" ;; esac
 [ ! -e "$B" ] || echo unfinished
 """
 
+# Prints a time at which the agent on the own folder had stopped: also on a retry, when the new one may run already.
 START = r"""
 units=
 for u in $(services); do ! systemctl is-enabled -q "$u" 2>/dev/null || units="$units $u"; done
+date -u +%Y-%m-%dT%H:%M:%S.%NZ
 [ -z "$units" ] || systemctl start $units >/dev/null 2>&1 || fail "cannot start orbit-agent and orbit-proxy"
 """
 
@@ -316,21 +418,17 @@ rm -rf "$B.done" || fail "cannot remove $B"
 """
 
 
-def share(node, held):
-    """Mounts the outer agent folder in the node, whose own folder moves aside first. Puts it back when that fails."""
-    build = current(AGENT)
-    if build is None:
-        raise Failed(f"{AGENT} has no current build")
-    checked = (build, digest(f"{AGENT}/{build}/bin/orbit-agent"))
+def share(node, held, checked):
+    """Mounts the outer agent folder in the node, whose own folder moves aside first. Puts it back when that fails.
+    Returns when the agent on the own folder had stopped while the conversion is unfinished, else None."""
     attached = mounted(node, held, "agent")
     try:
         if not attached:
             run(node, "moving /opt/orbit-agent aside", ASIDE)
             attach(node, "agent")
         unfinished = "unfinished" in run(node, "the check of the shared agent", VALIDATE, *checked)
-        if unfinished or not attached:
-            run(node, "the start on the shared agent", START)
-        return unfinished
+        stopped = run(node, "the start on the shared agent", START) if unfinished or not attached else ""
+        return stopped.strip() if unfinished else None
     except Failed as error:
         if attached and not backup(node):
             raise
@@ -363,12 +461,26 @@ def every(nodes, step):
 
 def agents(nodes):
     held = devices()
-    absent = [node for node in nodes if node not in held]
+    absent = [guest for guest in (HUB, *nodes) if guest not in held]
     if absent:
         raise Failed("no guest " + ", ".join(absent))
+    # Every mount is right before any guest stops anything.
+    for guest in (HUB, *nodes):
+        for name in MOUNTS if guest == HUB else ("agent",):
+            if not mounted(guest, held[guest], name) and guest == HUB:
+                raise Failed(f"{guest}: no {name} device")
+    build = current(AGENT)
+    if build is None:
+        raise Failed(f"{AGENT} has no current build")
+    checked = (build, digest(f"{AGENT}/{build}/bin/orbit-agent"))
+    run(HUB, "the check of the shared agent", VALIDATE, *checked)
+    # A kept runtime can have a NATS that an earlier publish left on the previous build, since its bytes were the same.
+    for line in run(HUB, "the switch to the current build", SWITCH, "nats-server", "orbit-hub").splitlines():
+        print(f"moved {line.split()[1]}")
 
     def step(node):
-        lines = [f"converted {node}"] if share(node, held[node]) else []
+        stopped = share(node, held[node], checked)
+        lines = [f"converted {node} {stopped}"] if stopped else []
         switched = run(node, "the switch to the current agent", SWITCH, "orbit-agent")
         return lines + [f"switched {node} {line.split()[2]}" for line in switched.splitlines() if line.startswith("switched ")]
     results, errors = every(nodes, step)
@@ -379,17 +491,28 @@ def agents(nodes):
 
 
 def collect(nodes):
+    record, publish = read(RECORD, "runtime_id"), read(PENDING)
+    # The outer orbit-agent drops the pending publish once it recorded the proof.
+    if record and (publish or not all(current(root) and names(root, record, current(root)) for root in (RUNTIME, AGENT))):
+        raise Failed("the current build is not proved")
     held = devices()
 
-    def step(guest):
-        names, units = (MOUNTS, ("nats-server", "orbit-hub")) if guest == HUB else (("agent",), ("orbit-agent", "orbit-proxy"))
-        for name in names:
+    def attest(guest):
+        mounts, units = (MOUNTS, ("nats-server", "orbit-hub")) if guest == HUB else (("agent",), ("orbit-agent", "orbit-proxy"))
+        for name in mounts:
             if not mounted(guest, held.get(guest, {}), name):
                 raise Failed(f"{guest}: no {name} device")
         run(guest, "the check of its running binaries", ATTEST, *units)
-        if guest != HUB:
-            run(guest, "finishing its conversion", FINISH)
-    _, errors = every([HUB, *nodes], step)
+    _, errors = every([HUB, *nodes], attest)
+    if errors:
+        raise Failed("; ".join(errors))
+    if publish:
+        # A base or clone has no outer orbit-agent: every node online, its roles active and its agent the Hub proves it.
+        if subprocess.run([FLEET_TOOL, "check"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode:
+            raise Failed("the fleet is not healthy on the current build")
+        os.unlink(PENDING)
+    _, errors = every(nodes, lambda node: run(node, "finishing its conversion", FINISH))
     if errors:
         raise Failed("; ".join(errors))
     for root in (RUNTIME, AGENT):
@@ -405,14 +528,16 @@ def main():
         collect(ARGS)
     elif MODE == "mounts":
         held = devices()
-        for guest in held:
-            for name in MOUNTS if guest == HUB else ("agent",):
-                if not mounted(guest, held[guest], name) and guest == HUB:
-                    attach(guest, name)
+        absent = [(guest, name) for guest in held for name in (MOUNTS if guest == HUB else ("agent",))
+                  if not mounted(guest, held[guest], name) and guest == HUB]
+        for guest, name in absent:
+            attach(guest, name)
     elif MODE == "reserve":
-        shared = [guest for guest, held in devices().items() if mounted(guest, held, "agent")]
-        reserve(RUNTIME, ARGS[0], [HUB])
-        reserve(AGENT, ARGS[1], [guest for guest in shared if guest != HUB])
+        reserve({RUNTIME: ARGS[0], AGENT: ARGS[1]}, ARGS[2:])
+    elif MODE == "note":
+        note(*ARGS)
+    elif MODE == "resume":
+        sys.exit(resume(*ARGS))
 
 
 try:
@@ -421,20 +546,20 @@ except (Failed, OSError) as error:
     # An OSError names only a path under the two folders.
     sys.exit(f"orbit-runtime-refresh: {error}")
 '
-builds() { python3 -I -c "$BUILDS" "$RT" "$AG" "$PENDING" "$@"; }
+builds() { python3 -I -c "$BUILDS" "$RT" "$AG" "$RECORD" "$PENDING" "$FLEET_TOOL" "$@"; }
 
 # One run at a time: a publish and a collection must not see each other's half.
 exec 9>"$LOCK"
 flock -w 300 9 || { echo "orbit-runtime-refresh: another run holds $LOCK" >&2; exit 1; }
-case "${1:-}" in
-  "") ;;
-  agents | collect)
-    mode=$1; shift
-    [ $# -gt 0 ] || set -- app-dev app-prod
-    builds "$mode" "$@"
-    exit
-    ;;
-  *) echo "usage: orbit-runtime-refresh [agents|collect [node...]]" >&2; exit 2 ;;
+commit=$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)
+mode=${1:-publish}
+[ $# -eq 0 ] || shift
+[ $# -gt 0 ] || set -- app-dev app-prod
+case "$mode" in
+  publish | reserve) ;;
+  agents | collect) builds "$mode" "$@"; exit ;;
+  resume) builds resume "$commit" "$SRC"; exit ;;
+  *) echo "usage: orbit-runtime-refresh [reserve|resume|agents|collect [node...]]" >&2; exit 2 ;;
 esac
 
 install -d -m 755 "$RT" "$RT/cache" "$AG"
@@ -453,9 +578,8 @@ fi
 # keeps running.
 incus exec gateway -- test -f "$GW_UNIT" </dev/null \
   || { echo "orbit-runtime-refresh: the inner gateway has no orbit-hub.service; make this fleet again from a base seeded with orbit-hub" >&2; exit 1; }
-commit=$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)
 
-# Both gateway mounts, and any app guest's agent mount, are right before anything moves.
+# Every guest's mounts are right before anything moves.
 builds mounts
 
 # Stage both builds, and make room for them, before either folder switches.
@@ -473,7 +597,10 @@ printf 'commit=%s\n' "$commit" > "$ag_stage/VERSION"
 build_id() { (cd "$1" && sha256sum bin/* | sha256sum | cut -c1-12); }
 rt=$(build_id "$rt_stage")
 ag=$(build_id "$ag_stage")
-builds reserve "$rt" "$ag"
+builds reserve "$rt" "$ag" "$@"
+[ "$mode" = publish ] || exit 0
+# From here until the proof the publish is pending: a retry finishes it, and the previous build stays.
+builds note "$commit" "$(sha256sum "$rt_stage/bin/orbit-hub" | cut -d' ' -f1)" "$(sha256sum "$ag_stage/bin/orbit-agent" | cut -d' ' -f1)"
 
 # publish <folder> <stage> <id>: moves the stage to <folder>/<id> (or drops it when that version exists) and flips
 # current. Inner root is uid 1000000 in the base's Incus, so this owner shows as root:root in the inner guests.

@@ -57,6 +57,7 @@ NODES = {
     "app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]},
 }
 ONLINE_WAIT = 90
+HUB_WAIT = 60
 REMOVE_WAIT = 5 * 60
 ROLE_WAIT = 45 * 60
 POLL_INTERVAL = 2
@@ -352,22 +353,43 @@ def attest_lines(evidence):
 
 
 def share_agents():
-    """Every node mounts the Hub's agent folder and runs its current agent. Returns, for each node that changed, when its
-    old agent had stopped (None when its new one ran before), and whether a node was converted from its own folder."""
+    """Every node mounts the Hub's agent folder and runs its current agent. Returns, for each node that changed, a time at
+    which its old agent had stopped, and whether a node was converted from its own folder."""
     done = subprocess.run([RUNTIME_REFRESH, "agents", *NODES], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if done.returncode:
         sys.exit(done.stderr.strip() or f"{RUNTIME_REFRESH} agents failed: exit {done.returncode}")
     moved, converted = {}, False
     for line in done.stdout.splitlines():
         what, name, *stamp = line.split()
+        if what == "moved":
+            say(f"{HUB_GUEST}: {name} restarted on the current runtime")
+            wait_hub()
+            continue
+        # A node that was converted and then switched prints both, the later time last.
+        moved[name] = datetime.fromisoformat(*stamp)
         if what == "converted":
             converted = True
-            moved.setdefault(name, None)
             say(f"{name}: {AGENT} is now the shared folder")
         else:
-            moved[name] = datetime.fromisoformat(*stamp)
             say(f"{name}: {AGENT_UNIT} restarted on the Hub's agent")
     return moved, converted
+
+
+def wait_hub():
+    """Waits until the Hub answers with its database and NATS up, after one of its units restarted."""
+    started = time.monotonic()
+    while True:
+        for path in ("/hub/status", "/gateway/status"):
+            got = guest(HUB_GUEST, "curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "5", API + path, check=False)
+            try:
+                data = json.loads(got.stdout)["data"]
+                if data["database_ok"] is True and data["nats_connected"] is True:
+                    return
+            except (KeyError, TypeError, ValueError):
+                pass
+        if time.monotonic() - started >= HUB_WAIT:
+            sys.exit(f"{HUB_GUEST}: the Hub has no database or NATS {HUB_WAIT}s after a restart")
+        time.sleep(1)
 
 
 def agents():

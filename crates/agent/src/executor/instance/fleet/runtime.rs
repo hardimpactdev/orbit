@@ -327,6 +327,8 @@ pub(super) struct Found<'a> {
     pub identity: &'a Identity,
     pub record: Option<Record>,
     pub pending: Option<Pending>,
+    /// The fleet's nodes, which can still run a publish that was never proved.
+    pub nodes: &'a [String],
 }
 
 /// The step; see the module.
@@ -402,7 +404,15 @@ pub(super) fn ensure(
         && target == Some(&(p.hub_sha256.clone(), p.agent_sha256.clone()))
     {
         notes.push("an unfinished publish of the commit runs again".into());
-        return publish(sh, budget, pending_path, p, notes, &origin.tools);
+        return publish(
+            sh,
+            budget,
+            found.nodes,
+            pending_path,
+            p,
+            notes,
+            &origin.tools,
+        );
     }
 
     // With published builds, a read that fails is no answer: taking it for "not a clean checkout" or "not on main"
@@ -609,7 +619,15 @@ pub(super) fn ensure(
         hub,
         agent,
     };
-    publish(sh, budget, pending_path, pending, notes, &origin.tools)
+    publish(
+        sh,
+        budget,
+        found.nodes,
+        pending_path,
+        pending,
+        notes,
+        &origin.tools,
+    )
 }
 
 /// The checkout's Cargo package and executable of the Hub. The checkout can be on either side of the crate move and
@@ -653,16 +671,21 @@ fn build_command(builds: &[BinaryNames]) -> String {
     format!("cd {WORKSPACE} && nice -n 10 cargo build --locked --release{args}")
 }
 
-/// Records `pending`, updates `orbit-runtime-refresh` in the container, then hands `target/release` to it.
+/// Makes room for `target/release` beside the last proved build, records `pending`, updates `orbit-runtime-refresh` in
+/// the container, then hands `target/release` to it. The room comes first: while the record of an earlier publish that
+/// was never proved is there, the script knows which build it must keep.
 fn publish(
     sh: &mut impl Inside,
     budget: &Budget,
+    nodes: &[String],
     pending_path: &str,
     pending: Pending,
     notes: Vec<String>,
     tools: &super::Tools,
 ) -> Result<Runtime, ActionError> {
     tool(sh, RUNTIME_REFRESH, "runtime")?;
+    let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
+    super::builds(sh, nodes, secs, "reserve").map_err(|e| unhealthy("runtime", e))?;
     let text = serde_json::to_string(&pending).map_err(|e| unhealthy("runtime", e))?;
     sh.outer(30, &["sh", "-c", super::PERSIST, "sh", pending_path, &text])
         .map_err(|e| unhealthy("runtime", e))?;
@@ -2431,7 +2454,8 @@ systemctl() {{
                     version: None,
                     identity: &id,
                     record: None,
-                    pending: None
+                    pending: None,
+                    nodes: &[],
                 },
                 Origin::local(),
                 "/stage",
@@ -2688,6 +2712,7 @@ systemctl() {{
                     identity: &Identity::default(),
                     record: None,
                     pending: None,
+                    nodes: &[],
                 },
                 Origin::local(),
                 "/stage",
@@ -2921,6 +2946,7 @@ systemctl() {{
                     identity: &Identity::default(),
                     record: None,
                     pending: None,
+                    nodes: &[],
                 },
                 Origin {
                     tools: Default::default(),
@@ -3021,6 +3047,7 @@ systemctl() {{
             identity,
             record: None,
             pending: None,
+            nodes: &[],
         }
     }
 

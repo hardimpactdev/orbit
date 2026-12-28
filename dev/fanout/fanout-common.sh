@@ -448,10 +448,20 @@ runtime_stale_reason() { # runtime_stale_reason <ct>
 
 # The release build of HEAD (gateway and agent) as agent in the container, under the host's cargo slots and guard, then the
 # runtime folder switched and the inner services restarted (orbit-runtime-refresh). Skipped when the runtime fits HEAD.
+# A publish of HEAD that was cut off, or never proved, runs again from the binaries it had: VERSION moves first, so a
+# runtime that fits HEAD can still miss its agent or its restarts.
 runtime_install() { # runtime_install <ct> [force]
-  local ct=$1 force=${2:-0} reason jobs
+  local ct=$1 force=${2:-0} reason jobs unproved=1
   local hub_package=orbit-hub agent_package=orbit-agent
+  tooling_push "$ct"
+  if [ "$DRY_RUN" != 1 ]; then unproved=0; cx "$ct" "$RUNTIME_REFRESH" resume || unproved=$?; fi
+  if [ "$unproved" = 0 ] && [ "$force" != 1 ]; then
+    say "$ct: finishing the publish of HEAD that is not proved yet; no build"
+    runtime_publish "$ct"
+    return 0
+  fi
   reason=$(runtime_stale_reason "$ct")
+  [ "$unproved" != 3 ] || reason=${reason:-the last publish was not finished, and its binaries are gone}
   if [ -z "$reason" ] && [ "$force" != 1 ]; then
     say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
     return 0
@@ -468,9 +478,14 @@ runtime_install() { # runtime_install <ct> [force]
   as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 MIG_CARGO_MIN_DISK_GB=5 nice -n 10 \
     dev/cargo.sh build --locked --release -p "$hub_package" -p "$agent_package" || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
+  runtime_publish "$ct"
+}
+
+# target/release published and the inner Hub's own settings ensured.
+runtime_publish() { # runtime_publish <ct>
+  local ct=$1
   hub_env_ensure "$ct"
   hub_proxy_ensure "$ct"
-  tooling_push "$ct"
   cx "$ct" "$RUNTIME_REFRESH" || die "orbit-runtime-refresh failed in $ct"
   hub_db_ready "$ct"
   nats_auth_ensure "$ct"

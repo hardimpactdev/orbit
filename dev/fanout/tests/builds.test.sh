@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests of the builds orbit-runtime-refresh keeps: the shared read-only agent folder in every guest, the one-time conversion
-# of a node that has its own (also cut off at every step), what `collect` deletes and what holds it back, and the ceiling of
-# two builds. The real script runs over one folder per guest, with a fake incus and systemctl and one link per process.
+# of a node that has its own (also cut off at every step), what `collect` deletes and what holds it back, the ceiling of two
+# builds with the last proved one always kept, and a clone's `runtime` after a publish was cut off. The real script runs over
+# one folder per guest, with a fake incus, systemctl and fleet tool and one link per process.
 #   bash dev/fanout/tests/builds.test.sh
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,6 +21,8 @@ import unittest
 
 HERE = Path(sys.argv[1])
 NODES = ("app-dev", "app-prod")
+HUB = "gateway"
+HUB_SHA = "gateway_sha256"
 SECRET = "token=synthetic-secret"
 
 # Fakes: `incus` runs a guest's command with /opt and /proc in the guest's folder, and turns its device into a link.
@@ -50,7 +53,7 @@ turn = open(box / "turn", "w")
 fcntl.flock(turn, fcntl.LOCK_EX)
 state = json.loads((box / "devices").read_text())
 def mountinfo(guest):
-    lines = [f"1 0 0:1 /x {box}/{guest}{d['path']} {'ro' if d.get('readonly') == 'true' and not (box / 'writable').exists() else 'rw'},relatime - zfs x rw\n"
+    lines = [f"1 0 0:1 /x {box}/{guest}{d['path']} {'ro' if d.get('readonly') == 'true' and (guest == 'gateway' or not (box / 'writable').exists()) else 'rw'},relatime - zfs x rw\n"
              for d in state[guest].values() if d["path"].startswith("/opt/")]
     (box / guest / "proc/self/mountinfo").write_text("".join(lines))
 if argv[0] == "query":
@@ -130,8 +133,36 @@ else:
 '''
 
 
+# The role converge moves a proxy by a handover: a new process on current, and the old one drains (forever with `drains`).
+# Its check, as `check`, needs every agent on current. Both fail where fleet-fails exists.
+FLEET = r'''#!/usr/bin/python3 -IS
+import os, pathlib, sys
+box = pathlib.Path(os.environ["BOX"])
+with open(box / "log", "a") as log:
+    log.write(f"fleet {sys.argv[1]}\n")
+if (box / "fleet-fails").exists():
+    sys.exit("token=synthetic-secret")
+now = os.path.realpath(box / "srv/orbit-agent/current/bin/orbit-agent")
+for node in ("app-dev", "app-prod"):
+    pids = box / node / "pids"
+    exe = lambda unit: box / "proc" / (pids / f"{unit}.service").read_text() / "exe"
+    if os.readlink(exe("orbit-agent")) != now:
+        sys.exit(1)
+    if sys.argv[1] != "converge" or os.readlink(exe("orbit-proxy")) == now:
+        continue
+    old = exe("orbit-proxy").parent
+    if (box / "drains").exists():
+        (box / "proc" / f"8{old.name}").mkdir()
+        (box / "proc" / f"8{old.name}" / "exe").symlink_to(os.readlink(old / "exe"))
+    for root in (box, box / node):
+        (root / "proc" / old.name / "exe").unlink()
+        (root / "proc" / old.name / "exe").symlink_to(now)
+'''
+
+
 class BuildsTest(unittest.TestCase):
     OLD, NOW = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+    STAMP = r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z$"
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -143,7 +174,10 @@ class BuildsTest(unittest.TestCase):
         self.rt, self.ag = box / "srv/orbit-runtime", box / "srv/orbit-agent"
         for path in ("bin", "proc", "release", "srv/orbit-runtime/cache", "srv/orbit-agent"):
             (box / path).mkdir(parents=True)
-        for name, body in {"incus": INCUS, "systemctl": SYSTEMCTL, "chown": "#!/bin/sh\n"}.items():
+        # The script dies in the publish of the first or second folder where CUT_CHOWN says so.
+        chown = ('#!/bin/sh\necho x >>"$BOX/chowns"\n'
+                 '[ "$(wc -l <"$BOX/chowns")" != "${CUT_CHOWN:-}" ] || kill -9 "$PPID"\n')
+        for name, body in {"incus": INCUS, "systemctl": SYSTEMCTL, "chown": chown, "fleet": FLEET}.items():
             self.executable(box / "bin" / name, body)
         self.executable(self.rt / "cache/nats-server", "nats")
         (box / "hub.service").touch()
@@ -152,7 +186,10 @@ class BuildsTest(unittest.TestCase):
             "\nRT=/srv/orbit-runtime\n": f"\nRT={self.rt}\n", "\nAG=/srv/orbit-agent\n": f"\nAG={self.ag}\n",
             "\nSRC=/srv/workspace/target/release\n": f"\nSRC={box}/release\n",
             "\nGW_UNIT=/etc/systemd/system/orbit-hub.service\n": f"\nGW_UNIT={box}/hub.service\n",
+            "\nRECORD=/var/lib/orbit/nested-fleet-runtime\n": f"\nRECORD={box}/record\n",
             "\nPENDING=/var/lib/orbit/nested-fleet-runtime.pending\n": f"\nPENDING={box}/pending\n",
+            "\nFLEET_TOOL=/usr/local/sbin/fanout-fleet\n": f"\nFLEET_TOOL={box}/bin/fleet\n",
+            "git -C /srv/workspace -c safe.directory='*' rev-parse HEAD": 'echo "${HEAD:-head}"',
             "\nLOCK=/run/lock/orbit-runtime-refresh.lock\n": f"\nLOCK={box}/lock\n",
             'NATS="$RT/cache/nats-server-v$NATS_VERSION"': 'NATS="$RT/cache/nats-server"',
             '\nPROC = "/proc"\n': f'\nPROC = "{box}/proc"\n', "\nDRAIN_WAIT = 60\n": "\nDRAIN_WAIT = 0\n",
@@ -164,20 +201,20 @@ class BuildsTest(unittest.TestCase):
         (self.ag / "0ld000000001").mkdir()  # Not hex: such a folder is no build and is never touched.
         self.outer(self.OLD)
         self.outer(self.NOW)
-        devices = {"gateway": {"runtime": self.device("runtime"), "agent": self.device("agent")}}
-        for guest, units in {"gateway": ("nats-server.service", "orbit-hub.service"),
+        devices = {HUB: {"runtime": self.device("runtime"), "agent": self.device("agent")}}
+        for guest, units in {HUB: ("nats-server.service", "orbit-hub.service"),
                              **dict.fromkeys(NODES, ("orbit-agent.service", "orbit-proxy.socket", "orbit-proxy.service"))}.items():
             for path in ("opt", "proc/self", "pids", "units"):
                 (box / guest / path).mkdir(parents=True)
             for unit in units:
                 (box / guest / "units" / unit).touch()
             devices.setdefault(guest, {})
-        (box / "gateway/opt/orbit-runtime").symlink_to(self.rt)
-        (box / "gateway/opt/orbit-agent").symlink_to(self.ag)
+        (box / HUB / "opt/orbit-runtime").symlink_to(self.rt)
+        (box / HUB / "opt/orbit-agent").symlink_to(self.ag)
         for node in NODES:
             self.local(node, self.OLD, self.NOW)
         self.set_devices(devices)
-        for guest in ("gateway", *NODES):
+        for guest in (HUB, *NODES):
             self.start(guest)
         (box / "log").write_text("")
 
@@ -273,17 +310,54 @@ class BuildsTest(unittest.TestCase):
         self.assertEqual(self.refresh("collect"), "")
         self.log()
 
+    def fleet(self, mode):
+        subprocess.run([self.box / "bin/fleet", mode], env=self.env(), check=True)
+
+    def prove(self):
+        """What follows a publish: the agents, the role converge and the collection."""
+        self.refresh("agents")
+        self.fleet("converge")
+        return self.refresh("collect")
+
+    def digest(self, path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def names(self, rt, ag):
+        """A record or a pending publish of these builds, as the outer orbit-agent writes it."""
+        return {"commit": "c", HUB_SHA: self.digest(self.rt / rt / "bin/orbit-hub"),
+                "agent_sha256": self.digest(self.ag / ag / "bin/orbit-agent")}
+
+    def record(self, rt, ag):
+        (self.box / "record").write_text(json.dumps({**self.names(rt, ag), "runtime_id": rt}))
+
+    def outer_publish(self, hub, agent, code=0, older=False):
+        """A publish by the outer orbit-agent: room first (not by one from before the shared mount), then its own pending
+        record, then the script."""
+        self.executable(self.box / "release/orbit-hub", hub)
+        self.executable(self.box / "release/orbit-agent", agent)
+        if not older:
+            out = self.refresh("reserve", *NODES, code=code)
+            if code:
+                return out
+        sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+        (self.box / "pending").write_text(json.dumps({"commit": "head", HUB_SHA: sha(hub), "agent_sha256": sha(agent)}))
+        return self.publish(hub, agent, code)
+
     # ---- the conversion
 
     def test_conversion_keeps_the_own_folder_until_the_fleet_is_collected(self):
         out = self.refresh("agents", *NODES).splitlines()
-        self.assertEqual(sorted(l for l in out if l.startswith("converted")), ["converted app-dev", "converted app-prod"])
+        self.assertEqual([l.split()[:2] for l in sorted(out)], [["converted", n] for n in NODES])
+        self.assertRegex(out[0].split()[2], self.STAMP)
         self.assert_shared()
         for node in NODES:
             self.assertTrue((self.backup(node) / "current/bin/orbit-agent").exists())
         self.log()
         # Unfinished until the collection, with nothing restarted again.
-        self.assertEqual(sorted(self.refresh("agents").split("\n")), ["", "converted app-dev", "converted app-prod"])
+        again = sorted(self.refresh("agents").splitlines())
+        self.assertEqual([l.split()[:2] for l in again], [["converted", n] for n in NODES])
+        # Each time names a boundary after the old agent's stop, so only a later heartbeat is the new agent's.
+        self.assertGreater(again[0].split()[2], sorted(out)[0].split()[2])
         self.assertEqual([l for l in self.log() if " start " not in l], [])
         self.executable(self.ag / ".gone-cccccccccccc/bin/orbit-agent", "half deleted")
         self.assertEqual(self.refresh("collect"), "")
@@ -403,7 +477,42 @@ class BuildsTest(unittest.TestCase):
                 self.assertIn("app-dev: its agent device is not", self.publish(agent="next", code=1))
                 self.assertEqual((os.readlink(self.ag / "current"), self.log()), (before, []))
 
+    def test_a_wrong_mount_of_any_guest_stops_no_unit_of_its_peers(self):
+        # The nodes still have their own folders and the same bytes run everywhere: only the devices tell.
+        right = self.devices()
+        for wrong in ({"readonly": "false"}, {"shift": "true"}, {"source": "/srv/other"}):
+            for guest in (HUB, "app-prod"):
+                with self.subTest(guest=guest, wrong=wrong):
+                    devices = {**right, guest: {**right[guest], "agent": self.device("agent", **wrong)}}
+                    self.set_devices(devices)
+                    self.assertIn(f"{guest}: its agent device is not", self.refresh("agents", code=1))
+                    self.assertEqual((self.devices(), self.log()), (devices, []))
+                    self.assertFalse(self.backup("app-dev").exists())
+        self.set_devices({**right, HUB: {"runtime": right[HUB]["runtime"]}})
+        self.assertIn(f"{HUB}: no agent device", self.refresh("agents", code=1))
+        self.assertEqual(self.log(), [])
+        self.set_devices(right)
+        self.refresh("agents")
+        self.assert_shared()
+
     # ---- agents
+
+    def test_a_kept_runtime_moves_a_nats_of_the_previous_build_once(self):
+        # As an earlier publisher left it: only the Hub moved, and NATS has the same bytes in both builds.
+        self.converted()
+        self.outer("cccccccccccc", agent=f"agent {self.NOW}")
+        self.link(self.ag, self.NOW)
+        shutil.rmtree(self.ag / "cccccccccccc")
+        self.start(HUB, "orbit-hub")
+        self.log()
+        self.record("cccccccccccc", self.NOW)
+        self.assertEqual(self.runs(HUB, "nats-server"), f"srv/orbit-runtime/{self.NOW}/bin/nats-server")
+        self.assertEqual(self.refresh("agents"), "moved nats-server\n")
+        self.assertEqual(self.log(), [f"{HUB} {verb} nats-server.service" for verb in ("stop", "start")])
+        self.assertEqual(self.refresh("collect"), "")
+        self.assertEqual(self.held(self.rt), {"cccccccccccc"})
+        self.assertEqual(self.refresh("agents") + self.refresh("collect"), "")
+        self.assertEqual(self.log(), [])
 
     def test_only_a_stale_agent_restarts_and_reports_when_it_had_stopped(self):
         self.converted()
@@ -411,7 +520,7 @@ class BuildsTest(unittest.TestCase):
         self.link(self.rt, self.NOW)
         out = self.refresh("agents").splitlines()
         self.assertEqual([l.split()[:2] for l in out], [["switched", n] for n in NODES])
-        self.assertRegex(out[0].split()[2], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z$")
+        self.assertRegex(out[0].split()[2], self.STAMP)
         self.assertEqual(self.runs("app-dev", "orbit-agent"), "srv/orbit-agent/cccccccccccc/bin/orbit-agent")
         # The proxy hands over in the role converge, never here.
         self.assertEqual(self.runs("app-dev", "orbit-proxy"), f"srv/orbit-agent/{self.NOW}/bin/orbit-agent")
@@ -421,7 +530,7 @@ class BuildsTest(unittest.TestCase):
 
     def test_a_build_that_anything_still_runs_stays(self):
         for stale, guest, unit in (("agent", "app-dev", "orbit-agent"), ("agent", "app-prod", "orbit-proxy"),
-                                   ("runtime", "gateway", "nats-server"), ("runtime", "gateway", "orbit-hub")):
+                                   ("runtime", HUB, "nats-server"), ("runtime", HUB, "orbit-hub")):
             with self.subTest(unit), tempfile.TemporaryDirectory() as box:
                 self.make(Path(box))
                 self.refresh("agents")
@@ -435,7 +544,7 @@ class BuildsTest(unittest.TestCase):
                 self.assertIn(f"{guest}: the check of its running binaries failed: {unit} does not run the current build",
                               self.refresh("collect", code=1))
                 self.assertEqual((self.held(self.ag), self.held(self.rt)), ({self.OLD, self.NOW},) * 2)
-                self.assertEqual(self.backup("app-dev").exists(), guest == "app-dev")
+                self.assertTrue(self.backup("app-dev").exists() and self.backup("app-prod").exists())
 
     def test_evidence_that_cannot_be_read_keeps_every_build(self):
         self.refresh("agents")
@@ -469,24 +578,37 @@ class BuildsTest(unittest.TestCase):
         self.assertEqual(self.refresh("collect"), "")
         self.assertEqual(self.held(self.ag), {self.NOW})
 
-    def test_a_pending_publish_protects_its_builds_and_a_malformed_one_all(self):
+    def test_only_a_proved_build_replaces_its_predecessor(self):
         self.refresh("agents")
-        pending = self.box / "pending"
-        sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
-        record = {"commit": "c", "gateway_sha256": sha(self.rt / self.OLD / "bin/orbit-hub"),
-                  "agent_sha256": sha(self.ag / self.OLD / "bin/orbit-agent")}
-        for bad in ("{", "[]", "{}", json.dumps({**record, "gateway_sha256": SECRET})):
-            pending.write_text(bad)
-            self.assertIn("cannot read the pending publish", self.refresh("collect", code=1))
-        pending.unlink()
-        pending.symlink_to(self.box / "elsewhere")
-        self.assertIn("cannot read the pending publish", self.refresh("collect", code=1))
-        self.assertEqual((self.held(self.ag), self.held(self.rt)), ({self.OLD, self.NOW},) * 2)
-        pending.unlink()
-        pending.write_text(json.dumps(record))
-        self.assertEqual(self.refresh("collect"), f"deferred {self.rt}/{self.OLD}\ndeferred {self.ag}/{self.OLD}\n")
-        pending.unlink()
+        pending, record = self.box / "pending", self.box / "record"
+        whole = self.names(self.NOW, self.NOW)
+        kept = lambda: self.assertEqual((self.held(self.ag), self.held(self.rt)), ({self.OLD, self.NOW},) * 2)
+        for path in (pending, record):
+            for bad in ("{", "[]", "{}", json.dumps({**whole, "runtime_id": self.NOW, HUB_SHA: SECRET})):
+                path.write_text(bad)
+                self.assertIn(f"cannot read {path}", self.refresh("collect", code=1))
+            path.unlink()
+            path.symlink_to(self.box / "elsewhere")
+            self.assertIn(f"cannot read {path}", self.refresh("collect", code=1))
+            path.unlink()
+            kept()
+        # The outer orbit-agent proves a build by its record: neither an older one nor a publish still pending does.
+        self.record(self.OLD, self.OLD)
+        self.assertIn("the current build is not proved", self.refresh("collect", code=1))
+        self.record(self.NOW, self.NOW)
+        pending.write_text(json.dumps(whole))
+        self.assertIn("the current build is not proved", self.refresh("collect", code=1))
+        kept()
+        # A base or clone has no record: the fleet's own check proves the pending publish.
+        record.unlink()
+        (self.box / "fleet-fails").touch()
+        self.assertIn("the fleet is not healthy", self.refresh("collect", code=1))
+        self.assertTrue(pending.exists() and self.backup("app-dev").exists())
+        kept()
+        (self.box / "fleet-fails").unlink()
         self.assertEqual(self.refresh("collect"), "")
+        self.assertFalse(pending.exists())
+        self.assertEqual((self.held(self.ag), self.held(self.rt)), ({self.NOW},) * 2)
 
     def test_links_in_a_folder_are_no_builds(self):
         self.converted()
@@ -513,9 +635,8 @@ class BuildsTest(unittest.TestCase):
             self.executable(self.box / node / "opt/orbit-agent" / ag / "bin/orbit-agent", "agent")
             self.link(self.box / node / "opt/orbit-agent", ag)
             self.start(node)
-        self.refresh("agents")
+        self.assertEqual(self.prove(), "")
         self.assert_shared(ag)
-        self.assertEqual(self.refresh("collect"), "")
         self.assertEqual((self.held(self.rt), self.held(self.ag)), ({rt}, {ag}))
 
     def test_a_hub_only_publish_moves_an_unchanged_nats_server(self):
@@ -523,20 +644,15 @@ class BuildsTest(unittest.TestCase):
         agent = (self.ag / self.NOW / "bin/orbit-agent").read_text()
         rt, ag = self.publish(hub="next hub", agent=agent)
         for unit in ("nats-server", "orbit-hub"):
-            self.assertEqual(self.runs("gateway", unit), f"srv/orbit-runtime/{rt}/bin/{unit}")
-        self.refresh("agents")
-        for node in NODES:
-            self.start(node, "orbit-proxy")
-        self.assertEqual(self.refresh("collect"), "")
+            self.assertEqual(self.runs(HUB, unit), f"srv/orbit-runtime/{rt}/bin/{unit}")
+        self.assertEqual(self.prove(), "")
         self.assertEqual((self.held(self.rt), self.held(self.ag)), ({rt}, {ag}))
 
     def test_a_third_build_is_refused_while_the_predecessor_is_in_use(self):
         self.converted()
         _, second = self.publish(agent="second")
-        self.refresh("agents")
-        for node in NODES:
-            self.start(node, "orbit-proxy")
         child = self.drain(self.NOW)
+        self.assertEqual(self.prove(), f"deferred {self.ag}/{self.NOW}\n")
         self.log()
         rt = os.readlink(self.rt / "current")
         error = self.publish(hub="third", agent="third", code=1)
@@ -549,20 +665,143 @@ class BuildsTest(unittest.TestCase):
         _, third = self.publish(hub="third", agent="third")
         self.assertEqual(self.held(self.ag), {second, third})
 
-    def test_a_publish_that_nothing_ever_ran_gives_way_to_the_next(self):
+    def interrupted(self, publish, stage):
+        """The proved build NOW beside a publish `b` that was cut off at a stage before its proof."""
         self.converted()
-        self.publish(hub="broken", agent="broken")
-        _, fixed = self.publish(hub="fixed", agent="fixed")
-        self.assertEqual(self.held(self.ag), {self.NOW, fixed})
+        rt, ag = publish("b", "b")
+        if stage != "publish":
+            self.refresh("agents")
+        if stage == "converge":
+            self.fleet("converge")
+        self.log()
+        return rt, ag
 
-    def test_units_a_failed_deploy_left_behind_move_before_the_next_publish(self):
+    def standalone(self, hub, agent, code=0):
+        return self.publish(hub, agent, code)
+
+    def recorded(self, hub, agent, code=0):
+        # Every publish of the outer orbit-agent before a proof finds the record of the last one.
+        self.record(self.NOW, self.NOW)
+        return self.outer_publish(hub, agent, code)
+
+    def older(self, hub, agent, code=0):
+        self.record(self.NOW, self.NOW)
+        return self.outer_publish(hub, agent, code, older=True)
+
+    def test_a_publish_after_an_unproved_one_keeps_the_proved_build(self):
+        for name in ("standalone", "recorded", "older"):
+            for stage in ("publish", "agents", "converge"):
+                with self.subTest(publisher=name, stage=stage), tempfile.TemporaryDirectory() as box:
+                    self.make(Path(box))
+                    publish = getattr(self, name)
+                    self.interrupted(publish, stage)
+                    rt, ag = publish("c", "c")
+                    self.assertEqual((self.held(self.rt), self.held(self.ag)), ({self.NOW, rt}, {self.NOW, ag}))
+                    log = self.log()
+                    # No proxy is ever stopped to make room: only the role converge moves the ones on the unproved build.
+                    self.assertFalse([l for l in log if "proxy" in l])
+                    self.assertEqual("fleet converge" in log, stage == "converge")
+                    for node in NODES:
+                        self.assertEqual(self.runs(node, "orbit-proxy"), f"srv/orbit-agent/{self.NOW}/bin/orbit-agent")
+                    if name == "standalone":
+                        self.assertEqual(self.prove(), "")
+                        self.assertEqual((self.held(self.rt), self.held(self.ag)), ({rt}, {ag}))
+
+    def test_a_recovery_that_fails_refuses_the_publish_and_keeps_both_builds(self):
+        for name in ("standalone", "recorded"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as box:
+                self.make(Path(box))
+                publish = getattr(self, name)
+                rt, ag = self.interrupted(publish, "converge")
+                pending = (self.box / "pending").read_text()
+                (self.box / "fleet-fails").touch()
+                for _ in range(2):
+                    self.assertIn("did not converge on its proved agent", publish("c", "c", code=1))
+                    self.assertEqual((self.held(self.rt), self.held(self.ag)), ({self.NOW, rt}, {self.NOW, ag}))
+                    self.assertEqual(os.readlink(self.ag / "current"), self.NOW)
+                    self.assertEqual((self.box / "pending").read_text(), pending)
+                self.assertFalse([l for l in self.log() if "proxy" in l])
+                (self.box / "fleet-fails").unlink()
+                _, third = publish("c", "c")
+                self.assertEqual(self.held(self.ag), {self.NOW, third})
+
+    def test_a_recovery_waits_for_the_connections_of_the_unproved_proxies(self):
+        _, ag = self.interrupted(self.standalone, "converge")
+        (self.box / "drains").touch()
+        self.assertIn("no third build", self.publish("c", "c", code=1))
+        self.assertEqual(self.held(self.ag), {self.NOW, ag})
+        self.assertFalse([l for l in self.log() if "proxy" in l])
+        for child in (self.box / "proc").glob("8*"):
+            self.end(child)
+        _, third = self.publish("c", "c")
+        self.assertEqual(self.held(self.ag), {self.NOW, third})
+
+    # ---- a clone's `runtime`
+
+    def clone_runtime(self, code=0, **env):
+        """orbit-clone.sh runtime, with the container's commands run here and a build that fails when it is asked for."""
+        script = r"""
+. "$1/fanout-common.sh"
+eval "$(sed -n '/^cmd_runtime() {$/,/^}$/p' "$1/orbit-clone.sh")"
+for fn in running_clone guard_or_refuse wait_fleet hub_ca_trust hub_env_ensure hub_proxy_ensure hub_db_ready nats_auth_ensure tooling_push; do
+  eval "$fn() { :; }"
+done
+rust_toolchain_ensure() { echo BUILD; exit 9; }
+runtime_commit() { sed -n 's/^commit=//p' "$BOX/srv/orbit-runtime/current/VERSION"; }
+runtime_id() { readlink "$BOX/srv/orbit-runtime/current"; }
+as_agent() { shift 2; case "$*" in "git rev-parse HEAD") echo "$HEAD" ;; *) return 1 ;; esac; }
+cx() {
+  shift
+  case "$1" in
+    "$RUNTIME_REFRESH") shift; bash "$BOX/refresh" "$@" ;;
+    "$FLEET_TOOL") if [ "$2" = agents ]; then bash "$BOX/refresh" agents; else "$BOX/bin/fleet" "$2"; fi ;;
+    *) echo "unexpected $*"; return 1 ;;
+  esac
+}
+cmd_runtime c
+"""
+        done = subprocess.run(["bash", "-euc", script, "t", HERE], capture_output=True, text=True,
+                              env=self.env(FANOUT_HOST="beast", PROG="t", NO_BUILD="0", DRY_RUN="0", HEAD="head", **env))
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done.stdout + done.stderr
+
+    def test_a_clones_runtime_finishes_a_publish_cut_off_at_any_point(self):
+        # Between the two folders (VERSION names HEAD already), before the second link, and before the Hub restarts.
+        for cut in ({"CUT_CHOWN": "1"}, {"CUT_CHOWN": "2"}, {"CUT": "restarts"}):
+            for hub, agent in (("next", "next"), (f"hub {self.NOW}", "next"), ("next", f"agent {self.NOW}")):
+                with self.subTest(cut=cut, hub=hub, agent=agent), tempfile.TemporaryDirectory() as box:
+                    self.make(Path(box))
+                    self.converted()
+                    self.executable(self.box / "release/orbit-hub", hub)
+                    self.executable(self.box / "release/orbit-agent", agent)
+                    if "CUT" in cut:
+                        # The last call of a whole publish is the one that restarts the Hub's units.
+                        self.refresh("reserve", HEAD="head")
+                        cut = {"CUT": f"before{len((self.box / 'calls').read_text().splitlines()) + 1}"}
+                    self.refresh(code=None, HEAD="head", **cut)
+                    self.assertTrue((self.box / "pending").exists())
+                    out = self.clone_runtime()
+                    self.assertIn("finishing the publish", out)
+                    self.assertNotIn("BUILD", out)
+                    rt, ag = (os.readlink(root / "current") for root in (self.rt, self.ag))
+                    self.assertEqual((self.rt / rt / "bin/orbit-hub").read_text(), hub)
+                    self.assert_shared(ag)
+                    self.assertEqual((self.ag / ag / "bin/orbit-agent").read_text(), agent)
+                    for unit in ("nats-server", "orbit-hub"):
+                        self.assertEqual(self.runs(HUB, unit), f"srv/orbit-runtime/{rt}/bin/{unit}")
+                    self.assertEqual((self.held(self.rt), self.held(self.ag)), ({rt}, {ag}))
+                    self.assertFalse((self.box / "pending").exists())
+                    # Proved: the next one keeps the runtime and restarts nothing.
+                    self.log()
+                    self.assertIn("fits HEAD; no build", self.clone_runtime())
+                    self.assertEqual(self.log(), ["fleet converge"])
+
+    def test_a_clones_runtime_builds_when_the_cut_off_publish_lost_its_binaries(self):
         self.converted()
-        _, second = self.publish(agent="second")
-        self.refresh("agents")  # The role converge that moves the proxies never ran.
-        _, third = self.publish(agent="third")
-        self.assertEqual(self.held(self.ag), {second, third})
-        for node in NODES:
-            self.assertEqual(self.runs(node, "orbit-proxy"), f"srv/orbit-agent/{second}/bin/orbit-agent")
+        self.publish("next", "next")
+        (self.box / "release/orbit-agent").unlink()
+        out = self.clone_runtime(code=9)
+        self.assertIn("building the runtime (the last publish was not finished", out)
 
     def test_an_unknown_mode_changes_nothing(self):
         self.assertIn("usage", self.refresh("share", code=2))

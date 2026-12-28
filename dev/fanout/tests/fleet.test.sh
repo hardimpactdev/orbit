@@ -757,6 +757,7 @@ class ShareTest(unittest.TestCase):
               patch.object(fleet.subprocess, "run", side_effect=tool), patch.object(fleet, "node", return_value=state),
               patch.object(fleet, "settle", return_value=False), patch.object(fleet, "wait_online", side_effect=wait),
               patch.object(fleet, "add"),
+              patch.object(fleet, "wait_hub", side_effect=lambda: calls.append("wait_hub")),
               patch.object(fleet, "converge", side_effect=lambda: calls.append("converge") or 0),
               patch.object(fleet, "check", side_effect=lambda *_: calls.append("check") or 0),
               contextlib.redirect_stdout(io.StringIO())):
@@ -778,8 +779,47 @@ class ShareTest(unittest.TestCase):
 
     def test_a_conversion_ends_with_a_role_converge(self):
         for command in (fleet.agents, fleet.join):
-            rc, calls, _ = self.run_mode(command, "converted app-dev\n")
+            rc, calls, waits = self.run_mode(command, f"converted app-dev {self.STOPPED}\n")
             self.assertEqual((rc, calls[1:]), (0, ["converge"]))
+            self.assertEqual(waits[-1], ("app-dev", "2026-01-01T00:00:00.123456+00:00"))
+
+    def test_a_converted_node_needs_a_heartbeat_from_after_its_stop(self):
+        # The conversion is quicker than a heartbeat: the Hub still shows the old agent online.
+        roles = [{"role": "app-dev", "status": "active"}]
+        old = {"online": True, "roles": roles, "last_seen": "2025-12-31T23:59:59Z"}
+        new = {**old, "last_seen": "2026-01-01T00:00:01Z"}
+        done = subprocess.CompletedProcess([], 0, f"converted app-dev {self.STOPPED}\n", "")
+        for command in (fleet.agents, fleet.join):
+            for beats in ([old], [old] * 5 + [new]):
+                with (self.subTest(command=command.__name__, beats=len(beats)),
+                      patch.object(fleet, "NODES", {"app-dev": {"roles": ["app-dev"]}}),
+                      patch.object(fleet.subprocess, "run", return_value=done), patch.object(fleet, "settle", return_value=False),
+                      patch.object(fleet, "node", side_effect=lambda _: beats.pop(0) if len(beats) > 1 else beats[0]),
+                      patch.object(fleet, "ONLINE_WAIT", 0 if len(beats) == 1 else 60), patch.object(fleet.time, "sleep"),
+                      patch.object(fleet, "api", side_effect=AssertionError("role work before the heartbeat")),
+                      patch.object(fleet, "converge", return_value=0) as converge,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if len(beats) == 1:
+                        with self.assertRaisesRegex(SystemExit, "app-dev: not online"):
+                            command()
+                        converge.assert_not_called()
+                    else:
+                        self.assertEqual(command(), 0)
+                        self.assertEqual(beats, [new])
+
+    def test_a_moved_nats_is_waited_for_before_the_nodes(self):
+        for command in (fleet.agents, fleet.join):
+            rc, calls, _ = self.run_mode(command, "moved nats-server\n")
+            self.assertEqual((rc, calls[1:]), (0, ["wait_hub", "check"]))
+        answers = [subprocess.CompletedProcess([], 0, body, "") for body in
+                   ("", "", '{"data": {"database_ok": true, "nats_connected": false}}', "",
+                    '{"data": {"database_ok": true, "nats_connected": true}}')]
+        with patch.object(fleet, "guest", side_effect=answers) as guest, patch.object(fleet.time, "sleep"):
+            fleet.wait_hub()
+            self.assertEqual(guest.call_count, 5)
+        with (patch.object(fleet, "guest", return_value=answers[0]), patch.object(fleet, "HUB_WAIT", 0),
+              self.assertRaisesRegex(SystemExit, "no database or NATS")):
+            fleet.wait_hub()
 
     def test_a_refused_mount_stops_join_and_agents(self):
         for command in (fleet.agents, fleet.join):
@@ -1009,7 +1049,7 @@ sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$t
     -e "s|^NATS_CONF=.*|NATS_CONF=$tmp/etc/nats/nats.conf|" \
     -e "s|^NATS_AUTH=.*|NATS_AUTH=$tmp/etc/nats/nats-auth.conf|" \
     -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
-    -e "s|^PENDING=.*|PENDING=$tmp/pending|" -e "s|^LOCK=.*|LOCK=$tmp/lock|" -e "s|^PROC = .*|PROC = \"$tmp/proc\"|" \
+    -e "s|^RECORD=.*|RECORD=$tmp/record|" -e "s|^PENDING=.*|PENDING=$tmp/pending|" -e "s|^LOCK=.*|LOCK=$tmp/lock|" -e "s|^PROC = .*|PROC = \"$tmp/proc\"|" \
     -e "s|1000000, 1000000|$(id -u), $(id -g)|" -e "s|/proc/\$pid/exe|$tmp/proc/\$pid/exe|g" \
     "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
 # A unit's executable is a link: to its own running binary, or to systemd-executor mid-restart.
@@ -1035,7 +1075,7 @@ cat >"$tmp/systemctl" <<'SH'
 case "$1" in
   is-enabled) [ "$3" != "$disabled" ] ;;
   is-active) [ "$3" != "$inactive" ] ;;
-  show) for unit do :; done; echo "$unit" ;;
+  show) for unit do :; done; echo "${unit%.service}" ;;
   restart)
     echo "$2" >>"$RT_TEST/restarts"
     echo "restart $2" >>"$RT_TEST/events"
@@ -1056,6 +1096,7 @@ refresh() {
     : >"$RT_TEST/events"
     : >"$RT_TEST/chown.log"
     TEST_COMMIT="$RANDOM" inactive="${2:-}" disabled="${3:-}" bash "$tmp/refresh"
+    rm "$tmp/pending" # as once the publish is proved
     diff -u <(printf '%s' "$1") "$RT_TEST/restarts"
 }
 nats="$RT_TEST/cache/nats-server-v$(sed -n 's/^NATS_VERSION=//p' "$tmp/refresh")"
@@ -1189,6 +1230,7 @@ pem_ino=$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")
 : >"$RT_TEST/restarts"
 : >"$RT_TEST/events"
 TEST_COMMIT="$RANDOM" RENEW_PEM=1 bash "$tmp/refresh"
+rm "$tmp/pending"
 [ "$(stat -c '%i' "$tmp/etc/nats/nats-auth.conf")" = "$pem_ino" ]
 diff -u <(printf 'nats-server\n') "$RT_TEST/restarts"
 diff -u <(printf 'validate\nrestart nats-server\n') "$RT_TEST/events"
@@ -1236,6 +1278,7 @@ mkdir -p "$tmp/fanout"
 install_calls=$(
     fn=$(sed -n '/^runtime_install() {/,/^}$/p' "$HERE/fanout-common.sh")
     [ -n "$fn" ] || { echo "runtime_install not found" >&2; exit 1; }
+    fn+=$'\n'$(sed -n '/^runtime_publish() {/,/^}$/p' "$HERE/fanout-common.sh")
     NO_BUILD=0 DRY_RUN=0 FANOUT_HERE="$tmp/fanout" FANOUT_HOST=beast WORKSPACE=/srv/workspace
     RUNTIME_REFRESH=/usr/local/sbin/orbit-runtime-refresh
     say() { :; }
@@ -1248,10 +1291,10 @@ install_calls=$(
     hub_env_ensure() { echo "hub_env_ensure $1"; }
     hub_proxy_ensure() { echo "hub_proxy_ensure $1"; }
     tooling_push() { echo "tooling_push $1"; }
-    cx() { echo "cx $*"; }
+    cx() { echo "cx $*"; [ "${3:-}" != resume ]; }
     hub_db_ready() { echo "hub_db_ready $1"; }
     nats_auth_ensure() { echo "nats_auth_ensure $1"; }
     eval "$fn"
     runtime_install orbit-base
 )
-diff -u <(printf 'hub_env_ensure orbit-base\nhub_proxy_ensure orbit-base\ntooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\nhub_db_ready orbit-base\nnats_auth_ensure orbit-base\n') <(printf '%s\n' "$install_calls")
+diff -u <(printf 'tooling_push orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh resume\nhub_env_ensure orbit-base\nhub_proxy_ensure orbit-base\ncx orbit-base /usr/local/sbin/orbit-runtime-refresh\nhub_db_ready orbit-base\nnats_auth_ensure orbit-base\n') <(printf '%s\n' "$install_calls")

@@ -473,7 +473,7 @@ pub struct DeployPlan<'a> {
 
 /// `instance.deploy` of a Project's default: start, fetch, probe; then checkout, setup steps, Processes, start, check
 /// and the seed retake. When the workspace and seed are already at the commit, the attachments and Processes still
-/// converge, so a changed Project process applies without a new commit.
+/// converge, so a changed Project process applies without a new commit, and so does a nested fleet.
 pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, ActionError> {
     let mut phases = Phases::default();
     phases.run("start", || m.start_container().map(Outcome::Done))?;
@@ -536,11 +536,18 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
     let Some(cleaned) = cleaned else {
         let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
         let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
-        let mut proved = None;
-        if let Some(indexed) = php_index(m, &mut phases, plan.instance_id, plan.php_index)? {
-            proved = fleet(m, &mut phases, &commit)?;
+        // An unchanged fleet is only read, and lets go of a previous build that was still in use at the last deploy.
+        let mut proved = fleet(m, &mut phases, &commit)?;
+        let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
+        // Copies start from the seed, so it follows a fleet that this deploy had to change.
+        let changed = proved.as_ref().is_some_and(|fleet| {
+            fleet["changed"]
+                .as_array()
+                .is_some_and(|changed| !changed.is_empty())
+        });
+        if changed || indexed.is_some() {
             let seed = phases.run("seed", || {
-                seed(m, &commit, false, plan.attachments, Some(indexed))
+                seed(m, &commit, changed, plan.attachments, indexed)
             })?;
             report_reclaimed(&mut proved, &seed);
         }
@@ -946,6 +953,8 @@ mod tests {
         calls: Vec<String>,
         /// A nested-fleet Instance: the `fleet` phase gates its seed.
         nested: bool,
+        /// Its inner fleet, when a test runs the real phase on it.
+        fleet: Option<InnerFleet>,
         /// What a nested take's compaction answers.
         compaction: Value,
         /// What a nested take's trim answers.
@@ -953,6 +962,15 @@ mod tests {
         replica: Option<Box<fleet_failure::ReplicaCopy>>,
         /// Its development mail path, when a test follows it.
         mail: Option<super::super::mail_target::tests::Created>,
+    }
+
+    #[derive(Default)]
+    struct InnerFleet(super::super::fleet::tests::Fleet);
+
+    impl std::fmt::Debug for InnerFleet {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("InnerFleet")
+        }
     }
 
     impl Fake {
@@ -1201,6 +1219,9 @@ mod tests {
         fn check_fleet(&mut self, _commit: &str) -> Result<Value, ActionError> {
             self.call("check_fleet")
                 .map_err(|e| e.with_code("instance.nested_fleet_unhealthy"))?;
+            if let Some(InnerFleet(fleet)) = &mut self.fleet {
+                return super::super::fleet::tests::converge_unchanged(fleet);
+            }
             Ok(json!({"guests": ["hub"]}))
         }
     }
@@ -2082,6 +2103,62 @@ mod tests {
         );
         assert_eq!(out["started"], json!([]));
         assert_eq!(out["phases"]["processes"]["state"], "done");
+    }
+
+    /// A retry of the same commit reaches the fleet: it collects a build that a proxy still drained at the last deploy,
+    /// and converts nodes an earlier orbit-agent seeded with folders of their own, whose seed it retakes. A deploy that
+    /// then finds nothing to do restarts and seeds nothing.
+    #[test]
+    fn an_unchanged_nested_deploy_collects_converts_and_then_leaves_the_fleet_alone() {
+        use super::super::fleet::tests::unchanged;
+        let mut m = Fake {
+            nested: true,
+            ..fresh()
+        };
+        deployed(&mut m, &[]);
+        let mut fleet = unchanged();
+        fleet.collects = Some(Ok("deferred /srv/orbit-agent/0123456789ab\n".into()));
+        m.fleet = Some(InnerFleet(fleet));
+        let seeds = |m: &Fake| {
+            m.calls
+                .iter()
+                .filter(|c| c.starts_with("snapshot_create:"))
+                .count()
+        };
+        let out = deploy(&mut m, &deploy_plan(&[])).unwrap();
+        assert_eq!(out["deployed"], false);
+        assert_eq!(out["fleet"]["collected"], false);
+
+        m.fleet.as_mut().unwrap().0.collects = None;
+        let out = deploy(&mut m, &deploy_plan(&[])).unwrap();
+        assert_eq!(out["fleet"]["collected"], true);
+        assert_eq!(seeds(&m), 0, "the proved fleet did not change");
+
+        m.fleet.as_mut().unwrap().0.converting = vec!["app-dev".into(), "app-prod".into()];
+        let out = deploy(&mut m, &deploy_plan(&[])).unwrap();
+        assert_eq!(out["deployed"], false);
+        assert_eq!(out["fleet"]["changed"], json!(["agents"]));
+        assert_eq!(out["fleet"]["converged"], true);
+        assert_eq!(seeds(&m), 1, "copies start from the converted fleet");
+        assert_eq!(m.snapshots, ["seed-c1"]);
+
+        m.calls.clear();
+        m.fleet.as_mut().unwrap().0.ran.clear();
+        let out = deploy(&mut m, &deploy_plan(&[])).unwrap();
+        assert_eq!(out["fleet"]["changed"], json!([]));
+        assert_eq!(out["fleet"]["converged"], false);
+        assert!(
+            !m.calls
+                .iter()
+                .any(|c| c == "stop_units" || c == "stop_guests")
+        );
+        assert_eq!(seeds(&m), 0);
+
+        // A fleet that fails keeps the seed and fails the deploy.
+        m.fail_at = Some("check_fleet".into());
+        let err = deploy(&mut m, &deploy_plan(&[])).unwrap_err();
+        assert_eq!(err.code(), "instance.nested_fleet_unhealthy");
+        assert_eq!(m.snapshots, ["seed-c1"]);
     }
 
     /// A new commit that changes only `package.json`: composer is skipped, npm and the step without inputs run, and the

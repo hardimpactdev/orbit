@@ -124,7 +124,7 @@ A Project can run its development Instances with an inner Orbit fleet: an inner 
 
 The fleet steps run the canonical fan-out tooling the source pair carries: `/usr/local/sbin/orbit-runtime-refresh` and `/usr/local/sbin/fanout-fleet`. A pair made by older tooling fails the fleet check. The source pair must be kept refreshed by that tooling, which also runs the host-side runtime steps. A runtime whose Hub does not come up with its database and NATS fails the check instead of being seeded. Each step and the whole phase have a bounded budget, and the Hub waits for a nested create or deploy that much longer.
 
-Copies of a nested default get their own inner volume and run the same fleet check. Deploys check the fleet before each seed retake. A failure keeps the previous pair. A nested Instance does not transfer.
+Copies of a nested default get their own inner volume and run the same fleet check. Every deploy checks the fleet, also one of the same commit, and always before a seed retake. A failure keeps the previous pair. A nested Instance does not transfer.
 
 ### Where the inner runtime comes from
 
@@ -134,7 +134,7 @@ The fleet check reuses the inner runtime whenever it can prove the runtime fits 
 - **Published:** otherwise each binary comes from the recorded runtime when it is unchanged, or else from the newest `builds-main` pair at a `main` commit whose planner finds it unchanged. The node's `orbit-agent` downloads the pair with the Project's read access, so no credential enters the Instance, and checks it against its published checksum before and after it reaches the Instance. The Hub's pair is the archive `orbit-hub-<commit>-linux-x86_64.tar.gz`, or the bare executable published before it. A pair that does not download or verify fails the check with `instance.nested_fleet_unhealthy`; nothing is built in its place.
 - **Built:** a binary with neither source is built in the Instance with `cargo build --locked --release`, but only for a commit that is not on `main`, a checkout that is not clean at the commit or not x86_64, or a repository outside github.com. For a commit on `main`, a missing or unreadable `builds-main` pair fails the check instead, also right after a merge, before CI has published. Deploy again once the build is there. A read that fails, of the node's mirror or of the checkout, fails the check too and is never taken for "not on `main`".
 
-The Instance keeps one copy of the agent, `/srv/orbit-agent`, which the inner Hub's guest and every inner node mount read-only at `/opt/orbit-agent`. A node that still has its own copy is converted by the next check. The agent folder and the runtime folder each hold one build, and two while a new one is being proved.
+The Instance keeps one copy of the agent, `/srv/orbit-agent`, which the inner Hub's guest and every inner node mount read-only at `/opt/orbit-agent`. A node that still has its own copy is converted by the next check. The agent folder and the runtime folder each hold one build, and two while a new one is being proved. The last proved build stays until then. When a deploy stops before its proof and a newer commit follows, the fleet first returns to the proved build. The newer deploy is refused if that fails, or if connections still run through a proxy of the unproved build after a minute.
 
 After a publish, the check confirms that the inner Hub holds and runs exactly the published binaries. When a publish is cut off before its check passes, the next attempt completes it without building again.
 
