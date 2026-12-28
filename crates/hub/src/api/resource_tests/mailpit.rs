@@ -164,6 +164,8 @@ async fn mail_dev_owns_the_private_fleet_route_and_only_one_node_holds_it(app: A
     let sites = orders(&s, action::ROUTE_CADDY_CONVERGE, "services");
     let network = crate::access::WireGuardNetwork::configured().cidr();
     assert_eq!(sites[0]["sites"][0]["clients"], json!([network]));
+    // Outside a Cluster no Router is involved.
+    assert!(orders(&s, action::CLUSTER_CADDY_CONFIGURE, "services").is_empty());
     // Installing the holder switches nothing.
     assert!(orders(&s, action::ROLE_ADD, "services")[0]["mail_target"].is_null());
 

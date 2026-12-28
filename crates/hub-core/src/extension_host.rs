@@ -396,7 +396,7 @@ pub trait Resources: Send + Sync + 'static {
         &'a self,
         project: i64,
         commit: &'a str,
-    ) -> BoxFuture<'a, HostResult<bool>>;
+    ) -> BoxFuture<'a, HostResult<orbit_extension::HubReleaseRollout>>;
 
     fn github_runner_registration<'a>(
         &'a self,
@@ -638,7 +638,7 @@ impl<S: Resources> Host for HubHost<S> {
         &'a self,
         project: i64,
         commit: &'a str,
-    ) -> BoxFuture<'a, HostResult<bool>> {
+    ) -> BoxFuture<'a, HostResult<orbit_extension::HubReleaseRollout>> {
         self.resources.hub_release_rolled_out(project, commit)
     }
 

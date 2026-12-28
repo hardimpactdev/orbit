@@ -485,22 +485,46 @@ pub(crate) async fn wake() {
 
 pub(crate) use fleet::open_converge;
 
-/// The rolled-out commits that must contain a merge for the fleet to run what it `needs` besides the Hub: the last
-/// Agent, and the last Hub the fleet converged for. `None` when no rollout can show that: the fleet never converged on
-/// one of them, the merge needs a runtime the Hub does not deploy, or nothing says what it needs.
+/// What fleet rollouts must contain a merge before a Hub release can credit it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AwaitedRollouts {
+    /// Every commit listed here must contain the merge (empty when the Hub alone covers it).
+    Commits(Vec<String>),
+    /// A required fleet rollout has not succeeded yet, or the commit's release plan could not be read.
+    Waiting,
+    /// The commit changed only shipped runtimes the Hub does not deploy.
+    Untracked,
+}
+
+/// What fleet rollouts must contain a merge for the fleet to run what it `needs` besides the Hub: the last Agent, and
+/// the last Hub the fleet converged for. Returns [`AwaitedRollouts::Untracked`] when the merge changed only runtimes
+/// the Hub does not deploy, and [`AwaitedRollouts::Waiting`] when its needs cannot be read or the fleet has not
+/// converged on a required runtime.
 pub(crate) async fn awaited_rollouts(
     needs: Option<github::release::Needs>,
-) -> Result<Option<Vec<String>>> {
-    let Some(needs) = needs.filter(|needs| !needs.other) else {
-        return Ok(None);
+) -> Result<AwaitedRollouts> {
+    let Some(needs) = needs else {
+        return Ok(AwaitedRollouts::Waiting);
     };
+    if !needs.hub && !needs.agent && !needs.dns && needs.other {
+        return Ok(AwaitedRollouts::Untracked);
+    }
+    if !needs.agent && !needs.dns {
+        return Ok(AwaitedRollouts::Commits(Vec::new()));
+    }
     let (hub, agent) = fleet::state().await?.rolled_out();
-    let awaited = [
+    let awaited: Option<Vec<String>> = [
         needs.agent.then_some(agent),
         // A node takes a new `orbit-dns` when it converges for the Hub that brings it.
         needs.dns.then_some(hub),
-    ];
-    Ok(awaited.into_iter().flatten().collect())
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    Ok(match awaited {
+        Some(commits) => AwaitedRollouts::Commits(commits),
+        None => AwaitedRollouts::Waiting,
+    })
 }
 
 pub(super) async fn wake_after_commit() -> Result<()> {

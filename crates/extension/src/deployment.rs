@@ -56,3 +56,15 @@ pub struct DeploymentSettled {
     /// When the release settled.
     pub settled_at: DateTime<Utc>,
 }
+
+/// Whether the fleet runs what a merged commit on the Hub's release repository needs besides the Hub itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HubReleaseRollout {
+    /// Every Hub-managed runtime the commit needs is rolled out (or it only needs the Hub or no shipped runtime).
+    RolledOut,
+    /// A Hub-managed runtime the commit needs is not rolled out yet, or its release plan could not be read.
+    Waiting,
+    /// The commit changed only shipped runtimes the Hub does not deploy (such as Conn or an Apple app).
+    Untracked,
+}

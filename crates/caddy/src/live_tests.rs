@@ -1469,7 +1469,7 @@ async fn a_site_for_one_network_answers_no_other_visitor() {
         .await
         .unwrap();
     assert_eq!(direct(None), "inbox");
-    // Joining a Cluster changes neither side: its member policy would refuse everyone but the Router.
+    // A Cluster rule takes direct visitors' place, whatever the site's networks say.
     live.caddy
         .configure_cluster(orbit_proto::cluster::Configure {
             cluster_id: 1,
@@ -1480,6 +1480,141 @@ async fn a_site_for_one_network_answers_no_other_visitor() {
         })
         .await
         .unwrap();
-    assert_eq!(direct(None), "inbox");
-    assert_eq!(front(Some("10.44.0.5")), "", "outside this site's network");
+    assert_eq!(direct(None), "", "a direct visitor behind a Router");
+}
+
+/// The fleet Mailpit through two real Caddies: a Router that still admits a member's earlier LAN address, and the
+/// holder it reaches over the LAN. Loopback addresses stand in for the visitors, which the Router tells apart.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
+async fn a_router_brings_a_site_only_visitors_from_its_own_networks() {
+    use orbit_proto::cluster::{Config, Configure, DirectClients, Proxy};
+
+    const WIREGUARD: &str = "127.0.9.5";
+    const OBSOLETE_LAN: &str = "127.0.6.40";
+    let (router, holder) = tokio::join!(Live::start(), Live::start());
+    install_fleet_pki(&router).await;
+    install_fleet_pki(&holder).await;
+    let (inbox, shop) = (backend("inbox").await, backend("shop").await);
+    holder
+        .caddy
+        .reconcile(
+            vec![
+                Live::site(
+                    json!({"id": 1, "domain": "mailpit.orbit", "publication": "private",
+                    "upstream": format!("http://127.0.0.1:{inbox}"), "clients": ["127.0.9.0/24"]}),
+                ),
+                dev(2, "shop.orbit", shop),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("192.0.2.1:9").unwrap();
+    let lan = socket.local_addr().unwrap().ip();
+    let proxy = |domain: &str| Proxy {
+        domain: domain.into(),
+        upstream: format!("{lan}:{}", holder.caddy.base().https_port),
+    };
+    router
+        .caddy
+        .configure_cluster(Configure {
+            cluster_id: 1,
+            config: Some(Config {
+                router_sources: vec!["127.0.9.0/24".into(), OBSOLETE_LAN.into()],
+                proxies: vec![proxy("mailpit.orbit"), proxy("shop.orbit")],
+                ..Config::default()
+            }),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        holder.certificate("mailpit.orbit").await;
+        holder.certificate("shop.orbit").await;
+        router.certificate("mailpit.orbit").await;
+        router.certificate("shop.orbit").await;
+    })
+    .await
+    .unwrap();
+    let port = router.caddy.base().https_port;
+    let visit = async |visitor: &str, host: &str| {
+        let out = Command::new("curl")
+            .args(["-sk", "--noproxy", "*", "-m", "5", "--interface", visitor])
+            .args(["--resolve", &format!("{host}:{port}:127.0.0.1")])
+            .arg(format!("https://{host}:{port}/"))
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let rule = |direct_clients: Vec<DirectClients>| Configure {
+        cluster_id: 1,
+        config: Some(Config {
+            member_sources: vec![lan.to_string()],
+            direct_clients,
+            ..Config::default()
+        }),
+    };
+    let policy = |domain: &str, clients: &[&str]| DirectClients {
+        domain: domain.into(),
+        clients: clients.iter().map(|&c| c.into()).collect(),
+    };
+    // Without a rule for the Router the holder cannot tell its visitors: it answers none of them.
+    assert_eq!(visit(WIREGUARD, "mailpit.orbit").await, "");
+    // The transition, then the rule that stays.
+    let both = vec![
+        policy("mailpit.orbit", &["127.0.9.0/24"]),
+        policy("shop.orbit", &["0.0.0.0/0", "::/0"]),
+    ];
+    for direct in [both, vec![]] {
+        holder.caddy.configure_cluster(rule(direct)).await.unwrap();
+        assert_eq!(visit(WIREGUARD, "mailpit.orbit").await, "inbox");
+        assert_eq!(visit(OBSOLETE_LAN, "mailpit.orbit").await, "");
+        for visitor in [WIREGUARD, OBSOLETE_LAN] {
+            assert_eq!(visit(visitor, "shop.orbit").await, "shop", "{visitor}");
+        }
+    }
+    // The holder leaves the Cluster. While it keeps the rule for both paths, a private site published since has no entry
+    // there and refuses direct visitors; once it drops the rule, that site answers them and the Router is a stranger.
+    let https = holder.caddy.base().https_port;
+    let fresh = Live::site(
+        json!({"id": 3, "domain": "fresh.orbit", "publication": "private",
+        "upstream": format!("http://127.0.0.1:{shop}")}),
+    );
+    let inbox = Live::site(
+        json!({"id": 1, "domain": "mailpit.orbit", "publication": "private",
+        "upstream": format!("http://127.0.0.1:{inbox}"), "clients": ["127.0.9.0/24"]}),
+    );
+    let both = vec![policy("mailpit.orbit", &["127.0.9.0/24"])];
+    let mut stale = rule(both);
+    stale.config.as_mut().unwrap().member_sources = vec!["192.0.2.16".into()];
+    holder.caddy.configure_cluster(stale).await.unwrap();
+    holder
+        .caddy
+        .reconcile(vec![inbox, fresh], &[])
+        .await
+        .unwrap();
+    let direct = async || {
+        let out = Command::new("curl")
+            .args(["-sk", "--noproxy", "*", "-m", "5"])
+            .args(["--resolve", &format!("fresh.orbit:{https}:{lan}")])
+            .arg(format!("https://fresh.orbit:{https}/"))
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(direct().await, "", "the rule of the former Cluster");
+    let cleared = Configure {
+        cluster_id: 1,
+        config: None,
+    };
+    holder.caddy.configure_cluster(cleared).await.unwrap();
+    assert_eq!(direct().await, "shop");
+    assert_eq!(
+        visit(WIREGUARD, "mailpit.orbit").await,
+        "",
+        "the former Router"
+    );
 }

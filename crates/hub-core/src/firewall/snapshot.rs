@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::db::{
     self,
+    clusters::Cluster,
     firewall::{self as fdb, Change, Settled},
 };
 use crate::locks::{Claim, Key, ResourceKind};
@@ -116,7 +117,7 @@ pub async fn change(state: &AppState, node: &str, change: &Change) -> Result<Cha
             return Err(unsupported(node));
         }
         queue
-            .prepare(Some(change), false)
+            .prepare(Some(change), false, None)
             .await?
             .ok_or_else(|| conflict(node))
     };
@@ -154,7 +155,25 @@ pub async fn deliver(state: &AppState, node: &str) -> JobResult {
     if !takes(state, &queue.record().await?) {
         return Ok(json!({"skipped": UNSUPPORTED}));
     }
-    queue.deliver().await
+    queue.deliver(None).await
+}
+
+/// [`deliver`], with the Cluster of `node` as `planned` in place of its record: opens the node to a Router before the
+/// change that depends on it is recorded.
+///
+/// # Errors
+///
+/// As [`deliver`], and when the node holds something this Hub never sent it.
+pub async fn admit(state: &AppState, node: &str, planned: db::clusters::Cluster) -> JobResult {
+    let queue = Queue::enter(state, node).await?;
+    if !takes(state, &queue.record().await?) {
+        return Ok(json!({"skipped": UNSUPPORTED}));
+    }
+    let answer = queue.deliver(Some(planned)).await?;
+    if answer["skipped"] == REVISION_CONFLICT {
+        return Err(conflict(node));
+    }
+    Ok(answer)
 }
 
 /// The snapshot an order that configures `node` carries, with the queue its sender holds until the order ended. None for
@@ -179,7 +198,7 @@ pub async fn beside<'a>(
         return Ok(None);
     }
     let queue = Queue::enter(state, node).await?;
-    let Some(snapshot) = queue.prepare(None, false).await? else {
+    let Some(snapshot) = queue.prepare(None, false, None).await? else {
         return Ok(None);
     };
     state.firewall_attempts.mark(state, node, snapshot.revision);
@@ -195,7 +214,7 @@ pub async fn beside<'a>(
 pub async fn overrule(state: &AppState, node: &str) -> Result<(), JobError> {
     let queue = Queue::enter(state, node).await?;
     if takes(state, &queue.record().await?) {
-        queue.prepare(None, true).await?;
+        queue.prepare(None, true, None).await?;
     }
     Ok(())
 }
@@ -211,7 +230,7 @@ pub async fn wanted(state: &AppState, node: &db::Node) -> Result<Option<Applied>
     if node.firewall.change.is_some() || rules.iter().any(|rule| rule.held.is_none()) {
         return Ok(None);
     }
-    let content = content(state, &node.name, &rules, None).await?;
+    let content = content(state, &node.name, &rules, None, None).await?;
     Ok(node
         .firewall
         .wanted
@@ -304,6 +323,7 @@ impl<'a> Queue<'a> {
         &self,
         change: Option<&Change>,
         operator: bool,
+        planned: Option<Cluster>,
     ) -> Result<Option<Snapshot>, JobError> {
         let numbered = self.record().await?.firewall;
         let mut rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
@@ -357,7 +377,7 @@ impl<'a> Queue<'a> {
             rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
             crate::extensions::firewall_changed(self.node.to_owned());
         }
-        let mut snapshot = content(self.state, self.node, &rules, change).await?;
+        let mut snapshot = content(self.state, self.node, &rules, change, planned).await?;
         let digest = snapshot.digest();
         snapshot.revision = match numbered.wanted {
             Some(wanted) if !conflict && wanted.digest == digest => wanted.revision,
@@ -389,8 +409,8 @@ impl<'a> Queue<'a> {
         .await
     }
 
-    async fn deliver(&self) -> JobResult {
-        let Some(snapshot) = self.prepare(None, false).await? else {
+    async fn deliver(&self, planned: Option<Cluster>) -> JobResult {
+        let Some(snapshot) = self.prepare(None, false, planned).await? else {
             return Ok(json!({"skipped": REVISION_CONFLICT}));
         };
         if self.applied() == Some(snapshot.applied()) {
@@ -466,7 +486,7 @@ impl<'a> Queue<'a> {
     /// Numbers and sends the snapshot without a change the node refused. Its higher revision also keeps an order of the
     /// change that is still under way from being applied late.
     async fn take_back(&self) {
-        if let Err(error) = self.deliver().await {
+        if let Err(error) = self.deliver(None).await {
             tracing::warn!(node = self.node, code = error.code(), %error, "the node keeps its former firewall revision until it returns or converges");
         }
     }
@@ -476,7 +496,7 @@ impl<'a> Queue<'a> {
             return Ok(());
         }
         let attempts = &self.state.firewall_attempts;
-        let Some(snapshot) = self.prepare(None, false).await? else {
+        let Some(snapshot) = self.prepare(None, false, None).await? else {
             let numbered = self.record().await?.firewall.wanted;
             attempts.mark(self.state, self.node, numbered.map_or(0, |w| w.revision));
             return Ok(());
@@ -542,12 +562,13 @@ fn wire(rule: &fdb::Rule) -> Result<FirewallRule, JobError> {
 }
 
 /// What the Hub decides about `node`, not numbered yet: the rules the last acknowledged snapshot held, with `change`
-/// carried out, the transport ports and the node's Cluster LAN peers.
+/// carried out, the transport ports and the node's Cluster LAN peers, with `planned` in place of that Cluster's record.
 async fn content(
     state: &AppState,
     node: &str,
     rules: &[fdb::Rule],
     change: Option<&Change>,
+    planned: Option<Cluster>,
 ) -> Result<Snapshot, JobError> {
     let rules = rules
         .iter()
@@ -570,8 +591,13 @@ async fn content(
     let removing = db::vpn::removing_nodes().await.map_err(db_err)?;
     // The others no longer admit a node that is leaving; its own firewall stays as it is until it is gone.
     nodes.retain(|n| n.name == node || !removing.contains(&n.name));
-    let clusters = db::clusters::list().await.map_err(db_err)?;
-    let cluster_lan = cluster_lan_allows(&nodes, &clusters, listen_port)
+    let mut clusters = db::clusters::list().await.map_err(db_err)?;
+    if let Some(planned) = planned {
+        clusters.retain(|cluster| cluster.id != planned.id);
+        clusters.push(planned);
+    }
+    let departing = db::clusters::departing_nodes().await.map_err(db_err)?;
+    let cluster_lan = cluster_lan_allows(&nodes, &clusters, &departing, listen_port)
         .remove(node)
         .unwrap_or_default();
     Ok(Snapshot::new(0, rules, ports, cluster_lan))
@@ -580,13 +606,17 @@ async fn content(
 /// Inbound LAN allow rules for each Cluster member with a private `lan_ip`:
 /// - UDP on `listen_port` from every other Cluster member's `lan_ip`;
 /// - TCP on the member's effective Caddy HTTP and HTTPS ports from the Cluster Router's `lan_ip`.
+///
+/// A node in `departing` (with the Cluster) is no member, but the Router may still bring it visitors: it keeps the TCP
+/// rules until its departure ends.
 pub fn cluster_lan_allows(
     nodes: &[db::Node],
     clusters: &[db::clusters::Cluster],
+    departing: &[(String, i64)],
     listen_port: u16,
 ) -> BTreeMap<String, Vec<ClusterLanAllow>> {
     let by_name: BTreeMap<&str, &db::Node> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, BTreeSet<ClusterLanAllow>> = BTreeMap::new();
     let wg_port = NonZeroU16::new(listen_port);
     for cluster in clusters {
         let members: Vec<(&db::Node, Ipv4Addr)> = cluster
@@ -609,18 +639,31 @@ pub fn cluster_lan_allows(
             })
             .collect();
         for &(member, _) in &members {
-            let mut allows = BTreeSet::new();
             if let Some(port) = wg_port {
                 for &(other, other_lan) in &members {
                     if other.name != member.name {
-                        allows.insert(ClusterLanAllow {
-                            source: other_lan,
-                            protocol: ClusterLanProtocol::Udp,
-                            port,
-                        });
+                        out.entry(member.name.clone())
+                            .or_default()
+                            .insert(ClusterLanAllow {
+                                source: other_lan,
+                                protocol: ClusterLanProtocol::Udp,
+                                port,
+                            });
                     }
                 }
             }
+        }
+        let departing = departing
+            .iter()
+            .filter(|(_, id)| *id == cluster.id)
+            .filter_map(|(name, _)| by_name.get(name.as_str()).copied())
+            .filter(|node| {
+                node.lan_ip
+                    .as_deref()
+                    .and_then(crate::lan::private_host)
+                    .is_some()
+            });
+        for member in members.iter().map(|&(member, _)| member).chain(departing) {
             let caddy_http = member
                 .settings
                 .caddy_http_port
@@ -635,20 +678,21 @@ pub fn cluster_lan_allows(
                         .into_iter()
                         .filter_map(NonZeroU16::new)
                     {
-                        allows.insert(ClusterLanAllow {
-                            source: router_lan,
-                            protocol: ClusterLanProtocol::Tcp,
-                            port,
-                        });
+                        out.entry(member.name.clone())
+                            .or_default()
+                            .insert(ClusterLanAllow {
+                                source: router_lan,
+                                protocol: ClusterLanProtocol::Tcp,
+                                port,
+                            });
                     }
                 }
             }
-            if !allows.is_empty() {
-                out.insert(member.name.clone(), allows.into_iter().collect());
-            }
         }
     }
-    out
+    out.into_iter()
+        .map(|(node, allows)| (node, allows.into_iter().collect()))
+        .collect()
 }
 
 #[cfg(test)]

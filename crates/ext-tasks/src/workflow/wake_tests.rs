@@ -288,8 +288,12 @@ pub(crate) struct Fake {
     pub(crate) ancestry_reads: std::sync::atomic::AtomicUsize,
     /// The Projects on the Hub's release repository.
     pub(super) release_projects: Mutex<Vec<i64>>,
-    /// The commits whose needs the fleet does not run yet: `hub_release_rolled_out` answers `false` for them.
+    /// The commits whose Hub-managed needs the fleet does not run yet: `hub_release_rolled_out` answers `Waiting`.
     pub(super) not_rolled_out: Mutex<std::collections::HashSet<String>>,
+    /// The commits that changed only runtimes the Hub does not deploy: `hub_release_rolled_out` answers `Untracked`.
+    pub(super) untracked: Mutex<std::collections::HashSet<String>>,
+    /// How many `hub_release_rolled_out` lookups reached the host.
+    pub(super) rollout_reads: std::sync::atomic::AtomicUsize,
     /// What `recent_settled_deployments` answers.
     pub(super) settled_deployments: Mutex<Vec<orbit_extension::DeploymentSettled>>,
 }
@@ -761,9 +765,17 @@ impl Host for Fake {
         &'a self,
         _project: i64,
         commit: &'a str,
-    ) -> BoxFuture<'a, HostResult<bool>> {
-        let waits = self.not_rolled_out.lock().unwrap().contains(commit);
-        Box::pin(async move { Ok(!waits) })
+    ) -> BoxFuture<'a, HostResult<orbit_extension::HubReleaseRollout>> {
+        self.rollout_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let status = if self.untracked.lock().unwrap().contains(commit) {
+            orbit_extension::HubReleaseRollout::Untracked
+        } else if self.not_rolled_out.lock().unwrap().contains(commit) {
+            orbit_extension::HubReleaseRollout::Waiting
+        } else {
+            orbit_extension::HubReleaseRollout::RolledOut
+        };
+        Box::pin(async move { Ok(status) })
     }
 
     fn recent_settled_deployments(

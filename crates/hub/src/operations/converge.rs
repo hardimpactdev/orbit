@@ -790,6 +790,9 @@ async fn apply(
     } else {
         WebsocketActivation::Immediate
     };
+    if state.presence.is_online(&target.node) {
+        super::clusters::clear_abandoned(state, &target.node).await?;
+    }
     let rebind = Rebind::of(state, target).await?;
     let holder = target
         .roles
@@ -802,7 +805,7 @@ async fn apply(
             .ok_or("node was removed")?;
         let desired = mailpit::Desired::new(state, &node)?;
         if work.roles.iter().any(|role| role == development_mail::ROLE)
-            || desired.needs_converge().await?
+            || desired.needs_converge(state).await?
         {
             Some(desired)
         } else {

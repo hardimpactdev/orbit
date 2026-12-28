@@ -47,12 +47,12 @@ The hub answers from its zone:
 | --- | --- |
 | An exact record, such as `hub.orbit` or an outside-TLD Route domain | Its address. |
 | A suffix, such as a Cluster or Node TLD | Its address, for the suffix itself and every name below it. The most specific suffix wins. |
-| A zone name asked for another type, such as `AAAA` | No records (NODATA). |
+| A zone name asked for another type, such as `AAAA`, or one Orbit withholds | No records (NODATA). |
 | Any other name | The hub forwards the question to its own upstream resolvers. When none answers, the reply is `SERVFAIL`. |
 
 `hub.orbit` and `gateway.orbit` both answer with the Hub's serving host (`ORBIT_SERVING_NODE`), at `ORBIT_SERVING_ADDRESS` or else that node's WireGuard address, even when it holds no role and runs no agent. That host is separate from the WireGuard hub, the node with the `vpn` role. No role, Route, imported answer or node name claims either name, and without a serving host the zone has neither. After a [Hub restore](/guides/restore-a-hub#check-the-restored-hub), check that `hub.orbit` answers with the new serving host. `reverb.orbit` answers with the node holding the `websocket` role, an active holder before a pending one.
 
-`mailpit.<suffix>` answers with the WireGuard address of the [`mail-dev`](/concepts/nodes-and-roles#roles) node, over any wildcard or imported answer for the suffix, and also when that node belongs to a Cluster.
+`mailpit.<suffix>` wins over any wildcard or imported answer for the suffix. It answers with the WireGuard address of the [`mail-dev`](/concepts/nodes-and-roles#roles) node, or of the Router when that node belongs to an active Cluster in Router mode. In direct mode it answers with the node's address once `cluster:mode:set` has proved the name. In an active Cluster without either answer it does not resolve (NODATA), even when a suffix covers it.
 
 Answers carry a TTL of 30 seconds and the authoritative flag. A requester is the WireGuard address the question comes from. Cluster names answer with the Router's (or direct owner's) WireGuard address for every requester, including Cluster members; direct LAN WireGuard peers carry same-LAN traffic inside WireGuard, while `overrides` keeps imported requester-specific answers.
 
