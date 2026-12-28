@@ -499,25 +499,21 @@ pub(super) async fn infrastructure(
     {
         return Ok(false);
     }
-    rerun(host, reviews, red, failing, attribution, "").await?;
+    rerun(host, reviews, red, failing, attribution).await?;
     Ok(true)
 }
 
 /// Runs failures that are not the task's once more, or asks a person when the evidence, the head's spent rerun or
-/// several workflow runs forbid it. `released` is what a wait for the base branch found, for the evidence.
+/// several workflow runs forbid it.
 pub(super) async fn rerun(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
     red: &RedCi<'_>,
     failing: &[Failing<'_>],
     attribution: Attribution,
-    released: &str,
 ) -> HostResult<()> {
     let target = Target::of(red);
-    let evidence = format!(
-        "{released}{}",
-        attribution.evidence(red.repository, &Whose::ALL)
-    );
+    let evidence = attribution.evidence(red.repository, &Whose::ALL);
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
     if !published(&**host, &**reviews, red).await? || blocked(&tasks::find(red.task).await?) {
         return Ok(());

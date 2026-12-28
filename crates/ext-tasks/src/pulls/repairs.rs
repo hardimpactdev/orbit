@@ -121,7 +121,8 @@ pub(crate) enum Shared {
     Held(Hold),
     /// The task waited for shared repairs and the base branch's checks still run: it keeps waiting.
     Settling,
-    /// The task waited for shared repairs and the base branch no longer fails its checks that way: what became of it.
+    /// The task waited for shared repairs and the base branch is no longer red on its checks: the instruction that
+    /// starts its merge round.
     Released(String),
 }
 
@@ -209,6 +210,7 @@ pub(super) async fn hold(
     )
     .map_err(github_error)?;
     let mut states = Vec::with_capacity(checks.len());
+    let mut base_states = Vec::with_capacity(checks.len());
     for &check in &checks {
         let state = base(
             check,
@@ -224,6 +226,7 @@ pub(super) async fn hold(
             .filter_map(CheckRun::job)
             .collect();
         let same = attribution.is_none_or(|found| found.fails_in(check, &failed));
+        base_states.push(state);
         states.push(if state != Base::Red || same {
             state
         } else if refusal == Some(MAIN_RED)
@@ -236,12 +239,19 @@ pub(super) async fn hold(
         });
     }
     if !states.iter().all(|state| *state == Base::Red) {
+        let recovered = base_states
+            .iter()
+            .any(|state| matches!(state, Base::Green | Base::Settled));
         return Ok(if refusal != Some(MAIN_RED) {
             Shared::Own
         } else if states.contains(&Base::Pending) {
             Shared::Settling
+        } else if recovered {
+            Shared::Released(release(red.base_branch, &base_sha, &checks, &base_states))
         } else {
-            Shared::Released(release(red.base_branch, &base_sha, &checks, &states))
+            // Every check is still red on the base branch, just with a different failure: end the hold without asking
+            // to merge a still-broken base branch.
+            Shared::Own
         });
     }
 
