@@ -807,7 +807,7 @@ async fn burst_reads_stay_bounded(app: Application) {
     ] {
         tokio::time::pause();
         for _ in 0..5 {
-            observer.hint_pr(501, REPOSITORY, PULL, change);
+            observer.hint_pr(501, REPOSITORY, PULL, change, None);
             tokio::time::advance(HINT_WINDOW / 5).await;
         }
         tokio::time::resume();

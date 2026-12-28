@@ -46,29 +46,50 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 #[derive(Debug, Default)]
 struct Work {
     full: bool,
-    /// Single pull requests, each with the change its hints reported. A pull request without one is announced only when
-    /// its row changes.
-    numbers: BTreeMap<i64, Option<Change>>,
+    /// Single pull requests, each with what its hints reported. A pull request without any is announced only when its row
+    /// changes.
+    numbers: BTreeMap<i64, Option<Reported>>,
 }
 
 impl Work {
-    fn one(number: i64, change: Option<Change>) -> Self {
+    fn one(number: i64) -> Self {
         Self {
             full: false,
-            numbers: BTreeMap::from([(number, change)]),
+            numbers: BTreeMap::from([(number, None)]),
         }
     }
 
     fn merge(&mut self, other: Self) {
         self.full |= other.full;
-        for (number, change) in other.numbers {
-            self.add(number, change);
+        for (number, reported) in other.numbers {
+            self.add(number, reported);
         }
     }
 
-    fn add(&mut self, number: i64, change: Option<Change>) {
+    fn add(&mut self, number: i64, reported: Option<Reported>) {
         let known = self.numbers.entry(number).or_default();
-        *known = change.max(*known);
+        *known = Reported::join(known.take(), reported);
+    }
+}
+
+/// What webhooks reported about a pull request.
+#[derive(Debug, Clone)]
+struct Reported {
+    /// The widest change.
+    change: Change,
+    /// The head that the last report to name one said the pull request has, after the number of that report.
+    head: Option<(u64, String)>,
+}
+
+impl Reported {
+    fn join(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) => Some(Self {
+                change: one.change.max(other.change),
+                head: one.head.max(other.head),
+            }),
+            (one, other) => one.or(other),
+        }
     }
 }
 
@@ -103,31 +124,34 @@ struct Hint {
     repository: String,
     /// The last report of each change, as [`Queue::reports`] numbered it.
     reports: BTreeMap<Change, u64>,
+    /// As [`Reported::head`].
+    head: Option<(u64, String)>,
     /// The last report that a read of each target began after.
     answered: BTreeMap<Target, u64>,
 }
 
 impl Hint {
     /// What was reported for `target` up to the report `until` and no read has answered yet.
-    fn open(&self, target: Target, until: u64) -> Option<Change> {
+    fn open(&self, target: Target, until: u64) -> Option<Reported> {
         let answered = self.answered.get(&target).copied().unwrap_or(0);
-        self.reports
-            .iter()
-            .filter(|(_, report)| **report > answered && **report <= until)
-            .map(|(change, _)| *change)
-            .max()
+        let open = |report: u64| report > answered && report <= until;
+        let reports = self.reports.iter().filter(|(_, report)| open(**report));
+        let change = reports.map(|(change, _)| *change).max()?;
+        let head = self.head.clone().filter(|(report, _)| open(*report));
+        Some(Reported { change, head })
     }
 
     /// Marks what was reported for `target` up to the report `read` as answered, and returns it.
-    fn answer(&mut self, target: Target, read: u64) -> Option<Change> {
-        let change = self.open(target, read);
+    fn answer(&mut self, target: Target, read: u64) -> Option<Reported> {
+        let reported = self.open(target, read);
         let answered = self.answered.entry(target).or_default();
         *answered = read.max(*answered);
-        change
+        reported
     }
 
     /// Adds what `other` holds about the same subject.
     fn merge(&mut self, other: Self) {
+        self.head = self.head.take().max(other.head);
         for (change, report) in other.reports {
             let known = self.reports.entry(change).or_default();
             *known = report.max(*known);
@@ -150,11 +174,26 @@ struct Unread {
     announced: Option<Announced>,
 }
 
-/// A change whose views were evicted after the report `report`, so a reader has already seen it.
-#[derive(Debug, Clone, Copy)]
+/// What was announced after the report `report`, with the views evicted that it can alter.
+#[derive(Debug)]
 struct Announced {
-    change: Change,
+    reported: Reported,
     report: u64,
+}
+
+impl Announced {
+    /// What a read that found `head` and changed the row by `stored` leaves to evict. A reader has seen the announced
+    /// change, but only at the head that was known then: a head that moved since is new, whatever the row says.
+    fn unseen(&self, head: &str, stored: Option<Change>) -> Option<Change> {
+        let moved = match &self.reported.head {
+            Some((_, known)) => known != head,
+            None => stored == Some(Change::Revision),
+        };
+        if moved {
+            return Some(Change::Revision);
+        }
+        stored.filter(|stored| *stored > self.reported.change)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -164,6 +203,9 @@ struct Queue {
     projects: BTreeMap<i64, Queued>,
     /// Webhook hints by repository ID.
     hints: BTreeMap<(i64, Subject), Hint>,
+    /// Hints about a commit whose window is over, while a pull request of the repository is unread: it may have that head.
+    /// They wait for the read that finds it, never for a time, and a new report of the commit opens a window as always.
+    commits: BTreeMap<(i64, Subject), Hint>,
     /// How many reports the hints ever got. A read that begins now answers all of them.
     reports: u64,
     /// The ends of the rate limits that refused readers. Each is announced on its own, whatever other work runs.
@@ -214,20 +256,11 @@ impl Targets {
             .any(|source| source.project_id == project_id && source.repository_id == repository_id)
     }
 
-    /// When the first unread pull request of the repository beyond `known` is read again. Until then its head is not
-    /// known, so a commit may be about it too.
-    fn next_unread(
-        &self,
-        queue: &Queue,
-        repository_id: i64,
-        known: &BTreeSet<Target>,
-    ) -> Option<Instant> {
-        queue
-            .unread
-            .iter()
-            .filter(|(target, _)| self.tracks(target.0, repository_id) && !known.contains(target))
-            .map(|(_, unread)| unread.due)
-            .min()
+    /// Whether a pull request of the repository beyond `known` is unread. Its head is not known, so a commit may be about
+    /// it too.
+    fn unread_beyond(&self, queue: &Queue, repository_id: i64, known: &BTreeSet<Target>) -> bool {
+        let mut unread = queue.unread.keys();
+        unread.any(|target| self.tracks(target.0, repository_id) && !known.contains(target))
     }
 
     async fn of(
@@ -365,7 +398,7 @@ impl PrObserver {
     pub fn refresh_pr(&self, project_id: i64, number: i64) {
         self.detail_cache.invalidate_pr(project_id, number);
         self.queue()
-            .add(project_id, Instant::now(), Work::one(number, None));
+            .add(project_id, Instant::now(), Work::one(number));
         self.wake.notify_one();
     }
 
@@ -393,41 +426,59 @@ impl PrObserver {
     }
 
     /// Enqueues a non-blocking webhook hint that `change` happened to one PR, by GitHub repository (numeric ID and
-    /// `owner/name`) & PR number.
-    pub fn hint_pr(&self, repository_id: i64, repository: &str, number: i64, change: Change) {
-        self.hint(repository_id, repository, Subject::Pull(number), change);
+    /// `owner/name`) & PR number. `head` is the head commit the webhook gives the PR, if it names one.
+    pub fn hint_pr(
+        &self,
+        repository_id: i64,
+        repository: &str,
+        number: i64,
+        change: Change,
+        head: Option<&str>,
+    ) {
+        let subject = Subject::Pull(number);
+        self.hint(repository_id, repository, subject, change, head);
     }
 
     /// Enqueues a non-blocking webhook hint for the checks of a commit SHA (`check_run`, `check_suite`, `status`).
     pub fn hint_head(&self, repository_id: i64, head_sha: &str) {
         let subject = Subject::Head(head_sha.to_owned());
-        self.hint(repository_id, "", subject, Change::Checks);
+        self.hint(repository_id, "", subject, Change::Checks, None);
     }
 
-    /// Enqueues a non-blocking webhook hint that a push moved `branch` away from the commit `before`.
-    pub fn hint_push(&self, repository_id: i64, branch: &str, before: &str) {
+    /// Enqueues a non-blocking webhook hint that a push moved `branch` from the commit `before` to `after`.
+    pub fn hint_push(&self, repository_id: i64, branch: &str, before: &str, after: &str) {
         let subject = Subject::Push {
             branch: branch.to_owned(),
             before: before.to_owned(),
         };
-        self.hint(repository_id, "", subject, Change::Revision);
+        self.hint(repository_id, "", subject, Change::Revision, Some(after));
     }
 
-    fn hint(&self, repository_id: i64, repository: &str, subject: Subject, change: Change) {
+    fn hint(
+        &self,
+        repository_id: i64,
+        repository: &str,
+        subject: Subject,
+        change: Change,
+        head: Option<&str>,
+    ) {
         let mut queue = self.queue();
         queue.reports += 1;
         let report = queue.reports;
-        queue
+        let hint = queue
             .hints
             .entry((repository_id, subject))
             .or_insert_with(|| Hint {
                 due: Instant::now() + HINT_WINDOW,
                 repository: repository.to_owned(),
                 reports: BTreeMap::new(),
+                head: None,
                 answered: BTreeMap::new(),
-            })
-            .reports
-            .insert(change, report);
+            });
+        hint.reports.insert(change, report);
+        if let Some(head) = head {
+            hint.head = Some((report, head.to_owned()));
+        }
         drop(queue);
         self.wake.notify_one();
     }
@@ -436,7 +487,7 @@ impl PrObserver {
     #[cfg(test)]
     pub(crate) fn hinted(&self) -> Vec<(i64, Subject, Change)> {
         let queue = self.queue();
-        let hints = queue.hints.iter();
+        let hints = queue.hints.iter().chain(&queue.commits);
         hints
             .filter_map(|((repository, subject), hint)| {
                 let (change, _) = hint.reports.last_key_value()?;
@@ -590,18 +641,16 @@ impl PrObserver {
             let about = targets.of(key.0, &key.1, &hint.repository).await;
             let last = hint.reports.values().copied().max().unwrap_or(0);
             for target in &about {
-                if let Some(change) = hint.answer(*target, last) {
+                if let Some(reported) = hint.answer(*target, last) {
                     let work = due.projects.entry(target.0).or_default();
-                    work.add(target.1, Some(change));
+                    work.add(target.1, Some(reported));
                 }
             }
-            // A commit waits for the pull requests whose head is not known. The read that finds it answers the hint.
             if matches!(key.1, Subject::Head(_)) {
                 let mut queue = self.queue();
-                if let Some(next) = targets.next_unread(&queue, key.0, &about) {
-                    hint.due = next;
-                    match queue.hints.entry(key) {
-                        Entry::Occupied(mut newer) => newer.get_mut().merge(hint),
+                if targets.unread_beyond(&queue, key.0, &about) {
+                    match queue.commits.entry(key) {
+                        Entry::Occupied(mut known) => known.get_mut().merge(hint),
                         Entry::Vacant(slot) => {
                             slot.insert(hint);
                         }
@@ -620,10 +669,12 @@ impl PrObserver {
     /// Marks the waiting hints that a read of `item` answered: those about it, by its number or by the head that the read
     /// found, up to the report `read` that the read began after. Returns what they reported after `announced`. A push names
     /// only the head it left, so finding that head again answers nothing.
-    fn answer(&self, item: &UpsertPullRequest, announced: u64, read: u64) -> Option<Change> {
+    fn answer(&self, item: &UpsertPullRequest, announced: u64, read: u64) -> Option<Reported> {
         let target = (item.project_id, item.number);
-        let mut change = None;
-        for ((repository_id, subject), hint) in &mut self.queue().hints {
+        let mut reported = None;
+        let mut queue = self.queue();
+        let Queue { hints, commits, .. } = &mut *queue;
+        for ((repository_id, subject), hint) in hints.iter_mut().chain(commits) {
             let about = match subject {
                 Subject::Pull(number) => *number == item.number,
                 Subject::Head(sha) => *sha == item.head_sha,
@@ -631,15 +682,15 @@ impl PrObserver {
             };
             if about && *repository_id == item.repository_id {
                 hint.answer(target, announced);
-                change = change.max(hint.answer(target, read));
+                reported = Reported::join(reported, hint.answer(target, read));
             }
         }
-        change
+        reported
     }
 
-    /// Remembers that the read of `target` that began after the report `read` failed, and that `change` is announced
+    /// Remembers that the read of `target` that began after the report `read` failed, and that `reported` is announced
     /// without it.
-    fn retry(&self, target: Target, change: Option<Change>, read: u64) {
+    fn retry(&self, target: Target, reported: Option<Reported>, read: u64) {
         let mut queue = self.queue();
         let unread = queue.unread.entry(target).or_insert_with(|| Unread {
             due: Instant::now(),
@@ -647,10 +698,10 @@ impl PrObserver {
             announced: None,
         });
         unread.due = Instant::now() + unread.delay;
-        if let Some(change) = change {
-            let known = unread.announced.map(|announced| announced.change);
-            unread.announced = Some(Announced {
-                change: known.map_or(change, |known| known.max(change)),
+        if reported.is_some() {
+            let known = unread.announced.take().map(|known| known.reported);
+            unread.announced = Reported::join(known, reported).map(|reported| Announced {
+                reported,
                 report: read,
             });
         }
@@ -658,13 +709,13 @@ impl PrObserver {
 
     /// [`Self::answer`] for a read of `target` that failed. It found no head, so the stored row says which hints are about
     /// the pull request, a push to its branch included. The eviction that follows serves all of them.
-    async fn answer_failed(&self, target: Target, read: u64) -> Option<Change> {
+    async fn answer_failed(&self, target: Target, read: u64) -> Option<Reported> {
         let waiting = self.waiting(|_| true);
         if waiting.is_empty() {
             return None;
         }
         let mut targets = Targets::load().await;
-        let mut change = None;
+        let mut reported = None;
         for (key, repository) in waiting {
             if targets
                 .of(key.0, &key.1, &repository)
@@ -672,10 +723,10 @@ impl PrObserver {
                 .contains(&target)
                 && let Some(hint) = self.queue().hints.get_mut(&key)
             {
-                change = change.max(hint.answer(target, read));
+                reported = Reported::join(reported, hint.answer(target, read));
             }
         }
-        change
+        reported
     }
 
     /// The waiting hints that `wanted` picks, each with its repository's name.
@@ -688,18 +739,18 @@ impl PrObserver {
     }
 
     /// Drops the waiting hints that reads have answered for every pull request they are about, so the next report opens
-    /// a window of its own.
+    /// a window of its own, and the commits that no unread pull request can have.
     async fn settle(&self) {
         let answered = self.waiting(|hint| !hint.answered.is_empty());
-        if answered.is_empty() {
+        if answered.is_empty() && self.queue().commits.is_empty() {
             return;
         }
         let mut targets = Targets::load().await;
         for (key, repository) in answered {
             let about = targets.of(key.0, &key.1, &repository).await;
             let mut queue = self.queue();
-            let waits = matches!(key.1, Subject::Head(_))
-                && targets.next_unread(&queue, key.0, &about).is_some();
+            let waits =
+                matches!(key.1, Subject::Head(_)) && targets.unread_beyond(&queue, key.0, &about);
             if !waits
                 && queue.hints.get(&key).is_some_and(|hint| {
                     about
@@ -710,6 +761,12 @@ impl PrObserver {
                 queue.hints.remove(&key);
             }
         }
+        let mut queue = self.queue();
+        let mut commits = std::mem::take(&mut queue.commits);
+        commits.retain(|(repository_id, _), _| {
+            targets.unread_beyond(&queue, *repository_id, &BTreeSet::new())
+        });
+        queue.commits = commits;
     }
 
     /// Reads one Project's `work`, or holds it back while a rate limit pauses the Project. The cached views of a pull
@@ -741,7 +798,8 @@ impl PrObserver {
             // Only what the full sync did not read is left, such as an older closed pull request.
             work.full = false;
         }
-        while let Some((&number, &hinted)) = work.numbers.first_key_value() {
+        while let Some((&number, hinted)) = work.numbers.first_key_value() {
+            let hinted = hinted.clone();
             let now = (self.clock)();
             let read = self.reported();
             match fetch_pr_summary(read_cache, api, project_id, repo, number, now).await {
@@ -766,14 +824,15 @@ impl PrObserver {
                     }
                     // The hints stand without the summary, which is read again for the row and its head.
                     let target = (project_id, number);
-                    let hinted = hinted.max(self.answer_failed(target, read).await);
+                    let hinted = Reported::join(hinted, self.answer_failed(target, read).await);
+                    let change = hinted.as_ref().map(|hinted| hinted.change);
                     if matches!(error, PrReadError::Unavailable(_)) {
                         self.retry(target, hinted, read);
                     } else {
                         self.queue().unread.remove(&target);
                     }
-                    self.evict(project_id, number, hinted, news);
-                    news.awaited |= hinted.is_some();
+                    self.evict(project_id, number, change, news);
+                    news.awaited |= change.is_some();
                 }
             }
             work.numbers.remove(&number);
@@ -784,12 +843,12 @@ impl PrObserver {
     async fn store(
         &self,
         item: &UpsertPullRequest,
-        hinted: Option<Change>,
+        hinted: Option<Reported>,
         read: u64,
         news: &mut News,
     ) {
         let target = (item.project_id, item.number);
-        let (mut stored, announced) = match store::upsert_pr(item).await {
+        let (stored, announced) = match store::upsert_pr(item).await {
             Ok(stored) => {
                 let unread = self.queue().unread.remove(&target);
                 (stored, unread.and_then(|unread| unread.announced))
@@ -799,13 +858,16 @@ impl PrObserver {
                 (None, None)
             }
         };
-        let hinted = hinted.max(self.answer(item, announced.map_or(0, |known| known.report), read));
-        // The row catches up with a change its readers already saw: the list hears of it, and their views stay warm.
-        if announced.is_some_and(|known| stored <= Some(known.change)) {
-            news.changed |= stored.is_some();
-            stored = None;
-        }
-        self.evict(item.project_id, item.number, stored.max(hinted), news);
+        let report = announced.as_ref().map_or(0, |known| known.report);
+        let hinted = Reported::join(hinted, self.answer(item, report, read));
+        let hinted = hinted.map(|hinted| hinted.change);
+        // The row may only catch up with what its readers saw: then the list hears of it, and their views stay warm.
+        let change = match &announced {
+            Some(known) => known.unseen(&item.head_sha, stored),
+            None => stored,
+        };
+        news.changed |= stored.is_some();
+        self.evict(item.project_id, item.number, change.max(hinted), news);
         news.awaited |= hinted.is_some();
     }
 

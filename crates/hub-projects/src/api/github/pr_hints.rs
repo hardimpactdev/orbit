@@ -70,7 +70,10 @@ pub(crate) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                 } else {
                     Change::Discussion
                 };
-                observer.hint_pr(repo_id, repository, number, change);
+                let head = payload
+                    .pointer("/pull_request/head/sha")
+                    .and_then(Value::as_str);
+                observer.hint_pr(repo_id, repository, number, change, head);
             }
         }
         "issue_comment" => {
@@ -82,7 +85,7 @@ pub(crate) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                     .and_then(Value::as_i64)
                     .filter(|n| *n >= 1)
             {
-                observer.hint_pr(repo_id, repository, number, Change::Discussion);
+                observer.hint_pr(repo_id, repository, number, Change::Discussion, None);
             }
         }
         // A push finds the pull requests of its own branch by the head it moves away from. A deleted branch closes them,
@@ -97,8 +100,9 @@ pub(crate) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                     .get("before")
                     .and_then(Value::as_str)
                     .filter(|sha| valid_sha(sha) && sha.bytes().any(|b| b != b'0'))
+                && let Some(after) = payload.get("after").and_then(Value::as_str)
             {
-                observer.hint_push(repo_id, branch, before);
+                observer.hint_push(repo_id, branch, before, after);
             }
         }
         "check_run" | "check_suite" => {
@@ -127,7 +131,7 @@ pub(crate) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                     if let Some(number) =
                         pr.get("number").and_then(Value::as_i64).filter(|n| *n >= 1)
                     {
-                        observer.hint_pr(repo_id, repository, number, Change::Checks);
+                        observer.hint_pr(repo_id, repository, number, Change::Checks, None);
                         matched = true;
                     }
                 }
@@ -247,7 +251,7 @@ mod tests {
     fn a_delivery_without_a_pull_request_hints_the_head_it_names() {
         let zeros = "0".repeat(40);
         let head = || Some((Subject::Head(SHA.into()), Checks));
-        let push = |name: &str, before: &str, deleted: bool| json!({"ref": name, "before": before, "deleted": deleted});
+        let push = |name: &str, before: &str, deleted: bool| json!({"ref": name, "before": before, "after": "b".repeat(40), "deleted": deleted});
         let pushed = Subject::Push {
             branch: "feat/cart".into(),
             before: SHA.into(),

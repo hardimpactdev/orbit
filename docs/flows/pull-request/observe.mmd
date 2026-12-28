@@ -33,7 +33,7 @@ sequenceDiagram
     %%> - finds its projects by repository ID, and by name for a project that never synced
     %%> - a read answers every hint that arrived before it began and is about the PR, by its number or by the head the read finds, so a push and the checks of its new head share one read
     %%> - a summary read that fails answers the hints that the stored row matches, a push to its branch included, and is tried again after 5 seconds, then after twice as long each time until the safety sync takes over
-    %%> - until a read succeeds the row can name an old head, so a head SHA waits for it, also when other PRs have that head and are read at once
+    %%> - until a read succeeds the row can name an old head, so a head SHA is kept for the read that finds it, also when other PRs have that head and are read at once; a new event of that SHA opens its own window as always
     %%> - a head that several PRs share stays hinted for those not read yet
     %%> - a hint that arrives after the read started gets the next one, so the last event is never lost
   else Hub startup or 10-minute safety tick
@@ -74,7 +74,7 @@ sequenceDiagram
     %%> - discussion also evicts the activity and every viewer's overlay
     %%> - revision also evicts the diff; the diff of a named commit never changes
     %%> - a view read that began before the eviction still answers its own readers, and no later one
-    %%> - a hint stands even when the summary read fails; the later read that repairs the row is announced for the list and evicts only what was not announced yet
+    %%> - a hint stands even when the summary read fails; the later read that repairs the row is announced for the list and evicts only what was not announced yet, which is every view when it finds another head than the last webhook before that announcement named
     G-)T: Publish one opaque pull_request.invalidated<br/>for all hinted PRs together · for a full sync that answered hints · for the other full syncs together
     %%> - hinted PRs go before a full sync and between two of its projects, so it never delays them
     %%> - a refresh or full sync is announced only when a stored value changed
