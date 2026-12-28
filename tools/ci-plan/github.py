@@ -448,7 +448,17 @@ def attempt_jobs(run_id, attempt):
     jobs = {}
     for page in listed(pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")):
         for job in listed(field(page, "jobs")):
-            jobs.setdefault(text(job, "name"), []).append(field(job, "conclusion"))
+            if not isinstance(job, dict):
+                raise Malformed("a job entry is not an object")
+            name = job.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise Malformed("a job entry has no valid name")
+            if "conclusion" not in job:
+                raise Malformed(f"job {name!r} has no conclusion")
+            conclusion = job["conclusion"]
+            if conclusion is not None and (not isinstance(conclusion, str) or not conclusion.strip()):
+                raise Malformed(f"job {name!r} has invalid conclusion")
+            jobs.setdefault(name, []).append(conclusion)
     return jobs
 
 

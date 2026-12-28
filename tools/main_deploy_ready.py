@@ -23,6 +23,16 @@ BINARIES = ("orbit-hub", "orbit-agent")
 SUPPLEMENT_BINARIES = (*BINARIES, "orbit-dns")
 # The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
 SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",)}
+# GitHub workflow run statuses that mean a run has not finished yet.
+ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
+# Jobs in ci.yml that gate `Publish main builds` for Linux release binaries.
+REQUIRED_RELEASE_JOBS = (
+    "Plan",
+    "Checks verdict",
+    "Build Linux release binaries",
+    "Publish main builds",
+)
+DARWIN_AGENT_JOB = "Build orbit-agent for macOS"
 
 
 def released(tokens, binaries):
@@ -98,21 +108,30 @@ def releases(base, deadline):
 
 
 @cache
-def all_releases(base, deadline):
-    """Run the current planner against HEAD for all builds-main binaries including orbit-dns."""
+def current_releases(base, deadline):
+    """Run the current planner against HEAD for all builds-main binaries, or None on error."""
     remaining = time_left(deadline, f"planner at {base}")
     completed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent / "ci-plan" / "plan.py"), "--releases-only", base],
         capture_output=True, text=True, timeout=remaining,
     )
     if completed.returncode != 0:
-        return list(SUPPLEMENT_BINARIES)
+        return None
     for line in completed.stdout.splitlines():
         if line.startswith("releases="):
-            changed = json.loads(line.removeprefix("releases="))
+            try:
+                changed = json.loads(line.removeprefix("releases="))
+            except json.JSONDecodeError:
+                return None
             if isinstance(changed, list) and all(isinstance(name, str) for name in changed):
                 return released(changed, SUPPLEMENT_BINARIES)
-    return list(SUPPLEMENT_BINARIES)
+    return None
+
+
+def all_releases(base, deadline):
+    """Run the current planner against HEAD for all builds-main binaries including orbit-dns."""
+    changed = current_releases(base, deadline)
+    return list(SUPPLEMENT_BINARIES) if changed is None else changed
 
 
 def github_read(read, arg):
@@ -127,8 +146,11 @@ def github_read(read, arg):
 
 
 def is_active_run(run):
-    """Any workflow run that has not reached `completed` can still publish assets."""
-    return run.get("status") != "completed"
+    """Return True only for a run object with a recognized active GitHub workflow run status."""
+    if not isinstance(run, dict):
+        return False
+    status = run.get("status")
+    return isinstance(status, str) and status in ACTIVE_RUN_STATUSES
 
 
 def recent_push_runs():
@@ -138,8 +160,12 @@ def recent_push_runs():
         "actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100",
     )
     by_sha = {}
-    for run in page.get("workflow_runs", []):
-        by_sha.setdefault(run["head_sha"], []).append(run)
+    for run in github.listed(github.field(page, "workflow_runs")):
+        if not isinstance(run, dict):
+            continue
+        sha = run.get("head_sha")
+        if isinstance(sha, str) and sha:
+            by_sha.setdefault(sha, []).append(run)
     return by_sha
 
 
@@ -149,7 +175,7 @@ def runs_for_sha(sha):
         github.api,
         f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100",
     )
-    return page.get("workflow_runs", [])
+    return [run for run in github.listed(github.field(page, "workflow_runs")) if isinstance(run, dict)]
 
 
 def has_active_ancestor(candidates, recent, keyed_cache):
@@ -185,13 +211,127 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     return missing
 
 
+def run_will_publish(jobs, binary):
+    """Return True while no job gating `Publish main builds` for `binary` has failed, cancelled, or skipped."""
+    for name in REQUIRED_RELEASE_JOBS:
+        if any(conclusion not in (None, "success") for conclusion in jobs.get(name, ())):
+            return False
+    darwin_allowed = (None, "success") if binary == "orbit-agent" else (None, "success", "skipped")
+    return not any(conclusion not in darwin_allowed for conclusion in jobs.get(DARWIN_AGENT_JOB, ()))
+
+
+def active_ancestor_builds(chain, candidates, deadline):
+    """Find missing binaries already being built by a healthy active compatible ancestor push run.
+
+    `Build Linux release binaries` is one shared job for all Linux binaries, so an active ancestor only covers
+    `binary` when it is both compatible with HEAD and the boundary commit that changed `binary` relative to its
+    first parent (guaranteeing its own `plan.py` selected `binary`). That way an earlier failed commit cannot be
+    masked by a newer active push that skipped `binary`.
+    """
+    if not candidates:
+        return {}
+    recent = recent_push_runs()
+    keyed_cache = {}
+    jobs_cache = {}
+
+    def healthy_active_run(runs, binary):
+        for run in runs:
+            if not is_active_run(run):
+                continue
+            run_id = run.get("id")
+            attempt = run.get("run_attempt")
+            # Reruns (`run_attempt > 1`) may still list carried-over attempt-1 jobs while `Publish main builds`
+            # rejects prior-attempt artifacts, so only first attempts may suppress supplementation.
+            if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt != 1:
+                continue
+            key = (run_id, attempt)
+            if key not in jobs_cache:
+                time_left(deadline, f"{binary} run {run_id}")
+                try:
+                    jobs_cache[key] = github_read(lambda target: github.attempt_jobs(*target), key)
+                except github.Malformed as error:
+                    print(
+                        f"builds-main: ignoring active ancestor run {run_id} (attempt {attempt}): {error}",
+                        file=sys.stderr,
+                    )
+                    jobs_cache[key] = None
+            jobs = jobs_cache[key]
+            if jobs is not None and run_will_publish(jobs, binary):
+                return run_id
+        return None
+
+    covered = {}
+    for binary, limit in candidates.items():
+        # `index + 1 < len(chain)` is required so we can inspect the ancestor's first parent.
+        for index in range(1, min(limit, len(chain) - 1)):
+            time_left(deadline, binary)
+            sha = chain[index]
+            recent_runs = recent.get(sha, ())
+            has_recent_active = any(is_active_run(run) for run in recent_runs)
+            if not has_recent_active:
+                if index > KEYED_LOOKUPS:
+                    continue
+                if sha not in keyed_cache:
+                    keyed_cache[sha] = runs_for_sha(sha)
+                if not any(is_active_run(run) for run in keyed_cache[sha]):
+                    continue
+            # Require compatibility with HEAD (using the runtime's own historical planner for BINARIES).
+            if binary in BINARIES and binary in releases(sha, deadline):
+                continue
+            sha_current = current_releases(sha, deadline)
+            if sha_current is None or binary in sha_current:
+                continue
+            parent_current = current_releases(chain[index + 1], deadline)
+            if parent_current is None or binary not in parent_current:
+                continue
+            run_id = healthy_active_run(recent_runs, binary)
+            if run_id is None and index <= KEYED_LOOKUPS:
+                if sha not in keyed_cache:
+                    keyed_cache[sha] = runs_for_sha(sha)
+                run_id = healthy_active_run(keyed_cache[sha], binary)
+            if run_id is not None:
+                covered[binary] = (sha, run_id)
+                break
+    return covered
+
+
 def supplement_plan(chain, assets, plan_releases, plan_packages,
-                    hub_changed, agent_changed, dns_changed, deadline):
+                    hub_changed, agent_changed, dns_changed, deadline,
+                    active_builds=None):
     """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale.
 
-    Only a published pair counts. An earlier push that is still building may yet fail, and then nothing would build its
-    binary for this commit."""
+    Skips supplementing a binary that this push did not change when a healthy active compatible ancestor push
+    run is already building it; `wait_for_builds()` still enforces fail-closed publication on `builds-main`,
+    and subsequent pushes self-heal if that ancestor fails."""
     missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
+    own_changed = set(plan_releases) | {
+        binary
+        for binary, changed in zip(SUPPLEMENT_BINARIES, (hub_changed, agent_changed, dns_changed))
+        if changed
+    }
+    candidates = {
+        binary: limit
+        for binary, limit in missing.items()
+        if binary not in own_changed and limit > 1
+    }
+    if active_builds is not None and candidates:
+        try:
+            covered = active_builds(chain, candidates, deadline)
+        except (Exception, SystemExit) as error:
+            print(
+                f"builds-main: could not check active ancestor runs ({error}); "
+                "supplementing every missing binary",
+                file=sys.stderr,
+            )
+        else:
+            for binary, (sha, run_id) in covered.items():
+                if binary in candidates:
+                    missing.pop(binary, None)
+                    print(
+                        f"builds-main: skipping {binary} supplement; active ancestor run {run_id} "
+                        f"at {sha} is building it",
+                        file=sys.stderr,
+                    )
     selected = set(plan_releases) | set(missing)
     ordered = [b for b in SUPPLEMENT_BINARIES if b in selected]
     packages = dict(plan_packages)
@@ -286,7 +426,8 @@ def emit_supplement_plan():
             gw, ag = True, True
         else:
             ordered, packages, gw, ag, dns, agent_base = supplement_plan(
-                chain, assets, plan_releases, plan_packages, gw, ag, dns, time.monotonic() + 180
+                chain, assets, plan_releases, plan_packages, gw, ag, dns, time.monotonic() + 180,
+                active_builds=active_ancestor_builds,
             )
     else:
         ordered, packages = plan_releases, plan_packages
