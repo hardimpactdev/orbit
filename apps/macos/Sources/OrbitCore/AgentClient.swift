@@ -264,16 +264,15 @@ public struct AgentClient: Sendable {
     }
 
     public func enroll(who: WhoAmIData, natsSeed: String, primaryUser: String) throws {
-        let _: [String: AnyCodableStub] = try callRaw(
-            method: "enroll",
-            params: [
-                "node": who.node,
-                "nats_url": who.natsUrl,
-                "subject_prefix": who.subjectPrefix,
-                "nats_seed": natsSeed,
-                "primary_user": primaryUser,
-            ]
-        )
+        var params: [String: Any] = [
+            "node": who.node,
+            "nats_url": who.natsUrl,
+            "subject_prefix": who.subjectPrefix,
+            "nats_seed": natsSeed,
+            "primary_user": primaryUser,
+        ]
+        params["hub_public_key"] = who.hubPublicKey
+        let _: [String: AnyCodableStub] = try callRaw(method: "enroll", params: params)
     }
 
     public func setAutoMaintain(_ enabled: Bool) throws {

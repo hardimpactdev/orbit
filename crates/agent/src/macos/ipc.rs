@@ -690,6 +690,16 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             let user = req.params["primary_user"]
                 .as_str()
                 .ok_or("params.primary_user is required")?;
+            // A Hub from before the key names none, and neither does an earlier Orbit.app: the next converge pins it.
+            let hub_public_key = match &req.params["hub_public_key"] {
+                Value::Null => None,
+                key => Some(
+                    key.as_str()
+                        .and_then(orbit_proto::bulk::parse_hub_key)
+                        .map(|key| orbit_proto::bulk::encode_hub_key(&key))
+                        .ok_or("params.hub_public_key must be the Hub's public key")?,
+                ),
+            };
             let account = host::resolve_unprivileged_user(user)?;
             let updated = {
                 let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
@@ -701,11 +711,13 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                     nats_url: Some(nats_url),
                     subject_prefix: Some(subject_prefix),
                     primary_user: Some(account.name),
+                    hub_public_key,
                     auto_maintain: saved.auto_maintain,
                     ci_scaleset: saved.ci_scaleset.clone(),
                 };
-                config::write_nats_seed(&state.state_dir, nats_seed)?;
-                config::save(&state.state_dir, &updated)?;
+                let updated = config::save_settings(&state.state_dir, updated, || {
+                    config::write_nats_seed(&state.state_dir, nats_seed).map(drop)
+                })?;
                 *saved = updated.clone();
                 updated
             };
@@ -720,10 +732,11 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
             let updated = SavedConfig {
                 auto_maintain: enabled,
+                // The config file has the last word on it.
+                hub_public_key: None,
                 ..saved.clone()
             };
-            config::save(&state.state_dir, &updated)?;
-            *saved = updated;
+            *saved = config::save_settings(&state.state_dir, updated, || Ok(()))?;
             drop(saved);
             state.sync.notify_ui();
             Ok(json!({ "auto_maintain": enabled }))
@@ -977,6 +990,76 @@ mod tests {
         assert_eq!(config::load(&state.state_dir).unwrap(), original);
         assert_eq!(std::fs::read_to_string(key).unwrap().trim(), seed);
         assert_eq!(*enrolled.borrow(), Some(original));
+    }
+
+    /// An enrollment stores the Hub key it names, and works without one. A key that is malformed, or another than the one
+    /// this Mac pinned, stores nothing.
+    #[test]
+    fn an_enrollment_pins_the_hub_key_it_names_and_never_replaces_one() {
+        let (one, two) = ("A".repeat(43), format!("B{}", "A".repeat(42)));
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        let enroll = |state: &IpcState, key: Option<Value>| {
+            let mut params = json!({"node": "mac", "nats_url": "nats://hub.orbit", "nats_seed": seed,
+                "primary_user": "daemon"});
+            if let Some(key) = key {
+                params["hub_public_key"] = key;
+            }
+            let method = "enroll".into();
+            handle_sync(state, &IpcRequest { method, params })
+        };
+        for (held, named, stored) in [
+            (None, None, Some(None)),
+            (None, Some(Value::Null), Some(None)),
+            (None, Some(json!(one)), Some(Some(&one))),
+            (Some(&one), None, Some(Some(&one))),
+            (Some(&one), Some(json!(one)), Some(Some(&one))),
+            (Some(&one), Some(json!(two)), None),
+            (None, Some(json!("short")), None),
+            (None, Some(json!(7)), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = state(dir.path());
+            if let Some(held) = held {
+                config::save_hub_key(&state.state_dir, held).unwrap();
+            }
+            let before = config::load(&state.state_dir).unwrap();
+            let enrolled = state.enroll_tx.subscribe();
+            let answer = enroll(&state, named.clone());
+            let after = config::load(&state.state_dir).unwrap();
+            let seeded = config::nats_key_path(&state.state_dir).exists();
+            let Some(key) = stored else {
+                answer.unwrap_err();
+                assert_eq!((after, seeded), (before, false), "{named:?}");
+                assert_eq!(state.saved_clone(), SavedConfig::default());
+                assert!(enrolled.borrow().is_none());
+                continue;
+            };
+            answer.unwrap();
+            assert!(seeded);
+            assert_eq!(after.nats_url.as_deref(), Some("nats://hub.orbit"));
+            assert_eq!(after.hub_public_key.as_ref(), key, "{held:?} {named:?}");
+            assert_eq!(*enrolled.borrow(), Some(after));
+        }
+    }
+
+    /// The daemon read its settings before a converge pinned the key: a switch in Orbit.app keeps the pin.
+    #[test]
+    fn a_changed_setting_keeps_the_hub_key_a_converge_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let key = "A".repeat(43);
+        config::save_hub_key(&state.state_dir, &key).unwrap();
+        let req = IpcRequest {
+            method: "settings.set_auto_maintain".into(),
+            params: json!({"enabled": false}),
+        };
+        handle_sync(&state, &req).unwrap();
+        let stored = config::load(&state.state_dir).unwrap();
+        assert_eq!(
+            (stored.auto_maintain, &stored.hub_public_key),
+            (false, &Some(key))
+        );
+        assert_eq!(state.saved_clone(), stored);
     }
 
     #[test]

@@ -40,12 +40,12 @@ use super::{
     HostState, MKDIR_PATH, ObjectChannel, PLUTIL_PATH, QUICK_TOOL_TIMEOUT, RunControls,
     SECURITY_PATH, SIGN_TOOL_TIMEOUT, SigningIdentity, SigningScratch, SymlinkPolicy, TAR_PATH,
     ToolContext, TreeEntry, XCRUN_PATH, ZipCaptureTarget, bounded_label, check_not_fenced,
-    chromium, hex_digest, inspect_and_baseline_tar_gz, inspect_and_baseline_zip_with_symlinks,
-    is_arm64_macho_filetype, is_disallowed_nested_bundle_dir, parse_top_level_plist_values,
-    path_str, read_xml_text_until, scan_user_extracted_binary,
-    scan_user_extracted_bundle_with_symlinks, unescape_xml, verify_designated_requirement,
-    verify_no_entitlements, verify_signature_details, verify_signed_executables,
-    verify_signed_executables_typed, verify_signed_target,
+    chromium, expected_input, hex_digest, inspect_and_baseline_tar_gz,
+    inspect_and_baseline_zip_with_symlinks, is_arm64_macho_filetype,
+    is_disallowed_nested_bundle_dir, parse_top_level_plist_values, path_str, read_xml_text_until,
+    scan_user_extracted_binary, scan_user_extracted_bundle_with_symlinks, unescape_xml,
+    verify_designated_requirement, verify_no_entitlements, verify_signature_details,
+    verify_signed_executables, verify_signed_executables_typed, verify_signed_target,
 };
 
 /// Maximum LaunchAgent template plist size in bytes.
@@ -1765,7 +1765,7 @@ pub(super) fn run_policy_app_sign_body(
         .download(
             order.input.object.as_str(),
             &scratch.in_zip,
-            order.input.bytes,
+            &expected_input(&order.input),
         )
         .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
     if downloaded_bytes != order.input.bytes || downloaded_sha != order.input.sha256.as_str() {
@@ -2395,7 +2395,11 @@ pub(super) fn run_policy_binary_sign_body(
 
     check_not_fenced(controls)?;
     let (downloaded_bytes, downloaded_sha) = objects
-        .download(order.input.object.as_str(), &in_tar, order.input.bytes)
+        .download(
+            order.input.object.as_str(),
+            &in_tar,
+            &expected_input(&order.input),
+        )
         .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
     if downloaded_bytes != order.input.bytes || downloaded_sha != order.input.sha256.as_str() {
         return Err(ActionError::coded(

@@ -17,9 +17,7 @@ use orbit_bulk::Error;
 use orbit_bulk::staging::Stored;
 use orbit_firewall::policy::LanPeerPort;
 use orbit_proto::ActionError;
-use orbit_proto::bulk::{
-    Fetch, HUB_KEY_PARAM, HUB_KEY_VAR, Offer, PEER_PATH, Release, parse_hub_key,
-};
+use orbit_proto::bulk::{Fetch, HUB_KEY_VAR, Offer, PEER_PATH, Release, parse_hub_key};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -204,23 +202,14 @@ pub(super) fn pin_hub_key(ctx: &Context, params: &Value) -> Result<(), ActionErr
 }
 
 fn pin_in(path: &Path, pinned: &HubKey, params: &Value) -> Result<(), ActionError> {
-    let key = match params.get(HUB_KEY_PARAM) {
-        None | Some(Value::Null) => return Ok(()),
-        // Another type is as malformed as another text.
-        Some(key) => key.as_str().unwrap_or_default(),
-    };
-    let new = pinned.pin(key, |key| {
+    pinned.pin_ordered(params, |key| {
         // The file may hold a pin this agent did not start with. It counts too.
         if holds_another(path, key)? {
             return Err(mismatch());
         }
         crate::hub_switch::persist_bootstrap_var(path, HUB_KEY_VAR, key)
             .map_err(|e| ActionError::coded("hub_key.save_failed", format_args!("{e:#}")))
-    })?;
-    if new {
-        tracing::info!("pinned the Hub's public key");
-    }
-    Ok(())
+    })
 }
 
 /// Whether the environment file at `path` pins anything but `key`.

@@ -22,8 +22,10 @@ use orbit_bulk::ticket::{Mode, Verified};
 use orbit_bulk::{Error, code};
 use orbit_proto::ActionError;
 use orbit_proto::bulk::{
-    Direction, Reply, Request, SignedTicket, UNAVAILABLE, encode_hub_key, parse_hub_key,
+    Direction, HUB_KEY_PARAM, Reply, Request, SignedTicket, UNAVAILABLE, encode_hub_key,
+    parse_hub_key,
 };
+use serde_json::Value;
 use tokio::task::AbortHandle;
 
 /// How long a certificate is used before the node asks for another one, well within the day the Hub gives it: a replaced
@@ -78,6 +80,27 @@ impl HubKey {
                 Ok(true)
             }
         }
+    }
+
+    /// Pins the key that an order which configures the node carries in `params`, as [`Self::pin`] does. An order without
+    /// one, from a Hub that has none yet, changes nothing.
+    ///
+    /// # Errors
+    /// As [`Self::pin`].
+    pub fn pin_ordered(
+        &self,
+        params: &Value,
+        save: impl FnOnce(&str) -> Result<(), ActionError>,
+    ) -> Result<(), ActionError> {
+        let key = match params.get(HUB_KEY_PARAM) {
+            None | Some(Value::Null) => return Ok(()),
+            // Another type is as malformed as another text.
+            Some(key) => key.as_str().unwrap_or_default(),
+        };
+        if self.pin(key, save)? {
+            tracing::info!("pinned the Hub's public key");
+        }
+        Ok(())
     }
 }
 

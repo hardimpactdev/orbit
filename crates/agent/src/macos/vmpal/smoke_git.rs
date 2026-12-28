@@ -68,7 +68,7 @@ impl Drop for Destroy<'_> {
 struct Captured(RefCell<Vec<u8>>);
 
 impl BundleSink for Captured {
-    fn upload(&self, _: &str, bundle: &[u8]) -> Result<(), String> {
+    fn upload(&self, _: &str, bundle: &[u8]) -> Result<(), orbit_proto::ActionError> {
         *self.0.borrow_mut() = bundle.to_vec();
         Ok(())
     }

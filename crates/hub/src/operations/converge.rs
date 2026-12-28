@@ -922,8 +922,9 @@ fn mac_identity(
         .ok_or_else(|| format!("{service} needs a registered WireGuard IPv4 address").into())
 }
 
-/// Sends the Mac `node` what it lacks of its Screen setting and the approved provider CLIs, in one order. An order with
-/// the setting sets Screen up again and ends its viewer, so the setting goes only to a Mac where it was ever set and
+/// Sends the Mac `node` what it lacks of the Hub's public key, its Screen setting and the approved provider CLIs, in one
+/// order. Every order carries the key ([`crate::bulk::configure_order`]), so a Mac that lacks nothing else gets one without
+/// settings; an agent that cannot pin the key gets none for it. An order with the setting sets Screen up again and ends its viewer, so the setting goes only to a Mac where it was ever set and
 /// that has not applied it. An order without it leaves Screen as it is.
 async fn converge_mac_host(
     state: &AppState,
@@ -949,7 +950,12 @@ async fn converge_mac_host(
     });
     let screen_due = settings.remote_control.is_some()
         && (full || crate::converge::mac_screen_pending(node, report.as_ref()));
-    if !screen_due && !clis_outdated {
+    let hub_key_due = crate::converge::hub_key_pending(
+        &db::hub_key::public_key().await.map_err(db_err)?,
+        state.presence.online_agent(&node.name).as_ref(),
+        &state.node_states.known_roles(&node.name),
+    );
+    if !screen_due && !clis_outdated && !hub_key_due {
         return Ok(false);
     }
     let mut params = json!({"roles": [], "full": full});
