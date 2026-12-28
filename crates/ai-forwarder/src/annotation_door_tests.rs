@@ -19,11 +19,8 @@ impl Door {
     async fn start() -> Self {
         let hub = Arc::new(Hub::default());
         let key = hub.key(SIBLING_A);
-        // Missing task policy denies models, but must never block annotations.
-        hub.tag(SIBLING_A, None);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bridge =
-            Bridge::at_origin(hub, Guards::default(), listener.local_addr().unwrap()).await;
+        let bridge = Bridge::at_origin(hub, Some(listener.local_addr().unwrap())).await;
         *bridge.sender.lock().unwrap() = format!("instance-{SIBLING_A}");
         Self {
             bridge,
@@ -133,7 +130,7 @@ async fn annotation_door_routes_only_the_annotation_table() {
             "{path}"
         );
     }
-    door.bridge.snapshot.send_replace(None);
+    *door.bridge.origin.lock().unwrap() = None;
     assert!(
         answer(door.request("GET", ROOT, "").await, 503)
             .await
@@ -305,39 +302,17 @@ async fn annotation_door_streams_the_download() {
 }
 
 #[tokio::test]
-async fn annotation_door_mac_identity_check_admits_and_refuses() {
-    let mut door = Door::start().await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    door.bridge.address = listener.local_addr().unwrap();
-    let forwarder = Forwarder::with(
-        Authentication::Seed("seed".into()),
-        "proof",
-        door.bridge.snapshot.subscribe(),
-        Arc::<Hub>::clone(&door.bridge.hub),
-    )
-    .unwrap()
-    .with_identity_check(|name| name == "instance-7");
-    tokio::spawn(forwarder.serve(listener, |_| true));
-    door.key = crate::placeholder("seed", "instance-8");
-    answer(door.request("GET", ROOT, "").await, 401).await;
-    door.key = crate::placeholder("seed", "instance-7");
-    let guest = door.request("GET", ROOT, "").await;
-    let mut events = door.record();
-    answer(guest, 200).await;
-    let Event::Head(_, headers) = received(&mut events).await else {
-        panic!()
-    };
-    assert_eq!(headers["x-orbit-instance"], "7");
-}
-
-#[tokio::test]
-async fn annotation_door_model_routes_unchanged() {
+async fn annotation_door_needs_no_hub_address_for_models() {
     let hub = Arc::new(Hub::default());
     let key = hub.key(DEFAULT);
-    hub.tag(DEFAULT, Some(&["grok"]));
-    let bridge = Bridge::start(hub, Guards::default()).await;
-    refused(&bridge.infer(DEFAULT, &key).await, 403, "model_not_allowed");
+    let bridge = Bridge::start(hub).await;
+    ok(&bridge.infer(DEFAULT, &key).await);
     let list = bridge.send(DEFAULT, &key, "/v1/models").await;
     ok(&list);
-    assert_eq!(list.1, r#"{"data":[{"id":"grok"}]}"#);
+    assert_eq!(list.1, r#"{"data":[{"id":"grok"},{"id":"claude-x"}]}"#);
+    refused(
+        &bridge.send(DEFAULT, &key, ROOT).await,
+        503,
+        "model_relay_unavailable",
+    );
 }

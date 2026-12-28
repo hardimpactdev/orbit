@@ -2,18 +2,6 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Pending;
-
-/// The Hub's per-request task guard, behind [`TaskGuardClient`] on a node.
-pub trait TaskGuards: Send + Sync {
-    /// The Hub's decision for one model request, or discovery when `model` is `None`.
-    fn check<'a>(
-        &'a self,
-        container: &'a str,
-        model: Option<&'a str>,
-    ) -> Pending<'a, TaskGuardDecision>;
-}
-
 /// The Core NATS subject for a node's per-request task guard checks.
 pub fn task_guard_subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.ai_router_task_guard")
@@ -60,7 +48,7 @@ pub enum TaskGuardDecision {
     Unavailable,
 }
 
-/// The node's authenticated connection to the Hub's task guard responder.
+/// How an agent of the previous release asks the Hub before each model request. This release's agent never does.
 #[derive(Debug)]
 pub struct TaskGuardClient {
     client: async_nats::Client,
@@ -76,7 +64,8 @@ impl TaskGuardClient {
         }
     }
 
-    async fn decide(&self, container: &str, model: Option<&str>) -> TaskGuardDecision {
+    /// The Hub's decision for one model request, or for discovery when `model` is `None`.
+    pub async fn check(&self, container: &str, model: Option<&str>) -> TaskGuardDecision {
         let Some(instance_id) = container
             .strip_prefix("instance-")
             .and_then(|id| id.parse::<i64>().ok())
@@ -101,15 +90,5 @@ impl TaskGuardClient {
             }
             Err(_) => TaskGuardDecision::Unavailable,
         }
-    }
-}
-
-impl TaskGuards for TaskGuardClient {
-    fn check<'a>(
-        &'a self,
-        container: &'a str,
-        model: Option<&'a str>,
-    ) -> Pending<'a, TaskGuardDecision> {
-        Box::pin(self.decide(container, model))
     }
 }

@@ -5,7 +5,7 @@
 //! when all hold, else `403 instance_caller.refused`:
 //!
 //! - exactly one well-formed header: a positive decimal without sign or leading zero;
-//! - the WireGuard caller node signed the forwarding proof, the same check the model relay makes ([`forwarder`]);
+//! - the WireGuard caller node signed the forwarding proof ([`forwarder`]);
 //! - the Instance exists and runs on that node;
 //! - the route is an annotation route ([`ROUTES`]), or a device route ([`DEVICE_ROUTES`]) from a Linux host.
 //!
@@ -96,7 +96,7 @@ pub fn requested(headers: &HeaderMap) -> Result<Option<i64>, ()> {
 
 /// Whether node `name`'s registered key signed the forwarding `proof`, and the node may forward: a Linux node with the
 /// active `app-dev` role, or a macOS task runner, which cannot hold the Linux-only role, so its platform admits it.
-/// The model relay and Instance callers share this check.
+/// Every Instance caller passes this check.
 pub async fn forwarder(prefix: &str, name: &str, proof: &str) -> db::Result<bool> {
     let Some(node) = db::get_node(name).await? else {
         return Ok(false);

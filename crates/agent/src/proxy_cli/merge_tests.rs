@@ -20,18 +20,9 @@ struct Pair {
     task: JoinHandle<anyhow::Result<()>>,
 }
 
-/// How the agent has the door treat model requests.
-#[derive(Clone, Copy, PartialEq)]
-enum Models {
-    Off,
-    /// The node has no router key: the Hub verifies and relays.
-    Relayed,
-    /// The node holds a router key and admits the credential itself.
-    Direct,
-}
-
 impl Pair {
-    async fn start(models: Models) -> Self {
+    /// With `models`, the node holds a router key and admits the credential itself.
+    async fn start(models: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let owners = dir.path().join("proxy");
         fs::create_dir(&owners).unwrap();
@@ -56,26 +47,15 @@ impl Pair {
                 let mut request = String::new();
                 socket.read_to_string(&mut request).await.unwrap();
                 let result = if request == "\"State\"" {
-                    let on = models != Models::Off;
-                    let guards = on.then(
-                        || serde_json::json!({"origin":origin,"guards":{"revision":1,"models":{}}}),
-                    );
-                    serde_json::to_string(&(on, guards)).unwrap()
+                    serde_json::to_string(&(models, Some(origin))).unwrap()
                 } else if request == r#"{"Upstream":"instance-7.original"}"# {
-                    if models == Models::Direct {
-                        serde_json::json!({"Direct":{
-                            "url":format!("http://{origin}/router"),"key":"node-key","guarded":false
-                        }})
-                        .to_string()
-                    } else {
-                        r#""Relay""#.into()
-                    }
-                } else if request == r#"{"Verify":"instance-7.original"}"# {
-                    assert!(models != Models::Direct, "the node admits it itself");
-                    r#"{"decision":"verified","instance_id":7,"guarded":false}"#.into()
+                    serde_json::json!({"Direct":{
+                        "url":format!("http://{origin}/router"),"key":"node-key"
+                    }})
+                    .to_string()
                 } else {
-                    assert!(request.contains("\"Guard\""));
-                    r#"{"decision":"allow"}"#.into()
+                    assert_eq!(request, r#"{"Verify":"instance-7.original"}"#);
+                    r#"{"decision":"verified","instance_id":7,"guarded":false}"#.into()
                 };
                 socket.write_all(result.as_bytes()).await.unwrap();
             }
@@ -153,7 +133,7 @@ async fn response(mut client: TcpStream) -> String {
 
 #[tokio::test]
 async fn proxy_merge_model_forwarding_disabled_keeps_annotation_routes() {
-    let pair = Pair::start(Models::Off).await;
+    let pair = Pair::start(false).await;
     let reply = response(send(pair.services, MODEL).await).await;
     assert!(
         reply.starts_with("HTTP/1.1 404") && reply.contains("model_route_not_found"),
@@ -173,7 +153,7 @@ async fn proxy_merge_model_forwarding_disabled_keeps_annotation_routes() {
 
 #[tokio::test]
 async fn devices_wiring_services_door_serves_devices_with_model_forwarding_disabled() {
-    let pair = Pair::start(Models::Off).await;
+    let pair = Pair::start(false).await;
     let guest = send(
         pair.services,
         "GET /api/v1/devices/nodes HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer instance-7.original\r\nX-Orbit-Instance: 8\r\nConnection: close\r\n\r\n",
@@ -198,7 +178,7 @@ async fn devices_wiring_services_door_serves_devices_with_model_forwarding_disab
 
 #[tokio::test]
 async fn proxy_merge_separate_dialers() {
-    let pair = Pair::start(Models::Off).await;
+    let pair = Pair::start(false).await;
     let hub = pair.hub.local_addr().unwrap();
     let request = format!("GET http://{hub}/ HTTP/1.1\r\nHost: {hub}\r\nConnection: close\r\n\r\n");
     assert!(
@@ -215,28 +195,23 @@ async fn proxy_merge_separate_dialers() {
     );
 }
 
-async fn stream_across_replacement(models: Models) {
+async fn stream_across_replacement(models: bool) {
     let mut pair = Pair::start(models).await;
-    let mut client = if models != Models::Off {
+    let mut client = if models {
         send(pair.services, MODEL).await
     } else {
         send(pair.config.listen, "GET http://example.org/file HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n").await
     };
     let (mut upstream, request) = pair.upstream().await;
-    match models {
-        Models::Off => assert!(request.starts_with("GET http://example.org/file ")),
-        Models::Relayed => {
-            assert!(request.starts_with("POST /__orbit/ai-router/v1/messages "));
-            assert!(request.contains("x-orbit-model-forwarder: signed\r\n"));
-        }
-        Models::Direct => {
-            assert!(request.starts_with("POST /router/v1/messages "));
-            assert!(request.contains("x-api-key: node-key\r\n"));
-            assert!(!request.contains("signed"));
-        }
+    if models {
+        assert!(request.starts_with("POST /router/v1/messages "));
+        assert!(request.contains("x-api-key: node-key\r\n"));
+        assert!(!request.contains("signed"));
+    } else {
+        assert!(request.starts_with("GET http://example.org/file "));
     }
     assert!(!request.contains("original"));
-    if models != Models::Off {
+    if models {
         upstream.read_exact(&mut [0; 13]).await.unwrap();
     }
     upstream
@@ -255,17 +230,12 @@ async fn stream_across_replacement(models: Models) {
 
 #[tokio::test]
 async fn proxy_merge_active_download_survives_replacement() {
-    stream_across_replacement(Models::Off).await;
+    stream_across_replacement(false).await;
 }
 
 #[tokio::test]
 async fn proxy_merge_model_stream_survives_replacement() {
-    stream_across_replacement(Models::Relayed).await;
-}
-
-#[tokio::test]
-async fn proxy_merge_direct_model_stream_survives_replacement() {
-    stream_across_replacement(Models::Direct).await;
+    stream_across_replacement(true).await;
 }
 
 #[test]
@@ -296,7 +266,7 @@ fn proxy_merge_existing_containers_keep_urls_and_credentials() {
 
 #[tokio::test]
 async fn proxy_merge_connect_tunnel_holds_drain_for_at_most_fifteen_minutes() {
-    let mut pair = Pair::start(Models::Off).await;
+    let mut pair = Pair::start(false).await;
     let mut client = send(
         pair.config.listen,
         "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n",

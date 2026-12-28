@@ -2206,8 +2206,7 @@ async fn queued_task_edit_interactive_web_task_edits_a_private_linux_preview_unt
         assert_eq!(reserved(&json!(task_id)).await, None);
 
         // The copy core placed on [`DEV`] (provisioning itself is proven in
-        // `interactive_web_start_places_a_restricted_copy_with_its_private_route`): seeded here, because the AI Router
-        // guard needs NATS.
+        // `interactive_web_start_places_a_restricted_copy_with_its_private_route`): seeded here.
         let name = format!("task-{task_id}-web");
         let instance_id = seed_web_copy(project, default, task_id, &name).await;
         let url = format!("https://{name}.orbit");
@@ -2416,8 +2415,7 @@ async fn copy_live(project: i64, name: &str) -> db::instances::Instance {
 /// A start of an interactive web task without a macOS runner asks core for a restricted copy of the default, placed
 /// by the one Linux task placement rule, with the copy's own private Route under the suffix. The copy takes a task
 /// slot like any Linux task copy: a second interactive web start on the full node waits in the Linux FIFO queue. The
-/// preview stays hidden until the task records its active copy. (The AI Router guard that follows needs NATS, so the
-/// start's end is proven live, not here.)
+/// preview shows once the task records its active copy.
 #[laravel::test(app = linux_app)]
 async fn interactive_web_start_places_a_restricted_copy_with_its_private_route(app: Application) {
     let s = crate::api::tests::state(&app).await;
@@ -2450,8 +2448,13 @@ async fn interactive_web_start_places_a_restricted_copy_with_its_private_route(a
         ),
         (format!("{name}.orbit"), "private", DEV)
     );
+    lifecycle_done(&app, &body["data"], "tasks.provision").await;
     let shown = show(&s, &task["id"]).await;
-    assert_eq!(shown["interactive"]["preview"], Value::Null, "{shown}");
+    assert_eq!(
+        shown["interactive"]["preview"],
+        json!({"url": format!("https://{name}.orbit"), "node": DEV}),
+        "{shown}"
+    );
 
     // The copy holds DEV's only task slot: the next interactive web start waits in the Linux FIFO queue.
     let next = interactive_todo(&s, project, json!({})).await;

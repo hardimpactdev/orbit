@@ -219,7 +219,7 @@ pub fn issue_node_key() -> (String, String) {
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Hub's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Hub's object relay for its own in-bucket's objects
-/// ([`orbit_proto::object`]). A node can request its model guard snapshot, its Instances' AI Router credentials and its own AI router access, and receive committed guard and access updates.
+/// ([`orbit_proto::object`]). An agent of the previous release can request its model guard snapshot. A node can request its Instances' AI Router credentials and its own AI router access, and receive committed guard and access updates.
 /// Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<String>, Vec<String>) {

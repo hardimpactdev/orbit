@@ -99,7 +99,7 @@
       "        %%> - every recorded conversation and each thread it delegated to directly is captured before the destroy; a failed or partial capture preserves earlier history and never holds the end",
       "        G->>I: Once cleared, destroy the task Instance<br/>instance.destroy",
       "        %%> What it does:",
-      "        %%> - core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it",
+      "        %%> - core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key goes with it",
       "        %%> - core may wake a Linux Instance for Project teardown steps or nested fleets without a task slot. A failed wake fails the destroy",
       "      end",
       "      alt destroy fails",

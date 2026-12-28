@@ -5,17 +5,16 @@ use std::{
 };
 
 use orbit_ai_forwarder::{
-    CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Router, RouterKey,
-    Snapshot, TaskGuardDecision, TaskGuards, Upstream, Upstreams,
+    Access, CredentialDecision, CredentialVerifier, InstanceCredential, Pending, Router, RouterKey,
+    Upstream, Upstreams,
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
-    sync::watch,
 };
 
 use super::*;
-use crate::proxy_checks::Checks;
+use crate::proxy_checks::{Checks, testing};
 
 const GUEST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 64, 9));
 const KEY: &str = "instance-7.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -41,51 +40,28 @@ impl CredentialVerifier for Hub {
         })
     }
 }
-impl TaskGuards for Hub {
-    fn check<'a>(
-        &'a self,
-        container: &'a str,
-        model: Option<&'a str>,
-    ) -> Pending<'a, TaskGuardDecision> {
-        assert_eq!((container, model), ("instance-7", Some("test")));
-        Box::pin(async { TaskGuardDecision::Allow })
-    }
-}
 
-/// The node's own access: the router it holds a key for, if any.
-struct Node(Option<SocketAddr>);
+/// The node's own access: the router it holds a key for.
+struct Node(SocketAddr);
 impl Upstreams for Node {
     fn upstream<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, Upstream> {
-        let upstream = match self.0 {
-            None => Upstream::Relay,
-            Some(_) if key.expose() != KEY => Upstream::Refused(CredentialDecision::Unknown),
-            Some(router) => Upstream::Direct {
-                router: Router {
-                    url: format!("http://{router}/router"),
-                    key: RouterKey::new(ROUTER_KEY.into()),
-                },
-                guarded: false,
-            },
+        let upstream = if key.expose() == KEY {
+            Upstream::Direct(Router {
+                url: format!("http://{}/router", self.0),
+                key: RouterKey::new(ROUTER_KEY.into()),
+            })
+        } else {
+            Upstream::Refused(CredentialDecision::Unknown)
         };
         Box::pin(std::future::ready(upstream))
     }
 }
 
-fn checks(
-    listener: UnixListener,
-    origin: SocketAddr,
-    router: Option<SocketAddr>,
-) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+fn checks(listener: UnixListener, hub: SocketAddr) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let checks = Checks {
         credentials: Hub,
-        tasks: Hub,
-        upstreams: Node(router),
-        guards: watch::channel(Some(Snapshot {
-            hub_credentials: true,
-            origin: Some(origin),
-            guards: Default::default(),
-        }))
-        .1,
+        upstreams: Node(hub),
+        origin: move || Some(hub),
         active: || std::future::ready(true),
     };
     tokio::spawn(checks.serve(listener))
@@ -104,8 +80,7 @@ async fn proxy_job_child() {
         clones.register(7, Some(GUEST));
         let listener = prepare(Path::new("."), &clones, PROOF_VALUE).unwrap();
         let hub = fs::read_to_string("hub").unwrap().parse().unwrap();
-        let router = Path::new("direct").exists().then_some(hub);
-        let task = checks(listener, hub, router);
+        let task = checks(listener, hub);
         println!("READY agent");
         task.await.unwrap().unwrap();
     } else if role == "bridge" {
@@ -182,7 +157,7 @@ async fn status(proxy: SocketAddr) -> u16 {
 
 async fn annotation_hub(listener: UnixListener) {
     let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let _checks = checks(listener, hub.local_addr().unwrap(), None);
+    let _checks = checks(listener, hub.local_addr().unwrap());
     let app = axum::Router::new().route(
         "/api/v1/annotations",
         axum::routing::get(|| async { axum::http::StatusCode::NO_CONTENT }),
@@ -242,19 +217,58 @@ async fn read_through(stream: &mut TcpStream, end: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+/// The standalone door of a Mac that just started, beside a Hub at `437e9493`: its recorded documents name no origin and
+/// tag the clone as guarded, so the Hub's address comes from the internet policy the agent keeps in the same directory.
 #[tokio::test]
-async fn proxy_job_stream_survives_agent_restart() {
-    // Through the Hub's relay, and straight to the AI router.
-    stream_survives_agent_restart(false).await;
-    stream_survives_agent_restart(true).await;
+async fn proxy_job_cold_start_beside_the_previous_hub_keeps_direct_models_and_annotations() {
+    let (router, hub, next) = (
+        testing::Site::start().await,
+        testing::Site::start().await,
+        testing::Site::start().await,
+    );
+    let state = tempfile::tempdir().unwrap();
+    let clones = Clones::new();
+    clones.register(7, Some(GUEST));
+    let listener = prepare(state.path(), &clones, PROOF_VALUE).unwrap();
+    let dir = state.path().join("proxy");
+    let policy = serde_json::json!({"revision": 1, "origin": hub.address, "instances": {}});
+    fs::write(dir.join("egress.json"), policy.to_string()).unwrap();
+
+    let access = Arc::<Access>::default();
+    assert!(access.replace(testing::previous_state(router.address), &testing::open));
+    let checks = Checks {
+        credentials: Hub,
+        upstreams: Arc::clone(&access),
+        origin: {
+            let access = Arc::clone(&access);
+            move || access.origin()
+        },
+        active: || std::future::ready(true),
+    };
+    tokio::spawn(checks.serve(listener));
+    let owners = dir.clone();
+    let door = services(&dir).unwrap().with_peer_identity(move |_| {
+        let owners = owners.clone();
+        Box::pin(async move { owner(&owners, GUEST).await })
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(door.serve(listener, |_| true));
+
+    testing::model(address, 'A', &router).await;
+    testing::annotation(address, 'A', &hub, PROOF_VALUE).await;
+    let mut upgraded = testing::previous_state(router.address);
+    upgraded.origin = Some(next.address);
+    access.replace(upgraded, &testing::open);
+    testing::annotation(address, 'A', &next, PROOF_VALUE).await;
+    assert!(access.apply(testing::previous_issued(), &testing::open));
+    testing::model(address, 'B', &router).await;
 }
 
-async fn stream_survives_agent_restart(direct: bool) {
+#[tokio::test]
+async fn proxy_job_stream_survives_agent_restart() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir().unwrap();
-        if direct {
-            fs::write(dir.path().join("direct"), "").unwrap();
-        }
         let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
         fs::write(
             dir.path().join("hub"),
@@ -269,14 +283,9 @@ async fn stream_survives_agent_restart(direct: bool) {
         let (mut model, _) = hub.accept().await.unwrap();
         let request = read_through(&mut model, body).await;
         assert!(!request.contains(KEY));
-        if direct {
-            assert!(request.starts_with("POST /router/v1/responses "));
-            assert!(request.contains(&format!("Bearer {ROUTER_KEY}")));
-            assert!(!request.contains(PROOF_VALUE));
-        } else {
-            assert!(request.starts_with("POST /__orbit/ai-router/v1/responses "));
-            assert!(request.contains(PROOF_VALUE) && !request.contains(ROUTER_KEY));
-        }
+        assert!(request.starts_with("POST /router/v1/responses "));
+        assert!(request.contains(&format!("Bearer {ROUTER_KEY}")));
+        assert!(!request.contains(PROOF_VALUE));
         model
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfirst")
             .await
@@ -660,8 +669,7 @@ async fn check_internet_handover() {
         result = &mut draining => panic!("old proxy exited: {result:?}"),
     };
     let mut local = Local::default();
-    let fallback = || services(dir.path());
-    local.start(doors, dir.path(), &fallback, dialer);
+    local.start(doors, dir.path(), &services, dialer);
     assert!(local.services.is_some() && local.internet.is_some());
     drop(old.services);
     stop.cancel();
@@ -731,7 +739,7 @@ async fn mac_internet_door_fallback_without_a_proxy_job_tracks_policy() {
     local.start(
         doors,
         storage.dir(),
-        &|| anyhow::bail!("services unavailable"),
+        &|_: &Path| anyhow::bail!("services unavailable"),
         Arc::new(Origin(origin.local_addr().unwrap())),
     );
     let addr = doors.internet.into();

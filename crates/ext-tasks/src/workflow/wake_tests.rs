@@ -553,7 +553,6 @@ impl Transactions for Fake {
 )]
 impl Host for Fake {
     fn database(&self) -> HostResult<Connection> {
-        // Read only for the AI Router's guard marker; these task Instances carry no guard.
         laravel::db::default_connection().map_err(|_| Refusal::new(500, "internal", "No database."))
     }
 
@@ -5971,7 +5970,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
 }
 
 #[laravel::test(app = app)]
-async fn task_review_boundary_recovered_handoff_keeps_the_frozen_guard(_app: Application) {
+async fn task_review_boundary_recovered_handoff_keeps_the_frozen_model(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
@@ -6079,16 +6078,6 @@ async fn task_family_wake_binds_after_promotion_and_lost_ack_replays(_app: Appli
         roles::required_models(&*host, group.id, 1).await.unwrap(),
         ["gpt-6.10-astra", "claude-opus-5-5"]
     );
-    // A changed guard blocks the replay but cannot invalidate the first send.
-    tasks_store::set_applied_policy(group.id, Some(r#"{"allowed_models":["gpt-6.3-astra"]}"#))
-        .await
-        .unwrap();
-    start_claimed(&host, group.id).await.unwrap();
-    assert_eq!(roles::turns(active.id).await.unwrap(), turns);
-    assert_eq!(fake.targets.lock().unwrap().len(), 1);
-    tasks_store::set_applied_policy(group.id, Some("default"))
-        .await
-        .unwrap();
     lifecycle::start(Arc::clone(&host), group.id, lifecycle::Start::default())
         .await
         .unwrap();
@@ -6160,9 +6149,7 @@ async fn task_family_release_moves_new_requests_and_never_a_frozen_one(_app: App
 }
 
 #[laravel::test(app = app)]
-async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_reselects(
-    _app: Application,
-) {
+async fn task_family_only_a_refused_request_takes_the_released_model(_app: Application) {
     use crate::roles;
     let group = interactive_started().await;
     let fake = fake("awake").await;
@@ -6170,16 +6157,12 @@ async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_resel
     let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
         panic!("no queued agent");
     };
-    let policy = r#"{"allowed_models":["gpt-6.3-astra","claude-opus-5-5"]}"#;
-    tasks_store::set_applied_policy(group.id, Some(policy))
-        .await
-        .unwrap();
     let input = roles::SetInput::parse(
         &json!({"provider_instance_id":"codex","model":"astra","expected_revision":0}),
     )
     .unwrap();
     catalog("pin").await;
-    let saved = roles::set(&*host, group.id, Role::Implementer, input.clone())
+    let saved = roles::set(group.id, Role::Implementer, input)
         .await
         .unwrap();
     assert_eq!(saved["model"], "astra");
@@ -6197,27 +6180,13 @@ async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_resel
             .contains("pin")
     );
     catalog("clear").await;
-    let denied = roles::set(&*host, group.id, Role::Implementer, input)
-        .await
-        .unwrap_err();
-    assert_eq!(denied.code, "tasks.model_not_allowed");
-    let quota = lifecycle::Start::parse(br#"{"max_requests":12}"#).unwrap();
-    let denial = lifecycle::start(Arc::clone(&host), group.id, quota)
-        .await
-        .unwrap_err();
-    assert_eq!(denial.code, "validation_failed");
+    *fake.turn_refusal.lock().unwrap() =
+        Some(Refusal::new(422, rpc::TASK_MODEL_REFUSED, "Unknown model."));
     start_claimed(&host, group.id).await.unwrap();
     let refused = roles::turns(active.id).await.unwrap();
     assert_eq!(refused[0]["model"], "gpt-6.10-astra");
     assert_eq!(refused[0]["state"], "refused");
-    assert!(fake.targets.lock().unwrap().is_empty());
-    assert_eq!(
-        tasks_store::applied_policy(group.id)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(policy)
-    );
+    *fake.turn_refusal.lock().unwrap() = None;
 
     catalog("pin").await;
     start_claimed(&host, group.id).await.unwrap();
@@ -6226,8 +6195,8 @@ async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_resel
     assert_eq!(turns[0]["state"], "accepted");
     assert_eq!(turns[0]["model"], "gpt-6.3-astra");
     let targets = fake.targets.lock().unwrap();
-    let [rpc::TaskTurnTarget::New { model, .. }] = targets.as_slice() else {
-        panic!("expected one launch")
+    let Some(rpc::TaskTurnTarget::New { model, .. }) = targets.last() else {
+        panic!("expected a launch")
     };
     assert_eq!(model.model, turns[0]["model"]);
 }

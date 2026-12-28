@@ -448,7 +448,7 @@ async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(ap
         let (status, body) = start(&s, task).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     }
-    // What follows the copy (the model guard, the implementer's turn) is not this test's concern; the copy is.
+    // What follows the copy (the implementer's turn) is not this test's concern; the copy is.
     created(&s, 2).await;
 
     let orders = creates(&s);

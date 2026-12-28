@@ -390,13 +390,9 @@ async fn an_older_seed_waits_for_a_newer_one_that_holds_every_merge() {
         let name = reserved(&id).await.unwrap();
         let copy = db::instances::by_name(project, &name).await.unwrap();
         let shown = show(&s, &id).await;
-        // The copy passed the blocker check: what stopped it next is the model guard, which this Hub's offline NATS
-        // cannot write, never its blockers or its base.
+        // The copy passed the blocker check, and the task runs on it.
         assert_eq!(shown["start_waiting"], Value::Null, "{shown}");
-        assert_eq!(
-            shown["attention"]["message"], "The task model guard could not be verified or changed.",
-            "{shown}"
-        );
+        assert_eq!(shown["status"], "running", "{shown}");
         let copy = copy.expect("the second copy stays the task's");
         assert_eq!(copy.starting_commit.as_deref(), Some(C3));
     })

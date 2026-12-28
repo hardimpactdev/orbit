@@ -334,7 +334,7 @@ export const catalog: Record<Topology, Proof[]> = {
     {
       test: "ai-router/provider-rollout",
       chart: "node/provider-rollout",
-      covers: ["ai-router/setup", "ai-router/model-pin", "ai-router/model-release", "ai-router/task-guard"],
+      covers: ["ai-router/setup", "ai-router/model-pin", "ai-router/model-release"],
       seconds: 350,
       conn: true,
     },

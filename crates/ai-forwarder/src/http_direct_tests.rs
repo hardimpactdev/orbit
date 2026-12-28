@@ -1,13 +1,11 @@
-//! The forwarder's last hop, end to end over loopback, with the node's real [`Access`] state, a stand-in AI router and a
-//! stand-in Hub relay:
+//! The forwarder's last hop, end to end over loopback, with the node's real [`Access`] state and a stand-in AI router:
 //! - a node with a router key sends a request straight to the router, with its key in place of the Instance's;
-//! - a node without one still goes through the Hub's relay, once the Hub verified the credential;
-//! - a revoked or destroyed Instance is refused at once and reaches neither;
-//! - a denied guard and a filtered model list work the same on both ways;
+//! - a node without one, or without a state, refuses it;
+//! - a revoked or destroyed Instance is refused at once and never reaches the router;
+//! - neither a request nor a running stream needs the Hub;
 //! - a reply of a fixed length keeps its `Content-Length`.
 
 use std::{
-    collections::BTreeSet,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -16,22 +14,17 @@ use std::{
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
-    sync::watch,
 };
 
-use super::{Authentication, Forwarder, PeerIdentity};
+use super::{BridgeState, Forwarder, PeerIdentity};
 use crate::{
-    Access, CredentialDecision, CredentialVerifier, Guards, InstanceCredential, Pending, Snapshot,
-    TaskGuardDecision, TaskGuards,
+    Access, CredentialDecision, CredentialVerifier, InstanceCredential, Pending,
     access::tests::{key, open, sealed, state},
 };
 
 const NODE_KEY: &str = "orbit-node-synthetic-key";
 const LIST: &str = r#"{"data":[{"id":"grok"},{"id":"claude-x"}]}"#;
 const INFERENCE: &str = r#"{"model":"claude-x"}"#;
-
-/// The Hub's guard decision for a model, or for discovery.
-type Guard = fn(Option<&str>) -> TaskGuardDecision;
 
 /// A server that answers each request with the same raw reply and keeps what it received.
 #[derive(Clone)]
@@ -89,78 +82,36 @@ fn fixed(status: &str, body: &str) -> String {
     )
 }
 
-/// The Hub: whom it verifies, how it guards, and how often it was asked for a credential.
-struct Hub {
-    decision: fn(i64) -> CredentialDecision,
-    guard: Mutex<Guard>,
-    verified: Mutex<usize>,
-    /// Runs while the guard is asked, after the credential was admitted.
-    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
+/// The Hub is away: it answers nothing, and no model request may ask it.
+struct Away;
 
-impl CredentialVerifier for Arc<Hub> {
-    fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
-        *self.verified.lock().unwrap() += 1;
-        let decision = (self.decision)(credential.instance_id().unwrap());
-        Box::pin(std::future::ready(decision))
-    }
-}
-
-impl TaskGuards for Arc<Hub> {
-    fn check<'a>(
-        &'a self,
-        container: &'a str,
-        model: Option<&'a str>,
-    ) -> Pending<'a, TaskGuardDecision> {
-        assert_eq!(container, "instance-7");
-        if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
-            meanwhile();
-        }
-        let decision = (self.guard.lock().unwrap())(model);
-        Box::pin(std::future::ready(decision))
+impl CredentialVerifier for Away {
+    fn verify<'a>(&'a self, _: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
+        panic!("a model request asked the Hub")
     }
 }
 
 struct Node {
     access: Arc<Access>,
-    hub: Arc<Hub>,
-    guards: watch::Sender<Option<Snapshot>>,
     router: Server,
-    relay: Server,
     address: SocketAddr,
 }
 
 impl Node {
-    /// A node of Instance 7 that has not heard of a router yet.
+    /// A node of Instance 7 that has not heard from the Hub yet.
     async fn start(reply: impl Into<String>) -> Self {
-        let reply = reply.into();
-        let (router, relay) = (
-            Server::start(reply.clone()).await,
-            Server::start(reply).await,
-        );
-        let hub = Arc::new(Hub {
-            decision: |instance_id| CredentialDecision::Verified {
-                instance_id,
-                guarded: false,
-            },
-            guard: Mutex::new(|_| TaskGuardDecision::Allow),
-            verified: Mutex::default(),
-            meanwhile: Mutex::default(),
-        });
-        let (guards, snapshot) = watch::channel(Some(Snapshot {
-            hub_credentials: true,
-            origin: Some(relay.address),
-            guards: Guards::default(),
-        }));
+        Self::beside(Server::start(reply).await).await
+    }
+
+    async fn beside(router: Server) -> Self {
         let access = Arc::<Access>::default();
-        let forwarder = Forwarder::with(
-            Authentication::Issued(Arc::new(Arc::clone(&hub))),
-            "proof",
-            snapshot,
-            Arc::new(Arc::clone(&hub)),
-        )
-        .unwrap()
-        .with_direct(Arc::clone(&access))
+        let forwarder = Forwarder::new(Away, Arc::clone(&access), || {
+            Box::pin(std::future::ready(Some(BridgeState {
+                models: true,
+                origin: None,
+                proof: "proof".into(),
+            })))
+        })
         .unwrap()
         .with_peer_identity(|_| {
             Box::pin(async { PeerIdentity::Container("instance-7".to_owned()) })
@@ -170,10 +121,7 @@ impl Node {
         tokio::spawn(forwarder.serve(listener, |_| true));
         Self {
             access,
-            hub,
-            guards,
             router,
-            relay,
             address,
         }
     }
@@ -194,23 +142,18 @@ impl Node {
         assert!(self.access.replace(next, &open));
     }
 
-    fn guard(&self, guard: Guard) {
-        *self.hub.guard.lock().unwrap() = guard;
-    }
-
-    async fn send(&self, method: &str, path: &str, headers: &str, body: &str) -> String {
+    async fn open(&self, method: &str, path: &str, headers: &str, body: &str) -> TcpStream {
         let mut guest = TcpStream::connect(self.address).await.unwrap();
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: bridge\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
             body.len()
         );
         guest.write_all(request.as_bytes()).await.unwrap();
-        let mut answer = String::new();
-        tokio::time::timeout(Duration::from_secs(5), guest.read_to_string(&mut answer))
-            .await
-            .expect("answer")
-            .unwrap();
-        answer
+        guest
+    }
+
+    async fn send(&self, method: &str, path: &str, headers: &str, body: &str) -> String {
+        rest(self.open(method, path, headers, body).await).await
     }
 
     async fn infer(&self, key: &InstanceCredential) -> String {
@@ -218,26 +161,19 @@ impl Node {
             .await
     }
 
-    async fn list(&self) -> String {
-        self.send("GET", "/v1/models", &bearer(&key(7, 'A')), "")
-            .await
-    }
-
     #[track_caller]
     fn no_router(&self) {
         assert_eq!(self.router.take().len(), 0, "the router was reached");
     }
+}
 
-    #[track_caller]
-    fn no_relay(&self) {
-        assert_eq!(self.relay.take().len(), 0, "the Hub's relay was reached");
-    }
-
-    #[track_caller]
-    fn reached_nothing(&self) {
-        self.no_router();
-        self.no_relay();
-    }
+async fn rest(mut guest: TcpStream) -> String {
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(5), guest.read_to_string(&mut answer))
+        .await
+        .expect("answer")
+        .unwrap();
+    answer
 }
 
 fn bearer(key: &InstanceCredential) -> String {
@@ -288,8 +224,6 @@ async fn a_node_with_a_router_key_sends_it_in_place_of_the_instances_credential(
         assert!(!request.contains(own.expose()));
         assert!(!lower.contains("cookie") && !lower.contains(crate::NODE_PROOF));
     }
-    node.no_relay();
-    assert_eq!(*node.hub.verified.lock().unwrap(), 0, "the node decided");
 }
 
 /// Hyper sends a body of unknown length in chunks. A client that counts on the length then reads the framing as content.
@@ -304,26 +238,41 @@ async fn a_fixed_length_reply_of_the_router_is_not_sent_in_chunks() {
 }
 
 #[tokio::test]
-async fn only_a_node_without_a_router_key_uses_the_hubs_relay() {
-    let node = Node::start(fixed("200 OK", "{}")).await;
-    let own = key(7, 'A');
-    assert!(node.infer(&own).await.starts_with("HTTP/1.1 200"));
-    let [request] = node.relay.take().try_into().unwrap();
-    assert!(request.starts_with("POST /__orbit/ai-router/v1/responses "));
-    assert!(request.contains("proof") && !request.contains(own.expose()));
-    node.no_router();
-    assert_eq!(*node.hub.verified.lock().unwrap(), 1, "the Hub decided");
-
-    // The key arrives.
-    node.load(1);
-    assert!(node.infer(&own).await.starts_with("HTTP/1.1 200"));
-    assert_eq!(node.router.take().len(), 1);
-    node.no_relay();
+async fn the_model_list_passes_as_the_router_sent_it() {
+    let node = Node::with_router(fixed("200 OK", LIST)).await;
+    for path in ["/v1/models", "/v1/models?client_version=0.177.1"] {
+        let answer = node.send("GET", path, &bearer(&key(7, 'A')), "").await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.ends_with(LIST), "{answer}");
+    }
+    assert_eq!(node.router.take().len(), 2);
 }
 
-/// The Hub would verify every credential here, so a refusal is the node's own.
 #[tokio::test]
-async fn a_revoked_or_destroyed_instance_reaches_neither_the_router_nor_the_relay() {
+async fn a_node_without_a_state_or_a_router_key_refuses_model_requests() {
+    let node = Node::start(fixed("200 OK", "{}")).await;
+    let own = key(7, 'A');
+    refused(
+        &node.infer(&own).await,
+        503,
+        "model_credentials_unavailable",
+    );
+
+    let mut waiting = state(1, &[&own]);
+    waiting.router = None;
+    waiting.router_pending = true;
+    node.access.replace(waiting, &open);
+    refused(&node.infer(&own).await, 503, "model_router_unavailable");
+    node.no_router();
+
+    // The key arrives.
+    node.load(2);
+    assert!(node.infer(&own).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(node.router.take().len(), 1);
+}
+
+#[tokio::test]
+async fn a_revoked_or_destroyed_instance_never_reaches_the_router() {
     let node = Node::with_router(fixed("200 OK", "{}")).await;
     let own = key(7, 'A');
     refused(&node.infer(&key(7, 'B')).await, 401, "invalid_model_key");
@@ -334,107 +283,97 @@ async fn a_revoked_or_destroyed_instance_reaches_neither_the_router_nor_the_rela
     node.access.replace(revoked, &open);
     refused(&node.infer(&own).await, 401, "model_key_revoked");
 
-    // Its destroy started on the node, also on one that has no router key.
+    // Its destroy started on the node, also on one that lost its connection.
     node.load(3);
     node.access.evict(7);
     refused(&node.infer(&own).await, 401, "model_key_revoked");
     node.access.forget();
     refused(&node.infer(&own).await, 401, "model_key_revoked");
-    node.reached_nothing();
-    assert_eq!(*node.hub.verified.lock().unwrap(), 0);
+    node.no_router();
 }
 
-/// Reading the body and asking the guard take a while, and the Instance can be gone by then.
+/// What ends a credential on the node.
+type End = fn(&Access);
+
+/// Reading the body can take a while, and the Instance can be gone by then.
 #[tokio::test]
 async fn a_credential_that_ends_during_the_request_is_refused_before_the_last_hop() {
-    let node = Node::with_router(fixed("200 OK", "{}")).await;
-    let own = key(7, 'A');
-    let during = |change: fn(&Access)| {
-        let access = Arc::clone(&node.access);
-        *node.hub.meanwhile.lock().unwrap() = Some(Box::new(move || change(&access)));
-    };
-    during(|access| access.evict(7));
-    refused(&node.infer(&own).await, 401, "model_key_revoked");
-    node.access.readmit(7);
-    during(Access::forget);
-    let answer = node.infer(&own).await;
-    refused(&answer, 503, "model_credentials_unavailable");
-    node.reached_nothing();
-}
-
-/// The same denials and the same filtered list, whichever way the request takes.
-#[tokio::test]
-async fn guards_hold_on_the_direct_way_as_on_the_relay() {
-    for direct in [false, true] {
-        let node = Node::start(fixed("200 OK", LIST)).await;
-        if direct {
-            node.load(1);
-        }
-        let own = key(7, 'A');
-        let denials: [(Guard, u16, &str); 4] = [
-            (|_| TaskGuardDecision::ModelDenied, 403, "model_not_allowed"),
-            (
-                |_| TaskGuardDecision::QuotaExceeded,
-                429,
-                "model_quota_exceeded",
-            ),
-            (
-                |_| TaskGuardDecision::InstanceDenied,
-                403,
-                "model_instance_refused",
-            ),
-            (
-                |_| TaskGuardDecision::Unavailable,
-                503,
-                "model_guards_unavailable",
-            ),
-        ];
-        for (guard, status, code) in denials {
-            node.guard(guard);
-            refused(&node.infer(&own).await, status, code);
-            node.reached_nothing();
-        }
-
-        node.guard(|model| {
-            assert_eq!(model, None);
-            TaskGuardDecision::Filter {
-                models: BTreeSet::from(["grok".to_owned()]),
-            }
-        });
-        let answer = node.list().await;
-        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        assert!(answer.ends_with(r#"{"data":[{"id":"grok"}]}"#), "{answer}");
-        assert_eq!(node.router.take().len(), usize::from(direct));
-        assert_eq!(node.relay.take().len(), usize::from(!direct));
-
-        // The node's own policy applies too, and without any policy nothing is known.
-        node.guard(|_| TaskGuardDecision::Allow);
-        node.guards.send_modify(|snapshot| {
-            let guards = &mut snapshot.as_mut().unwrap().guards;
-            guards.models = [("instance-7".to_owned(), BTreeSet::from(["grok".to_owned()]))].into();
-        });
-        refused(&node.infer(&own).await, 403, "model_not_allowed");
-        node.guards.send_replace(None);
-        refused(&node.infer(&own).await, 503, "model_guards_unavailable");
-        node.reached_nothing();
+    let ends: [(End, u16, &str); 2] = [
+        (|access| access.evict(7), 401, "model_key_revoked"),
+        (Access::forget, 503, "model_credentials_unavailable"),
+    ];
+    for (end, status, code) in ends {
+        let node = Node::with_router(fixed("200 OK", "{}")).await;
+        let mut guest = TcpStream::connect(node.address).await.unwrap();
+        // The door asks for the body only once it admitted the credential.
+        let head = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: bridge\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: {}\r\n{}\r\n",
+            INFERENCE.len(),
+            bearer(&key(7, 'A'))
+        );
+        guest.write_all(head.as_bytes()).await.unwrap();
+        let mut ready = [0; 25];
+        tokio::time::timeout(Duration::from_secs(5), guest.read_exact(&mut ready))
+            .await
+            .expect("the door admitted the request")
+            .unwrap();
+        assert_eq!(&ready, b"HTTP/1.1 100 Continue\r\n\r\n");
+        end(&node.access);
+        guest.write_all(INFERENCE.as_bytes()).await.unwrap();
+        refused(&rest(guest).await, status, code);
+        node.no_router();
     }
 }
 
-/// The tag comes with the node's own copy of the credential, so a guard that answers as if there was none opens nothing.
+/// A Hub that restarts leaves the node its state, and one that is unreachable takes it away. A stream that runs goes on
+/// either way, and with the state so does every new request: nothing here ever asks the Hub.
 #[tokio::test]
-async fn a_guarded_instance_never_gets_an_unfiltered_list_from_the_router() {
-    let node = Node::with_router(fixed("200 OK", LIST)).await;
-    let mut tagged = state(2, &[&key(7, 'A')]);
-    tagged.credentials.get_mut(&7).unwrap().guarded = true;
-    tagged.router = Some(sealed(&format!("http://{}", node.router.address), NODE_KEY));
-    node.access.replace(tagged, &open);
-    refused(&node.list().await, 503, "model_guards_unavailable");
-    node.reached_nothing();
-    assert!(node.infer(&key(7, 'A')).await.starts_with("HTTP/1.1 200"));
+async fn a_stream_goes_on_while_the_hub_restarts_or_is_unreachable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = Node::beside(Server {
+        address: listener.local_addr().unwrap(),
+        received: Arc::default(),
+    })
+    .await;
+    node.load(1);
+    let own = key(7, 'A');
+    let stream = async || {
+        let guest = node
+            .open("POST", "/v1/responses", &bearer(&own), INFERENCE)
+            .await;
+        let (mut router, _) = listener.accept().await.unwrap();
+        read_request(&mut router).await;
+        router
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nfirst\n\n\r\n")
+            .await
+            .unwrap();
+        (guest, router)
+    };
+    let (mut before, mut upstream) = stream().await;
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"first\n\n\r\n") {
+        seen.push(before.read_u8().await.unwrap());
+    }
+    // The Hub process restarts. The node holds its state, and a new request goes through.
+    let (during, mut second) = stream().await;
+    // Now the node loses its connection too.
+    node.access.forget();
+    for (guest, router) in [(before, &mut upstream), (during, &mut second)] {
+        router
+            .write_all(b"6\r\nlast\n\n\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(rest(guest).await.contains("last\n\n"));
+    }
+    // Until it is back the node cannot hear of a revocation, so it starts nothing new.
+    refused(
+        &node.infer(&own).await,
+        503,
+        "model_credentials_unavailable",
+    );
 }
 
-/// The guest cannot act on the node's key, so a router that refuses it never answers as if the guest's key were wrong,
-/// and the request does not go out again through the Hub.
+/// The guest cannot act on the node's key, so a router that refuses it never answers as if the guest's key were wrong.
 #[tokio::test]
 async fn a_router_that_refuses_the_node_or_is_away_answers_unavailable() {
     for status in ["401 Unauthorized", "403 Forbidden", "302 Found"] {
@@ -443,7 +382,6 @@ async fn a_router_that_refuses_the_node_or_is_away_answers_unavailable() {
         refused(&answer, 502, "model_router_unavailable");
         assert!(!answer.contains(NODE_KEY));
         assert_eq!(node.router.take().len(), 1);
-        node.no_relay();
     }
     let node = Node::with_router(fixed("200 OK", "{}")).await;
     let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -457,5 +395,5 @@ async fn a_router_that_refuses_the_node_or_is_away_answers_unavailable() {
         502,
         "model_router_unavailable",
     );
-    node.reached_nothing();
+    node.no_router();
 }

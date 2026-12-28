@@ -377,13 +377,13 @@ impl<'a> Management<'a> {
     /// Adds and removes node keys in the router's list, and leaves every other key as it is.
     ///
     /// A list without a key turns the router's client authentication off, and the first key turns it on. The Hub's own
-    /// client key `relay` goes along only then: it worked on the open router, and the Hub's relay still sends it. A closed
+    /// client key `own` goes along only then: it worked on the open router, so it keeps working. A closed
     /// list without it is its operator's decision, such as a key they revoked, and stays that way.
     pub(crate) async fn change_client_keys(
         &self,
         add: &[Secret],
         remove: &[Secret],
-        relay: Option<&Secret>,
+        own: Option<&Secret>,
     ) -> Result<(), FetchError> {
         self.edit_client_keys(|current| {
             let mut next: Vec<String> = current
@@ -392,7 +392,7 @@ impl<'a> Management<'a> {
                 .cloned()
                 .collect();
             if open(current) {
-                next.extend(relay.map(|key| key.expose().to_owned()));
+                next.extend(own.map(|key| key.expose().to_owned()));
             }
             for key in add {
                 if !next.iter().any(|held| held == key.expose()) {

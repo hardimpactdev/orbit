@@ -21,7 +21,6 @@ pub use catalog::{resolve_model_family, task_model_family};
 pub use credentials::InstanceCredentials;
 #[cfg(feature = "test-fixtures")]
 pub use orbit_hub_core::testing::SnapshotFixture;
-pub use task_guard::TaskPolicy;
 
 use std::time::Duration;
 
@@ -94,11 +93,6 @@ impl Extension for AiRouter {
         );
         route.http_only("ai-router:model:release");
         route.post(
-            "ai-router:task-guard",
-            "/ai-router/task-guard",
-            task_guard::route,
-        );
-        route.post(
             "ai-router:account:enable",
             "/ai-router/accounts/{account}/enable",
             api::enable,
@@ -114,10 +108,6 @@ impl Extension for AiRouter {
             compatibility::usage,
         );
         route.http_only("ai-router:collector:snapshot");
-    }
-
-    fn node_routes(&self, router: &mut laravel::routing::Router) {
-        forwarding::routes(router);
     }
 
     fn teardown_instance(&self, instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
@@ -156,7 +146,6 @@ impl Extension for AiRouter {
     fn services(&self, services: &mut Registrar) {
         services.instance(runtime::Collector::default());
         services.instance(node_access::NodeAccess::default());
-        services.instance(forwarding::Relay::default());
         services.instance(forwarding::GuardResponder::default());
         #[cfg(feature = "test-fixtures")]
         services.instance(orbit_hub_core::testing::NodeAccessFixture {

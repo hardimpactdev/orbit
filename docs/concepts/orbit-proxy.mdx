@@ -34,7 +34,7 @@ Containers reach loopback, the bridge address and private routing names directly
 
 The Orbit-services door is how an Instance reaches Orbit itself. It takes origin-form requests, and matches them against a fixed route table:
 
-- **Models:** the [AI Router](/concepts/ai-router#container-model-forwarder) model routes. The door checks the Instance's placeholder key, applies its task model guard and budget, and sends the request to the AI Router with the node's own router key. While the node has no router key, the Hub relays the request.
+- **Models:** the [AI Router](/concepts/ai-router#container-model-forwarder) model routes. The door checks the Instance's placeholder key and sends the request to the AI Router with the node's own router key.
 - **Annotations:** the annotation routes listed in [Routes the door forwards](/concepts/annotations#routes-the-door-forwards). The door forwards each request as the host, with its node proof and the calling Instance's ID, and the Hub narrows the caller to that Instance. Annotation routes are planned.
 - **Devices** (Linux hosts): two routes that let agents use [the devices of granted Macs](/concepts/instance-devices). The door asks the Hub before every operation and connects to the Mac itself. The guest never receives a token or an address.
 
@@ -73,7 +73,7 @@ Each entry is a hostname. An entry without a leading dot (`api.github.com`) matc
 
 The Hub publishes a complete policy for each Linux node when a list or Instance placement changes. The node checks that every part of a snapshot arrived before saving a newer revision. It retains that policy through disconnects and reboots. During transfer, the destination must have the Instance’s policy before it starts the guest. If the transfer rolls back, the Hub removes the destination entry. Before the first snapshot, the internet door allows public IPv4. A refused hostname returns `403 egress.domain_not_allowed`. The proxy logs the Instance ID, hostname and reason. The Hub has no exemption.
 
-The Project allow list is separate from the Project's `external_domains`, which tell [annotations](/concepts/annotations) which outside domains belong to the Project's app and grant no network access. Egress allow lists work whether or not [AI Router](/concepts/ai-router) is enabled. Model access and budgets stay with AI Router and its task model guard.
+The Project allow list is separate from the Project's `external_domains`, which tell [annotations](/concepts/annotations) which outside domains belong to the Project's app and grant no network access. Egress allow lists work whether or not [AI Router](/concepts/ai-router) is enabled. Model access stays with AI Router.
 
 ## Mac hosts
 

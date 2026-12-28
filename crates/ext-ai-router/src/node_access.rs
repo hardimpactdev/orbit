@@ -6,7 +6,7 @@
 //! sequence: a state is read and sent inside it, and a change is recorded before its update takes a place, so a node that
 //! applies them in order ends with the record.
 //!
-//! The Hub's relay and the guards of [`crate::forwarding`] stay beside it: a node without a router key still uses them.
+//! A state also names the Hub's own address, for the annotation and device requests a node forwards.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -152,6 +152,7 @@ impl NodeAccess {
         let mut sent = self.sent.lock().await;
         let mut state = AccessState {
             version: self.advance(&mut sent),
+            origin: host.node_http_address(),
             router: None,
             router_pending: false,
             credentials: BTreeMap::new(),
@@ -255,20 +256,22 @@ pub(crate) async fn issued(
     access.send(host, &mut sent, node, change).await;
 }
 
-/// Tells the node that holds the Instance's credential that its guard tag changed or that it ended. Any other node learns
-/// nothing new: what it asks for next has the record as it is then.
-pub(crate) async fn changed(host: &dyn Host, instance_id: i64, change: AccessChange) {
+/// Tells the node that holds the Instance's credential that it ended. Any other node learns nothing new: what it asks for
+/// next has the record as it is then.
+pub(crate) async fn revoked(host: &dyn Host, instance_id: i64) {
     let Some(access) = NodeAccess::current().await else {
         return;
     };
     let mut sent = access.sent.lock().await;
-    let node = if matches!(change, AccessChange::Revoked { .. }) {
-        sent.told.remove(&instance_id)
-    } else {
-        sent.told.get(&instance_id).cloned()
-    };
-    if let Some(node) = node {
-        access.send(host, &mut sent, &node, change).await;
+    if let Some(node) = sent.told.remove(&instance_id) {
+        access
+            .send(
+                host,
+                &mut sent,
+                &node,
+                AccessChange::Revoked { instance_id },
+            )
+            .await;
     }
 }
 

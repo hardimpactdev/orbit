@@ -19,7 +19,7 @@ curl -s -X POST "$HUB/api/v1/tasks/1/cancel"
 - **Task lock.** If another Operation holds the task, including a start creating its copy, wait for that Operation to finish before retrying.
 - **Pull request.** Orbit dequeues the task’s open pull request if needed and closes it through the GitHub App. A temporary GitHub failure stops teardown with `github.unavailable`. If GitHub reports the merge into the default branch, Orbit records it, schedules completion and refuses cancellation with `tasks.not_cancellable`.
 - **Missing or unrelated pull request.** If the App repository is permanently unavailable, the pull request is missing or it belongs to another repository or author, Orbit warns and proceeds without closing it.
-- **Teardown.** After the [work check](#unsaved-work), Orbit destroys the Instance and its model guard, cancels open subtasks and clears reservations, waits and queue entries. A queued start cannot resume after cancellation. A merge recorded during teardown wins and the task ends completed.
+- **Teardown.** After the [work check](#unsaved-work), Orbit destroys the Instance, cancels open subtasks and clears reservations, waits and queue entries. A queued start cannot resume after cancellation. A merge recorded during teardown wins and the task ends completed.
 
 ### After cancellation
 

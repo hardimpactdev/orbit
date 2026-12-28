@@ -1,5 +1,8 @@
-//! Hub model forwarding, for nodes without a router key of their own ([`crate::node_access`]). Only this process decrypts
-//! the Hub's own client key.
+//! What the Hub answers a node's agent about model forwarding: whether it is active, and the Instance credentials. The
+//! nodes send model requests to the AI router themselves ([`crate::node_access`]).
+//!
+//! Agents of the previous release also ask for guards before each model request. The Hub restricts no Instance any more,
+//! so [`GuardResponder`] answers them an empty policy and `Allow`, until no such agent is left.
 //!
 //! The node's bootstrap snapshot reports `hub_credentials` when the Hub answers Fetch and Verify
 //! for it. A Mac keeps seed placeholders until this fact is true. Eligibility comes from a recorded
@@ -12,150 +15,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use axum::{
-    body::{Body, Bytes},
-    http::{Response, StatusCode, Uri},
-};
-use laravel::{container::Inject, crypt::Encrypted, http::middleware::LimitBody, routing::Router};
-use orbit_ai_forwarder::{
-    CredentialDecision, CredentialRequest, Guards, RELAY_PATH, Route, Snapshot, authorize,
-    request_headers, response_headers, route,
-};
+use axum::body::Bytes;
+use laravel::container::Inject;
+use orbit_ai_forwarder::{CredentialDecision, CredentialRequest, Guards, Snapshot};
 use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
 
-/// The shared HTTP pool for model requests. Redirects and host proxy variables cannot forward the credential.
-#[derive(Debug)]
-pub(crate) struct Relay {
-    http: Result<reqwest::Client, reqwest::Error>,
-}
-
-impl Default for Relay {
-    fn default() -> Self {
-        Self {
-            // A model can think for minutes before its first byte, so only a stalled upstream times out.
-            http: orbit_http::hardened_client(
-                std::time::Duration::from_secs(5),
-                std::time::Duration::from_secs(600),
-            )
-            .build(),
-        }
-    }
-}
-
-pub(crate) fn routes(router: &mut Router) {
-    let path = format!("{RELAY_PATH}/{{*model_path}}");
-    // Match MAX_JSON in the node's AI forwarder (crates/ai-forwarder/src/http.rs).
-    let limit = LimitBody::megabytes(32);
-    router.get(&path, forward).middleware(limit);
-    router.post(&path, forward).middleware(limit);
-}
-
-async fn forward(
-    host: Inject<dyn Host>,
-    relay: Inject<Relay>,
-    request: laravel::http::Request,
-) -> HostResult<Response<Body>> {
-    let request = request.into_http();
-    if !host.extension_enabled(crate::SLUG).await? {
-        return Err(Refusal::new(
-            503,
-            "ai_router.disabled",
-            "AI Router is disabled.",
-        ));
-    }
-    let path: Uri = request
-        .uri()
-        .path_and_query()
-        .and_then(|path| path.as_str().strip_prefix(RELAY_PATH))
-        .and_then(|path| path.parse().ok())
-        .ok_or_else(unknown_route)?;
-    let route = route(request.method(), &path).ok_or_else(unknown_route)?;
-    let row = host
-        .database()?
-        .query("SELECT router_url, client_key FROM ai_router_setups WHERE id = 1")
-        .select_one()
-        .await
-        .map_err(crate::lifecycle::database_error)?
-        .ok_or_else(unconfigured)?;
-    let base: String = row.try_get(0).map_err(crate::lifecycle::database_error)?;
-    let client_key: Option<Encrypted<String>> =
-        row.try_get(1).map_err(crate::lifecycle::database_error)?;
-    let client_key = client_key.ok_or_else(unconfigured)?;
-    let http = relay.http.as_ref().map_err(|_| upstream_failed())?;
-    let (parts, body) = request.into_parts();
-    let response = send(
-        http,
-        &base,
-        &client_key.into_inner(),
-        route,
-        &path,
-        parts,
-        body,
-    )
-    .await?;
-    Ok(response)
-}
-
-async fn send(
-    http: &reqwest::Client,
-    base: &str,
-    key: &str,
-    route: Route<'_>,
-    path: &Uri,
-    parts: axum::http::request::Parts,
-    body: Body,
-) -> HostResult<Response<Body>> {
-    let mut headers = request_headers(&parts.headers);
-    authorize(&mut headers, &route, path, key).map_err(|_| unconfigured())?;
-    let mut request = http
-        .request(parts.method, format!("{base}{path}"))
-        .headers(headers);
-    if route != Route::Models {
-        request = request.body(reqwest::Body::wrap_stream(body.into_data_stream()));
-    }
-    let upstream = request.send().await.map_err(|_| upstream_failed())?;
-    if upstream.status().is_redirection()
-        || matches!(
-            upstream.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        )
-    {
-        return Err(upstream_failed());
-    }
-    let upstream_status = upstream.status();
-    let upstream_headers = response_headers(upstream.headers());
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
-    *response.status_mut() = upstream_status;
-    *response.headers_mut() = upstream_headers;
-    Ok(response)
-}
-
-fn unknown_route() -> Refusal {
-    Refusal::new(
-        404,
-        "ai_router.model_route_not_found",
-        "Model route unavailable.",
-    )
-}
-
-fn unconfigured() -> Refusal {
-    Refusal::new(
-        503,
-        "ai_router.model_relay_unconfigured",
-        "Configure a CLIProxyAPI client key to serve models.",
-    )
-}
-
-fn upstream_failed() -> Refusal {
-    Refusal::new(
-        502,
-        "ai_router.model_upstream_unavailable",
-        "CLIProxyAPI could not serve the model request.",
-    )
-}
-
-/// Subscriptions for forwarding activation, guard snapshots, and task guard admission.
+/// Subscriptions for forwarding activation, and for the guard snapshots and checks of agents of the previous release.
 #[derive(Default)]
 pub(crate) struct GuardResponder {
     worker: tokio::sync::Mutex<Option<Worker>>,
@@ -289,7 +155,7 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
                 }
             }
         };
-        let task_admissions = tasks.serve(64, |request| answer_task(&*host, &store, request));
+        let task_admissions = tasks.serve(64, |request| answer_task(&*host, request));
         tokio::select! {
             biased;
             _ = &mut cancel => (),
@@ -315,16 +181,12 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
     Ok(Worker { stop, done })
 }
 
-async fn answer_task(
-    host: &dyn Host,
-    store: &orbit_ai_forwarder::GuardStore,
-    request: NodeRequest,
-) -> HostResult<()> {
+async fn answer_task(host: &dyn Host, request: NodeRequest) -> HostResult<()> {
     use orbit_ai_forwarder::{TaskGuardDecision, TaskGuardRequest};
 
     let decision = match serde_json::from_slice::<TaskGuardRequest>(&request.payload) {
         Ok(input) if input.instance_id > 0 => {
-            match crate::task_guard::check(host, store, &request.node, &input).await {
+            match crate::task_guard::check(host, &request.node, input.instance_id).await {
                 Ok(decision) => decision,
                 Err(error) => {
                     tracing::warn!(code = error.code, "AI Router task guard unavailable");

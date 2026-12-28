@@ -479,10 +479,6 @@ pub trait Extension: Send + Sync + 'static {
         None
     }
 
-    /// Registers private data-plane routes for authenticated app-dev nodes.
-    /// These routes are outside the operator API and are responsible for checking their extension switch.
-    fn node_routes(&self, _router: &mut laravel::routing::Router) {}
-
     /// Event types available on the fleet and profile subjects, respectively.
     fn live_event_types(&self) -> live::EventTypes {
         live::EventTypes::default()
