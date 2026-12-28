@@ -39,6 +39,47 @@ fn orbit_hub_with(dir: &Path, args: &[OsString], settings: &[(&str, &str)]) -> O
         .unwrap()
 }
 
+/// The release origin's setting as a Hub installed before the rename still has it: its host moves to the current
+/// name with its other settings, after the Hub that reads both is running.
+const FORMER_RELEASE_URL: &str = "ORBIT_GATEWAY_RELEASE_URL";
+
+/// `serve` reads the release origin under its former name when the current one is unset. A Hub that does not has no
+/// origin on such a host: it refuses every Agent rollout (`hub.agent_assets_disabled`) and its release automation
+/// pauses. A process test sees that the value is read by what `serve` says of one that is no HTTPS origin.
+#[test]
+fn serve_reads_the_release_origin_under_its_former_name() {
+    const REFUSED: &str = "ORBIT_HUB_RELEASE_URL must be an HTTPS origin";
+    let serve = |settings: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let output = orbit_hub_with(dir.path(), &["serve".into()], settings);
+        assert!(!output.status.success(), "{output:?}");
+        let refused = String::from_utf8_lossy(&output.stderr).contains(REFUSED);
+        // A setting `serve` refuses ends it before the database exists.
+        assert_eq!(dir.path().join("orbit.db").exists(), !refused, "{output:?}");
+        refused
+    };
+    let (origin, plain) = (
+        "https://releases.example.com",
+        "http://releases.example.com",
+    );
+    assert!(
+        serve(&[(FORMER_RELEASE_URL, plain)]),
+        "the former name is read"
+    );
+    assert!(!serve(&[(FORMER_RELEASE_URL, origin)]));
+    // The current name wins, whatever the former one holds.
+    assert!(!serve(&[
+        ("ORBIT_HUB_RELEASE_URL", origin),
+        (FORMER_RELEASE_URL, plain)
+    ]));
+    assert!(serve(&[
+        ("ORBIT_HUB_RELEASE_URL", plain),
+        (FORMER_RELEASE_URL, origin)
+    ]));
+    // Neither: a Hub without an origin still boots.
+    assert!(!serve(&[]));
+}
+
 #[test]
 fn a_refused_command_line_never_touches_the_database() {
     for (args, message) in [
