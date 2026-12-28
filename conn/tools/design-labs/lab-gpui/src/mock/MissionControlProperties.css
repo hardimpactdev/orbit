@@ -52,12 +52,13 @@
 }
 
 /* The property list. One label column for both pages: 120px, or the longest label when that is
-   wider, so no label is ever cut. Every row is 28px high at every width. */
+   wider, so no label is ever cut. Rows are 28px with 6px between them at every width, whatever
+   stands in them: 34px from one to the next, as on the shipped pages. */
 .panel .mc-properties {
   display: grid;
   flex: none;
   grid-template-columns: minmax(max-content, 120px) minmax(0, 1fr);
-  column-gap: 12px;
+  gap: 6px 12px;
   margin: 0;
   /* The slots start 2.5px early, so the shapes in them stand on the page's inset. */
   padding: 0 var(--page-pad) 0 calc(var(--page-pad) - 2.5px);

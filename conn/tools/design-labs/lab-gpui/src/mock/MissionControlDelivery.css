@@ -1,7 +1,7 @@
 /* One line at every width. Colour belongs to the icons and to the one or two stages that speak. */
 .mc-delivery-line {
   flex: none;
-  padding: 16px var(--page-pad) 8px;
+  padding: var(--page-gap) var(--page-pad) 0;
 }
 .mc-delivery-line h3 {
   margin: 0 0 6px;

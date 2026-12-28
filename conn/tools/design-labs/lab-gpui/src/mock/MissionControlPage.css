@@ -1,7 +1,8 @@
-/* Mission Control's detail pages. One inset and one rhythm for both: the breadcrumbs, the title, the
-   properties, the tabs and their content all start on `--page-pad`. */
+/* Mission Control's detail pages. The breadcrumbs, the title, the properties, the tabs and their
+   content share one inset (`--page-pad`) and one distance from block to block (`--page-gap`). */
 .mc-detail {
   --page-pad: 20px;
+  --page-gap: 20px;
   --mc-good: light-dark(#197447, #77c997);
   --mc-bad: var(--native-errorForeground);
   --mc-warn: var(--native-warningForeground);
@@ -35,7 +36,7 @@
 /* The title wraps beside its actions, which are centred on its first line. */
 .mc-detail-head {
   flex: none;
-  padding: 16px var(--page-pad) 12px;
+  padding: 16px var(--page-pad) var(--page-gap);
 }
 .mc-detail-title {
   display: flex;
@@ -153,7 +154,7 @@
   top: 49px;
   z-index: 2;
   height: 45px;
-  margin-top: 8px;
+  margin-top: var(--page-gap);
   padding-inline: var(--page-pad);
   overflow-x: auto;
   background: var(--bg);
