@@ -595,6 +595,8 @@ impl ConnMacApp {
             self.tab_sync.first_profile = Some(profile);
             return false;
         };
+        // The tabs of an empty workspace belong to no thread, so to no profile: they stay.
+        let owned = self.thread_panels.owner().is_some();
         let mut shown = self.shown_thread_panel();
         self.thread_panels.switch(None, &mut shown);
         let mut next = self.tab_sync.others.remove(&profile).unwrap_or_default();
@@ -606,8 +608,10 @@ impl ConnMacApp {
         self.tab_sync.others.insert(old, left);
         self.tab_sync.latest = None;
         self.tab_sync.scheduled = None;
-        self.right_panel_tabs = RightPanelTabs::default();
-        self.layout.right_panel_open = false;
+        if owned {
+            self.right_panel_tabs = RightPanelTabs::default();
+            self.layout.right_panel_open = false;
+        }
         let scope = self.tab_sync.page_scope();
         let known = self
             .right_panel

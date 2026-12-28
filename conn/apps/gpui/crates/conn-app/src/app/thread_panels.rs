@@ -182,6 +182,8 @@ impl ConnMacApp {
             let sync = other.sync;
             others.insert(other.profile, ProfileTabs { panels, sync });
         }
+        self.thread_panels
+            .number_browsers_with(&mut self.right_panel_tabs);
         self.right_panel.update(cx, |panel, _| {
             for (id, url) in pages {
                 panel.restore_browser(id, url);
@@ -238,7 +240,7 @@ impl ConnMacApp {
 
     /// Writes `thread-panels.json` synchronously on the calling thread when dirty (used right
     /// before relaunching for an update).
-    pub(super) fn flush_thread_panels_sync(&mut self, cx: &gpui_kit::App) {
+    pub(super) fn flush_thread_panels_sync(&mut self, cx: &mut Context<'_, Self>) {
         self.panel_saves.scheduled = None;
         let Some(path) = self
             .panel_saves
@@ -248,6 +250,7 @@ impl ConnMacApp {
         else {
             return;
         };
+        self.note_pages(cx);
         let layout = self.current_thread_panels(cx);
         // A write in flight may hold another layout (A, then B in flight, then A again).
         if self.panel_saves.in_flight.is_none()

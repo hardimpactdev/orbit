@@ -2086,6 +2086,7 @@ impl BrowserPanel {
     pub fn follow(&mut self, url: &str, cx: &mut Context<'_, Self>) {
         if self.leaving.is_none() && same_address(&normalize_url(url), &self.current_url()) {
             self.page_use.follow();
+            self.moved_to = None;
         } else if self.page_use.is_unsaved() {
             self.page_use.stay_behind();
             self.moved_to = Some(normalize_url(url));
@@ -4194,6 +4195,35 @@ mod surface_tests {
     use super::*;
     use gpui_kit::{Modifiers as GpuiModifiers, point};
     use std::time::Instant;
+
+    /// A form that another Mac moved its tab on from is where its tab is again once that Mac comes
+    /// back to it.
+    #[gpui_kit::test]
+    fn a_form_is_in_place_again_when_its_tab_returns(cx: &mut gpui_kit::TestAppContext) {
+        const FORM: &str = "https://example.test/form";
+        const NEXT: &str = "https://example.test/next";
+        let (_, panel) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let tokens = crate::shots::tokens_for("dark-ocean");
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| BrowserPanel::new(tokens, Default::default(), window, cx))
+            })
+            .expect("a window")
+        });
+        let saved = cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.address_changed_for_test(FORM, cx);
+                panel.type_text_for_test();
+                [NEXT, FORM].map(|url| {
+                    panel.follow(url, cx);
+                    assert_eq!(panel.target_url(), FORM, "the form stays");
+                    panel.saved_url()
+                })
+            })
+        });
+        assert_eq!(saved, [NEXT, FORM]);
+    }
 
     #[gpui_kit::test]
     fn legacy_toolbar_exposes_only_inline_actions_and_gates_clicks(

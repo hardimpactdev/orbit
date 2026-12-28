@@ -145,8 +145,10 @@ impl ConnMacApp {
             self.thread_panels
                 .owner_of_browser(id, &self.right_panel_tabs)
         });
-        if from.is_some() && owner.is_none() {
-            // A page whose tab closed, or belongs to a profile that is not bound now.
+        // An empty workspace shows tabs that no thread owns. Any other tab without an owner closed,
+        // or belongs to a profile that is not bound now: what its page still asks for goes nowhere.
+        let shown = |id| self.right_panel_tabs.browser_ids().any(|open| open == id);
+        if owner.is_none() && from.is_some_and(|id| !shown(id)) {
             return;
         }
         self.open_browser_tab_for_owner(owner.as_ref(), url, background, cx);

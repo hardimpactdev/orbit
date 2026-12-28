@@ -860,6 +860,13 @@ impl ThreadPanels {
         self.next_browser = self.next_browser.max(other.next_browser);
     }
 
+    /// Browser ids of these panels and of `shown`, the caller's tabs, start after every id either
+    /// gave out.
+    pub fn number_browsers_with(&mut self, shown: &mut RightPanelTabs) {
+        self.next_browser = self.next_browser.max(shown.next_browser);
+        shown.next_browser = self.next_browser;
+    }
+
     /// Lists every open `(owner, browser_tab_id)` across the shown thread and all parked threads.
     #[must_use]
     pub fn all_browser_tabs(&self, shown: &RightPanelTabs) -> Vec<(PanelOwner, BrowserTabId)> {
@@ -1036,7 +1043,14 @@ impl ThreadPanels {
                     SavedSurface::File { path } => PanelSurface::File(path),
                     SavedSurface::Browser { url } => {
                         self.next_browser += 1;
-                        if let Some(url) = url {
+                        // The page is gone, so the tab goes where it was last known to be: `url`
+                        // may be a form that another device had moved it on from, or a redirect.
+                        // It stands alone where the tab points nowhere safe to share.
+                        let place = match view.as_ref().and_then(|view| view.destination.as_ref()) {
+                            Some(Destination::Url { url }) => Some(url.as_str().to_owned()),
+                            _ => url,
+                        };
+                        if let Some(url) = place {
                             addresses.push((self.next_browser, url));
                         }
                         PanelSurface::Browser(self.next_browser)
@@ -1149,7 +1163,8 @@ impl SavedThreadPanels {
                 };
                 let page = url.as_deref().and_then(Destination::url);
                 match known.find(|tab| tab.kind == TabKind::Browser) {
-                    Some(tab) => tab.destination = tab.destination.take().or(page),
+                    // That build moved only the saved address.
+                    Some(tab) => tab.destination = page,
                     None => added.push(Tab {
                         id: random_tab_id(),
                         kind: TabKind::Browser,
@@ -2220,6 +2235,31 @@ mod tests {
         assert!(shown.tabs.arrived(&terminal), "looking at it opens nothing");
         shown.tabs.open(RightPanelTab::Terminal);
         assert!(!shown.tabs.arrived(&terminal));
+    }
+
+    /// A browser tab comes back where it was last known to be, not where its lost page was. A tab at
+    /// an address that is not safe to share comes back there, on this device alone.
+    #[test]
+    fn thread_tabs_restore_browsers_where_they_point() {
+        let owner = PanelOwner::new("env", "t1");
+        let mut panels = ThreadPanels::default();
+        let mut shown = ThreadPanel::default();
+        panels.switch(Some(owner), &mut shown);
+        let secret = "https://example.test/?token=synthetic-marker";
+        let moved = "https://example.test/moved";
+        for place in [moved, secret] {
+            shown.tabs.new_browser();
+            let id = shown.tabs.active_id().cloned().expect("it shows");
+            shown.tabs.navigate(&id, Destination::url(place));
+        }
+        shown.tabs.new_browser();
+        let pages = [Some("https://example.test/form"), Some(secret), None];
+        let page = |id: BrowserTabId| pages[usize::try_from(id - 1).expect("small")];
+        let saved = panels.save(&shown, |id| page(id).map(str::to_owned));
+        let saved = SavedThreadPanels::from_json(&saved.to_json()).expect("this format");
+        let addresses = ThreadPanels::default().restore(saved, &mut RightPanelTabs::default());
+        let addresses: Vec<_> = addresses.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(addresses, [moved, secret]);
     }
 
     /// Two documents and a file keep their own tabs through a save, the older-tab rewrite every

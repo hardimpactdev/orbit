@@ -1,8 +1,6 @@
 //! What happens to the pages behind shared tabs: who drives them, what they may start, and what a
 //! restart, another profile or a lost answer leaves of them.
 
-use std::time::Instant;
-
 use conn_contract::PreviewAutomationOperation;
 use conn_preview_driver::{Cdp, CdpFuture, EventListener, Subscription};
 
@@ -13,23 +11,6 @@ use crate::preview_host::tests::FakeServer;
 use crate::preview_host::{EnvConnection, panel_tab_id};
 
 const PULLS: &str = crate::panels::addons::PULL_REQUEST_ADDON_ID;
-
-/// The host works on the app's Tokio runtime: polls until `done` holds.
-fn wait_for(
-    cx: &mut TestAppContext,
-    what: &str,
-    mut done: impl FnMut(&mut TestAppContext) -> bool,
-) {
-    let began = Instant::now();
-    loop {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        assert!(began.elapsed() < Duration::from_secs(10), "no {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
 
 /// `mac` hosts its tabs for the agents of the shared thread's server.
 fn host_for_agents(cx: &mut TestAppContext, mac: &Mac) -> Arc<FakeServer> {
@@ -179,15 +160,7 @@ fn another_macs_selection_starts_no_terminal(cx: &mut TestAppContext) {
         let request = json!({
             "requestId": panel, "threadId": THREAD, "panel": panel, "focusWindow": false,
         });
-        let reply = studio.update(cx, |app, cx| {
-            app.dispatch_agent_panel_request_for_test(panel_request(request), Some(NICK), cx)
-        });
-        assert!(
-            futures::executor::block_on(reply)
-                .expect("an answer")
-                .panel
-                .ok
-        );
+        assert!(agent_asks(cx, &studio, request).ok);
     }
     settle(cx);
     studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
@@ -544,12 +517,8 @@ fn the_pull_requests_tab_follows_both_ways(cx: &mut TestAppContext) {
         "addonAction": "call_tool", "addonTool": "open_pull_request", "addonArgs": args,
         "focusWindow": false,
     });
-    let reply = studio.update(cx, |app, cx| {
-        app.dispatch_agent_panel_request_for_test(panel_request(request), Some(NICK), cx)
-    });
-    cx.run_until_parked();
-    let reply = futures::executor::block_on(reply).expect("an answer");
-    assert!(reply.panel.ok, "{:?}", reply.panel.error);
+    let reply = agent_asks(cx, &studio, request);
+    assert!(reply.ok, "{:?}", reply.error);
     settle(cx);
     nick.hear(cx);
     assert_eq!([place(cx, &nick), place(cx, &studio)], [pull(9), pull(9)]);
@@ -619,36 +588,167 @@ fn an_agents_route_in_an_addon_is_shared(cx: &mut TestAppContext) {
     stop_hosting(cx, &nick, &server);
 }
 
-/// A form that stayed behind goes with a restart, and the tab then is where the other Mac took it.
+/// A form that stayed behind goes with a restart, and the tab then is where the other Mac took it:
+/// also when it came back to the form's own page meanwhile, and in both browsers.
 #[gpui_kit::test]
 fn a_restart_goes_where_the_tab_went(cx: &mut TestAppContext) {
-    let (hub, nick, studio) = two_macs(cx);
-    let owner = thread();
-    let id = share_a_page(cx, &nick, &studio, TRAPKAST);
-    studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
-    let theirs = studio.browser(cx, &owner, &id);
-    let form = studio.page(cx, theirs);
-    cx.update(|cx| form.update(cx, |form, _| form.type_text_for_test()));
-    let mine = nick.browser(cx, &owner, &id);
-    type_url(cx, &nick, mine, "https://trapkast.test/next");
-    settle(cx);
-    studio.hear(cx);
-    assert_eq!(
-        studio.address(cx, theirs).as_deref(),
-        Some(TRAPKAST),
-        "the form stays"
-    );
+    const NEXT: &str = "https://trapkast.test/next";
+    const LAST: &str = "https://trapkast.test/last";
+    for declarative in [false, true] {
+        let _mode = crate::panels::set_test_declarative_browser_enabled(Some(declarative));
+        for moves in [&[NEXT][..], &[NEXT, LAST], &[NEXT, TRAPKAST]] {
+            let (hub, nick, studio) = two_macs(cx);
+            let owner = thread();
+            let id = share_a_page(cx, &nick, &studio, TRAPKAST);
+            studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+            let theirs = studio.browser(cx, &owner, &id);
+            let form = studio.page(cx, theirs);
+            cx.update(|cx| form.update(cx, |form, _| form.type_text_for_test()));
+            let mine = nick.browser(cx, &owner, &id);
+            for place in moves {
+                type_url(cx, &nick, mine, place);
+                settle(cx);
+                studio.hear(cx);
+                assert_eq!(studio.page(cx, theirs).entity_id(), form.entity_id());
+                let shows = studio.address(cx, theirs);
+                assert_eq!(shows.as_deref(), Some(TRAPKAST), "the form stays");
+            }
 
-    let folder = tempfile::tempdir().expect("a folder");
-    let studio = studio.restart(cx, folder.path());
-    let writes = hub.writes();
-    studio.hear(cx);
+            let folder = tempfile::tempdir().expect("a folder");
+            let studio = studio.restart(cx, folder.path());
+            let writes = hub.writes();
+            let last = moves.last().copied().expect("a move");
+            for _ in 0..2 {
+                let theirs = studio.browser(cx, &owner, &id);
+                let page = studio.page(cx, theirs);
+                let at = cx.read(|cx| page.read(cx).target_url().to_owned());
+                assert_eq!(at, last, "{moves:?}, declarative: {declarative}");
+                studio.hear(cx);
+                settle(cx);
+            }
+            assert_eq!(hub.writes(), writes);
+            assert_eq!(studio.shared(cx, &owner).tabs[0].destination, url(last));
+        }
+    }
+}
+
+/// A page that only followed and then went to a sign-in screen by itself comes back where its tab
+/// is, not on that screen, in both browsers and also in a thread that does not show.
+#[gpui_kit::test]
+fn a_restart_leaves_a_pages_own_detour(cx: &mut TestAppContext) {
+    const DETOUR: &str = "https://sign-in.test/";
+    for declarative in [false, true] {
+        let _mode = crate::panels::set_test_declarative_browser_enabled(Some(declarative));
+        for shown in [THREAD, OTHER] {
+            let (hub, nick, studio) = two_macs(cx);
+            let owner = thread();
+            let id = share_a_page(cx, &nick, &studio, TRAPKAST);
+            studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+            let theirs = studio.browser(cx, &owner, &id);
+            let page = studio.page(cx, theirs);
+            cx.update(|cx| page.update(cx, |page, cx| page.address_changed_for_test(DETOUR, cx)));
+            settle(cx);
+            assert_eq!(studio.address(cx, theirs).as_deref(), Some(DETOUR));
+            studio.update(cx, |app, cx| app.select_thread(shown, cx));
+
+            let folder = tempfile::tempdir().expect("a folder");
+            let studio = studio.restart(cx, folder.path());
+            let writes = hub.writes();
+            studio.hear(cx);
+            settle(cx);
+            studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+            let theirs = studio.browser(cx, &owner, &id);
+            let page = studio.page(cx, theirs);
+            let at = cx.read(|cx| page.read(cx).target_url().to_owned());
+            assert_eq!(at, TRAPKAST, "{shown}, declarative: {declarative}");
+            assert_eq!(hub.writes(), writes);
+        }
+    }
+}
+
+/// After a restart into an empty workspace, a new browser tab is empty: it takes no page that
+/// waits for a thread of another profile.
+#[gpui_kit::test]
+fn a_new_browser_takes_no_other_profiles_page(cx: &mut TestAppContext) {
+    let (hub, nick, _studio) = two_macs(cx);
+    nick.hear(cx);
+    nick.pick(cx, "right-panel-add-Browser");
+    let id = nick.active_browser(cx);
+    type_url(cx, &nick, id, TRAPKAST);
     settle(cx);
-    let theirs = studio.browser(cx, &owner, &id);
-    let page = studio.page(cx, theirs);
-    let at = cx.read(|cx| page.read(cx).target_url().to_owned());
-    assert_eq!(at, "https://trapkast.test/next");
-    assert_eq!(hub.writes(), writes);
+    nick.read(cx, nick.settings(8));
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("thread-panels.json");
+    nick.update(cx, |app, cx| {
+        app.save_thread_panels_as_for_test(path.clone(), cx);
+    });
+    let (window, app) = mount_app(cx);
+    let mut again = Mac::new(window, app, &hub);
+    again.on_nick = true;
+    again.update(cx, |app, cx| app.clear_thread_for_test(cx));
+    again.start(cx, Some(path), None);
+    assert_eq!(again.selected_thread(cx), None);
+    again.pick(cx, "right-panel-add-Browser");
+    let new = again.active_browser(cx);
+    assert_eq!(again.address(cx, new), None);
+}
+
+/// With no thread or draft on screen, a page's links open beside it, in front or behind. A page
+/// whose tab closed, or whose profile is not bound, opens nothing.
+#[gpui_kit::test]
+fn links_open_without_a_thread(cx: &mut TestAppContext) {
+    let (_hub, nick, _studio) = two_macs(cx);
+    nick.hear(cx);
+    nick.pick(cx, "right-panel-add-Browser");
+    let of_seven = nick.active_browser(cx);
+    let ask = |cx: &mut TestAppContext, from: BrowserTabId, url: &str, background: bool| {
+        let panel = cx.read(|cx| nick.app.read(cx).right_panel_for_test().clone());
+        let event = crate::panels::RightPanelEvent::OpenBrowserTab {
+            url: url.to_owned(),
+            background,
+            from: Some(from),
+        };
+        cx.update(|cx| panel.update(cx, |_, cx| cx.emit(event)));
+        render_frames(cx, nick.window);
+    };
+    let open = |cx: &mut TestAppContext| -> Vec<BrowserTabId> {
+        cx.read(|cx| nick.app.read(cx).right_panel_tabs().browser_ids().collect())
+    };
+    nick.update(cx, |app, cx| app.clear_thread_for_test(cx));
+    assert!(open(cx).is_empty());
+    nick.pick(cx, "right-panel-add-Browser");
+    let opener = nick.active_browser(cx);
+    ask(cx, opener, "https://behind.test/", true);
+    assert_eq!(nick.active_browser(cx), opener, "it opened behind");
+    ask(cx, opener, "https://front.test/", false);
+    let tabs = open(cx);
+    assert_eq!(tabs.len(), 3);
+    assert_eq!(nick.active_browser(cx), tabs[2]);
+    let at = |cx: &mut TestAppContext, id| nick.address(cx, id);
+    assert_eq!(at(cx, tabs[1]).as_deref(), Some("https://behind.test/"));
+    assert_eq!(at(cx, tabs[2]).as_deref(), Some("https://front.test/"));
+
+    nick.update(cx, |app, cx| {
+        app.close_right_panel_tab(&PanelSurface::Browser(tabs[1]), cx);
+    });
+    ask(cx, tabs[1], "https://closed.test/", false);
+    assert_eq!(open(cx), [tabs[0], tabs[2]]);
+
+    // Another profile binds: these tabs are no profile's and stay, and that profile's new tabs
+    // share no id with them.
+    nick.read(cx, nick.settings(8));
+    assert_eq!(open(cx), [tabs[0], tabs[2]]);
+    ask(cx, of_seven, "https://other-profile.test/", false);
+    assert_eq!(open(cx), [tabs[0], tabs[2]]);
+    ask(cx, opener, "https://again.test/", true);
+    let tabs = open(cx);
+    assert_eq!(tabs.len(), 3);
+    nick.update(cx, |app, cx| app.select_thread(THREAD, cx));
+    nick.pick(cx, "right-panel-add-Browser");
+    let of_eight = nick.active_browser(cx);
+    assert!(of_eight != of_seven && !tabs.contains(&of_eight));
+    ask(cx, of_seven, "https://other-profile.test/", false);
+    assert_eq!(open(cx), [of_eight]);
 }
 
 /// A page with typed text outlives the cap on hidden pages. When it goes on by itself, the text is
@@ -713,8 +813,10 @@ fn tabs_from_before_sharing_bring_their_pages(cx: &mut TestAppContext) {
         Some(url) => json!({"kind": "browser", "url": url}),
         None => json!({"kind": "browser"}),
     };
-    // The app before this one saved the shared form without the pages' addresses.
+    // The app before this one saved the shared form without the pages' addresses, or with one its
+    // page has left since.
     let named = |id: &str| json!({"id": id, "kind": "browser"});
+    let left = json!({"id": "two", "kind": "browser", "destination": url("https://left.test/")});
     let folder = tempfile::tempdir().expect("a folder");
     let path = folder.path().join("thread-panels.json");
     let saved = json!({
@@ -727,7 +829,7 @@ fn tabs_from_before_sharing_bring_their_pages(cx: &mut TestAppContext) {
             ],
             "shared": {
                 "environmentId": NICK, "threadId": THREAD, "selected": "one",
-                "tabs": [named("one"), named("two"), named("three"), named("four")],
+                "tabs": [named("one"), left, named("three"), named("four")],
             },
         }, {
             "owner": {"environment": NICK, "thread": "older"},

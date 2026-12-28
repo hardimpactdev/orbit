@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use conn_contract::AgentPanelResponse;
 use conn_desktop::orbit::hub::{BoxFuture, HubMethod};
 use conn_desktop::orbit::{
     HubError, HubRequest, HubResponse, HubTransport, OrbitProfileClient, OrbitProfileSettings,
@@ -323,6 +324,36 @@ impl Mac {
     }
 }
 
+/// Page hosts and agents' calls work on the app's Tokio runtime: polls until `done` holds.
+fn wait_for(
+    cx: &mut TestAppContext,
+    what: &str,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let began = std::time::Instant::now();
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "no {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What `mac` answers an agent that sends `request` from the shared thread's server.
+fn agent_asks(cx: &mut TestAppContext, mac: &Mac, request: Value) -> AgentPanelResponse {
+    let mut reply = mac.update(cx, |app, cx| {
+        app.dispatch_agent_panel_request_for_test(panel_request(request), Some(NICK), cx)
+    });
+    let mut answer = None;
+    wait_for(cx, "answer", |_| {
+        answer = reply.try_recv().ok();
+        answer.is_some()
+    });
+    answer.expect("an answer").panel
+}
+
 /// Lets a change here reach the Hub.
 fn settle(cx: &mut TestAppContext) {
     cx.run_until_parked();
@@ -596,11 +627,8 @@ fn follow_in_the_background(cx: &mut TestAppContext, declarative: bool) {
     let request = json!({
         "requestId": "agent-browser", "threadId": THREAD, "panel": "browser", "focusWindow": false,
     });
-    let reply = studio.update(cx, |app, cx| {
-        app.dispatch_agent_panel_request_for_test(panel_request(request), Some(NICK), cx)
-    });
-    let reply = futures::executor::block_on(reply).expect("an answer");
-    assert!(reply.panel.ok, "{:?}", reply.panel.error);
+    let reply = agent_asks(cx, &studio, request);
+    assert!(reply.ok, "{:?}", reply.error);
     let navigated = cx.update_window(studio.window, |_, window, cx| {
         studio.app.update(cx, |app, cx| {
             app.agent_navigates_for_test(theirs, TRAPKAST, window, cx);
