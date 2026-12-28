@@ -2917,18 +2917,15 @@ pub(crate) async fn end(
     end.check(&task)?;
     if matches!(end, End::Complete) {
         crate::merged::confirm(&host, &task).await?;
+        crate::retries::clear(id).await?;
     }
-    crate::retries::clear(id).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_input(
         end.kind(),
         input.operation_input(id),
         lock,
         Box::pin(async move {
-            if matches!(end, End::Cancel) {
-                store::open_cancel_attempt(id).await?;
-            }
-            close(&worker, id, end, input.check()).await?;
+            run(&worker, id, end, input.check(), Asked::Request).await?;
             if input.force {
                 tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
             }
@@ -2941,6 +2938,16 @@ pub(crate) async fn end(
 /// The Operation of `task:cancel`, and of a cancel its safety wake resumes. Every end of a merged task runs as
 /// `tasks.complete` ([`End::kind`]).
 pub(crate) const CANCEL: &str = "tasks.cancel";
+
+/// Who asked for an end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// An explicit request: a cancel starts a new attempt ([`store::open_cancel_attempt`]) and replaces the task's
+    /// automatic retries, once GitHub answered.
+    Request,
+    /// The Hub itself: a merge, a closed pull request, or a safety wake that resumes an end.
+    Hub,
+}
 
 /// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete`, the end of a merged
 /// pull request (`crate::merged`) and an end its safety wake resumes share it. Unless `check` skips it, the task Instance is
@@ -2956,12 +2963,31 @@ pub(crate) async fn close(
     end: End,
     check: teardown::Check,
 ) -> HostResult<()> {
+    run(worker, id, end, check, Asked::Hub).await
+}
+
+/// [`close`], for whoever `asked`.
+async fn run(
+    worker: &Arc<dyn Host>,
+    id: i64,
+    end: End,
+    check: teardown::Check,
+    asked: Asked,
+) -> HostResult<()> {
     let task = group(id).await?;
     end.check(&task)?;
     let cancels = matches!(end, End::Cancel) && task.ended_at.is_none();
     if cancels {
         // Nothing of the task changes before GitHub answers: a merge wins, and an outage refuses.
         settle_pull_request(worker, &task, PullRequestStep::Read).await?;
+    }
+    if matches!(end, End::Cancel) && asked == Asked::Request {
+        // Not before that answer: a cancel that an outage refused must leave the retries that would go on without it.
+        tasks::transaction(async {
+            crate::retries::clear(id).await?;
+            Ok(store::open_cancel_attempt(id).await?)
+        })
+        .await?;
     }
     // No start attempt still running may bind, wait, retry or release the reservation once the task ends.
     tasks::transaction(async { Ok(store::invalidate_attempt(id).await?) }).await?;
@@ -2999,6 +3025,11 @@ pub(crate) async fn close(
         _ => Ok(()),
     };
     guard().await?;
+    if cancels && check != teardown::Check::Skip {
+        // An earlier hold is settled. It must not outlive a restart after the close: the reconciliation of the closed
+        // pull request finishes this cancel, and leaves a held one to a person.
+        teardown::release_hold(id).await?;
+    }
     if cancels && settle_pull_request(worker, &task, PullRequestStep::Close).await? {
         // An agent may have committed while GitHub closed the pull request.
         guard().await?;

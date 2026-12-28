@@ -805,9 +805,12 @@ async fn a_forced_cancel_reads_and_keeps_nothing_and_still_closes_the_pull_reque
     assert_eq!(status(task).await, TaskStatus::Cancelled);
 }
 
-/// A stored bundle that is no longer what Orbit verified is never taken for a safe copy.
+/// A stored bundle that is no longer what Orbit verified is never taken for a safe copy, and the reconciliation of the
+/// closed pull request does not find that out again and again.
 #[laravel::test(app = app)]
-async fn a_damaged_bundle_never_lets_the_instance_go(_app: Application) {
+async fn a_damaged_bundle_holds_the_cancel_under_its_own_code_and_nothing_repeats_it(
+    _app: Application,
+) {
     let (task, fake) = waiting("awake").await;
     *fake.work_reply.lock().unwrap() = Some(Ok(unpublished(OTHER)));
     crate::recovery::preserve(&*fake, task, INSTANCE, &commit(OTHER))
@@ -819,8 +822,140 @@ async fn a_damaged_bundle_never_lets_the_instance_go(_app: Application) {
         .statement()
         .await
         .unwrap();
+    *queue().await.state.lock().unwrap() = Some(Ok(PullRequestState::ClosedUnmerged));
+    for _ in 0..3 {
+        crate::merged::after_close(fake.host(), task).await.unwrap();
+        settle(&fake).await;
+    }
+    assert_eq!(operations_of(&fake, lifecycle::CANCEL), 1);
+    held_open(&fake, task, "is not the one Orbit verified").await;
+
+    // A person who asks is told the same, by the code that names the damage.
     let refused = cancel(&fake, task).await.unwrap_err();
     assert_eq!(refused.code, "tasks.recovery_damaged");
-    assert!(queue().await.closed.lock().unwrap().is_empty());
-    assert_eq!(calls_of(&fake, "instance_destroy"), 0);
+    assert_eq!(refused.status, 500);
+    assert!(
+        refused.message.contains("Copy the commits out"),
+        "{refused:?}"
+    );
+    held_open(&fake, task, "is not the one Orbit verified").await;
+}
+
+// ---- what a refused or interrupted cancel leaves behind ----
+
+/// Whether the task still has an automatic retry of its publication, and whether its cancel's safety wake is spent.
+async fn allowances(task: i64) -> (bool, bool) {
+    let retry = crate::retries::get(task, crate::retries::RetryKind::Publish)
+        .await
+        .unwrap();
+    let spent = tasks_store::sql(
+        "SELECT safety_wake_cancel_at IS NOT NULL FROM task_instances WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar::<bool>()
+    .await
+    .unwrap()
+    .unwrap();
+    (retry.is_some(), spent)
+}
+
+/// GitHub could not answer an explicit cancel: the task keeps the retry that brings it on without a person.
+#[laravel::test(app = app)]
+async fn a_requested_cancel_replaces_retries_and_the_spent_wake_only_once_github_answered(
+    _app: Application,
+) {
+    let (task, fake) = waiting("asleep").await;
+    crate::retries::record(
+        task,
+        crate::retries::RetryKind::Publish,
+        "GitHub is down.",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tasks_store::request_safety_wake(task, "cancel", Utc::now())
+            .await
+            .unwrap()
+    );
+    tasks_store::clear_wake(task).await.unwrap();
+    tasks_store::clear_teardown(task).await.unwrap();
+    assert_eq!(allowances(task).await, (true, true));
+
+    *queue().await.cancellable.lock().unwrap() = Some(Err(crate::conflict::github_unavailable()));
+    for body in [&b""[..], br#"{"force": true}"#] {
+        requested(&fake, task, body).await;
+        assert_eq!(allowances(task).await, (true, true));
+        untouched(&fake, task).await;
+        assert!(tasks::find(task).await.unwrap().attention.is_none());
+    }
+
+    // Answered: the new attempt has its wake, and the person's request replaces the retry.
+    *queue().await.cancellable.lock().unwrap() = None;
+    requested(&fake, task, b"").await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    assert_eq!(status(task).await, TaskStatus::Cancelled);
+    let retry = crate::retries::get(task, crate::retries::RetryKind::Publish);
+    assert!(retry.await.unwrap().is_none());
+}
+
+/// The first cancel was held, and the repeated one found the work safe and closed the pull request before the Hub
+/// restarted. The old hold is settled by then, so the reconciliation of the closed pull request finishes the cancel.
+#[laravel::test(app = app)]
+async fn a_hold_settled_by_a_repeated_cancel_does_not_strand_it_after_a_restart(_app: Application) {
+    let (task, fake) = waiting("awake").await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(checkout(&|work| work["stashes"] = json!(1))));
+    requested(&fake, task, b"").await;
+    held_open(&fake, task, "1 stash(es)").await;
+
+    // Settled before the close, not with it: GitHub fails right there, and the hold is gone already.
+    *fake.work_reply.lock().unwrap() = Some(Ok(unpublished(OTHER)));
+    *queue().await.close.lock().unwrap() = Some(Err(crate::conflict::github_unavailable()));
+    requested(&fake, task, b"").await;
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+    assert_eq!(heads(task).await, [OTHER]);
+
+    // Held again, then closed, and cut off before the Instance was removed.
+    tasks_store::flag(
+        task,
+        AttentionReason::UnsavedWork,
+        Some("An earlier cancel was held."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    *queue().await.close.lock().unwrap() = None;
+    *fake.destroy_refusal.lock().unwrap() =
+        Some(Refusal::new(503, "node.unavailable", "The Hub stopped."));
+    requested(&fake, task, b"").await;
+    assert_eq!(status(task).await, TaskStatus::WaitingForReview);
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+
+    *fake.destroy_refusal.lock().unwrap() = None;
+    let closed = Some(Ok(PullRequestState::ClosedUnmerged));
+    queue().await.state.lock().unwrap().clone_from(&closed);
+    queue()
+        .await
+        .cancellable
+        .lock()
+        .unwrap()
+        .clone_from(&closed);
+    crate::merged::after_close(fake.host(), task).await.unwrap();
+    settle(&fake).await;
+    assert_eq!(status(task).await, TaskStatus::Cancelled);
+    assert_eq!(calls_of(&fake, "preserve_task_branch"), 1);
+}
+
+/// Force proves nothing safe, so what an earlier cancel found stays on the task until it ends.
+#[laravel::test(app = app)]
+async fn a_forced_cancel_that_fails_keeps_the_hold_it_skipped(_app: Application) {
+    let (task, fake) = waiting("awake").await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(checkout(&|work| work["stashes"] = json!(1))));
+    requested(&fake, task, b"").await;
+    *queue().await.close.lock().unwrap() = Some(Err(crate::conflict::github_unavailable()));
+    requested(&fake, task, br#"{"force": true}"#).await;
+    let shown = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(shown.reason, AttentionReason::UnsavedWork);
+    assert!(shown.message.unwrap().contains("1 stash(es)"));
 }

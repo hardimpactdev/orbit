@@ -51,10 +51,13 @@ fn hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The code of a stored bundle that is no longer what Orbit verified.
+pub(crate) const DAMAGED: &str = "tasks.recovery_damaged";
+
 fn damaged() -> Refusal {
     Refusal::new(
         500,
-        "tasks.recovery_damaged",
+        DAMAGED,
         "The stored recovery bundle is not the one Orbit verified.",
     )
 }

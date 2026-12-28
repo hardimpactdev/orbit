@@ -725,6 +725,18 @@ pub(crate) async fn holds(task: &Row) -> HostResult<bool> {
         && !workflow::handoff_holds_work(task.id).await?)
 }
 
+/// Clears the flag of an end that held `task` ([`holds`]), now that its work is known to be safe.
+pub(crate) async fn release_hold(task: i64) -> HostResult<()> {
+    if !holds(&tasks::find(task).await?).await? {
+        return Ok(());
+    }
+    tasks::transaction(async {
+        store::clear(task, Utc::now()).await?;
+        workflow::changed(task).await
+    })
+    .await
+}
+
 /// Reads the awake task instance's work, and for a cancel keeps the commits that would be lost with it. `Ok` only when the
 /// last read found nothing that is not published or kept: what an agent commits during an export is read, and kept, too.
 async fn work_is_safe(
@@ -778,23 +790,29 @@ async fn work_is_safe(
                 return Err(refuse(problems).await);
             }
         };
-        if crate::recovery::kept(task, &head).await? {
-            return Ok(());
-        }
-        if let Err(error) = crate::recovery::preserve(host, task, instance, &head).await {
+        let kept = match crate::recovery::kept(task, &head).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => crate::recovery::preserve(host, task, instance, &head).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = kept {
+            let damaged = error.code == crate::recovery::DAMAGED;
             problems.push(format!(
                 "Orbit could not keep these commits as a recovery bundle ({})",
                 reason(&error)
             ));
-            return Err(hold(
-                task,
-                held_message(
-                    end,
-                    &problems,
-                    "Repeat task:cancel to try again, or copy the commits out of the task Instance.",
-                ),
-            )
-            .await);
+            let next = if damaged {
+                "Copy the commits out of the task Instance: repeating task:cancel finds the same damaged bundle."
+            } else {
+                "Repeat task:cancel to try again, or copy the commits out of the task Instance."
+            };
+            let refused = hold(task, held_message(end, &problems, next)).await;
+            // Held as any other work, under the code that names what is wrong with the Hub's own copy.
+            return Err(if damaged && refused.code == HELD {
+                Refusal::new(error.status, error.code, refused.message)
+            } else {
+                refused
+            });
         }
     }
     Err(refuse(vec![
