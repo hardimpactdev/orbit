@@ -3,6 +3,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
+import { PropertyIcon } from "./MissionControlProperties";
 import {
   recordedAt,
   STAGES,
@@ -20,7 +21,6 @@ import {
   DatabaseId,
   DiffStat,
   Glyph,
-  MetaRow,
   ObjectivesList,
   prIcons,
   Unavailable,
@@ -129,6 +129,18 @@ function Actions({ actions }: { actions: readonly string[] }) {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
+  return (
+    <div className="td-meta-row">
+      <dt>
+        <PropertyIcon name={icon} original={{ size: 14 }} />
+        <span className="td-meta-label">{label}</span>
+      </dt>
+      <dd>{children}</dd>
     </div>
   );
 }

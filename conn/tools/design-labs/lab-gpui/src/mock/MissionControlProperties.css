@@ -1,3 +1,31 @@
+/* The slot keeps its place whatever is drawn in it. */
+.mc-property-icon {
+  position: relative;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
+.mc-property-icon > .icon {
+  position: absolute;
+  inset: 0;
+  width: var(--size);
+  height: var(--size);
+  margin: auto;
+}
+/* `middle` puts the slot's centre half an x-height above the baseline: on the lowercase letters. */
+.mc[data-property-icons="balanced"] dl dt:has(> .mc-property-icon) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc[data-property-icons="balanced"] .mc-property-icon {
+  display: inline-block;
+  margin-inline-end: 6px;
+  vertical-align: middle;
+}
+
 /* A pull request's state, inverted: the theme's near-black on the solid state colour. The fills are
    the state tokens; where one would fall below 4.5:1 in light, it is lightened, never the text. */
 .panel dd .mc-state-pill[data-state] {

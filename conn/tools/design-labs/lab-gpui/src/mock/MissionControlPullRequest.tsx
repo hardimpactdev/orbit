@@ -8,7 +8,7 @@ import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { StatusRing } from "../../../lab-ios/src/components/Icon";
 import { Icon, Tool } from "./Icon";
 import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
-import { StatePill } from "./MissionControlProperties";
+import { PropertyIcon, StatePill } from "./MissionControlProperties";
 import {
   checksSummary,
   findPullRequest,
@@ -115,7 +115,7 @@ function MetaRow({ icon, label, children }: { icon: string; label: string; child
   return (
     <div>
       <dt>
-        <Icon name={icon} />
+        <PropertyIcon name={icon} original={icon === "tag" ? { name: "layers" } : {}} />
         {label}
       </dt>
       <dd>{children}</dd>
@@ -925,7 +925,7 @@ function PullRequestPage({
                 <MetaRow icon="file-diff" label="Changes">
                   <Counts added={pr.added} removed={pr.removed} />
                 </MetaRow>
-                <MetaRow icon="layers" label="Labels">
+                <MetaRow icon="tag" label="Labels">
                   {labels.length ? (
                     labels.map((name) => (
                       <span key={name} className="mc-pr-label">

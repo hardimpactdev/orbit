@@ -91,6 +91,9 @@
     /* Align the metadata `file-diff` stroke with the 20px text rail. */
     padding-inline: calc(var(--mc-pr-pad-x) - var(--mc-pr-file-icon-inset)) var(--mc-pr-pad-x);
   }
+  [data-property-icons="none"] &.mc-pr .mc-pr-meta {
+    padding-inline-start: var(--mc-pr-pad-x);
+  }
   &.mc-pr .mc-pr-meta > div {
     display: flex;
     gap: 12px;

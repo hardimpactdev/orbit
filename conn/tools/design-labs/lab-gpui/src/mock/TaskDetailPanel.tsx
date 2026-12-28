@@ -180,7 +180,7 @@ export function Brief({ source }: { source: string }) {
   return <div className="td-brief">{blocks}</div>;
 }
 
-export function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
+function MetaRow({ icon, label, children }: { icon: string; label: string; children: ReactNode }) {
   return (
     <div className="td-meta-row">
       <dt>

@@ -86,6 +86,15 @@
 .panel .mc-task .td-meta dd span:not(.td-quiet, .mc-tone, .mc-alarm, .td-glyph, [data-kind]) {
   color: inherit;
 }
+/* The pull request page's column: a 16px slot whose glyphs start on the title's left edge. */
+.mc[data-property-icons="balanced"] .mc-task .td-meta dt {
+  margin-inline-start: -2.5px;
+  width: 122.5px;
+}
+[data-property-icons="original"] .mc-task .mc-property-icon {
+  width: 14px;
+  height: 14px;
+}
 .mc-fixed {
   flex: none;
   white-space: nowrap;

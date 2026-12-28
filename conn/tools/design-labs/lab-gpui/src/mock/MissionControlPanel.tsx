@@ -1,10 +1,11 @@
 // The Mission Control panel (`?panel=mission-control`), Conn's `orbit` add-on: the section navigation
 // around the Tasks and Pull requests pages.
 import type { ReactNode } from "react";
-import { useLabRoute } from "./labState";
+import { useLabChoice, useLabRoute } from "./labState";
 import { MissionControlBar, MissionControlSidebar, openSection } from "./MissionControlNav";
 import { MissionControlPullRequest, PULL_REQUEST_STATES } from "./MissionControlPullRequest";
 import { MissionControlTask } from "./MissionControlTask";
+import { PROPERTY_ICONS, PropertyIconsContext, type PropertyIcons } from "./MissionControlProperties";
 import { TASK_STATES } from "./missionControlTasks";
 import { PullRequestsPanel } from "./PullRequestsPanel";
 import "./MissionControlPanel.css";
@@ -57,45 +58,48 @@ export function MissionControlPanel({
     active === "pull-requests" ? stateOf(PULL_REQUEST_STATES, item) : "",
     (state) => onPr(PULL_REQUEST_STATES[state as keyof typeof PULL_REQUEST_STATES]),
   );
+  const propertyIcons = useLabChoice("Mission Control", "propertyIcons", "Property icons", PROPERTY_ICONS) as PropertyIcons;
   return (
-    <div className="mc">
-      <div className="mc-layout">
-        <MissionControlSidebar current={active} onOpen={onOpen} />
-        <div className="mc-content">
-          <MissionControlBar current={active} onOpen={onOpen} />
-          <div className="mc-page">
-            {active === "tasks" &&
-              (item ? (
-                <MissionControlTask
-                  key={item}
-                  id={Number(item)}
-                  section={section}
-                  onSection={(next) => onRoute({ view: active, item, section: next })}
-                  onBack={() => onRoute({ view: active })}
-                  onOpenPr={onPr}
-                />
-              ) : (
-                board({ onTask, onPr })
-              ))}
-            {active === "pull-requests" &&
-              (item ? (
-                <MissionControlPullRequest
-                  id={item}
-                  section={section}
-                  file={file}
-                  onSection={(next, path = "") => onRoute({ view: active, item, section: next, file: path })}
-                  onBack={() => onRoute({ view: active })}
-                />
-              ) : (
-                <PullRequestsPanel
-                  view={section}
-                  onView={(next) => onRoute({ view: active, section: next })}
-                  onOpen={onPr}
-                />
-              ))}
+    <PropertyIconsContext value={propertyIcons}>
+      <div className="mc" data-property-icons={propertyIcons}>
+        <div className="mc-layout">
+          <MissionControlSidebar current={active} onOpen={onOpen} />
+          <div className="mc-content">
+            <MissionControlBar current={active} onOpen={onOpen} />
+            <div className="mc-page">
+              {active === "tasks" &&
+                (item ? (
+                  <MissionControlTask
+                    key={item}
+                    id={Number(item)}
+                    section={section}
+                    onSection={(next) => onRoute({ view: active, item, section: next })}
+                    onBack={() => onRoute({ view: active })}
+                    onOpenPr={onPr}
+                  />
+                ) : (
+                  board({ onTask, onPr })
+                ))}
+              {active === "pull-requests" &&
+                (item ? (
+                  <MissionControlPullRequest
+                    id={item}
+                    section={section}
+                    file={file}
+                    onSection={(next, path = "") => onRoute({ view: active, item, section: next, file: path })}
+                    onBack={() => onRoute({ view: active })}
+                  />
+                ) : (
+                  <PullRequestsPanel
+                    view={section}
+                    onView={(next) => onRoute({ view: active, section: next })}
+                    onOpen={onPr}
+                  />
+                ))}
+            </div>
           </div>
         </div>
       </div>
-    </div>
+    </PropertyIconsContext>
   );
 }
