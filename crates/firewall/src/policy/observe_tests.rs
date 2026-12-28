@@ -37,22 +37,15 @@ impl Netfilter for Kernel {
             .map_or_default(|t| Live {
                 present: true,
                 comment: Some(t.comment.clone()),
+                sets: t.sets.clone(),
                 chains: t.chains.clone(),
                 rules: t.rules.clone(),
-                packets: Vec::new(),
+                ..Live::default()
             }))
     }
 }
 
 impl Observer for Kernel {
-    fn sets(&self, table: &str) -> Result<Vec<Set>, Failure> {
-        let tables = self.tables.borrow();
-        Ok(tables
-            .iter()
-            .find(|t| t.table == table)
-            .map_or_default(|t| t.sets.clone()))
-    }
-
     fn elements(&self, _: &str, set: &str) -> Result<Vec<Element>, Failure> {
         let elements = self.elements.borrow();
         Ok(elements
@@ -67,8 +60,8 @@ fn element(last: u8, port: u16) -> Element {
     let [high, low] = port.to_be_bytes();
     Element {
         key: vec![10, 44, 0, last, 10, 44, 0, 1, 6, 0, 0, 0, high, low, 0, 0],
-        packets: 3,
-        expires_ms: TIMEOUT_MS - 5000,
+        packets: Some(3),
+        expires_ms: Some(TIMEOUT_MS - 5000),
     }
 }
 
@@ -195,9 +188,12 @@ fn a_read_gives_each_flow_once_and_says_when_a_set_is_full() {
         .borrow_mut()
         .extend((1..1024).map(|port| ("docker_flows", element(3, port))));
     assert!(read(&kernel, TABLE, "wg0").unwrap().full);
-    kernel.elements.borrow_mut()[0].1.key.pop();
-    assert_eq!(
-        read(&kernel, TABLE, "wg0").unwrap_err().code,
-        "firewall.read_failed"
-    );
+    let damages: [fn(&mut Element); 2] = [|e| e.packets = None, |e| e.key.truncate(15)];
+    for damage in damages {
+        damage(&mut kernel.elements.borrow_mut()[0].1);
+        assert_eq!(
+            read(&kernel, TABLE, "wg0").unwrap_err().code,
+            "firewall.read_failed"
+        );
+    }
 }

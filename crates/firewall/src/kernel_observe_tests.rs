@@ -17,7 +17,7 @@ const TABLE: &str = "test_firewall_observe";
 const MAIN: &str = "test_firewall";
 
 /// Runs `program` in this thread's network namespace.
-fn run(program: &str, args: &[&str]) {
+pub(super) fn run(program: &str, args: &[&str]) {
     let output = Command::new(program).args(args).output().unwrap();
     assert!(
         output.status.success(),
@@ -27,10 +27,10 @@ fn run(program: &str, args: &[&str]) {
 }
 
 /// A namespace that ends with the process holding it.
-struct Namespace(Child);
+pub(super) struct Namespace(Child);
 
 impl Namespace {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let child = Command::new("unshare")
             .args(["--net", "sleep", "60"])
             .stdout(Stdio::null())
@@ -47,7 +47,7 @@ impl Namespace {
     }
 
     /// Runs `work` on a thread inside the namespace.
-    fn enter<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+    pub(super) fn enter<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         let file = std::fs::File::open(format!("/proc/{}/ns/net", self.0.id())).unwrap();
         std::thread::scope(|scope| {
             scope
@@ -63,7 +63,7 @@ impl Namespace {
     }
 
     /// Joins this namespace to the caller's: `name` with `address` here, `eth0` with `inside` there.
-    fn link(&self, name: &str, address: &str, inside: &str) {
+    pub(super) fn link(&self, name: &str, address: &str, inside: &str) {
         let pid = self.0.id().to_string();
         run(
             "ip",
@@ -209,7 +209,12 @@ fn the_kernel_records_callers_and_treats_packets_the_same() {
     assert_eq!(reaches(), decided);
     let live = kernel.elements(TABLE, "docker_flows").unwrap();
     assert_eq!(live.len(), 1);
-    assert!((1..=1500).contains(&live[0].expires_ms), "{live:?}");
+    assert!(
+        live[0]
+            .expires_ms
+            .is_some_and(|left| (1..=1500).contains(&left)),
+        "{live:?}"
+    );
     std::thread::sleep(Duration::from_millis(1800));
     assert_eq!(
         kernel.elements(TABLE, "docker_flows").unwrap(),

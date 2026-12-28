@@ -17,7 +17,7 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use orbit_proto::firewall::{Applied, FirewallState, TransportPorts};
+use orbit_proto::firewall::{Applied, FirewallState, TransportPorts, Unconfirmed};
 use orbit_proto::{
     InstallOutcome, ROLES,
     host_link::DevicesOrder,
@@ -1670,8 +1670,15 @@ fn firewall_item(
     {
         drift.push("firewall.mode_mismatch".into());
     }
-    if firewall.in_sync == Some(false) {
+    // While a changed table waits for this Hub, the loaded one is not the confirmed one on purpose.
+    if firewall.in_sync == Some(false) && firewall.unconfirmed != Some(Unconfirmed::Waiting) {
         drift.push("firewall.table_drifted".into());
+    }
+    if firewall.unconfirmed.is_some() {
+        drift.push("firewall.unconfirmed".into());
+    }
+    if firewall.emergency_open.is_some() {
+        drift.push("firewall.emergency_open".into());
     }
     if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
         drift.push("firewall.transport_ports_mismatch".into());
@@ -2301,6 +2308,8 @@ mod tests {
             detected_mode: Some(PolicyMode::Enforce),
             transport_ports: Some(ports),
             in_sync: Some(true),
+            unconfirmed: None,
+            emergency_open: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2325,6 +2334,48 @@ mod tests {
         let work = plan(&desired, Some(&state), None, false);
         assert!(work.firewall);
         assert!(work.roles.is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_table_and_an_emergency_opening_show_as_drift() {
+        use orbit_proto::firewall::{EmergencyOpen, PolicyMode};
+
+        let healthy = FirewallState {
+            mode: PolicyMode::Enforce,
+            detected_mode: Some(PolicyMode::Enforce),
+            transport_ports: None,
+            in_sync: Some(true),
+            unconfirmed: None,
+            emergency_open: None,
+            wireguard_listen_port: None,
+            applied: None,
+        };
+        let shown = |firewall| {
+            let item = firewall_item(firewall, None, None);
+            assert!(!item.matches && !item.unverifiable);
+            item.drift
+        };
+        for (unconfirmed, in_sync) in [
+            (Unconfirmed::Untried, true),
+            (Unconfirmed::Waiting, false),
+            (Unconfirmed::Reverted, true),
+        ] {
+            let drift = shown(FirewallState {
+                unconfirmed: Some(unconfirmed),
+                in_sync: Some(in_sync),
+                ..healthy
+            });
+            assert_eq!(drift, ["firewall.unconfirmed"], "{unconfirmed:?}");
+        }
+        let open = FirewallState {
+            emergency_open: Some(EmergencyOpen {
+                until: Some(chrono::Utc::now()),
+            }),
+            ..healthy
+        };
+        assert_eq!(shown(open), ["firewall.emergency_open"]);
+        // A converge tries an unconfirmed table again. Only its time or the console ends an opening.
+        assert!(!open.needs_reconcile());
     }
 
     #[test]
@@ -2357,6 +2408,8 @@ mod tests {
                 detected_mode: Some(PolicyMode::Enforce),
                 transport_ports: Some(ports),
                 in_sync: Some(true),
+                unconfirmed: None,
+                emergency_open: None,
                 wireguard_listen_port: None,
                 applied,
             });
@@ -2439,6 +2492,8 @@ mod tests {
                 detected_mode: Some(PolicyMode::Enforce),
                 transport_ports: Some(reported),
                 in_sync: Some(true),
+                unconfirmed: None,
+                emergency_open: None,
                 wireguard_listen_port: None,
                 applied: None,
             });
@@ -2850,6 +2905,8 @@ mod tests {
             detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
             transport_ports: None,
             in_sync: Some(false),
+            unconfirmed: None,
+            emergency_open: None,
             wireguard_listen_port: None,
             applied: None,
         });

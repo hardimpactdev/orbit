@@ -176,6 +176,8 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
         detected_mode: Some(PolicyMode::Enforce),
         transport_ports: Some(state.firewall_ports.transport()),
         in_sync: Some(true),
+        unconfirmed: None,
+        emergency_open: None,
         wireguard_listen_port: None,
         applied,
     });

@@ -44,6 +44,7 @@ sequenceDiagram
       end
       G->>S: Fence the old hub listener (vpn.hub_fence), DNS untouched
       G->>T: Switch to the hub, then the source and every peer switch
+      Note over S,T: A switch or fence changes only its own WireGuard listener in the Node's firewall, at once and without the Hub's confirmation
       G->>T: Read fresh handshakes and traffic from every peer
       T-->>G: Hub carries the VPN
     else dns

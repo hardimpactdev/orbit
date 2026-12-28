@@ -910,6 +910,8 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
             detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
             transport_ports: Some(state.firewall_ports.transport()),
             in_sync: Some(true),
+            unconfirmed: None,
+            emergency_open: None,
             wireguard_listen_port: NonZeroU16::new(port),
             applied: None,
         }),

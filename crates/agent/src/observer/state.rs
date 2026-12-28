@@ -587,6 +587,7 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         "/etc/apt/sources.list.d".to_owned(),
         "/etc/apt/keyrings".to_owned(),
     ];
+    paths.extend(firewall::watched(s));
     for r in role::installed_roles(&s.role_marks()) {
         paths.push(format!("{}/{r}", s.role_marks()));
         paths.extend(check::watched_paths(&roles::install(&r, s)));
@@ -597,7 +598,33 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
             let c = changed(&p);
             (p, c)
         })
+        .chain([(
+            "firewall emergency opening".to_owned(),
+            firewall::emergency_open(s).then_some((0, 0)),
+        )])
         .collect()
+}
+
+/// The firewall repair that runs beside the reports. A changed table waits for the Hub, which reads these reports.
+#[derive(Default)]
+struct Repair(tokio::task::JoinSet<()>);
+
+impl Repair {
+    /// Starts `repair` unless the last one still runs.
+    fn start(&mut self, repair: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        while let Some(ended) = self.0.try_join_next() {
+            if let Err(error) = ended {
+                tracing::warn!(%error, "firewall reconciliation task failed");
+            }
+        }
+        if self.0.is_empty() {
+            self.0.spawn_blocking(move || {
+                if let Err(error) = repair() {
+                    tracing::warn!(%error, "firewall reconciliation failed");
+                }
+            });
+        }
+    }
 }
 
 const DRIFT_RECHECK: &[Duration] = &[
@@ -675,6 +702,7 @@ pub async fn run(
     let mut last_stamp = None;
     let mut drift_backoff = DriftBackoff::default();
     let mut drift_next: Option<Instant> = None;
+    let mut repair = Repair::default();
     let mut probes = super::dns::Probes::new(super::dns::ProbeTargets::system(
         &settings.state,
         settings.wireguard_interface(),
@@ -749,20 +777,15 @@ pub async fn run(
                 continue;
             }
         };
-        // While the agent's restart is next, the reconcile is left for the restarted agent.
-        if state.firewall.is_none_or(|state| state.needs_reconcile())
-            && let Some(_hold) = running.hold()
+        // While the agent's restart is next, the repair is left for the restarted agent.
+        if state.firewall.is_none_or(|state| state.repairs_itself())
+            && let Some(hold) = running.hold()
         {
             let settings = settings.clone();
-            match tokio::task::spawn_blocking(move || {
-                firewall::reconcile(&settings, &firewall::Sent::Nothing)
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "firewall reconciliation failed"),
-                Err(error) => tracing::warn!(%error, "firewall reconciliation task failed"),
-            }
+            repair.start(move || {
+                let _hold = hold;
+                firewall::repair(&settings)
+            });
         }
         last_stamp = Some(now_stamp);
         drift_next = drift_backoff.record(drift_signature(&state.roles), Instant::now(), by_action);
@@ -791,6 +814,38 @@ pub async fn run(
 mod tests {
     use super::*;
     use std::fs;
+
+    /// A firewall change that waits for the Hub holds up no report, and starts no second one.
+    #[tokio::test]
+    async fn a_waiting_firewall_repair_leaves_the_reports_running() {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || {
+            let runs = Arc::clone(&runs);
+            move || runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        };
+        let mut repair = Repair::default();
+        let first = count();
+        repair.start(move || {
+            first();
+            ended.recv().map_err(|error| error.to_string())
+        });
+        let second = count();
+        repair.start(move || {
+            second();
+            Ok(())
+        });
+        end.send(()).unwrap();
+        repair.0.join_next().await.unwrap().unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let third = count();
+        repair.start(move || {
+            third();
+            Ok(())
+        });
+        repair.0.join_next().await.unwrap().unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn drift_rechecks_stop_even_across_keepalives() {

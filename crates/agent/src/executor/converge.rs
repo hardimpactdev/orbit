@@ -523,17 +523,32 @@ mod tests {
             br#"{"rules":[],"ports":{"nats":4222,"agent_nats":4222,"wireguard":51820}}"#;
         fs::write(&rules, old_rules).unwrap();
 
-        let run = |nats, agent, realtime, wireguard| {
-            converge_with(&ctx, &json!({
-                "roles": [],
-                "transport_ports": {
-                    "nats": nats, "agent_nats": agent, "realtime": realtime, "wireguard": wireguard,
-                },
-            }), || Ok(()), |_, _| unreachable!(), |roles, sent| kernel.send(roles, sent)).unwrap()
+        let run = |revision, [nats, agent_nats, realtime, wireguard]: [u16; 4]| {
+            let port = std::num::NonZeroU16::new;
+            let ports = orbit_proto::firewall::TransportPorts {
+                nats: port(nats).unwrap(),
+                realtime: port(realtime),
+                wireguard: port(wireguard),
+                ..orbit_proto::firewall::TransportPorts::bootstrap(port(agent_nats).unwrap())
+            };
+            let snapshot =
+                orbit_proto::firewall::Snapshot::new(revision, Vec::new(), ports, Vec::new());
+            converge_with(
+                &ctx,
+                &json!({
+                    "roles": [],
+                    "transport_ports": ports,
+                    orbit_proto::firewall::SNAPSHOT_PARAM: snapshot,
+                }),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |roles, sent| kernel.send(roles, sent),
+            )
+            .unwrap()
         };
-        run(4252, 4253, 4254, 51821);
+        run(1, [4252, 4253, 4254, 51821]);
         let before = kernel.ruleset();
-        run(4352, 4353, 4354, 51822);
+        run(2, [4352, 4353, 4354, 51822]);
         let after = kernel.ruleset();
         for label in [
             "floor:role-nats",

@@ -149,7 +149,7 @@ fn vpn_failure(err: String) -> ActionError {
     ActionError::from(err).with_code(code)
 }
 
-/// Runs a fence or retirement of the former hub under the role lock, then projects the firewall.
+/// Runs a fence or retirement of the former hub under the role lock, then closes its listener in the firewall.
 fn retire_with(
     ctx: &Context,
     params: &Value,
@@ -162,8 +162,12 @@ fn retire_with(
     let _role_lock = role::lock(&ctx.roles).map_err(ActionError::from)?;
     let host = orbit_agent_vpn::host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)
         .map_err(vpn_failure)?;
-    let mut out = run(&host).map_err(vpn_failure)?;
-    firewall::sync(&ctx.roles, &firewall::Sent::Nothing).map_err(vpn_failure)?;
+    let mut out = firewall::moving(&ctx.roles, &firewall::Sent::Nothing, |close| {
+        let out = run(&host)?;
+        close()?;
+        Ok(out)
+    })
+    .map_err(vpn_failure)?;
     out["operation_id"] = json!(order.operation_id);
     out["step_id"] = json!(order.step_id);
     Ok(out)

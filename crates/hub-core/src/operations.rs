@@ -28,6 +28,7 @@ pub(crate) mod former_names {
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use chrono::Utc;
+use orbit_proto::firewall::confirm;
 use orbit_proto::{Order, action, instance_exec::Exec, rpc};
 use serde_json::Value;
 use uuid::Uuid;
@@ -221,8 +222,18 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::CONN_SESSION_REVOKE => CONN_SESSION_ACTION_TIMEOUT,
         action::WEBSOCKET_LISTENER
         | action::METRICS_EXPORTER_REMOVE
-        | action::INCUS_PEER_CLIENT_IDENTITY
-        | action::INCUS_PEER_TRUST_ENSURE => WEBSOCKET_LISTENER_TIMEOUT,
+        | action::INCUS_PEER_CLIENT_IDENTITY => WEBSOCKET_LISTENER_TIMEOUT,
+        action::INCUS_PEER_TRUST_ENSURE => WEBSOCKET_LISTENER_TIMEOUT + confirm::TURN,
+        // The node keeps the changed table only once it reached this Hub over a new connection.
+        action::FIREWALL_APPLY | action::DNS_CONVERGE => {
+            ACTION_TIMEOUT + confirm::TURN + confirm::LIMIT
+        }
+        // They change the firewall without a confirmation, after the change ahead of them.
+        action::HUB_SWITCH_EXECUTE
+        | action::HUB_SWITCH_CONFIRM
+        | action::HUB_SWITCH_ROLLBACK
+        | action::VPN_HUB_FENCE
+        | action::VPN_HUB_RETIRE => ACTION_TIMEOUT + confirm::TURN,
         _ => ACTION_TIMEOUT,
     }
 }
@@ -1651,6 +1662,33 @@ mod tests {
         assert_eq!(order_timeout(kind, &json!({})), action_timeout(kind));
         // A restart ends it: only the node's journal may answer it, and nothing sends the command twice.
         assert!(!DURABLE.contains(&kind));
+    }
+
+    #[test]
+    fn an_order_that_changes_the_firewall_waits_for_its_turn_and_its_confirmation() {
+        let budget = |kind| order_timeout(kind, &json!({}));
+        // The change ahead of it waits for the Hub and puts its table back, then this one does.
+        let worst_case = confirm::TURN + confirm::LIMIT;
+        for kind in [
+            action::FIREWALL_APPLY,
+            action::DNS_CONVERGE,
+            action::NODE_CONVERGE,
+            action::ROLE_ADD,
+            action::ROLE_REMOVE,
+            action::VPN_CONVERGE,
+        ] {
+            assert!(budget(kind) >= worst_case + ACTION_TIMEOUT, "{kind}");
+        }
+        for kind in [
+            action::HUB_SWITCH_EXECUTE,
+            action::HUB_SWITCH_CONFIRM,
+            action::HUB_SWITCH_ROLLBACK,
+            action::VPN_HUB_FENCE,
+            action::VPN_HUB_RETIRE,
+            action::INCUS_PEER_TRUST_ENSURE,
+        ] {
+            assert!(budget(kind) >= confirm::TURN + ACTION_TIMEOUT, "{kind}");
+        }
     }
 
     #[test]
