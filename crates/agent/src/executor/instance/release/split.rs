@@ -1054,7 +1054,7 @@ fi"#;
         "exposed_services": p.exposed_services,
         "units": units,
         "best_effort_failed": failed_steps,
-        "phases": phases.into_value(),
+        "phases": phases.to_value(),
     }))
 }
 
@@ -1457,7 +1457,7 @@ pub fn split_web_deploy(ctx: &Context, params: &Value) -> Result<Value, ActionEr
         "live": p.commit,
         "old": previous,
         "best_effort_failed": failed_steps,
-        "phases": phases.into_value(),
+        "phases": phases.to_value(),
     }))
 }
 

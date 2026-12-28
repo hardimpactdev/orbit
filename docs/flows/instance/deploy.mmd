@@ -111,7 +111,8 @@ sequenceDiagram
     alt deploy succeeds
       G->>D: Save seed and apply Process plan<br/>seed_snapshot · seed_commit · checkpoint deploy.committed
       %%> Result:
-      %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); a nested default's result also carries the agent's `fleet` answer
+      %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); a nested default's result also carries the agent's `fleet` answer with its `timings`
+      %%> - `phases` by name, each `{state: done|skipped|failed, seconds, ms}`: the agent's (one from an older agent or checkpoint gets `ms` from its `seconds`), and the Hub's `wake` and `sleep` around them when they ran. `seconds` is all the work, also after a Hub restart: each checkpoint keeps the time up to it, and `seconds` is never less than the phases together
       opt Authoritative development default without never_sleep
         G->>N: Publish automatic instance.sleep order<br/>&lt;op&gt;.instance.sleep.deploy-sleep · automatic · respect_recent_activity
         N->>A: Skip if node-exempt or active use; else swap to wake.sock and freeze or stop

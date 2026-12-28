@@ -54,6 +54,8 @@
       "    A-->>GW: Journal and send receipt<br/>orbit.agent.{node}.receipts",
       "    alt slept",
       "      GW->>DB: Record power: asleep<br/>Operation succeeded",
+      "      %%> Result:",
+      "      %%> - `phases` by name, each `{state: done|skipped|failed, seconds, ms}`: the Hub's `prep`, `agent` (the order) and `post_agent`, and the agent's parts of `agent` (`target`, `autostart`, `pin`, `caddy`, `power_sleep`, `owner`), which a Mac or an older agent does not answer; `seconds` is the whole Operation. A failed Operation logs them instead",
       "    else instance.container_sleep_incomplete",
       "      GW->>A: instance.wake order<br/><op>.instance.wake.0 · do not leave unavailable",
       "      A-->>GW: Receipt",

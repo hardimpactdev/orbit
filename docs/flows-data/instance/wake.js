@@ -50,6 +50,8 @@
       "    alt awake",
       "      A-->>GW: Journaled receipt<br/>resumed or booted · restore",
       "      Note over GW: Record power: awake<br/>Operation succeeded",
+      "      %%> Result:",
+      "      %%> - `phases` by name, each `{state: done|skipped|failed, seconds, ms}`: the Hub's `prep`, `agent` (the order) and `post_agent`, and the agent's parts of `agent` that ran (such as `power_lock`, `wake`, `env`, `conn`), which a Mac or an older agent does not answer; `seconds` is the whole Operation. A failed Operation logs them instead",
       "      opt Conn session renewal and extension (not built yet)",
       "        Note over GW: Renew Hub and held sessions<br/>extend dated sessions",
       "      end",

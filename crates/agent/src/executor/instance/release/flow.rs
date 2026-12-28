@@ -326,7 +326,7 @@ pub fn run(m: &mut impl Releases, plan: &Plan) -> Result<Value, ActionError> {
         "address": j.address,
         "previous": j.previous,
         "best_effort_failed": j.failed_steps,
-        "phases": phases.into_value(),
+        "phases": phases.to_value(),
     }))
 }
 
