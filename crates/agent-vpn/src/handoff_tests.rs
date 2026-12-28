@@ -33,6 +33,7 @@ fn hub_input() -> hub::Input {
                 address: "10.6.0.6".parse().unwrap(),
             },
         ],
+        split_dns: None,
     }
 }
 

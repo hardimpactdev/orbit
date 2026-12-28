@@ -318,7 +318,7 @@
       "      Note over GW,B: Update the hub's peer list and private DNS<br/>vpn.converge",
       "      %%> What it does:",
       "      %%> - records a new public key and publishes the hub's peer list and private DNS records with `vpn.converge`",
-      "      %%> - the hub node itself gets `vpn.converge` instead of a peer order",
+      "      %%> - the hub node itself gets `vpn.converge` instead of a peer order, with the split DNS for its own host",
       "      %%> Result:",
       "      %%> - `result.nodes.<node>.vpn` holds the outcome, or `skipped` with `vpn.inactive` (no converged hub), `vpn.unchanged`, `vpn.peer_unmanaged` (including the serving host, whose WireGuard is externally managed), or `vpn.peer_address_missing`",
       "      %%> - an unchanged node gets this step only while it is online",

@@ -27,7 +27,8 @@ The first successful `vpn:converge` enables automatic pushes. After that, node e
     "suffixes":   {"test": "10.6.0.7", "beast": "10.6.0.5"},
     "requesters": {"10.6.0.5": "beast"},
     "overrides":  {"beast": {"test": "192.168.6.20", "shop.test": "192.168.6.20"}}
-  }
+  },
+  "split_dns": {"server": "10.6.0.1", "domains": ["orbit", "test"]}
 }
 ```
 
@@ -40,6 +41,7 @@ The first successful `vpn:converge` enables automatic pushes. After that, node e
 | `dns.suffixes` | TLD → IPv4; answers the TLD and every name below it. Most specific wins. |
 | `dns.requesters` | WireGuard source address → node name. |
 | `dns.overrides` | Node name (must be a requester) → name or suffix → IPv4. Imported requester-specific answers. Cluster names answer with the Router's (or direct owner's) WireGuard address for every requester, including Cluster members; direct LAN WireGuard peers carry LAN traffic inside WireGuard. |
+| `split_dns` | How the hub's own host resolves Orbit names: the policy its peers get in `dns` of `node.wireguard_converge`, which the hub never receives. Applied after the peers, to the live link and `<interface>.dns-link`. Absent while no single node holds `dns`; the host's resolver then stays as it is. |
 
 Build the zone with Orbit's rules (`DevelopmentDnsConfigRenderer`, `ClusterRouterDnsSelection`, `docs/reference/private-dns.md`): Node TLDs of `app-dev` nodes and of `app-prod` nodes outside a Cluster; Cluster TLDs → Router WireGuard address (for members and non-members alike); exact Route hosts; `gateway.orbit`, `metrics.orbit` (while metrics is active), `reverb.orbit`, `analytics.orbit`, contributed names; imported requester overrides. Drop records a suffix already answers the same for everyone.
 
@@ -48,13 +50,14 @@ Output:
 ```json
 {"wireguard": {"interface", "public_key", "key_created", "config_changed", "forwarding_changed", "started", "address_changed",
                "unit": {"name", "file_changed", "enabled", "legacy_disabled", "started"}, "legacy_apparmor_removed",
-               "peers": {"added": [name], "changed": [name], "removed": [public key], "unchanged": n}},
+               "peers": {"added": [name], "changed": [name], "removed": [public key], "unchanged": n},
+               "split_dns": {"server", "domains", "changed", "checked"} | null},
  "dns": {"listen", "records", "suffixes", "digest", "changed"}}
 ```
 
 Record `wireguard.public_key` as the hub's key: peers need it. `key_created: true` means the hub had no key; every peer then needs `node.wireguard_converge` with the new key. `dns.digest` is the SHA-256 of the saved zone file.
 
-Errors: `vpn.input_invalid`, `vpn.dns_zone_invalid`, `vpn.role_missing`, `vpn.forwarding_failed`, `vpn.hub_install_failed`, `vpn.hub_start_failed` (the boot unit could not be installed, enabled or started), `vpn.hub_apply_failed` (a netlink change failed; the previous hub file is back; a repeat applies the rest), `vpn.hub_peer_missing`, `vpn.dns_save_failed`, `vpn.dns_listen_failed`, `wireguard.key_failed`, `wireguard.busy`, `wireguard.interface_invalid`.
+Errors: `vpn.input_invalid`, `vpn.dns_zone_invalid`, `vpn.role_missing`, `vpn.forwarding_failed`, `vpn.hub_install_failed`, `vpn.hub_start_failed` (the boot unit could not be installed, enabled or started), `vpn.hub_apply_failed` (a netlink change failed; the previous hub file is back; a repeat applies the rest), `vpn.hub_peer_missing`, `vpn.dns_save_failed`, `vpn.dns_listen_failed`, `wireguard.key_failed`, `wireguard.peer_dns_uplink_missing`, `wireguard.peer_dns_apply_failed` (both after the peers are loaded), `wireguard.busy`, `wireguard.interface_invalid`.
 
 ## `node.wireguard_converge` (every other node, a node converge phase)
 
