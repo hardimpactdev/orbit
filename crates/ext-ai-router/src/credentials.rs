@@ -5,14 +5,21 @@
 //! reconciliation, a restart or a node seed rotation never issues a revoked Instance a new credential; only
 //! [`InstanceCredentials::reissue`] does. Every Instance has its own credential, so a clone never inherits its
 //! source's.
+//!
+//! The Instance's node checks model requests against its own copy of the active credentials' digests once it has a router
+//! key. Every change here updates that copy at once ([`crate::node_access`]).
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use laravel::crypt::Encrypted;
-use orbit_ai_forwarder::{CredentialDecision, InstanceCredential};
-use orbit_extension::{Host, HostResult, InstanceFacts, Refusal};
-use sha2::{Digest as _, Sha256};
+use orbit_ai_forwarder::{
+    AccessChange, AccessState, CredentialDecision, HeldCredential, InstanceCredential,
+};
+use orbit_extension::{Host, HostResult, InstanceFacts, NodeFacts, Refusal};
 
-use crate::task_guard::{lock_key, marked, writable_instance};
+use crate::{
+    node_access::{self, Issue},
+    task_guard::{lock_key, marked, writable_instance},
+};
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -41,9 +48,15 @@ impl InstanceCredentials {
             guarded,
         }) = row
         {
+            let credential = InstanceCredential::new(credential.into_inner());
+            let held = HeldCredential {
+                digest: credential.digest(),
+                guarded,
+            };
+            node_access::issued(host, node, id, held, Issue::Recorded).await;
             return Ok(CredentialDecision::Issued {
                 instance_id: id,
-                credential: InstanceCredential::new(credential.into_inner()),
+                credential,
                 guarded,
             });
         }
@@ -56,6 +69,46 @@ impl InstanceCredentials {
             credential,
             guarded,
         })
+    }
+
+    /// Fills `state` with the development Instances the Hub records on `node`: all of them, whatever their state, with the
+    /// digests of their active credentials and, on a Mac, the ones that never got one.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when the records cannot be read.
+    pub(crate) async fn on_node(node: &NodeFacts, state: &mut AccessState) -> HostResult<()> {
+        let rows = orbit_hub_core::db::sql(
+            "SELECT i.id, i.status = 'destroying', c.credential_sha256, coalesce(c.guarded, 0),
+                    c.issued_at IS NULL AND c.revoked_at IS NULL,
+                    EXISTS (SELECT 1 FROM instance_restricted_guests g WHERE g.instance_id = i.id)
+             FROM instances i LEFT JOIN ai_router_instance_credentials c ON c.instance_id = i.id
+             WHERE i.node = ?1 AND i.kind <> 'production'",
+        )
+        .map_err(|_| unavailable())?
+        .bind(&node.name)
+        .select()
+        .await
+        .map_err(|_| unavailable())?;
+        for row in rows {
+            let id: i64 = row.try_get(0).map_err(|_| unavailable())?;
+            let destroying: bool = row.try_get(1).map_err(|_| unavailable())?;
+            let digest: Option<String> = row.try_get(2).map_err(|_| unavailable())?;
+            let guarded: bool = row.try_get(3).map_err(|_| unavailable())?;
+            let never_issued: bool = row.try_get(4).map_err(|_| unavailable())?;
+            let restricted: bool = row.try_get(5).map_err(|_| unavailable())?;
+            state.instances.insert(id);
+            if destroying {
+                continue;
+            }
+            if let Some(digest) = digest {
+                let credential = HeldCredential { digest, guarded };
+                state.credentials.insert(id, credential);
+            } else if node.platform == "macos" && never_issued {
+                state.unissued.insert(id, restricted || guarded);
+            }
+        }
+        Ok(())
     }
 
     /// Which Instance on `node` holds `credential`, and whether the Hub tagged it as guarded.
@@ -199,7 +252,7 @@ fn verification(
         unissued(record.guarded)
     } else if record
         .digest
-        .is_some_and(|digest| digest == sha256(credential.expose()))
+        .is_some_and(|digest| digest == credential.digest())
     {
         CredentialDecision::Verified {
             instance_id,
@@ -267,7 +320,7 @@ fn assess(id: i64, stored: Option<Stored>) -> HostResult<bool> {
             credential.expose().as_bytes(),
             &format!("instance-{id}"),
         )
-        && stored.digest.as_deref() == Some(sha256(credential.expose()).as_str());
+        && stored.digest == Some(credential.digest());
     if !own {
         return Err(mismatch(id));
     }
@@ -331,6 +384,7 @@ async fn guard_tag(host: &dyn Host, instance: &InstanceFacts) -> HostResult<bool
     Ok(instance.restricted || marked(host, instance.id).await?)
 }
 
+/// Records a new credential and tells the Instance's node. Called with the Instance's lock held.
 async fn issue(
     host: &dyn Host,
     instance: &InstanceFacts,
@@ -350,15 +404,21 @@ async fn issue(
         )))
         .bind(instance.id)
         .bind(sealed)
-        .bind(sha256(credential.expose()))
+        .bind(credential.digest())
         .bind(guarded)
         .statement()
         .await
         .map_err(|_| unavailable())?;
+    // Before the caller answers, so the node admits the credential by the time the container has it.
+    let held = HeldCredential {
+        digest: credential.digest(),
+        guarded,
+    };
+    node_access::issued(host, &instance.node, instance.id, held, Issue::New).await;
     Ok((credential, guarded))
 }
 
-/// Records the revocation. Called with the Instance's lock held.
+/// Records the revocation and tells the Instance's node. Called with the Instance's lock held.
 pub(crate) async fn revoke(host: &dyn Host, id: i64) -> HostResult<()> {
     host.database()?
         .query(laravel::db::AssertSqlSafe(format!(
@@ -372,6 +432,7 @@ pub(crate) async fn revoke(host: &dyn Host, id: i64) -> HostResult<()> {
         .statement()
         .await
         .map_err(|_| unavailable())?;
+    node_access::changed(host, id, AccessChange::Revoked { instance_id: id }).await;
     Ok(())
 }
 
@@ -382,6 +443,7 @@ pub(crate) async fn retag(host: &dyn Host, id: i64) -> HostResult<()> {
         Some(instance) => guard_tag(host, &instance).await?,
         None => marked(host, id).await?,
     };
+    let before = read(host, id).await?.is_some_and(|row| row.guarded);
     host.database()?
         .query(laravel::db::AssertSqlSafe(format!(
             "INSERT INTO ai_router_instance_credentials (instance_id, guarded, updated_at)
@@ -394,6 +456,13 @@ pub(crate) async fn retag(host: &dyn Host, id: i64) -> HostResult<()> {
         .statement()
         .await
         .map_err(|_| unavailable())?;
+    if before != guarded {
+        let change = AccessChange::Tagged {
+            instance_id: id,
+            guarded,
+        };
+        node_access::changed(host, id, change).await;
+    }
     Ok(())
 }
 
@@ -404,10 +473,6 @@ fn generate(id: i64) -> HostResult<InstanceCredential> {
         "instance-{id}.{}",
         URL_SAFE_NO_PAD.encode(secret)
     )))
-}
-
-fn sha256(credential: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(credential.as_bytes()))
 }
 
 fn unavailable() -> Refusal {
@@ -421,6 +486,10 @@ fn unavailable() -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn digest(credential: &str) -> String {
+        InstanceCredential::new(credential.to_owned()).digest()
+    }
 
     fn task_vm() -> InstanceFacts {
         InstanceFacts {
@@ -472,7 +541,7 @@ mod tests {
             CredentialDecision::Unknown
         );
         let issued = || VerificationRecord {
-            digest: Some(sha256(key.expose())),
+            digest: Some(key.digest()),
             never_issued: false,
             ..empty()
         };
@@ -522,14 +591,14 @@ mod tests {
                 credential.expose().as_bytes()
             ));
         }
-        assert_ne!(sha256(first.expose()), sha256(second.expose()));
+        assert_ne!(first.digest(), second.digest());
     }
 
     /// Instance `id`'s own active record, issued as the Hub issues one.
     fn issued(id: i64) -> Stored {
         let credential = generate(id).unwrap().expose().to_owned();
         Stored {
-            digest: Some(sha256(&credential)),
+            digest: Some(digest(&credential)),
             credential: Some(credential),
             revoked: false,
             guarded: true,
@@ -564,7 +633,7 @@ mod tests {
         assert_eq!(code(assess(7, Some(empty))), "ai_router.credential_missing");
         let blank = Stored {
             credential: Some(String::new()),
-            digest: Some(sha256("")),
+            digest: Some(digest("")),
             revoked: false,
             guarded: true,
         };
@@ -606,7 +675,7 @@ mod tests {
             "ai_router.credential_mismatch"
         );
         let not_orbit = Stored {
-            digest: Some(sha256("instance-7.personal")),
+            digest: Some(digest("instance-7.personal")),
             credential: Some("instance-7.personal".into()),
             revoked: false,
             guarded: true,

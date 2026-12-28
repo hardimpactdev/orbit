@@ -13,7 +13,7 @@
 //! runtime version, binary digest, seal key, pinned Hub key, and install record) come from `NodeState.agent` in
 //! the node state KV bucket, ordered by `(boot_id, seq)` and admitted through [`db::admit_presence`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -131,8 +131,8 @@ impl Liveness {
 /// Per-node live connection and agent-facts state held by [`Presence`].
 #[derive(Debug, Clone, Default)]
 struct NodePresence {
-    /// Live main NATS connections (`(server_id, cid)`).
-    connections: HashSet<ConnId>,
+    /// Live main NATS connections (`(server_id, cid)`), each with its start on the broker's clock.
+    connections: Connections,
     /// Bumped on every connection-set change so a one-shot grace deadline only expires the
     /// disconnect it was armed for.
     conn_gen: u64,
@@ -144,6 +144,29 @@ struct NodePresence {
     last_seen: Option<DateTime<Utc>>,
     /// Agent facts from the newest admitted `NodeState.agent`.
     agent: Option<AgentState>,
+    /// When the broker stored the report with `agent`.
+    reported_at: Option<DateTime<Utc>>,
+}
+
+/// A node's main connections by ID, each with its start on the broker's clock.
+pub(crate) type Connections = HashMap<ConnId, DateTime<Utc>>;
+
+impl NodePresence {
+    /// Whether the agent reported that it sends model requests straight to the AI router, over its newest live connection.
+    /// An agent drops its router key with its connection, so a report the broker stored before that one started says
+    /// nothing about now. Both times are the broker's, whichever of the two the Hub hears of first.
+    fn ai_router_direct_ready(&self) -> bool {
+        self.online
+            && self
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.ai_router_direct_ready)
+            && self
+                .connections
+                .values()
+                .max()
+                .is_some_and(|start| self.reported_at.is_some_and(|at| at >= *start))
+    }
 }
 
 /// The Hub's live view of node presence (from NATS connection events) and admitted agent facts
@@ -177,17 +200,19 @@ struct Reconciliation {
     came_online: Vec<String>,
     gained: Vec<String>,
     need_grace: Vec<(String, u64)>,
+    /// Nodes that stayed online and whose [`Presence::ai_router_direct_ready`] changed.
+    readiness: Vec<String>,
 }
 
 impl Presence {
-    /// Records a main NATS connection `conn` for `node` at `at`, cancelling any pending disconnect
+    /// Records a main NATS connection `conn` of `node` that started at `at`, cancelling any pending disconnect
     /// grace deadline. A buffered advisory can repeat a connection already seen in CONNZ.
     fn connect(&self, node: &str, conn: ConnId, at: DateTime<Utc>) -> ConnectionChange {
         self.cancel_grace(node);
         let change = {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
             let entry = nodes.entry(node.to_owned()).or_default();
-            let added = entry.connections.insert(conn);
+            let added = entry.connections.insert(conn, at).is_none();
             entry.conn_gen = entry.conn_gen.wrapping_add(1);
             entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
             entry.offline_since = None;
@@ -209,9 +234,7 @@ impl Presence {
     pub(crate) fn disconnect(&self, node: &str, conn: &ConnId) -> Option<u64> {
         let mut nodes = self.nodes.write().expect("presence lock poisoned");
         let entry = nodes.get_mut(node)?;
-        if !entry.connections.remove(conn) {
-            return None;
-        }
+        entry.connections.remove(conn)?;
         if !entry.connections.is_empty() || !entry.online {
             return None;
         }
@@ -244,10 +267,10 @@ impl Presence {
         went_offline
     }
 
-    /// Replaces the live connection sets from a CONNZ snapshot taken at `at`.
+    /// Replaces the live connections from a CONNZ snapshot taken at `at`.
     fn reconcile_connz(
         &self,
-        snapshot: HashMap<String, HashSet<ConnId>>,
+        snapshot: HashMap<String, Connections>,
         at: DateTime<Utc>,
     ) -> Reconciliation {
         let mut changes = Reconciliation::default();
@@ -258,19 +281,28 @@ impl Presence {
                     continue;
                 }
                 let entry = nodes.entry(node.clone()).or_default();
-                changes
-                    .gained
-                    .extend(conns.difference(&entry.connections).map(|_| node.clone()));
+                let was_ready = entry.ai_router_direct_ready();
+                changes.gained.extend(
+                    conns
+                        .keys()
+                        .filter(|conn| !entry.connections.contains_key(conn))
+                        .map(|_| node.clone()),
+                );
                 entry.connections.clone_from(conns);
                 entry.conn_gen = entry.conn_gen.wrapping_add(1);
                 entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
                 entry.offline_since = None;
                 if !std::mem::replace(&mut entry.online, true) {
                     changes.came_online.push(node.clone());
+                } else if entry.ai_router_direct_ready() != was_ready {
+                    changes.readiness.push(node.clone());
                 }
             }
             for (node, entry) in nodes.iter_mut() {
                 if entry.online && !snapshot.get(node).is_some_and(|conns| !conns.is_empty()) {
+                    if entry.ai_router_direct_ready() {
+                        changes.readiness.push(node.clone());
+                    }
                     entry.connections.clear();
                     entry.conn_gen = entry.conn_gen.wrapping_add(1);
                     changes.need_grace.push((node.clone(), entry.conn_gen));
@@ -286,7 +318,7 @@ impl Presence {
         changes
     }
 
-    /// Stores admitted agent facts from a `NodeState.agent` put at `at`. Returns whether an online
+    /// Stores admitted agent facts from a `NodeState.agent` put the broker stored at `at`. Returns whether an online
     /// node's agent process restarted (`started_at` changed while staying online).
     pub(crate) fn record_agent(&self, node: &str, agent: AgentState, at: DateTime<Utc>) -> bool {
         let restarted = {
@@ -298,7 +330,10 @@ impl Presence {
                     .as_ref()
                     .is_some_and(|prev| prev.started_at != agent.started_at);
             entry.agent = Some(agent);
-            entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
+            entry.reported_at = Some(at);
+            // The broker's clock can be ahead of the Hub's.
+            let seen = at.min(Utc::now());
+            entry.last_seen = Some(entry.last_seen.map_or(seen, |prev| prev.max(seen)));
             restarted
         };
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
@@ -363,6 +398,15 @@ impl Presence {
     #[must_use]
     pub fn last_agent(&self, node: &str) -> Option<AgentState> {
         self.seen(node).and_then(|s| s.agent)
+    }
+
+    /// Whether the node's agent reported over its present connection that it sends model requests straight to the AI
+    /// router. What it said before it lost a connection is no evidence of what it does now, so this is false during the
+    /// disconnect grace, and after a reconnect until the next report.
+    #[must_use]
+    pub fn ai_router_direct_ready(&self, node: &str) -> bool {
+        self.seen(node)
+            .is_some_and(|presence| presence.ai_router_direct_ready())
     }
 
     /// The agent facts of a node that is currently online.
@@ -485,6 +529,7 @@ impl Presence {
             sha256: heartbeat.sha256,
             install: heartbeat.install,
             seal_key: heartbeat.seal_key,
+            ai_router_direct_ready: heartbeat.ai_router_direct_ready,
             hub_public_key: heartbeat.hub_public_key,
         };
         self.test_put_agent(&node, agent, at);
@@ -500,10 +545,11 @@ impl Presence {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
             let entry = nodes.entry(node.to_owned()).or_default();
             entry.agent = Some(agent);
+            entry.reported_at = Some(at);
             entry.last_seen = Some(at);
             entry.conn_gen = entry.conn_gen.wrapping_add(1);
             if recent {
-                entry.connections.insert(ConnId::new("test", 1));
+                entry.connections.insert(ConnId::new("test", 1), at);
                 entry.online = true;
                 entry.offline_since = None;
             } else {
@@ -561,6 +607,7 @@ pub fn test_beat(node: &str) -> orbit_proto::Heartbeat {
         sha256: None,
         install: None,
         seal_key: seal::SealKey::generate().public(),
+        ai_router_direct_ready: false,
         hub_public_key: None,
     }
 }
@@ -575,6 +622,7 @@ pub fn test_agent_state(seal_key: String) -> AgentState {
         sha256: None,
         install: None,
         seal_key,
+        ai_router_direct_ready: false,
         hub_public_key: None,
     }
 }
@@ -696,10 +744,10 @@ async fn snapshot(store: &Store) -> anyhow::Result<(Vec<Entry>, u64)> {
     Ok((entries, last))
 }
 
-/// The stored time of an entry on the Hub's clock: never later than now.
+/// When the broker stored an entry, on its clock.
 fn stored_at(entry: &Entry, now: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp(entry.created.unix_timestamp(), entry.created.nanosecond())
-        .map_or(now, |at| at.min(now))
+        .unwrap_or(now)
 }
 
 // ---- NATS advisory & CONNZ wire payloads ----
@@ -718,6 +766,9 @@ struct AdvisoryServer {
 #[derive(Debug, Deserialize)]
 struct AdvisoryClient {
     id: u64,
+    /// When the connection started, on the broker's clock.
+    #[serde(default)]
+    start: Option<DateTime<Utc>>,
     #[serde(default)]
     user: Option<String>,
     #[serde(default)]
@@ -754,6 +805,9 @@ struct ConnzData {
 #[derive(Deserialize)]
 struct ConnzConnection {
     cid: u64,
+    /// When the connection started, on the broker's clock.
+    #[serde(default)]
+    start: Option<DateTime<Utc>>,
     #[serde(default)]
     name: Option<String>,
     /// The account the connection was admitted to; none while it waits for the auth callout.
@@ -775,13 +829,13 @@ impl ConnzConnection {
 }
 
 /// Fetches every admitted connection of the broker, in every account, from `$SYS.REQ.SERVER.<server_id>.CONNZ` in pages of
-/// `page` (at least 2): its ID, its user and its client name, empty for a client that gave none.
+/// `page` (at least 2): its ID, its user, its client name, empty for a client that gave none, and its start.
 ///
 /// The server ID is the one Hub is connected to now: a restarted broker has another.
 pub(crate) async fn fetch_connz(
     nats: &async_nats::Client,
     page: usize,
-) -> anyhow::Result<Vec<(ConnId, String, String)>> {
+) -> anyhow::Result<Vec<(ConnId, String, String, DateTime<Utc>)>> {
     let server_id = nats.server_info().server_id;
     anyhow::ensure!(!server_id.is_empty(), "NATS server is not connected");
     let subject = format!("{}.{server_id}.CONNZ", nats_proto::SERVER_REQUEST);
@@ -828,6 +882,7 @@ pub(crate) async fn fetch_connz(
                 ConnId::new(server_id.clone(), conn.cid),
                 nkey.to_owned(),
                 conn.name.clone().unwrap_or_default(),
+                conn.start.unwrap_or_else(Utc::now),
             ));
         }
         if last_cid.is_none() || end >= data.total {
@@ -884,7 +939,7 @@ pub async fn agent_connected(
     Ok(fetch_connz(nats, CONNZ_PAGE_LIMIT)
         .await?
         .iter()
-        .any(|(_, admitted, name)| {
+        .any(|(_, admitted, name, _)| {
             (*admitted == user || admitted == nats_key) && is_main_agent_connection(node, name)
         }))
 }
@@ -897,8 +952,8 @@ pub async fn connected_as(nats: &async_nats::Client, nkey: &str) -> anyhow::Resu
     Ok(fetch_connz(nats, CONNZ_PAGE_LIMIT)
         .await?
         .into_iter()
-        .filter(|(_, user, _)| user == nkey)
-        .map(|(_, _, name)| {
+        .filter(|(_, user, _, _)| user == nkey)
+        .map(|(_, _, name, _)| {
             if name.is_empty() {
                 "(unnamed)".to_owned()
             } else {
@@ -974,7 +1029,7 @@ async fn went_offline(node: &str, at: DateTime<Utc>) {
 
 pub(crate) async fn apply_connz(
     state: &AppState,
-    live: HashMap<String, HashSet<ConnId>>,
+    live: HashMap<String, Connections>,
     queue_events: bool,
     grace: Duration,
 ) {
@@ -983,6 +1038,7 @@ pub(crate) async fn apply_connz(
         came_online,
         gained,
         need_grace,
+        readiness,
     } = state.presence.reconcile_connz(live, now);
     // The startup snapshot can be the only indication of an existing connection.
     for node in gained {
@@ -999,6 +1055,11 @@ pub(crate) async fn apply_connz(
     }
     for (node, conn_gen) in need_grace {
         schedule_grace(state.presence.clone(), node, conn_gen, grace);
+    }
+    if queue_events {
+        for node in readiness {
+            node_updated(&node).await;
+        }
     }
 }
 
@@ -1043,10 +1104,19 @@ pub(crate) async fn apply_advisory(
         return;
     };
     let conn = ConnId::new(advisory.server.id, advisory.client.id);
-    if is_connect {
-        main_connected(state, &node, conn, Utc::now()).await;
-    } else if let Some(conn_gen) = state.presence.disconnect(&node, &conn) {
-        schedule_grace(state.presence.clone(), node, conn_gen, grace);
+    let was_ready = state.presence.ai_router_direct_ready(&node);
+    let came_online = if is_connect {
+        let start = advisory.client.start.unwrap_or_else(Utc::now);
+        main_connected(state, &node, conn, start).await
+    } else {
+        if let Some(conn_gen) = state.presence.disconnect(&node, &conn) {
+            schedule_grace(state.presence.clone(), node.clone(), conn_gen, grace);
+        }
+        false
+    };
+    // Liveness has its own events. This changes at once, while the node stays online.
+    if !came_online && state.presence.ai_router_direct_ready(&node) != was_ready {
+        node_updated(&node).await;
     }
 }
 
@@ -1119,14 +1189,14 @@ fn devices_starting(report: Option<&NodeState>) -> bool {
 /// Records `observed`, the state report of `node` stored at `at`. A report that shows the node's
 /// settings applied when its last report did not retries the replica refreshes that waited on it,
 /// unless it comes from a seed. It compares reports only: a converge receipt that showed them
-/// applied first does not hide the change.
+/// applied first does not hide the change. Answers whether clients were told of a change.
 async fn record_state(
     state: &AppState,
     node: &db::Node,
     observed: NodeState,
     at: DateTime<Utc>,
     queue_events: bool,
-) {
+) -> bool {
     let previous = state.node_states.reported(&node.name);
     if queue_events {
         state.catalog_ready.reported(previous.as_ref(), &observed);
@@ -1199,6 +1269,7 @@ async fn record_state(
     if queue_events && was_on_lan != now_on_lan {
         refresh_cluster_lan_peers(state, &node.name);
     }
+    changed && queue_events
 }
 
 /// Reconciles the fleet's desired Cluster LAN peer policy once after a KV seed.
@@ -1293,13 +1364,13 @@ fn refresh_cluster_lan_peers(state: &AppState, node: &str) {
     });
 }
 
-/// Processes one raw `NodeState` KV put payload for `key` stored at `at`. Returns whether the put
+/// Processes one raw `NodeState` KV put payload for `key` the broker stored at `stored`. Returns whether the put
 /// was accepted (false if invalid, unknown/unkeyed node, or stale `(boot_id, seq)`).
 async fn apply_node_state_bytes(
     state: &AppState,
     key: &str,
     value: &[u8],
-    at: DateTime<Utc>,
+    stored: DateTime<Utc>,
     queue_events: bool,
 ) -> bool {
     let observed: NodeState = match serde_json::from_slice(value) {
@@ -1328,9 +1399,12 @@ async fn apply_node_state_bytes(
     {
         return false;
     }
+    // The same report over a new connection is news: it confirms what the last connection took along.
+    let was_ready = state.presence.ai_router_direct_ready(&node_record.name);
     if let Some(agent) = observed.agent.clone() {
-        apply_agent_state(state, &node_record, agent, at, queue_events).await;
+        apply_agent_state(state, &node_record, agent, stored, queue_events).await;
     }
+    let readiness = state.presence.ai_router_direct_ready(&node_record.name) != was_ready;
     if !observed.instance_power.is_empty() || !observed.vm_observations.is_empty() {
         let state = state.clone();
         let report = observed.clone();
@@ -1365,7 +1439,12 @@ async fn apply_node_state_bytes(
     state
         .node_states
         .record_known_roles(&node_record.name, known_roles);
-    record_state(state, &node_record, observed, at, queue_events).await;
+    // The broker's clock can be ahead of the Hub's.
+    let at = stored.min(Utc::now());
+    let updated = record_state(state, &node_record, observed, at, queue_events).await;
+    if readiness && queue_events && !updated {
+        node_updated(&node_record.name).await;
+    }
     true
 }
 
@@ -1458,10 +1537,10 @@ impl Follower {
         self.state.nats.flush().await?;
 
         let raw = fetch_connz(&self.state.nats, self.connz_page).await?;
-        let mut live: HashMap<String, HashSet<ConnId>> = HashMap::new();
-        for (conn, user, client_name) in raw {
+        let mut live: HashMap<String, Connections> = HashMap::new();
+        for (conn, user, client_name, start) in raw {
             if let Some(node) = resolve_main_node(&user, &client_name, true).await {
-                live.entry(node).or_default().insert(conn);
+                live.entry(node).or_default().insert(conn, start);
             }
         }
         apply_connz(&self.state, live, queue_events, self.grace).await;
@@ -1971,11 +2050,12 @@ mod tests {
 
         // Race 1: cid 10 connected between subscribe and CONNZ, so BOTH CONNZ and the buffered
         // CONNECT(10) advisory carry cid 10. It must count once so DISCONNECT(10) drops to 0.
-        let snapshot = HashMap::from([("a".to_owned(), HashSet::from([c10.clone()]))]);
+        let snapshot = HashMap::from([("a".to_owned(), Connections::from([(c10.clone(), now)]))]);
         let Reconciliation {
             came_online,
             need_grace,
             gained,
+            ..
         } = p.reconcile_connz(snapshot.clone(), now);
         assert_eq!(gained, vec!["a"]);
         assert!(p.reconcile_connz(snapshot, now).gained.is_empty());
@@ -2266,7 +2346,10 @@ mod tests {
         };
         let grace = Duration::from_millis(20);
         // Seed "edge" online without firing transition hooks.
-        let snapshot = HashMap::from([("edge".to_owned(), HashSet::from([ConnId::new("S1", 1)]))]);
+        let snapshot = HashMap::from([(
+            "edge".to_owned(),
+            Connections::from([(ConnId::new("S1", 1), now)]),
+        )]);
         state.presence.reconcile_connz(snapshot, now);
         assert!(state.presence.is_online("edge"));
         // Duplicate connect on already-online edge and connect on non-ingress "other" do not trigger.
@@ -2396,6 +2479,136 @@ mod tests {
         }
     }
 
+    /// An agent drops its router key when it loses its connection, and says so only once it is back. Until then the Hub must
+    /// not count the node as one that needs no relay, whichever of the broker's messages arrives first.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn direct_readiness_needs_a_report_over_the_present_connection() {
+        let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        let start = Utc::now() - chrono::TimeDelta::minutes(1);
+        let at = |seconds: i64| start + chrono::TimeDelta::seconds(seconds);
+        db::insert_node("n1", "10.0.0.5", &[], start).await.unwrap();
+        db::set_nats_key("n1", "key-n1").await.unwrap();
+        let mut agent = test_agent_state(seal::SealKey::generate().public());
+        agent.ai_router_direct_ready = true;
+        agent.version = "last-known".into();
+        let mut report = minimal_state("n1", Some(uuid::Uuid::new_v4()), 0, Some(agent));
+        // The same report every time: only the connection it came over differs.
+        let mut reported = async |stored: DateTime<Utc>| {
+            report.seq += 1;
+            assert!(test_node_state_put(&state, report.clone(), stored, false).await);
+        };
+        let advisory = async |event: &str, cid: u64, started: DateTime<Utc>| {
+            let payload = json!({
+                "server": {"id": "S1"},
+                "client": {"id": cid, "start": started, "user": "key-n1", "name": "orbit-agent n1"}
+            });
+            let subject = format!("$SYS.ACCOUNT.NODE_n1.{event}");
+            let payload = serde_json::to_vec(&payload).unwrap();
+            // The test ends each grace itself.
+            apply_advisory(&state, &subject, &payload, Duration::from_hours(1)).await;
+        };
+        let connz = async |connections: &[(u64, DateTime<Utc>)]| {
+            let connections: Connections = connections
+                .iter()
+                .map(|(cid, started)| (ConnId::new("S1", *cid), *started))
+                .collect();
+            let live = HashMap::from([("n1".to_owned(), connections)]);
+            apply_connz(&state, live, true, Duration::from_hours(1)).await;
+        };
+        let expire = |stamp| {
+            let generation = state.presence.nodes.read().unwrap()["n1"].conn_gen;
+            assert!(state.presence.expire_grace("n1", generation, stamp));
+        };
+        let events = async || {
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let count = Arc::new(count);
+            let seen = Arc::clone(&count);
+            crate::realtime::drain(&state, move |subject, _| {
+                if subject.ends_with(".events.node.updated") {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                std::future::ready(true)
+            })
+            .await;
+            count.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let shows = |online: bool, ready: bool| {
+            assert_eq!(state.presence.is_online("n1"), online);
+            assert_eq!(state.presence.ai_router_direct_ready("n1"), ready);
+        };
+
+        advisory("CONNECT", 1, at(0)).await;
+        shows(true, false);
+        reported(at(1)).await;
+        shows(true, true);
+        events().await;
+
+        // Back within the grace. The node stays online throughout, and clients hear of each change of readiness.
+        advisory("DISCONNECT", 1, at(0)).await;
+        shows(true, false);
+        assert_eq!(events().await, 1);
+        advisory("CONNECT", 2, at(10)).await;
+        shows(true, false);
+        assert_eq!(events().await, 0);
+        // The last report of the connection before arrives late.
+        reported(at(9)).await;
+        shows(true, false);
+        reported(at(11)).await;
+        shows(true, true);
+        assert_eq!(events().await, 1);
+
+        // Back after the grace. What the Hub knew of the agent stays.
+        advisory("DISCONNECT", 2, at(10)).await;
+        expire(at(20));
+        shows(false, false);
+        let known = state.presence.last_agent("n1").unwrap();
+        assert_eq!(known.version, "last-known");
+        advisory("CONNECT", 3, at(21)).await;
+        shows(true, false);
+        reported(at(22)).await;
+        shows(true, true);
+
+        // The report over the next connection can arrive before the news of that connection, and the news of its start
+        // before that of the last one's end.
+        reported(at(31)).await;
+        advisory("DISCONNECT", 3, at(21)).await;
+        advisory("CONNECT", 4, at(30)).await;
+        shows(true, true);
+        events().await;
+        advisory("CONNECT", 5, at(40)).await;
+        shows(true, false);
+        assert_eq!(events().await, 1);
+        advisory("DISCONNECT", 4, at(30)).await;
+        shows(true, false);
+        reported(at(41)).await;
+        shows(true, true);
+
+        // The Hub missed the advisories and reads the broker's connections instead: the same one, another within the
+        // grace, none, and another after the grace.
+        events().await;
+        connz(&[(5, at(40))]).await;
+        shows(true, true);
+        assert_eq!(events().await, 0);
+        connz(&[(6, at(50))]).await;
+        shows(true, false);
+        assert_eq!(events().await, 1);
+        reported(at(51)).await;
+        shows(true, true);
+        connz(&[]).await;
+        shows(true, false);
+        connz(&[(7, at(52))]).await;
+        shows(true, false);
+        reported(at(53)).await;
+        shows(true, true);
+        connz(&[]).await;
+        expire(at(54));
+        shows(false, false);
+        connz(&[(8, at(55))]).await;
+        shows(true, false);
+        reported(at(56)).await;
+        shows(true, true);
+    }
+
     #[laravel::test(app = crate::testing::testing)]
     async fn node_updated_emits_on_state_changes_and_not_keepalive() {
         let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
@@ -2471,17 +2684,31 @@ mod tests {
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(drain_node_updates(&state).await, 1);
 
+        // The node starts to send model requests straight to the AI router, and stops again.
+        assert!(!state.presence.ai_router_direct_ready("n1"));
+        for (seq, ready) in [(6, true), (7, false), (8, true)] {
+            s.agent.as_mut().unwrap().ai_router_direct_ready = ready;
+            s.seq = seq;
+            assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
+            assert_eq!(drain_node_updates(&state).await, 1);
+            assert_eq!(state.presence.ai_router_direct_ready("n1"), ready);
+        }
+
         // vm_templates change emits node.updated.
         s.vm_templates = vec!["orbit-macos-base".into()];
-        s.seq = 6;
+        s.seq = 9;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(drain_node_updates(&state).await, 1);
 
         // instance_power change emits node.updated.
         s.instance_power.insert(7, orbit_proto::PowerState::Asleep);
-        s.seq = 7;
+        s.seq = 10;
         assert!(test_node_state_put(&state, s.clone(), s.observed_at, false).await);
         assert_eq!(drain_node_updates(&state).await, 1);
+
+        // What an offline node last reported is no evidence of what it does now.
+        test_go_offline(&state, "n1", now).await;
+        assert!(!state.presence.ai_router_direct_ready("n1"));
     }
 
     /// The live tests: a real `nats-server` with the Hub's auth callout and two nodes, `a` and `b`.
@@ -2886,7 +3113,7 @@ mod tests {
             p.nodes.read().unwrap().get(node).is_some_and(|seen| {
                 seen.online
                     && seen.connections.len() == 1
-                    && seen.connections.iter().all(|c| c.server_id == server_id)
+                    && seen.connections.keys().all(|c| c.server_id == server_id)
             })
         }
 

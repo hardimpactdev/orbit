@@ -10,7 +10,11 @@
 //! `<prefix>-seed-archives` bucket to the node that creates the default; `database:import` puts the dump straight into
 //! the server node's in-bucket. No node can read another node's objects, make or change a bucket, or have stored bytes
 //! sent to a subject of its choosing.
+//!
+//! The relay's subject also takes a node's requests for bulk lane certificates and tickets ([`crate::bulk`]), for the
+//! artifacts of the Hub's file store ([`artifacts`]). No caller moves an artifact that way yet.
 
+pub mod artifacts;
 pub mod screenshots;
 
 use std::time::Duration;
@@ -21,6 +25,7 @@ use async_nats::jetstream::{
     self,
     object_store::{Config, ObjectStore},
 };
+use orbit_proto::bulk::ObjectRequest;
 use orbit_proto::{github_credentials, object, subject};
 
 use crate::AppState;
@@ -638,8 +643,8 @@ async fn drop_object(store: &ObjectStore, name: &str) {
     }
 }
 
-/// The node's publish-scoped Core NATS relay for object chunks and GitHub credentials, on the subscription
-/// [`node_requests`] made.
+/// The node's publish-scoped Core NATS relay for object chunks, bulk lane requests and GitHub credentials, on the
+/// subscription [`node_requests`] made.
 pub async fn serve_node_requests(
     state: AppState,
     credentials: Credentials,
@@ -649,6 +654,7 @@ pub async fn serve_node_requests(
         state.nats.clone(),
         &state.subject_prefix,
         Some((&state.github_api, credentials)),
+        Some(&state),
         requests,
     )
     .await
@@ -664,19 +670,20 @@ pub async fn node_requests(
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn serve(nats: async_nats::Client, prefix: String) -> anyhow::Result<()> {
     let requests = node_requests(&nats, &prefix).await?;
-    relay(nats, &prefix, None, requests).await
+    relay(nats, &prefix, None, None, requests).await
 }
 
 pub async fn relay(
     nats: async_nats::Client,
     prefix: &str,
     github: Option<(&str, Credentials)>,
+    bulk: Option<&AppState>,
     mut requests: NodeRequests,
 ) -> anyhow::Result<()> {
     let nats = &nats;
     requests
         .serve(RELAY_CONCURRENCY, |request| async move {
-            match answer(nats, prefix, github, &request).await? {
+            match answer(nats, prefix, github, bulk, &request).await? {
                 Some((headers, payload)) => request.reply.with_headers(headers, payload).await,
                 None => Ok(()),
             }
@@ -686,10 +693,12 @@ pub async fn relay(
 }
 
 /// The headers and bytes for a validated relay request; None when `nats-server` sends the answer, a window of chunks.
+/// Without `github` or `bulk`, those requests are answered as unavailable.
 pub async fn answer(
     nats: &async_nats::Client,
     prefix: &str,
     github: Option<(&str, Credentials)>,
+    bulk: Option<&AppState>,
     msg: &NodeRequest,
 ) -> anyhow::Result<Option<(HeaderMap, axum::body::Bytes)>> {
     let node = &msg.node;
@@ -719,8 +728,16 @@ pub async fn answer(
         h.insert(object::STATUS_HEADER, s);
         Ok(Some((h, axum::body::Bytes::new())))
     };
-    let Ok(request) = serde_json::from_slice::<object::ReadRequest>(&msg.payload) else {
-        return status(object::FAILED);
+    let request = match ObjectRequest::read(&msg.payload) {
+        ObjectRequest::Read(request) => request,
+        ObjectRequest::Malformed => return status(object::FAILED),
+        other => {
+            let reply = match other {
+                ObjectRequest::Bulk(request) => crate::bulk::answer(bulk, node, request).await,
+                _ => crate::bulk::malformed(),
+            };
+            return Ok(Some((HeaderMap::new(), serde_json::to_vec(&reply)?.into())));
+        }
     };
     if let Some(batch) = request.batch {
         let bucket = object::in_bucket(prefix, node);
@@ -887,7 +904,7 @@ mod tests {
         {
             let payload = serde_json::to_vec(&request).unwrap();
             let request = crate::node_requests::unchecked(nats, "a", reply, payload);
-            let answer = answer(nats, "alt", None, &request).await.unwrap();
+            let answer = answer(nats, "alt", None, None, &request).await.unwrap();
             *refusal = answer.and_then(|(headers, payload)| {
                 assert!(payload.is_empty());
                 Some(headers.get(object::STATUS_HEADER)?.to_string())
@@ -906,6 +923,73 @@ mod tests {
                 [failed.clone(), failed],
                 "{target:?}"
             );
+        }
+    }
+
+    /// One subject answers both kinds of request, each in its own form.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_relay_answers_object_reads_and_bulk_requests(app: laravel::Application) {
+        use orbit_proto::bulk::Reply;
+
+        let state = (*crate::testing::state(&app).await).clone();
+        let ask = async |payload: serde_json::Value, bulk: Option<&AppState>| {
+            let payload = payload.to_string().into_bytes();
+            let request = crate::node_requests::unchecked(&state.nats, "a", "_INBOX.a.x", payload);
+            answer(&state.nats, "alt", None, bulk, &request)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let status =
+            |headers: &HeaderMap| headers.get(object::STATUS_HEADER).map(|s| s.to_string());
+
+        // No broker is behind this state: the reads end where they look for the object.
+        for (payload, expected) in [
+            (
+                serde_json::json!({"name": "dump-0001", "after": 0}),
+                object::MISSING,
+            ),
+            (
+                serde_json::json!({"name": "dump-0001", "after": 0, "batch": 8, "inbox": "_INBOX.a.y"}),
+                object::MISSING,
+            ),
+            (
+                serde_json::json!({"name": "dump-0001", "after": "x"}),
+                object::FAILED,
+            ),
+            (serde_json::json!({}), object::FAILED),
+        ] {
+            let (headers, body) = ask(payload.clone(), Some(&state)).await;
+            assert_eq!(status(&headers).as_deref(), Some(expected), "{payload}");
+            assert!(body.is_empty(), "{payload}");
+        }
+
+        let key = orbit_bulk::identity::NodeKey::generate().unwrap();
+        let certify = serde_json::json!({"certify": {"public_key": key.public_pem()}});
+        let ticket =
+            serde_json::json!({"ticket": {"artifact": "dump-0001", "direction": "download"}});
+        let (headers, body) = ask(certify.clone(), Some(&state)).await;
+        assert_eq!(status(&headers), None);
+        let Reply::Certificate { certificate, root } = serde_json::from_slice(&body).unwrap()
+        else {
+            panic!("a node gets its certificate");
+        };
+        key.certified(&certificate, &root).unwrap();
+        for (payload, bulk, expected) in [
+            (ticket, Some(&state), orbit_bulk::code::MISSING),
+            (
+                serde_json::json!({"ticket": 7}),
+                Some(&state),
+                "bulk.request_invalid",
+            ),
+            (certify, None, "bulk.unavailable"),
+        ] {
+            let (headers, body) = ask(payload.clone(), bulk).await;
+            assert_eq!(status(&headers), None, "{payload}");
+            let Reply::Refused { code, .. } = serde_json::from_slice(&body).unwrap() else {
+                panic!("{payload}");
+            };
+            assert_eq!(code, expected, "{payload}");
         }
     }
 
@@ -1018,7 +1102,7 @@ mod tests {
             let (a, b) = (nkeys::KeyPair::new_user(), nkeys::KeyPair::new_user());
             let live = crate::nats_auth::tests::Live::start(&[("a", &a), ("b", &b)]).await;
             let relay = node_requests(&live.hub, "alt").await.unwrap();
-            tokio::spawn(super::relay(live.hub.clone(), "alt", None, relay));
+            tokio::spawn(super::relay(live.hub.clone(), "alt", None, None, relay));
             // The test watches on a connection of its own, so the relay's traffic can be measured.
             let watch = live.hub_again().await;
             let requests = watch.subscribe("alt.agent.a.object").await.unwrap();
@@ -1186,6 +1270,41 @@ mod tests {
         }
         assert!(single == data, "read {} of {}", single.len(), data.len());
         assert!(relay.windows().await.is_empty());
+        assert_eq!(relay.live.violations(), Vec::<String>::new());
+    }
+
+    /// Through a real `nats-server`: a node's bulk request is answered as JSON on the subject its object reads use, and
+    /// those go on beside it.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_node_asks_for_objects_and_bulk_tickets_on_one_subject() {
+        use orbit_proto::bulk::{Direction, Reply, Request};
+
+        let relay = Relay::start().await;
+        relay.put("dump-0001", b"SELECT 1;").await;
+        let ask = async |payload: Vec<u8>| {
+            let asked = relay.a.request("alt.agent.a.object", payload.into());
+            asked.await.unwrap()
+        };
+        for _ in 0..2 {
+            let read = serde_json::to_vec(&read("dump-0001", None, None)).unwrap();
+            let chunk = ask(read).await;
+            assert!(header(&chunk, object::SEQ_HEADER).is_some());
+            assert_eq!(&chunk.payload[..], b"SELECT 1;");
+
+            let request = Request::Ticket {
+                artifact: "dump-0001".into(),
+                direction: Direction::Download,
+            };
+            let answer = ask(serde_json::to_vec(&request).unwrap()).await;
+            assert_eq!(header(&answer, object::STATUS_HEADER), None);
+            // This relay has no Hub state to sign with.
+            let Reply::Refused { code, .. } = serde_json::from_slice(&answer.payload).unwrap()
+            else {
+                panic!("a refusal");
+            };
+            assert_eq!(code, "bulk.unavailable");
+        }
         assert_eq!(relay.live.violations(), Vec::<String>::new());
     }
 

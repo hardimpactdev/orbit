@@ -86,9 +86,9 @@
   "fleets": {
     "reason": "The nested proof fleets and their seeds: the guest and node called gateway, its orbit-gateway unit, files and binaries.",
     "files": {
-      "crates/agent/src/executor/instance/fleet.rs": {"gateway": 43, "ncurrent_orbit-gateway": 2, "nrunning_orbit-gateway": 2, "orbit-gateway": 14, "running_orbit-gateway": 2, "state_orbit-gateway": 3},
+      "crates/agent/src/executor/instance/fleet.rs": {"gateway": 43, "ncurrent_orbit-gateway": 2, "nrunning_orbit-gateway": 2, "orbit-gateway": 13, "running_orbit-gateway": 2, "state_orbit-gateway": 3},
       "crates/agent/src/executor/instance/fleet/published.rs": {"orbit-gateway": 3, "orbit-gateway-x": 6},
-      "crates/agent/src/executor/instance/fleet/runtime.rs": {"gateway": 16, "gateway_sha256": 2, "orbit-gateway": 21},
+      "crates/agent/src/executor/instance/fleet/runtime.rs": {"gateway": 15, "gateway_sha256": 2, "orbit-gateway": 20},
       "crates/hub-core/src/db/nested_fleets.rs": {"gateway": 2},
       "crates/proto/src/nested_fleet.rs": {"gateway": 8},
       "dev/fanout/README.md": {"gateway": 9},
@@ -508,7 +508,7 @@
       "crates/hub/src/operations/relocate/nats.rs": {"gateway": 4, "gateway-firewall": 1},
       "crates/hub/src/operations/relocate/nats_tests.rs": {"gateway": 7},
       "crates/hub/src/operations/relocate/vpn.rs": {"gateway": 1},
-      "crates/hub/tests/cli.rs": {"gateway": 3},
+      "crates/hub/tests/cli.rs": {"ORBIT_GATEWAY_RELEASE_URL": 1, "gateway": 3},
       "crates/proto/src/conn_server.rs": {"7-station-4ca9442a0171": 1, "orbit-station": 2, "station": 31},
       "crates/proto/src/dns_binary.rs": {"gateway": 3, "station": 1},
       "crates/proto/src/firewall.rs": {"gateway": 1},
@@ -534,6 +534,7 @@
       "docs/api/route/create.mdx": {"gateway": 1},
       "docs/concepts/databases.mdx": {"gateway": 1},
       "docs/concepts/factory.mdx": {"path:factory.mdx": 1},
+      "docs/concepts/fleet-releases.mdx": {"ORBIT_GATEWAY_RELEASE_URL": 1},
       "docs/concepts/macos-release-signing.mdx": {"AgentStation": 1, "DarwinTechnician": 1, "agent-station": 1, "agent-station-0": 2, "darwin-technician": 1, "station": 2, "technician": 2},
       "docs/concepts/nodes-and-roles.mdx": {"gateway": 9, "gateway-api": 1},
       "docs/concepts/projects-and-instances.mdx": {"gateway": 1},

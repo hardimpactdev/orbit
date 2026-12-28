@@ -3,7 +3,7 @@ title: "AI Router"
 description: "Choose model families, hold a release, inspect provider quota and route container requests to CLIProxyAPI."
 ---
 
-**AI Router** (`ai-router`) is an Orbit [extension](/concepts/extensions) that connects your fleet to CLIProxyAPI. The Hub publishes model choices and provider status. Clients send inference requests directly to AI Router through the services endpoint or the [node forwarder](#container-model-forwarder). The Hub stays out of the inference path.
+**AI Router** (`ai-router`) is an Orbit [extension](/concepts/extensions) that connects your fleet to CLIProxyAPI. The Hub publishes model choices and provider status. Clients send inference requests to AI Router through the services endpoint or the [node forwarder](#container-model-forwarder). A node with [its own router key](#one-router-key-per-node) sends them straight there, so a response that is streaming continues while the Hub restarts.
 
 ## Model families and released versions
 
@@ -49,9 +49,9 @@ The Hub publishes a NATS update when the catalog changes. Authorized NATS consum
 Like every Orbit extension, AI Router separates its runtime switch from its configuration:
 
 1. **Enable the switch:** Call [`extension:enable`](/api/extension/enable) for `ai-router`. While the switch is off, every `ai-router:*` HTTP route returns `409 extension.disabled` and its MCP tools are omitted from `tools/list`.
-2. **Configure with `ai-router:setup`:** Call [`ai-router:setup`](/api/ai-router/setup) (`POST /api/v1/ai-router`) with the CLIProxyAPI base URL, management key, and client key. The Hub stores the credentials encrypted in `ai_router_setups`, ensures the NATS KV bucket `orbit_ai_router_snapshot` exists, and signals the in-process collector to collect immediately.
+2. **Configure with `ai-router:setup`:** Call [`ai-router:setup`](/api/ai-router/setup) (`POST /api/v1/ai-router`) with the CLIProxyAPI base URL, management key, and client key. The Hub stores the credentials encrypted in `ai_router_setups`, gives each node that forwards models [its own router key](#one-router-key-per-node), ensures the NATS KV bucket `orbit_ai_router_snapshot` exists, and signals the in-process collector to collect immediately.
 3. **Disable without losing data:** Calling [`extension:disable`](/api/extension/disable) stops the collector and removes the node forwarder configuration, while keeping `ai_router_setups` intact. `APP_KEY` rotation continues to re-encrypt stored CLIProxyAPI credentials while the extension is off.
-4. **Teardown with `ai-router:destroy`:** Call [`ai-router:destroy`](/api/ai-router/destroy) (`DELETE /api/v1/ai-router`) to delete the setup record, stop the collector, and remove the `orbit_ai_router_snapshot` KV bucket with its pins and released versions.
+4. **Teardown with `ai-router:destroy`:** Call [`ai-router:destroy`](/api/ai-router/destroy) (`DELETE /api/v1/ai-router`) to delete the setup record and the nodes' router keys, stop the collector, and remove the `orbit_ai_router_snapshot` KV bucket with its pins and released versions.
 
 ## In-process collector and NATS KV snapshot
 
@@ -82,23 +82,59 @@ All read endpoints read the typed snapshot from `orbit_ai_router_snapshot` witho
 
 Each `app-dev` node runs an isolated Rust HTTP reverse forwarder (`orbit-ai-forwarder`, managed under `<prefix>-ai-forwarder.service`) on the bridge-gateway private address (port `8319`) when `ai-router` is enabled and configured with a client key. This listener is the Orbit-services door of the host's [Orbit Proxy](/concepts/orbit-proxy), which will run it together with the internet door in one service (planned):
 
-- **Placeholder keys in containers:** Development and task containers never hold real CLIProxyAPI keys. They send a container placeholder key to the node forwarder, which authenticates upstream to CLIProxyAPI on their behalf.
+- **Placeholder keys in containers:** Development and task containers never hold real CLIProxyAPI keys. They send a container placeholder key to the node forwarder, which checks it, replaces it with the node's router key and streams the answer back. While the node has no router key, the Hub checks the placeholder and relays the request with its own client key.
 - **Container identity on Linux:** On Linux nodes, the forwarder matches each connection's bridge source address to the live container that holds it, and admits a request only when its placeholder key belongs to that same container. The address lookup follows current container state, so a container that receives the address of a destroyed one never inherits the old container's identity. See [Forwarder refusals](#forwarder-refusals).
 - **Grok CLI support:** The forwarder answers `GET /v1/models` with `200` JSON for a container's model bearer key so Grok CLI (`grok agent stdio`) can list models before running. Containers receive `GROK_MODELS_BASE_URL=http://<forwarder>:8319/v1` and `GROK_AUTH_PROVIDER_COMMAND` reading the container's router token environment variable (never `XAI_API_KEY`).
 - **Node-safe guard push:** Per-instance and task model guard rules are stored in the Hub-owned NATS KV bucket `<prefix>_ai_router_guards`. Nodes receive live updates over `sub.allow` on `$KV.<prefix>_ai_router_guards.>` and fetch one initial snapshot over Core NATS Request/Reply on startup or reconnect, without granting `$JS.API.*` permissions to nodes.
 - **Annotation routes** (planned): The same `:8319` listener is the Instance's Orbit-services door to the Hub's annotation routes. It forwards `POST` and `GET /api/v1/annotations`, `PATCH` and `DELETE /api/v1/annotations/{id}`, `POST /api/v1/annotations/{id}/claim`, `/complete`, `/release` and `/reassign`, and `PUT` and `GET /api/v1/annotations/{id}/screenshot` (at most 8 MiB, streamed), with the Hub paths unchanged. The caller sends the Instance credential as `Authorization: Bearer`. The node forwards the request as itself, with its node proof and `X-Orbit-Instance: <id>`, and the Hub narrows the caller to that Instance. `resolve-target`, task batches and realtime are not forwarded. See [Callers inside an Instance](/concepts/annotations#callers-inside-an-instance).
 - **Switch gating:** Disabling or destroying `ai-router` removes the forwarder's bridge listener and container model environment configuration (`90-orbit-model.conf`) cleanly.
 
+### One router key per node
+
+The Hub creates one CLIProxyAPI client key for each Linux `app-dev` node and each Mac, through CLIProxyAPI's management API at the `cliproxy_url` you configured. It stores the key encrypted and sends it to that node only, sealed to the node's own key. The node keeps it in memory. The key never enters a container, a log, an error message or an API response.
+
+| Event | What happens to the key |
+| --- | --- |
+| The node connects without a key | The Hub creates one. |
+| You issue [new node credentials](/api/node/credentials) | The node gets a new key and the old one ends. |
+| You [remove the node](/api/node/remove), or it loses the `app-dev` role | The key ends. No other node is affected. |
+| You set up another `cliproxy_url`, or destroy the setup | Every node key at that router ends. |
+| Someone deletes the key in CLIProxyAPI | The Hub puts it back within five minutes while `ai-router` is enabled. |
+
+If CLIProxyAPI does not answer when a node key ends, the Hub tries again every five minutes, even while `ai-router` is disabled, and also at a router you no longer use. Until then it keeps the encrypted management key of that router. Node keys start with `orbit-node-`.
+
+CLIProxyAPI accepts every client while its list of client keys is empty, so the first node key turns its client authentication on. The Hub then lists its own `cliproxy_client_key` too, because it relays the requests of nodes without a key. If other clients call that router without a key, add keys for them before you set up `ai-router`. The Hub never leaves the list empty: without another key, it adds one that nobody holds, starting with `orbit-closed-`.
+
+On a list that already holds keys, the Hub's client key is yours to manage: if you delete it there, the Hub does not put it back. To replace it, use either order:
+
+- Add the new key and delete the old one in CLIProxyAPI, then run [`ai-router:setup`](/api/ai-router/setup) with the new key. Nodes without their own key cannot use models in between.
+- Run [`ai-router:setup`](/api/ai-router/setup) with the new key, then delete the old one in CLIProxyAPI. The Hub lists the new key for you if the old one is still listed.
+
+The node calls the router itself, so it must be able to resolve and reach `cliproxy_url`, and must trust its certificate. [`node:show`](/api/node/show) reports `ai_router_direct_ready: true` while the node is online and sends model requests straight to the router.
+
+### How a node checks model requests
+
+A node with a router key also holds the digests of its Instances' active credentials in memory. The Hub sends each new, replaced or revoked credential to the node at once, and the complete list each time the node connects.
+
+- The node refuses a revoked credential itself. It never passes such a request to the Hub.
+- A destroyed Instance is refused as soon as its node starts the destroy. If the destroy fails, the Instance stays refused until the node's agent restarts.
+- A node that loses its connection drops the list and its router key, and gets both again when it reconnects.
+- The [task model guard](/api/ai-router/task-guard) is checked with the Hub for each new request, so a new request gets `503` while the Hub is away. Responses that are already streaming continue.
+
 ### Forwarder refusals
 
-The forwarder answers a refused request with a JSON body of the form `{"error":{"code":"<code>"}}` and never contacts CLIProxyAPI for it:
+The forwarder answers a refused request with a JSON body of the form `{"error":{"code":"<code>"}}`. Only `model_router_unavailable` can follow a contact with CLIProxyAPI:
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `invalid_model_key` | The request carries no placeholder key, or the key belongs to no current container. |
+| `401` | `model_key_revoked` | The container's credential was revoked, or its Instance is being destroyed. |
 | `403` | `model_peer_unknown` | The bridge source address belongs to no live container on the node (Linux only). |
 | `403` | `model_key_mismatch` | The placeholder key belongs to a different container than the one sending the request (Linux only). |
 | `403` | `model_not_allowed` | The container's [task model guard](/api/ai-router/task-guard) does not list the requested model. |
+| `502` | `model_router_unavailable` | CLIProxyAPI did not answer the node, or refused its router key. |
+| `503` | `model_credentials_unavailable` | The credential could not be checked. Retry later. |
+| `503` | `model_guards_unavailable` | The task model guard could not be checked, such as while the Hub restarts. Retry later. |
 | `503` | `model_peer_unavailable` | The node could not read its container state to identify the sender (Linux only). Retry later. |
 
 A development or feature Instance without a task model guard can use every model with its own placeholder key. A task Instance can use the models its guard lists, again only with its own key.

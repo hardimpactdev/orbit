@@ -1,6 +1,6 @@
 use crate::{
-    access, api, app, bootstrap, bus, converge, db, firewall, locks, logs, nats_auth, nats_config,
-    operations, presence, realtime, release_alerts, scaleset_macos,
+    access, api, app, bootstrap, bulk, bus, converge, db, firewall, locks, logs, nats_auth,
+    nats_config, operations, presence, realtime, release_alerts, scaleset_macos,
 };
 use anyhow::Context;
 use std::sync::Arc;
@@ -18,6 +18,8 @@ pub struct Config {
     pub hub_hosts: access::HubHosts,
     /// Hub and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::HubPorts,
+    /// Where the Hub serves its artifact store (`ORBIT_BULK_LISTEN`, `ORBIT_BULK_ENDPOINT`).
+    pub bulk: bulk::Settings,
     pub serving: Option<Serving>,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
@@ -195,12 +197,14 @@ impl Config {
             Err(std::env::VarError::NotPresent) => firewall::DEFAULT_WIREGUARD_PORT,
             Err(_) => anyhow::bail!("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535"),
         };
+        let bulk = bulk::Settings::from_env(serving.as_ref().map(|serving| serving.address))?;
         let firewall_ports = firewall::HubPorts::for_broker(
             &listen,
             &broker,
             realtime_url.as_deref(),
             wireguard_port,
-        )?;
+        )?
+        .with_bulk(bulk.listen.port());
         let release_keep = hub_var("ORBIT_HUB_RELEASE_KEEP")
             .unwrap_or_else(|_| "3".into())
             .parse::<usize>()
@@ -226,6 +230,7 @@ impl Config {
             trusted_proxies,
             hub_hosts,
             firewall_ports,
+            bulk,
             serving,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
@@ -500,6 +505,10 @@ pub struct AppState {
     pub admission_signals: crate::extensions::AdmissionSignals,
     /// Hub annotation screenshots, under `<data_dir>/annotation-assets/` beside the database.
     pub screenshots: crate::objects::screenshots::Store,
+    /// The bulk lane's artifacts, under `<data_dir>/artifacts/` beside the database.
+    pub artifacts: crate::objects::artifacts::Store,
+    /// Where the Hub serves [`Self::artifacts`].
+    pub bulk: bulk::Settings,
     /// Optional wake hook invoked when declarative `manager = "orbit"` macOS apps are enrolled or
     /// manually updated (`force = true` bypasses the 15-minute coalescing cooldown).
     pub orbit_app_delivery_wake: Option<Arc<dyn Fn(AppState, bool) + Send + Sync>>,
@@ -622,6 +631,10 @@ impl AppState {
             screenshots: crate::objects::screenshots::Store::beside(std::path::Path::new(
                 &config.db_path,
             )),
+            artifacts: crate::objects::artifacts::Store::beside(std::path::Path::new(
+                &config.db_path,
+            )),
+            bulk: config.bulk.clone(),
             orbit_app_delivery_wake: None,
             orbit_ios_delivery_wake: None,
         })
@@ -691,6 +704,11 @@ impl AppState {
                     uuid::Uuid::new_v4().simple()
                 ),
             )),
+            artifacts: crate::objects::artifacts::Store::new(std::env::temp_dir().join(format!(
+                "orbit-test-artifacts-{}",
+                uuid::Uuid::new_v4().simple()
+            ))),
+            bulk: bulk::Settings::default(),
             orbit_app_delivery_wake: None,
             orbit_ios_delivery_wake: None,
         }

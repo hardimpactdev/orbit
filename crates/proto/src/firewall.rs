@@ -218,7 +218,14 @@ pub struct TransportPorts {
     /// `nats` node's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub broker_external: bool,
+    /// The TCP port a node's agent serves staged artifacts to its peers on, open to a transfer's destination while the
+    /// transfer runs. A Hub or an agent from before the bulk lane names none ([`BULK_PEER_PORT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk: Option<NonZeroU16>,
 }
+
+/// The default of [`TransportPorts::bulk`].
+pub const BULK_PEER_PORT: NonZeroU16 = NonZeroU16::new(4460).expect("4460 is nonzero");
 
 impl TransportPorts {
     /// The floor for a node that has yet to receive transport configuration.
@@ -229,7 +236,15 @@ impl TransportPorts {
             realtime: None,
             wireguard: None,
             broker_external: false,
+            bulk: None,
         }
+    }
+
+    /// Whether a node that reports `reported` holds these ports. An agent from before the bulk lane drops
+    /// [`Self::bulk`], so a report without it says nothing about that port.
+    #[must_use]
+    pub fn held_as(self, reported: Self) -> bool {
+        self == reported || (reported.bulk.is_none() && Self { bulk: None, ..self } == reported)
     }
 }
 
@@ -283,5 +298,69 @@ mod tests {
             serde_json::from_value::<FirewallState>(encoded).unwrap(),
             with_port
         );
+    }
+
+    #[test]
+    fn transport_ports_without_the_bulk_port_still_decode_and_encode_the_same() {
+        let legacy = serde_json::json!({
+            "nats": 4222, "agent_nats": 4223, "realtime": null, "wireguard": 51820
+        });
+        let ports: TransportPorts = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(ports.bulk, None);
+        assert_eq!(serde_json::to_value(ports).unwrap(), legacy);
+
+        let new = TransportPorts {
+            bulk: Some(BULK_PEER_PORT),
+            ..ports
+        };
+        let encoded = serde_json::to_value(new).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "nats": 4222, "agent_nats": 4223, "realtime": null, "wireguard": 51820, "bulk": 4460
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<TransportPorts>(encoded.clone()).unwrap(),
+            new
+        );
+
+        // An agent that knows no bulk port reads the ports it knows.
+        #[derive(Deserialize)]
+        struct Earlier {
+            nats: NonZeroU16,
+            agent_nats: NonZeroU16,
+        }
+        let earlier: Earlier = serde_json::from_value(encoded).unwrap();
+        assert_eq!(
+            (earlier.nats, earlier.agent_nats),
+            (new.nats, new.agent_nats)
+        );
+    }
+
+    #[test]
+    fn a_report_without_the_bulk_port_is_no_other_configuration() {
+        let ports = TransportPorts {
+            bulk: Some(BULK_PEER_PORT),
+            ..TransportPorts::bootstrap(NonZeroU16::new(4253).unwrap())
+        };
+        assert!(ports.held_as(ports));
+        assert!(ports.held_as(TransportPorts {
+            bulk: None,
+            ..ports
+        }));
+        for other in [
+            TransportPorts {
+                bulk: NonZeroU16::new(4470),
+                ..ports
+            },
+            TransportPorts {
+                bulk: None,
+                nats: NonZeroU16::new(4333).unwrap(),
+                ..ports
+            },
+        ] {
+            assert!(!ports.held_as(other), "{other:?}");
+        }
     }
 }

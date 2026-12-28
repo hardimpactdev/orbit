@@ -3,9 +3,13 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use orbit_extension::Secret;
-use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use reqwest::{
+    Client, Method, RequestBuilder, StatusCode,
+    header::{ETAG, HeaderValue, IF_MATCH},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -14,10 +18,15 @@ use crate::{
     snapshot::{Account, AccountStatus, Metadata, Model, Provider, Snapshot, Window},
 };
 
+/// The router's client keys, below the management prefix. `config/api-keys` holds the upstream providers' keys instead.
+const CLIENT_KEYS: &str = "config/access/api-keys";
+/// How often a key change is read and written again after another writer changed the configuration.
+const CLIENT_KEY_ATTEMPTS: usize = 5;
+
 /// The most a management API answer may hold: the account list and provider quota replies are small JSON.
 const MANAGEMENT_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) url: String,
     pub(crate) management_key: Secret,
@@ -49,6 +58,18 @@ impl AccountSwitch {
             Self::Disable => AccountStatus::Disabled,
         }
     }
+}
+
+/// The client keys in the router's whole configuration. Every other field, the providers' keys included, is dropped.
+#[derive(Deserialize)]
+struct ClientAccess {
+    access: Option<AccessSection>,
+}
+
+#[derive(Deserialize)]
+struct AccessSection {
+    #[serde(rename = "api-keys")]
+    api_keys: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -307,6 +328,29 @@ struct ProxyResponse {
     body: Value,
 }
 
+/// A new client key: 32 random bytes, named so the router's operator can tell what holds it.
+pub(crate) fn random_key(name: &str) -> Result<Secret, FetchError> {
+    let mut secret = [0_u8; 32];
+    getrandom::fill(&mut secret).map_err(|_| FetchError::Request)?;
+    Ok(Secret::new(format!(
+        "{name}-{}",
+        URL_SAFE_NO_PAD.encode(secret)
+    )))
+}
+
+/// The router's own base URL. A saved URL may end in either management prefix. `CLIProxyAPI` retires `/v0/management` on
+/// 2027-01-01.
+pub(crate) fn router_origin(url: &str) -> &str {
+    url.trim_end_matches('/')
+        .trim_end_matches("/v0/management")
+        .trim_end_matches("/v8/management")
+}
+
+/// Whether a router with these client keys lets everyone in: it ignores blank ones.
+fn open(keys: &[String]) -> bool {
+    keys.iter().all(|key| key.trim().is_empty())
+}
+
 pub(crate) struct Management<'a> {
     http: Client,
     config: &'a Config,
@@ -323,17 +367,133 @@ impl<'a> Management<'a> {
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        // A saved URL may end in either prefix. CLIProxyAPI retires `/v0/management` on 2027-01-01.
-        let origin = self
-            .config
-            .url
-            .trim_end_matches('/')
-            .trim_end_matches("/v0/management")
-            .trim_end_matches("/v8/management");
+        let origin = router_origin(&self.config.url);
         self.http
             .request(method, format!("{origin}/v8/management/{path}"))
             .bearer_auth(self.config.management_key.expose())
             .header("Accept", "application/json")
+    }
+
+    /// Adds and removes node keys in the router's list, and leaves every other key as it is.
+    ///
+    /// A list without a key turns the router's client authentication off, and the first key turns it on. The Hub's own
+    /// client key `relay` goes along only then: it worked on the open router, and the Hub's relay still sends it. A closed
+    /// list without it is its operator's decision, such as a key they revoked, and stays that way.
+    pub(crate) async fn change_client_keys(
+        &self,
+        add: &[Secret],
+        remove: &[Secret],
+        relay: Option<&Secret>,
+    ) -> Result<(), FetchError> {
+        self.edit_client_keys(|current| {
+            let mut next: Vec<String> = current
+                .iter()
+                .filter(|key| !remove.iter().any(|gone| gone.expose() == *key))
+                .cloned()
+                .collect();
+            if open(current) {
+                next.extend(relay.map(|key| key.expose().to_owned()));
+            }
+            for key in add {
+                if !next.iter().any(|held| held == key.expose()) {
+                    next.push(key.expose().to_owned());
+                }
+            }
+            // Never leave the list open, also one that was open before. A key that nobody holds closes it.
+            if open(&next) {
+                next.push(random_key("orbit-closed")?.expose().to_owned());
+            }
+            Ok(next)
+        })
+        .await
+    }
+
+    /// Which of `keys` the router lists.
+    pub(crate) async fn lists<const N: usize>(
+        &self,
+        keys: [&Secret; N],
+    ) -> Result<[bool; N], FetchError> {
+        let (listed, _) = self.client_keys().await?;
+        Ok(keys.map(|key| listed.iter().any(|held| held == key.expose())))
+    }
+
+    /// Adds the client key `new`, which the operator gave the Hub in place of `old`, where the router lists `old`. An open
+    /// router takes it already, and one that no longer lists `old` has an operator who decides what it takes.
+    pub(crate) async fn succeed_client_key(
+        &self,
+        old: &Secret,
+        new: &Secret,
+    ) -> Result<(), FetchError> {
+        self.edit_client_keys(|current| {
+            let mut next = current.to_vec();
+            let holds = |key: &Secret| current.iter().any(|held| held == key.expose());
+            if holds(old) && !holds(new) {
+                next.push(new.expose().to_owned());
+            }
+            Ok(next)
+        })
+        .await
+    }
+
+    /// Writes what `edit` makes of the router's list. The router replaces the list as a whole, so each write names the
+    /// configuration it was read from and a concurrent change is read again.
+    async fn edit_client_keys(
+        &self,
+        edit: impl Fn(&[String]) -> Result<Vec<String>, FetchError>,
+    ) -> Result<(), FetchError> {
+        for _ in 0..CLIENT_KEY_ATTEMPTS {
+            let (current, etag) = self.client_keys().await?;
+            let next = edit(&current)?;
+            if next == current {
+                return Ok(());
+            }
+            let written = checked(
+                self.request(Method::PUT, CLIENT_KEYS)
+                    .header(IF_MATCH, etag)
+                    .json(&next),
+            )
+            .await;
+            match written {
+                Err(FetchError::Status(StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT)) => {
+                }
+                written => return written.map(drop),
+            }
+        }
+        Err(FetchError::Status(StatusCode::CONFLICT))
+    }
+
+    /// The router's client keys and the version of the configuration that holds them.
+    async fn client_keys(&self) -> Result<(Vec<String>, HeaderValue), FetchError> {
+        let etag = |reply: &reqwest::Response| {
+            reply
+                .headers()
+                .get(ETAG)
+                .cloned()
+                .ok_or(FetchError::Response)
+        };
+        match checked(self.request(Method::GET, CLIENT_KEYS)).await {
+            Ok(reply) => {
+                let etag = etag(&reply)?;
+                let keys: Option<Vec<String>> =
+                    orbit_http::read_bounded_json(reply, MANAGEMENT_BODY_LIMIT)
+                        .await
+                        .map_err(|_| FetchError::Response)?;
+                Ok((keys.unwrap_or_default(), etag))
+            }
+            // A router without the list answers no version for it. Take both from the whole configuration: another writer
+            // can have added the list by then.
+            Err(FetchError::Status(StatusCode::NOT_FOUND)) => {
+                let reply = checked(self.request(Method::GET, "config")).await?;
+                let etag = etag(&reply)?;
+                let config: ClientAccess =
+                    orbit_http::read_bounded_json(reply, MANAGEMENT_BODY_LIMIT)
+                        .await
+                        .map_err(|_| FetchError::Response)?;
+                let keys = config.access.and_then(|access| access.api_keys);
+                Ok((keys.unwrap_or_default(), etag))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn auth_files(&self) -> Result<AuthFiles, FetchError> {

@@ -152,6 +152,7 @@ mod tests {
                 Some((api, |api, node, request| {
                     Box::pin(answer(api, node, request))
                 })),
+                None,
                 &request,
             )
             .await
@@ -213,6 +214,7 @@ mod tests {
                 Some((&api, |api, node, request| {
                     Box::pin(answer(api, node, request))
                 })),
+                None,
                 requests,
             )
             .await

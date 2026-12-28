@@ -1,5 +1,8 @@
-//! Bridge-side model, annotation and device forwarding and the Hub's typed guard protocol.
+//! Bridge-side model, annotation and device forwarding, a node's own access to the AI router, and the Hub's typed guard
+//! protocol.
 
+mod access;
+mod credential;
 mod devices;
 mod files;
 mod http;
@@ -12,10 +15,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac as _};
-use hyper::{Method, Uri};
+use hyper::{
+    HeaderMap, Method, Uri,
+    header::{AUTHORIZATION, HeaderValue, InvalidHeaderValue},
+};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+pub use access::{
+    Access, AccessChange, AccessState, AccessUpdate, AccessVersion, HeldCredential, OpenKey,
+    Router, RouterKey, SealedRouter, Upstream, Upstreams,
+};
+pub use credential::{
+    CredentialClient, CredentialDecision, CredentialRequest, CredentialVerifier,
+    InstanceCredential, Pending, credential_subject,
+};
 pub use files::{
     CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, CONN_ANTIGRAVITY_API_KEY_SECRET,
     CONN_ANTIGRAVITY_API_KEY_SECRET_FILE, CONN_SETTINGS_REDACTION_MARKER, CREDENTIAL_MAX_LEN,
@@ -31,11 +45,11 @@ pub use http::{
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
 pub use task_guard::{
-    CredentialClient, CredentialDecision, CredentialRequest, CredentialVerifier,
-    InstanceCredential, Pending, TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest,
-    TaskGuards, credential_subject, task_guard_subject,
+    TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest, TaskGuards, task_guard_subject,
 };
-pub use watch::{Connection, PermissionRefresh, connection_options, follow, track_connection};
+pub use watch::{
+    Connection, PermissionRefresh, connection_options, follow, follow_access, track_connection,
+};
 
 /// Fixed port on the private Instance bridge gateway.
 pub const PORT: u16 = 8319;
@@ -67,6 +81,22 @@ pub fn activation_subject(prefix: &str, node: &str) -> String {
 /// The Hub notification that agents should re-read model forwarding activation.
 pub fn activation_changed(prefix: &str) -> String {
     format!("{prefix}.model_forwarding.changed")
+}
+
+/// The Core NATS subject on which a node asks for its complete [`AccessState`].
+pub fn access_subject(prefix: &str, node: &str) -> String {
+    format!("{prefix}.agent.{node}.model_access")
+}
+
+/// The Core NATS subject of the Hub's [`AccessUpdate`]s for one node.
+pub fn access_updates(prefix: &str, node: &str) -> String {
+    format!("{prefix}.agent.{node}.model_access_updates")
+}
+
+/// The Hub's notification that every node should ask for a new [`AccessState`]: the Hub started, or the AI router
+/// changed.
+pub fn access_changed(prefix: &str) -> String {
+    format!("{prefix}.model_access.changed")
 }
 
 /// A full replacement of the policies for one node, with a monotonically increasing revision.
@@ -250,6 +280,33 @@ pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
         }
         _ => None,
     }
+}
+
+/// Puts the client key `key` of the AI router into `headers`, where the API behind `route` at `uri` reads it.
+///
+/// # Errors
+///
+/// Returns an error if the key does not fit a header.
+pub fn authorize(
+    headers: &mut HeaderMap,
+    route: &Route<'_>,
+    uri: &Uri,
+    key: &str,
+) -> Result<(), InvalidHeaderValue> {
+    let own = match route {
+        Route::Gemini(_) => Some("x-goog-api-key"),
+        Route::JsonModel if uri.path().starts_with("/v1/messages") => Some("x-api-key"),
+        Route::Models | Route::JsonModel => None,
+    };
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {key}"))?;
+    bearer.set_sensitive(true);
+    headers.insert(AUTHORIZATION, bearer);
+    if let Some(name) = own {
+        let mut value = HeaderValue::from_str(key)?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

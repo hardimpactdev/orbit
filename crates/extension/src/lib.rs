@@ -229,13 +229,15 @@ pub struct OfflineCommand {
     pub run: fn(Connection, Vec<OsString>) -> BoxFuture<'static, laravel::Result<String>>,
 }
 
-/// A Hub-local job scheduled by an extension while its switch is on.
+/// A Hub-local job scheduled by an extension.
 #[derive(Debug)]
 pub struct ScheduledWork {
     /// Time between ticks. The first run is one period after Hub startup.
     pub period: Duration,
     /// Runs one tick, in the Hub application context.
     pub tick: fn() -> BoxFuture<'static, HostResult<()>>,
+    /// Whether it also runs while the switch is off, such as cleanup outside Orbit that must still finish.
+    pub while_disabled: bool,
 }
 
 /// An optional Hub feature behind one switch.
@@ -314,6 +316,12 @@ pub trait Extension: Send + Sync + 'static {
 
     /// Notifies an enabled extension after a node successfully joins or converges.
     fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Cleans up extension-owned data after a node and its record are gone. Runs even while disabled. A failure never
+    /// brings the node back, so an extension keeps what it still has to do and repeats it.
+    fn node_removed<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

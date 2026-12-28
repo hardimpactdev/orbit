@@ -28,7 +28,9 @@ tokio-tungstenite = { version = "0.26", default-features = false, features = ["h
 toml_edit = "0.22"
 tracing.workspace = true
 uuid.workspace = true
+orbit-http = { path = "../http" }
 orbit-http1-server = { path = "../http1-server" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

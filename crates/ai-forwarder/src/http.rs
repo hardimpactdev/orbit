@@ -16,9 +16,10 @@ use http_body_util::{
     BodyExt as _, Full, LengthLimitError, Limited, StreamBody, combinators::UnsyncBoxBody,
 };
 use hyper::{
-    HeaderMap, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode, Uri,
     body::{Body as _, Bytes, Frame, Incoming},
     header::{self, HeaderValue},
+    http::uri::PathAndQuery,
     service::service_fn,
 };
 use hyper_util::{
@@ -32,11 +33,11 @@ use tokio::{
 };
 
 use crate::{
-    CredentialDecision, InstanceCredential, NODE_PROOF, PORT, RELAY_PATH, Route, Snapshot,
-    TaskGuardClient, TaskGuardDecision, annotation_route, authenticate,
+    CredentialDecision, CredentialVerifier, InstanceCredential, NODE_PROOF, PORT, RELAY_PATH,
+    Route, Router, Snapshot, TaskGuardClient, TaskGuardDecision, TaskGuards, Upstream, Upstreams,
+    annotation_route, authenticate, authorize,
     devices::{self, Caller, DeviceRoute, Devices, Refused},
     route,
-    task_guard::{CredentialVerifier, TaskGuards},
 };
 
 // Match Hub's screenshot limit and upload window.
@@ -47,7 +48,11 @@ const MAX_JSON: usize = 32 * 1024 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The bridge's connections: model responses stream for minutes, so only headers and request bodies have deadlines.
 const LIMITS: Limits = Limits::new(512, Duration::from_secs(10));
-type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A model can think for minutes before its first byte, so only a stalled router times out. As the Hub's relay does.
+const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(600);
+/// A response from the Hub, the AI router or this forwarder. The clients' own error types become one.
+type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 type AnnotationBody = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Conn and task runners pass these values to Claude, Codex, Grok, and Antigravity. The token is only a bridge
@@ -141,6 +146,18 @@ fn refusal(status: StatusCode, code: &'static str) -> Response<Body> {
         status,
         Bytes::from(format!(r#"{{"error":{{"code":"{code}"}}}}"#)),
     )
+}
+
+/// The answer to a credential that admits nothing.
+fn credential_refusal(decision: &CredentialDecision) -> Response<Body> {
+    match decision {
+        CredentialDecision::Revoked => refusal(StatusCode::UNAUTHORIZED, "model_key_revoked"),
+        CredentialDecision::Unavailable => refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_credentials_unavailable",
+        ),
+        _ => refusal(StatusCode::UNAUTHORIZED, "invalid_model_key"),
+    }
 }
 
 async fn read_request_body<B>(body: B, timeout: Duration) -> Result<Bytes, Response<Body>>
@@ -299,6 +316,8 @@ pub struct Forwarder {
     snapshot: watch::Receiver<Option<Snapshot>>,
     task_guards: Arc<dyn TaskGuards>,
     relay: Client<HttpConnector, Full<Bytes>>,
+    /// Absent on a door that sends every model request through the Hub's relay.
+    direct: Option<Direct>,
     annotations: Client<HttpConnector, AnnotationBody>,
     body_read_timeout: Duration,
     live: Option<IdentityCheck>,
@@ -306,6 +325,39 @@ pub struct Forwarder {
     bridge: Option<StateReader>,
     /// Absent on a door that serves no device routes.
     devices: Option<Devices>,
+}
+
+/// The way to the AI router that leaves the Hub out.
+struct Direct {
+    upstreams: Arc<dyn Upstreams>,
+    client: reqwest::Client,
+}
+
+/// What a presented credential is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// A model request, which the node can admit and send itself.
+    Models,
+    /// A request the Hub answers: annotations and devices.
+    Hub,
+}
+
+/// Where an admitted model request goes next.
+enum Hop<'a> {
+    /// To the AI router with the node's own key, for this credential.
+    Direct(&'a InstanceCredential),
+    /// To the relay of the Hub at this address.
+    Relay(SocketAddr),
+}
+
+/// A request whose credential was admitted.
+struct Admitted {
+    container: String,
+    /// The Hub tagged the container as guarded.
+    guarded: bool,
+    /// The credential the node admitted itself, for a request that goes straight to the AI router. The Hub verified any
+    /// other, and relays its model requests.
+    direct: Option<InstanceCredential>,
 }
 
 /// Tells whether the Instance identity behind an authenticated placeholder still exists on this node.
@@ -397,7 +449,7 @@ impl Forwarder {
         let mut proof = HeaderValue::from_str(proof).context("invalid model forwarder proof")?;
         proof.set_sensitive(true);
         let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(Duration::from_secs(5)));
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         let annotations = Client::builder(TokioExecutor::new()).build(connector.clone());
         let relay = Client::builder(TokioExecutor::new()).build(connector);
         Ok(Self {
@@ -406,6 +458,7 @@ impl Forwarder {
             snapshot,
             task_guards,
             relay,
+            direct: None,
             annotations,
             body_read_timeout: BODY_READ_TIMEOUT,
             live: None,
@@ -457,6 +510,23 @@ impl Forwarder {
     ) -> Self {
         self.peers = Some(Arc::new(resolve));
         self
+    }
+
+    /// Sends model requests straight to the AI router once `upstreams` answers with the node's router key. Until then the
+    /// Hub verifies and relays them. Annotation and device requests always go to the Hub, which verifies them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client for the AI router cannot be built, such as without system root certificates.
+    pub fn with_direct(mut self, upstreams: impl Upstreams + 'static) -> Result<Self> {
+        self.direct = Some(Direct {
+            upstreams: Arc::new(upstreams),
+            // As the Hub reaches the router: system roots, no host proxy and no redirect, so the key goes nowhere else.
+            client: orbit_http::hardened_client(CONNECT_TIMEOUT, MODEL_READ_TIMEOUT)
+                .build()
+                .context("build the AI router client")?,
+        });
+        Ok(self)
     }
 
     /// Serves the device routes too: the Macs an Instance's agents may use, and typed operations on their devices.
@@ -532,12 +602,14 @@ impl Forwarder {
     }
 
     /// The container a request's key belongs to and whether the Hub tagged it as guarded. A key that names another
-    /// container than the one holding the peer address is refused before the Hub is asked (`#418`).
+    /// container than the one holding the peer address is refused before its credential is checked (`#418`). A node with
+    /// a router key admits model requests itself, and the Hub is never asked about one it refuses.
     async fn authenticate(
         &self,
         headers: &HeaderMap,
         peer: IpAddr,
-    ) -> Result<(String, bool), Response<Body>> {
+        purpose: Purpose,
+    ) -> Result<Admitted, Response<Body>> {
         let invalid = || refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
         let (container, credential) = match &self.authentication {
             Authentication::Seed(seed) => {
@@ -555,21 +627,37 @@ impl Forwarder {
             return Err(refused);
         }
         let Some((hub, credential)) = credential else {
-            return Ok((container, false));
+            return Ok(Admitted {
+                container,
+                guarded: false,
+                direct: None,
+            });
         };
+        if purpose == Purpose::Models
+            && let Some(direct) = &self.direct
+        {
+            match direct.upstreams.upstream(&credential).await {
+                Upstream::Relay => {}
+                Upstream::Direct { guarded, .. } => {
+                    return Ok(Admitted {
+                        container,
+                        guarded,
+                        direct: Some(credential),
+                    });
+                }
+                Upstream::Refused(decision) => return Err(credential_refusal(&decision)),
+            }
+        }
         match hub.verify(&credential).await {
             CredentialDecision::Verified {
                 instance_id,
                 guarded,
-            } if container == format!("instance-{instance_id}") => Ok((container, guarded)),
-            CredentialDecision::Revoked => {
-                Err(refusal(StatusCode::UNAUTHORIZED, "model_key_revoked"))
-            }
-            CredentialDecision::Unavailable => Err(refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "model_credentials_unavailable",
-            )),
-            _ => Err(invalid()),
+            } if container == format!("instance-{instance_id}") => Ok(Admitted {
+                container,
+                guarded,
+                direct: None,
+            }),
+            decision => Err(credential_refusal(&decision)),
         }
     }
 
@@ -596,7 +684,7 @@ impl Forwarder {
                 match devices.turn(&caller, &node, &body).await {
                     Ok(turn) => {
                         // The body and the turn can take a while. The credential must still hold now.
-                        if let Err(refused) = self.authenticate(headers, peer).await {
+                        if let Err(refused) = self.authenticate(headers, peer, Purpose::Hub).await {
                             return refused;
                         }
                         devices.run(&caller, &node, turn).await
@@ -691,7 +779,87 @@ impl Forwarder {
                 "x-request-id",
             ],
         );
-        Response::from_parts(output, body.boxed_unsync())
+        Response::from_parts(output, body.map_err(std::io::Error::other).boxed_unsync())
+    }
+
+    /// Sends the request through the Hub's relay, which adds the Hub's own router key.
+    async fn relay_model(
+        &self,
+        method: Method,
+        target: &str,
+        mut headers: HeaderMap,
+        body: Bytes,
+        proof: HeaderValue,
+    ) -> Result<Response<Body>, Response<Body>> {
+        let mut upstream = Request::new(Full::new(body));
+        *upstream.uri_mut() = target
+            .parse()
+            .map_err(|_| refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable"))?;
+        *upstream.method_mut() = method;
+        headers.insert(NODE_PROOF, proof);
+        *upstream.headers_mut() = headers;
+        let response = self
+            .relay
+            .request(upstream)
+            .await
+            .map_err(|_| refusal(StatusCode::BAD_GATEWAY, "model_relay_unavailable"))?;
+        Ok(response.map(|body| body.map_err(std::io::Error::other).boxed_unsync()))
+    }
+
+    /// Sends the request to the AI router with the node's key. `credential` was admitted before the body arrived and the
+    /// guards answered, and either can take a while: it must still hold now, and the key must be the present one.
+    async fn direct_model(
+        &self,
+        credential: &InstanceCredential,
+        method: Method,
+        path: &PathAndQuery,
+        mut headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<Response<Body>, Response<Body>> {
+        let unavailable = || refusal(StatusCode::BAD_GATEWAY, "model_router_unavailable");
+        let Some(direct) = &self.direct else {
+            return Err(unavailable());
+        };
+        let router = match direct.upstreams.upstream(credential).await {
+            Upstream::Direct { router, .. } => router,
+            Upstream::Refused(decision) => return Err(credential_refusal(&decision)),
+            // The node just lost its state with its connection, and with it the word on this credential.
+            Upstream::Relay => return Err(credential_refusal(&CredentialDecision::Unavailable)),
+        };
+        let uri = Uri::from(path.clone());
+        let Some(route) = route(&method, &uri) else {
+            return Err(refusal(StatusCode::NOT_FOUND, "model_route_not_found"));
+        };
+        authorize(&mut headers, &route, &uri, router.key.expose()).map_err(|_| unavailable())?;
+        let Router { url, .. } = &router;
+        let mut request = direct
+            .client
+            .request(method, format!("{url}{path}"))
+            .headers(headers);
+        if route != Route::Models {
+            request = request.body(body);
+        }
+        let response = request.send().await.map_err(|error| {
+            tracing::warn!(error = %error.without_url(), "the AI router did not answer");
+            unavailable()
+        })?;
+        let status = response.status();
+        // The router refused the node's key, or sends it elsewhere. The Instance can do nothing about either.
+        if status.is_redirection()
+            || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        {
+            tracing::warn!(%status, "the AI router refused the node");
+            return Err(unavailable());
+        }
+        let headers = response.headers().clone();
+        // The body keeps its known length, so a reply of a fixed length stays one and is not sent in chunks.
+        let body = reqwest::Body::from(response)
+            .map_err(|error| std::io::Error::other(error.without_url()))
+            .boxed_unsync();
+        let mut output = Response::new(body);
+        *output.status_mut() = status;
+        *output.headers_mut() = headers;
+        Ok(output)
     }
 
     async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
@@ -702,6 +870,11 @@ impl Forwarder {
         });
         // The routes the door forwards for one Instance, whatever model forwarding does.
         let vouched = annotation || device.is_some();
+        let purpose = if vouched {
+            Purpose::Hub
+        } else {
+            Purpose::Models
+        };
         let mut proof = self.proof.clone();
         let state = if let Some(read) = &self.bridge {
             let Some(state) = read().await else {
@@ -719,7 +892,11 @@ impl Forwarder {
         } else {
             None
         };
-        let (container, verified_tag) = match self.authenticate(&parts.headers, peer).await {
+        let Admitted {
+            container,
+            guarded: verified_tag,
+            direct,
+        } = match self.authenticate(&parts.headers, peer, purpose).await {
             Ok(admitted) => admitted,
             Err(refused) => return refused,
         };
@@ -773,7 +950,10 @@ impl Forwarder {
                 Some(model)
             }
         };
-        let (target, guarded) = {
+        let Some(path) = parts.uri.path_and_query() else {
+            return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
+        };
+        let (hop, guarded) = {
             let current = self.snapshot.borrow();
             let Some(snapshot) = guards.or(current.as_ref()) else {
                 return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
@@ -785,13 +965,14 @@ impl Forwarder {
             {
                 return refusal(StatusCode::FORBIDDEN, "model_not_allowed");
             }
-            let Some(origin) = &snapshot.origin else {
-                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
+            let hop = match (&direct, snapshot.origin) {
+                (Some(credential), _) => Hop::Direct(credential),
+                (None, Some(origin)) => Hop::Relay(origin),
+                (None, None) => {
+                    return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
+                }
             };
-            let Some(path) = parts.uri.path_and_query() else {
-                return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
-            };
-            (format!("http://{origin}{RELAY_PATH}{path}"), guarded)
+            (hop, guarded)
         };
         let task_models = match self.task_guards.check(container, model.as_deref()).await {
             // A guarded container never sees an unfiltered model list: its guard is missing, so nothing is known.
@@ -811,21 +992,27 @@ impl Forwarder {
             }
             _ => return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable"),
         };
-        let mut upstream = Request::new(Full::new(body));
-        let Ok(uri) = target.parse() else {
-            return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
+        // Only the protocol headers go along, so the Instance's own credential never does.
+        let headers = request_headers(&parts.headers);
+        let sent = match hop {
+            Hop::Direct(credential) => {
+                self.direct_model(credential, parts.method, path, headers, body)
+                    .await
+            }
+            Hop::Relay(origin) => {
+                let target = format!("http://{origin}{RELAY_PATH}{path}");
+                self.relay_model(parts.method, &target, headers, body, proof)
+                    .await
+            }
         };
-        *upstream.uri_mut() = uri;
-        *upstream.method_mut() = parts.method;
-        *upstream.headers_mut() = request_headers(&parts.headers);
-        upstream.headers_mut().insert(NODE_PROOF, proof);
-        let Ok(response) = self.relay.request(upstream).await else {
-            return refusal(StatusCode::BAD_GATEWAY, "model_relay_unavailable");
+        let response = match sent {
+            Ok(response) => response,
+            Err(refused) => return refused,
         };
         let (mut output, body) = response.into_parts();
         output.headers = response_headers(&output.headers);
         if route != Route::Models || output.status != StatusCode::OK {
-            return Response::from_parts(output, body.boxed_unsync());
+            return Response::from_parts(output, body);
         }
         let Ok(body) = Limited::new(body, MAX_JSON).collect().await else {
             return refusal(StatusCode::BAD_GATEWAY, "invalid_model_list");
@@ -1195,3 +1382,7 @@ mod tests {
 #[cfg(test)]
 #[path = "http_issued_tests.rs"]
 mod issued_tests;
+
+#[cfg(test)]
+#[path = "http_direct_tests.rs"]
+mod direct_tests;

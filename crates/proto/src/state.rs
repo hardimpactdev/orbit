@@ -242,6 +242,10 @@ pub struct AgentState {
     pub install: Option<crate::InstallRecord>,
     /// The public half of the node's seal key (base64 X25519).
     pub seal_key: String,
+    /// Whether the node sends its Instances' model requests straight to the AI router now: it holds its own router key and
+    /// a router to use it with. False from an agent that does not report it, which uses the Hub's relay.
+    #[serde(default)]
+    pub ai_router_direct_ready: bool,
     /// The Hub's ed25519 public key the agent pinned, unpadded base64url ([`crate::Heartbeat::hub_public_key`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_public_key: Option<String>,
@@ -1053,6 +1057,7 @@ mod tests {
                 at: started_at,
             }),
             seal_key: "base64-seal-key".into(),
+            ai_router_direct_ready: true,
             hub_public_key: Some("A".repeat(43)),
         });
         s.boot_id = Some(boot_id);
