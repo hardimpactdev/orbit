@@ -7,8 +7,9 @@
 //! A table that differs is a candidate. It is recorded before the kernel changes ([`Candidates`]), loaded, and saved
 //! once the node reached the Hub over a new connection ([`super::confirm`]). Without that the confirmed table comes back,
 //! by the same process or by the next one that starts. The time for all of it starts before the kernel changes, so work
-//! on `ufw` leaves less of it for the Hub. Orbit's confirmed rules in `ufw` stay there until the Hub answered, beside
-//! those of the candidate: however slow `ufw` is, going back never waits for it to add one.
+//! on `ufw` leaves less of it for the Hub. `ufw` gets the candidate's rules beside Orbit's confirmed ones, which go once
+//! the Hub answered and before the change is saved: without an answer there is none to bring back, and an address that
+//! the change takes away has lost its access when it counts as applied.
 //!
 //! Two kinds of change need no confirmation: temporary grants and database listeners, which are kept in files of their
 //! own, and what a step that moves the node's own transport needs ([`HostFirewall::moving`]), since the path to the Hub
@@ -27,8 +28,7 @@ use super::*;
 /// What was tried since the node's facts were last confirmed, in `firewall/candidates.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Candidates {
-    /// The table that is loaded, recorded before the kernel changed. It stays on record until `ufw` holds the rules of
-    /// the confirmed policy alone, whichever table that is.
+    /// The table that is loaded, recorded before the kernel changed.
     waiting: Option<Waiting>,
     /// The confirmed facts, with those of the node in their place that were put back. Without any there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,7 +45,7 @@ pub(super) struct Candidates {
 struct Waiting {
     /// Its mode: a candidate for a shared host also changes Orbit's own `ufw` rules.
     mode: PolicyMode,
-    /// Its identity: once it was saved, the confirmed table is on record as one that waits.
+    /// Its identity: a crash after it was saved leaves the confirmed table on record as one that waits.
     table: Option<String>,
     /// What counts as put back once it is.
     tried: Facts,
@@ -61,9 +61,8 @@ impl Candidates {
     }
 }
 
-/// How long after its time `ufw` has to delete the rules that nothing confirmed needs: the candidate's after it was put
-/// back, or the former ones after it was kept. The kernel's table goes first and at once, and what `ufw` still holds by
-/// then is on record for the next repair.
+/// How long after its time a candidate may stay in `ufw`. The kernel's table goes first and at once, and what `ufw` has
+/// not given back by then is on record for the next repair.
 const GIVE_BACK: Duration = Duration::from_secs(8);
 
 /// The error of a table that was not kept.
@@ -182,9 +181,8 @@ impl<N: Copy> HostFirewall<'_, N> {
 }
 
 impl<N: Observer + Copy> HostFirewall<'_, N> {
-    /// What the node confirmed last. A candidate that a crash or a restart cut off is put back first, and `ufw` finishes
-    /// what it did not in time. A node without a confirmed policy takes the one its facts give once its mode is known:
-    /// there is nothing to go back to yet.
+    /// What the node confirmed last. A candidate that a crash or a restart cut off is put back first. A node without a
+    /// confirmed policy takes the one its facts give once its mode is known: there is nothing to go back to yet.
     pub(super) fn settled(&self, probed: Option<PolicyMode>) -> Result<Stored, String> {
         let mut held = self.load()?;
         if held.rendered.is_none() {
@@ -198,8 +196,8 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if let Some(waiting) = self.candidates()?.waiting {
             if waiting.table != held.table() {
                 tracing::warn!("a firewall change was cut off before the Hub confirmed it");
+                self.put_back(&held, waiting.mode, None)?;
             }
-            self.put_back(&held, waiting.mode, None)?;
             self.record(|candidates| {
                 candidates.waiting = None;
                 candidates.reverted = Some(waiting.tried);
@@ -357,41 +355,34 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             });
         })?;
         let until = Instant::now() + self.limit;
-        let loaded = self
-            .load_table(next, Stale::Keep, Some(until))
-            .map_err(|error| {
-                if Instant::now() < until {
-                    return error;
-                }
-                unconfirmed(error)
-            });
-        let kept = loaded.and_then(|loaded| {
+        let in_time = |done: Result<Loaded, String>| {
+            if Instant::now() < until {
+                return done;
+            }
+            Err(unconfirmed(
+                done.err().unwrap_or_else(|| "the time is up".into()),
+            ))
+        };
+        let loaded = in_time(self.load_table(next, Stale::Keep, Some(until)));
+        let kept = loaded.and_then(|(changed, diagnostics)| {
             (self.confirm)(applied, until).map_err(unconfirmed)?;
             if Instant::now() >= until {
                 return Err(unconfirmed("the Hub's answer came too late"));
             }
+            // What the change takes away loses its access before the change counts.
+            let (trimmed, _) = in_time(self.load_confirmed(next, Some(until)))?;
             self.keep(next)?;
-            Ok(loaded)
+            Ok((changed || trimmed, diagnostics))
         });
-        let over = Some(until + GIVE_BACK);
         let (kept, settled) = match kept {
-            // The change is confirmed and saved, whatever `ufw` does about the rules it no longer needs.
-            Ok((changed, mut diagnostics)) => match self.load_confirmed(next, over) {
-                Ok((trimmed, _)) => (Ok((changed || trimmed, diagnostics)), true),
-                Err(error) => {
-                    tracing::warn!(%error, "former Cluster LAN rules can still be in ufw");
-                    diagnostics.push(format!(
-                        "former Cluster LAN rules can still be in ufw until the next repair: {error}"
-                    ));
-                    (Ok((changed, diagnostics)), false)
-                }
-            },
+            Ok(loaded) => (Ok(loaded), true),
             Err(error) => {
-                let (error, restored) = self.failed(confirmed, next, error, over);
+                let (error, restored) =
+                    self.failed(confirmed, next, error, Some(until + GIVE_BACK));
                 (Err(error), restored)
             }
         };
-        // What `ufw` did not finish stays on record, and the next change or repair settles it.
+        // What could not be put back stays on record, and the next change or repair settles it.
         let recorded = self.record(|candidates| {
             if settled {
                 candidates.waiting = None;

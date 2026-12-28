@@ -3813,16 +3813,15 @@ pub(crate) mod tests {
             assert_eq!(table_of_an_earlier_agent(&host), current, "{mode:?}");
 
             // A snapshot that is not applied leaves that agent the former table too.
-            host.sync_ufw_cluster_lan = |_, allows, _, _| {
-                if allows.len() == 1 {
+            host.sync_ufw_cluster_lan = |_, allows, stale, _| {
+                if stale == Stale::Keep || allows.len() == 1 {
                     Ok(Default::default())
                 } else {
                     Err("ufw refused".into())
                 }
             };
             if mode == PolicyMode::Coexist {
-                let more = [41, 42].map(|last| lan(last, ClusterLanProtocol::Udp, 51820));
-                host.apply_snapshot(&only(snapshot(2, Vec::new(), more.to_vec())))
+                host.apply_snapshot(&only(snapshot(2, Vec::new(), Vec::new())))
                     .unwrap_err();
             }
             assert_eq!(table_of_an_earlier_agent(&host), current, "{mode:?}");

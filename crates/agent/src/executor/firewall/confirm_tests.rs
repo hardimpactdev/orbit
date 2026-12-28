@@ -1,7 +1,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use orbit_firewall::nft::Ruleset;
@@ -216,6 +216,73 @@ fn in_memory(
         changed: *held != before,
         diagnostics: Vec::new(),
     })
+}
+
+/// A program in place of `ufw`, which keeps its rules in a file. A file `slow` makes it hang at once, `hang` once after it
+/// took a rule, and `refuse` fails the deletion of each rule with that text.
+struct Program(tempfile::TempDir);
+
+impl Program {
+    /// A rule that is not Orbit's.
+    const FOREIGN: &str = "ufw allow from 192.0.2.7 to any port 9000";
+
+    fn new(prefix: &str) -> Self {
+        let program = Self(tempfile::tempdir().unwrap());
+        fs::write(program.path("rules"), format!("{}\n", Self::FOREIGN)).unwrap();
+        fs::write(
+            program.path("script"),
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+[ ! -e slow ] || exec sleep 60
+case "$1" in
+status) echo "Status: active" ;;
+show) cat rules ;;
+allow) echo "ufw $*" | sed "s/comment \(.*\)/comment '\1'/" >> rules
+    [ ! -e hang ] || { rm hang; exec sleep 60; } ;;
+--force) comment=$(echo "$*" | sed 's/.*comment //')
+    [ ! -e refuse ] || ! echo "$comment" | grep -q -e "$(cat refuse)" || exit 1
+    grep -v "$comment" rules > next; mv next rules ;;
+esac
+"#,
+        )
+        .unwrap();
+        // Another process writes the program: a fork of another test cannot hold it open and keep it from running.
+        let install = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([program.path("script"), program.path("ufw")])
+            .status();
+        assert!(install.unwrap().success());
+        let ufw = program.path("ufw").display().to_string();
+        PROGRAMS.lock().unwrap().insert(prefix.to_owned(), ufw);
+        program
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn rules(&self) -> BTreeSet<String> {
+        let text = fs::read_to_string(self.path("rules")).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    fn sync(
+        prefix: &str,
+        allows: &[ClusterLanAllow],
+        stale: Stale,
+        until: Option<std::time::Instant>,
+    ) -> Result<ClusterLanSync, String> {
+        let ufw = PROGRAMS.lock().unwrap()[prefix].clone();
+        orbit_firewall::ufw_shim::sync_cluster_lan_with(&ufw, prefix, allows, stale, until)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The [`Program`] of each test, by its name prefix.
+static PROGRAMS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+fn router(last: u8, port: u16) -> ClusterLanAllow {
+    lan(last, ClusterLanProtocol::Tcp, port)
 }
 
 #[test]
@@ -1094,47 +1161,128 @@ fn a_restore_that_fails_is_tried_again_until_it_works() {
     assert!(!look().repairs_itself());
 }
 
-/// The Hub confirmed the change, and `ufw` does not delete the rule it no longer needs.
+/// Every `ufw` step can outlast the window, with an answer that comes late or with none.
 #[test]
-fn a_confirmed_change_stays_when_ufw_is_slow_to_drop_the_former_rules() {
-    static STUCK: AtomicBool = AtomicBool::new(false);
-    let dir = tempfile::tempdir().unwrap();
-    let mut roles = settings(&dir);
-    roles.prefix = "slow-trim".into();
-    let in_ufw = || UFW.lock().unwrap()[&roles.prefix].clone();
-    let kernel = TestKernel::confirmed_by(|_| Ok(()));
-    let mut host = kernel.host(&roles);
-    host.sync_ufw_cluster_lan = |prefix, allows, stale, until| {
-        if stale == Stale::Delete && STUCK.load(Ordering::SeqCst) {
-            return Err("ufw is stuck".into());
+fn a_ufw_step_that_outlasts_the_window_never_keeps_the_candidate() {
+    static SLOW: Mutex<Option<(Stale, bool)>> = Mutex::new(None);
+    let slow: SyncUfw = |prefix, allows, stale, until| {
+        let done = in_memory(prefix, allows, stale, until);
+        let step = *SLOW.lock().unwrap();
+        // Only the candidate's steps are slow, not the way back.
+        match step.filter(|(step, _)| *step == stale && allows == [router(21, 443)]) {
+            None => done,
+            Some((_, answers)) => {
+                let until = until.expect("a candidate has a deadline");
+                std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+                if answers {
+                    done
+                } else {
+                    Err("ufw did not finish in time".into())
+                }
+            }
         }
-        in_memory(prefix, allows, stale, until)
     };
-    host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
-    let (former, newer) = (
-        lan(40, ClusterLanProtocol::Udp, 51820),
-        lan(41, ClusterLanProtocol::Udp, 51820),
-    );
-    host.apply_snapshot(&only(snapshot(1, Vec::new(), vec![former])))
-        .unwrap();
-    STUCK.store(true, Ordering::SeqCst);
-    let next = snapshot(2, Vec::new(), vec![newer]);
-    let answer = host.apply_snapshot(&only(next.clone())).unwrap();
-    assert!(answer.to_string().contains("ufw is stuck"), "{answer}");
-    assert_eq!(kernel.applied(&roles), Some(next.applied()));
-    let table = kernel.ruleset();
-    assert_eq!(in_ufw(), [former, newer]);
+    for (step, answers) in [
+        (Stale::Keep, true),
+        (Stale::Keep, false),
+        (Stale::Delete, true),
+        (Stale::Delete, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = settings(&dir);
+        roles.prefix = "outlast".into();
+        let in_ufw = || UFW.lock().unwrap()[&roles.prefix].clone();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let kernel = TestKernel::confirmed_by(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let mut host = kernel.host(&roles);
+        host.sync_ufw_cluster_lan = slow;
+        *SLOW.lock().unwrap() = None;
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        host.apply_snapshot(&only(snapshot(1, Vec::new(), vec![router(20, 443)])))
+            .unwrap();
+        let before = (kernel.ruleset(), in_ufw(), host.held().unwrap());
 
-    // It shows until a repair, here after a restart, has finished it. The confirmed table stays all along.
-    let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
-    assert!(look().repairs_itself() && look().needs_reconcile());
-    host.repair(|| Some(PolicyMode::Coexist)).unwrap_err();
-    kernel.reboot();
-    STUCK.store(false, Ordering::SeqCst);
-    host.restore(|| panic!("the mode is known")).unwrap();
-    assert_eq!((kernel.ruleset(), in_ufw()), (table, vec![newer]));
-    assert_eq!(kernel.applied(&roles), Some(next.applied()));
-    assert!(!look().repairs_itself() && !look().needs_reconcile());
+        *SLOW.lock().unwrap() = Some((step, answers));
+        host.limit = Duration::from_secs(1);
+        let next = only(snapshot(2, Vec::new(), vec![router(21, 443)]));
+        let error = host.apply_snapshot(&next).unwrap_err();
+        assert_eq!(error.code(), "firewall.unconfirmed", "{step:?}: {error}");
+        let questions = 1 + usize::from(step == Stale::Delete);
+        assert_eq!(asked.load(Ordering::SeqCst), questions, "{step:?}");
+        let after = || (kernel.ruleset(), in_ufw(), host.held().unwrap());
+        assert_eq!(after(), before, "{step:?}, answers: {answers}");
+        host.restore(|| panic!("the mode is known")).unwrap();
+        assert_eq!(after(), before, "{step:?}, answers: {answers}, restarted");
+    }
+}
+
+/// A Cluster Router gets another LAN address, the Hub confirms it, and `ufw` does not delete an allow of the former one.
+#[test]
+fn a_router_whose_former_address_stays_in_ufw_is_not_applied() {
+    for refused in ["192.168.6.20:tcp:443", "-cluster-lan:"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = settings(&dir);
+        roles.prefix = "router".into();
+        let ufw = Program::new(&roles.prefix);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let kernel = TestKernel::confirmed_by(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let mut host = kernel.host(&roles);
+        host.sync_ufw_cluster_lan = Program::sync;
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        let at = |last| vec![router(last, 80), router(last, 443)];
+        host.apply_snapshot(&only(snapshot(1, Vec::new(), at(20))))
+            .unwrap();
+        let (table, rules) = (kernel.ruleset(), ufw.rules());
+        let admits = |address: &str| {
+            let rules = ufw.rules();
+            rules.iter().filter(|rule| rule.contains(address)).count()
+        };
+        assert_eq!((rules.len(), admits("from 192.168.6.20 ")), (3, 2));
+
+        fs::write(ufw.path("refuse"), refused).unwrap();
+        let next = snapshot(2, Vec::new(), at(21));
+        let error = host.apply_snapshot(&only(next.clone())).unwrap_err();
+        assert_eq!(error.code(), "firewall.apply_failed", "{error}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the Hub did confirm it");
+        assert_eq!(kernel.applied(&roles).unwrap().revision, 1);
+        assert_eq!(kernel.ruleset(), table);
+        let look = || host.observe(|| Ok(PolicyMode::Coexist)).unwrap().unwrap();
+        if refused.starts_with('-') {
+            // `ufw` does not give the new address back either: that stays on record until it does.
+            assert!(error.to_string().contains("restore: "), "{error}");
+            assert!(look().repairs_itself());
+            host.repair(|| Some(PolicyMode::Coexist)).unwrap_err();
+            fs::remove_file(ufw.path("refuse")).unwrap();
+            host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+        }
+        // The allow that was already gone is back, and the new address has none.
+        assert_eq!(ufw.rules(), rules);
+        assert!(!look().repairs_itself());
+        kernel.reboot();
+        host.restore(|| panic!("the mode is known")).unwrap();
+        assert_eq!((kernel.ruleset(), ufw.rules()), (table, rules.clone()));
+
+        let _ = fs::remove_file(ufw.path("refuse"));
+        host.apply_snapshot(&only(next.clone())).unwrap();
+        for restarted in [false, true] {
+            if restarted {
+                kernel.reboot();
+                host.restore(|| panic!("the mode is known")).unwrap();
+            }
+            assert_eq!(kernel.applied(&roles), Some(next.applied()));
+            assert_eq!(admits("from 192.168.6.20 "), 0);
+            assert_eq!(admits("from 192.168.6.21 "), 2);
+            assert!(ufw.rules().contains(Program::FOREIGN));
+        }
+    }
 }
 
 /// Only what an order changed counts as tried with it.
@@ -1198,46 +1346,22 @@ fn a_save_that_was_cut_off_keeps_the_confirmed_policy() {
 #[test]
 #[ignore = "waits in real time for a program that hangs"]
 fn a_hanging_ufw_keeps_no_candidate_past_its_time_and_gives_its_rules_back() {
-    static PROGRAM: OnceLock<String> = OnceLock::new();
     let dir = tempfile::tempdir().unwrap();
-    let roles = settings(&dir);
-    let state = tempfile::tempdir().unwrap();
-    let path = |name: &str| state.path().join(name);
-    let script = format!(
-        r#"#!/bin/sh
-cd {} || exit 1
-[ ! -e slow ] || exec sleep 60
-case "$1" in
-status) echo "Status: active" ;;
-show) cat rules ;;
-allow) echo "ufw $*" | sed "s/comment \(.*\)/comment '\1'/" >> rules
-    [ ! -e hang ] || {{ rm hang; exec sleep 60; }} ;;
---force) shift 2; grep -v "$(echo "$*" | sed 's/.*comment //')" rules > next; mv next rules ;;
-esac
-"#,
-        state.path().display()
-    );
-    fs::write(path("ufw"), script).unwrap();
-    fs::set_permissions(path("ufw"), fs::Permissions::from_mode(0o755)).unwrap();
-    let foreign = "ufw allow from 192.0.2.7 to any port 9000\n";
-    fs::write(path("rules"), foreign).unwrap();
-    PROGRAM.set(path("ufw").display().to_string()).unwrap();
+    let mut roles = settings(&dir);
+    roles.prefix = "hanging".into();
+    let ufw = Program::new(&roles.prefix);
+    let (path, rules) = (|name: &str| ufw.path(name), || ufw.rules());
 
     let kernel = TestKernel::confirmed_by(|_| Ok(()));
     let mut host = kernel.host(&roles);
-    let real: SyncUfw = |prefix, allows, stale, until| {
-        let ufw = PROGRAM.get().unwrap();
-        orbit_firewall::ufw_shim::sync_cluster_lan_with(ufw, prefix, allows, stale, until)
-            .map_err(|error| error.to_string())
-    };
-    host.sync_ufw_cluster_lan = real;
+    host.sync_ufw_cluster_lan = Program::sync;
     host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
     let peers = |last| vec![lan(last, ClusterLanProtocol::Udp, 51820)];
     host.apply_snapshot(&only(snapshot(1, Vec::new(), peers(40))))
         .unwrap();
-    let rules = || fs::read_to_string(path("rules")).unwrap();
     let (table, before) = (kernel.ruleset(), rules());
-    assert!(before.starts_with(foreign) && before.contains("192.168.6.40"));
+    let holds = |address: &str| rules().iter().any(|rule| rule.contains(address));
+    assert!(before.contains(Program::FOREIGN) && holds("192.168.6.40"));
 
     fs::write(path("hang"), "").unwrap();
     host.limit = Duration::from_secs(2);
@@ -1261,7 +1385,7 @@ esac
         let started = std::time::Instant::now();
         let change = scope.spawn(|| {
             let mut host = kernel.host(&roles);
-            host.sync_ufw_cluster_lan = real;
+            host.sync_ufw_cluster_lan = Program::sync;
             host.limit = Duration::from_secs(2);
             host.apply_snapshot(&only(snapshot(2, Vec::new(), peers(41))))
         });
@@ -1293,6 +1417,6 @@ esac
     host.limit = super::LIMIT;
     host.apply_snapshot(&only(snapshot(2, Vec::new(), peers(41))))
         .unwrap();
-    assert!(rules().starts_with(foreign) && rules().contains("192.168.6.41"));
-    assert!(!rules().contains("192.168.6.40"));
+    assert!(rules().contains(Program::FOREIGN) && holds("192.168.6.41"));
+    assert!(!holds("192.168.6.40"));
 }
