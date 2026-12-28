@@ -1008,44 +1008,77 @@ fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
     assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
 }
 
-/// Runs the controller until it promotes `key`, whose probe is answered or about to be.
+/// Runs the controller's loop over the manager's own phases until `key`, whose probe is answered or about to be, has
+/// its LAN path, and proves that the engine's confirmation put it there.
 ///
-/// The controller's clock is paused, and moves only when the controller has nothing left to do but wait for a deadline.
-/// The confirmation is there before the controller starts, so a promotion on it takes no time at all. One that waited
-/// for the settle deadline instead shows as time passed, however fast or slow the machine is.
+/// The loop gets no settle deadline, so nothing here depends on how long the probe has already run. The manager's own
+/// controller is `lan_controller_wakes_on_the_engines_confirmation`.
 async fn await_promotion(wg: &WireGuardManager, key: &str) {
     use orbit_proto::state::WireGuardPeerPath;
 
-    let confirmed = &wg.active.probe_confirmed;
-    or_hung(confirmed.notified()).await;
-    confirmed.notify_one();
-    tokio::time::pause();
-    let started = tokio::time::Instant::now();
+    let on_lan = || {
+        wg.observe().unwrap().peers.unwrap().iter().any(|peer| {
+            peer.public_key == key
+                && peer.last_handshake_at.is_some()
+                && peer.path == Some(WireGuardPeerPath::Lan)
+        })
+    };
     let changed = Arc::new(Notify::new());
-    let stop = CancellationToken::new();
-    let task = controller(wg, Arc::clone(&changed), &stop);
-    or_hung(async {
+    let promoted_by = Mutex::new(None);
+    let run = orbit_agent::lan_controller::run_with_confirmations(
+        wg.tunnel_up_notify(),
+        mpsc::channel(1).1,
+        Arc::clone(&wg.active.probe_confirmed),
+        Arc::clone(&changed),
+        CancellationToken::new(),
+        |phase| {
+            let update = wg.run_lan_phase(phase).map(|update| (None, update.changed));
+            if on_lan() {
+                promoted_by.lock().unwrap().get_or_insert(phase);
+            }
+            std::future::ready(update)
+        },
+    );
+    // The loop reports each change once the phase that made it is over.
+    let reported = async {
         loop {
             changed.notified().await;
-            let peers = wg.observe().unwrap().peers.unwrap();
-            if peers.iter().any(|peer| {
-                peer.public_key == key
-                    && peer.last_handshake_at.is_some()
-                    && peer.path == Some(WireGuardPeerPath::Lan)
-            }) {
+            if promoted_by.lock().unwrap().is_some() {
                 break;
             }
         }
+    };
+    or_hung(async {
+        tokio::select! {
+            () = run => unreachable!("nothing stops the loop"),
+            () = reported => {}
+        }
     })
     .await;
+    assert_eq!(*promoted_by.lock().unwrap(), Some(LanPhase::Confirm));
+}
+
+#[tokio::test]
+async fn lan_controller_wakes_on_the_engines_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let LanFixture { wg, .. } = lan_manager(dir.path(), KEY_A, 6);
+    // The connect's own wake, so that only a confirmation is left to wake the controller.
+    assert_probe_requested(&wg);
+    let changed = Arc::new(Notify::new());
+    let stop = CancellationToken::new();
+    let task = controller(&wg, Arc::clone(&changed), &stop);
+    // The controller reports its first probe and waits for its next wake in one step.
+    or_hung(changed.notified()).await;
+    let confirmed = &wg.active.probe_confirmed;
+    confirmed.notify_one();
     assert_eq!(
-        started.elapsed(),
-        Duration::ZERO,
-        "the controller promotes an authenticated LAN peer on its confirmation, not at a deadline"
+        confirmed.notified().now_or_never(),
+        None,
+        "the waiting controller takes the confirmation"
     );
     stop.cancel();
     task.await.unwrap();
-    tokio::time::resume();
+    wg.shutdown();
 }
 
 async fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[String])) {
@@ -1504,8 +1537,19 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
 
     // Direct LAN traffic flows both ways after promotion.
     let ping_lan = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"direct-both");
-    mac_in.send(ping_lan.clone()).await.unwrap();
-    assert_eq!(&next(&mut remote).await[4..], ping_lan.as_slice());
+    // Both sides start handshakes here. When they cross, WireGuard drops what was sent on the session that lost, so the
+    // Mac sends until a packet arrives.
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let delivered = or_hung(async {
+        loop {
+            tokio::select! {
+                _ = tick.tick() => mac_in.send(ping_lan.clone()).await.unwrap(),
+                packet = remote.from_engine.recv() => break packet.unwrap(),
+            }
+        }
+    })
+    .await;
+    assert_eq!(&delivered[4..], ping_lan.as_slice());
 
     wg.disconnect().unwrap();
     assert!(binds_left.lock().unwrap().is_empty());
