@@ -46,7 +46,6 @@ use orbit_proto::ActionError;
 use orbit_proto::nested_fleet::budget;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use super::published::{self, ARCH, BRANCH, Binary, BinaryNames, Releases};
 use super::{Budget, Inside, RUNTIME_REFRESH, incus, tool, unhealthy};
@@ -1035,7 +1034,8 @@ fn share_name(sh: &mut impl Inside, binary: BinaryNames, name: &str) -> Result<(
     .map(drop)
 }
 
-/// Where `dev/cargo.sh` keeps its per-checkout lock in the Instance: `dev/fanout/fanout-slots.sh`'s `MIG_SLOT_DIR`.
+/// Where `dev/cargo.sh` keeps its per-checkout lock unless `MIG_SLOT_DIR` names another folder
+/// (`dev/fanout/fanout-slots.sh`). Holding the lock here also keeps a build that starts later waiting for the trim.
 const CARGO_SLOTS: [&str; 2] = [
     "/var/lib/orbit-migration/cargo-slots",
     "/home/agent/.cache/mig-cargo-slots",
@@ -1044,15 +1044,20 @@ const CARGO_SLOTS: [&str; 2] = [
 /// How long a trim may take, in seconds.
 const TRIM_SECONDS: u64 = 300;
 
-/// `target/release`, the binaries to keep there, `--`, then the lock files outside `target` that a build may hold.
+/// `target/release`, the binaries to keep there, `--`, then [`CARGO_SLOTS`].
 ///
 /// Cargo takes `flock` locks in each profile's folder: `.cargo-lock`, and since it split them also the build and artifact
 /// locks. The script takes every one it finds, at any depth, before it deletes anything, and holds them to its end. A
 /// lock file is never unlinked, held or not: a build that waits for it would otherwise go on with a lock nobody shares.
+///
+/// A build through `dev/cargo.sh` also holds the checkout's lock, which alone shows a build into another target folder.
+/// Its folder is the build's own setting, so the script looks at what the container's processes have open, all of which
+/// root can read, and takes every open lock of this checkout, wherever it lies.
+///
 /// It works on folder descriptors opened without following links, so no link in the agent's workspace leads it out.
 /// Errors name no path from the tree.
 pub(super) const TRIM: &str = r#"
-import fcntl, json, os, stat, sys
+import fcntl, hashlib, json, os, stat, sys
 
 LOCKS = {".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"}
 FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -1060,7 +1065,9 @@ FILE = os.O_RDONLY | os.O_NONBLOCK
 
 split = sys.argv.index("--")
 target, release = os.path.split(sys.argv[1])
-keep, outside = set(sys.argv[2:split]), sys.argv[split + 1:]
+keep, slots = set(sys.argv[2:split]), sys.argv[split + 1:]
+# As dev/cargo.sh names it.
+checkout = f"workspace-{hashlib.sha256(os.fsencode(os.path.dirname(target))).hexdigest()}.lock"
 held = []
 
 
@@ -1075,6 +1082,24 @@ def lock(name, label, flags=FILE, **at):
         fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         answer(state="skipped", held=label)
+
+
+def wrapper_locks():
+    for path in slots:
+        yield os.path.join(path, checkout)
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                path = f"/proc/{pid}/fd/{fd}"
+                if os.path.basename(os.readlink(path)).removesuffix(" (deleted)") == checkout:
+                    yield path
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # The process ended, or it is another user's and this is not root.
+            pass
+
+
+def is_held(path):
+    return any(os.path.samestat(os.stat(path), os.fstat(fd)) for fd in held)
 
 
 def folder(name, label, **at):
@@ -1123,15 +1148,17 @@ try:
     if root is None:
         answer(state="trimmed", freed_bytes=0)
     folder(release, "target/release", dir_fd=root)
-    for path in outside:
-        try:
-            lock(path, "dev/cargo.sh")
-        except FileNotFoundError:
-            pass
     for path, _, files, fd in os.fwalk(".", onerror=unreadable, dir_fd=root):
         for name in LOCKS.intersection(files):
             label = os.path.normpath(os.path.join(path, name))
             lock(name, label, FILE | os.O_NOFOLLOW, dir_fd=fd)
+    for path in wrapper_locks():
+        try:
+            # This process's own, or one a build waits for since this process took it.
+            if not is_held(path):
+                lock(path, "dev/cargo.sh")
+        except FileNotFoundError:
+            pass
     answer(state="trimmed", freed_bytes=clear(root, ())[0])
 except OSError as error:
     sys.exit(f"{type(error).__name__}: {error.strerror}")
@@ -1158,15 +1185,13 @@ enum Trimmed {
 ///
 /// When `target` or `target/release` is a symlink or no folder, or a file cannot be locked or deleted.
 pub fn trim(sh: &mut impl Inside) -> Result<Value, ActionError> {
-    let checkout = format!("{:x}", Sha256::digest(WORKSPACE));
-    let locks = CARGO_SLOTS.map(|slots| format!("{slots}/workspace-{checkout}.lock"));
     let mut argv = vec!["python3", "-I", "-c", TRIM, RELEASE];
     for binary in Binary::ALL.map(Binary::names) {
         argv.push(binary.executable);
         argv.extend(binary.former);
     }
     argv.push("--");
-    argv.extend(locks.iter().map(String::as_str));
+    argv.extend(CARGO_SLOTS);
     let failed = |e: String| ActionError::from(format!("trimming the workspace's target: {e}"));
     let out = sh.outer(TRIM_SECONDS, &argv).map_err(failed)?;
     let mut trimmed: Trimmed = serde_json::from_str(&out)
@@ -1403,14 +1428,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_trim_deletes_nothing_while_a_build_holds_any_lock() {
-        // `printf '%s' /srv/workspace | sha256sum`, as dev/cargo.sh names its lock.
-        let wrapper =
-            "workspace-ff950439a0ad87efa4c6ca721a6ac4499ab72b67d463be9c95b2d24bb5d88de7.lock";
-        let wrappers = CARGO_SLOTS.map(|slots| format!("../../..{slots}/{wrapper}"));
         // A synthetic credential as a folder's name reaches no answer.
         let secret = format!("ghp_{}", "A1b2C3d4".repeat(5));
         let named = format!("{secret}/.cargo-lock");
-        let mut files = vec![
+        let files = [
             "release/.cargo-lock",
             "release/orbit-hub",
             "release/build/serde/libserde.rlib",
@@ -1425,26 +1446,17 @@ mod tests {
             .iter()
             .copied()
             .filter(|f| f.ends_with("-lock"))
-            .chain(wrappers.iter().map(String::as_str))
             .collect();
-        files.extend(wrappers.iter().map(String::as_str));
         let mut disk = Disk::with(&files);
         let before = disk.tree();
         for path in locks {
             let lock = std::fs::File::open(disk.at(path)).unwrap();
-            let held = if path.ends_with(wrapper) {
-                // A build through dev/cargo.sh shares the checkout's lock.
-                lock.lock_shared().unwrap();
-                "dev/cargo.sh"
-            } else {
-                lock.lock().unwrap();
-                path
-            };
+            lock.lock().unwrap();
             let out = trim(&mut disk).unwrap();
             assert_eq!(out["state"], "skipped", "{path}: {out}");
             assert!(!out.to_string().contains(&secret), "{out}");
             if path != named {
-                assert_eq!(out["held"], held);
+                assert_eq!(out["held"], path);
             }
             assert_eq!(disk.tree(), before, "{path}");
             lock.unlock().unwrap();
@@ -1454,6 +1466,83 @@ mod tests {
         assert!(!after.contains_key("release/build"));
         for (path, inode) in before.iter().filter(|(path, _)| path.ends_with("-lock")) {
             assert_eq!(after.get(path), Some(inode), "{path}");
+        }
+    }
+
+    /// The real `dev/cargo.sh` runs a build that takes no lock in the target, with its slots in each default folder and
+    /// in one only its own environment names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trim_deletes_nothing_while_the_wrapper_holds_the_checkout_lock_anywhere() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::process::{Command, Stdio};
+
+        for slots in CARGO_SLOTS.into_iter().chain(["/opt/configured/slots"]) {
+            let mut disk = Disk::with(&[
+                "release/.cargo-lock",
+                "release/orbit-hub",
+                "release/build/serde/libserde.rlib",
+                "debug/.cargo-build-lock",
+            ]);
+            let root = disk.0.path().to_owned();
+            // The stand-in cargo builds until its input closes. Without getent the caller's own cargo stays off PATH.
+            for (name, script) in [
+                ("getent", "exit 2"),
+                ("cargo", "echo building; read -r _ || true"),
+            ] {
+                let path = root.join("bin").join(name);
+                disk.write(&path, &format!("#!/bin/sh\n{script}\n"));
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let slots = root.join(&slots[1..]);
+            let path = std::env::var("PATH").unwrap();
+            let mut build = Command::new("bash")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/cargo.sh"))
+                .arg("build")
+                .current_dir(root.join("srv/workspace"))
+                .env("PATH", format!("{}:{path}", root.join("bin").display()))
+                .env("HOME", root.join("home/agent"))
+                .env("MIG_REAL_HOME", root.join("home/agent"))
+                .env("MIG_SLOT_DIR", &slots)
+                .env("MIG_CARGO_WORKSPACE_ROOT", root.join("srv/workspace"))
+                .env("MIG_CARGO_MIN_DISK_GB", "0")
+                .env("RUSTC_WRAPPER", "none")
+                .env_remove("CARGO_TARGET_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(build.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "building\n");
+            let locks = || -> Vec<(std::path::PathBuf, u64)> {
+                std::fs::read_dir(&slots)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.extension().is_some_and(|e| e == "lock"))
+                    .map(|path| (path.clone(), std::fs::metadata(&path).unwrap().ino()))
+                    .collect()
+            };
+            let (before, lock) = (disk.tree(), locks());
+            assert_eq!(lock.len(), 1, "{lock:?}");
+
+            let skipped = json!({"state": "skipped", "held": "dev/cargo.sh"});
+            assert_eq!(trim(&mut disk).unwrap(), skipped, "{}", slots.display());
+            assert_eq!(disk.tree(), before);
+            assert_eq!(locks(), lock);
+
+            drop(build.stdin.take());
+            assert!(build.wait().unwrap().success());
+            assert_eq!(trim(&mut disk).unwrap()["state"], "trimmed");
+            let after = disk.tree();
+            assert!(!after.contains_key("release/build"));
+            for path in ["release/.cargo-lock", "debug/.cargo-build-lock"] {
+                assert_eq!(after.get(path), before.get(path), "{path}");
+            }
+            assert_eq!(locks(), lock);
         }
     }
 
