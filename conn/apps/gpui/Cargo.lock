@@ -1536,6 +1536,7 @@ dependencies = [
  "async-nats",
  "conn-contract",
  "conn-hub-api",
+ "conn-state",
  "futures",
  "indexmap",
  "log",
@@ -1808,9 +1809,11 @@ name = "conn-state"
 version = "0.1.0"
 dependencies = [
  "conn-contract",
+ "conn-hub-api",
  "conn-proto",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

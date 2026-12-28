@@ -22,11 +22,14 @@ use serde_json::{Map, Value, json};
 use super::client::OrbitErrorReason;
 use super::hub::{HubRequest, HubResponse, HubTransport, OrbitHub, contract_request};
 mod panels;
+mod thread_tabs;
 pub use panels::{
     HostedPanelRoute, PanelDriver, PanelItem, PanelRouteClaim, PanelRouteClaimRequest,
     PanelRouteOwner, PanelRouteRefusal, PanelRouteRestore, ProfilePanelEdit, ProfilePanelRow,
     ProfilePanelsSection, parse_profile_panels, profile_panels_to_wire,
 };
+
+pub use thread_tabs::{ThreadTabsMerge, ThreadTabsSync};
 
 /// Current schema version for `appearance` and `devices.*` profile sections.
 pub const PROFILE_SCHEMA_VERSION: i64 = 1;
@@ -1086,39 +1089,61 @@ impl OrbitProfileClient {
             &Map<String, Value>,
         ) -> Map<String, Value>,
     {
-        let mut version = initial_version;
-        let mut candidate = to_hub_form(local);
+        let rebase = |latest: &OrbitProfileSettings| {
+            Ok(Some(match extract_section(latest, section_name) {
+                Some(remote) => merge_fn(base, &to_hub_form(local), &remote),
+                None => local.clone(),
+            }))
+        };
+        self.push_section(
+            profile_id,
+            section_name,
+            initial_version,
+            local.clone(),
+            rebase,
+        )
+        .await
+    }
+
+    /// Writes one section. After each version conflict it reads the settings again and writes what
+    /// `rebase` makes of them (`MAX_CONFLICT_ATTEMPTS`), or stops at them when that is nothing.
+    async fn push_section(
+        &self,
+        profile_id: i64,
+        section_name: &str,
+        mut version: i64,
+        mut value: Map<String, Value>,
+        rebase: impl Fn(&OrbitProfileSettings) -> ProfileResult<Option<Map<String, Value>>>,
+    ) -> ProfileResult<OrbitProfileSettings> {
         for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
-            let mut patches = BTreeMap::new();
-            patches.insert(
-                section_name.to_owned(),
-                SectionPatch {
-                    version,
-                    value: Some(candidate.clone()),
-                },
-            );
+            let patch = SectionPatch {
+                version,
+                value: Some(value),
+            };
+            let patches = BTreeMap::from([(section_name.to_owned(), patch)]);
             match self.patch_sections(profile_id, &patches).await {
                 Ok(saved) => return Ok(saved),
                 Err(ProfileError::VersionConflict) if attempt < MAX_CONFLICT_ATTEMPTS => {
                     let latest = self.settings(profile_id).await?;
-                    let remote_version = latest
-                        .sections
-                        .as_ref()
-                        .and_then(|s| s.get(section_name))
-                        .map_or(0, |meta| meta.version);
-                    candidate = match extract_section(&latest, section_name) {
-                        Some(remote_obj) => {
-                            to_hub_form(&merge_fn(base, &to_hub_form(local), &remote_obj))
-                        }
-                        None => to_hub_form(local),
+                    let Some(rebased) = rebase(&latest)? else {
+                        return Ok(latest);
                     };
-                    version = remote_version;
+                    version = section_version(&latest, section_name);
+                    value = rebased;
                 }
                 Err(err) => return Err(err),
             }
         }
         Err(ProfileError::VersionConflict)
     }
+}
+
+/// The version of a section as last read, 0 for one never written.
+fn section_version(settings: &OrbitProfileSettings, name: &str) -> i64 {
+    let sections = settings.sections.as_ref();
+    sections
+        .and_then(|sections| sections.get(name))
+        .map_or(0, |meta| meta.version)
 }
 
 // ---------------------------------------------------------------------------

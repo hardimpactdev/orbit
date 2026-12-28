@@ -403,26 +403,15 @@ fn a_development_peer_that_is_not_the_host_is_refused_and_never_replaced() {
     // This test process serves the socket: it is not the command's executable.
     let root = tempfile::tempdir().expect("tempdir");
     let dir = root.path().join("ns");
-    let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
+    let server = listen(&dir);
     let command = HostCommand::development(root.path().join("conn-cef-host"));
     let options = HostOptions::new(dir, root.path().join("profile"));
-    let accept = std::thread::spawn(move || {
-        // Whatever the client does, it must never send a first frame.
-        let conn = server.accept_timeout(Duration::from_secs(5));
-        let mut conn = conn.expect("accepted");
-        conn.set_read_timeout(Some(Duration::from_millis(500)))
-            .expect("timeout");
-        conn.recv().err()
-    });
     let Err(err) = authenticate(&command, &options, None) else {
         panic!("refused");
     };
     assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
-    let read = accept.join().expect("accept");
-    assert!(
-        matches!(read, Some(IpcError::Disconnected)),
-        "the client closed without a frame (no `Replaced`): {read:?}"
-    );
+    // The refused client has closed by now, so an `IpcServer` could no longer identify it.
+    assert_no_frame(&server);
 }
 
 #[cfg(not(conn_web_official_release))]

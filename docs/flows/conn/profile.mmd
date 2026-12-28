@@ -30,17 +30,23 @@ sequenceDiagram
   C->>G: conn:profile:settings:patch<br/>PATCH /api/v1/conn/profiles/{profile}/settings
   %%> Request:
   %%> - body: `{"sections": {"<section>": {"version": <read>, "value": <value or null>}}}`; a null value removes the section
-  %%> - a section is `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, or `devices.<type>`
+  %%> - a section is `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, `threadTabs`, or `devices.<type>`
   %%> - `panels` is `{"schema": 2, "items": [...]}`, at most 64 rows and 128 KiB
+  %%> - `threadTabs` is `{"schema": 1, "threads": [...]}`, each thread's right-panel tabs, the most recently changed thread first; at most 500 threads and 256 KiB, and 100 tabs and 32 KiB per thread
   %%> - MCP: `tools/call conn-profile-settings-patch`
   Note over G: Check peer, switch, profile<br/>as for show
-  Note over G: Validate every section<br/>shape · sizes · panel rows
+  Note over G: Validate every section<br/>shape · sizes · panel rows · thread tabs
   %%> Panel rows:
   %%> - each row has a unique `id` (1 to 64 lowercase letters, digits and hyphens) and `driver` `orbit`
   %%> - a `driver: "builtin"` row is refused on its `driver`: Conn no longer ships built-in panels, and the Hub never reads the row as an Orbit row; it removed such rows from stored profiles once, advancing each changed profile's `panels` version
   %%> - an `orbit` row needs `name` and an existing `orbitProject`, and `url`, `previewUrl` or `dev`; `url` and `previewUrl` are absolute HTTP or HTTPS addresses without credentials; at most 32 `tools`
   %%> - `dev` needs an existing `node`, an absolute `path`, and a `url` that is either an HTTP loopback address (`localhost`, `127.0.0.1`, `[::1]`) with an explicit port, or an HTTPS address without credentials
   %%> - the Hub does not check that an HTTPS `dev.url` belongs to an Instance of `orbitProject`; Conn Desktop will
+  %%> Thread tabs:
+  %%> - a thread is named once by `environmentId` and `threadId`, and a tab once by its `id`, open or in `closed`; `selected` names an open tab
+  %%> - a tab's `destination` is one of its `kind`: a web address, a project file and line, an Orbit document, a pull request on its forge, an add-on's route or a terminal's name; the Hub does not check that any of them exists
+  %%> - userinfo, sensitive parameters, query payloads, credentials in any text or id and unknown fields are refused, without repeating the value
+  %%> - the Hub never evicts or merges: Conn does, before it writes
   %%> Refuses:
   %%> - `422 validation.failed` naming each failing field, before anything is written
   G->>D: Begin transaction<br/>read section versions

@@ -24,7 +24,7 @@ pub const API_CLIENT_ADDON_ID: &str = conn_state::API_ADDON_ID;
 pub const LINKED_ITEMS_ADDON_ID: &str = conn_state::LINKED_ITEMS_ADDON_ID;
 /// The Pull request + Inbox add-on (`apps/gpui/panels/pull-request`), served by the Hub panel
 /// registry.
-pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
+pub const PULL_REQUEST_ADDON_ID: &str = conn_state::PULL_REQUEST_ADDON_ID;
 /// The Mission Control add-on, the Orbit panel registry's `orbit` panel. It holds the Tasks board,
 /// task pages and insights. Unlike [`REGISTRY_PANEL_IDS`], it is an ordinary profile panel.
 pub const MISSION_CONTROL_ADDON_ID: &str = conn_state::MISSION_CONTROL_ADDON_ID;
