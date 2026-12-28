@@ -10,10 +10,6 @@ check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2',
 
 fn=$(sed -n '/^attest_running() {$/,/^}$/p' "$HERE/fanout-proof.sh")
 check "attest_running found" "$([ -n "$fn" ] && echo yes)" yes
-check "attestation runs after the reset" \
-  "$(awk '/inner_reset/{r=NR} /^attest_running$/{a=NR} END{print (r && a > r) ? "yes" : "no"}' "$HERE/fanout-proof.sh")" yes
-check "attestation runs before the command" \
-  "$(awk '/^attest_running$/{a=NR} /"\$\{x\[@\]\}" <\/dev\/null/{c=NR} END{print (a && c > a) ? "yes" : "no"}' "$HERE/fanout-proof.sh")" yes
 check "the record keeps the attestation" "$(grep -c 'r\["attestation"\]=json.loads' "$HERE/fanout-proof.sh")" 1
 
 OK_JSON='{"failure": null, "ok": true, "processes": [{"guest": "gateway", "unit": "orbit-hub.service", "status": "ok", "running_sha256": "aaaa"}]}'
@@ -61,4 +57,25 @@ r=$(attempt 0 '{"ok": true, "processes": []}')
 check "a pass that attested no process is an infrastructure failure" "${r%%|*}" 12
 r=$(attempt 0 '{"ok": false, "processes": [{"guest": "gateway"}]}')
 check "exit 0 with ok false is an infrastructure failure" "${r%%|*}" 12
+
+# The whole script on a fake host that is this machine: every call to it is logged, in order.
+home=$(mktemp -d); trap 'rm -rf "$home"' EXIT
+mkdir -p "$home/bin" "$home/orbit-fanout"
+printf '#!/bin/sh\necho "2: eth0    inet 192.168.6.20/24 scope global eth0"\n' >"$home/bin/ip"
+printf '#!/bin/sh\necho guard >>"$HOME/calls"; echo ok\n' >"$home/orbit-fanout/fanout-guard.sh"
+printf '#!/bin/sh\necho command >>"$HOME/calls"; exit 3\n' >"$home/orbit-fanout/fanout-slot-run.sh"
+cat >"$home/orbit-fanout/fanout-common.sh" <<'S'
+runtime_stale_reason() { echo stale >>"$HOME/calls"; }
+as_agent() { echo head >>"$HOME/calls"; echo 0123456789abcdef; }
+runtime_id() { echo runtime >>"$HOME/calls"; echo rid; }
+fleet_attest() { echo attest >>"$HOME/calls"; echo "$FAKE_ATTEST"; }
+S
+chmod +x "$home/bin/ip" "$home"/orbit-fanout/*.sh
+proof() { : >"$home/calls"; env PATH="$home/bin:$PATH" HOME="$home" FAKE_ATTEST="$OK_JSON" FANOUT_PROOF_DIR="$home/out" bash "$HERE/fanout-proof.sh" "$@" 2>&1; }
+out=$(proof --host beast orbit-beast-1 t -- cargo test); rc=$?
+check "the command's exit code comes back" "$rc" 3
+check "attestation runs immediately before the command" "$(paste -sd' ' "$home/calls")" "guard stale head runtime attest command"
+out=$(proof --host beast --reset orbit-beast-1 t -- cargo test); rc=$?
+check "--reset is an unknown option" "$rc:$out" "2:fanout-proof.sh: error: unknown option --reset (see --help)"
+check "--reset reaches no host" "$(cat "$home/calls")" ""
 exit "$fail"

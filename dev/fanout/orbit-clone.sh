@@ -8,12 +8,11 @@
 #   create <name>     copy the newest base snapshot (container + inner volume) to <name>: its own address, ACL and inner
 #                     volume, upstream and the GitHub token timer kept off, started, and "ready" once the inner Hub is healthy.
 #                     --ref <branch|sha> checks that out from origin instead of the base's main and installs its runtime.
-#                     --replace destroys a clone of that name first and keeps its address.
+#                     --replace destroys a clone of that name first and keeps its address: a clean inner fleet for a proof.
 #   refresh <name>    bring a running clone's /srv/workspace to origin/main (or --ref) and its runtime to HEAD, with the
 #                     Hub's agent on every inner node.
 #   runtime <name>    build HEAD's runtime in the clone (not on Sabre) and switch the inner fleet to it, after new commits:
 #                     the inner Hub and NATS restart, and every inner node gets the new agent and restarts it.
-#   reset <name>      restore the clone's inner guests to their base snapshots and start them (a clean inner fleet).
 #   check <name>      shell, Rust toolchain, checkout at origin/main with its remote, nested Incus, egress (apt, GitHub) from
 #                     the clone and from an inner guest, the inner Hub's health and its GitHub API egress through the proxy.
 #   destroy <name>    stop and delete a clone this script made, with its inner volume and ACL, and drop it from the registry.
@@ -42,7 +41,6 @@ Usage:
   $PROG [options] create <name>
   $PROG [options] refresh <name>
   $PROG [options] runtime <name>
-  $PROG [options] reset <name>
   $PROG [options] check <name>
   $PROG [options] destroy <name>
   $PROG [options] list
@@ -258,8 +256,6 @@ print(json.dumps({"description": "Orbit fan-out clone " + sys.argv[1] + " (copy 
   wait_fleet "$name"
   local boot=$((SECONDS - t))
   clone_hostname "$name"
-  inner_pool_base_ensure "$name"
-  wait_fleet "$name"
   for dev in "${FENCE_UNITS[@]}"; do
     cx "$name" systemctl is-active --quiet "$dev" && die "$dev is active in $name"
   done
@@ -269,9 +265,6 @@ print(json.dumps({"description": "Orbit fan-out clone " + sys.argv[1] + " (copy 
     wait_fleet "$name" 120
     hub_ca_trust "$name"
     fleet_agents "$name"
-    inner_retake_base "$name"
-    inner_start "$name"
-    wait_fleet "$name" 120
   else
     warn_behind "$snap"
   fi
@@ -308,13 +301,6 @@ cmd_runtime() {
   wait_fleet "$name" 120
   hub_ca_trust "$name"
   fleet_agents "$name"
-}
-
-cmd_reset() {
-  local name=$1
-  running_clone "$name"
-  inner_reset "$name"
-  wait_fleet "$name" 180
 }
 
 # The clone checks: shell, Rust toolchain, the checkout at origin/main with a working remote, nested Incus, egress through
@@ -445,7 +431,6 @@ case "${1:-}" in
   create) [ $# -eq 2 ] || die "usage: $PROG create <name>"; cmd_create "$2" ;;
   refresh) [ $# -eq 2 ] || die "usage: $PROG refresh <name>"; cmd_refresh "$2" ;;
   runtime) [ $# -eq 2 ] || die "usage: $PROG runtime <name>"; cmd_runtime "$2" ;;
-  reset) [ $# -eq 2 ] || die "usage: $PROG reset <name>"; cmd_reset "$2" ;;
   check) [ $# -eq 2 ] || die "usage: $PROG check <name>"; cmd_check "$2" ;;
   destroy) [ $# -eq 2 ] || die "usage: $PROG destroy <name>"; cmd_destroy "$2" ;;
   list) cmd_list ;;

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests of what the base keeps in its inner fleet: the inner guests' limits (inner-setup.sh limits), the inner
-# hub.env (HUB_ENV_SH in fanout-common.sh) and every guest's journal cap (JOURNALD_CAP_SH).
+# hub.env (HUB_ENV_SH in fanout-common.sh), every guest's journal cap (JOURNALD_CAP_SH), the stop of the inner guests, and
+# the base's records.
 #   bash dev/fanout/tests/inner.test.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -118,18 +119,74 @@ make_db; gw_db >/dev/null; check "an empty migrations table moves aside" "$(move
 make_db $(earlier 40); check "a whole earlier chain is kept" "$(gw_db; moved)" kept
 make_db 2026_12_07_000000_schema; check "a database on the schema migration is kept" "$(gw_db; moved)" kept
 rm -rf "$state"; mkdir -p "$state"; check "no database is no change" "$(gw_db)" ""
-# The inner reset and base retake also cover the Instance pools (custom volumes outside the guests' root disks).
-pools() { # pools <function>: run it against a fake clone and print the incus commands it sent
-  FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"
-    say() { :; }; now_utc() { :; }
-    cx() { local ct=$1; shift; echo "$*" >>"$LOG"; case "$*" in "incus storage volume list"*) printf "app-dev-instance-pool\napp-prod-release-pool\n" ;; "incus list"*) printf "gateway,STOPPED\napp-dev,STOPPED\napp-prod,STOPPED\n" ;; esac; }
-    "$2" c' t "$HERE" "$1" 2>&1
+
+# Stopping the inner guests: a failed list or a guest that stays up is an error, and Incus's own output never reaches it.
+# The fake incus runs what `exec` sends into the container, where `incus` is this same fake: FAKE_STATES is the guest list.
+box=$stub/box; mkdir -p "$box"
+cat >"$box/incus" <<'S'
+#!/usr/bin/env bash
+[ "$1" != --project ] || shift 2
+case "$1" in
+  exec) while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;
+  list)
+    if [ "${2:-}" = '^c$' ]; then cat "$FAKE_BOX/outer"; exit 0; fi
+    [ -z "${FAKE_LIST_FAILS:-}" ] || { echo "Error: token=synthetic-secret" >&2; exit 7; }
+    printf '%b' "$FAKE_STATES" ;;
+  stop)
+    echo "$*" >>"$LOG"
+    if [ "$2" = c ]; then echo STOPPED >"$FAKE_BOX/outer"; exit 0; fi
+    [ -z "${FAKE_STOP_FAILS:-}" ] || { echo "token=synthetic-secret"; echo "Error: token=synthetic-secret" >&2; exit 9; } ;;
+  *) echo "unexpected incus $*" >&2; exit 1 ;;
+esac
+S
+chmod +x "$box/incus"
+LOG=$stub/stop.log; export LOG
+stop() { # stop <function>: run it on the fake container c
+  : >"$LOG"; echo RUNNING >"$box/outer"
+  env PATH="$box:$PATH" FAKE_BOX="$box" FAKE_STATES="${STATES-app-dev,RUNNING\napp-prod,STOPPED\nextra,FROZEN\n}" \
+    FAKE_LIST_FAILS="${LIST_FAILS:-}" FAKE_STOP_FAILS="${STOP_FAILS:-}" FANOUT_HOST=beast PROG=t \
+    bash -c '. "$1/fanout-common.sh"; "$2" c' t "$HERE" "$1" 2>&1
 }
-LOG=$stub/pools.log; export LOG
-: >"$LOG"; pools inner_reset >/dev/null
-check "a reset restores each pool's base" "$(grep -c '^incus storage volume snapshot restore inner .* base$' "$LOG")" 2
-check "the pools are restored before the guests start" \
-  "$(grep -n 'volume snapshot restore\|xargs -r incus start' "$LOG" | tail -1 | grep -c 'incus start')" 1
-: >"$LOG"; pools inner_retake_base >/dev/null
-check "a base retake snapshots each pool" "$(grep -c '^incus storage volume snapshot create inner .* base$' "$LOG")" 2
+for fn in inner_stop_guests stop_clean; do
+  case "$fn" in inner_stop_guests) wait=90 outer="" ;; *) wait=120 outer="stop c --timeout 180" ;; esac
+  out=$(stop $fn); rc=$?
+  check "$fn passes" "$rc:$out" "0:"
+  check "$fn stops every guest that is not stopped" "$(cat "$LOG")" "stop --timeout $wait app-dev extra${outer:+$'\n'$outer}"
+  STATES='app-dev,STOPPED\n' stop $fn >/dev/null; check "$fn passes with every guest stopped" "$?:$(cat "$LOG")" "0:$outer"
+  STATES='' stop $fn >/dev/null; check "$fn passes without guests" "$?:$(cat "$LOG")" "0:$outer"
+  out=$(LIST_FAILS=1 stop $fn); rc=$?
+  check "$fn fails when the list fails, and stops nothing" "$rc:$(cat "$LOG")" "1:"
+  check "$fn names the failed list without Incus's output" "$out" \
+    "cannot list the inner guests (incus exit 7)"$'\n'"t: cannot stop the inner guests in c"
+  out=$(STOP_FAILS=1 stop $fn); rc=$?
+  check "$fn fails when a guest does not stop, before the container's stop" "$rc:$(cat "$LOG")" "1:stop --timeout $wait app-dev extra"
+  check "$fn names the guests without Incus's output" "$out" \
+    "cannot stop all of app-dev extra (incus exit 9)"$'\n'"t: cannot stop the inner guests in c"
+done
+
+# The base's records: both new ones carry the runtime, health, source and host, and an older manifest still loads.
+records=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/orbit-base.sh"
+  now_utc() { echo now; }; inc() { cat; }
+  WS_NEW=sha RUNTIME_ID=rid RUNTIME_COMMIT=rc TOOLING=tool HEALTH=ok SOURCE_NOTE=src
+  manifest_extras; write_base_record base-1 | python3 -c "import json,sys; print(json.dumps(json.load(sys.stdin)))"' t "$HERE" 2>&1)
+check "the manifest record" "$(sed -n 1p <<<"$records")" \
+  '{"runtime_id": "rid", "runtime_commit": "rc", "tooling": "tool", "health": "ok", "source": "src"}'
+check "the base's own record" "$(sed -n 2p <<<"$records")" \
+  '{"snapshot": "base-1", "orbit_sha": "sha", "orbit_branch": "main", "created": "now", "runtime_id": "rid", "runtime_commit": "rc", "health": "ok", "source": "src", "host": "beast"}'
+manifest=$stub/manifest; mkdir -p "$manifest"
+state() { python3 "$HERE/fanout-state.py" "$1" "$manifest" "${@:2}" 2>&1; }
+echo '{"base": "orbit-base", "newest": "base-old", "snapshots": [{"name": "base-old", "orbit_sha": "sha", "created": "2026-12-18T00:00:00Z",
+  "runtime_id": "rid", "tooling": "tool", "inner_base": "2026-12-18T00:00:00Z", "health": "ok"}]}' >"$manifest/base.json"
+out=$(state idle-check base-old sha tool); check "a manifest from before is current" "$?:$out" "0:"
+state manifest-add orbit-base base-new sha main 2026-12-28T00:00:00Z "$(sed -n 1p <<<"$records")" >/dev/null
+out=$(state idle-check base-new sha tool); check "a new record is current" "$?:$out" "0:"
+check "the new record is the newest beside the old one" "$(state manifest-newest) $(state manifest-get base-old | grep -c '"base-old"')" "base-new 1"
+out=$(state idle-check base-new other tool); check "a record behind the head is not current" "$?:$out" "1:orbit sha != head other"
+
+# A used clone has no reset: a clean fleet is a new clone.
+: >"$LOG"
+out=$(env PATH="$box:$PATH" FANOUT_HOST=beast FANOUT_STATE="$manifest" bash "$HERE/orbit-clone.sh" reset orbit-x 2>&1); rc=$?
+check "orbit-clone.sh refuses reset" "$rc:$(sed -n 1p <<<"$out"):$(grep -c 'reset' <<<"$out")" "1:Usage::0"
+check "no script snapshots or restores inside the inner fleet" \
+  "$(grep -nE '\b(cx|ig) .*snapshot|inner_(retake_base|reset|start|pool_)' "$HERE"/*.sh)" ""
 exit "$fail"

@@ -2,7 +2,7 @@
 # Run one proof in an Orbit fan-out clone, in the foreground, from the Mac (or the clone's host).
 #
 #   dev/fanout/fanout-proof.sh --host beast orbit-beast-1 node-bootstrap -- cargo test --locked -p orbit-hub node_add_bootstraps_over_ssh
-#   dev/fanout/fanout-proof.sh --host shark --reset orbit-shark-1 hub-api -- cargo test --locked -p orbit-hub
+#   dev/fanout/fanout-proof.sh --host shark orbit-shark-1 hub-api -- cargo test --locked -p orbit-hub
 #
 # Contract: the host guard first (exit 11 on pause), a stale-runtime refusal (exit 10), the running-binary attestation
 # (exit 10 stale, 12 unobservable), the command as agent in /srv/workspace with its output streamed here, a record copied to
@@ -11,9 +11,9 @@
 # Stale runtime: the inner fleet runs /srv/orbit-runtime/current. The proof refuses (exit 10) when that runtime was built from a
 # commit whose Rust inputs (crates, Cargo.toml, Cargo.lock, rust-toolchain.toml) differ from the clone's HEAD. Fix it with
 # orbit-clone.sh runtime <clone> (Sabre: relay one with orbit-host-copy.sh --runtime).
-# --reset restores the inner guests to their base snapshots first (orbit-clone.sh reset), for a proof that needs a clean fleet.
-# Running binaries: a matching VERSION or `current` symlink does not prove what runs. After any reset and immediately before
-# the command, fanout-fleet.py attest hashes /proc/<MainPID>/exe of orbit-hub.service and each inner node's
+# A proof that needs a clean fleet runs in a fresh clone: orbit-clone.sh create --replace <clone>, the proof, destroy <clone>.
+# Running binaries: a matching VERSION or `current` symlink does not prove what runs. Immediately before the
+# command, fanout-fleet.py attest hashes /proc/<MainPID>/exe of orbit-hub.service and each inner node's
 # orbit-agent.service against the staged builds. A stale running binary refuses (exit 10, even with --allow-stale, which only
 # covers the runtime's commit); MainPID 0, an unreadable exe or no evidence at all is an infrastructure failure (exit 12),
 # never a product result.
@@ -30,12 +30,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 HOST="${FANOUT_X_HOST:-beast}"
 PROJECT="${FANOUT_PROJECT:-orbit-instances-nested}"
 OUT="${FANOUT_PROOF_DIR:-$HOME/orbit-proofs}"
-RESET=0
 ALLOW_STALE=0
 
 usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; cat <<EOF
 
-Usage: $PROG [--host <host>] [--reset] [--allow-stale] [--out <dir>] <clone> <label> -- <command> [args...]
+Usage: $PROG [--host <host>] [--allow-stale] [--out <dir>] <clone> <label> -- <command> [args...]
 EOF
 }
 die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 2; }
@@ -46,7 +45,6 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
     --host) HOST=$2; shift ;;
-    --reset) RESET=1 ;;
     --allow-stale) ALLOW_STALE=1 ;;
     --out) OUT=$2; shift ;;
     --project) PROJECT=$2; shift ;;
@@ -80,11 +78,10 @@ if [ -n "$stale" ]; then
   if [ "$ALLOW_STALE" = 1 ]; then say "WARNING (--allow-stale): $stale"
   else echo "REFUSED: $HOST:$CLONE: $stale. Run orbit-clone.sh runtime $CLONE on $HOST (Sabre: orbit-host-copy.sh --runtime)." >&2; exit 10; fi
 fi
-# 3. A clean inner fleet when asked.
-[ "$RESET" = 0 ] || fanout_on_host "inner_reset $CLONE && wait_fleet $CLONE 180" >&2
+# 3. What the record names.
 head=$(fanout_on_host "as_agent $CLONE /srv/workspace git rev-parse HEAD")
 runtime=$(fanout_on_host "runtime_id $CLONE")
-# 4. The running binaries, after any reset and immediately before the command.
+# 4. The running binaries, immediately before the command.
 # attest_running: sets ATTESTATION to the evidence JSON, or exits 10 (stale) or 12 (unobservable: infrastructure).
 attest_running() {
   local out rc

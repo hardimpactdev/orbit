@@ -9,14 +9,14 @@
 #              btrfs volume). Attaches to `orbitinst0` with ACL `orbit-instances,orbit-base`, sets up the inner proxy
 #              DNAT (10.232.2.1:3128 -> host bridge), resets nested Incus and bootstraps fresh Ubuntu 26.04 inner guests
 #              (`gateway`, `app-dev`, `app-prod`), then refreshes (or snapshots with --no-refresh).
-#   refresh    skip it all when idle: stopped, and the newest snapshot's record names main's head, these scripts, the
-#              inner base snapshots, a runtime and a healthy Hub. Otherwise: set the base's memory limit, start it
+#   refresh    skip it all when idle: stopped, and the newest snapshot's record names main's head, these scripts,
+#              a runtime and a healthy Hub. Otherwise: set the base's memory limit, start it
 #              (capacity rule and guard), keep the inner hub.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=test, WSS realtime),
 #              its egress proxy drop-in (<prefix>-egress-proxy.conf), and the inner guests' limits, bring /srv/workspace
 #              to main at origin/main, ensure the container-local Rust toolchain, build the runtime (gateway and agent,
 #              release, under the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it
 #              (orbit-runtime-refresh), trust the Fleet Root CA in gateway, check the inner Hub, keep the inner fleet
-#              joined (fanout-fleet.py join), converge both nodes in full, retake the inner guests' `base` snapshots,
+#              joined (fanout-fleet.py join), converge both nodes in full,
 #              stop cleanly, snapshot the container and its inner volume as base-<YYYYMMDD-HHMM>-<orbit sha12>, record
 #              it and prune.
 #   snapshot   stop the base cleanly and snapshot it as it is (no update).
@@ -71,14 +71,14 @@ snapshot_name() {
 }
 
 manifest_extras() {
-  python3 -c 'import json,sys; print(json.dumps(dict(zip(["runtime_id","runtime_commit","tooling","inner_base","health","source"], sys.argv[1:]))))' \
-    "${RUNTIME_ID:-}" "${RUNTIME_COMMIT:-}" "${TOOLING:-}" "${INNER_BASE_AT:-}" "${HEALTH:-}" "${SOURCE_NOTE:-}"
+  python3 -c 'import json,sys; print(json.dumps(dict(zip(["runtime_id","runtime_commit","tooling","health","source"], sys.argv[1:]))))' \
+    "${RUNTIME_ID:-}" "${RUNTIME_COMMIT:-}" "${TOOLING:-}" "${HEALTH:-}" "${SOURCE_NOTE:-}"
 }
 
 write_base_record() {
   local text
-  text=$(python3 -c 'import json,sys; print(json.dumps(dict(zip(["snapshot","orbit_sha","orbit_branch","created","runtime_id","runtime_commit","inner_base","health","source","host"], sys.argv[1:])), indent=2))' \
-    "$1" "$WS_NEW" "$ORBIT_BRANCH" "$(now_utc)" "${RUNTIME_ID:-}" "${RUNTIME_COMMIT:-}" "${INNER_BASE_AT:-}" "${HEALTH:-}" "${SOURCE_NOTE:-}" "$FANOUT_HOST")
+  text=$(python3 -c 'import json,sys; print(json.dumps(dict(zip(["snapshot","orbit_sha","orbit_branch","created","runtime_id","runtime_commit","health","source","host"], sys.argv[1:])), indent=2))' \
+    "$1" "$WS_NEW" "$ORBIT_BRANCH" "$(now_utc)" "${RUNTIME_ID:-}" "${RUNTIME_COMMIT:-}" "${HEALTH:-}" "${SOURCE_NOTE:-}" "$FANOUT_HOST")
   run_in "$text" inc exec "$BASE" -- sh -c "cat > $BASE_RECORD"
 }
 
@@ -168,7 +168,7 @@ idle_reason() { # idle_reason <orbit-head>
   mstate idle-check "$newest" "$1" "$TOOLING" 2>&1 || true
 }
 
-# The base brought current inside: workspace, Rust toolchain, runtime, health, Fleet Root CA, inner base. Needs the base running.
+# The base brought current inside: workspace, Rust toolchain, runtime, health, Fleet Root CA, inner fleet. Needs the base running.
 bring_current() {
   local t timings=()
   wait_outer_systemd "$BASE"
@@ -199,7 +199,6 @@ bring_current() {
   HEALTH=ok
   t=$SECONDS; fleet_join "$BASE"; timings+=("fleet $((SECONDS - t))s")
   t=$SECONDS; fleet_converge "$BASE"; timings+=("converge $((SECONDS - t))s")
-  t=$SECONDS; inner_retake_base "$BASE"; timings+=("inner base $((SECONDS - t))s")
   TIMINGS="${timings[*]}"
 }
 
@@ -227,9 +226,8 @@ cmd_refresh() {
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files); container-local Rust toolchain
   3. cargo build --locked --release -p orbit-hub -p orbit-agent as agent, when the runtime does not fit HEAD; orbit-runtime-refresh
   4. the inner Hub's health + Fleet Root CA trust; the inner fleet joined (fanout-fleet.py join: node:add only when needed,
-     the agent, every role active); one full node.converge of app-dev and app-prod (fanout-fleet.py converge), which must succeed;
-     stop ${INNER_GUESTS[*]} and retake their base snapshots
-  5. stop $BASE; snapshot it and its inner volume as base-<YYYYMMDD-HHMM>-${head:0:12}; record; prune to $KEEP
+     the agent, every role active); one full node.converge of app-dev and app-prod (fanout-fleet.py converge), which must succeed
+  5. stop ${INNER_GUESTS[*]}, then $BASE; snapshot it and its inner volume as base-<YYYYMMDD-HHMM>-${head:0:12}; record; prune to $KEEP
 EOF
     return
   fi
@@ -260,7 +258,6 @@ cmd_snapshot() {
   [ "$DRY_RUN" = 1 ] || wait_fleet "$BASE" 300
   WS_NEW=$(as_agent "$BASE" "$WORKSPACE" git rev-parse HEAD 2>/dev/null || echo unknown)
   RUNTIME_ID=$(runtime_id "$BASE") RUNTIME_COMMIT=$(runtime_commit "$BASE") HEALTH=ok TOOLING=$(tooling_digest)
-  inner_retake_base "$BASE"
   snap=$(snapshot_name "$WS_NEW")
   [ "$DRY_RUN" = 1 ] || write_base_record "$snap"
   stop_clean "$BASE"
