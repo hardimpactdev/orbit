@@ -237,6 +237,7 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         &[wg, caddy, public],
         ClusterLanStep::Replace,
         None,
+        &Mutex::default(),
     )
     .unwrap();
     assert!(first.changed);
@@ -255,9 +256,16 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
 
     // Repeating is a no-op.
     assert!(
-        !sync_cluster_lan_with(&ufw, "orbit", &[wg, caddy], ClusterLanStep::Replace, None)
-            .unwrap()
-            .changed
+        !sync_cluster_lan_with(
+            &ufw,
+            "orbit",
+            &[wg, caddy],
+            ClusterLanStep::Replace,
+            None,
+            &Mutex::default()
+        )
+        .unwrap()
+        .changed
     );
 
     // Beside the former rules the new one is added, and those that are not asked for are named.
@@ -266,10 +274,12 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         ..wg
     };
     let text = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+    let change = Mutex::default();
     let step = |allows: &[ClusterLanAllow], step| {
         fs::remove_file(dir.join("calls")).unwrap();
-        sync_cluster_lan_with(&ufw, "orbit", allows, step, None).unwrap()
+        sync_cluster_lan_with(&ufw, "orbit", allows, step, None, &change).unwrap()
     };
+    let before = text("rules");
     let added = step(&[wg_new], ClusterLanStep::Add);
     assert!(added.changed);
     assert_eq!(added.stale, [caddy, wg]);
@@ -277,19 +287,27 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
         assert!(text("rules").contains(kept), "{kept}: {}", text("rules"));
     }
     assert!(!text("calls").contains("delete"), "{}", text("calls"));
-    // Those are deleted, and given back, without another look.
+    // Those are deleted without another look, and so is everything taken back.
     assert!(step(&added.stale, ClusterLanStep::Delete).changed);
     assert!(!text("rules").contains("192.168.6.40") && !text("rules").contains("8443"));
     assert_eq!(text("calls").lines().count(), 2, "{}", text("calls"));
-    assert!(step(&added.stale, ClusterLanStep::GiveBack).changed);
-    assert!(text("rules").contains("192.168.6.40") && text("rules").contains("8443"));
-    assert_eq!(text("calls").lines().count(), 2, "{}", text("calls"));
+    assert!(step(&[], ClusterLanStep::Undo).changed);
+    let sorted = |text: String| text.lines().map(str::to_owned).collect::<BTreeSet<_>>();
+    assert_eq!(sorted(text("rules")), sorted(before));
+    assert_eq!(text("calls").lines().count(), 3, "{}", text("calls"));
 
     // Replacing removes only stale orbit-cluster-lan rules and keeps unrelated rules intact.
     assert!(
-        sync_cluster_lan_with(&ufw, "orbit", &[wg_new], ClusterLanStep::Replace, None)
-            .unwrap()
-            .changed
+        sync_cluster_lan_with(
+            &ufw,
+            "orbit",
+            &[wg_new],
+            ClusterLanStep::Replace,
+            None,
+            &Mutex::default()
+        )
+        .unwrap()
+        .changed
     );
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
     assert!(rules.contains("ufw allow 22/tcp comment 'host-ssh'"));
@@ -300,9 +318,16 @@ fn cluster_lan_ufw_sync_manages_only_orbit_tagged_rules() {
 
     // Clearing removes the remaining orbit-cluster-lan rule only.
     assert!(
-        sync_cluster_lan_with(&ufw, "orbit", &[], ClusterLanStep::Replace, None)
-            .unwrap()
-            .changed
+        sync_cluster_lan_with(
+            &ufw,
+            "orbit",
+            &[],
+            ClusterLanStep::Replace,
+            None,
+            &Mutex::default()
+        )
+        .unwrap()
+        .changed
     );
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
     assert!(!rules.contains("orbit-cluster-lan:"));
@@ -358,6 +383,7 @@ fn cluster_lan_ufw_sync_preserves_matching_operator_allow_and_deny_rules() {
         ],
         ClusterLanStep::Replace,
         None,
+        &Mutex::default(),
     )
     .unwrap();
     assert!(sync.changed);
@@ -403,7 +429,15 @@ fn cluster_lan_ufw_sync_preserves_matching_operator_allow_and_deny_rules() {
     );
 
     // Cleanup removes only Orbit-tagged rules and leaves both operator allow and deny rules untouched.
-    let cleanup = sync_cluster_lan_with(&ufw, "orbit", &[], ClusterLanStep::Replace, None).unwrap();
+    let cleanup = sync_cluster_lan_with(
+        &ufw,
+        "orbit",
+        &[],
+        ClusterLanStep::Replace,
+        None,
+        &Mutex::default(),
+    )
+    .unwrap();
     assert!(cleanup.changed);
     assert_eq!(cleanup.diagnostics, Vec::<String>::new());
     let rules = fs::read_to_string(dir.join("rules")).unwrap();
@@ -496,6 +530,7 @@ fn cluster_lan_ufw_sync_ends_by_its_deadline() {
             &peers,
             ClusterLanStep::Replace,
             until,
+            &Mutex::default(),
         )
         .unwrap_err()
     };
@@ -518,9 +553,12 @@ fn cluster_lan_ufw_sync_ends_by_its_deadline() {
 #[test]
 #[ignore = "requires root and an active ufw in disposable mount and network namespaces"]
 fn the_real_ufw_takes_every_step_and_keeps_its_other_rules() {
-    let sync = |allows: &[ClusterLanAllow], step| {
-        let until = Some(Instant::now() + 2 * CHANGE_LIMIT);
-        sync_cluster_lan("orbit", allows, step, until).unwrap()
+    let sync = |allows: &[ClusterLanAllow], step, change: &Mutex<ClusterLanChange>| {
+        let until = Some(Instant::now() + Duration::from_secs(8));
+        sync_cluster_lan("orbit", allows, step, until, change).unwrap()
+    };
+    let replace = |allows: &[ClusterLanAllow]| {
+        sync(allows, ClusterLanStep::Replace, &Mutex::default());
     };
     let rules = || {
         let text = run(UFW, &["show", "added"]).unwrap().unwrap();
@@ -542,23 +580,82 @@ fn the_real_ufw_takes_every_step_and_keeps_its_other_rules() {
         run(UFW, foreign).unwrap().unwrap();
     }
     let foreign = rules();
-    sync(&router(20), ClusterLanStep::Replace);
+    replace(&router(20));
     let former = rules();
     assert_eq!(former.len(), foreign.len() + 2);
 
-    let added = sync(&router(21), ClusterLanStep::Add);
+    // Taken back after a deletion that got only half way, and with rules on the ledger whose command changed nothing.
+    let change = Mutex::default();
+    let added = sync(&router(21), ClusterLanStep::Add, &change);
     assert_eq!(added.stale, router(20));
     assert_eq!(rules().len(), foreign.len() + 4);
-    // Given back after a deletion that got only half way: a rule that is still there stays one.
-    sync(&added.stale[..1], ClusterLanStep::Delete);
-    sync(&added.stale, ClusterLanStep::GiveBack);
-    sync(&router(20), ClusterLanStep::Replace);
+    sync(&added.stale[..1], ClusterLanStep::Delete, &change);
+    change.lock().unwrap().deleted.push(added.stale[1]);
+    change.lock().unwrap().added.push(router(22)[0]);
+    sync(&[], ClusterLanStep::Undo, &change);
     assert_eq!(rules(), former);
 
-    let added = sync(&router(21), ClusterLanStep::Add);
-    sync(&added.stale, ClusterLanStep::Delete);
+    let change = Mutex::default();
+    let added = sync(&router(21), ClusterLanStep::Add, &change);
+    sync(&added.stale, ClusterLanStep::Delete, &change);
     assert_eq!(rules().len(), foreign.len() + 2);
     assert!(!rules().iter().any(|rule| rule.contains("192.168.6.20")));
-    sync(&[], ClusterLanStep::Replace);
+    replace(&[]);
     assert_eq!(rules(), foreign);
+}
+
+/// What `ufw` did and how fast it was decide how long the way back is kept free.
+#[test]
+fn a_change_keeps_the_time_that_taking_it_back_needs() {
+    let start = Instant::now();
+    let back = start + Duration::from_secs(28);
+    let tenths = |tenths: u64| Duration::from_millis(100 * tenths);
+    let rules = |count: u8| {
+        let rule = |last| ClusterLanAllow {
+            source: Ipv4Addr::new(192, 168, 6, last),
+            protocol: ClusterLanProtocol::Udp,
+            port: NonZeroU16::new(51820).unwrap(),
+        };
+        (1..=count).map(rule).collect::<Vec<_>>()
+    };
+    for (added, deleted, allow, delete, any, needs) in [
+        (0, 0, None, None, 9, 0),
+        // Both are measured.
+        (16, 2, Some(9), Some(2), 9, 16 * 2 + 2 * 9),
+        // One is: the other is at least as slow as any command, and twice as slow as this one.
+        (0, 10, None, Some(5), 5, 10 * 10),
+        (0, 16, None, Some(2), 9, 16 * 9),
+        (9, 0, Some(9), None, 9, 9 * 18),
+        (1, 0, None, None, 3, 6),
+    ] {
+        let change = ClusterLanChange {
+            added: rules(added),
+            deleted: rules(deleted),
+            allow: allow.map(tenths),
+            delete: delete.map(tenths),
+            any: tenths(any),
+            ..ClusterLanChange::new(back)
+        };
+        assert_eq!(
+            change.undo_by(),
+            back.checked_sub(tenths(needs)),
+            "{change:?}"
+        );
+    }
+    // It starts nothing that it could not take back.
+    let change = Mutex::new(ClusterLanChange {
+        any: tenths(9),
+        ..ClusterLanChange::new(start + tenths(20))
+    });
+    let refused = sync_cluster_lan_with(
+        "/none",
+        "orbit",
+        &rules(2),
+        ClusterLanStep::Delete,
+        None,
+        &change,
+    )
+    .unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(change.lock().unwrap().deleted, Vec::new());
 }

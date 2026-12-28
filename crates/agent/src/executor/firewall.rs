@@ -32,7 +32,7 @@ use orbit_firewall::policy::{
 };
 use orbit_firewall::rules::{self, FirewallRule};
 use orbit_firewall::store::{Admission, Firewall};
-use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
+use orbit_firewall::ufw_shim::{ClusterLanChange, ClusterLanStep, ClusterLanSync};
 use orbit_proto::ActionError;
 use orbit_proto::firewall::{
     Applied, Apply, BUS_PORT, ClusterLanAllow, Digest, EmergencyOpen, FirewallState, Report,
@@ -344,8 +344,13 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 }
 
 /// Syncs Orbit's own Cluster LAN rules in `ufw` ([`orbit_firewall::ufw_shim::sync_cluster_lan`]).
-type SyncUfw =
-    fn(&str, &[ClusterLanAllow], ClusterLanStep, Option<Instant>) -> Result<ClusterLanSync, String>;
+type SyncUfw = fn(
+    &str,
+    &[ClusterLanAllow],
+    ClusterLanStep,
+    Option<Instant>,
+    &std::sync::Mutex<ClusterLanChange>,
+) -> Result<ClusterLanSync, String>;
 
 /// Joins the node's persisted configuration with its rules and netlink table.
 struct HostFirewall<'a, N> {
@@ -999,7 +1004,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if confirmed.mode.is_none() {
             return self.wait_for_mode(&confirmed).map(drop);
         }
-        self.load_confirmed(&confirmed, None).map(drop)
+        self.load_confirmed(&confirmed).map(drop)
     }
 
     /// Carries out what an order `sent`, with `part` of the node's facts.
@@ -1892,7 +1897,7 @@ pub(crate) mod tests {
                 roles,
                 netfilter: self,
                 process_ports_ready: |_| false,
-                sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+                sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
                 confirm: &*self.confirm,
                 limit: orbit_proto::firewall::confirm::LIMIT,
                 wg_config: self
@@ -3075,7 +3080,7 @@ pub(crate) mod tests {
             etc_ssh: etc_ssh.clone(),
             ssh_port_env: Some(2223),
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
         };
@@ -3137,7 +3142,7 @@ pub(crate) mod tests {
             etc_ssh: dir.path().join("etc_ssh"),
             ssh_port_env: None,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
         };
@@ -3214,7 +3219,7 @@ pub(crate) mod tests {
             etc_ssh: root.path().join("etc_ssh"),
             ssh_port_env,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
         };
@@ -3301,7 +3306,7 @@ pub(crate) mod tests {
             etc_ssh: dir.path().join("etc_ssh"),
             ssh_port_env: None,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
         };
@@ -3423,7 +3428,7 @@ pub(crate) mod tests {
             etc_ssh: root.path().join("etc_ssh"),
             ssh_port_env,
             process_ports_ready: |_| false,
-            sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            sync_ufw_cluster_lan: |_, _, _, _, _| Ok(ClusterLanSync::default()),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
         };
@@ -3480,6 +3485,7 @@ pub(crate) mod tests {
             allows: &[ClusterLanAllow],
             _: ClusterLanStep,
             _: Option<Instant>,
+            _: &std::sync::Mutex<ClusterLanChange>,
         ) -> Result<ClusterLanSync, String> {
             UFW_CALLS
                 .lock()
@@ -3678,7 +3684,7 @@ pub(crate) mod tests {
         host.apply_snapshot(&only(first.clone())).unwrap();
         let held = kernel.ruleset();
         // The external firewall refuses the new peer after the kernel took the table.
-        host.sync_ufw_cluster_lan = |_, allows, _, _| {
+        host.sync_ufw_cluster_lan = |_, allows, _, _, _| {
             if allows.is_empty() {
                 Ok(Default::default())
             } else {
@@ -3813,7 +3819,7 @@ pub(crate) mod tests {
             assert_eq!(table_of_an_earlier_agent(&host), current, "{mode:?}");
 
             // A snapshot that is not applied leaves that agent the former table too.
-            host.sync_ufw_cluster_lan = |_, _, step, _| match step {
+            host.sync_ufw_cluster_lan = |_, _, step, _, _| match step {
                 ClusterLanStep::Add => Ok(ClusterLanSync {
                     stale: vec![lan(41, ClusterLanProtocol::Udp, 51820)],
                     ..Default::default()

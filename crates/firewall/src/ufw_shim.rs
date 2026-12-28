@@ -7,6 +7,7 @@ use std::{
     io,
     net::Ipv4Addr,
     num::NonZeroU16,
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -21,11 +22,8 @@ use crate::policy;
 const UFW: &str = "ufw";
 /// One `ufw` call's bound. It edits a few rules; a call that takes longer is stuck, and its process group is killed.
 const UFW_LIMIT: Duration = Duration::from_secs(60);
-/// The bound of one `ufw` call that makes a change someone can still take back ([`ClusterLanStep::Add`],
-/// [`ClusterLanStep::Delete`]). A slower `ufw` fails while it adds, before anything is deleted. When all deletions together
-/// also get no longer than this, twice as long is enough to give them back at the same pace, the one that was cut off
-/// included.
-pub const CHANGE_LIMIT: Duration = Duration::from_secs(4);
+/// The bound of one `ufw` call of a change that can still be taken back: one that takes longer hangs.
+const CHANGE_LIMIT: Duration = Duration::from_secs(4);
 /// The most output kept from one `ufw` call; `show added` lists a host's rules.
 const UFW_OUTPUT: usize = 1024 * 1024;
 
@@ -135,16 +133,65 @@ pub enum ClusterLanStep {
     Add,
     /// Deletes them. They are Orbit's own, as [`Self::Add`] named them: it reads nothing.
     Delete,
-    /// Adds them again after [`Self::Delete`], however far that got: it reads nothing either.
-    GiveBack,
+    /// Takes back what the change did so far, and nothing else: adds again what it deleted, then deletes what it added. It
+    /// is given no rules and reads nothing.
+    Undo,
+}
+
+/// What [`ClusterLanStep::Add`] and [`ClusterLanStep::Delete`] did in `ufw`, and how long its commands took. They start
+/// none that [`ClusterLanStep::Undo`] could not take back in time with all others.
+#[derive(Debug, Default, Clone)]
+#[non_exhaustive]
+pub struct ClusterLanChange {
+    /// When everything has to be taken back, if it comes to that. Without it no time is kept for it.
+    back: Option<Instant>,
+    /// The rules it added, and those it deleted. One is in here before its command starts: a command that is cut off may
+    /// have done its work.
+    pub added: Vec<ClusterLanAllow>,
+    /// See [`Self::added`].
+    pub deleted: Vec<ClusterLanAllow>,
+    /// The longest time an `allow`, a `delete` and any command took.
+    allow: Option<Duration>,
+    delete: Option<Duration>,
+    any: Duration,
+}
+
+impl ClusterLanChange {
+    /// A change that is taken back by `back`, or never was.
+    #[must_use]
+    pub fn new(back: Instant) -> Self {
+        Self {
+            back: Some(back),
+            ..Self::default()
+        }
+    }
+
+    /// When [`ClusterLanStep::Undo`] has to start at the latest.
+    #[must_use]
+    pub fn undo_by(&self) -> Option<Instant> {
+        let back = self.back?;
+        Some(back.checked_sub(self.undo()).unwrap_or_else(Instant::now))
+    }
+
+    /// How long taking everything back takes at the pace so far. A verb that did not run yet counts as twice as slow as
+    /// the other one, and never as faster than any command was.
+    fn undo(&self) -> Duration {
+        let unknown = |other: Option<Duration>| self.any.max(2 * other.unwrap_or(self.any));
+        let allow = self.allow.unwrap_or_else(|| unknown(self.delete));
+        let delete = self.delete.unwrap_or_else(|| unknown(self.allow));
+        let times = |pace: Duration, rules: &[ClusterLanAllow]| {
+            pace.saturating_mul(u32::try_from(rules.len()).unwrap_or(u32::MAX))
+        };
+        times(allow, &self.deleted).saturating_add(times(delete, &self.added))
+    }
 }
 
 /// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, as `step` says. It deletes only rules tagged for
-/// `prefix`. Never touches or takes over rules Orbit did not create: an existing
-/// unowned matching allow is left as-is, and an existing unowned matching deny/reject is left as-is and reported in
-/// `diagnostics`.
+/// `prefix`. Never touches or takes over rules Orbit did not create: an existing unowned matching allow is left as-is,
+/// and an existing unowned matching deny/reject is left as-is and reported in `diagnostics`.
 ///
-/// All its commands together end by `until`. Without it each has its own limit.
+/// All its commands together end by `until`. Without it each has its own limit. `change` is what the change did before, and
+/// follows what this step does as it happens: whoever stops waiting for it can still take it back.
 ///
 /// # Errors
 /// Returns an error for an invalid name prefix, a failed UFW command, or one that did not end in time.
@@ -153,8 +200,9 @@ pub fn sync_cluster_lan(
     allows: &[ClusterLanAllow],
     step: ClusterLanStep,
     until: Option<Instant>,
+    change: &Mutex<ClusterLanChange>,
 ) -> Result<ClusterLanSync, String> {
-    sync_cluster_lan_with(UFW, prefix, allows, step, until).map_err(|err| err.to_string())
+    sync_cluster_lan_with(UFW, prefix, allows, step, until, change).map_err(|err| err.to_string())
 }
 
 fn cluster_lan_comment(prefix: &str, allow: ClusterLanAllow) -> String {
@@ -316,48 +364,45 @@ pub fn sync_cluster_lan_with(
     allows: &[ClusterLanAllow],
     step: ClusterLanStep,
     until: Option<Instant>,
+    change: &Mutex<ClusterLanChange>,
 ) -> io::Result<ClusterLanSync> {
-    let limit = match step {
-        ClusterLanStep::Add | ClusterLanStep::Delete => CHANGE_LIMIT,
-        ClusterLanStep::Replace | ClusterLanStep::GiveBack => UFW_LIMIT,
-    };
-    let run = |args: &[&str]| {
-        let left = until.map_or(limit, |until| {
-            limit.min(until.saturating_duration_since(Instant::now()))
-        });
-        if left.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "ufw did not finish in time",
-            ));
-        }
-        run_within(ufw, args, left)
-    };
     if !orbit_proto::is_name_prefix(prefix) {
         return Err(io::Error::other(format!("invalid name prefix: {prefix}")));
     }
+    let ufw = Ufw {
+        program: ufw,
+        prefix,
+        step,
+        until,
+        change,
+    };
     let desired: BTreeSet<ClusterLanAllow> = allows
         .iter()
         .copied()
         .filter(|allow| allow.source.is_private())
         .collect();
-    let add = |rule: ClusterLanAllow| edit(&run, prefix, rule, &["allow"]);
-    let delete = |rule: ClusterLanAllow| edit(&run, prefix, rule, &["--force", "delete", "allow"]);
-    let known = match step {
-        ClusterLanStep::Delete => Some(desired.iter().try_for_each(|rule| delete(*rule))),
-        ClusterLanStep::GiveBack => Some(desired.iter().try_for_each(|rule| add(*rule))),
-        ClusterLanStep::Replace | ClusterLanStep::Add => None,
+    let done = |changed| ClusterLanSync {
+        changed,
+        ..ClusterLanSync::default()
     };
-    if let Some(done) = known {
-        return done.map(|()| ClusterLanSync {
-            changed: !desired.is_empty(),
-            ..ClusterLanSync::default()
-        });
+    match step {
+        ClusterLanStep::Delete => {
+            for rule in &desired {
+                ufw.edit(Verb::Delete, *rule)?;
+            }
+            return Ok(done(!desired.is_empty()));
+        }
+        ClusterLanStep::Undo => return ufw.undo().map(done),
+        ClusterLanStep::Replace | ClusterLanStep::Add => {}
     }
-    if !desired.is_empty() && !run(&["status"])?.map_or(Ok(false), |text| active(&text))? {
+    if !desired.is_empty()
+        && !ufw
+            .run(&["status"])?
+            .map_or(Ok(false), |text| active(&text))?
+    {
         return Ok(ClusterLanSync::default());
     }
-    let Some(added) = run(&["show", "added"])? else {
+    let Some(added) = ufw.run(&["show", "added"])? else {
         return Ok(ClusterLanSync::default());
     };
     let mut owned = BTreeSet::new();
@@ -394,7 +439,7 @@ pub fn sync_cluster_lan_with(
         {
             continue;
         }
-        add(*rule)?;
+        ufw.edit(Verb::Allow, *rule)?;
         out.changed = true;
     }
     let stale = owned.difference(&desired).copied();
@@ -403,36 +448,145 @@ pub fn sync_cluster_lan_with(
         return Ok(out);
     }
     for rule in stale {
-        delete(rule)?;
+        ufw.edit(Verb::Delete, rule)?;
         out.changed = true;
     }
     Ok(out)
 }
 
-/// Runs `verb` for Orbit's own `rule`.
-fn edit(
-    run: &dyn Fn(&[&str]) -> io::Result<Option<String>>,
-    prefix: &str,
-    rule: ClusterLanAllow,
-    verb: &[&str],
-) -> io::Result<()> {
-    let (source, port) = (rule.source.to_string(), rule.port.to_string());
-    let comment = cluster_lan_comment(prefix, rule);
-    let rule = [
-        "in",
-        "proto",
-        rule.protocol.as_str(),
-        "from",
-        &source,
-        "to",
-        "any",
-        "port",
-        &port,
-        "comment",
-        &comment,
-    ];
-    run(&[verb, &rule].concat())?.ok_or(io::ErrorKind::NotFound)?;
-    Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Allow,
+    Delete,
+}
+
+/// `ufw` during one step of a change.
+struct Ufw<'a> {
+    program: &'a str,
+    prefix: &'a str,
+    step: ClusterLanStep,
+    until: Option<Instant>,
+    change: &'a Mutex<ClusterLanChange>,
+}
+
+impl Ufw<'_> {
+    fn change(&self) -> MutexGuard<'_, ClusterLanChange> {
+        self.change.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether what it does now can still be taken back.
+    fn can_be_undone(&self) -> bool {
+        matches!(self.step, ClusterLanStep::Add | ClusterLanStep::Delete)
+    }
+
+    fn run(&self, args: &[&str]) -> io::Result<Option<String>> {
+        let limit = if self.can_be_undone() {
+            CHANGE_LIMIT
+        } else {
+            UFW_LIMIT
+        };
+        self.run_within(args, limit)
+    }
+
+    fn run_within(&self, args: &[&str], limit: Duration) -> io::Result<Option<String>> {
+        let started = Instant::now();
+        let left = self.until.map_or(limit, |until| {
+            limit.min(until.saturating_duration_since(started))
+        });
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ufw did not finish in time",
+            ));
+        }
+        let done = run_within(self.program, args, left);
+        let mut change = self.change();
+        change.any = change.any.max(started.elapsed());
+        done
+    }
+
+    /// Adds or deletes Orbit's own `rule`.
+    fn edit(&self, verb: Verb, rule: ClusterLanAllow) -> io::Result<()> {
+        let limit = if self.can_be_undone() {
+            self.reserve(verb, rule)?
+        } else {
+            UFW_LIMIT
+        };
+        let (source, port) = (rule.source.to_string(), rule.port.to_string());
+        let comment = cluster_lan_comment(self.prefix, rule);
+        let words = [
+            "in",
+            "proto",
+            rule.protocol.as_str(),
+            "from",
+            &source,
+            "to",
+            "any",
+            "port",
+            &port,
+            "comment",
+            &comment,
+        ];
+        let start = match verb {
+            Verb::Allow => &["allow"][..],
+            Verb::Delete => &["--force", "delete", "allow"],
+        };
+        let started = Instant::now();
+        let done = self.run_within(&[start, &words].concat(), limit);
+        let mut change = self.change();
+        let pace = match verb {
+            Verb::Allow => &mut change.allow,
+            Verb::Delete => &mut change.delete,
+        };
+        *pace = (*pace).max(Some(started.elapsed()));
+        drop(change);
+        done?.ok_or(io::ErrorKind::NotFound)?;
+        Ok(())
+    }
+
+    /// Puts `rule` on record before its command starts, and answers how long that may take so that everything can still be
+    /// taken back in time. It is not started when `ufw` needs longer.
+    fn reserve(&self, verb: Verb, rule: ClusterLanAllow) -> io::Result<Duration> {
+        let mut change = self.change();
+        let pace = match verb {
+            Verb::Allow => {
+                change.added.push(rule);
+                change.allow
+            }
+            Verb::Delete => {
+                change.deleted.push(rule);
+                change.delete
+            }
+        };
+        let Some(by) = change.undo_by() else {
+            return Ok(CHANGE_LIMIT);
+        };
+        let left = by.saturating_duration_since(Instant::now());
+        if left.is_zero() || left < pace.unwrap_or(change.any) {
+            match verb {
+                Verb::Allow => change.added.pop(),
+                Verb::Delete => change.deleted.pop(),
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ufw is too slow: more changes could not be taken back in time",
+            ));
+        }
+        Ok(CHANGE_LIMIT.min(left))
+    }
+
+    /// Takes the change back, as far as `ufw` lets it. Answers whether there was anything to take back, or the first error.
+    fn undo(&self) -> io::Result<bool> {
+        let (deleted, added) = {
+            let change = self.change();
+            (change.deleted.clone(), change.added.clone())
+        };
+        let edits = deleted.iter().map(|rule| (Verb::Allow, *rule));
+        let edits = edits.chain(added.iter().map(|rule| (Verb::Delete, *rule)));
+        let done: Vec<_> = edits.map(|(verb, rule)| self.edit(verb, rule)).collect();
+        let any = !done.is_empty();
+        done.into_iter().collect::<io::Result<()>>().map(|()| any)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
