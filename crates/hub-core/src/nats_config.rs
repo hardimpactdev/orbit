@@ -116,7 +116,9 @@ fn root_of(app: &laravel::Application, db_path: &Path) -> anyhow::Result<pki::Au
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-fn holds_roots(db_path: &Path) -> bool {
+/// Whether the database can hold a Fleet Root CA. A command that only needs the root leaves the upgrade of such a database
+/// to the Hub that serves from it: that one knows the Hub's settings, and a previous Hub may still need the database.
+pub fn holds_roots(db_path: &Path) -> bool {
     rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,

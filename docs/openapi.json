@@ -497,7 +497,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), a node converge is queued or running (operation.target_busy), or the rollback target or requested backup is unavailable, or that release cannot read the current database without restore_database (hub.release_not_prepared).",
+            "description": "A release is in progress (hub.release_in_progress), the Hub does not run from a managed release (hub.release_not_adopted), the requested release is already current (hub.release_already_current), a node converge is queued or running (operation.target_busy), or the rollback target or requested backup is unavailable, or that release is from before the Hub's records were renamed (hub.release_not_prepared).",
             "content": {
               "application/json": {
                 "schema": {
@@ -41510,7 +41510,7 @@
           "inner_size": {
             "type": "string",
             "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
-            "default": "30GiB",
+            "default": "60GiB",
             "description": "The inner volume's size where the pool needs one (ZFS)."
           },
           "memory": {

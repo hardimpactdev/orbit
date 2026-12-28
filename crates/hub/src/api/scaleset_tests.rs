@@ -1096,6 +1096,8 @@ async fn ss_create_session(
         .as_str()
         .ok_or(StatusCode::BAD_REQUEST)?
         .to_owned();
+    assert!(owner_name.starts_with("orbit-hub-"), "{owner_name}");
+    assert_eq!(headers["user-agent"], "actions-scaleset/0.5.0 orbit-hub");
     st.create_session_calls += 1;
     let session_id = Uuid::new_v4().to_string();
     st.sessions.insert(
@@ -1821,7 +1823,7 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
                 owned_session_id.clone(),
                 MockSession {
                     scale_set_id: owned_ss_id,
-                    owner_name: "orbit-gateway-proof-interrupted-1".into(),
+                    owner_name: "orbit-hub-proof-interrupted-1".into(),
                     active_token: CANARY_QUEUE_TOKEN.into(),
                     deleted: false,
                 },
@@ -1862,7 +1864,7 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
                     repository_id: APPROVED_REPOSITORY_ID,
                     scale_set_name: SCALE_SET_NAME,
                     runner_group_id: 1,
-                    owner_name: "orbit-gateway-proof-interrupted-1",
+                    owner_name: "orbit-hub-proof-interrupted-1",
                     image_alias: IMAGE_ALIAS,
                     image_fingerprint: IMAGE_FP,
                 },
@@ -1951,7 +1953,7 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
                     repository_id: APPROVED_REPOSITORY_ID,
                     scale_set_name: SCALE_SET_NAME,
                     runner_group_id: 1,
-                    owner_name: "orbit-gateway-proof-ambiguous-create",
+                    owner_name: "orbit-hub-proof-ambiguous-create",
                     image_alias: IMAGE_ALIAS,
                     image_fingerprint: IMAGE_FP,
                 },
@@ -2012,7 +2014,7 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
                 owned_session_id.clone(),
                 MockSession {
                     scale_set_id: owned_ss_id,
-                    owner_name: "orbit-gateway-proof-inflight".into(),
+                    owner_name: "orbit-hub-proof-inflight".into(),
                     active_token: CANARY_QUEUE_TOKEN.into(),
                     deleted: false,
                 },
@@ -2061,7 +2063,7 @@ async fn hub_restart_recovery_reconciles_owned_resources_without_replay_and_quar
                     repository_id: APPROVED_REPOSITORY_ID,
                     scale_set_name: SCALE_SET_NAME,
                     runner_group_id: 1,
-                    owner_name: "orbit-gateway-proof-inflight",
+                    owner_name: "orbit-hub-proof-inflight",
                     image_alias: IMAGE_ALIAS,
                     image_fingerprint: IMAGE_FP,
                 },
@@ -4041,7 +4043,7 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
                 owned_session_id.clone(),
                 MockSession {
                     scale_set_id: owned_ss_id,
-                    owner_name: "orbit-gateway-private-interrupted-1".into(),
+                    owner_name: "orbit-hub-private-interrupted-1".into(),
                     active_token: CANARY_QUEUE_TOKEN.into(),
                     deleted: false,
                 },
@@ -4072,7 +4074,7 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
                     repository_id: PRIVATE_PROOF_REPOSITORY_ID,
                     scale_set_name: PRIVATE_PROOF_SCALE_SET_NAME,
                     runner_group_id: 1,
-                    owner_name: "orbit-gateway-private-interrupted-1",
+                    owner_name: "orbit-hub-private-interrupted-1",
                     image_alias: IMAGE_ALIAS,
                     image_fingerprint: IMAGE_FP,
                 },
@@ -4158,7 +4160,7 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
                     repository_id: PRIVATE_PROOF_REPOSITORY_ID,
                     scale_set_name: PRIVATE_PROOF_SCALE_SET_NAME,
                     runner_group_id: 1,
-                    owner_name: "orbit-gateway-private-public-flip",
+                    owner_name: "orbit-hub-private-public-flip",
                     image_alias: IMAGE_ALIAS,
                     image_fingerprint: IMAGE_FP,
                 },
@@ -4982,7 +4984,7 @@ async fn seed_incident_quarantined_proof(
     .await
     .unwrap();
 
-    let owner_name = format!("orbit-gateway-{run_id}");
+    let owner_name = format!("orbit-hub-{run_id}");
     sdb::insert(
         &NewProofRecord {
             operation_id: op_id,
@@ -5206,7 +5208,7 @@ async fn guarded_cleanup_synthetic_incident_reproduction_verified_absence_and_ow
                 session_id.clone(),
                 MockSession {
                     scale_set_id: 1,
-                    owner_name: format!("orbit-gateway-{run_id}"),
+                    owner_name: format!("orbit-hub-{run_id}"),
                     active_token: CANARY_QUEUE_TOKEN.into(),
                     deleted: false,
                 },
@@ -5656,7 +5658,7 @@ async fn guarded_cleanup_204_variants_same_name_replacement_and_foreign_preserve
                 session_id.clone(),
                 MockSession {
                     scale_set_id: 1,
-                    owner_name: "orbit-gateway-proof-post-del".into(),
+                    owner_name: "orbit-hub-proof-post-del".into(),
                     active_token: CANARY_QUEUE_TOKEN.into(),
                     deleted: false,
                 },
@@ -5815,7 +5817,7 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
             let session_id = Uuid::new_v4().to_string();
             seed_incident_quarantined_proof(incident_id, "proof-ineligible", 1, &session_id).await;
 
-            let guard_mutations: [(&str, &str, &str); 13] = [
+            let guard_mutations: [(&str, &str, &str); 14] = [
                 (
                     "running_status",
                     "UPDATE operations SET status = 'running' WHERE id = ?1",
@@ -5833,8 +5835,13 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
                 ),
                 (
                     "wrong_owner_name",
-                    "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-gateway-other' WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-hub-other' WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-hub-proof-ineligible' WHERE operation_id = ?1",
+                ),
+                (
+                    "former_owner_name",
                     "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-gateway-proof-ineligible' WHERE operation_id = ?1",
+                    "UPDATE ci_scaleset_proofs SET owner_name = 'orbit-hub-proof-ineligible' WHERE operation_id = ?1",
                 ),
                 (
                     "missing_scale_set_id",
@@ -5872,7 +5879,7 @@ async fn guarded_cleanup_guards_authorization_idempotency_concurrency_drift_and_
                     "UPDATE ci_scaleset_proofs SET order_id = NULL WHERE operation_id = ?1",
                 ),
                 (
-                    "technician_not_verified",
+                    "agent_not_verified",
                     "UPDATE ci_scaleset_proofs SET agent_cleanup_verified = 0 WHERE operation_id = ?1",
                     "UPDATE ci_scaleset_proofs SET agent_cleanup_verified = 1 WHERE operation_id = ?1",
                 ),

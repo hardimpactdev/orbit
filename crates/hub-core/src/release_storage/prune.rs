@@ -903,7 +903,7 @@ fn extract_pins_from_json(value: &Value, pins: &mut ProtectedPins) {
                         "source_commit"
                             | "commit"
                             | "sha"
-                            | "gateway_sha"
+                            | "hub_sha"
                             | "agent_sha"
                             | "desired_version"
                             | "installed_version"

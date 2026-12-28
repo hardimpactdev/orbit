@@ -48,13 +48,21 @@ async fn timed<T: DeserializeOwned>(
     Ok((result, start.elapsed()))
 }
 
+/// Finishes the Operation of a disabled replica. Its admission fenced the replica at once, which took `elapsed` (phase
+/// `disable`) and is all of its work; the result is its input with that.
+pub fn finish_disable(state: &AppState, op: db::Operation, elapsed: Duration) {
+    let mut result = op.input.clone();
+    let phases = Phases::default();
+    done(&phases, "disable", elapsed);
+    result["phases"] = phases.to_value();
+    result["seconds"] = json!(timings::seconds(timings::millis(elapsed)));
+    super::run(state, op, move |_| async move { Ok(result) });
+}
+
+/// Refreshes an enabled replica.
 pub fn start(state: &AppState, op: db::Operation) {
     let input = op.input.clone();
     let generation = op.id;
-    if input["enabled"] == false {
-        super::run(state, op, move |_| async move { Ok(input) });
-        return;
-    }
     let app_state = state.clone();
     super::run_committing(
         state,

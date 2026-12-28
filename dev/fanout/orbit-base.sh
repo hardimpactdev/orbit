@@ -184,6 +184,7 @@ bring_current() {
     say "$BASE: no runtime installed yet (initial seed); skipping pre-build gateway health check"
   fi
   hub_unit_fix "$BASE"
+  journald_cap "$BASE"
   hub_env_ensure "$BASE"
   hub_proxy_ensure "$BASE"
   inner_limits "$BASE"

@@ -60,15 +60,12 @@ enum Boot {
     Refused(String),
 }
 
-/// How far a target came that had to change the database for good, beside the result in the journal. The previous Hub
+/// How far a target came that renamed what the previous Hub reads, beside the result in the journal. The previous Hub
 /// cannot read that database, so the target owns the way back until it has started ([`super::candidate`]).
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Upgrade {
-    /// The activities whose command the upgrade renames, as ranges of IDs, so that undoing it names only those back.
-    Started {
-        former_commands: Vec<(i64, i64)>,
-    },
+    Started,
     Confirmed,
 }
 
@@ -142,8 +139,9 @@ impl Plan {
         journal(&self.root, self.operation).join("boot.json")
     }
 
+    // An earlier Hub waits on a journal's `upgrade.json` whoever serves, so this has another name.
     fn upgrade_path(&self) -> PathBuf {
-        journal(&self.root, self.operation).join("upgrade.json")
+        journal(&self.root, self.operation).join("target-upgrade.json")
     }
 
     pub(super) fn upgrade(&self) -> Result<Option<Upgrade>> {
@@ -161,6 +159,12 @@ impl Plan {
         install::binary(self.target_layout(), &self.target)
             .canonicalize()
             .is_ok_and(|binary| exe.canonicalize().is_ok_and(|exe| exe == binary))
+    }
+
+    /// Whether the Hub `version` is a target that has not confirmed its upgrade. The previous Hub waits for nothing: it
+    /// serves only after such a target gave way.
+    fn awaits_start(&self, version: &str) -> Result<bool> {
+        Ok(version == self.target && self.upgrade()? == Some(Upgrade::Started))
     }
 
     /// Withdraws a verified result: whichever Hub resumes the Operation now finds an interrupted swap to recover.
@@ -280,7 +284,7 @@ pub(super) async fn dispatch(plan: &Plan) -> Result<ResultRecord> {
     let result = run_swap(plan).await?;
     if let Some(result) = settle_boot(plan, result, &mut System::new(plan)?).await? {
         // The Operation settles only once an upgraded target has started, or the previous Hub settles it instead.
-        while matches!(plan.upgrade()?, Some(Upgrade::Started { .. })) {
+        while plan.awaits_start(super::VERSION)? {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         return Ok(result);
@@ -1411,7 +1415,9 @@ mod tests {
             };
             crate::app::migrate().await.unwrap();
             write("CREATE TABLE sample (n INTEGER)").await;
-            backup::vacuum(&source.join("gateway.db")).await.unwrap();
+            backup::vacuum(&source.join(backup::DATABASE))
+                .await
+                .unwrap();
             write("INSERT INTO sample VALUES (1)").await;
             if restore {
                 let admission = records::Admission {
@@ -1428,7 +1434,7 @@ mod tests {
                 plan.restore_from = Some(source.clone());
                 install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
             }
-            backup::vacuum(&plan.snapshot.join("gateway.db"))
+            backup::vacuum(&plan.snapshot.join(backup::DATABASE))
                 .await
                 .unwrap();
             // The Hub serves until the helper stops it, so its backup lacks this write.
@@ -1525,7 +1531,7 @@ mod tests {
                     assert!(stop.unwrap() < start.unwrap(), "{:?}", host.units);
                     // Also the write from after this release's backup, whether or not a restore replaced it.
                     assert_eq!(numbers(&plan.database), [1, 2]);
-                    assert_eq!(numbers(&plan.snapshot.join("gateway.db")), [1]);
+                    assert_eq!(numbers(&plan.snapshot.join(backup::DATABASE)), [1]);
                     assert!(leftovers(&plan).is_empty());
                 }
             }
@@ -1598,7 +1604,9 @@ mod tests {
             let app = crate::app::tool(plan.database.to_str().unwrap(), None);
             app.scope(async || {
                 crate::app::migrate().await.unwrap();
-                backup::vacuum(&source.join("gateway.db")).await.unwrap();
+                backup::vacuum(&source.join(backup::DATABASE))
+                    .await
+                    .unwrap();
                 laravel::db::default_connection().unwrap().close().await;
             })
             .await;

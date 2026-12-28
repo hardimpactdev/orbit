@@ -22,6 +22,7 @@
       "  else Disable a configured destination",
       "    G->>D: Fence the destination immediately and record the Operation",
       "    G-->>C: 202 Accepted",
+      "    %%> The Operation then succeeds with its input, seconds and phases, whose one phase disable is what the admission took.",
       "    Note over D: Retire disabled generations after active copies release them. Keep writable Instances",
       "  else Enable or retry",
       "    G->>D: Check active seeded default, Cluster, private LAN and both app-dev roles",

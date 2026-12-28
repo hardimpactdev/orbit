@@ -885,17 +885,17 @@ fn wake_container(
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let phases = Phases::default();
     let woke = wake_container_with_ready(ctx, instance_id, wake, &phases, None);
-    log_wake(instance_id, &woke, &phases);
+    log_wake(instance_id, woke.as_ref().ok(), &phases);
     woke
 }
 
 /// Logs what a wake took when no Operation result carries its phases: the agent's own wakes, and those that failed.
 fn log_wake(
     instance_id: u64,
-    woke: &Result<(&'static str, orbit_power::WakeReceipt), String>,
+    woke: Option<&(&'static str, orbit_power::WakeReceipt)>,
     phases: &Phases,
 ) {
-    let (how, restore) = woke.as_ref().map_or(("failed", ""), |(how, receipt)| {
+    let (how, restore) = woke.map_or(("failed", ""), |(how, receipt)| {
         (*how, receipt.restore.as_str())
     });
     tracing::info!(instance_id, how, restore, phases = %phases.to_value(), "instance wake");
@@ -1409,22 +1409,39 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let phases = Phases::default();
     let woke = wake_selected_with_ready(ctx, p.instance_id, p.production, p.wake(), &phases, None);
-    if woke.is_err() {
-        log_wake(p.instance_id, &woke, &phases);
-    }
-    let (how, receipt) = woke?;
-    if !p.production && p.restore_autostart {
+    let restore_autostart = (!p.production && p.restore_autostart).then_some(|| {
         let project = project_of(&ctx.roles, p.instance_id)?;
-        let _ = super::incus::set_boot_autostart(&project, &container_name(p.instance_id), None)?;
-    }
+        super::incus::set_boot_autostart(&project, &container_name(p.instance_id), None).map(drop)
+    });
+    let answer = answer_wake(p.instance_id, woke, restore_autostart, &phases)?;
     if !p.production && !p.internal {
         ctx.recent_use.record_use(p.instance_id);
     }
-    let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
-    answer["wake"] = json!(how);
-    answer["automatic_sleep"] = json!(true);
-    answer["phases"] = phases.to_value();
     Ok(answer)
+}
+
+/// Ends the wake action: `restore_autostart` (phase `autostart`) after a wake that stands, then the answer with its
+/// phases. An error of either has no answer, so the phases are logged, without the error's text.
+fn answer_wake(
+    instance_id: u64,
+    woke: Result<(&'static str, orbit_power::WakeReceipt), String>,
+    restore_autostart: Option<impl FnOnce() -> Result<(), String>>,
+    phases: &Phases,
+) -> Result<Value, String> {
+    let answer = woke.and_then(|(how, receipt)| {
+        if let Some(restore) = restore_autostart {
+            phases.run("autostart", restore)?;
+        }
+        let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+        answer["wake"] = json!(how);
+        answer["automatic_sleep"] = json!(true);
+        answer["phases"] = phases.to_value();
+        Ok(answer)
+    });
+    if answer.is_err() {
+        log_wake(instance_id, None, phases);
+    }
+    answer
 }
 
 fn wake_selected(
@@ -1435,7 +1452,7 @@ fn wake_selected(
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let phases = Phases::default();
     let woke = wake_selected_with_ready(ctx, instance_id, production, wake, &phases, None);
-    log_wake(instance_id, &woke, &phases);
+    log_wake(instance_id, woke.as_ref().ok(), &phases);
     woke
 }
 
@@ -1541,7 +1558,7 @@ pub fn wake_on_visit<G>(
         &phases,
         Some(&mut fire_ready),
     );
-    log_wake(instance_id, &woke, &phases);
+    log_wake(instance_id, woke.as_ref().ok(), &phases);
     let (how, receipt) = woke?;
     tracing::info!(
         instance = instance_id,
@@ -2151,6 +2168,57 @@ mod tests {
         )
         .unwrap_err();
         assert!(bad_pin.starts_with("instance.address_changed"), "{bad_pin}");
+    }
+
+    /// A wake that stands can still fail afterwards: its phases are logged then too, without the error's text.
+    #[test]
+    fn a_wake_that_fails_restoring_autostart_logs_its_phases_and_keeps_the_error() {
+        let receipt = || {
+            Ok((
+                "resumed",
+                orbit_power::WakeReceipt {
+                    restore: "complete".into(),
+                    reason: None,
+                    processes: 1,
+                    pages_read: 0,
+                    pages_failed: 0,
+                    restore_us: 0,
+                    total_us: 0,
+                },
+            ))
+        };
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let phases = Phases::default();
+        phases.time("power_lock", || ());
+        let error = "incus.operation_timeout: synthetic-secret";
+        let failed = tracing::subscriber::with_default(subscriber, || {
+            answer_wake(7, receipt(), Some(|| Err(error.to_owned())), &phases)
+        });
+        assert_eq!(failed.unwrap_err(), error);
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        for part in [
+            "how=\"failed\"",
+            "power_lock",
+            "autostart",
+            "\"state\":\"failed\"",
+        ] {
+            assert!(logged.contains(part), "{part}: {logged}");
+        }
+        assert!(!logged.contains("synthetic-secret"), "{logged}");
+
+        let phases = Phases::default();
+        let answer = answer_wake(7, receipt(), Some(|| Ok(())), &phases).unwrap();
+        assert_eq!(answer["wake"], "resumed");
+        assert_eq!(answer["restore"], "complete");
+        assert_eq!(answer["automatic_sleep"], true);
+        assert_eq!(answer["phases"]["autostart"]["state"], "done");
+        let none = None::<fn() -> Result<(), String>>;
+        let answer = answer_wake(7, receipt(), none, &Phases::default()).unwrap();
+        assert_eq!(answer["phases"], json!({}));
     }
 
     /// A skipped sleep answers what it did before phases, and what its check and the owner refresh took.

@@ -2053,7 +2053,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(proc.stdout.strip(), expected_count)
 
     def test_macos_agent_self_hosted_short_private_work_root(self):
-        steps = {s.get("name"): s for s in self.jobs["release-agent-darwin"]["steps"] if s.get("name")}
+        steps = {s.get("name"): s for s in self.jobs["macos-agent"]["steps"] if s.get("name")}
         iso, cleanup = steps["Isolate self-hosted work and temp directories"], steps["Clean up self-hosted work and temp directories"]
         self.assertTrue(cleanup["if"].startswith("always() && "))
         fixtures = []
@@ -2101,6 +2101,221 @@ class WorkflowTests(unittest.TestCase):
                                          env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": bad})
                     self.assertNotEqual(res.returncode, 0, (bad, res.stdout, res.stderr))
                     self.assertTrue(sibling.is_dir(), bad)
+        finally:
+            for p in fixtures:
+                p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
+
+    def test_release_jobs_self_hosted_warm_target_policy_and_temp_isolation(self):
+        """Self-hosted main-only release jobs isolate only per-run TMPDIR/work root (no dead per-run
+        CARGO_TARGET_DIR), use a per-runner persistent release target directory capped at 4 GiB, and
+        wipe it on a clean plan."""
+        specs = (
+            ("release-binaries", "or", lambda home, slot: home / ".cache/orbit-release-target/linux" / slot),
+            ("release-agent-darwin", "on", lambda home, slot: home / ".cache/orbit-ci-release-agent" / slot),
+        )
+        fixtures = []
+        try:
+            for job_name, prefix, target_for in specs:
+                with self.subTest(job=job_name):
+                    job_steps = self.jobs[job_name]["steps"]
+                    by_name = {s.get("name"): s for s in job_steps if s.get("name")}
+                    iso = by_name["Isolate self-hosted work and temp directories"]
+                    warm = by_name["Reuse warm self-hosted release target"]
+                    cleanup = by_name["Clean up self-hosted work and temp directories"]
+
+                    # Isolation and warm target share the exact self-hosted predicate and stay adjacent.
+                    self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                    self.assertEqual(warm["if"], "runner.environment != 'github-hosted'")
+                    self.assertEqual(warm["env"]["CLEAN_BUILD"], "${{ needs.plan.outputs.clean }}")
+                    self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''")
+                    self.assertEqual(job_steps.index(warm), job_steps.index(iso) + 1)
+
+                    # No dead per-run CARGO_TARGET_DIR setup in the release job's isolation step.
+                    self.assertNotIn("CARGO_TARGET_DIR", iso["run"])
+                    self.assertNotIn("/target", iso["run"])
+
+                    with tempfile.TemporaryDirectory() as sandbox:
+                        root = Path(sandbox)
+                        fake_repo = root / "repo"
+                        (fake_repo / "assets").mkdir(parents=True)
+                        (fake_repo / "assets/out.bin").write_text("bin")
+                        gh_env = root / "github_env"
+                        gh_env.write_text("")
+                        sibling = Path(subprocess.check_output(["mktemp", "-d", f"/tmp/{prefix}.XXXXXXXX"], text=True).strip())
+                        fixtures.append(sibling)
+
+                        # Isolation exports only TMPDIR and ORBIT_RUNNER_WORK_DIR (never CARGO_TARGET_DIR).
+                        res = subprocess.run(
+                            ["bash", "-c", iso["run"]],
+                            cwd=fake_repo,
+                            capture_output=True,
+                            text=True,
+                            env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)},
+                        )
+                        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                        exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                        work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
+                        fixtures.append(work_dir)
+                        self.assertNotIn("CARGO_TARGET_DIR", exported)
+                        self.assertNotIn("CARGO_BUILD_JOBS", exported)
+                        self.assertFalse((work_dir / "target").exists())
+                        self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
+                        self.assertRegex(str(work_dir), rf"^/tmp/{prefix}\.[A-Za-z0-9]{{8}}$")
+                        for d in (work_dir, work_dir / "tmp"):
+                            self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
+
+                        # Cleanup removes work_dir and assets/, preserves siblings, and refuses unsafe paths.
+                        (work_dir / "tmp/scratch").write_text("x")
+                        for val in (str(work_dir), str(work_dir), ""):
+                            c_res = subprocess.run(
+                                ["bash", "-c", cleanup["run"]],
+                                cwd=fake_repo,
+                                capture_output=True,
+                                text=True,
+                                env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": val},
+                            )
+                            self.assertEqual(c_res.returncode, 0, (val, c_res.stdout, c_res.stderr))
+                        self.assertFalse(work_dir.exists())
+                        self.assertFalse((fake_repo / "assets").exists())
+                        self.assertTrue(sibling.is_dir())
+
+                        symlink = Path(subprocess.check_output(["mktemp", "-d", f"/tmp/{prefix}.XXXXXXXX"], text=True).strip())
+                        symlink.rmdir()
+                        symlink.symlink_to(sibling)
+                        fixtures.append(symlink)
+                        for bad in ("/tmp", f"/tmp/{prefix}.1234567", f"/tmp/{prefix}.12345678/../{sibling.name}", str(symlink)):
+                            c_res = subprocess.run(
+                                ["bash", "-c", cleanup["run"]],
+                                cwd=fake_repo,
+                                capture_output=True,
+                                text=True,
+                                env={"PATH": "/usr/bin:/bin", "ORBIT_RUNNER_WORK_DIR": bad},
+                            )
+                            self.assertNotEqual(c_res.returncode, 0, (bad, c_res.stdout, c_res.stderr))
+                            self.assertTrue(sibling.is_dir(), bad)
+
+                        # Per-runner warm release cache folders, clean-plan wipe, and 4 GiB prune cap.
+                        import hashlib
+
+                        fake_home = root / "home"
+                        fake_home.mkdir()
+                        stub_bin = root / "bin"
+                        stub_bin.mkdir()
+                        du_stub = stub_bin / "du"
+                        du_stub.write_text('#!/usr/bin/env bash\nprintf "%s\\t%s\\n" "${FAKE_DU_KB:-100}" "$2"\n')
+                        du_stub.chmod(0o755)
+
+                        def expected_slot(runner_name, runner_workspace):
+                            digest = hashlib.sha256(f"{runner_name}\0{runner_workspace}".encode()).hexdigest()
+                            prefix = re.sub(r"[^A-Za-z0-9._-]", "", runner_name or "local")[:24]
+                            if not re.match(r"^[A-Za-z0-9]", prefix):
+                                prefix = "local"
+                            return f"{prefix}-{digest}"
+
+                        def run_warm(*, runner_name, runner_workspace="/work/slot-1/orbit", clean="false", du_kb="100"):
+                            env_file = root / "warm_env"
+                            env_file.write_text("")
+                            proc = subprocess.run(
+                                ["bash", "-c", warm["run"]],
+                                cwd=fake_repo,
+                                capture_output=True,
+                                text=True,
+                                env={
+                                    "PATH": f"{stub_bin}:/usr/bin:/bin",
+                                    "HOME": str(fake_home),
+                                    "GITHUB_ENV": str(env_file),
+                                    "RUNNER_NAME": runner_name,
+                                    "RUNNER_WORKSPACE": runner_workspace,
+                                    "CLEAN_BUILD": clean,
+                                    "FAKE_DU_KB": du_kb,
+                                },
+                            )
+                            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                            vals = dict(line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line)
+                            return proc, vals
+
+                        # Distinct runners get separate, deterministic 0700 per-runner directories.
+                        _, env_a = run_warm(runner_name="runner-a", runner_workspace="/work/slot-1/orbit")
+                        _, env_b = run_warm(runner_name="runner-b", runner_workspace="/work/slot-1/orbit")
+                        dir_a = target_for(fake_home, expected_slot("runner-a", "/work/slot-1/orbit"))
+                        dir_b = target_for(fake_home, expected_slot("runner-b", "/work/slot-1/orbit"))
+                        self.assertEqual(env_a["CARGO_TARGET_DIR"], str(dir_a))
+                        self.assertEqual(env_b["CARGO_TARGET_DIR"], str(dir_b))
+                        self.assertNotEqual(dir_a, dir_b)
+                        for d in (dir_a, dir_b, dir_a.parent):
+                            self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
+
+                        # Colliding sanitized names ("runner 12" vs "runner12", "runner/1 2") and same
+                        # runner name on different runner workspaces get distinct, non-colliding slots.
+                        collision_cases = (
+                            ("runner 12", "/work/slot-1/orbit"),
+                            ("runner12", "/work/slot-1/orbit"),
+                            ("runner/1 2", "/work/slot-1/orbit"),
+                            ("runner-a", "/work/slot-2/orbit"),
+                            ("", "/work/slot-1/orbit"),
+                            (".", "/work/slot-1/orbit"),
+                            ("..", "/work/slot-1/orbit"),
+                            ("-dash", "/work/slot-1/orbit"),
+                        )
+                        seen_dirs = {dir_a, dir_b}
+                        by_case = {}
+                        for raw_name, raw_ws in collision_cases:
+                            _, vals = run_warm(runner_name=raw_name, runner_workspace=raw_ws)
+                            slot_dir = Path(vals["CARGO_TARGET_DIR"])
+                            self.assertEqual(slot_dir, target_for(fake_home, expected_slot(raw_name, raw_ws)), (raw_name, raw_ws))
+                            self.assertNotIn(slot_dir, seen_dirs, (raw_name, raw_ws))
+                            seen_dirs.add(slot_dir)
+                            by_case[(raw_name, raw_ws)] = slot_dir
+                            self.assertEqual(stat.S_IMODE(os.lstat(slot_dir).st_mode), 0o700, slot_dir)
+
+                        # Cleaning or pruning "runner 12" never touches "runner12", and cleaning/pruning
+                        # "runner-a" on slot-1 never touches "runner-a" on slot-2.
+                        dir_space = by_case[("runner 12", "/work/slot-1/orbit")]
+                        dir_compact = by_case[("runner12", "/work/slot-1/orbit")]
+                        dir_a_ws2 = by_case[("runner-a", "/work/slot-2/orbit")]
+                        sentinel_space = dir_space / "sentinel"
+                        sentinel_compact = dir_compact / "sentinel"
+                        sentinel_a_ws2 = dir_a_ws2 / "sentinel"
+                        sentinel_space.write_text("space")
+                        sentinel_compact.write_text("compact")
+                        sentinel_a_ws2.write_text("ws2")
+
+                        run_warm(runner_name="runner 12", runner_workspace="/work/slot-1/orbit", clean="true", du_kb="100")
+                        self.assertFalse(sentinel_space.exists())
+                        self.assertTrue(sentinel_compact.is_file())
+
+                        sentinel_space.write_text("space-2")
+                        proc, _ = run_warm(runner_name="runner 12", runner_workspace="/work/slot-1/orbit", clean="false", du_kb="4194305")
+                        self.assertIn("Pruning oversized self-hosted release target", proc.stdout)
+                        self.assertFalse(sentinel_space.exists())
+                        self.assertTrue(sentinel_compact.is_file())
+
+                        # Warm reuse keeps existing target contents up to and including exactly 4 GiB (4194304 KiB).
+                        sentinel_a = dir_a / "sentinel"
+                        sentinel_b = dir_b / "sentinel"
+                        sentinel_a.write_text("warm-a")
+                        sentinel_b.write_text("warm-b")
+                        proc, _ = run_warm(runner_name="runner-a", runner_workspace="/work/slot-1/orbit", clean="false", du_kb="4194304")
+                        self.assertTrue(sentinel_a.is_file())
+                        self.assertNotIn("Pruning oversized self-hosted release target", proc.stdout)
+
+                        # Exceeding 4 GiB (4194305 KiB) prunes and recreates only that runner+workspace folder.
+                        proc, env_pruned = run_warm(runner_name="runner-a", runner_workspace="/work/slot-1/orbit", clean="false", du_kb="4194305")
+                        self.assertIn("Pruning oversized self-hosted release target", proc.stdout)
+                        self.assertEqual(env_pruned["CARGO_TARGET_DIR"], str(dir_a))
+                        self.assertFalse(sentinel_a.exists())
+                        self.assertTrue(sentinel_b.is_file())
+                        self.assertTrue(sentinel_a_ws2.is_file())
+                        self.assertEqual(stat.S_IMODE(os.lstat(dir_a).st_mode), 0o700)
+
+                        # A clean plan wipes and recreates only that runner+workspace folder even when under 4 GiB.
+                        sentinel_a.write_text("warm-a-2")
+                        _, env_clean = run_warm(runner_name="runner-a", runner_workspace="/work/slot-1/orbit", clean="true", du_kb="100")
+                        self.assertEqual(env_clean["CARGO_TARGET_DIR"], str(dir_a))
+                        self.assertFalse(sentinel_a.exists())
+                        self.assertTrue(sentinel_b.is_file())
+                        self.assertTrue(sentinel_a_ws2.is_file())
+                        self.assertEqual(stat.S_IMODE(os.lstat(dir_a).st_mode), 0o700)
         finally:
             for p in fixtures:
                 p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
@@ -2947,6 +3162,7 @@ class WorkflowTests(unittest.TestCase):
                             self.assertIn("runner.environment == 'self-hosted'", step["if"])
         # Release and Apple signing jobs must never reuse PR-writable warm target directories.
         for name, job_name in (
+            ("ci.yml", "release-binaries"),
             ("ci.yml", "release-agent-darwin"),
             ("apple-signing-inputs.yml", "build-conn-server"),
             ("apple-signing-inputs.yml", "build-conn"),

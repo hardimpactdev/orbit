@@ -1689,7 +1689,7 @@ pub mod defaults {
         "gateway".to_string()
     }
     pub(super) fn nested_fleet_inner_size() -> ::std::string::String {
-        "30GiB".to_string()
+        "60GiB".to_string()
     }
     pub(super) fn nested_fleet_memory() -> ::std::string::String {
         "12GiB".to_string()

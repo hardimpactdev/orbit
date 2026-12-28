@@ -12,7 +12,7 @@ sequenceDiagram
   O->>G: Reconcile Polar iOS release or resume durable Operation after restart
   %%> Entry and boundary:
   %%> - Invoked strictly inside adopted, enabled, unpaused Hub release automation when no Hub self-update or fleet rollout is active, or resumed on Hub startup via `operations::resume`
-  %%> - Internal Hub Rust only (`gateway_release::polar` and `github::release::polar`); no public HTTP endpoint, MCP tool, or CI command is exposed, and failures never block or pause Hub or fleet release automation
+  %%> - Internal Hub Rust only (`hub_release::polar` and `github::release::polar`); no public HTTP endpoint, MCP tool, or CI command is exposed, and failures never block or pause Hub or fleet release automation
   G->>H: Inspect current first-parent refs/heads/main on hardimpactdev/orbit<br/>Read-only GitHub App tokens (contents + checks, actions)
   %%> Provenance verification:
   %%> - Requires a completed, successful latest run and latest attempt of `.github/workflows/ci.yml` triggered by a `push` to `refs/heads/main` on `hardimpactdev/orbit`

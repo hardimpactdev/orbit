@@ -50,7 +50,7 @@ mod source;
 mod step_command;
 
 use orbit_proto::{
-    ActionError, MailTarget,
+    ActionError, MailTarget, action,
     phases::{self as timings, Phases, State as PhaseState},
 };
 
@@ -463,6 +463,67 @@ fn git_at(project: &str, name: &str) -> Result<orbit_git::At, String> {
 /// Whether an order is for a production Instance's release containers (`"flavor": "production"`).
 fn production(params: &Value) -> bool {
     params.get("flavor").and_then(Value::as_str) == Some("production")
+}
+
+/// The Incus project of a development container whose order says whether it is `nested`.
+fn development_project(s: &Settings, nested: bool) -> String {
+    if nested {
+        nested_project(s)
+    } else {
+        project(s)
+    }
+}
+
+/// The egress owners an action leaves to refresh once it ends.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OwnerRefresh {
+    /// None: the action changed no container, or already published its owner.
+    Skip,
+    /// The owner of the container `name` of `project` only.
+    Instance { project: String, name: String },
+    /// Every owner on the node.
+    Full,
+}
+
+/// Which egress owners to refresh after action `kind` with `params`. A failed order counts too: it may have started or
+/// removed a container.
+pub(crate) fn owner_refresh(
+    s: &Settings,
+    kind: &str,
+    params: &Value,
+    succeeded: bool,
+) -> OwnerRefresh {
+    let nested = match kind {
+        // A rollback, transfer, split or converge always refreshes every owner.
+        action::INSTANCE_ROLLBACK
+        | action::INSTANCE_TRANSFER_EXPORT
+        | action::INSTANCE_TRANSFER_IMPORT
+        | action::INSTANCE_TRANSFER_PUBLISH_CONN
+        | action::INSTANCE_TRANSFER_RESTORE
+        | action::INSTANCE_SPLIT_WORKER_PREPARE
+        | action::INSTANCE_SPLIT_WEB_DEPLOY
+        | action::INSTANCE_SPLIT_WORKER_CUTOVER
+        | action::NODE_CONVERGE => return OwnerRefresh::Full,
+        action::INSTANCE_CREATE | action::INSTANCE_DEPLOY | action::INSTANCE_DESTROY
+            if production(params) =>
+        {
+            return OwnerRefresh::Full;
+        }
+        // A development create publishes its container's owner when it reads the address.
+        action::INSTANCE_CREATE if succeeded => return OwnerRefresh::Skip,
+        // Create and deploy carry the nested fleet itself, destroy only whether there is one.
+        action::INSTANCE_CREATE | action::INSTANCE_DEPLOY => params["nested"].is_object(),
+        action::INSTANCE_DESTROY => params["nested"].as_bool() == Some(true),
+        _ => return OwnerRefresh::Skip,
+    };
+    // An order without a valid ID is refused before it touches a container.
+    let Some(id) = params["instance_id"].as_u64() else {
+        return OwnerRefresh::Skip;
+    };
+    OwnerRefresh::Instance {
+        project: development_project(s, nested),
+        name: container_name(id),
+    }
 }
 
 /// `instance.create`: a development Instance's container ([`machine::create`]), or a production Instance's shared volume
@@ -1647,18 +1708,10 @@ fn destroy_development(
     let s = &ctx.roles;
     // A nested-fleet Instance's container and inner volume are in the nested project, also after a create that failed
     // before its container was there.
-    let project = if p.nested {
-        nested_project(s)
-    } else {
-        project(s)
-    };
+    let project = development_project(s, p.nested);
     let id = p.instance_id;
     let name = container_name(id);
-    let existed = phases.run("presence", || {
-        orbit_incus::InstanceQuery::new(&project, &name, 30)
-            .and_then(|query| query.exists())
-            .map_err(incus::incus_error)
-    })?;
+    let existed = phases.run("presence", || incus::exists(&project, &name))?;
     let torn_down = if existed {
         teardown(ctx, &project, &name, &p, phases)?
     } else {
@@ -1790,6 +1843,85 @@ mod tests {
         let dead = tempfile::tempdir().unwrap();
         let dead = orbit_incus::Local::at(dead.path().join("none.sock").to_str().unwrap());
         assert_eq!(dev_pkg_cache(&s, &dead, &nested_project(&s)), Ok(false));
+    }
+
+    #[test]
+    fn a_development_order_refreshes_only_its_own_egress_owner() {
+        let s = crate::executor::tests::ctx().roles;
+        let one = |project: &str| OwnerRefresh::Instance {
+            project: project.into(),
+            name: "instance-7".into(),
+        };
+        let (plain, nested) = (one(&project(&s)), one(&nested_project(&s)));
+        assert_ne!(plain, nested);
+        let fleet = json!({"instance_id": 7, "nested": {}});
+        let flagged = json!({"instance_id": 7, "nested": true});
+        for params in [json!({"instance_id": 7}), fleet.clone()] {
+            let done = owner_refresh(&s, action::INSTANCE_CREATE, &params, true);
+            assert_eq!(done, OwnerRefresh::Skip);
+        }
+        for (kind, succeeded, nested_params) in [
+            (action::INSTANCE_CREATE, false, &fleet),
+            (action::INSTANCE_DEPLOY, true, &fleet),
+            (action::INSTANCE_DEPLOY, false, &fleet),
+            (action::INSTANCE_DESTROY, true, &flagged),
+            (action::INSTANCE_DESTROY, false, &flagged),
+        ] {
+            for params in [
+                json!({"instance_id": 7}),
+                json!({"instance_id": 7, "nested": null, "flavor": "development"}),
+                json!({"instance_id": 7, "nested": false}),
+            ] {
+                assert_eq!(owner_refresh(&s, kind, &params, succeeded), plain, "{kind}");
+            }
+            let got = owner_refresh(&s, kind, nested_params, succeeded);
+            assert_eq!(got, nested, "{kind}");
+        }
+        // An order refused for its ID touched no container.
+        for kind in [
+            action::INSTANCE_CREATE,
+            action::INSTANCE_DEPLOY,
+            action::INSTANCE_DESTROY,
+        ] {
+            for params in [
+                json!({}),
+                json!({"instance_id": "7"}),
+                json!({"instance_id": -7}),
+            ] {
+                let got = owner_refresh(&s, kind, &params, false);
+                assert_eq!(got, OwnerRefresh::Skip, "{kind}");
+            }
+        }
+        assert_eq!(
+            owner_refresh(&s, action::PING, &json!({"instance_id": 7}), true),
+            OwnerRefresh::Skip
+        );
+    }
+
+    #[test]
+    fn an_order_for_several_containers_refreshes_every_egress_owner() {
+        let s = crate::executor::tests::ctx().roles;
+        let production = json!({"instance_id": 7, "flavor": "production"});
+        let development = json!({"instance_id": 7});
+        for (kind, params) in [
+            (action::INSTANCE_CREATE, &production),
+            (action::INSTANCE_DEPLOY, &production),
+            (action::INSTANCE_DESTROY, &production),
+            (action::INSTANCE_ROLLBACK, &development),
+            (action::INSTANCE_TRANSFER_EXPORT, &development),
+            (action::INSTANCE_TRANSFER_IMPORT, &development),
+            (action::INSTANCE_TRANSFER_PUBLISH_CONN, &development),
+            (action::INSTANCE_TRANSFER_RESTORE, &development),
+            (action::INSTANCE_SPLIT_WORKER_PREPARE, &development),
+            (action::INSTANCE_SPLIT_WEB_DEPLOY, &development),
+            (action::INSTANCE_SPLIT_WORKER_CUTOVER, &development),
+            (action::NODE_CONVERGE, &json!({})),
+        ] {
+            for succeeded in [true, false] {
+                let got = owner_refresh(&s, kind, params, succeeded);
+                assert_eq!(got, OwnerRefresh::Full, "{kind}");
+            }
+        }
     }
 
     /// A first checkout's start: the origin's own branch when it has it, else a distinct base branch's fresh head.

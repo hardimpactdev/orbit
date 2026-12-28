@@ -12,6 +12,7 @@ use orbit_proto::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::time::Instant;
 use uuid::Uuid;
 
 use super::{find, nested_ready, settled_seed};
@@ -261,6 +262,7 @@ async fn set(
     body: Result<Json<Body>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
+    let admission = Instant::now();
     let (op, start) = api::transaction(async || {
         let i = find(&id).await?;
         if db::get_node(&body.destination).await?.is_none() {
@@ -296,8 +298,10 @@ async fn set(
         Ok((enable(&i, &body.destination, cluster).await?, true))
     })
     .await?;
-    if start {
+    if start && body.enabled {
         jobs::start(&state, op.clone());
+    } else if start {
+        jobs::finish_disable(&state, op.clone(), admission.elapsed());
     }
     Ok(accepted(op))
 }

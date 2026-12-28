@@ -328,24 +328,14 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
                 .with_code("action.unknown"))
         }
     };
-    // A failed order may still have started or removed a container.
-    if matches!(
-        req.kind.as_str(),
-        action::INSTANCE_CREATE
-            | action::INSTANCE_DESTROY
-            | action::INSTANCE_DEPLOY
-            | action::INSTANCE_ROLLBACK
-            | action::INSTANCE_TRANSFER_EXPORT
-            | action::INSTANCE_TRANSFER_IMPORT
-            | action::INSTANCE_TRANSFER_RESTORE
-            | action::INSTANCE_SPLIT_WORKER_PREPARE
-            | action::INSTANCE_SPLIT_WEB_DEPLOY
-            | action::INSTANCE_SPLIT_WORKER_CUTOVER
-            | action::NODE_CONVERGE
-    ) {
-        phases.time("egress", || {
+    match instance::owner_refresh(&ctx.roles, &req.kind, &req.params, result.is_ok()) {
+        instance::OwnerRefresh::Skip => {}
+        instance::OwnerRefresh::Instance { project, name } => phases.time("egress", || {
+            roles::egress::owners::refresh_instance(&ctx.roles, &project, &name);
+        }),
+        instance::OwnerRefresh::Full => phases.time("egress", || {
             roles::egress::owners::refresh(&ctx.roles);
-        });
+        }),
     }
     if create || req.kind == action::INSTANCE_DESTROY {
         add_order_phases(&mut result, req, &phases);

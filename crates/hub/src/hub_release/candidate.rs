@@ -1,8 +1,8 @@
 //! A Hub that a release has just started on a database the previous Hub still knows, before it is certain to stay.
 //!
-//! `2026_12_26_120000_hub_release_names` renames records that an earlier release cannot find under their new names, and
-//! that release's own helper switches back to it when this Hub does not become healthy. So this Hub leaves the database
-//! alone while the helper decides: it rehearses the upgrade on a copy, reaches the broker and answers `/health`.
+//! `2026_12_27_130000_scaleset_macos_agent_slot` renames what an earlier release reads, and that release's own helper
+//! switches back to it when this Hub does not become healthy. So this Hub leaves the database alone while the helper
+//! decides: it rehearses the upgrade on a copy, reaches the broker and answers `/health`.
 //!
 //! That verdict is provisional. This Hub then upgrades the database and starts in full, and only a start that ends and
 //! serves confirms it. When the start fails, does not end, or this Hub stops before that, it undoes the upgrade, which
@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{Json, Router, http::StatusCode, routing::get};
-use orbit_hub_core::db::hub_names;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use orbit_hub_core::{app::agent_slot_migration::RENAMES, db::hub_names};
+use rusqlite::TransactionBehavior;
 use uuid::Uuid;
 
 use super::install::{LAYOUTS, Layout};
@@ -47,7 +47,7 @@ pub(crate) async fn stand_by(
     let Some(plan) = open_release(&LAYOUTS).await? else {
         return Ok(None);
     };
-    let started = matches!(plan.upgrade()?, Some(Upgrade::Started { .. }));
+    let started = plan.upgrade()? == Some(Upgrade::Started);
     let candidate = Provisional {
         plan,
         database: database.to_owned(),
@@ -71,7 +71,7 @@ pub(crate) async fn stand_by(
         swap::dispatch,
     )
     .await?;
-    candidate.begin().await?;
+    candidate.begin()?;
     Ok(Some(candidate))
 }
 
@@ -109,15 +109,23 @@ async fn has_table(table: &'static str) -> Result<bool> {
     Ok(found.await.map_err(laravel_error)? == Some(true))
 }
 
-/// The plan of the release that is open in the journal, under either name.
-async fn open_release(layouts: &[Layout; 2]) -> Result<Option<Plan>> {
-    let query = if has_table("hub_releases").await? {
-        "SELECT operation_id FROM hub_releases WHERE outcome IN ('queued', 'running')"
-    } else if has_table("gateway_releases").await? {
-        "SELECT operation_id FROM gateway_releases WHERE outcome IN ('queued', 'running')"
-    } else {
-        return Ok(None);
+/// Whether this database has the names this Hub reads.
+async fn has_present_names() -> Result<bool> {
+    let found = async {
+        db::sql("SELECT EXISTS (SELECT 1 FROM migrations WHERE migration = ?1)")?
+            .bind(hub_names::MIGRATION)
+            .scalar::<bool>()
+            .await
     };
+    Ok(found.await.map_err(laravel_error)? == Some(true))
+}
+
+/// The plan of the release that is open in the journal.
+async fn open_release(layouts: &[Layout; 2]) -> Result<Option<Plan>> {
+    if !has_table("hub_releases").await? {
+        return Ok(None);
+    }
+    let query = "SELECT operation_id FROM hub_releases WHERE outcome IN ('queued', 'running')";
     let open = async { db::sql(query)?.scalar::<String>().await };
     let Some(operation) = open.await.map_err(laravel_error)? else {
         return Ok(None);
@@ -135,7 +143,7 @@ impl Provisional {
     /// The installed binary says who this Hub is, not its build stamp: the helper switches back from a target with the
     /// wrong stamp, so that one must stop before it changes anything.
     async fn waits(&self, exe: &Path, version: &str) -> Result<bool> {
-        if self.plan.restore_from.is_some() || has_table("hub_releases").await? {
+        if self.plan.restore_from.is_some() || has_present_names().await? {
             return Ok(false);
         }
         ensure!(
@@ -151,11 +159,9 @@ impl Provisional {
         Ok(true)
     }
 
-    /// Records that the upgrade begins, and what undoing it needs. The previous Hub has stopped, so nothing is added.
-    async fn begin(&self) -> Result<()> {
-        let former_commands = hub_names::former_commands().await.map_err(laravel_error)?;
-        self.plan
-            .record_upgrade(&Upgrade::Started { former_commands })
+    /// Records that the upgrade begins.
+    fn begin(&self) -> Result<()> {
+        self.plan.record_upgrade(&Upgrade::Started)
     }
 
     async fn finish(
@@ -195,10 +201,7 @@ impl Provisional {
         tracing::error!(operation = %self.plan.operation, "{reason}; switching back");
         let given = async {
             let database = self.database.clone();
-            let Some(Upgrade::Started { former_commands }) = self.plan.upgrade()? else {
-                bail!("the journal does not hold the upgrade to undo");
-            };
-            tokio::task::spawn_blocking(move || undo_upgrade(&database, &former_commands))
+            tokio::task::spawn_blocking(move || undo_upgrade(&database))
                 .await?
                 .context("undo the database upgrade")?;
             self.plan.withdraw(reason.clone())?;
@@ -213,28 +216,18 @@ impl Provisional {
     }
 }
 
-/// Undoes every recorded migration after which an earlier release no longer finds its records. The next upgrade runs
-/// them again.
-fn undo_upgrade(database: &Path, former_commands: &[(i64, i64)]) -> Result<()> {
-    let core: (&str, &[&str]) = (hub_names::MIGRATION, &hub_names::UNDO);
-    let mut migrations = vec![core];
-    for extension in crate::extensions::registry().iter() {
-        migrations.extend(extension.undo_migrations());
-    }
-    migrations.sort_unstable_by_key(|(name, _)| std::cmp::Reverse(*name));
+/// Puts back what the previous Hub reads and keeps every row. The next upgrade runs the migration again.
+fn undo_upgrade(database: &Path) -> Result<()> {
     let mut conn = backup::open_database(database)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (name, statements) in migrations {
-        if tx.execute("DELETE FROM migrations WHERE migration = ?1", [name])? > 0 {
-            for statement in statements {
-                tx.execute_batch(statement)
-                    .with_context(|| format!("undo {name}"))?;
-            }
-            if name == hub_names::MIGRATION {
-                for range in former_commands {
-                    tx.execute(hub_names::UNDO_COMMANDS, *range)?;
-                }
-            }
+    if tx.execute(
+        "DELETE FROM migrations WHERE migration = ?1",
+        [hub_names::MIGRATION],
+    )? > 0
+    {
+        for (_, undo) in RENAMES.iter().rev() {
+            tx.execute_batch(undo)
+                .with_context(|| format!("undo {}", hub_names::MIGRATION))?;
         }
     }
     tx.commit()?;
@@ -324,38 +317,25 @@ async fn rehearse(database: &Path, serving: Option<&orbit_hub_core::Serving>) ->
     );
     let upgraded = laravel::db::using_connection(REHEARSAL, async {
         let upgraded = async {
-            let former_commands = hub_names::former_commands().await?;
             app::migrate().await?;
             db::secrets::reencrypt().await?;
             if let Some(serving) = serving {
                 crate::access::record_serving(serving).await?;
             }
-            Ok(former_commands)
+            Ok(())
         }
         .await;
         laravel::db::default_connection()?.close().await;
         upgraded
     })
     .await;
-    undo_upgrade(&copy, &upgraded.map_err(laravel_error)?)
+    upgraded.map_err(laravel_error)?;
+    undo_upgrade(&copy)
 }
 
-/// Whether the Hub `binary` can start on the database it would get: the backup `restore_from`, or the one that serves
-/// now. A Hub from before the present names finds no records under them. A binary holds the names of its migrations.
-pub(super) fn reads_database(binary: &Path, restore_from: Option<&Path>) -> Result<bool> {
-    if let Some(source) = restore_from {
-        let saved = Connection::open_with_flags(
-            backup::saved_database(source)?,
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        if !saved.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'hub_releases')",
-            [],
-            |row| row.get(0),
-        )? {
-            return Ok(true);
-        }
-    }
+/// Whether the Hub `binary` knows the present names. A release from before them reads neither the database this Hub serves
+/// from nor a backup, into which a restore copies the live fleet rollout. A binary holds the names of its migrations.
+pub(super) fn reads_database(binary: &Path) -> Result<bool> {
     contains(binary, hub_names::MIGRATION.as_bytes())
 }
 
@@ -385,8 +365,10 @@ fn laravel_error(err: laravel::Error) -> anyhow::Error {
 mod tests {
     use laravel::config::Env;
 
+    use rusqlite::Connection;
+
     use super::*;
-    use crate::hub_release::{automation, install, records};
+    use crate::hub_release::{install, records};
 
     const TARGET: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const RETRY: &str = "dddddddddddddddddddddddddddddddddddddddd";
@@ -448,80 +430,61 @@ mod tests {
         Ok(waits.then_some(candidate))
     }
 
-    /// Every column, index and trigger, but the three tables nothing reads, which an undone upgrade does not bring back.
+    /// Every column, index and trigger.
     fn schema(database: &Path) -> Vec<String> {
         rows(
             database,
             "SELECT m.name || '.' || p.name || ' ' || p.type || ' ' || p.\"notnull\" || ' ' || ifnull(p.dflt_value, '-')
-                || ' ' || p.pk FROM sqlite_schema m, pragma_table_xinfo(m.name) p
-             WHERE m.type = 'table' AND m.name NOT IN ('factory_pull_state', 'factory_main_repairs', 'factory_first_ci')
+                || ' ' || p.pk FROM sqlite_schema m, pragma_table_xinfo(m.name) p WHERE m.type = 'table'
              UNION ALL
              SELECT type || ' ' || name || ' ' || ifnull(sql, '-') FROM sqlite_schema
              WHERE type IN ('index', 'trigger', 'view')
-               AND tbl_name NOT IN ('factory_pull_state', 'factory_main_repairs', 'factory_first_ci')
              ORDER BY 1",
         )
     }
 
-    /// A database as the previous Hub left it when its updater started this one for `operation`.
+    /// A database as the previous Hub left it when its updater started this one for `operation`, with a finished rollout
+    /// and a quarantined macOS assignment.
     async fn released(
         layouts: &[Layout; 2],
         database: &Path,
         operation: Uuid,
     ) -> laravel::Result<()> {
-        app::migrate_to_former_names().await?;
+        app::migrate_without(&[hub_names::MIGRATION]).await?;
         app::to_present_names().await?;
         write(
             database,
             &format!(
                 "INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', '2026-12-26T10:00:00Z');
-                 INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
-                    (1, 'Shop', 'shop', 'SHP', 'generic', 'none', 't', 't'),
-                    (2, 'Blog', 'blog', 'BLG', 'generic', 'none', 't', 't');
-                 INSERT INTO task_project_settings VALUES (1, 'claude', 'codex', 't1');
-                 INSERT INTO factory_project_settings VALUES (1, 'on', 'off'), (2, 'off', 'on');
-                 INSERT INTO factory_ci_places (node, place, project_id, repository, runner)
-                    VALUES ('n1', 1, 1, 'acme/shop', 'orbit-ci-1');
-                 INSERT INTO tasks (id, project_id, number, title, brief, status, deploy_release_id, created_at, updated_at)
-                    VALUES (11, 1, 1, 'Hub', 'b', 'completed', 'gateway_release:4', 't', 't');
-                 INSERT INTO operations (id, node, kind, params, status, created_at)
-                    VALUES ('{operation}', 'n1', 'gateway.release', '{{}}', 'running', '2026-12-26T10:00:00Z');
-                 INSERT INTO gateway_releases (id, operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+                 INSERT INTO operations (id, node, kind, params, status, created_at) VALUES
+                    ('{operation}', 'n1', 'hub.release', '{{\"trigger\":\"auto\"}}', 'running', '2026-12-26T10:00:00Z'),
+                    ('mac', 'n1', 'ci.scaleset_macos_native', '{{}}', 'failed', '2026-12-26T09:00:00Z');
+                 INSERT INTO hub_releases (id, operation_id, sha, trigger, previous, outcome, created_at, updated_at)
                     VALUES (5, '{operation}', '{TARGET}', 'deploy', '{PREVIOUS}', 'running',
                         '2026-12-26T10:00:00Z', '2026-12-26T10:00:00Z');
-                 INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at)
-                    VALUES ('10.44.0.5 t', 'gateway.release', 'k1', 'f', '{operation}', 't'),
-                           ('gateway', 'gateway.release-automation.fleet-retry', 'k2', 'f', '{operation}', 't');
-                 INSERT INTO activities
-                    (id, request_id, command, method, path, status, operation_id, properties, created_at) VALUES
-                    (1, 'r1', 'gateway:status', 'GET', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
-                    (2, 'r2', 'node:list', 'GET', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
-                    (3, 'r3', 'gateway:auto-release:pause', 'SYSTEM', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
-                    (4, 'r4', 'hub:status', 'GET', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
-                    (5, 'r5', 'gateway:auto-release:pause', 'SYSTEM', '/p', 'succeeded', NULL, '{{}}', '2026-12-26T10:00:00Z'),
-                    (6, 'r6', 'hub:auto-release:deploy', 'SYSTEM', '/p', 'succeeded', '{operation}', '{{}}', '2026-12-26T10:00:00Z');
-                 UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = '{PREVIOUS}';
-                 UPDATE gateway_release_automation SET enabled = 1, revision = 3;"
+                 UPDATE hub_fleet_rollout SET last_rolled_out_hub_sha = '{PREVIOUS}',
+                    latest = '{{\"status\":\"succeeded\",\"gateway_sha\":\"{PREVIOUS}\",\"nodes\":[\"n1\"]}}';
+                 UPDATE hub_release_automation SET enabled = 1, revision = 3;
+                 INSERT INTO ci_scaleset_macos_assignments (operation_id, run_id, node, host_slot, organization,
+                    organization_id, installation_id, repository, repository_id, scale_set_name, runner_group_id,
+                    workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, technician_slot,
+                    phase, created_at, updated_at)
+                    VALUES ('mac', 'run', 'n1', 0, 'acme', 1, 2, 'acme/app', 3, 'set', 1, 'ci.yml', 'refs/heads/main',
+                        'sha', 4, 1, 'job', 5, 'slot-0', 'quarantined', 't', 't');"
             ),
         );
         launch(layouts, database, operation, TARGET);
         Ok(())
     }
 
-    /// What the previous Hub reads of its fleet, automation, Projects, runners, tasks and keys.
+    /// What the previous Hub reads of its fleet rollout, automation, releases and macOS assignments.
     fn previous_reads(database: &Path) -> Vec<Vec<String>> {
         [
-            "SELECT last_rolled_out_gateway_sha FROM gateway_fleet_rollout WHERE id = 1",
-            "SELECT enabled || ' ' || revision FROM gateway_release_automation WHERE id = 1",
-            "SELECT id || ' ' || operation_id || ' ' || sha || ' ' || outcome FROM gateway_releases ORDER BY id",
-            "SELECT id || ' ' || kind || ' ' || status FROM operations ORDER BY id",
-            "SELECT project_id || ' ' || auto_merge || ' ' || maintenance FROM factory_project_settings ORDER BY project_id",
-            "SELECT project_id || ' ' || implementer_agent || ' ' || reviewer_agent || ' ' || updated_at
-             FROM task_project_settings ORDER BY project_id",
-            "SELECT runner FROM factory_ci_places ORDER BY place",
-            "SELECT deploy_release_id FROM tasks ORDER BY id",
-            "SELECT caller || ' ' || scope || ' ' || key FROM operation_idempotency_keys ORDER BY key",
-            "SELECT id || ' ' || command || ' ' || ifnull(operation_id, '-') FROM activities ORDER BY id",
+            "SELECT latest ->> '$.gateway_sha' || ' ' || (latest ->> '$.status') || ' ' || last_rolled_out_hub_sha
+             FROM hub_fleet_rollout WHERE id = 1",
+            "SELECT host_slot || ' ' || technician_slot || ' ' || phase FROM ci_scaleset_macos_assignments",
+            "SELECT enabled || ' ' || revision FROM hub_release_automation WHERE id = 1",
+            "SELECT id || ' ' || operation_id || ' ' || sha || ' ' || outcome FROM hub_releases ORDER BY id",
         ]
         .map(|query| rows(database, query))
         .into()
@@ -634,7 +597,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                candidate.begin().await.unwrap();
+                candidate.begin().unwrap();
                 let journal = swap::journal(&candidate.plan.root, operation);
 
                 let failed = candidate
@@ -644,10 +607,9 @@ mod tests {
                             // What the Hub writes between the upgrade and the failure stays.
                             write(
                                 database,
-                                "UPDATE task_project_settings SET maintenance = 'on' WHERE project_id = 1;
-                                 INSERT INTO nodes (name, host, created_at) VALUES ('n2', '10.0.0.2', 't');
-                                 INSERT INTO activities (id, request_id, command, method, path, status, properties, created_at)
-                                    VALUES (7, 'r7', 'hub:release:show', 'GET', '/p', 'succeeded', '{}', 't');",
+                                "UPDATE ci_scaleset_macos_assignments SET agent_slot = 'slot-1';
+                                 UPDATE hub_fleet_rollout SET latest = json_set(latest, '$.status', 'busy');
+                                 INSERT INTO nodes (name, host, created_at) VALUES ('n2', '10.0.0.2', 't');",
                             );
                             crate::presence::start(&state)
                                 .await
@@ -666,33 +628,20 @@ mod tests {
                 assert!(fs::read_to_string(journal.join("boot.json")).unwrap().contains("NATS KV"));
 
                 let mut kept = reads;
-                kept[4][0] = "1 on on".into();
-                kept[9].push("7 hub:release:show -".into());
+                kept[0][0] = format!("{PREVIOUS} busy {PREVIOUS}");
+                kept[1][0] = "0 slot-1 quarantined".into();
                 assert_eq!(previous_reads(database), kept);
-                // The previous Hub finds the deployment it admitted by its command, as its command filter does.
-                let deploys = db::activities::list(
-                    &db::activities::Filter {
-                        command: Some("hub:auto-release:deploy"),
-                        ..Default::default()
-                    },
-                    10,
-                )
-                .await?;
-                let found: Vec<_> = deploys.iter().map(|row| (row.id, row.operation_id.clone())).collect();
-                assert_eq!(found, [(6, Some(operation.to_string()))]);
                 assert_eq!(rows(database, "SELECT name FROM nodes ORDER BY name"), ["n1", "n2"]);
                 let foreign = rows(database, "SELECT \"table\" FROM pragma_foreign_key_check");
                 assert!(foreign.is_empty(), "{foreign:?}");
 
                 // The next release's Hub upgrades it again, with nothing lost on the way.
                 app::migrate().await?;
-                assert!(rows(database, "SELECT command FROM activities WHERE command GLOB 'gateway:*'").is_empty());
-                assert_eq!(rows(database, "SELECT id || ' ' || operation_id FROM hub_releases"), [format!("5 {operation}")]);
                 assert_eq!(
-                    rows(database, "SELECT project_id || ' ' || ifnull(implementer_agent, '-') || ' ' || auto_merge
-                            || ' ' || maintenance FROM task_project_settings ORDER BY project_id"),
-                    ["1 claude on on", "2 - off on"]
+                    rows(database, "SELECT latest ->> '$.hub_sha' || ' ' || (latest ->> '$.status') FROM hub_fleet_rollout"),
+                    [format!("{PREVIOUS} busy")]
                 );
+                assert_eq!(rows(database, "SELECT agent_slot FROM ci_scaleset_macos_assignments"), ["slot-1"]);
                 Ok::<_, laravel::Error>(())
             })
             .await
@@ -716,7 +665,7 @@ mod tests {
                     let (former, reads) = (schema(database), previous_reads(database));
                     let candidate = waiting(layouts, database, TARGET).await.unwrap().unwrap();
                     verified(&candidate.plan);
-                    candidate.begin().await.unwrap();
+                    candidate.begin().unwrap();
                     let candidate = candidate
                         .finish(app::migrate(), async |_| panic!("the start ended"))
                         .await
@@ -728,10 +677,7 @@ mod tests {
                             drop(candidate);
                             for _ in 0..2 {
                                 let plan = open_release(layouts).await.unwrap().unwrap();
-                                assert!(matches!(
-                                    plan.upgrade().unwrap(),
-                                    Some(Upgrade::Started { .. })
-                                ));
+                                assert_eq!(plan.upgrade().unwrap(), Some(Upgrade::Started));
                                 let next = Provisional {
                                     plan,
                                     database: database.clone(),
@@ -753,7 +699,7 @@ mod tests {
                             let plan = open_release(layouts).await.unwrap().unwrap();
                             assert_eq!(plan.upgrade().unwrap(), Some(Upgrade::Confirmed));
                             assert!(waiting(layouts, database, TARGET).await.unwrap().is_none());
-                            assert!(has_table("hub_releases").await.unwrap());
+                            assert!(has_present_names().await.unwrap());
                             return Ok(());
                         }
                     }
@@ -833,47 +779,19 @@ mod tests {
     }
 
     /// The Hub an automatic release started fails its health check after it stood by. The previous one finds its
-    /// database as it was, with what was written meanwhile: its fleet and Project reads work, it settles the failed
-    /// release with its pause and tick, and numbers its retry on. The retry's Hub then upgrades: every record keeps its
-    /// ID, and the pause and failed tick are still there after a restart.
+    /// database as it was, with what was written meanwhile, settles the failed release with its pause and admits a retry.
+    /// The retry's Hub then upgrades, and every record keeps its ID.
     #[tokio::test]
     async fn a_switch_back_leaves_the_previous_hub_its_database_and_the_next_upgrade_its_history() {
         let dir = tempfile::tempdir().unwrap();
         let database = &dir.path().join(backup::DATABASE);
         let layouts = &install::layouts(dir.path(), "orbit");
-        let schema = "SELECT ifnull(sql, name) FROM sqlite_schema ORDER BY name";
-        let [first, failed, retry] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let [failed, retry] = [Uuid::new_v4(), Uuid::new_v4()];
         let now = "2026-12-26T10:00:00Z";
         hub(database)
             .scope(async || {
-                app::migrate_to_former_names().await?;
-                app::to_present_names().await?;
-                assert!(waiting(layouts, database, TARGET).await.unwrap().is_none(), "no open release");
-                write(
-                    database,
-                    &format!(
-                        "INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', '{now}');
-                         INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
-                            VALUES (1, 'Shop', 'shop', 'SHP', 'generic', 'none', 't', 't');
-                         INSERT INTO factory_project_settings VALUES (1, 'on', 'off');
-                         INSERT INTO factory_ci_places (node, place, project_id, repository, runner)
-                            VALUES ('n1', 1, 1, 'acme/shop', 'orbit-ci-1');
-                         INSERT INTO operations (id, node, kind, params, status, created_at) VALUES
-                            ('{first}', 'n1', 'gateway.release', '{{}}', 'succeeded', '{now}'),
-                            ('{failed}', 'n1', 'gateway.release', '{{\"trigger\":\"auto\"}}', 'running', '{now}');
-                         INSERT INTO gateway_releases
-                            (id, operation_id, sha, trigger, previous, outcome, created_at, updated_at) VALUES
-                            (4, '{first}', '{PREVIOUS}', 'deploy', '{RETRY}', 'verified', '{now}', '{now}'),
-                            (5, '{failed}', '{TARGET}', 'deploy', '{PREVIOUS}', 'running', '{now}', '{now}');
-                         UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = '{PREVIOUS}';
-                         UPDATE gateway_release_automation SET enabled = 1, revision = 3, last_tick =
-                            '{{\"checked_at\":\"{now}\",\"result\":\"queued\",\"sha\":\"{TARGET}\",\"record\":5,
-                               \"error_code\":null,\"message\":null}}';"
-                    ),
-                );
-                let former = rows(database, schema);
-
-                launch(layouts, database, failed, TARGET);
+                released(layouts, database, failed).await?;
+                let (former, mut reads) = (schema(database), previous_reads(database));
                 let plan = waiting(layouts, database, TARGET).await.unwrap().unwrap().plan;
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
@@ -884,87 +802,51 @@ mod tests {
                     let other = reqwest::get(format!("http://{address}/api/v1/nodes")).await.unwrap();
                     assert_eq!(other.status(), 503);
                     // A write that a switch back must not lose.
-                    write(database, "UPDATE factory_project_settings SET maintenance = 'on'");
+                    write(database, "UPDATE hub_release_automation SET revision = 4");
                     Ok(ended(Outcome::SwitchedBack))
                 })
                 .await
                 .unwrap_err();
                 assert!(refused.to_string().contains("the previous Hub serves"), "{refused}");
                 assert!(tokio::net::TcpListener::bind(address).await.is_ok(), "the address is free");
-                assert_eq!(rows(database, schema), former);
+                assert_eq!(schema(database), former);
+                reads[2][0] = "1 4".into();
+                assert_eq!(previous_reads(database), reads);
+                assert_eq!(plan.upgrade().unwrap(), None);
 
-                // The previous Hub's own queries.
-                for (query, expected) in [
-                    ("SELECT last_rolled_out_gateway_sha FROM gateway_fleet_rollout WHERE id = 1", PREVIOUS),
-                    ("SELECT enabled || ' ' || revision FROM gateway_release_automation WHERE id = 1", "1 3"),
-                    ("SELECT auto_merge || ' ' || maintenance FROM factory_project_settings WHERE project_id = 1", "on on"),
-                    ("SELECT runner FROM factory_ci_places WHERE project_id = 1", "orbit-ci-1"),
-                    ("SELECT kind FROM operations WHERE status = 'running'", "gateway.release"),
-                ] {
-                    assert_eq!(rows(database, query), [expected], "{query}");
-                }
-                // It settles the release it resumed, and admits a manual retry.
+                // The previous Hub settles the release it resumed, pauses and admits a manual retry.
                 write(
                     database,
                     &format!(
-                        "UPDATE operations SET status = 'failed', error_code = 'hub.release_switched_back',
-                            finished_at = '{now}' WHERE id = '{failed}';
-                         UPDATE gateway_releases SET outcome = 'switched_back', error_code = 'hub.release_switched_back'
-                            WHERE id = 5;
-                         UPDATE gateway_release_automation SET revision = 4,
-                            last_tick = json_set(last_tick, '$.result', 'failed'),
-                            pause = '{{\"reason\":\"release_failed\",\"since\":\"{now}\",\"record\":5,\"release\":\"cccccccccccc\",
-                               \"sha\":\"{TARGET}\",\"error_code\":\"hub.release_switched_back\",\"snapshot\":null}}';
+                        "UPDATE hub_releases SET outcome = 'switched_back' WHERE id = 5;
+                         UPDATE hub_release_automation SET pause = '{{\"reason\":\"release_failed\",\"record\":5}}';
                          INSERT INTO operations (id, node, kind, params, status, created_at)
-                            VALUES ('{retry}', 'n1', 'gateway.release', '{{}}', 'running', '{now}');
-                         INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+                            VALUES ('{retry}', 'n1', 'hub.release', '{{}}', 'running', '{now}');
+                         INSERT INTO hub_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
                             VALUES ('{retry}', '{RETRY}', 'deploy', '{PREVIOUS}', 'running', '{now}', '{now}');"
                     ),
                 );
-                assert_eq!(
-                    rows(database, &format!("SELECT CAST(id AS TEXT) FROM gateway_releases WHERE operation_id = '{retry}'")),
-                    ["6"]
-                );
-
                 launch(layouts, database, retry, RETRY);
                 let plan = waiting(layouts, database, RETRY).await.unwrap().unwrap().plan;
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 prove(&plan, listener, database, None, async || Ok(()), async |_| Ok(ended(Outcome::Verified)))
                     .await
                     .unwrap();
-                assert_eq!(rows(database, schema), former, "the upgrade is the start's");
+                assert_eq!(schema(database), former, "the upgrade is the start's");
                 for _ in 0..2 {
                     app::migrate().await?;
                     assert!(waiting(layouts, database, RETRY).await.unwrap().is_none());
-                    for (id, operation, outcome) in [
-                        (4, first, Outcome::Verified),
-                        (5, failed, Outcome::SwitchedBack),
-                        (6, retry, Outcome::Running),
-                    ] {
+                    for (id, operation, outcome) in
+                        [(5, failed, Outcome::SwitchedBack), (6, retry, Outcome::Running)]
+                    {
                         let record = records::by_id(id).await?.unwrap();
                         assert_eq!((record.operation_id, record.outcome), (operation, outcome));
                     }
                     assert_eq!(
-                        rows(database, "SELECT json_extract(pause, '$.reason') || ' ' || json_extract(pause, '$.record')
-                                || ' ' || json_extract(last_tick, '$.result') FROM hub_release_automation"),
-                        ["release_failed 5 failed"]
+                        rows(database, "SELECT pause ->> '$.reason' FROM hub_release_automation"),
+                        ["release_failed"]
                     );
-                    automation::state().await?;
-                    assert_eq!(rows(database, "SELECT auto_merge || ' ' || maintenance FROM task_project_settings"), ["on on"]);
                 }
-                // The next release does not take an ID that was given out.
-                records::finish(retry, &ended(Outcome::Verified), chrono::Utc::now()).await?;
-                let (_, next) = records::admit(
-                    "n1",
-                    records::Admission {
-                        commit: TARGET,
-                        trigger: records::Trigger::Deploy,
-                        previous: RETRY,
-                        restore_from: None,
-                    },
-                )
-                .await?;
-                assert_eq!(next.id, 7);
                 Ok::<_, laravel::Error>(())
             })
             .await
@@ -995,32 +877,39 @@ mod tests {
         let operation = Uuid::new_v4();
         hub(database)
             .scope(async || {
-                app::migrate_to_former_names().await?;
-                app::to_present_names().await?;
-                write(
-                    database,
-                    &format!(
-                        "INSERT INTO operations (id, node, kind, params, status, created_at)
-                            VALUES ('{operation}', 'n1', 'gateway.release', '{{}}', 'running', 't');
-                         INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
-                            VALUES ('{operation}', '{TARGET}', 'deploy', '{PREVIOUS}', 'running', 't', 't');"
-                    ),
-                );
-                launch(layouts, database, operation, TARGET);
-                let plan = waiting(layouts, database, TARGET).await.unwrap().unwrap().plan;
+                released(layouts, database, operation).await?;
+                let plan = waiting(layouts, database, TARGET)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .plan;
                 let attempt = async |broker: Result<()>| {
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    prove(&plan, listener, database, None, async || broker, async |_| {
-                        panic!("the helper must not see this Hub healthy")
-                    })
+                    prove(
+                        &plan,
+                        listener,
+                        database,
+                        None,
+                        async || broker,
+                        async |_| panic!("the helper must not see this Hub healthy"),
+                    )
                     .await
                     .unwrap_err()
                     .to_string()
                 };
-                assert_eq!(attempt(Err(anyhow::anyhow!("no broker"))).await, "no broker");
-                write(database, "CREATE TABLE hub_fleet_rollout (id INTEGER)");
+                assert_eq!(
+                    attempt(Err(anyhow::anyhow!("no broker"))).await,
+                    "no broker"
+                );
+                write(
+                    database,
+                    "ALTER TABLE ci_scaleset_macos_assignments ADD COLUMN agent_slot TEXT",
+                );
                 assert_eq!(attempt(Ok(())).await, "rehearse the database upgrade");
-                assert_eq!(rows(database, "SELECT outcome FROM gateway_releases"), ["running"]);
+                assert_eq!(
+                    rows(database, "SELECT outcome FROM hub_releases"),
+                    ["running"]
+                );
                 Ok::<_, laravel::Error>(())
             })
             .await
@@ -1035,7 +924,7 @@ mod tests {
         let database = &dir.path().join(backup::DATABASE);
         let app = hub(database);
         laravel::testing::__run(app.scope(async || {
-            app::migrate_to_former_names().await.unwrap();
+            app::migrate_without(&[hub_names::MIGRATION]).await.unwrap();
             app::to_present_names().await.unwrap();
             laravel::db::default_connection().unwrap().close().await;
         }));
@@ -1050,9 +939,8 @@ mod tests {
         assert_eq!(rows(database, schema), former);
     }
 
-    /// A release from before the present names is a target only with a backup it knows.
     #[test]
-    fn an_earlier_binary_reads_only_a_backup_from_before_the_present_names() {
+    fn a_binary_from_before_the_present_names_reads_no_database() {
         let dir = tempfile::tempdir().unwrap();
         let [earlier, present] = ["earlier", "present"].map(|name| dir.path().join(name));
         // Across a block boundary, among other bytes.
@@ -1061,31 +949,9 @@ mod tests {
         bytes.extend_from_slice(hub_names::MIGRATION.as_bytes());
         bytes.push(b'x');
         fs::write(&present, bytes).unwrap();
-        let backup = |table: &str| {
-            let source = dir.path().join(table);
-            fs::create_dir(&source).unwrap();
-            write(
-                &source.join(backup::DATABASE),
-                &format!("CREATE TABLE {table} (id INTEGER)"),
-            );
-            source
-        };
-        let (former, renamed) = (backup("gateway_releases"), backup("hub_releases"));
-        for (binary, restore_from, reads) in [
-            (&earlier, None, false),
-            (&earlier, Some(&renamed), false),
-            (&earlier, Some(&former), true),
-            (&present, None, true),
-            (&present, Some(&renamed), true),
-            (&present, Some(&former), true),
-        ] {
-            assert_eq!(
-                reads_database(binary, restore_from.map(|path| path.as_path())).unwrap(),
-                reads,
-                "{binary:?} {restore_from:?}"
-            );
-        }
+        assert!(!reads_database(&earlier).unwrap());
+        assert!(reads_database(&present).unwrap());
         // The Hub itself holds the marker, as every one that runs the migration does.
-        assert!(reads_database(&std::env::current_exe().unwrap(), None).unwrap());
+        assert!(reads_database(&std::env::current_exe().unwrap()).unwrap());
     }
 }

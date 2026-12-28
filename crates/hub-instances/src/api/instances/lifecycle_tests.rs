@@ -2313,7 +2313,8 @@ async fn a_resumed_deploy_reports_the_work_before_its_checkpoints(app: Applicati
     let mut woke_timed = woke.clone();
     woke_timed["phase"] = entry(3_000);
     woke_timed["elapsed_ms"] = json!(4_000);
-    let timed = json!({"wake": entry(3_000), "fleet": entry(60_000)});
+    let measured = json!({"state": "done", "seconds": 60.0, "ms": 60_013});
+    let timed = json!({"wake": entry(3_000), "fleet": measured});
     let old = json!({"fleet": {"state": "done", "seconds": 60.5}});
     for (steps, least, phases) in [
         (
@@ -2361,11 +2362,13 @@ async fn a_resumed_deploy_reports_the_work_before_its_checkpoints(app: Applicati
             "{least}: {result}"
         );
         assert_eq!(result["power"], "asleep", "{result}");
-        let mut found: Vec<_> = result["phases"].as_object().unwrap().keys().collect();
-        found.sort_unstable();
-        let mut phases = phases;
-        phases.sort_unstable();
-        assert_eq!(found, phases, "{result}");
+        assert_entries(&result["phases"], &phases);
+        if let Some(fleet) = result["phases"].get("fleet") {
+            // A current agent's measured time stays; an older one's seconds give it.
+            let old = json!({"state": "done", "seconds": 60.5, "ms": 60_500});
+            assert!(*fleet == measured || *fleet == old, "{result}");
+            assert_eq!(*fleet == old, least < 61.0, "{result}");
+        }
     }
 }
 
@@ -2426,7 +2429,7 @@ async fn a_resumed_create_reports_the_work_before_its_checkpoints(app: Applicati
         );
         assert_eq!(result["power"], "asleep", "{result}");
         assert_eq!(result["phases"].get("sleep").is_some(), sleeps, "{result}");
-        assert_eq!(result["phases"]["container"]["seconds"], 40.0);
+        assert_eq!(result["phases"]["container"], entry(40_000));
         if sleeps {
             assert_eq!(result["phases"]["schedules"], entry(2_000));
         }

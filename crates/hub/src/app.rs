@@ -44,7 +44,6 @@ const PASSED_THROUGH: [&str; 8] = [
 use orbit_hub_core::app::database_file;
 #[cfg(test)]
 use orbit_hub_core::app::migrations;
-pub use orbit_hub_core::app::schema_migration;
 pub use orbit_hub_core::app::{check_key, listen_address, migrate, sqlite};
 
 pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
@@ -693,7 +692,7 @@ pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
         static ROOT: tempfile::TempDir = private_test_dir();
     }
     let dir = ROOT.with(|root| tempfile::tempdir_in(root).unwrap());
-    let path = dir.path().join("gateway.db");
+    let path = dir.path().join("hub.db");
     initialize_test_database(&path);
     (dir, path)
 }
@@ -744,15 +743,23 @@ fn migrated_database() -> Vec<u8> {
 
 /// The migrations that give the Hub's and Tasks' records their present names.
 #[cfg(test)]
-const PRESENT_NAMES: [&str; 2] = [
+const PRESENT_NAMES: [&str; 3] = [
     "2026_12_26_120000_hub_release_names",
     "2026_12_26_950000_fold_factory_tables",
+    orbit_hub_core::db::hub_names::MIGRATION,
 ];
 
 /// Migrates as the release before [`PRESENT_NAMES`] did, through the same migrations. Until [`to_present_names`], another
 /// [`migrate`] still leaves the names as they are.
 #[cfg(test)]
-pub(crate) async fn migrate_to_former_names() -> laravel::Result<()> {
+async fn migrate_to_former_names() -> laravel::Result<()> {
+    migrate_without(&PRESENT_NAMES).await
+}
+
+/// Migrates as a release without the migrations `names` did. Until [`to_present_names`], another [`migrate`] still leaves
+/// them out.
+#[cfg(test)]
+pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<()> {
     // Makes the `migrations` table and runs nothing.
     laravel_database::db::migrations::Migrator {
         connection: laravel::db::default_connection()?,
@@ -760,16 +767,16 @@ pub(crate) async fn migrate_to_former_names() -> laravel::Result<()> {
     }
     .migrate(|_| {})
     .await?;
-    for name in PRESENT_NAMES {
+    for name in names {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?
-            .bind(name)
+            .bind(*name)
             .statement()
             .await?;
     }
     migrate().await
 }
 
-/// Leaves the database [`migrate_to_former_names`] made exactly as that release did: the next [`migrate`] upgrades it.
+/// Leaves the database [`migrate_without`] made exactly as that release did: the next [`migrate`] upgrades it.
 #[cfg(test)]
 pub(crate) async fn to_present_names() -> laravel::Result<()> {
     crate::db::sql("DELETE FROM migrations WHERE batch = 0")?
@@ -1100,7 +1107,7 @@ mod tests {
     fn the_hub_database_is_wal_and_migrates_once() {
         let dir = std::env::temp_dir().join(format!("orbit-hub-wal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gateway.db");
+        let path = dir.join("hub.db");
         let app = configure(
             "127.0.0.1:8080",
             Env::from_iter([(
@@ -1152,7 +1159,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gateway.db");
+        let path = dir.path().join("hub.db");
         let app = configure(
             "127.0.0.1:8080",
             Env::from_iter([(
@@ -1387,7 +1394,7 @@ mod tests {
                 "APP_KEY",
                 laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
             )]),
-            sqlite(dir.join("gateway.db").to_str().unwrap()),
+            sqlite(dir.join("hub.db").to_str().unwrap()),
         )
         .create();
         (dir, app)
@@ -1974,7 +1981,7 @@ mod tests {
     fn an_upgrade_keeps_every_record_under_its_present_name() {
         let fresh = fresh_schema("names-fresh");
         let (dir, app) = scratch("names-upgrade");
-        let path = dir.join("gateway.db");
+        let path = dir.join("hub.db");
         laravel::testing::__run(app.scope(async || {
             use crate::db;
             migrate_to_former_names().await.unwrap();
@@ -1982,7 +1989,7 @@ mod tests {
             former.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
             former
                 .execute_batch(
-                    "INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', 't');
+                    r#"INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', 't');
                      INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
                         (1, 'Both', 'both', 'BTH', 'generic', 'none', 't', 't'),
                         (2, 'Policy', 'policy', 'PLC', 'generic', 'none', 't', 't'),
@@ -1995,7 +2002,14 @@ mod tests {
                         VALUES (4, 'op-1', printf('%.40c', 'a'), 'deploy', printf('%.40c', 'b'), 'verified', 't', 't'),
                                (9, 'op-2', printf('%.40c', 'c'), 'deploy', printf('%.40c', 'a'), 'running', 't', 't');
                      UPDATE gateway_release_automation SET enabled = 1, revision = 3, branch_head = 'head';
-                     UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = 'hub', last_rolled_out_agent_sha = 'agent';
+                     UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = 'hub', last_rolled_out_agent_sha = 'agent',
+                        latest = '{"status":"succeeded","gateway_sha":"hub","agent_sha":"agent","nodes":["n1"]}';
+                     INSERT INTO ci_scaleset_macos_assignments (operation_id, run_id, node, host_slot, organization,
+                        organization_id, installation_id, repository, repository_id, scale_set_name, runner_group_id,
+                        workflow_path, git_ref, head_sha, workflow_run_id, run_attempt, job_name, job_id, technician_slot,
+                        phase, created_at, updated_at)
+                        VALUES ('op-3', 'run', 'n1', 0, 'acme', 1, 2, 'acme/app', 3, 'set', 1, 'ci.yml', 'refs/heads/main',
+                            'sha', 4, 1, 'job', 5, 'slot-0', 'quarantined', 't', 't');
                      INSERT INTO github_app_registration (id, state_hash, name, gateway_url, expires_at)
                         VALUES (1, 'h', 'App', 'https://hub.example.com', 't');
                      INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at) VALUES
@@ -2006,6 +2020,7 @@ mod tests {
                         ('r1', 'gateway:auto-release:pause', 'SYSTEM', '/p', 'succeeded', '{}', 't'),
                         ('r2', 'hub:status', 'GET', '/p', 'succeeded', '{}', 't'),
                         ('r3', 'node:list', 'GET', '/p', 'succeeded', '{}', 't');
+                     UPDATE activities SET target_type = iif(request_id = 'r1', 'gateway_release', 'node');
                      INSERT INTO task_project_settings VALUES
                         (1, 'claude', 'codex', 't1'), (3, 'codex', 'claude', 't2b');
                      INSERT INTO factory_project_settings VALUES (1, 'on', 'off'), (2, 'off', 'on');
@@ -2016,7 +2031,7 @@ mod tests {
                         VALUES ('n1', 1, 1, 'acme/both', 'orbit-ci-1');
                      INSERT INTO tasks (id, project_id, number, title, brief, status, deploy_release_id, created_at, updated_at) VALUES
                         (11, 1, 1, 'Hub', 'b', 'completed', 'gateway_release:4', 't', 't'),
-                        (12, 1, 2, 'App', 'b', 'completed', 'deployment:4', 't', 't');",
+                        (12, 1, 2, 'App', 'b', 'completed', 'deployment:4', 't', 't');"#,
                 )
                 .unwrap();
 
@@ -2025,7 +2040,7 @@ mod tests {
             assert_eq!(schema().await, fresh);
             let left: Vec<String> = former
                 .prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'gateway_*' OR name GLOB 'factory_*'
-                          OR sql LIKE '%technician_cleanup%' OR sql LIKE '%gateway.release%' OR sql LIKE '%gateway_url%'")
+                          OR sql LIKE '%technician_%' OR sql LIKE '%gateway.release%' OR sql LIKE '%gateway_url%'")
                 .unwrap()
                 .query_map([], |row| row.get(0))
                 .unwrap()
@@ -2048,6 +2063,11 @@ mod tests {
                 ("SELECT kind FROM operations ORDER BY id", &["hub.release", "hub.release", "node.converge"]),
                 ("SELECT enabled || ' ' || revision || ' ' || branch_head FROM hub_release_automation", &["1 3 head"]),
                 ("SELECT last_rolled_out_hub_sha || ' ' || last_rolled_out_agent_sha FROM hub_fleet_rollout", &["hub agent"]),
+                ("SELECT latest FROM hub_fleet_rollout",
+                 &[r#"{"status":"succeeded","agent_sha":"agent","nodes":["n1"],"hub_sha":"hub"}"#]),
+                ("SELECT host_slot || ' ' || agent_slot || ' ' || phase FROM ci_scaleset_macos_assignments",
+                 &["0 slot-0 quarantined"]),
+                ("SELECT target_type FROM activities ORDER BY request_id", &["hub_release", "node", "node"]),
                 ("SELECT hub_url FROM github_app_registration", &["https://hub.example.com"]),
                 ("SELECT caller || ' ' || scope || ' ' || key FROM operation_idempotency_keys ORDER BY key",
                  &["10.44.0.5 t hub.release k1", "hub hub.release-automation.fleet-retry k2", "hub macos.app_install k3"]),
@@ -2077,6 +2097,119 @@ mod tests {
             db::ping().await.unwrap();
         }));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The upgrade moves the URL of this Hub's own Agent pins, desired and confirmed, off the former path. Every other
+    /// URL and field that holds the same text is the operator's and stays. Without a configured origin the Hub's own names
+    /// tell its pins.
+    #[test]
+    fn an_upgrade_moves_only_the_hubs_own_agent_pins() {
+        for origin in [Some("https://hub.orbit"), None] {
+            upgrade_agent_pins(origin);
+        }
+    }
+
+    fn upgrade_agent_pins(origin: Option<&'static str>) {
+        use orbit_hub_core::{db::hub_names, release_assets::AssetOrigin};
+        use serde_json::{Value, json};
+
+        const FORMER: &str = "/api/v1/gateway/agent-assets/";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([("APP_KEY", key)]),
+            sqlite(path.to_str().unwrap()),
+        )
+        .with_config(move |config, _| {
+            if let Some(origin) = origin {
+                config.set(AssetOrigin::parse(origin).unwrap());
+            }
+        })
+        .create();
+        let commit = "a".repeat(40);
+        let own = format!("https://hub.orbit{FORMER}{commit}/download?platform=darwin-arm64");
+        let pin = |url: &str| json!({"url": url, "sha256": "b".repeat(64), "source": format!("x{FORMER}y"), "unit": null});
+        // Each Tool's manager and package, its pin, and whether that pin moves.
+        let tools = [
+            ("agent", "orbit-agent", own.clone(), true),
+            ("orbit", "orbit-agent", own.clone(), true),
+            (
+                "orbit",
+                "orbit-agent",
+                format!("https://mirror.example{FORMER}{commit}/download"),
+                false,
+            ),
+            (
+                "orbit",
+                "orbit-agent",
+                format!("https://hub.orbit{FORMER}tool.tar.gz"),
+                false,
+            ),
+            (
+                "orbit",
+                "orbit-agent",
+                format!("https://mirror.example/x?from={own}"),
+                false,
+            ),
+            ("orbit", "conn", own.clone(), false),
+            (
+                "release",
+                "tool",
+                format!("https://mirror.example{FORMER}tool.tar.gz"),
+                false,
+            ),
+        ];
+        laravel::testing::__run(app.scope(async || {
+            migrate_without(&[hub_names::MIGRATION]).await.unwrap();
+            to_present_names().await.unwrap();
+            for (id, (manager, package, url, _)) in (1_i64..).zip(&tools) {
+                crate::db::insert_node(&format!("n{id}"), "10.0.0.1", &[], chrono::Utc::now())
+                    .await
+                    .unwrap();
+                crate::db::sql("DELETE FROM tools WHERE node = ?1")
+                    .unwrap()
+                    .bind(format!("n{id}"))
+                    .delete()
+                    .await
+                    .unwrap();
+                crate::db::sql(
+                    "INSERT INTO tools (id, node, manager, package, status, release, confirmed_intent, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'installed', ?5, ?6, 't', 't')",
+                )
+                .unwrap()
+                .bind(100 + id)
+                .bind(format!("n{id}"))
+                .bind(*manager)
+                .bind(*package)
+                .bind(pin(url).to_string())
+                .bind(json!({"desired_version": commit, "release": pin(url)}).to_string())
+                .statement()
+                .await
+                .unwrap();
+            }
+            migrate().await.unwrap();
+            for (id, (manager, package, url, moves)) in (1_i64..).zip(&tools) {
+                let row = crate::db::sql("SELECT release, confirmed_intent FROM tools WHERE id = ?1")
+                    .unwrap()
+                    .bind(100 + id)
+                    .select_one()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let [release, confirmed] = [0, 1].map(|column| {
+                    serde_json::from_str::<Value>(&row.try_get::<String>(column).unwrap()).unwrap()
+                });
+                let expected = if *moves {
+                    pin(&url.replace(FORMER, "/api/v1/hub/agent-assets/"))
+                } else {
+                    pin(url)
+                };
+                assert_eq!(release, expected, "{manager} {package} {url}");
+                assert_eq!(confirmed, json!({"desired_version": commit, "release": expected}));
+            }
+        }));
     }
 
     #[test]

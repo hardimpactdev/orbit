@@ -250,7 +250,7 @@ fn main() -> ExitCode {
 fn serve() -> ExitCode {
     let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
         let source = hub_release::source_from_env()?;
-        let asset_origin = orbit_hub_core::state::hub_var("ORBIT_HUB_RELEASE_URL")
+        let asset_origin = std::env::var("ORBIT_HUB_RELEASE_URL")
             .ok()
             .map(|origin| orbit_hub_core::release_assets::AssetOrigin::parse(&origin))
             .transpose()?;
@@ -395,6 +395,7 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
     orbit_hub_core::state::refuse_competing_database(db_path.as_ref())?;
     let app = app::tool(&db_path, Some(access::WireGuardNetwork::from_env()?));
+    let ready = orbit_hub_core::nats_config::holds_roots(db_path.as_ref());
     let run = |work: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Option<pki::Summary>, pki::Error>>>,
     >| {
@@ -403,7 +404,9 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
             .build()?
             .block_on(app.scope(async move || {
                 app::check_key()?;
-                app::migrate().await?;
+                if !ready {
+                    app::migrate().await?;
+                }
                 work.await.map_err(|e| laravel::Error::msg(e.to_string()))
             }))
             .map_err(|err| anyhow::anyhow!("{err}"))

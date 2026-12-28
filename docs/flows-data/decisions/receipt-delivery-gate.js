@@ -13,7 +13,7 @@
       "  %% lane GH icon=server pill=target tone=purple",
       "  participant TI as Task instance<br/>.git/orbit/receipts",
       "  participant Agent as Node agent<br/>orbit-agent",
-      "  participant GW as Hub<br/>orbit-gateway",
+      "  participant GW as Hub<br/>orbit-hub",
       "  participant GH as GitHub<br/>App token · merge queue",
       "  Note over TI: Implementer ends turn<br/>writes delivery receipt",
       "  %%> What it does:",

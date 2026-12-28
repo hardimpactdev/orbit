@@ -64,6 +64,22 @@ pub fn entry_ms(entry: &Value) -> u64 {
     })
 }
 
+/// Gives every timed entry of `phases` its `ms`: one from before `ms` gets its `seconds` in milliseconds, and a measured
+/// `ms` stays. A split release's `web` and `worker` hold phases of their own, which are completed too.
+pub fn complete(phases: &mut Value) {
+    for entry in phases.as_object_mut().into_iter().flat_map(Map::values_mut) {
+        complete_entry(entry);
+    }
+}
+
+fn complete_entry(entry: &mut Value) {
+    if !entry["seconds"].is_number() {
+        complete(entry);
+    } else if !entry["ms"].is_u64() {
+        entry["ms"] = json!(entry_ms(entry));
+    }
+}
+
 /// What all entries of `phases` took together; 0 when a peer sent none.
 #[must_use]
 pub fn total_ms(phases: &Value) -> u64 {
@@ -93,11 +109,15 @@ impl Phases {
         self.entries().insert(name.to_owned(), entry);
     }
 
-    /// Takes over a peer's phases. A name already recorded here keeps its entry.
+    /// Takes over a peer's phases, [`complete`]d. A name already recorded here keeps its entry.
     pub fn merge(&self, phases: &Value) {
         let mut entries = self.entries();
         for (name, entry) in phases.as_object().into_iter().flatten() {
-            entries.entry(name).or_insert_with(|| entry.clone());
+            entries.entry(name).or_insert_with(|| {
+                let mut entry = entry.clone();
+                complete_entry(&mut entry);
+                entry
+            });
         }
     }
 
@@ -163,6 +183,31 @@ mod tests {
         assert_eq!(total_ms(&mixed), 2649);
         for absent in [Value::Null, json!({}), json!({"a": {"seconds": -1.0}})] {
             assert_eq!(total_ms(&absent), 0);
+        }
+    }
+
+    #[test]
+    fn completing_adds_ms_to_older_entries_only() {
+        let mut phases = json!({
+            "old": {"state": "failed", "seconds": 60.5, "copied": false},
+            "new": {"state": "done", "seconds": 0.2, "ms": 213},
+            "web": {"build": {"state": "done", "seconds": 1.3}},
+            "untimed": {"state": "done"},
+        });
+        complete(&mut phases);
+        assert_eq!(
+            phases,
+            json!({
+                "old": {"state": "failed", "seconds": 60.5, "copied": false, "ms": 60_500},
+                "new": {"state": "done", "seconds": 0.2, "ms": 213},
+                "web": {"build": {"state": "done", "seconds": 1.3, "ms": 1300}},
+                "untimed": {"state": "done"},
+            })
+        );
+        for mut absent in [Value::Null, json!([]), json!("odd")] {
+            let before = absent.clone();
+            complete(&mut absent);
+            assert_eq!(absent, before);
         }
     }
 

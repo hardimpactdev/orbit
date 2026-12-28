@@ -304,8 +304,11 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
             action::INSTANCE_DESTROY => Ok(json!({
                 "removed": [],
                 "volume": format!("instance-{}-shared", params["instance_id"]),
-                "phases": {"releases": {
-                    "state": "done", "seconds": 0.0, "ms": if node == "web" { 1 } else { 2 },
+                "phases": {"releases": if node == "web" {
+                    json!({"state": "done", "seconds": 0.0, "ms": 1})
+                } else {
+                    // An older agent.
+                    json!({"state": "done", "seconds": 0.2})
                 }},
             })),
             _ => Ok(json!({"state": "active"})),
@@ -1023,7 +1026,7 @@ async fn split_database_attachment_and_destroy_both_fan_out_to_web_and_worker(ap
     let result = &op["result"];
     assert!(result["seconds"].is_number(), "{result}");
     assert_eq!(result["phases"]["releases"]["ms"], 1, "the web node's");
-    assert_eq!(result["worker"]["phases"]["releases"]["ms"], 2);
+    assert_eq!(result["worker"]["phases"]["releases"]["ms"], 200);
     assert_eq!(result["worker"]["removed"], json!([]));
     for phase in [
         "load",

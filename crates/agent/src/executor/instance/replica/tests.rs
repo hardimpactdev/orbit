@@ -58,7 +58,8 @@ fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
     let mut fleet = plan().nested.unwrap();
     fleet.memory = Some("32GiB".into());
     let host = Some(3024 * GIB / 100);
-    let pool = 70 * GIB;
+    // A 40 GiB root beside the default 60 GiB inner volume.
+    let pool = 100 * GIB;
     let admit = |ram, free| check_capacity(&settings, Some(&fleet), ram, free);
     apply(None);
     let too_small = admit(host, pool).unwrap_err();

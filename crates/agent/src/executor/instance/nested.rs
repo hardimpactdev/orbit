@@ -459,6 +459,93 @@ impl Inner {
         Ok(())
     }
 
+    /// Grows a default's inner volume to the fleet's size where the pool gives it one (ZFS) and the volume is smaller:
+    /// one made before the Project's size, or the default, grew. Answers the size before and after, or none when it
+    /// changed nothing. Incus grows the block volume and then its btrfs file system, also while the container runs.
+    /// A larger volume is never shrunk.
+    ///
+    /// A replica's ZFS refresh takes the live volume only at exactly the fleet's size (`replica::inner`), so a default
+    /// left smaller would send its whole inner volume at every refresh.
+    ///
+    /// # Errors
+    ///
+    /// `instance.nested_fleet_unhealthy` when Incus does not grow the volume.
+    pub fn grow(&self, fleet: &NestedFleet) -> Result<Option<(String, String)>, ActionError> {
+        self.grow_at(&Local::default(), None, fleet)
+    }
+
+    pub(super) fn grow_at(
+        &self,
+        local: &Local,
+        socket: Option<&str>,
+        fleet: &NestedFleet,
+    ) -> Result<Option<(String, String)>, ActionError> {
+        let driver = pool_driver(&self.pool, socket).map_err(incus_error)?;
+        // Only a pool that sizes the volume has a size to grow.
+        let Some(wanted) = volume_config(&driver, fleet)?.remove("size") else {
+            return Ok(None);
+        };
+        let name = self.volume();
+        let failed = |detail: std::fmt::Arguments<'_>| {
+            ActionError::coded(super::fleet::UNHEALTHY, format_args!("storage: {detail}"))
+        };
+        let path = format!(
+            "/1.0/storage-pools/{}/volumes/custom/{name}?project={}",
+            self.pool, self.project
+        );
+        let read = || {
+            local
+                .query_tagged::<Value>(&path, deadline(30))
+                .map_err(incus_error)
+        };
+        let (mut volume, tag) =
+            read()?.ok_or_else(|| failed(format_args!("the pool has no {name}")))?;
+        let size = |volume: &Value| {
+            volume["config"]["size"]
+                .as_str()
+                .and_then(orbit_incus::parse_size_bytes)
+        };
+        // A volume that names no size cannot be shown to be smaller.
+        let (Some(have), Some(want)) = (size(&volume), orbit_incus::parse_size_bytes(&wanted))
+        else {
+            return Ok(None);
+        };
+        if have >= want {
+            return Ok(None);
+        }
+        let before = volume["config"]["size"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        // The block volume is thin: growing it reserves no pool space, and neither does making it at this size.
+        volume["config"]["size"] = Value::String(wanted.clone());
+        let body = serde_json::json!({
+            "config": volume["config"],
+            "description": volume["description"].as_str().unwrap_or_default(),
+        });
+        zfs_volume_lock(&driver, &self.pool, "grow", || {
+            local.change(
+                "PUT",
+                &path,
+                Some(&body),
+                tag.as_deref(),
+                deadline(VOLUME_SECONDS),
+            )
+        })
+        .map_err(|e| {
+            failed(format_args!(
+                "cannot grow {name} from {before} to {wanted}: {e}"
+            ))
+        })?;
+        if read()?.and_then(|(volume, _)| size(&volume)) != Some(want) {
+            return Err(failed(format_args!(
+                "{name} did not grow from {before} to {wanted}"
+            )));
+        }
+        tracing::info!(volume = %name, from = %before, to = %wanted, "inner volume grown");
+        Ok(Some((before, wanted)))
+    }
+
     /// A copy's inner volume: `inner-<default>/<snapshot>` copied as this Instance's own. A volume an earlier run left
     /// without its container goes first, so the copy is always of this seed. Refuses a seed whose volume half is gone.
     pub fn copy_from(&self, default_id: u64, snapshot: &str) -> Result<(), ActionError> {
@@ -995,6 +1082,116 @@ mod tests {
             memory: None,
             swap: None,
         }
+    }
+
+    /// A default's inner volume of `size` on the fake's pool of `driver`, attached to its container.
+    fn sized(
+        fake: &orbit_incus::fake::Fake,
+        driver: &str,
+        size: Option<&str>,
+    ) -> (Inner, Local, String) {
+        let inner = Inner {
+            project: "nested".into(),
+            pool: "pool".into(),
+            id: 7,
+        };
+        fake.insert(
+            "/1.0/storage-pools/pool",
+            serde_json::json!({"name":"pool","driver":driver,"config":{}}),
+        );
+        let path = "/1.0/storage-pools/pool/volumes/custom/inner-7?project=nested".to_owned();
+        // A staged default's volume is a copy: `volume_ensure` would refuse its `user.source`.
+        let mut volume = serde_json::json!({"name":"inner-7","type":"custom","content_type":"filesystem",
+            "description":"the fleet",
+            "config":{"user.source":"base/inner-base","security.shifted":"true","block.filesystem":"btrfs"},
+            "used_by":["/1.0/instances/instance-7?project=nested"]});
+        if let Some(size) = size {
+            volume["config"]["size"] = size.into();
+        }
+        fake.insert(&path, volume);
+        (inner, Local::at(&fake.socket()), path)
+    }
+
+    fn puts(fake: &orbit_incus::fake::Fake) -> Vec<orbit_incus::fake::Call> {
+        let mut calls = fake.calls();
+        calls.retain(|call| call.method != "GET");
+        calls
+    }
+
+    #[test]
+    fn a_default_smaller_than_the_fleets_size_grows_to_it_while_attached() {
+        let fake = orbit_incus::fake::Fake::new();
+        let (inner, local, path) = sized(&fake, "zfs", Some("30GiB"));
+        let grow = || inner.grow_at(&local, Some(&fake.socket()), &fleet());
+        assert_eq!(grow().unwrap(), Some(("30GiB".into(), "64GiB".into())));
+        // One write, under the tag of the read, that changes the size and nothing else.
+        let writes = puts(&fake);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            (writes[0].method.as_str(), &writes[0].target),
+            ("PUT", &path)
+        );
+        assert!(writes[0].if_match.is_some());
+        let mut config = fake.doc(&path).unwrap()["config"].clone();
+        assert_eq!(config["size"], "64GiB");
+        config.as_object_mut().unwrap().remove("size");
+        assert_eq!(
+            config,
+            serde_json::json!({"user.source":"base/inner-base","security.shifted":"true","block.filesystem":"btrfs"})
+        );
+        assert_eq!(fake.doc(&path).unwrap()["description"], "the fleet");
+        // A repeat finds the size and writes nothing.
+        assert_eq!(grow().unwrap(), None);
+        assert_eq!(puts(&fake).len(), 1);
+    }
+
+    #[test]
+    fn grow_never_shrinks_and_leaves_what_has_no_size() {
+        // A larger volume, a pool that sizes no volume, and a volume that names no size.
+        for (driver, size) in [
+            ("zfs", Some("128GiB")),
+            ("zfs", Some("64GiB")),
+            ("zfs", Some("68719476736")),
+            ("btrfs", Some("30GiB")),
+            ("zfs", None),
+        ] {
+            let fake = orbit_incus::fake::Fake::new();
+            let (inner, local, path) = sized(&fake, driver, size);
+            let before = fake.doc(&path).unwrap();
+            assert_eq!(
+                inner
+                    .grow_at(&local, Some(&fake.socket()), &fleet())
+                    .unwrap(),
+                None,
+                "{driver} {size:?}"
+            );
+            assert!(puts(&fake).is_empty(), "{driver} {size:?}");
+            assert_eq!(fake.doc(&path).unwrap(), before);
+        }
+    }
+
+    /// The block volume is thin, so the growth asks the pool for no space, as making a volume of that size asks for
+    /// none. What counts is that Incus grew it: a volume that keeps its size after the write fails the phase.
+    #[test]
+    fn grow_reads_no_pool_space_and_fails_when_the_volume_keeps_its_size() {
+        let fake = orbit_incus::fake::Fake::new();
+        let (inner, local, path) = sized(&fake, "zfs", Some("30GiB"));
+        let kept = fake.doc(&path).unwrap();
+        fake.answer_after_write(&path, kept);
+        let err = inner
+            .grow_at(&local, Some(&fake.socket()), &fleet())
+            .unwrap_err();
+        assert_eq!(err.code(), super::super::fleet::UNHEALTHY);
+        assert!(
+            err.message()
+                .contains("storage: inner-7 did not grow from 30GiB to 64GiB"),
+            "{err}"
+        );
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|call| !call.target.contains("/resources"))
+        );
     }
 
     #[test]

@@ -2282,17 +2282,27 @@ fi
             on_main: Box::new(on_main),
             releases: github.as_mut().map(|g| g as &mut dyn Releases),
         };
-        fleet::converge(
+        let nested = self.nested.as_ref().ok_or("not a nested-fleet Instance")?;
+        // A default's inner volume follows the fleet's size before the phase reads its free space and before the seed.
+        let grown = match (&self.source, self.inner()) {
+            (None, Some(inner)) => inner.grow(nested)?,
+            _ => None,
+        };
+        let mut proved = fleet::converge(
             &mut fleet::Container {
                 project: &self.project,
                 name: &self.name,
             }
             .session(),
-            self.nested.as_ref().ok_or("not a nested-fleet Instance")?,
+            nested,
             commit,
             &fleet::Records::of(&self.ctx.roles.prefix),
             origin,
-        )
+        )?;
+        if let Some((from, size)) = grown {
+            proved["inner_volume"] = json!({"grown_from": from, "size": size});
+        }
+        Ok(proved)
     }
 }
 

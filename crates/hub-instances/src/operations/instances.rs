@@ -774,6 +774,7 @@ async fn create_phases(
     };
     let schedules_phase = phase_step(STEP_CREATE_SCHEDULES, resumed, t.elapsed(), work).await?;
     let mut phases = container_step["phases"].clone();
+    timings::complete(&mut phases);
     if route.is_some() {
         add_phase(&mut phases, "route", &route_phase);
     }
@@ -857,6 +858,8 @@ async fn create_vm(
             saved
         }
     };
+    let mut phases = made["phases"].clone();
+    timings::complete(&mut phases);
     Ok(json!({
         "instance_id": i.id,
         "container": made["container"],
@@ -864,8 +867,8 @@ async fn create_vm(
         "branch": made["branch"],
         "commit": made["commit"],
         "conn": {"environment_id": made["conn_environment_id"], "url": conn_url(i.id).await?},
-        "phases": made["phases"],
-        "seconds": work.seconds(&made["phases"]),
+        "phases": phases,
+        "seconds": work.seconds(&phases),
     }))
 }
 
@@ -1499,6 +1502,7 @@ async fn deploy_default(
     let woke_for_deploy = committed["was_asleep"].as_bool().unwrap_or(false);
     let supports_auto_sleep = committed["automatic_sleep"].as_bool() == Some(true);
     let mut result = committed["result"].clone();
+    timings::complete(&mut result["phases"]);
     if supports_auto_sleep {
         let sleep = auto_sleep_step(
             state,
@@ -1682,7 +1686,10 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                 "destroy-worker",
                 params,
             );
-            let worker_out = phases.run_async("worker", worker).await?;
+            let mut worker_out = phases.run_async("worker", worker).await?;
+            if let Some(phases) = worker_out.get_mut("phases") {
+                timings::complete(phases);
+            }
             if let Some(obj) = web_out.as_object_mut() {
                 obj.insert("worker".into(), worker_out);
             }

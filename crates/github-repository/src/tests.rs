@@ -48,7 +48,7 @@ fn app_headers(headers: &HeaderMap) {
     assert_eq!(headers[AUTHORIZATION], "Bearer ghs_tasks_fixture");
     assert_eq!(headers["accept"], "application/vnd.github+json");
     assert_eq!(headers["x-github-api-version"], "2022-11-28");
-    assert_eq!(headers["user-agent"], "orbit-gateway");
+    assert_eq!(headers["user-agent"], "orbit-hub");
 }
 
 fn actor() -> Value {

@@ -1492,6 +1492,7 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
         read.map_err(|e| JobError::coded("deployment.selection_unconfirmed", format_args!("{e}")))?;
     purge_edge_caches(state, ctx.instance, ctx.is_rollback).await;
     let mut phases = out["phases"].clone();
+    orbit_proto::phases::complete(&mut phases);
     if let Some(capacity) = ctx.capacity {
         phases["capacity"] = done(capacity);
     }

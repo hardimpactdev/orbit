@@ -287,7 +287,21 @@ async fn replicas_gate_remote_creates_and_preserve_local_placement(app: Applicat
     assert_eq!(order.params["source"]["replica"]["generation"], op["id"]);
     assert!(order.params["conn"]["port"].is_number());
     let disable = set(&s, id, "remote", false).await;
-    assert_eq!(done(&s, &disable).await["status"], "succeeded");
+    // The admission fences the replica; the Operation only reports it.
+    assert_eq!(list(&s, id).await[1]["enabled"], false);
+    let disabled = done(&s, &disable).await;
+    assert_eq!(disabled["status"], "succeeded");
+    let result = &disabled["result"];
+    for (key, value) in disabled["input"].as_object().unwrap() {
+        assert_eq!(&result[key], value, "{key}: {result}");
+    }
+    assert_eq!(result["enabled"], false);
+    assert!(result["seconds"].is_number(), "{result}");
+    let phases = result["phases"].as_object().unwrap();
+    assert_eq!(phases.len(), 1, "{result}");
+    assert_eq!(phases["disable"]["state"], "done");
+    assert!(phases["disable"]["seconds"].is_number(), "{result}");
+    assert!(phases["disable"]["ms"].is_u64(), "{result}");
     assert_eq!(
         create(&s, feature("remote")).await.1["data"]["id"],
         body["data"]["id"]
