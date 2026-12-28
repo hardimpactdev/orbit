@@ -13,9 +13,9 @@
 //!   The entry keeps the stable loopback spelling.
 //! - A project keeps its 50 newest pages, and the store keeps the 20 projects visited last.
 //!
-//! The address bar completes only pages that loaded and in which [`completable_url`] found nothing
-//! to hide: the opened address itself ([`HistoryEntry::completable`]), or the page it redirected to
-//! ([`HistoryEntry::redirected_to`]), which is a part of the record and never a recent of its own.
+//! The address bar completes only pages that loaded ([`HistoryEntry::completed_at`]) and in which
+//! [`completable_url`] found nothing to hide. Every page has one record. One that was only reached
+//! by a redirect has a record too, but is no recent ([`HistoryEntry::redirected_from`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use url::Url;
 
+use super::recent_page::RECENT_LIMIT;
 use crate::address_completion::complete;
 
 pub(crate) const MAX_ENTRIES_PER_PROJECT: usize = 50;
@@ -46,22 +47,26 @@ pub(crate) struct HistoryEntry {
     pub(crate) last_visited_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
-    /// The page loaded at exactly this address, so the address bar may complete it.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) completable: bool,
-    /// The page that loaded when this address was opened and redirected. The address bar may
-    /// complete it. It goes with the record.
+    /// Unix milliseconds of the latest visit whose page loaded at exactly this address. The address
+    /// bar may complete it, the latest first.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) redirected_to: Option<String>,
+    pub(crate) completed_at: Option<i64>,
+    /// Set while the page was only reached by a redirect: the `last_visited_at` of the record that
+    /// was opened. Such a page is no recent, so it is forgotten with that record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) redirected_from: Option<i64>,
 }
 
 impl HistoryEntry {
-    /// The addresses of this record that loaded.
-    fn loaded_urls(&self) -> impl Iterator<Item = &String> {
-        self.completable
-            .then_some(&self.url)
-            .into_iter()
-            .chain(&self.redirected_to)
+    /// Whether the user opened this address, so Recently used lists it.
+    fn is_recent(&self) -> bool {
+        self.redirected_from.is_none()
+    }
+
+    /// When the page was last opened or loaded.
+    fn last_used_at(&self) -> i64 {
+        self.completed_at
+            .map_or(self.last_visited_at, |at| at.max(self.last_visited_at))
     }
 }
 
@@ -129,59 +134,76 @@ impl BrowserHistory {
     pub(crate) fn recent(&self, project_key: &str, limit: usize) -> Vec<HistoryEntry> {
         self.lock()
             .get(project_key)
-            .map(|entries| entries.iter().take(limit).cloned().collect())
+            .map(|entries| {
+                let recents = entries.iter().filter(|entry| entry.is_recent());
+                recents.take(limit).cloned().collect()
+            })
             .unwrap_or_default()
     }
 
-    /// The newest pages the address bar may complete `typed` to, at most `limit`.
+    /// The pages the address bar may complete `typed` to, the latest to load first, at most `limit`.
     pub(crate) fn completions(&self, project_key: &str, typed: &str, limit: usize) -> Vec<String> {
-        let mut urls: Vec<String> = Vec::new();
-        for url in self
-            .lock()
+        let by_project = self.lock();
+        let mut loaded: Vec<(i64, &String)> = by_project
             .get(project_key)
             .into_iter()
             .flatten()
-            .flat_map(HistoryEntry::loaded_urls)
-        {
-            if urls.len() == limit {
-                break;
-            }
-            if complete(typed, url).is_some() && !urls.contains(url) {
-                urls.push(url.clone());
-            }
-        }
-        urls
+            .filter(|entry| complete(typed, &entry.url).is_some())
+            .filter_map(|entry| Some((entry.completed_at?, &entry.url)))
+            .collect();
+        loaded.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let newest = loaded.into_iter().take(limit);
+        newest.map(|(_, url)| url.clone()).collect()
     }
 
-    /// Opening `opened` ended on `page`, which loaded and may complete from now on. `page` is
-    /// `opened` itself, or where it redirected. This never adds a record: an address removed
-    /// meanwhile stays out, and one kept under another spelling (a loopback alias) is not `opened`.
+    /// Opening `opened` at `at_ms` ended on `page`, which loaded and may complete from now on.
+    /// `page` is `opened` itself, or where it redirected; then it gets a record if it has none.
+    /// An address removed meanwhile stays out, and so does a page kept under another spelling (a
+    /// loopback alias): that is not the address that loaded.
     pub(crate) fn confirm_visit(
         &self,
         project_key: &str,
         opened: &str,
         page: &str,
+        at_ms: i64,
         environment_hostname: Option<&str>,
     ) {
         let (Some(opened), Some(page)) = (completable_url(opened), completable_url(page)) else {
             return;
         };
-        let opened_key = (opened != page).then(|| visit_lookup_key(&opened, environment_hostname));
+        if !is_valid_timestamp(at_ms) {
+            return;
+        }
+        let key_of = |url: &str| visit_lookup_key(url, environment_hostname);
         self.mutate(|by_project| {
-            let mut changed = false;
-            for entry in by_project.get_mut(project_key).into_iter().flatten() {
-                if entry.url == page {
-                    changed |= !std::mem::replace(&mut entry.completable, true);
-                } else if opened_key
-                    .as_ref()
-                    .is_some_and(|key| visit_lookup_key(&entry.url, environment_hostname) == *key)
-                    && entry.redirected_to.as_ref() != Some(&page)
-                {
-                    entry.redirected_to = Some(page.clone());
-                    changed = true;
-                }
+            let Some(entries) = by_project.get_mut(project_key) else {
+                return false;
+            };
+            let source = (opened != page)
+                .then(|| key_of(&opened))
+                .and_then(|key| entries.iter().find(|entry| key_of(&entry.url) == key))
+                .map(|entry| entry.last_visited_at);
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.url == page) {
+                let before = (entry.completed_at, entry.redirected_from);
+                entry.completed_at = before.0.max(Some(at_ms));
+                entry.redirected_from = before.1.map(|from| source.unwrap_or(from));
+                return before != (entry.completed_at, entry.redirected_from);
             }
-            changed
+            let page_key = key_of(&page);
+            if source.is_none() || entries.iter().any(|entry| key_of(&entry.url) == page_key) {
+                return false;
+            }
+            insert_entry(
+                entries,
+                HistoryEntry {
+                    url: page,
+                    last_visited_at: at_ms,
+                    title: None,
+                    completed_at: Some(at_ms),
+                    redirected_from: source,
+                },
+            );
+            true
         });
     }
 
@@ -231,6 +253,7 @@ impl BrowserHistory {
             let Some(entry) = by_project.get_mut(project_key).and_then(|entries| {
                 entries
                     .iter_mut()
+                    .filter(|entry| entry.is_recent())
                     .find(|entry| title_lookup_key(&entry.url, environment_hostname) == key)
             }) else {
                 return false;
@@ -243,7 +266,7 @@ impl BrowserHistory {
         });
     }
 
-    /// Forgets a page. A project left with no pages goes too.
+    /// Forgets a page, and the pages only it redirected to. A project left with no pages goes too.
     pub(crate) fn remove(&self, project_key: &str, url: &str) {
         let Some(url) = normalize_history_url(url) else {
             return;
@@ -253,18 +276,22 @@ impl BrowserHistory {
             let Some(entries) = by_project.get_mut(project_key) else {
                 return false;
             };
-            let before = entries.len();
-            entries.retain(|entry| visit_lookup_key(&entry.url, None) != key);
-            let mut changed = entries.len() != before;
-            for entry in entries.iter_mut() {
-                changed |= entry
-                    .redirected_to
-                    .take_if(|page| visit_lookup_key(page, None) == key)
-                    .is_some();
-            }
-            if !changed {
+            let mut removed = Vec::new();
+            entries.retain(|entry| {
+                let goes = visit_lookup_key(&entry.url, None) == key;
+                if goes {
+                    removed.push(entry.last_visited_at);
+                }
+                !goes
+            });
+            if removed.is_empty() {
                 return false;
             }
+            entries.retain(|entry| {
+                entry
+                    .redirected_from
+                    .is_none_or(|from| !removed.contains(&from))
+            });
             if entries.is_empty() {
                 by_project.remove(project_key);
             }
@@ -287,6 +314,11 @@ impl BrowserHistory {
     pub(super) fn restart_for_test(&self) {
         let mut by_project = self.lock();
         *by_project = from_file_json(&to_file_json(&by_project));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn file_for_test(&self) -> String {
+        to_file_json(&self.lock())
     }
 
     /// Waits until every change so far is on disk.
@@ -617,19 +649,63 @@ fn upsert_entry(
     };
     let entry = HistoryEntry {
         // Only the spelling that loaded is confirmed.
-        completable: existing.is_some_and(|entry| entry.completable && entry.url == stored_url),
+        completed_at: existing
+            .filter(|entry| entry.url == stored_url)
+            .and_then(|entry| entry.completed_at),
         url: stored_url,
         last_visited_at,
         title: existing.and_then(|entry| entry.title.clone()),
-        redirected_to: existing.and_then(|entry| entry.redirected_to.clone()),
+        redirected_from: None,
     };
-    let index = rest
+    // The pages it redirected to stay with it.
+    if let Some(before) = existing.map(|entry| entry.last_visited_at) {
+        for page in &mut rest {
+            if page.redirected_from == Some(before) {
+                page.redirected_from = Some(last_visited_at);
+            }
+        }
+    }
+    insert_entry(&mut rest, entry);
+    rest
+}
+
+/// Slots `entry` in by timestamp, ahead of entries with an equal one, and keeps the bound.
+fn insert_entry(entries: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
+    let index = entries
         .iter()
         .position(|candidate| candidate.last_visited_at <= entry.last_visited_at)
-        .unwrap_or(rest.len());
-    rest.insert(index, entry);
-    rest.truncate(MAX_ENTRIES_PER_PROJECT);
-    rest
+        .unwrap_or(entries.len());
+    entries.insert(index, entry);
+    keep_newest(entries);
+}
+
+/// Keeps the [`MAX_ENTRIES_PER_PROJECT`] pages used last. Pages reached by redirects take no place
+/// from the recents the new-tab page lists.
+fn keep_newest(entries: &mut Vec<HistoryEntry>) {
+    if entries.len() <= MAX_ENTRIES_PER_PROJECT {
+        return;
+    }
+    let mut recents = 0;
+    let mut ranked: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            recents += usize::from(entry.is_recent());
+            let listed = entry.is_recent() && recents <= RECENT_LIMIT;
+            (std::cmp::Reverse((listed, entry.last_used_at())), index)
+        })
+        .collect();
+    ranked.sort_unstable();
+    let kept: std::collections::HashSet<usize> = ranked
+        .into_iter()
+        .take(MAX_ENTRIES_PER_PROJECT)
+        .map(|(_, index)| index)
+        .collect();
+    let mut index = 0;
+    entries.retain(|_| {
+        index += 1;
+        kept.contains(&(index - 1))
+    });
 }
 
 /// `evictExcessProjects`: keeps the projects visited last.
@@ -707,7 +783,7 @@ fn migrate(raw: Option<&Value>) -> ByProject {
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_visited_at));
         let mut seen = std::collections::HashSet::new();
         entries.retain(|entry| seen.insert(visit_lookup_key(&entry.url, None)));
-        entries.truncate(MAX_ENTRIES_PER_PROJECT);
+        keep_newest(&mut entries);
         if !entries.is_empty() {
             by_project.insert(project_key.clone(), entries);
         }
@@ -719,31 +795,39 @@ fn migrate(raw: Option<&Value>) -> ByProject {
 fn entry_from_json(candidate: &Value) -> Option<HistoryEntry> {
     let raw = candidate.get("url")?.as_str()?;
     let url = normalize_history_url(raw)?;
-    let at = candidate.get("lastVisitedAt")?;
-    let last_visited_at = at.as_i64().or_else(|| {
-        at.as_f64()
-            .filter(|float| float.is_finite() && float.abs() <= MAX_VALID_TIMESTAMP_MS as f64)
-            .map(|float| float as i64)
-    })?;
-    if !is_valid_timestamp(last_visited_at) {
-        return None;
-    }
+    let last_visited_at = timestamp_from_json(candidate.get("lastVisitedAt")?)?;
     let title = candidate
         .get("title")
         .and_then(Value::as_str)
         .filter(|title| !title.is_empty())
         .map(cap_title);
-    let confirmed = candidate.get("completable").and_then(Value::as_bool) == Some(true);
+    let completed_at = candidate
+        .get("completedAt")
+        .and_then(timestamp_from_json)
+        .filter(|_| completable_url(raw).is_some());
+    let redirected_from = candidate
+        .get("redirectedFrom")
+        .and_then(timestamp_from_json);
+    if redirected_from.is_some() && completed_at.is_none() {
+        return None;
+    }
     Some(HistoryEntry {
         url,
         last_visited_at,
         title,
-        completable: confirmed && completable_url(raw).is_some(),
-        redirected_to: candidate
-            .get("redirectedTo")
-            .and_then(Value::as_str)
-            .and_then(completable_url),
+        completed_at,
+        redirected_from,
     })
+}
+
+fn timestamp_from_json(at: &Value) -> Option<i64> {
+    at.as_i64()
+        .or_else(|| {
+            at.as_f64()
+                .filter(|float| float.is_finite() && float.abs() <= MAX_VALID_TIMESTAMP_MS as f64)
+                .map(|float| float as i64)
+        })
+        .filter(|at| is_valid_timestamp(*at))
 }
 
 /// Saves go through one thread, newest save wins: saves that queued up meanwhile are skipped.
@@ -838,8 +922,8 @@ mod tests {
             url: url.to_owned(),
             last_visited_at: at,
             title: None,
-            completable: false,
-            redirected_to: None,
+            completed_at: None,
+            redirected_from: None,
         }
     }
 
@@ -1727,7 +1811,7 @@ mod tests {
         let tab = history.clone();
         let loaded = |url: &str, at: i64| {
             history.record_visit(KEY, url, at, None);
-            history.confirm_visit(KEY, url, url, None);
+            history.confirm_visit(KEY, url, url, at, None);
         };
         loaded("https://site.test/one", 2);
         loaded("https://site.test/two", 3);
@@ -1738,6 +1822,7 @@ mod tests {
             OTHER,
             "https://site.test/other",
             "https://site.test/other",
+            6,
             None,
         );
         let hidden = [
@@ -1753,11 +1838,18 @@ mod tests {
             loaded(url, at);
         }
         let revision = history.revision();
-        history.confirm_visit(KEY, "https://site.test/one", "https://site.test/one", None);
+        history.confirm_visit(
+            KEY,
+            "https://site.test/one",
+            "https://site.test/one",
+            4,
+            None,
+        );
         history.confirm_visit(
             KEY,
             "https://site.test/never-opened",
             "https://site.test/never-opened",
+            4,
             None,
         );
         assert_eq!(history.revision(), revision, "a page qualifies once");
@@ -1783,7 +1875,7 @@ mod tests {
         for secret in ["PASS-SECRET", "TOKEN-SECRET", "RESET-SECRET"] {
             assert!(!text.contains(secret), "{secret} saved: {text}");
         }
-        assert_eq!(text.matches("completable").count(), 3, "{text}");
+        assert_eq!(text.matches("completedAt").count(), 3, "{text}");
         assert_eq!(text.matches("https://site.test/one").count(), 1, "{text}");
 
         // A new success qualifies the older build's row, and the bounds hold.
@@ -1791,6 +1883,7 @@ mod tests {
             KEY,
             "https://site.test/legacy",
             "https://site.test/legacy",
+            4,
             None,
         );
         assert_eq!(restarted.completions(KEY, "site.test/leg", 6).len(), 1);
@@ -1811,6 +1904,7 @@ mod tests {
             KEY,
             "http://192.168.64.2:5173/app",
             "http://192.168.64.2:5173/app",
+            4,
             None,
         );
         assert_eq!(history.completions(KEY, "192.168", 6).len(), 1);
@@ -1820,6 +1914,7 @@ mod tests {
             KEY,
             "http://127.0.0.1:5173/app",
             "http://127.0.0.1:5173/app",
+            4,
             None,
         );
         assert!(history.completions(KEY, "localhost", 6).is_empty());
@@ -1827,15 +1922,16 @@ mod tests {
             KEY,
             "http://localhost:5173/app",
             "http://localhost:5173/app",
+            4,
             None,
         );
         assert_eq!(history.completions(KEY, "localhost", 6).len(), 1);
     }
 
-    /// A redirect's final page completes by itself, once, with and without a record of its own. It
-    /// adds no recent, stays with the record of the opened address, and goes when that one goes.
+    /// `/docs` that redirects to `/docs/`: the final page completes by itself, once. Each page has
+    /// one record in the file, and the redirect's own is no recent.
     #[test]
-    fn a_redirects_final_page_completes_once_and_survives_restart() {
+    fn a_redirects_final_page_completes_once_from_one_record() {
         const OPENED: &str = "https://docs.test/docs";
         const FINAL: &str = "https://docs.test/docs/";
         for final_has_record in [false, true] {
@@ -1845,32 +1941,43 @@ mod tests {
             let mut recents = vec![OPENED.to_owned()];
             if final_has_record {
                 history.record_visit(KEY, FINAL, 1, None);
+                history.set_title(KEY, FINAL, "Docs", None);
                 recents.push(FINAL.to_owned());
                 // Newer pages do not hide where the visit just ended.
                 for at in 2..10 {
-                    history.record_visit(KEY, &format!("https://docs.test/{at}"), at, None);
                     let url = format!("https://docs.test/{at}");
-                    history.confirm_visit(KEY, &url, &url, None);
+                    history.record_visit(KEY, &url, at, None);
+                    history.confirm_visit(KEY, &url, &url, at, None);
                     recents.insert(1, url);
                 }
             }
             history.record_visit(KEY, OPENED, 20, None);
-            history.confirm_visit(KEY, OPENED, FINAL, None);
+            history.confirm_visit(KEY, OPENED, FINAL, 20, None);
             let revision = history.revision();
-            history.confirm_visit(KEY, OPENED, FINAL, None);
+            history.confirm_visit(KEY, OPENED, FINAL, 20, None);
             assert_eq!(history.revision(), revision, "once");
             history.flush();
 
+            let text = std::fs::read_to_string(&path).expect("a saved file");
+            for url in [OPENED, FINAL] {
+                assert_eq!(text.matches(&format!("\"{url}\"")).count(), 1, "{text}");
+            }
+            assert_eq!(text.matches("Docs").count(), usize::from(final_has_record));
             for store in [&history, &BrowserHistory::open(Some(path.clone()))] {
                 assert_eq!(store.completions(KEY, "docs.test/docs", 6), [FINAL]);
                 assert_eq!(store.completions(KEY, "docs.test", 6)[0], FINAL);
                 assert_eq!(urls(store, KEY), recents, "Recently used is what it was");
             }
-            // A failed revisit keeps it; removing its records forgets it.
-            history.record_visit(KEY, OPENED, 30, None);
-            assert_eq!(history.completions(KEY, "docs.test/docs", 6), [FINAL]);
-            history.remove(KEY, FINAL);
-            assert!(history.completions(KEY, "docs.test/docs", 6).is_empty());
+
+            // A revisit that fails keeps it, and removing the address that led there forgets it,
+            // unless it is a recent of its own.
+            let restarted = BrowserHistory::open(Some(path.clone()));
+            restarted.record_visit(KEY, OPENED, 30, None);
+            restarted.set_title(KEY, OPENED, "Opened", None);
+            assert_eq!(restarted.completions(KEY, "docs.test/docs", 6), [FINAL]);
+            restarted.remove(KEY, OPENED);
+            let left = restarted.completions(KEY, "docs.test/docs", 6);
+            assert_eq!(left.len(), usize::from(final_has_record));
             let _ = std::fs::remove_file(&path);
         }
 
@@ -1883,14 +1990,77 @@ mod tests {
             ("https://user:pw@docs.test/docs", FINAL),
             ("https://docs.test/removed", FINAL),
         ] {
-            history.confirm_visit(KEY, opened, page, None);
+            history.confirm_visit(KEY, opened, page, 1, None);
             assert!(
                 history.completions(KEY, "docs.test", 6).is_empty(),
                 "{opened}"
             );
         }
-        history.confirm_visit(KEY, OPENED, FINAL, None);
+        // Opened by itself later, the final page is a recent like any other.
+        history.confirm_visit(KEY, OPENED, FINAL, 1, None);
+        history.record_visit(KEY, FINAL, 2, None);
+        assert_eq!(urls(&history, KEY), [FINAL, OPENED]);
         history.remove(KEY, OPENED);
-        assert!(history.completions(KEY, "docs.test", 6).is_empty());
+        assert_eq!(history.completions(KEY, "docs.test", 6), [FINAL]);
+    }
+
+    /// An address that redirects elsewhere over time: every page it led to stays, the latest first.
+    #[test]
+    fn changing_redirects_complete_newest_first_and_keep_earlier_pages() {
+        const ROOT: &str = "https://app.test/";
+        const LOGIN: &str = "https://app.test/login";
+        const DASHBOARD: &str = "https://app.test/dashboard";
+        let path = temp_file("changing-redirects.json");
+        let _ = std::fs::remove_file(&path);
+        let history = BrowserHistory::open(Some(path.clone()));
+        for (at, page, expected) in [
+            (1, ROOT, vec![ROOT]),
+            (2, LOGIN, vec![LOGIN, ROOT]),
+            (3, DASHBOARD, vec![DASHBOARD, LOGIN, ROOT]),
+            (4, LOGIN, vec![LOGIN, DASHBOARD, ROOT]),
+            (5, ROOT, vec![ROOT, LOGIN, DASHBOARD]),
+        ] {
+            history.record_visit(KEY, ROOT, at, None);
+            history.confirm_visit(KEY, ROOT, page, at, None);
+            history.flush();
+            for store in [&history, &BrowserHistory::open(Some(path.clone()))] {
+                assert_eq!(store.completions(KEY, "app.test", 6), expected, "{at}");
+                assert_eq!(urls(store, KEY), [ROOT], "{at}");
+            }
+        }
+        // A failed visit later is no success.
+        history.record_visit(KEY, "https://app.test/other", 6, None);
+        history.record_visit(KEY, ROOT, 7, None);
+        assert_eq!(history.completions(KEY, "app.test", 1), [ROOT]);
+        history.remove(KEY, ROOT);
+        assert!(history.completions(KEY, "app.test", 6).is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Redirected pages share the project's bound, and never push a listed recent out.
+    #[test]
+    fn redirected_pages_stay_within_the_bound_and_leave_the_listed_recents() {
+        let path = temp_file("redirect-bound.json");
+        let _ = std::fs::remove_file(&path);
+        let history = BrowserHistory::open(Some(path.clone()));
+        for at in 0..60 {
+            history.record_visit(KEY, &format!("https://recent.test/{at}"), at, None);
+        }
+        let listed = history.recent(KEY, RECENT_LIMIT - 1);
+        for at in 100..200 {
+            history.record_visit(KEY, "https://app.test/random", at, None);
+            let page = format!("https://app.test/page/{at}");
+            history.confirm_visit(KEY, "https://app.test/random", &page, at, None);
+            assert!(history.lock()[KEY].len() <= MAX_ENTRIES_PER_PROJECT);
+        }
+        history.flush();
+        for store in [&history, &BrowserHistory::open(Some(path.clone()))] {
+            assert_eq!(store.lock()[KEY].len(), MAX_ENTRIES_PER_PROJECT);
+            assert_eq!(store.recent(KEY, RECENT_LIMIT)[1..], listed[..]);
+            let pages = store.completions(KEY, "app.test", MAX_ENTRIES_PER_PROJECT);
+            assert_eq!(pages.len(), MAX_ENTRIES_PER_PROJECT - RECENT_LIMIT);
+            assert_eq!(pages[0], "https://app.test/page/199");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

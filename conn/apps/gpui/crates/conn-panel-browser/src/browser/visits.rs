@@ -41,6 +41,8 @@ pub(super) struct Confirmed {
     pub(super) opened: String,
     /// The page that loaded: the opened address, or where it redirected.
     pub(super) page: String,
+    /// Unix milliseconds of the visit.
+    pub(super) at_ms: i64,
 }
 
 /// The address opened last, and the project it was opened in.
@@ -50,6 +52,8 @@ struct Opened {
     /// `None` until the app names the project.
     project_key: Option<String>,
     environment_hostname: Option<String>,
+    /// Unix milliseconds of opening it, or of asking for it again after it failed.
+    at_ms: i64,
     answer: Answer,
 }
 
@@ -84,6 +88,8 @@ pub(super) struct VisitTracker {
     watched: Option<Watched>,
     /// Which of Chromium's load reports belong to the load asked for last.
     load: PageLoadState,
+    /// The address the document now loading was committed at, before its scripts could change it.
+    committed: Option<String>,
 }
 
 impl VisitTracker {
@@ -135,6 +141,7 @@ impl VisitTracker {
             url: url.to_owned(),
             project_key: self.project_key.clone(),
             environment_hostname: self.environment_hostname.clone(),
+            at_ms,
             answer: Answer::Waiting,
         });
         let visit = Visit {
@@ -164,6 +171,7 @@ impl VisitTracker {
 
     /// The panel asks Chromium for a page: reports of the load before it are late from now on.
     fn load_asked(&mut self) {
+        self.committed = None;
         self.load.begin_attempt();
     }
 
@@ -177,12 +185,17 @@ impl VisitTracker {
         }
     }
 
-    /// The user loads `url`, the page they are on, again. Where the opened address failed, its
+    /// The user loads `url`, the page they are on, again at `at_ms`. Where the opened address failed, its
     /// visit is waited for again. After a network failure that page is Chromium's error page.
-    pub(super) fn retried(&mut self, url: &str) {
+    pub(super) fn retried(&mut self, url: &str, at_ms: i64) {
         self.load_asked();
-        if let Some(opened) = self.opened.as_mut()
-            && let Answer::Stopped(Some(failed)) = &opened.answer
+        let Some(opened) = self.opened.as_mut() else {
+            return;
+        };
+        if opened.answer != Answer::Loaded {
+            opened.at_ms = at_ms;
+        }
+        if let Answer::Stopped(Some(failed)) = &opened.answer
             && (same_address(failed, url) || url.starts_with("chrome-error:"))
         {
             opened.answer = Answer::Waiting;
@@ -194,9 +207,19 @@ impl VisitTracker {
         self.load.stamp()
     }
 
-    /// Takes one of Chromium's load reports. Returns the visit it confirms, once per opened address,
-    /// when the project is known; a visit that waits for the project remembers its page. Neither
-    /// address may have something to hide ([`completable_url`]).
+    /// The main frame committed a new document at `url`. A page can change its address before it
+    /// finishes, so this is the address that is asked for and answered.
+    pub(super) fn document_started(&mut self, url: &str, report: LoadReport) {
+        if report.attempt == self.load.attempt() {
+            self.committed = Some(url.to_owned());
+        }
+        self.load.apply(report);
+    }
+
+    /// Takes a failure or the end of a load. Returns the visit it confirms, once per opened address,
+    /// when the project is known; a visit that waits for the project remembers its page. The page
+    /// is the address its document was committed at. None of the addresses may have something to
+    /// hide ([`completable_url`]): the opened one, that one, and the one the page finished with.
     pub(super) fn load_reported(&mut self, report: LoadReport) -> Option<Confirmed> {
         let succeeded = matches!(
             &report.signal,
@@ -204,9 +227,11 @@ impl VisitTracker {
         );
         let outcome = self.load.apply(report)?;
         let opened = self.opened.as_mut()?;
-        let url = match outcome {
-            LoadOutcome::Loaded { url } | LoadOutcome::Failed(PageFailure::Http { url, .. }) => url,
-            LoadOutcome::Failed(PageFailure::Network(error)) => error.url,
+        let (url, finished) = match outcome {
+            LoadOutcome::Loaded { url } | LoadOutcome::Failed(PageFailure::Http { url, .. }) => {
+                (self.committed.clone()?, url)
+            }
+            LoadOutcome::Failed(PageFailure::Network(error)) => (error.url.clone(), error.url),
         };
         if !is_web_url(&url) || opened.answer == Answer::Loaded {
             return None;
@@ -225,6 +250,7 @@ impl VisitTracker {
         opened.answer = Answer::Loaded;
         // Chromium hides userinfo from the page's address, so the opened one is checked too.
         completable_url(&opened.url)?;
+        completable_url(&finished)?;
         let page = completable_url(&url)?;
         if let Some(project_key) = opened.project_key.clone() {
             return Some(Confirmed {
@@ -232,6 +258,7 @@ impl VisitTracker {
                 environment_hostname: opened.environment_hostname.clone(),
                 opened: opened.url.clone(),
                 page,
+                at_ms: opened.at_ms,
             });
         }
         if let Some(visit) = self
@@ -514,9 +541,19 @@ mod tests {
         assert_eq!(tracker.title_for(PAGE, "Dev"), None);
     }
 
-    /// The page the report confirms.
+    /// The page the report confirms. A document that finishes was committed at the same address.
     fn report(tracker: &mut VisitTracker, signal: LoadSignal) -> Option<String> {
         let report = tracker.load_stamp().report(signal);
+        match &report.signal {
+            LoadSignal::Started => {
+                tracker.document_started("", report);
+                return None;
+            }
+            LoadSignal::Finished { url, .. } if tracker.committed.is_some() => {
+                tracker.committed = Some(url.clone());
+            }
+            _ => {}
+        }
         tracker.load_reported(report).map(|visit| visit.page)
     }
 
@@ -576,12 +613,12 @@ mod tests {
             None
         );
         // Loaded again where it failed, it is the visit's answer after all. Going back is not.
-        tracker.retried(LOGIN);
+        tracker.retried(LOGIN, 9);
         report(&mut tracker, LoadSignal::Started);
         assert!(report(&mut tracker, finished(LOGIN, 200)).is_some());
         tracker.opened(OPENED, 2);
         report(&mut tracker, failed(LOGIN, -102, true));
-        tracker.retried("chrome-error://chromewebdata/");
+        tracker.retried("chrome-error://chromewebdata/", 9);
         report(&mut tracker, LoadSignal::Started);
         assert!(report(&mut tracker, finished(LOGIN, 200)).is_some());
         tracker.opened(OPENED, 2);
@@ -610,9 +647,9 @@ mod tests {
         let stamp = tracker.load_stamp();
         let late = [LoadSignal::Started, finished(PAGE, 200)].map(|signal| stamp.report(signal));
         tracker.opened(OPENED, 6);
-        for report in late {
-            assert_eq!(tracker.load_reported(report), None);
-        }
+        let [started, ended] = late;
+        tracker.document_started(PAGE, started);
+        assert_eq!(tracker.load_reported(ended), None);
         assert_eq!(
             report(&mut tracker, finished(PAGE, 200)),
             None,
@@ -637,7 +674,7 @@ mod tests {
         // A retry of the opened address that works is a success.
         tracker.opened(OPENED, 7);
         report(&mut tracker, failed(PAGE, -102, true));
-        tracker.retried(PAGE);
+        tracker.retried(PAGE, 9);
         report(&mut tracker, LoadSignal::Started);
         assert!(report(&mut tracker, finished(PAGE, 200)).is_some());
     }
@@ -649,7 +686,7 @@ mod tests {
         // The window shows another project before the page answers.
         tracker.set_context(Some("env:/other".to_owned()), Some("other-host".to_owned()));
         let stamp = tracker.load_stamp();
-        tracker.load_reported(stamp.report(LoadSignal::Started));
+        tracker.document_started(PAGE, stamp.report(LoadSignal::Started));
         assert_eq!(
             tracker.load_reported(stamp.report(finished(PAGE, 200))),
             Some(Confirmed {
@@ -657,6 +694,7 @@ mod tests {
                 environment_hostname: None,
                 opened: OPENED.to_owned(),
                 page: PAGE.to_owned(),
+                at_ms: 1,
             })
         );
         assert_eq!(tracker.opened_in(), Some(("env:/repo", None)));
@@ -706,5 +744,44 @@ mod tests {
         let flushed = tracker.set_context(Some("env:/repo".to_owned()), None);
         let pages: Vec<_> = flushed.iter().map(|visit| visit.page.as_deref()).collect();
         assert_eq!(pages, [None, Some(PAGE)]);
+    }
+
+    #[test]
+    fn a_page_that_cleans_its_address_before_it_finishes_does_not_qualify() {
+        const START: &str = "https://a.test/start";
+        const WELCOME: &str = "https://a.test/welcome";
+        let mut tracker = ready();
+        let mut visit = |opened: &str, committed: &str, finish: &str| {
+            tracker.opened(opened, 1);
+            let stamp = tracker.load_stamp();
+            tracker.document_started(committed, stamp.report(LoadSignal::Started));
+            tracker
+                .load_reported(stamp.report(finished(finish, 200)))
+                .map(|visit| visit.page)
+        };
+        for (opened, committed, finish) in [
+            (START, "https://a.test/welcome?tab=1", WELCOME),
+            (START, "https://a.test/welcome?token=synthetic", START),
+            (START, "https://a.test/welcome#part", WELCOME),
+            (START, "https://a.test/reset/x9", WELCOME),
+            // The other way around, and an opened address that hides something.
+            (START, WELCOME, "https://a.test/welcome?tab=1"),
+            (
+                "https://a.test/welcome?tab=1",
+                "https://a.test/welcome?tab=1",
+                WELCOME,
+            ),
+        ] {
+            assert_eq!(
+                visit(opened, committed, finish),
+                None,
+                "{committed} {finish}"
+            );
+        }
+        assert_eq!(visit(START, WELCOME, WELCOME).as_deref(), Some(WELCOME));
+        // The document that loaded counts, not a route its script went on to.
+        let route = "https://a.test/welcome/tour";
+        assert_eq!(visit(START, WELCOME, route).as_deref(), Some(WELCOME));
+        assert_eq!(visit(START, START, route).as_deref(), Some(START));
     }
 }

@@ -149,7 +149,11 @@ enum BrowserOverlayEvent {
         raw: serde_json::Value,
     },
     ToolbarResponse(conn_web::ToolbarResponse),
-    LoadStart(LoadReport),
+    /// The main frame committed a new document, at this address.
+    LoadStart {
+        url: String,
+        report: LoadReport,
+    },
     LoadFailed(LoadReport),
     PreviewResult {
         request_id: String,
@@ -628,6 +632,7 @@ impl BrowserPanel {
                     key,
                     &visit.url,
                     page,
+                    visit.at_ms,
                     self.visits.environment_hostname(),
                 );
             }
@@ -653,6 +658,7 @@ impl BrowserPanel {
                 &visit.project_key,
                 &visit.opened,
                 &visit.page,
+                visit.at_ms,
                 visit.environment_hostname.as_deref(),
             );
         }
@@ -740,8 +746,16 @@ impl BrowserPanel {
     /// Stands in for Chromium loading `url` with `status`: its document starts and finishes.
     #[cfg(any(test, feature = "test-support"))]
     pub fn load_for_test(&mut self, url: &str, status: i32) {
+        self.load_moved_for_test(url, url, status);
+    }
+
+    /// [`Self::load_for_test`] of a document committed at `committed` whose script changes its
+    /// address to `url` before it finishes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn load_moved_for_test(&mut self, committed: &str, url: &str, status: i32) {
         let stamp = self.visits.load_stamp();
-        self.load_reported(stamp.report(LoadSignal::Started));
+        let started = stamp.report(LoadSignal::Started);
+        self.visits.document_started(committed, started);
         self.load_reported(stamp.report(LoadSignal::Finished {
             url: url.to_owned(),
             status,
@@ -758,6 +772,12 @@ impl BrowserPanel {
     #[cfg(any(test, feature = "test-support"))]
     pub fn restart_history_for_test() {
         BrowserHistory::global().restart_for_test();
+    }
+
+    /// The app's history as its file holds it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn history_file_for_test() -> String {
+        BrowserHistory::global().file_for_test()
     }
 
     /// How many addresses this tab was asked to open.
@@ -2411,7 +2431,7 @@ impl BrowserPanel {
 
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
         let url = self.current_url();
-        self.visits.retried(&url);
+        self.visits.retried(&url, now_ms());
         self.user_load = true;
         let first = self.page_use.touch();
         self.use_page(first, cx);
@@ -2698,7 +2718,10 @@ impl BrowserPanel {
                         browser_view.on_load_start(move |url| {
                             start.load_started(url);
                             let report = start_stamp.report(LoadSignal::Started);
-                            let _ = start_tx.send(BrowserOverlayEvent::LoadStart(report));
+                            let _ = start_tx.send(BrowserOverlayEvent::LoadStart {
+                                url: url.to_owned(),
+                                report,
+                            });
                         });
                         let error_tx = overlay_tx.clone();
                         let error_stamp = stamp.clone();
@@ -2840,8 +2863,8 @@ impl BrowserPanel {
                                                 #[cfg(not(feature = "panel-web-toolbar"))]
                                                 let _ = response;
                                             }
-                                            BrowserOverlayEvent::LoadStart(report) => {
-                                                panel.load_reported(report);
+                                            BrowserOverlayEvent::LoadStart { url, report } => {
+                                                panel.visits.document_started(&url, report);
                                                 panel.on_load_start(cx);
                                             }
                                             BrowserOverlayEvent::LoadFailed(report) => {
@@ -3923,7 +3946,7 @@ impl Render for BrowserPanel {
                     &self.load_error_retry_focus,
                     &self.tokens,
                     cx.listener(move |this, _, _, cx| {
-                        this.visits.retried(&retry_url);
+                        this.visits.retried(&retry_url, now_ms());
                         this.user_load = true;
                         #[cfg(any(test, feature = "test-support"))]
                         this.retries_for_test.push(retry_url.clone());

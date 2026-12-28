@@ -898,7 +898,86 @@ fn a_redirects_final_page_completes_and_the_opened_address_stays_a_recent(cx: &m
             BrowserPanelHandle::restart_history_for_test();
             assert_eq!(completions(&key, "docs"), [FINAL], "{name}");
             assert_eq!(urls(&key), recents, "{name}");
+            // Its record is the only place that names it.
+            let file: serde_json::Value =
+                serde_json::from_str(&BrowserPanelHandle::history_file_for_test()).expect("JSON");
+            let project = file["byProjectKey"][&key].to_string();
+            for url in [OPENED, FINAL] {
+                assert_eq!(
+                    project.matches(&format!("\"{url}\"")).count(),
+                    1,
+                    "{project}"
+                );
+            }
         }
+    });
+}
+
+/// An app root that answers, then redirects to a login, then to a dashboard: the page it led to
+/// last comes first and is what Enter takes, and the earlier ones stay.
+#[gpui_kit::test]
+fn a_changing_redirect_completes_its_newest_page_first(cx: &mut TestAppContext) {
+    const ROOT: &str = "https://app.test/";
+    const LOGIN: &str = "https://app.test/login";
+    const DASHBOARD: &str = "https://app.test/dashboard";
+    in_each_toolbar(cx, |cx, name| {
+        let key = format!("changing/{name}");
+        let (window, app) = mount_cloned_app(cx, &key);
+        let page = open_page(cx, window, &app, "thread-selected", "about:blank");
+        for landed in [ROOT, LOGIN, DASHBOARD] {
+            // Visits are a millisecond apart at least, as anyone's are.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            with_page(cx, &page, |panel, cx| {
+                panel.navigate(ROOT, cx);
+                panel.load_for_test(landed, 200);
+            });
+        }
+        for restarted in [false, true] {
+            if restarted {
+                BrowserPanelHandle::restart_history_for_test();
+            }
+            assert_eq!(completions(&key, "app"), [DASHBOARD, LOGIN, ROOT], "{name}");
+            assert_eq!(urls(&key), [ROOT], "{name}");
+        }
+        let input = address_input(cx, &app, &page);
+        type_address(cx, window, &input, "app");
+        assert_eq!(
+            cx.read(|cx| input.read(cx).value().to_string()),
+            "app.test/dashboard",
+            "{name}"
+        );
+    });
+}
+
+/// A redirect to an address with a query or fragment that the page's script takes out before the
+/// page finishes: neither the short address nor the opened one loaded.
+#[gpui_kit::test]
+fn a_redirect_that_cleans_its_address_does_not_complete(cx: &mut TestAppContext) {
+    const START: &str = "https://a.test/start";
+    const WELCOME: &str = "https://a.test/welcome";
+    in_each_toolbar(cx, |cx, name| {
+        let key = format!("cleaned/{name}");
+        let (window, app) = mount_cloned_app(cx, &key);
+        let page = open_page(cx, window, &app, "thread-selected", "about:blank");
+        for part in ["?tab=1", "?token=synthetic", "#part"] {
+            with_page(cx, &page, |panel, cx| {
+                panel.navigate(START, cx);
+                panel.load_moved_for_test(&format!("{WELCOME}{part}"), WELCOME, 200);
+            });
+            assert!(completions(&key, "a.test").is_empty(), "{name} {part}");
+            BrowserPanelHandle::restart_history_for_test();
+            assert!(completions(&key, "a.test").is_empty(), "{name} {part}");
+            assert_eq!(urls(&key), [START], "{name} {part}");
+        }
+        with_page(cx, &page, |panel, cx| {
+            panel.navigate(START, cx);
+            panel.load_for_test(WELCOME, 200);
+        });
+        assert_eq!(
+            completions(&key, "a.test"),
+            [WELCOME],
+            "{name}: a clean one"
+        );
     });
 }
 
