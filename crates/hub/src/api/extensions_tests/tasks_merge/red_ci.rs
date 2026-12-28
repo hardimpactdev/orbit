@@ -2721,18 +2721,25 @@ async fn a_green_summary_does_not_stand_in_for_the_failed_job_behind_it() {
                 .contains("- lint (failure)")
         );
         assert_eq!(ci_charge(task, HEAD).await.as_deref(), Some("ready"));
-        for (lint, charge) in [
-            (Some("failure"), "ready"),
-            (None, "ready"),
-            (Some("success"), "recovered"),
+        for (lint, workflow, charge) in [
+            (Some("failure"), 7, "ready"),
+            (None, 7, "ready"),
+            // The job is gone, and a newer one of the same name belongs to another workflow's run.
+            (Some("success"), 8, "ready"),
+            (Some("success"), 7, "recovered"),
         ] {
             attempt(lint, "success", &["A"]);
+            github
+                .lock()
+                .unwrap()
+                .workflow_runs
+                .insert("lint", workflow);
             tick().await;
             crate::extensions::settle_background().await;
             assert_eq!(
                 ci_charge(task, HEAD).await.as_deref(),
                 Some(charge),
-                "{lint:?}"
+                "{lint:?} of run {workflow}"
             );
         }
     })

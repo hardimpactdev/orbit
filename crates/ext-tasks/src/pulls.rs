@@ -808,6 +808,7 @@ impl Ci {
                     Some(EvictedCheck {
                         name: run.name.clone(),
                         app: run.app.as_ref().map(|app| app.id),
+                        run: run.workflow_run(),
                         id: Some(run.id?),
                     })
                 })
@@ -820,6 +821,7 @@ impl Ci {
                 Some(EvictedCheck {
                     name: status.context.clone(),
                     app: None,
+                    run: None,
                     id: None,
                 })
             });
@@ -852,9 +854,10 @@ impl Ci {
             && checks.iter().all(|red| match red.id {
                 Some(id) => {
                     let mut attempts = self.reported.iter().filter(|run| {
-                        run.name == red.name && run.app.as_ref().map(|app| app.id) == red.app
+                        run.name == red.name
+                            && run.app.as_ref().map(|app| app.id) == red.app
+                            && run.workflow_run() == red.run
                     });
-                    // Another workflow can have a job of the same name, which must not stand in for this one.
                     attempts.clone().all(passed)
                         && attempts.any(|run| run.id.is_some_and(|newer| newer > id))
                 }
@@ -1598,5 +1601,77 @@ mod tests {
         assert_eq!(ci.early_failures[0].name, "CI and monorepo tooling");
         // Its workflow is known to feed the required aggregate.
         assert_eq!(ci.required_runs, BTreeSet::from([99]));
+    }
+
+    /// The base branch requires only the summary, so nothing but the comparison looks at the failed `lint` behind it. A
+    /// rerun keeps the workflow run and gives the job a new ID.
+    #[test]
+    fn a_job_of_another_workflow_never_stands_in_for_an_evicted_one() {
+        const RUN: u64 = 7;
+        const OTHER: u64 = 8;
+        let group = Commit::parse(&"a".repeat(40)).unwrap();
+        let read = |jobs: &[(&str, u64, u64, &str)]| {
+            let runs = jobs
+                .iter()
+                .map(|(name, run, id, conclusion)| CheckRun {
+                    id: Some(*id),
+                    name: (*name).into(),
+                    status: "completed".into(),
+                    conclusion: Some((*conclusion).into()),
+                    head_sha: group.as_str().into(),
+                    details_url: Some(format!(
+                        "https://github.com/o/r/actions/runs/{run}/job/{id}"
+                    )),
+                    app: Some(crate::github::CheckApp {
+                        id: GITHUB_ACTIONS_APP_ID,
+                        slug: None,
+                    }),
+                })
+                .collect();
+            let required = [RequiredCheck {
+                context: REQUIRED_CHECKS.into(),
+                app_id: Some(i64::try_from(GITHUB_ACTIONS_APP_ID).unwrap()),
+            }];
+            Ci::from_checks("o/r", "main", group.clone(), runs, vec![], &required)
+        };
+        let evicted = read(&[
+            (REQUIRED_CHECKS, RUN, 1, "failure"),
+            ("lint", RUN, 2, "failure"),
+            ("lint", OTHER, 3, "success"),
+        ])
+        .eviction(&group);
+        let summary = (REQUIRED_CHECKS, RUN, 11, "success");
+        let other = ("lint", OTHER, 13, "success");
+        for (case, jobs, repaired) in [
+            ("the job is gone", vec![summary, other], false),
+            (
+                "it is still red",
+                vec![summary, ("lint", RUN, 2, "failure"), other],
+                false,
+            ),
+            (
+                "its rerun failed",
+                vec![summary, ("lint", RUN, 12, "failure"), other],
+                false,
+            ),
+            (
+                "its rerun passed",
+                vec![summary, ("lint", RUN, 12, "success"), other],
+                true,
+            ),
+            (
+                "its rerun passed, the other job did not",
+                vec![
+                    summary,
+                    ("lint", RUN, 12, "success"),
+                    ("lint", OTHER, 13, "failure"),
+                ],
+                true,
+            ),
+        ] {
+            let ci = read(&jobs);
+            assert!(ci.green, "{case}");
+            assert_eq!(ci.repairs(&evicted.checks), repaired, "{case}");
+        }
     }
 }

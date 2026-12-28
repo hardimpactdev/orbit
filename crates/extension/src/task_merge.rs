@@ -235,6 +235,9 @@ pub struct EvictedCheck {
     pub name: String,
     /// The App that reported the check run.
     pub app: Option<u64>,
+    /// The GitHub Actions workflow run of the job. A rerun keeps it, and another workflow with a job of the same name has
+    /// its own.
+    pub run: Option<u64>,
     /// The check run ID, which a newer attempt exceeds. `None` for a commit status, which keeps only its last result.
     pub id: Option<u64>,
 }
