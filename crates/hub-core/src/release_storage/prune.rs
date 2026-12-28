@@ -748,15 +748,10 @@ pub(crate) async fn collect_protected_pins(
                 for record in records {
                     let effective_pkg = record.pipeline.effective_package().to_owned();
                     let pipeline_id = record.pipeline.id.as_str().to_owned();
-                    let delivery_target = record
-                        .pipeline
-                        .delivery
-                        .as_ref()
-                        .map(|d| d.target_id.as_str().to_owned());
+                    let target_id = record.pipeline.delivery_target().to_owned();
                     if let Some(storage) = record.pipeline.storage
                         && let Ok(key) = storage.parsed_artifact_key()
                     {
-                        let target_id = delivery_target.unwrap_or_else(|| pipeline_id.clone());
                         let builtin = ApprovedMacApp::from_slug(&target_id);
                         let mut keys = BTreeSet::from([key.delivered(builtin)]);
                         keys.extend(builtin.map(ArtifactKey::macos_app));

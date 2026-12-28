@@ -48,7 +48,7 @@ impl HostSystem for FakeHost {
 
 fn launch_agent(program: &[&str], env: &[(&str, &str)]) -> Descriptor {
     Descriptor {
-        source: "/Users/nick/Library/LaunchAgents/com.nckrtl.conn-server.plist".into(),
+        source: "/Users/nick/Library/LaunchAgents/dev.hardimpact.conn.server.plist".into(),
         program: program.iter().map(|s| (*s).to_owned()).collect(),
         environment: env
             .iter()
@@ -403,23 +403,25 @@ fn a_systemd_unit_names_the_program_account_and_environment() {
 }
 
 #[test]
-fn host_discovery_reads_the_current_and_every_earlier_launchd_label() {
-    for label in ["dev.hardimpact.conn.server", "com.nckrtl.conn-server"] {
-        let dir = tempfile::tempdir().unwrap();
-        for name in [label, "dev.hardimpact.conn.server-reload", "com.example"] {
-            std::fs::write(dir.path().join(format!("{name}.plist")), "").unwrap();
-        }
-        assert_eq!(
-            launchd_plists(dir.path()).collect::<Vec<_>>(),
-            [dir.path().join(format!("{label}.plist"))]
-        );
+fn host_discovery_reads_only_the_current_launchd_label() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "com.nckrtl.conn-server",
+        "dev.hardimpact.conn.server-reload",
+        "com.example",
+    ] {
+        std::fs::write(dir.path().join(format!("{name}.plist")), "").unwrap();
     }
+    assert_eq!(launchd_plist(dir.path()), None);
+    let plist = dir.path().join("dev.hardimpact.conn.server.plist");
+    std::fs::write(&plist, "").unwrap();
+    assert_eq!(launchd_plist(dir.path()), Some(plist));
 }
 
 #[test]
 fn a_launchd_job_names_the_program_and_environment() {
     let job = json!({
-        "Label": "com.nckrtl.conn-server",
+        "Label": "dev.hardimpact.conn.server",
         "ProgramArguments": ["/Applications/Conn Server.app/Contents/MacOS/conn-server", "serve"],
         "EnvironmentVariables": {"CONN_HOME": "/Users/nick/.conn"}
     });

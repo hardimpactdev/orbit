@@ -57,6 +57,8 @@ pub(super) const MAX_CEF_SIGNED_ZIP_BYTES_LOCAL: u64 = MAX_CEF_SIGNED_ZIP_BYTES;
 const MAX_CEF_EXTRACTED_BYTES_LOCAL: u64 = MAX_CEF_EXTRACTED_BYTES;
 
 const SCRIPT_RECEIPT_SCHEMA_VERSION: u64 = 2;
+/// The receipt's statement that Conn's own `.app` signing is on, which a runtime receipt never says.
+const CONN_APP_SIGNING_FIELD: &str = "conn_app_signing_enabled";
 const EXPECTED_SCRIPT_TARGET: &str = "conn-cef-runtime-darwin-arm64";
 const SCRIPT_IN_NAME: &str = "mini_sign_chromium_runtime.py";
 const UPSTREAM_IN_NAME: &str = "cef-upstream.tar.bz2";
@@ -290,17 +292,40 @@ fn is_supported_python_version(output: &str) -> bool {
     major == 3 && minor >= 9
 }
 
+/// The embedded script as the Agent runs it: its receipt states Conn's `.app` signing under [`CONN_APP_SIGNING_FIELD`].
+///
+/// The script is the desktop client's, whose own runtime builder shares the constant, and names the member itself. The
+/// Agent owns the receipt it asks for, so it sets that one name. A script that does not write the constant to exactly one
+/// quoted member is refused before anything runs.
+fn chromium_script() -> Result<String, ActionError> {
+    const VALUE: &str = "\": CONN_MAC_APP_SIGNING_ENABLED,";
+    let unexpected = || {
+        ActionError::coded(
+            error_code::SIGN_FAILED,
+            "embedded mini_sign_chromium_runtime.py does not state Conn app signing exactly once",
+        )
+    };
+    let script = std::str::from_utf8(EMBEDDED_MINI_SIGN_CHROMIUM_PY).map_err(|_| unexpected())?;
+    let (before, after) = script.split_once(VALUE).ok_or_else(unexpected)?;
+    let (before, member) = before.rsplit_once('"').ok_or_else(unexpected)?;
+    let is_name = |b: u8| b.is_ascii_lowercase() || b == b'_';
+    if after.contains(VALUE) || member.is_empty() || !member.bytes().all(is_name) {
+        return Err(unexpected());
+    }
+    Ok(format!("{before}\"{CONN_APP_SIGNING_FIELD}{VALUE}{after}"))
+}
+
 fn stage_embedded_chromium_script(scratch: &SigningScratch) -> Result<PathBuf, ActionError> {
+    let script = chromium_script()?;
     let mut file = scratch
         .create_in_file(SCRIPT_IN_NAME)
         .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
-    file.write_all(EMBEDDED_MINI_SIGN_CHROMIUM_PY)
-        .map_err(|_| {
-            ActionError::coded(
-                error_code::SIGN_FAILED,
-                "failed to stage embedded mini_sign_chromium_runtime.py",
-            )
-        })?;
+    file.write_all(script.as_bytes()).map_err(|_| {
+        ActionError::coded(
+            error_code::SIGN_FAILED,
+            "failed to stage embedded mini_sign_chromium_runtime.py",
+        )
+    })?;
     scratch
         .seal_in_file_fd(&file)
         .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
@@ -481,10 +506,10 @@ fn validate_script_receipt(
             "Chromium script receipt did not confirm library_validation_intact=true",
         ));
     }
-    if req_bool("commander_app_signing_enabled")? {
+    if req_bool(CONN_APP_SIGNING_FIELD)? {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "Chromium script receipt unexpectedly reported commander_app_signing_enabled=true",
+            "Chromium script receipt unexpectedly reported conn_app_signing_enabled=true",
         ));
     }
     let top_entitlements = obj
@@ -1773,6 +1798,8 @@ mod tests {
         tamper_receipt_zip_sha: bool,
         receipt_disable_lv: bool,
         receipt_extra_entitlement: bool,
+        /// Members that state Conn app signing in place of the one the staged script writes.
+        app_signing_members: Option<Vec<(String, Value)>>,
         inject_extra_top_entry: Option<(String, Vec<u8>)>,
         inject_zip_symlink: bool,
         override_entitlements: Option<String>,
@@ -1979,7 +2006,7 @@ mod tests {
                 })
                 .collect();
 
-            let receipt = json!({
+            let mut receipt = json!({
                 "schema_version": SCRIPT_RECEIPT_SCHEMA_VERSION,
                 "target": EXPECTED_SCRIPT_TARGET,
                 "cache_key": format!("{CEF_VERSION}-{CEF_PLATFORM}"),
@@ -1992,7 +2019,6 @@ mod tests {
                 } else {
                     json!([])
                 },
-                "commander_app_signing_enabled": false,
                 "production_rollout_gate": "pending_packaged_same_team_guest_proof",
                 "cef_version": CEF_VERSION,
                 "cef_platform": CEF_PLATFORM,
@@ -2005,6 +2031,15 @@ mod tests {
                 "signed_extracted_bytes": extracted_bytes,
                 "signed_targets": signed_targets,
             });
+            let members = self.faults.app_signing_members.clone().unwrap_or_else(|| {
+                vec![(
+                    app_signing_member(&chromium_script().unwrap()),
+                    json!(false),
+                )]
+            });
+            for (member, value) in members {
+                receipt[member] = value;
+            }
             (zip_bytes, receipt)
         }
     }
@@ -2130,8 +2165,8 @@ mod tests {
                         "embedded script must be staged under root-owned immutable in/"
                     );
                     assert_eq!(
-                        fs::read(script_path).unwrap(),
-                        EMBEDDED_MINI_SIGN_CHROMIUM_PY,
+                        fs::read_to_string(script_path).unwrap(),
+                        chromium_script().unwrap(),
                         "staged script bytes must match compiled-in mini_sign_chromium_runtime.py"
                     );
                     assert_eq!(args.get(2).map(String::as_str), Some("--team-id"));
@@ -2299,6 +2334,99 @@ mod tests {
             output_object: ObjectKey::parse("sign-out-cef0001").unwrap(),
         };
         serde_json::to_value(SignOrder::Chromium(order)).unwrap()
+    }
+
+    /// The receipt member `script` states Conn app signing under.
+    fn app_signing_member(script: &str) -> String {
+        let (before, _) = script
+            .split_once("\": CONN_MAC_APP_SIGNING_ENABLED,")
+            .expect("the script states Conn app signing");
+        before.rsplit_once('"').expect("a quoted member").1.into()
+    }
+
+    /// The script the Agent runs is the embedded one but for the name of that one member.
+    #[test]
+    fn the_staged_script_states_app_signing_under_the_current_name_alone() {
+        let embedded = std::str::from_utf8(EMBEDDED_MINI_SIGN_CHROMIUM_PY).unwrap();
+        let staged = chromium_script().unwrap();
+        assert_eq!(app_signing_member(&staged), CONN_APP_SIGNING_FIELD);
+        assert!(staged.contains("\nCONN_MAC_APP_SIGNING_ENABLED = False\n"));
+        let changed: Vec<_> = embedded
+            .lines()
+            .zip(staged.lines())
+            .filter(|(before, after)| before != after)
+            .collect();
+        assert!(changed.len() <= 1, "{changed:?}");
+        assert_eq!(embedded.lines().count(), staged.lines().count());
+        assert_eq!(
+            staged.replace(
+                &format!("\"{CONN_APP_SIGNING_FIELD}\": "),
+                &format!("\"{}\": ", app_signing_member(embedded)),
+            ),
+            embedded
+        );
+    }
+
+    #[test]
+    fn a_receipt_states_app_signing_as_off_under_the_current_name_or_is_refused() {
+        let upstream = b"synthetic-cef-upstream-tar-bz2-payload";
+        let upstream_sha = sha256_bytes(upstream);
+        let user = mini_root_host().primary_user.expect("primary user");
+        let sign = |members: Option<Vec<(String, Value)>>| {
+            let objects = FakeObjects::with_input("sign-in-cef00001", upstream.to_vec());
+            let runner = FakeChromiumRunner::with_faults(
+                &upstream_sha,
+                ChromiumFaults {
+                    app_signing_members: members,
+                    ..ChromiumFaults::default()
+                },
+            );
+            let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
+            let result = run_chromium_sign_body(
+                synthetic_chromium_order(upstream),
+                &objects,
+                &scratch,
+                ToolContext {
+                    runner: &runner,
+                    user: &user,
+                    tmp_dir: &scratch.tmp_dir,
+                },
+                TEST_TEAM_ID,
+                &RunControls::default(),
+                UpstreamPin {
+                    sha256: &upstream_sha,
+                    bytes: upstream.len() as u64,
+                    enforce_pinned_notices: false,
+                },
+            );
+            let uploaded = !objects.out_bucket.borrow().is_empty();
+            assert_eq!(result.is_ok(), uploaded);
+            result.map(drop).map_err(|err| err.code().to_owned())
+        };
+        let current = |value: Value| (CONN_APP_SIGNING_FIELD.to_owned(), value);
+        assert_eq!(sign(None), Ok(()));
+        assert_eq!(sign(Some(vec![current(json!(false))])), Ok(()));
+
+        let missing = Err(error_code::VERIFY_FAILED.to_owned());
+        assert_eq!(sign(Some(vec![])), missing);
+        // The member the embedded script names, while it is another one, counts as little as any other.
+        let embedded =
+            app_signing_member(std::str::from_utf8(EMBEDDED_MINI_SIGN_CHROMIUM_PY).unwrap());
+        for name in [embedded, "other_app_signing_enabled".to_owned()] {
+            if name == CONN_APP_SIGNING_FIELD {
+                continue;
+            }
+            let other = (name, json!(false));
+            assert_eq!(sign(Some(vec![other.clone()])), missing);
+            for malformed in [json!(null), json!("false"), json!(0), json!([])] {
+                let members = vec![current(malformed), other.clone()];
+                assert_eq!(sign(Some(members)), missing);
+            }
+        }
+        assert_eq!(
+            sign(Some(vec![current(json!(true))])),
+            Err(error_code::POLICY_VIOLATION.to_owned())
+        );
     }
 
     #[test]

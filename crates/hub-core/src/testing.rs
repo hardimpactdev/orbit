@@ -434,3 +434,48 @@ pub fn file_builder(
         });
     })
 }
+
+/// Saves `pipelines` unchecked, as a release that knew other names for the built-in targets left them, and upgrades the
+/// database to the present names.
+pub async fn upgrade_mac_app_names(pipelines: &[crate::release_pipelines::ReleasePipeline]) {
+    for pipeline in pipelines {
+        crate::db::sql(
+            "INSERT OR REPLACE INTO release_pipelines (id, kind, enabled, repository, config_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .expect("prepare pipeline")
+        .bind(pipeline.id.as_str())
+        .bind(pipeline.kind.as_str())
+        .bind(i64::from(pipeline.enabled))
+        .bind(&pipeline.source.repository)
+        .bind(serde_json::to_string(pipeline).expect("encode pipeline"))
+        .bind(crate::db::ts(chrono::Utc::now()))
+        .statement()
+        .await
+        .expect("save pipeline");
+    }
+    crate::db::sql("DELETE FROM migrations WHERE migration = '2026_12_28_110000_mac_app_names'")
+        .expect("prepare migration record")
+        .statement()
+        .await
+        .expect("forget migration");
+    crate::app::migrate().await.expect("migrate");
+}
+
+/// Imports `pipelines` as a start of the Hub does from the file an operator manages.
+pub async fn import_managed_pipelines(pipelines: &[crate::release_pipelines::ReleasePipeline]) {
+    use crate::release_pipelines::{
+        RELEASE_PIPELINES_SCHEMA_VERSION, ReleasePipelinesFile, RolloutConfig,
+        import_file_from_path,
+    };
+    let file = ReleasePipelinesFile {
+        schema: RELEASE_PIPELINES_SCHEMA_VERSION,
+        rollout: RolloutConfig::default(),
+        pipelines: pipelines.to_vec(),
+    };
+    let path = std::env::temp_dir().join(format!("pipelines-{}.toml", uuid::Uuid::new_v4()));
+    std::fs::write(&path, toml::to_string(&file).expect("encode file")).expect("write file");
+    let imported = import_file_from_path(&path).await;
+    let _ = std::fs::remove_file(&path);
+    imported.expect("import file");
+}

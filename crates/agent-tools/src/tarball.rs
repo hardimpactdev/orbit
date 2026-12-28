@@ -36,7 +36,7 @@ pub struct ReleaseInput {
     pub manifest: Option<ManifestIdentity>,
 }
 
-/// A pin's promoted release manifest entry identity (`technician`, `linux-x86_64`), checked when present: the platform
+/// A pin's promoted release manifest entry identity (`agent`, `linux-x86_64`), checked when present: the platform
 /// before anything is downloaded, the unpacked executable's digest before it can be activated, and the component by the
 /// Tool that knows which one it installs.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

@@ -1711,9 +1711,9 @@ fn write_app_retained_dir(
         .expect("chmod 0600");
 
     let bundle_kind = if target == "commander" {
-        "conn_gpui"
+        "conn"
     } else {
-        "station"
+        "conn_server"
     };
     let binding = json!({
         "schema_version": 1,
@@ -2206,7 +2206,7 @@ async fn scoped_local_prune_for_conn_mac_never_touches_conn_server_directories()
                 &root,
                 sta_op,
                 "agent-station",
-                "com.nckrtl.conn-server",
+                "dev.hardimpact.conn.server",
                 &commit_sha(0x20 + idx),
                 format!("PK\x03\x04conn-server-{idx}").as_bytes(),
                 idx,
@@ -2292,7 +2292,7 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_orbi
                 let filename = "conn-macos-arm64.zip";
                 let bytes = format!("PK\x03\x04conn-mac-release-{idx}").into_bytes();
                 let digest = sha256_hex(&bytes);
-                let file_path = tmp.path().join(format!("commander-{idx}.zip"));
+                let file_path = tmp.path().join(format!("conn-{idx}.zip"));
                 std::fs::write(&file_path, &bytes).expect("write");
 
                 let pub_time = base_time + TimeDelta::minutes(i64::from(idx));
@@ -2321,8 +2321,8 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_orbi
                 .expect("insert workstation");
             let tool = db::tools::ensure_orbit_app_enrolled(
                 "workstation-mac-1",
-                "commander",
-                Some("Commander"),
+                "conn",
+                Some("Conn for Mac"),
                 base_time,
             )
             .await
@@ -2445,16 +2445,16 @@ async fn max5_pruner_protects_conn_server_revisions_from_orbit_conn_server_tool(
             // Publish 9 Conn Server releases: r1 (oldest) .. r9 (newest), all past grace window.
             // Top-5 = r5..r9.
             // r1: unpinned -> MUST BE PRUNED.
-            // r2: referenced by `tools.previous_version` (package = 'station') -> KEPT.
-            // r3: referenced by `tools.installed_version` (package = 'station') -> KEPT.
-            // r4: referenced by `tools.desired_version` (package = 'station') -> KEPT.
+            // r2: referenced by `tools.previous_version` (package = 'conn_server') -> KEPT.
+            // r3: referenced by `tools.installed_version` (package = 'conn_server') -> KEPT.
+            // r4: referenced by `tools.desired_version` (package = 'conn_server') -> KEPT.
             let mut shas = Vec::new();
             for idx in 1u8..=9 {
                 let commit = commit_sha(0x70 + idx);
                 let filename = "conn-server-macos-arm64.zip";
                 let bytes = format!("PK\x03\x04conn-server-release-{idx}").into_bytes();
                 let digest = sha256_hex(&bytes);
-                let file_path = tmp.path().join(format!("station-{idx}.zip"));
+                let file_path = tmp.path().join(format!("conn-server-{idx}.zip"));
                 std::fs::write(&file_path, &bytes).expect("write");
 
                 let pub_time = base_time + TimeDelta::minutes(i64::from(idx));
@@ -2481,7 +2481,7 @@ async fn max5_pruner_protects_conn_server_revisions_from_orbit_conn_server_tool(
                 .expect("insert workstation");
             let tool = db::tools::ensure_orbit_app_enrolled(
                 "workstation-mac-2",
-                "station",
+                "conn_server",
                 Some("Conn Server"),
                 base_time,
             )
@@ -2928,8 +2928,8 @@ async fn pruner_scopes_delivery_pins_to_the_one_storage_key_of_a_product() {
             .unwrap();
         // The first two names are the slugs `tools.package` holds for the built-in apps.
         for (idx, (app, key)) in (0x22u8..).zip([
-            ("commander", "macos/conn"),
-            ("station", "macos/conn-server"),
+            ("conn", "macos/conn"),
+            ("conn_server", "macos/conn-server"),
             ("agent", "macos/agent"),
         ]) {
             let installed = commit_sha(idx);
@@ -3213,7 +3213,7 @@ async fn no_prune_touches_a_retired_key() {
 async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
     use crate::release_pipelines::{
         NodeSelector, PipelineDelivery, PipelineKind, PipelineSigning, PipelineSource,
-        PipelineStorage, ReleasePipeline, upsert_release_pipeline,
+        PipelineStorage, ReleasePipeline,
     };
     use orbit_proto::macos_app_install::MacAppInstallScope;
     use orbit_proto::macos_signing::TargetId;
@@ -3241,7 +3241,7 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
             )
             .await
             .expect("configure S3");
-            upsert_release_pipeline(&ReleasePipeline {
+            let pipeline = ReleasePipeline {
                 id: TargetId::parse("server-mac").unwrap(),
                 kind: PipelineKind::MacosApp,
                 enabled: true,
@@ -3284,9 +3284,11 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
                     restart_if_running: true,
                 }),
                 ios_delivery: None,
-            })
-            .await
-            .expect("upsert pipeline");
+            };
+            // Every start of the Hub imports the operator's file again.
+            let start = async || {
+                testing::import_managed_pipelines(std::slice::from_ref(&pipeline)).await;
+            };
 
             // r0 is the rollback, r2 runs, r3 is wanted and r5 is the newest. Nothing holds r1 and r4.
             let dest = mock.destination();
@@ -3356,6 +3358,14 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
             };
             want(3).await;
 
+            // The release before recorded the installs under the pipeline's id, and `station` as the target.
+            testing::upgrade_mac_app_names(std::slice::from_ref(&pipeline)).await;
+            start().await;
+            assert_eq!(
+                db::tools::get(tool.id).await.unwrap().unwrap().package,
+                "server-mac"
+            );
+
             let pinned = async || {
                 super::prune::collect_protected_pins(&PruneOptions::default())
                     .await
@@ -3379,6 +3389,7 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
                 ..options.clone()
             };
             for prune in [&targeted, &options] {
+                start().await;
                 let report = run_prune(Some(&mock.client), prune).await;
                 assert!(report.errors.is_empty(), "{:?}", report.errors);
                 assert_eq!(in_s3(), [true, false, true, true, false, true]);
@@ -3390,6 +3401,7 @@ async fn prune_keeps_what_a_configured_builtin_delivery_installed() {
                 .unwrap();
             assert_eq!(pinned().await, revisions(&[2, 5]));
             for prune in [&targeted, &options] {
+                start().await;
                 let report = run_prune(Some(&mock.client), prune).await;
                 assert!(report.errors.is_empty(), "{:?}", report.errors);
                 assert_eq!(in_s3(), [false, false, true, false, false, true]);
@@ -3873,9 +3885,9 @@ async fn pruner_protects_desired_installed_and_previous_versions_from_orbit_app_
         let ext_prev_sha = commit_sha(0x44);
         let ext_inst_sha = commit_sha(0x55);
 
-        // Built-in `commander` Orbit app tool row.
+        // Built-in `conn` Orbit app tool row.
         let cmd =
-            db::tools::ensure_orbit_app_enrolled("mac-prune", "commander", Some("Commander"), now)
+            db::tools::ensure_orbit_app_enrolled("mac-prune", "conn", Some("Conn for Mac"), now)
                 .await
                 .unwrap();
         db::tools::mark_orbit_app_installed(cmd.id, &prev_sha, None, false, now)

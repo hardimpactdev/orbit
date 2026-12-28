@@ -49,9 +49,7 @@ use zeroize::Zeroizing;
 
 use super::cli::{DisplayPreset, GUEST_CONN_PORT, VmpalCommand};
 use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
-use super::guest::{
-    GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_LEGACY_LAUNCH_AGENT, GUEST_CONN_STATE, GuestFile, GuestVm,
-};
+use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GuestFile, GuestVm};
 use super::names::{clone_name, is_converge_clone, orbit_clone_instance, validate_template_name};
 use super::parse::{
     VmEntry, is_vm_limit_error, orphans, parse_info, parse_list, parse_status, stopped_identity,
@@ -128,42 +126,36 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONN_READY_SECS: u32 = 45;
 const CONN_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Sets `label` to the Conn Server job this guest has: `$1`, or the earlier label `$2` when only that one is installed.
-/// Without either plist in the standard folder, the loaded job decides.
-macro_rules! select_conn_label {
+/// Names the guest's Conn Server job, whose label is `$1`.
+macro_rules! conn_job {
     () => {
         r#"uid=$(/usr/bin/id -u)
 domain="gui/$uid"
-home=${HOME:-$(cd ~ && pwd)}
-agents="$home/Library/LaunchAgents"
-loaded() { /bin/launchctl print "$domain/$1" >/dev/null 2>&1; }
 label=$1
-if [ ! -f "$agents/$1.plist" ]; then
-    if [ -f "$agents/$2.plist" ] || { ! loaded "$1" && loaded "$2"; }; then
-        label=$2
-    fi
-fi
 "#
     };
 }
 
 /// Restarts the guest's Conn Server job on a fresh state folder, so it starts again with the model environment in place
-/// and generates its own environment id and signing keys. `$1` and `$2` are the job labels
-/// [`select_conn_label`] chooses from and `$3` is the state folder.
+/// and generates its own environment id and signing keys. `$1` is the job label and
+/// `$2` the state folder.
 ///
 /// Every clone of a template starts with the template's state, so two clones would share one environment id and the
 /// Hub's unique constraint would refuse the second. Unload the model.env watcher first so its
 /// pending kickstart cannot kill the new server. Re-registering the server clears launchd's throttle.
 ///
-/// `$4` = `scrub` seals a template instead: the server stays unloaded, and its state, the Instance files and the
+/// `$3` = `scrub` seals a template instead: the server stays unloaded, and its state, the Instance files and the
 /// managed proxy block that [`INSTALL_FILES`] wrote to `.zshenv` are removed. Remote Control keeps `config.json`, the
 /// template's own switch, and the socket launchd listens on.
 ///
-/// `$4` = `keep` restarts a woken clone's server on the state it has, so its environment id, keys and threads survive.
+/// `$3` = `keep` restarts a woken clone's server on the state it has, so its environment id, keys and threads survive.
 const CONN_RESTART_SCRIPT: &str = concat!(
     "set -eu\n",
-    select_conn_label!(),
-    r#"state=$3
+    conn_job!(),
+    r#"home=${HOME:-$(cd ~ && pwd)}
+agents="$home/Library/LaunchAgents"
+loaded() { /bin/launchctl print "$domain/$1" >/dev/null 2>&1; }
+state=$2
 plist="$agents/$label.plist"
 reload_label="${label}-reload"
 reload_plist="$agents/$reload_label.plist"
@@ -193,14 +185,14 @@ if [ -f "$plist" ]; then
         reload_was_loaded=1
         unload "$reload_label" 60 || { echo "Conn reload job still loaded" >&2; exit 1; }
     fi
-    if [ "${4:-}" = scrub ]; then
+    if [ "${3:-}" = scrub ]; then
         unload "$label" 100
     else
         unload "$label" 100 || true
     fi
 fi
-[ "${4:-}" = keep ] || /bin/rm -rf -- "$state"
-if [ "${4:-}" = scrub ]; then
+[ "${3:-}" = keep ] || /bin/rm -rf -- "$state"
+if [ "${3:-}" = scrub ]; then
     [ -f "$plist" ] && ! loaded "$label" && ! loaded "$reload_label" || exit 1
     /bin/rm -f -- "$home/.config/orbit/instance" "$home/.config/orbit/model.env" "$home/.codex/config.toml"
     /bin/rm -f -- "$home/.orbit/remote-control/hub.pub" "$home/.orbit/remote-control/instance.json"
@@ -227,9 +219,9 @@ if [ "$reload_was_loaded" = 1 ]; then
 fi"#
 );
 
-/// Starts the guest's Conn Server job unless it already runs. `$1` and `$2` are the job labels.
+/// Starts the guest's Conn Server job unless it already runs. `$1` is the job label.
 const CONN_WAKE_SCRIPT: &str = concat!(
-    select_conn_label!(),
+    conn_job!(),
     r#"exec /bin/launchctl kickstart "$domain/$label""#
 );
 
@@ -1170,7 +1162,6 @@ fn restart_conn(host: &dyn Host, name: &str, state: ConnState) -> Result<(), Str
         CONN_RESTART_SCRIPT,
         "orbit-guest",
         GUEST_CONN_LAUNCH_AGENT,
-        GUEST_CONN_LEGACY_LAUNCH_AGENT,
         GUEST_CONN_STATE,
     ];
     if state == ConnState::Kept {
@@ -1426,7 +1417,6 @@ fn wake_environment(host: &dyn Host, name: &str) -> Result<conn_guest::Environme
                 CONN_WAKE_SCRIPT,
                 "orbit-guest",
                 GUEST_CONN_LAUNCH_AGENT,
-                GUEST_CONN_LEGACY_LAUNCH_AGENT,
             ],
         );
         let _ = host.run(&kickstart);
@@ -3120,7 +3110,7 @@ fi"#,
         let output = shell
             .current_dir(root)
             .env("STATE", &state)
-            .args(["-c", &script, "orbit-guest", "server", "old"])
+            .args(["-c", &script, "orbit-guest", "server"])
             .arg(&state)
             .args(keep.then_some("keep"))
             .output()
@@ -3174,51 +3164,21 @@ fi"#,
     }
 
     #[test]
-    fn restart_uses_the_earlier_label_and_its_watcher_when_only_that_is_installed() {
-        assert_eq!(
-            restart_trace(&["old", "old-reload"], false),
-            "bootout gui/501/old-reload\nunload old-reload\nsleep\n\
-             bootout gui/501/old\nunload old\nsleep\n\
-             bootstrap old.plist\nkickstart gui/501/old\nbootstrap old-reload.plist\n"
-        );
-    }
-
-    #[test]
-    fn wake_starts_whichever_conn_label_is_installed_or_loaded() {
-        for (plists, loaded, expected) in [
-            (&["server"][..], "", "server"),
-            (&["old"], "", "old"),
-            (&["server", "old"], "old", "server"),
-            (&[], "old", "old"),
-            (&[], "", "server"),
-        ] {
-            let home = tempfile::tempdir().unwrap();
-            let agents = home.path().join("Library/LaunchAgents");
-            std::fs::create_dir_all(&agents).unwrap();
-            for label in plists {
-                std::fs::write(agents.join(format!("{label}.plist")), "").unwrap();
-            }
-            std::fs::write(
-                home.path().join("launchctl"),
-                r#"if [ "$1" = print ]; then [ "$2" = "gui/501/$LOADED" ]; else echo "$*"; fi"#,
-            )
+    fn wake_starts_the_conn_job() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("launchctl"), r#"echo "$*""#).unwrap();
+        let script = CONN_WAKE_SCRIPT
+            .replace("/bin/launchctl", "/bin/sh ./launchctl")
+            .replace("/usr/bin/id -u", "echo 501");
+        let output = std::process::Command::new("/bin/sh")
+            .current_dir(home.path())
+            .args(["-c", &script, "orbit-guest", "server"])
+            .output()
             .unwrap();
-            let script = CONN_WAKE_SCRIPT
-                .replace("/bin/launchctl", "/bin/sh ./launchctl")
-                .replace("/usr/bin/id -u", "echo 501");
-            let output = std::process::Command::new("/bin/sh")
-                .current_dir(home.path())
-                .env("HOME", home.path())
-                .env("LOADED", loaded)
-                .args(["-c", &script, "orbit-guest", "server", "old"])
-                .output()
-                .unwrap();
-            assert_eq!(
-                String::from_utf8(output.stdout).unwrap(),
-                format!("kickstart gui/501/{expected}\n"),
-                "{plists:?} {loaded}"
-            );
-        }
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "kickstart gui/501/server\n"
+        );
     }
 
     #[test]
@@ -3238,11 +3198,7 @@ fi"#,
         // The script gets the job label and the state folder as arguments, never spliced into its text.
         assert_eq!(
             restart[4..],
-            [
-                "dev.hardimpact.conn.server",
-                "com.nckrtl.conn-server",
-                "/opt/conn-server/state"
-            ]
+            ["dev.hardimpact.conn.server", "/opt/conn-server/state"]
         );
         assert_eq!(restart[2], CONN_RESTART_SCRIPT);
         // The server restarts before readiness is awaited and before the environment id is read.

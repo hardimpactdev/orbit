@@ -2963,19 +2963,22 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             .await
             .unwrap();
 
-        // Unknown Orbit macOS app package is rejected with 422 tool.package_invalid.
-        let (status, answer) = post(
-            &state,
-            "/api/v1/tools",
-            json!({
-                "node": "mac-dev",
-                "manager": "orbit",
-                "package": "unknown-app",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
-        assert_eq!(answer["error"]["code"], "tool.package_invalid");
+        // Unknown Orbit macOS app packages, also the ones the built-in apps had before, are rejected with 422
+        // tool.package_invalid.
+        for package in ["unknown-app", "commander", "station"] {
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({
+                    "node": "mac-dev",
+                    "manager": "orbit",
+                    "package": package,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert_eq!(answer["error"]["code"], "tool.package_invalid", "{package}");
+        }
 
         // Supplying desired_version or release on a declarative Orbit macOS app is rejected.
         let (status, answer) = post(
@@ -2984,7 +2987,7 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             json!({
                 "node": "mac-dev",
                 "manager": "orbit",
-                "package": "commander",
+                "package": "conn",
                 "desired_version": "1.0.0",
             }),
         )
@@ -2992,21 +2995,21 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert_eq!(answer["error"]["code"], "tool.package_invalid");
 
-        // Built-in `commander` enrolls declaratively without NATS and wakes delivery with force = true.
+        // Built-in `conn` enrolls declaratively without NATS and wakes delivery with force = true.
         let (status, answer) = post(
             &state,
             "/api/v1/tools",
             json!({
                 "node": "mac-dev",
                 "manager": "orbit",
-                "package": "commander",
+                "package": "conn",
             }),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{answer}");
         let cmd_id = answer["data"]["id"].as_i64().unwrap();
         assert_eq!(answer["data"]["manager"], "orbit");
-        assert_eq!(answer["data"]["package"], "commander");
+        assert_eq!(answer["data"]["package"], "conn");
         assert_eq!(answer["data"]["display_name"], "Conn for Mac");
         assert_eq!(answer["data"]["status"], "pending");
         assert_eq!(answer["data"]["owned"], true);
@@ -3194,7 +3197,8 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(answer["data"]["package"], "canonical-pkg");
         assert_eq!(answer["data"]["display_name"], "Alias App");
 
-        // Disabled built-in override keyed via `delivery.target_id = "station"` blocks enrolling `"station"`.
+        // A disabled built-in override an earlier release saved as `station` blocks enrolling `"conn_server"` after the
+        // upgrade. Nobody can save one under that name any more.
         let disabled_conn_server = ReleasePipeline {
             id: TargetId::parse("conn-server-override").unwrap(),
             kind: PipelineKind::MacosApp,
@@ -3213,21 +3217,120 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
             }),
             ios_delivery: None,
         };
-        upsert_release_pipeline(&disabled_conn_server)
-            .await
-            .unwrap();
-        let (status, answer) = post(
+        assert!(
+            upsert_release_pipeline(&disabled_conn_server)
+                .await
+                .is_err()
+        );
+        // A pipeline that delivers Conn for Mac under a former id finds the present Tool, whether or not it names a package.
+        let former_conn = ReleasePipeline {
+            id: TargetId::parse("commander").unwrap(),
+            package: Some("commander".into()),
+            delivery: disabled_conn_server
+                .delivery
+                .clone()
+                .map(|delivery| PipelineDelivery {
+                    enabled: true,
+                    target_id: TargetId::parse("conn").unwrap(),
+                    ..delivery
+                }),
+            ..disabled_conn_server.clone()
+        };
+        let implicit_conn = ReleasePipeline {
+            package: None,
+            ..former_conn.clone()
+        };
+        orbit_hub_core::testing::upgrade_mac_app_names(&[
+            disabled_conn_server.clone(),
+            former_conn,
+        ])
+        .await;
+        orbit_hub_core::testing::import_managed_pipelines(&[
+            disabled_conn_server.clone(),
+            implicit_conn,
+        ])
+        .await;
+        for package in ["conn_server", "station"] {
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({
+                    "node": "mac-dev",
+                    "manager": "orbit",
+                    "package": package,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert_eq!(answer["error"]["code"], "tool.package_invalid", "{package}");
+        }
+        let (_, answer) = post(
             &state,
             "/api/v1/tools",
             json!({
                 "node": "mac-dev",
                 "manager": "orbit",
-                "package": "station",
+                "package": "conn",
             }),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
-        assert_eq!(answer["error"]["code"], "tool.package_invalid");
+        assert_eq!(answer["data"]["id"], cmd_id, "{answer}");
+        let packages: Vec<String> = tdb::list_orbit_apps()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.package)
+            .collect();
+        assert_eq!(packages, ["canonical-pkg", "conn"]);
+
+        // An operator renamed the pipeline `server-mac` and kept its package. The disabled original has no say in whose
+        // rows those are: enrolling Conn Server finds the pinned one.
+        orbit_hub_core::release_pipelines::delete_release_pipeline("conn-server-override")
+            .await
+            .unwrap();
+        let delivers = disabled_conn_server
+            .delivery
+            .clone()
+            .map(|delivery| PipelineDelivery {
+                enabled: true,
+                ..delivery
+            });
+        let original = ReleasePipeline {
+            id: TargetId::parse("server-mac").unwrap(),
+            enabled: false,
+            package: None,
+            delivery: delivers,
+            ..disabled_conn_server
+        };
+        let replacement = ReleasePipeline {
+            id: TargetId::parse("server-next").unwrap(),
+            enabled: true,
+            package: Some("server-mac".into()),
+            ..original.clone()
+        };
+        let pinned = tdb::ensure_orbit_app_enrolled("mac-dev", "server-mac", None, now)
+            .await
+            .unwrap();
+        tdb::mark_orbit_app_installed(pinned.id, c2, None, false, now)
+            .await
+            .unwrap();
+        tdb::set_pinned(pinned.id, true).await.unwrap();
+        let renamed = [original, replacement];
+        orbit_hub_core::testing::upgrade_mac_app_names(&renamed).await;
+        orbit_hub_core::testing::import_managed_pipelines(&renamed).await;
+        let (_, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "mac-dev",
+                "manager": "orbit",
+                "package": "conn_server",
+            }),
+        )
+        .await;
+        assert_eq!(answer["data"]["id"], pinned.id, "{answer}");
+        assert_eq!(answer["data"]["package"], "server-mac");
+        assert_eq!(answer["data"]["pinned"], true);
     })
     .await;
 }

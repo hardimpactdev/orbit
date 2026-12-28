@@ -95,9 +95,6 @@ pub mod error_code {
     /// Atomic swap into the target Applications folder, rollback restoration, or managed service
     /// restart handover failed.
     pub const SWAP_FAILED: &str = "macos_app_install.swap_failed";
-    /// Rolling `Conn.app` back to `Commander.app` waits until the running Conn quits: both write the
-    /// same drafts and session, and Commander cannot tell that Conn runs. Nothing was changed.
-    pub const APP_RUNNING: &str = "macos_app_install.app_running";
     /// Persisting local install receipt state failed.
     pub const STATE_FAILED: &str = "macos_app_install.state_failed";
 }
@@ -108,12 +105,10 @@ pub mod error_code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedMacApp {
-    /// Conn desktop app (`Conn.app`, `dev.hardimpact.conn`). Its identity before the rename,
-    /// `Commander.app` (`com.nckrtl.conn`), stays installable for rollback.
-    #[serde(rename = "conn", alias = "commander")]
+    /// Conn desktop app (`Conn.app`, `dev.hardimpact.conn`).
+    #[serde(rename = "conn")]
     ConnMac,
     /// Conn Server (`Conn Server.app`, `dev.hardimpact.conn.server`).
-    #[serde(rename = "conn_server", alias = "station")]
     ConnServer,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`).
     Orbit,
@@ -131,12 +126,12 @@ impl ApprovedMacApp {
         Self::RemoteControl,
     ];
 
-    /// Parses a built-in app from its wire name or its [`Self::slug`].
+    /// Parses a built-in app from its [`Self::slug`].
     #[must_use]
     pub fn from_slug(slug: &str) -> Option<Self> {
         match slug {
-            "conn" | "commander" => Some(Self::ConnMac),
-            "conn_server" | "station" => Some(Self::ConnServer),
+            "conn" => Some(Self::ConnMac),
+            "conn_server" => Some(Self::ConnServer),
             "orbit" => Some(Self::Orbit),
             "remote-control" => Some(Self::RemoteControl),
             _ => None,
@@ -146,20 +141,15 @@ impl ApprovedMacApp {
     /// Wire name of this app in orders, receipts and the targets a node advertises.
     #[must_use]
     pub const fn wire_name(self) -> &'static str {
-        match self {
-            Self::ConnMac => "conn",
-            Self::ConnServer => "conn_server",
-            Self::Orbit | Self::RemoteControl => self.slug(),
-        }
+        self.slug()
     }
 
-    /// Stable lowercase identifier used for ledger rows, local state, and rollback paths. It is also the wire name an
-    /// agent knows that does not announce [`crate::PRESENT_NAMES_CAPABILITY`].
+    /// Stable lowercase identifier: the wire name, also used for ledger rows, local state, and rollback paths.
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::ConnMac => "commander",
-            Self::ConnServer => "station",
+            Self::ConnMac => "conn",
+            Self::ConnServer => "conn_server",
             Self::Orbit => "orbit",
             Self::RemoteControl => "remote-control",
         }
@@ -175,7 +165,7 @@ impl ApprovedMacApp {
     #[must_use]
     pub const fn bundle(self) -> ApprovedBundle {
         match self {
-            Self::ConnMac => ApprovedBundle::ConnGpui,
+            Self::ConnMac => ApprovedBundle::Conn,
             Self::ConnServer => ApprovedBundle::ConnServer,
             Self::Orbit => ApprovedBundle::Orbit,
             Self::RemoteControl => ApprovedBundle::RemoteControl,
@@ -231,7 +221,7 @@ impl ApprovedMacApp {
         self.bundle().source_commit_plist_key()
     }
 
-    /// Layouts accepted at install or rollback.
+    /// Layouts accepted at install.
     #[must_use]
     pub const fn helper_layouts(self) -> &'static [&'static [ApprovedHelper]] {
         self.bundle().helper_layouts()
@@ -246,13 +236,9 @@ impl ApprovedMacApp {
         executable: &str,
         helpers: &[ApprovedHelper],
     ) -> Option<(&'static BundleIdentity, Vec<HelperIdentity>)> {
+        let identity = self.bundle().identity(name, id, executable, helpers)?;
         let roles = self.bundle().helper_layout(helpers).ok()?;
-        let identity = self.bundle().outer_identity(name, id, executable)?;
-        let helpers = roles
-            .iter()
-            .map(|&role| identity.resolve_helper(role))
-            .collect::<Option<_>>()?;
-        Some((identity, helpers))
+        Some((identity, roles.iter().map(|role| role.identity()).collect()))
     }
 
     /// Selects the helper layout an extracted or installed bundle must satisfy exactly.
@@ -279,15 +265,11 @@ impl ApprovedMacApp {
                 .iter()
                 .any(|helper| helper.nested_bundle_path().is_some())
         };
-        // A nested host selects the nested roles under either desktop name.
-        // Exact path and identifier checks use the identity of the outer app.
-        let nested_present = self.bundle().identities().iter().any(|identity| {
-            layouts
-                .iter()
-                .flat_map(|layout| layout.iter())
-                .filter_map(|&role| identity.resolve_helper(role)?.nested_bundle_path)
-                .any(&path_exists)
-        });
+        let nested_present = layouts
+            .iter()
+            .flat_map(|layout| layout.iter())
+            .filter_map(|helper| helper.nested_bundle_path())
+            .any(&path_exists);
         let optional = self.bundle().optional_helpers();
         let optional_present: Vec<ApprovedHelper> = optional
             .iter()
@@ -365,13 +347,10 @@ impl AppInstallTarget {
         }
     }
 
-    /// Returns the ledger and local state slug ([`ApprovedMacApp::slug`]).
+    /// Returns the ledger and local state slug, which is the wire target string.
     #[must_use]
     pub fn slug(&self) -> &str {
-        match self {
-            Self::Builtin(app) => app.slug(),
-            Self::Custom(id) => id.as_str(),
-        }
+        self.as_str()
     }
 
     /// Returns the canonical wire target string.
@@ -761,7 +740,7 @@ impl AppInstallOrder {
         }
         match &self.app {
             AppInstallTarget::Builtin(app) => {
-                if !app.bundle().accepts_bundle_id(&self.expected_bundle_id) {
+                if self.expected_bundle_id != app.bundle_id() {
                     return Err(format!(
                         "expected_bundle_id does not match approved app {app:?}"
                     ));
@@ -880,24 +859,15 @@ impl AppInstallReceipt {
         }
         let path_valid = match &order.app {
             AppInstallTarget::Builtin(app) => {
-                let mut accepted_names = app
-                    .bundle()
-                    .identities()
-                    .iter()
-                    .filter(|identity| identity.bundle_id() == order.expected_bundle_id)
-                    .flat_map(|identity| identity.names().iter().copied());
-                let path_ok = |name: &str| {
-                    let expected_suffix = format!("/Applications/{name}");
-                    match order.install_scope {
-                        MacAppInstallScope::Applications => self.install_path == expected_suffix,
-                        MacAppInstallScope::UserApplications => {
-                            self.install_path.starts_with('/')
-                                && self.install_path.ends_with(&expected_suffix)
-                                && !self.install_path.contains("..")
-                        }
+                let expected_suffix = format!("/Applications/{}", app.app_name());
+                match order.install_scope {
+                    MacAppInstallScope::Applications => self.install_path == expected_suffix,
+                    MacAppInstallScope::UserApplications => {
+                        self.install_path.starts_with('/')
+                            && self.install_path.ends_with(&expected_suffix)
+                            && !self.install_path.contains("..")
                     }
-                };
-                accepted_names.any(path_ok)
+                }
             }
             AppInstallTarget::Custom(_) => {
                 let valid_app_dir = |name: &str| {
@@ -954,7 +924,7 @@ mod tests {
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.4.2-main.12".into(),
             download_url: format!(
-                "https://orbit-releases.eu-central.upcloudobjects.com/commander/Conn-GPUI.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
+                "https://orbit-releases.eu-central.upcloudobjects.com/macos/conn/conn-macos-arm64.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
             ),
             allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
             expected_archive_sha256: SAMPLE_SHA.into(),
@@ -1003,7 +973,7 @@ mod tests {
             "Debug must never expose query parameter names: {debug_str}"
         );
         assert!(
-            debug_str.contains("https://orbit-releases.eu-central.upcloudobjects.com/commander/Conn-GPUI.zip?<redacted>"),
+            debug_str.contains("https://orbit-releases.eu-central.upcloudobjects.com/macos/conn/conn-macos-arm64.zip?<redacted>"),
             "Debug must show redacted URL: {debug_str}"
         );
 
@@ -1149,21 +1119,12 @@ mod tests {
         };
         receipt.validate_against(&order).expect("valid receipt");
 
-        // Rollback: an order for the retained identity accepts its own names, never the other's.
-        let conn_mac_order = AppInstallOrder {
+        // An order for the identity before `Conn.app` is refused.
+        let earlier = AppInstallOrder {
             expected_bundle_id: "com.nckrtl.conn".into(),
             ..order.clone()
         };
-        conn_mac_order.validate().unwrap();
-        for path in ["/Applications/Commander.app", "/Applications/Conn GPUI.app"] {
-            let conn_mac = AppInstallReceipt {
-                install_path: path.into(),
-                ..receipt.clone()
-            };
-            conn_mac.validate_against(&conn_mac_order).unwrap();
-            assert!(conn_mac.validate_against(&order).is_err(), "{path}");
-        }
-        assert!(receipt.validate_against(&conn_mac_order).is_err());
+        assert!(earlier.validate().is_err());
 
         let wire = serde_json::to_value(&receipt).expect("serialize");
         let keys: BTreeSet<&str> = wire
@@ -1206,9 +1167,10 @@ mod tests {
         wrong_path.install_path = "/tmp/Conn.app".into();
         assert!(wrong_path.validate_against(&order).is_err());
         for bad in [
-            "/tmp/Commander.app",
+            "/tmp/Conn Server.app",
             "/Applications/Conn Dev.app",
             "/Applications/Commander.app",
+            "/Applications/Conn GPUI.app",
         ] {
             let mut bad_receipt = wrong_path.clone();
             bad_receipt.install_path = bad.into();
@@ -1219,9 +1181,10 @@ mod tests {
     #[test]
     fn approved_conn_mac_metadata_matches_signing_policy() {
         let app = ApprovedMacApp::ConnMac;
-        assert_eq!(app.slug(), "commander");
-        assert_eq!(app.id(), "commander");
-        assert_eq!(app.bundle(), ApprovedBundle::ConnGpui);
+        assert_eq!(app.slug(), "conn");
+        assert_eq!(app.id(), "conn");
+        assert_eq!(app.wire_name(), "conn");
+        assert_eq!(app.bundle(), ApprovedBundle::Conn);
         assert_eq!(app.bundle_id(), "dev.hardimpact.conn");
         assert_eq!(app.app_name(), "Conn.app");
         assert_eq!(app.executable_name(), "conn");
@@ -1251,12 +1214,6 @@ mod tests {
             app.select_helper_layout(|path| path == HOST || path == PANEL),
             crate::macos_signing::CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
         );
-        assert_eq!(
-            app.select_helper_layout(
-                |path| path == "Contents/Helpers/Commander CEF Host.app" || path == PANEL
-            ),
-            crate::macos_signing::CONN_MAC_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
-        );
         // A misplaced panel service inside the nested host is not the outer optional helper.
         assert_eq!(
             app.select_helper_layout(|path| path == HOST
@@ -1272,7 +1229,7 @@ mod tests {
             crate::macos_signing::CONN_MAC_NESTED_CEF_HOST_HELPERS
         );
         assert_eq!(
-            app.select_helper_layout(|path| path == "Contents/Helpers/Factory Portal.app"),
+            app.select_helper_layout(|path| path == "Contents/Helpers/Commander CEF Host.app"),
             crate::macos_signing::CONN_MAC_FLAT_CEF_HELPERS
         );
         assert!(app.allows_cef_runtime());
@@ -1282,8 +1239,8 @@ mod tests {
     #[test]
     fn approved_conn_server_metadata_matches_signing_policy() {
         let app = ApprovedMacApp::ConnServer;
-        assert_eq!(app.slug(), "station");
-        assert_eq!(app.id(), "station");
+        assert_eq!(app.slug(), "conn_server");
+        assert_eq!(app.id(), "conn_server");
         assert_eq!(app.bundle(), ApprovedBundle::ConnServer);
         assert_eq!(app.bundle_id(), "dev.hardimpact.conn.server");
         assert_eq!(app.app_name(), "Conn Server.app");
@@ -1295,7 +1252,7 @@ mod tests {
         assert!(app.matches_icon_plist_value("AppIcon.icns"));
         assert!(!app.matches_icon_plist_value("Conn"));
         assert_eq!(app.source_commit_plist_key(), "ConnServerCommit");
-        // The Factory Portal helper of earlier releases is retired: no layout has it, and its name is no built-in helper.
+        // It has no helper, and the one of earlier releases is no built-in helper.
         assert_eq!(app.helper_layouts(), &[&[][..]]);
         assert!(serde_json::from_str::<ApprovedHelper>(r#""factory_portal""#).is_err());
         assert_eq!(app.wire_name(), "conn_server");
@@ -1361,7 +1318,7 @@ mod tests {
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.8.1".into(),
             download_url: format!(
-                "https://orbit-releases.eu-central.upcloudobjects.com/macos/station/{SAMPLE_COMMIT}/conn-station-macos-arm64.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
+                "https://orbit-releases.eu-central.upcloudobjects.com/macos/conn-server/{SAMPLE_COMMIT}/conn-server-macos-arm64.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
             ),
             allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
             expected_archive_sha256: SAMPLE_SHA.into(),
@@ -1378,13 +1335,6 @@ mod tests {
 
         let wire = serde_json::to_value(&conn_server_order).expect("serialize");
         assert_eq!(wire["app"], json!("conn_server"));
-        // What an earlier Hub sends, and an earlier Agent answers.
-        let mut former = wire.clone();
-        former["app"] = json!("station");
-        assert_eq!(
-            serde_json::from_value::<AppInstallOrder>(former).expect("former name"),
-            conn_server_order
-        );
         assert!(wire.get("expected_cef_runtime").is_none());
         let decoded: AppInstallOrder = serde_json::from_value(wire).expect("deserialize");
         assert_eq!(decoded, conn_server_order);
@@ -1407,7 +1357,7 @@ mod tests {
 
         // Conn Server must reject Conn bundle ID.
         let mut wrong_bundle = conn_server_order.clone();
-        wrong_bundle.expected_bundle_id = "com.nckrtl.conn".into();
+        wrong_bundle.expected_bundle_id = "dev.hardimpact.conn".into();
         assert!(wrong_bundle.validate().is_err());
 
         // Conn Server allows restart_if_running = true so launchd-managed services swap cleanly.
@@ -1432,11 +1382,9 @@ mod tests {
             .validate_against(&conn_server_order)
             .expect("valid Conn Server receipt");
 
-        for conn_mac_path in ["/Applications/Conn.app", "/Applications/Commander.app"] {
-            let mut wrong_path = receipt.clone();
-            wrong_path.install_path = conn_mac_path.into();
-            assert!(wrong_path.validate_against(&conn_server_order).is_err());
-        }
+        let mut wrong_path = receipt.clone();
+        wrong_path.install_path = "/Applications/Conn.app".into();
+        assert!(wrong_path.validate_against(&conn_server_order).is_err());
 
         let user_receipt = AppInstallReceipt {
             install_path: "/Users/operator/Applications/Conn Server.app".into(),
@@ -1445,6 +1393,23 @@ mod tests {
         user_receipt
             .validate_against(&user_scope_order)
             .expect("valid user_applications Conn Server receipt");
+    }
+
+    /// An earlier name parses only as the ID of an app a node's own policy defines, so it never selects a built-in.
+    #[test]
+    fn built_in_apps_have_only_their_canonical_names() {
+        let slugs: Vec<&str> = ApprovedMacApp::ALL.iter().map(|app| app.slug()).collect();
+        assert_eq!(slugs, ["conn", "conn_server", "orbit", "remote-control"]);
+        for app in ApprovedMacApp::ALL {
+            assert_eq!(app.wire_name(), app.slug());
+            assert_eq!(serde_json::to_value(app).unwrap(), json!(app.slug()));
+            assert_eq!(ApprovedMacApp::from_slug(app.slug()), Some(*app));
+        }
+        for earlier in ["commander", "station"] {
+            assert!(serde_json::from_value::<ApprovedMacApp>(json!(earlier)).is_err());
+            assert_eq!(ApprovedMacApp::from_slug(earlier), None);
+            assert_eq!(AppInstallTarget::parse(earlier).unwrap().as_builtin(), None);
+        }
     }
 
     #[test]

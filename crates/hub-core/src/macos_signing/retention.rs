@@ -560,9 +560,10 @@ fn verify_retained_dir(
     // 1. Read and authenticate `binding.json` (including nested receipt key hygiene).
     let binding_raw = read_owner_only_file_at(dir_fd, BINDING_FILENAME, euid, MAX_BINDING_BYTES)
         .map_err(|err| classify_read_error(BINDING_FILENAME, err))?;
-    let binding_value: Value = serde_json::from_slice(&binding_raw)
+    let mut binding_value: Value = serde_json::from_slice(&binding_raw)
         .map_err(|err| VerifyError::Tampered(format!("retained binding.json is invalid: {err}")))?;
     validate_binding_receipt_keys(&binding_value, &expected.receipt)?;
+    name_recorded_target(&mut binding_value, &expected.receipt);
     let stored_binding: RetainedBinding = serde_json::from_value(binding_value)
         .map_err(|err| VerifyError::Tampered(format!("retained binding.json is invalid: {err}")))?;
     if !stored_binding.matches(expected) {
@@ -640,6 +641,23 @@ fn verify_retained_dir(
     }
 
     Ok(archive)
+}
+
+/// Gives the target in a stored binding's receipt its wire name, when it is the one `expected` names and was recorded
+/// under its [`super::recorded_target_name`]. Any other name stays, and so fails the comparison with `expected`.
+fn name_recorded_target(binding: &mut Value, expected: &SignReceipt) {
+    let (member, target) = match expected {
+        SignReceipt::App(receipt) => ("bundle", receipt.bundle.as_str()),
+        SignReceipt::Binary(receipt) => ("binary", receipt.binary.as_str()),
+        SignReceipt::Chromium(_) => return,
+    };
+    if let Some(name) = binding
+        .get_mut("receipt")
+        .and_then(|receipt| receipt.get_mut(member))
+        && *name == *super::recorded_target_name(target)
+    {
+        *name = target.into();
+    }
 }
 
 fn validate_binding_receipt_keys(

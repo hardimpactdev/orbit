@@ -144,7 +144,7 @@ impl Fixture {
         let pins = Target::DarwinArm64
             .pins(&set)
             .map(|pin| archive(&base, &binary, pin));
-        let label = host::LAUNCHD_LABELS[usize::from(!user)];
+        let label = host::LAUNCHD_LABEL;
         let folder = if user {
             "Library/LaunchAgents"
         } else {
@@ -358,9 +358,9 @@ impl Manager for Fixture {
     }
     fn bootout(&self, target: &str) -> Outcome<()> {
         let expected = if self.user {
-            format!("gui/{}/{}", self.account.uid, host::LAUNCHD_LABELS[0])
+            format!("gui/{}/{}", self.account.uid, host::LAUNCHD_LABEL)
         } else {
-            format!("system/{}", host::LAUNCHD_LABELS[1])
+            format!("system/{}", host::LAUNCHD_LABEL)
         };
         assert_eq!(target, expected);
         self.stop();
@@ -1310,7 +1310,7 @@ fn mac_provider_host_launchctl_distinguishes_missing_draining_and_unreadable() {
     let ctl = f.account.home.join("launchctl");
     let state = f.account.home.join("state");
     let pid = f.process.borrow().as_ref().unwrap().id();
-    let label = host::LAUNCHD_LABELS[1];
+    let label = host::LAUNCHD_LABEL;
     fs::write(
         &ctl,
         format!(

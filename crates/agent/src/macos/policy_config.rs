@@ -27,7 +27,7 @@ use orbit_proto::macos_app_install::{ApprovedMacApp, MacAppInstallScope};
 use orbit_proto::macos_signing::{
     ApprovedBinary, ApprovedBundle, MACOS_APP_INSTALL_CAPABILITY,
     MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY, MACOS_APP_SIGN_CAPABILITY, is_valid_apple_team_id,
-    is_valid_binary_filename, is_valid_bundle_identifier, is_valid_target_id, same_signing_target,
+    is_valid_binary_filename, is_valid_bundle_identifier, is_valid_target_id,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -369,6 +369,11 @@ impl AppleSigningPolicy {
                     bundle.id
                 ));
             }
+            refuse_former_id(
+                "apple-signing.toml bundles[]",
+                &bundle.id,
+                FORMER_BUNDLE_IDS,
+            )?;
             validate_signing_bundle(bundle, &self.identity, state_dir)?;
         }
         let mut seen_binary_ids = BTreeSet::new();
@@ -385,6 +390,11 @@ impl AppleSigningPolicy {
                     binary.id
                 ));
             }
+            refuse_former_id(
+                "apple-signing.toml binaries[]",
+                &binary.id,
+                FORMER_BINARY_IDS,
+            )?;
             if !is_valid_binary_filename(&binary.binary_name) {
                 return Err(format!(
                     "apple-signing.toml binaries[{:?}].binary_name {:?} is invalid",
@@ -417,15 +427,30 @@ impl AppleSigningPolicy {
     /// Looks up a configured bundle signing policy by target ID.
     #[must_use]
     pub(crate) fn bundle(&self, id: &str) -> Option<&SigningBundlePolicy> {
-        self.bundles.iter().find(|b| same_signing_target(&b.id, id))
+        self.bundles.iter().find(|b| b.id == id)
     }
 
     /// Looks up a configured standalone binary signing policy by target ID.
     #[must_use]
     pub(crate) fn binary(&self, id: &str) -> Option<&SigningBinaryPolicy> {
-        self.binaries
-            .iter()
-            .find(|b| same_signing_target(&b.id, id))
+        self.binaries.iter().find(|b| b.id == id)
+    }
+}
+
+/// IDs that named a built-in target before, each with the one that does now. An entry under such an ID was written to
+/// restrict that built-in and restricts nothing any more, so the file is refused until its operator renames it. Without
+/// that, orders for the built-in would fall through to the built-in's own, wider policy.
+type FormerIds = &'static [(&'static str, &'static str)];
+const FORMER_APP_IDS: FormerIds = &[("commander", "conn"), ("station", "conn_server")];
+const FORMER_BUNDLE_IDS: FormerIds = &[("conn_gpui", "conn"), ("station", "conn_server")];
+const FORMER_BINARY_IDS: FormerIds = &[("darwin_technician", "darwin_agent")];
+
+fn refuse_former_id(entry: &str, id: &str, former: FormerIds) -> Result<(), String> {
+    match former.iter().find(|(name, _)| *name == id) {
+        Some((_, present)) => Err(format!(
+            "{entry}.id {id:?} no longer names a built-in target; rename the entry to {present:?}"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -834,18 +859,16 @@ impl AppInstallPolicy {
                     app.id
                 ));
             }
+            refuse_former_id("app-install.toml apps[]", &app.id, FORMER_APP_IDS)?;
             validate_app_install_target(app)?;
         }
         Ok(())
     }
 
-    /// Looks up a configured installable app target by ID; a built-in app under either of its names.
+    /// Looks up a configured installable app target by ID.
     #[must_use]
     pub(crate) fn app(&self, id: &str) -> Option<&AppInstallTargetPolicy> {
-        let builtin = ApprovedMacApp::from_slug(id);
-        self.apps.iter().find(|a| {
-            a.id == id || (builtin.is_some() && ApprovedMacApp::from_slug(&a.id) == builtin)
-        })
+        self.apps.iter().find(|a| a.id == id)
     }
 
     /// Returns whether `bundle_id` satisfies `allowed_bundle_id_prefixes` (all valid bundle IDs
@@ -879,16 +902,15 @@ pub(crate) struct LocalNodeCapabilities {
 }
 
 /// Returns the deduplicated sorted list of opaque signing target IDs advertised by a node with
-/// `apple-signing.toml` (union of configured bundle/binary IDs and built-in targets). A built-in target is listed under
-/// its present and its former name: a Hub from before the rename, or one rolled back to it, looks for the latter.
+/// `apple-signing.toml` (union of configured bundle/binary IDs and built-in targets).
 #[must_use]
 pub(crate) fn advertised_signing_targets(policy: &AppleSigningPolicy) -> Vec<String> {
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for b in ApprovedBundle::ALL {
-        ids.extend([b.wire_name(), b.former_wire_name()].map(str::to_owned));
+        ids.insert(b.wire_name().to_owned());
     }
     for b in ApprovedBinary::ALL {
-        ids.extend([b.wire_name(), b.former_wire_name()].map(str::to_owned));
+        ids.insert(b.wire_name().to_owned());
     }
     for b in &policy.bundles {
         ids.insert(b.id.clone());
@@ -901,12 +923,12 @@ pub(crate) fn advertised_signing_targets(policy: &AppleSigningPolicy) -> Vec<Str
 
 /// Returns the deduplicated sorted list of opaque install target IDs advertised by a node with
 /// `macos.app_install` enabled (union of configured `app-install.toml` app IDs and built-in
-/// targets, under both names as [`advertised_signing_targets`] lists them).
+/// targets).
 #[must_use]
 pub(crate) fn advertised_install_targets(policy: Option<&AppInstallPolicy>) -> Vec<String> {
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for a in ApprovedMacApp::ALL {
-        ids.extend([a.wire_name(), a.slug()].map(str::to_owned));
+        ids.insert(a.wire_name().to_owned());
     }
     if let Some(policy) = policy {
         for a in &policy.apps {
@@ -3136,21 +3158,23 @@ required = true
         assert_eq!(caps.apple_signing_team_id.as_deref(), Some("TEAM123456"));
         assert!(caps.apple_signing_targets.contains(&"acme-app".to_owned()));
         assert!(caps.apple_signing_targets.contains(&"acme-cli".to_owned()));
-        for name in [
-            "conn_server",
-            "station",
-            "darwin_agent",
-            "darwin_technician",
-        ] {
-            assert!(
-                caps.apple_signing_targets.iter().any(|t| t == name),
-                "{name}"
-            );
-        }
-        assert!(caps.app_install_targets.contains(&"acme-app".to_owned()));
-        for name in ["conn", "commander", "conn_server", "station"] {
-            assert!(caps.app_install_targets.iter().any(|t| t == name), "{name}");
-        }
+        assert_eq!(
+            caps.apple_signing_targets,
+            [
+                "acme-app",
+                "acme-cli",
+                "conn",
+                "conn_server",
+                "darwin_agent",
+                "orbit",
+                "orbit_agent",
+                "remote_control"
+            ]
+        );
+        assert_eq!(
+            caps.app_install_targets,
+            ["acme-app", "conn", "conn_server", "orbit", "remote-control"]
+        );
         assert!(
             caps.app_install_targets
                 .contains(&"remote-control".to_owned())
@@ -3977,5 +4001,93 @@ allow_team_signed_apps = false
 allowed_bundle_id_prefixes = ["com.example.", "com.example."]
 "#,
         );
+    }
+
+    /// An entry under an ID a built-in target had before restricted that target. It is refused, not ignored, and the node
+    /// advertises nothing from its file; renamed, the same entry applies.
+    #[test]
+    fn an_entry_under_a_former_built_in_id_refuses_the_whole_file() {
+        let app = |id: &str| {
+            format!(
+                r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+[[apps]]
+id = "{id}"
+allowed_scopes = ["applications"]
+[[apps.identities]]
+app_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#
+            )
+        };
+        let signing = |table: &str| {
+            format!(
+                r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+{table}
+"#
+            )
+        };
+        let bundle = |id: &str| {
+            signing(&format!(
+                r#"
+[[bundles]]
+id = "{id}"
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#
+            ))
+        };
+        let binary = |id: &str| {
+            signing(&format!(
+                r#"
+[[binaries]]
+id = "{id}"
+binary_name = "acme-cli"
+identifiers = ["com.example.acme.cli"]
+"#
+            ))
+        };
+        let load = |file: &str, content: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            write_policy(dir.path(), file, content, 0o600);
+            let caps = discover_local_capabilities_with_security(dir.path(), false);
+            let error = if file == APP_INSTALL_POLICY_FILE {
+                load_app_install_with_security(dir.path(), false).err()
+            } else {
+                load_apple_signing_with_security(dir.path(), false).err()
+            };
+            (error, caps.capabilities)
+        };
+        for (file, content, former) in [
+            (
+                APP_INSTALL_POLICY_FILE,
+                &app as &dyn Fn(&str) -> String,
+                FORMER_APP_IDS,
+            ),
+            (APPLE_SIGNING_POLICY_FILE, &bundle, FORMER_BUNDLE_IDS),
+            (APPLE_SIGNING_POLICY_FILE, &binary, FORMER_BINARY_IDS),
+        ] {
+            for (id, present) in former {
+                let (error, capabilities) = load(file, &content(id));
+                let error = error.expect(id);
+                assert!(
+                    error.contains(&format!("rename the entry to {present:?}")),
+                    "{error}"
+                );
+                assert!(capabilities.is_empty(), "{id}: {capabilities:?}");
+                let (error, capabilities) = load(file, &content(present));
+                assert_eq!(error, None, "{present}");
+                assert!(!capabilities.is_empty(), "{present}");
+            }
+        }
     }
 }
