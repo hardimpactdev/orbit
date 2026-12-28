@@ -8,6 +8,7 @@ their files from conn/."""
 
 from functools import cache
 from graphlib import TopologicalSorter
+import gzip
 from itertools import product
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -417,16 +419,66 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((tmp / "cargo.log").read_text(),
                          "build --locked --release -p orbit-hub --bin orbit-hub -p orbit-dns --bin orbit-dns\n")
-        hub = f"orbit-hub-{sha}-linux-x86_64"
+        # The Hub is an archive of the one binary, as the Hub and the nested-fleet agent unpack it: a regular file
+        # `orbit-hub` and nothing else, with no extended header before it. orbit-dns stays bare: nothing unpacks it.
+        hub = f"orbit-hub-{sha}-linux-x86_64.tar.gz"
         self.assertEqual({p.name for p in (tmp / "assets").iterdir()},
                          {name + ext for name in (hub, asset) for ext in ("", ".sha256")})
         self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{hub}.sha256"],
                                         cwd=tmp / "assets", capture_output=True).returncode, 0)
+        with tarfile.open(tmp / "assets" / hub, "r:gz") as archive:
+            [member] = archive.getmembers()
+            self.assertEqual((member.name, member.isreg()), ("orbit-hub", True))
+            self.assertEqual(archive.extractfile(member).read(), (tmp / "target/release/orbit-hub").read_bytes())
+        with gzip.open(tmp / "assets" / hub) as packed:
+            self.assertEqual(packed.read(512)[156:157], b"0", "the first header is the file's own")
         run, _, _ = self.run_linux_release_build(["orbit-hub"], embed=False)
         self.assertNotEqual(run.returncode, 0)
         # A binary without the commit embedded fails the smoke check.
         run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
         self.assertNotEqual(run.returncode, 0)
+
+    def test_a_build_commit_is_read_only_by_the_crate_of_the_binary_it_stamps(self):
+        """Cargo rebuilds a crate when a variable it reads at compile time changes, and every crate that depends on
+        it. The release build stamps another commit each time, so a read below the binary's own crate would rebuild
+        everything above it for every release, whatever the warm target holds."""
+        step = next(s for s in self.jobs["release-binaries"]["steps"] if s.get("id") == "build")
+        stamped = {"ORBIT_HUB_BUILD_COMMIT": "crates/hub", "ORBIT_DNS_BUILD_COMMIT": "crates/dns"}
+        self.assertEqual({name for name in step["env"] if name.endswith("_BUILD_COMMIT")}, set(stamped))
+        sources = {path: path.read_text() for path in (ROOT / "crates").rglob("*.rs")}
+        manifests = {path: path.read_text() for path in ROOT.glob("**/Cargo.toml")
+                     if "target" not in path.parts and "node_modules" not in path.parts}
+        for variable, folder in stamped.items():
+            readers = {path.relative_to(ROOT).as_posix() for path, text in sources.items() if variable in text}
+            self.assertTrue(readers, variable)
+            self.assertEqual({path for path in readers if not path.startswith(f"{folder}/")}, set(), variable)
+            # Nothing depends on that crate, so nothing else is rebuilt with it.
+            package = re.search(r'^name = "([^"]+)"', (ROOT / folder / "Cargo.toml").read_text(), re.M)[1]
+            dependents = {path.relative_to(ROOT).as_posix() for path, text in manifests.items()
+                          if re.search(rf'^{re.escape(package)}\s*=', text, re.M)}
+            self.assertEqual(dependents, set(), variable)
+
+    def test_the_warm_linux_release_build_restores_and_seals_its_source_times(self):
+        """On the self-hosted release runner the build stands between `source-mtimes.sh restore` and `seal`
+        (test_source_mtimes.py): the restore right before it, on the cache the warm-target step chose, so a step that
+        fails earlier leaves the record; the seal right after it, so only a build that succeeded is a base for the next
+        and nothing is uploaded from a build that changed its sources."""
+        steps = self.jobs["release-binaries"]["steps"]
+        build = next(i for i, step in enumerate(steps) if step.get("id") == "build")
+        restore, seal = steps[build - 1], steps[build + 1]
+        for step, command in ((restore, "restore"), (seal, "seal")):
+            self.assertEqual(step["run"], f'bash tools/ci-plan/source-mtimes.sh {command} "$CARGO_TARGET_DIR"')
+            # Not on the hosted fallback, whose target comes from rust-cache; and only while every step before passed.
+            self.assertEqual(step["if"], "runner.environment != 'github-hosted'")
+            self.assertEqual(set(step), {"name", "if", "run"})
+        names = [step.get("name") for step in steps]
+        warm = names.index("Reuse warm self-hosted release target")
+        self.assertIn('echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"', steps[warm]["run"])
+        self.assertLess(warm, build - 1)
+        self.assertTrue(steps[build + 2]["uses"].startswith("actions/upload-artifact@"))
+        self.assertTrue((ROOT / "tools/ci-plan/source-mtimes.sh").is_file())
+        # The macOS release job has no such steps: its record would need this script on macOS.
+        self.assertNotIn("source-mtimes", json.dumps(self.jobs["release-agent-darwin"]))
 
     def test_publish_hands_github_py_the_built_assets_alone(self):
         step = next(s for s in self.jobs["publish"]["steps"]

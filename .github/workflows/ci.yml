@@ -1170,6 +1170,13 @@ jobs:
           shared-key: release-linux-binaries
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The checkout above is new every run, so every source is newer than the warm target and Cargo
+      # would rebuild every workspace crate. A path whose content the last sealed build also had gets
+      # the time that build knew it by (tools/ci-plan/source-mtimes.sh). It takes the record away
+      # until this build is sealed below: a build that fails leaves none.
+      - name: Restore the times of unchanged sources
+        if: runner.environment != 'github-hosted'
+        run: bash tools/ci-plan/source-mtimes.sh restore "$CARGO_TARGET_DIR"
       - name: Build and verify the release assets
         id: build
         env:
@@ -1203,9 +1210,14 @@ jobs:
             asset="$binary-$GITHUB_SHA-linux-x86_64"
             case "$binary" in
               orbit-hub)
-                cp "$target_dir/release/orbit-hub" assets/orbit-hub
+                # One regular file named orbit-hub and no extended header: what the Hub and the
+                # nested-fleet agent unpack. The check runs the binary out of the archive itself.
+                asset="$asset.tar.gz"
+                tar --format=ustar -czf "assets/$asset" -C "$target_dir/release" orbit-hub
+                [[ "$(tar -tzf "assets/$asset")" == orbit-hub ]]
+                tar -xzf "assets/$asset" -C assets orbit-hub
                 ./assets/orbit-hub --version | grep -Fx "orbit-hub $GITHUB_SHA"
-                mv assets/orbit-hub "assets/$asset"
+                rm assets/orbit-hub
                 ;;
               orbit-dns)
                 cp "$target_dir/release/orbit-dns" assets/orbit-dns
@@ -1220,6 +1232,10 @@ jobs:
             esac
             (cd assets && sha256sum "$asset" > "$asset.sha256")
           done
+      # Only a build that succeeded, with its sources as the commit has them, is a base for the next.
+      - name: Seal the source times of this build
+        if: runner.environment != 'github-hosted'
+        run: bash tools/ci-plan/source-mtimes.sh seal "$CARGO_TARGET_DIR"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-attempt-${{ github.run_attempt }}

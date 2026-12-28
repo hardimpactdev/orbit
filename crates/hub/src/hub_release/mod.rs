@@ -40,7 +40,23 @@ pub(crate) const FAILED: &str = "hub.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
 pub(crate) use swap::{main as run_helper, running_unit, serving_unit, systemctl};
 
-pub(crate) const VERSION: &str = match orbit_hub_core::BUILD_COMMIT {
+/// The commit a release build is stamped with: `ORBIT_HUB_BUILD_COMMIT`, else `ORBIT_GATEWAY_BUILD_COMMIT`.
+///
+/// Read in this crate, which nothing depends on, and in no crate below it: Cargo rebuilds a crate when a variable
+/// it reads at compile time changes, and every release has another commit.
+const BUILD_COMMIT: Option<&str> = match option_env!("ORBIT_HUB_BUILD_COMMIT") {
+    Some(commit) => Some(commit),
+    None => option_env!("ORBIT_GATEWAY_BUILD_COMMIT"),
+};
+
+// Cargo unifies features across selected packages. A stamped Hub must never
+// ship the loopback-only provider client from a test dependency.
+const _: () = assert!(
+    BUILD_COMMIT.is_none() || !orbit_hub_core::TEST_FIXTURES,
+    "build the Hub release without test-fixtures"
+);
+
+pub(crate) const VERSION: &str = match BUILD_COMMIT {
     Some(commit) => commit,
     None => env!("CARGO_PKG_VERSION"),
 };
