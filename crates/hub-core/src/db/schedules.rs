@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{
-    Encrypted, Operation, Result, encrypt, instances, json, opt_time, secret_map, sql, time, ts,
+    Encrypted, Operation, Result, encrypt, instances, json, node_ids, opt_time, secret_map, sql,
+    time, ts,
 };
 use crate::operations::kinds::schedules::RUN;
 use crate::redact;
@@ -468,6 +469,34 @@ macro_rules! select_project_schedule {
     };
 }
 
+/// The Mac that a stored spec asks for: its identity, so another one that takes its name is not asked instead.
+pub(super) fn hinted(spec: &mut serde_json::Map<String, Value>) -> Option<&mut String> {
+    match spec.get_mut("runner")?.get_mut("node")? {
+        Value::String(node) => Some(node),
+        _ => None,
+    }
+}
+
+/// The schedules of `rows`, with the Mac each asks for as it is called now, or by its identity once it is gone.
+async fn project_schedules_of(rows: &[Row]) -> Result<Vec<ProjectSchedule>> {
+    let mut schedules = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut schedule = project_schedule_row(row)?;
+        if let ProjectScheduleSpec::Task { task, .. } = &mut schedule.spec
+            && let Some(Value::String(node)) = task
+                .runner
+                .as_mut()
+                .and_then(|runner| runner.get_mut("node"))
+            && let Ok(id) = node.parse()
+            && let Some(name) = node_ids::name(id).await?
+        {
+            *node = name;
+        }
+        schedules.push(schedule);
+    }
+    Ok(schedules)
+}
+
 fn project_schedule_row(r: &Row) -> Result<ProjectSchedule> {
     Ok(ProjectSchedule {
         id: r.try_get(0)?,
@@ -487,16 +516,14 @@ fn project_schedule_row(r: &Row) -> Result<ProjectSchedule> {
 }
 
 pub async fn get_project_schedule(project_id: i64, name: &str) -> Result<Option<ProjectSchedule>> {
-    sql(select_project_schedule!(
+    let rows = sql(select_project_schedule!(
         "WHERE project_id = ?1 AND name = ?2"
     ))?
     .bind(project_id)
     .bind(name)
-    .select_one()
-    .await?
-    .as_ref()
-    .map(project_schedule_row)
-    .transpose()
+    .select()
+    .await?;
+    Ok(project_schedules_of(&rows).await?.pop())
 }
 
 /// The Project's schedules ordered by name, after `after`.
@@ -505,20 +532,24 @@ pub async fn list_project_schedules(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<ProjectSchedule>> {
-    sql(select_project_schedule!(
+    let rows = sql(select_project_schedule!(
         "WHERE project_id = ?1 AND (?2 IS NULL OR name > ?2) ORDER BY name LIMIT ?3"
     ))?
     .bind(project_id)
     .bind(after)
     .bind(limit as i64)
     .select()
-    .await?
-    .iter()
-    .map(project_schedule_row)
-    .collect()
+    .await?;
+    project_schedules_of(&rows).await
 }
 
 pub async fn save_project_schedule(d: &ProjectSchedule, now: DateTime<Utc>) -> Result<()> {
+    let mut spec = json!(d.spec);
+    if let Some(node) = spec.as_object_mut().and_then(hinted) {
+        // One that is gone was read by its identity, and stays that.
+        let id = node_ids::locked(&[std::mem::take(node)]).await?.remove(0);
+        *node = id.to_string();
+    }
     sql("INSERT INTO project_schedules (id, project_id, name, environments, spec, target_kind, enabled, concurrency,
              next_run_at, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?10, ?9, ?9)
@@ -530,7 +561,7 @@ pub async fn save_project_schedule(d: &ProjectSchedule, now: DateTime<Utc>) -> R
     .bind(d.project_id)
     .bind(&d.name)
     .bind(serde_json::to_string(&d.environments).expect("list of strings"))
-    .bind(&encrypt(json!(d.spec)).await?)
+    .bind(&encrypt(spec).await?)
     .bind(stored_word(d.target_kind))
     .bind(d.enabled)
     .bind(stored_word(d.concurrency))
@@ -559,13 +590,11 @@ pub async fn set_project_schedule_enabled(
 }
 
 pub async fn project_schedule_by_id(id: &str) -> Result<Option<ProjectSchedule>> {
-    sql(select_project_schedule!("WHERE id = ?1"))?
+    let rows = sql(select_project_schedule!("WHERE id = ?1"))?
         .bind(id)
-        .select_one()
-        .await?
-        .as_ref()
-        .map(project_schedule_row)
-        .transpose()
+        .select()
+        .await?;
+    Ok(project_schedules_of(&rows).await?.pop())
 }
 
 /// The Project schedules the Hub has to start by `now`, longest due first. Never a `command`: its systemd timers are the

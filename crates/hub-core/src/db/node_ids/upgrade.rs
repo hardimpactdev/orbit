@@ -3,16 +3,17 @@
 //!
 //! A reference moves only when it can mean one node. A name names a node of today when a node has it and the reference was
 //! made since that node came: an older one belongs to an earlier node of the same name. A record that can change its node
-//! may be older than the node it names now, so other evidence of the assignment counts for it too ([`Moved`]). An
-//! idempotency scope or a hold's consumer names a node when its address and creation time are both that node's. What still
-//! decides something (a placement, a reservation, an open Operation) and names no such node fails the whole migration,
-//! which leaves the database as it was. What only records the past keeps the name it has, which no identity equals.
+//! may be older than the node it names now, so other evidence of the assignment counts for it too. A record without a time
+//! needs that evidence when an earlier node had the name ([`Reference`]). An idempotency scope or a hold's consumer names
+//! a node when its address and creation time are both that node's. What still decides something (a placement, a
+//! reservation, an open Operation) and names no such node fails the whole migration, which leaves the database as it was.
+//! What only records the past keeps the name it has, which no identity equals.
 
 use laravel::db::{AssertSqlSafe, Row, Transaction};
 use serde_json::Value;
 
 use super::{TARGETS, targets};
-use crate::db::{Result, hub_rename, replicas};
+use crate::db::{Result, encrypt, hub_rename, replicas, schedules, secret_map};
 use crate::node_id::NodeId;
 
 /// The migration's name in `migrations`.
@@ -24,23 +25,24 @@ struct Reference {
     column: &'static str,
     /// Whether the row still decides something, so that its node must be known.
     live: &'static str,
-    /// The earliest time the reference can be from. One to a node older than that is that node's.
+    /// The earliest time the reference can be from. One to a node older than that is that node's. Without a time it is
+    /// today's node's only when no other one ever had the name, or with a `proof`.
     since: Option<&'static str>,
-    moved: Option<Moved>,
-}
-
-/// How to tell the node of a reference that its record may have got after it was made.
-struct Moved {
-    /// The Instance of the row, where it runs: its key leads to a node of today. `r` is the row.
-    instance: &'static str,
-    /// The latest time the reference can be from. One to a node younger than that is an earlier node's; for one in
-    /// between, today's node must be the only one that ever had the name.
+    /// What shows that the node is today's, whatever the times: a key of that node. `i` is its identity.
+    proof: Option<&'static str>,
+    /// The latest time the reference can be from, when its record can change its node. One to a node younger than that is
+    /// an earlier node's; for one in between, today's node must be the only one that ever had the name.
     until: Option<&'static str>,
 }
 
 impl Reference {
-    const fn moved(mut self, instance: &'static str, until: Option<&'static str>) -> Self {
-        self.moved = Some(Moved { instance, until });
+    const fn proven(mut self, proof: &'static str) -> Self {
+        self.proof = Some(proof);
+        self
+    }
+
+    const fn until(mut self, until: &'static str) -> Self {
+        self.until = Some(until);
         self
     }
 }
@@ -56,7 +58,8 @@ const fn reference(
         column,
         live,
         since,
-        moved: None,
+        proof: None,
+        until: None,
     }
 }
 
@@ -64,6 +67,9 @@ const ALWAYS: &str = "1";
 const MADE: Option<&str> = Some("r.created_at");
 const OPEN: &str = "r.status IN ('queued', 'running') AND r.node <> '*'";
 const NOT_CLEANED: &str = "r.phase <> 'cleaned'";
+/// The Route or a Process of the deployment of row `r` is on its node.
+const DEPLOYED: &str = "(EXISTS (SELECT 1 FROM routes n WHERE n.id = r.route_id AND n.node = r.node)
+    OR EXISTS (SELECT 1 FROM processes n WHERE n.node = r.node AND n.name LIKE '%-' || r.deployment))";
 /// The task of row `r`, while it has not ended.
 const TASK_OPEN: &str = "EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.task_id
     AND t.status NOT IN ('completed', 'failed', 'cancelled'))";
@@ -72,7 +78,8 @@ const TASK_MADE: Option<&str> = Some("(SELECT t.created_at FROM tasks t WHERE t.
 /// Every column without a foreign key that names a node, other than the activity log, which keeps the names it recorded.
 const REFERENCES: [Reference; 22] = [
     reference("operations", "node", OPEN, MADE),
-    reference("vpn", "hub_node", ALWAYS, None),
+    // The Hub's own node, which is never removed.
+    reference("vpn", "hub_node", ALWAYS, None).proven("1"),
     // An answer can also be for a VPN peer, which is no node yet.
     reference(
         "private_dns_records",
@@ -82,7 +89,8 @@ const REFERENCES: [Reference; 22] = [
     ),
     // A transfer moves it with its Instance.
     reference("conn_environments", "node", ALWAYS, MADE)
-        .moved("n.id = r.instance_id", Some("r.updated_at")),
+        .proven("EXISTS (SELECT 1 FROM instances n WHERE n.id = r.instance_id AND n.node = r.node)")
+        .until("r.updated_at"),
     reference("conn_port_reservations", "node", ALWAYS, MADE),
     // A reservation counts only while its Operation runs.
     reference(
@@ -91,25 +99,30 @@ const REFERENCES: [Reference; 22] = [
         "EXISTS (SELECT 1 FROM operations o WHERE o.id = r.operation_id AND o.status IN ('queued', 'running'))",
         MADE,
     ),
-    reference("instance_replicas", "source", ALWAYS, None),
+    reference("instance_replicas", "source", ALWAYS, None).proven(
+        "EXISTS (SELECT 1 FROM instances n WHERE n.id = r.source_id AND n.node = r.source)",
+    ),
     reference(
         "github_oauth_states",
         "caller_node",
         "julianday(r.expires_at) > julianday('now')",
-        None,
+        // A sign-in expires ten minutes after its node started it.
+        Some("strftime('%Y-%m-%d %H:%M:%f', r.expires_at, '-10 minutes')"),
     ),
     reference("ci_scaleset_proofs", "node", NOT_CLEANED, MADE),
     reference("ci_scaleset_macos_sets", "node", NOT_CLEANED, MADE),
     reference("ci_scaleset_macos_assignments", "node", NOT_CLEANED, MADE),
-    reference("metrics_stack", "node", ALWAYS, None),
-    reference("analytics_stack", "node", ALWAYS, None),
+    reference("metrics_stack", "node", ALWAYS, None).proven(DEPLOYED),
+    reference("analytics_stack", "node", ALWAYS, None).proven(DEPLOYED),
     // A node the stack left keeps its secrets for the volumes it still has.
     reference(
         "analytics_runtime",
         "node",
         "r.node IN (SELECT s.node FROM analytics_stack s)",
         None,
-    ),
+    )
+    // The stack's node, which is checked itself and moves before this.
+    .proven("EXISTS (SELECT 1 FROM analytics_stack s WHERE s.node IN (r.node, i.id))"),
     reference("task_project_runners", "node", ALWAYS, None),
     reference(
         "tasks",
@@ -117,10 +130,11 @@ const REFERENCES: [Reference; 22] = [
         "r.status NOT IN ('completed', 'failed', 'cancelled')",
         MADE,
     )
-    .moved(
-        "n.id = (SELECT b.instance_id FROM task_instances b WHERE b.task_id = r.id)",
-        Some("r.updated_at"),
-    ),
+    .proven(
+        "EXISTS (SELECT 1 FROM task_instances b JOIN instances n ON n.id = b.instance_id
+                 WHERE b.task_id = r.id AND n.node = r.runner_node)",
+    )
+    .until("r.updated_at"),
     reference(
         "task_instances",
         "host",
@@ -129,12 +143,14 @@ const REFERENCES: [Reference; 22] = [
             "COALESCE(r.slot_taken_at, (SELECT t.created_at FROM tasks t WHERE t.id = r.task_id))",
         ),
     )
-    .moved("n.id = r.instance_id", None),
+    .proven("EXISTS (SELECT 1 FROM instances n WHERE n.id = r.instance_id AND n.node = r.host)"),
     // A retry is recorded before it is due.
-    reference("task_retries", "node", TASK_OPEN, TASK_MADE).moved(
-        "n.id = (SELECT b.instance_id FROM task_instances b WHERE b.task_id = r.task_id)",
-        Some("r.next_at"),
-    ),
+    reference("task_retries", "node", TASK_OPEN, TASK_MADE)
+        .proven(
+            "EXISTS (SELECT 1 FROM task_instances b JOIN instances n ON n.id = b.instance_id
+                     WHERE b.task_id = r.task_id AND n.node = r.node)",
+        )
+        .until("r.next_at"),
     reference(
         "task_start_failovers",
         "node",
@@ -275,24 +291,20 @@ fn no_younger(since: Option<&str>) -> String {
     })
 }
 
-/// [`no_younger`] for `reference`, or what else shows that identity `i` is what it names.
+/// The condition that identity `i`, which has the name in `reference`, is what it names.
 fn names(reference: &Reference) -> String {
-    let Reference {
-        column,
-        since: Some(since),
-        moved: Some(Moved { instance, until }),
-        ..
-    } = reference
-    else {
-        return no_younger(reference.since);
-    };
-    let until = until.map_or_else(String::new, |until| {
-        format!(" OR (julianday(i.created_at) <= julianday({until}) AND NOT i.reused)")
-    });
-    format!(
-        " AND (COALESCE(julianday(i.created_at) <= julianday({since}), 1)
-            OR EXISTS (SELECT 1 FROM instances n WHERE {instance} AND n.node = r.{column}){until})"
-    )
+    let mut shown = vec![reference.since.map_or_else(
+        || "NOT i.reused".to_owned(),
+        // A time that does not read tells nothing.
+        |since| format!("COALESCE(julianday(i.created_at) <= julianday({since}), 1)"),
+    )];
+    shown.extend(reference.proof.map(str::to_owned));
+    shown.extend(
+        reference.until.map(|until| {
+            format!("(julianday(i.created_at) <= julianday({until}) AND NOT i.reused)")
+        }),
+    );
+    format!(" AND ({})", shown.join(" OR "))
 }
 
 /// The condition that `r` is not what an earlier node left under a name the Hub's own node took since
@@ -376,6 +388,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
     }
     move_inputs(tx, Way::ToIds).await?;
     move_replicas(tx, Way::ToIds).await?;
+    move_schedules(tx, Way::ToIds).await?;
     rebuild(tx, Way::ToIds).await?;
     run(tx, "DROP TABLE identities").await
 }
@@ -555,6 +568,55 @@ async fn move_replicas(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
             .bind(rowid)
             .bind(key)
             .bind(plan)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Moves the Mac that the tasks of a Project schedule ask for. It is in the encrypted spec, which only a save changes.
+async fn move_schedules(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
+    let (from, to) = way.columns();
+    let made = match way {
+        Way::ToIds => {
+            " AND (julianday(i.created_at) <= julianday(?2)
+                OR (julianday(i.created_at) <= julianday(?3) AND NOT i.reused))"
+        }
+        Way::ToNames => "",
+    };
+    for row in rows(
+        tx,
+        "SELECT id, spec, created_at, updated_at FROM project_schedules WHERE target_kind = 'task'",
+    )
+    .await?
+    {
+        let id: String = row.try_get(0)?;
+        let mut spec = secret_map(&row, 1)?;
+        let Some(node) = schedules::hinted(&mut spec) else {
+            continue;
+        };
+        let found = tx
+            .query(AssertSqlSafe(format!(
+                "SELECT i.{to} FROM identities i WHERE i.{from} = ?1 AND ?2 IS NOT NULL AND ?3 IS NOT NULL{made}"
+            )))
+            .bind(&*node)
+            .bind(row.try_get::<String>(2)?)
+            .bind(row.try_get::<String>(3)?)
+            .scalar::<String>()
+            .await?;
+        match found {
+            Some(found) => *node = found,
+            None if way == Way::ToIds => {
+                return Err(refused(
+                    format_args!("the runner of Project schedule {id}"),
+                    node,
+                ));
+            }
+            None => continue,
+        }
+        tx.query("UPDATE project_schedules SET spec = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(&encrypt(Value::Object(spec)).await?)
             .statement()
             .await?;
     }
@@ -756,6 +818,7 @@ pub async fn undo(tx: &mut Transaction<'_>) -> Result<()> {
     }
     move_inputs(tx, Way::ToNames).await?;
     move_replicas(tx, Way::ToNames).await?;
+    move_schedules(tx, Way::ToNames).await?;
     rebuild(tx, Way::ToNames).await?;
     run(tx, "DROP TABLE identities").await
 }

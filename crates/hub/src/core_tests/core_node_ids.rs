@@ -176,7 +176,7 @@ impl Seed<'_> {
 }
 
 /// A database as the release before the identities left it, made once: node `n1` at `10.44.0.5` is named in every record
-/// that can name one, and node `n2` in none.
+/// that can name one, and node `n2` in none. An earlier node had the name `again`.
 fn former(path: &Path) {
     static FORMER: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -189,7 +189,8 @@ fn former(path: &Path) {
         let db = open(&path);
         db.execute_batch(&format!(
             "INSERT INTO nodes (name, host, wireguard_ip, created_at) VALUES
-                ('n1', '10.44.0.5', '10.44.0.5', '{AT}'), ('n2', '10.44.0.6', '10.44.0.6', '{AT}');"
+                ('n1', '10.44.0.5', '10.44.0.5', '{AT}'), ('n2', '10.44.0.6', '10.44.0.6', '{AT}'),
+                ('again', '10.44.0.8', '10.44.0.8', '{AT}');"
         ))
         .unwrap();
         let names = keys(&db, "name")
@@ -218,7 +219,7 @@ fn former(path: &Path) {
                 ('hold', 'n1', 'conn.session_hold', '{{\"consumer\":\"n2\",\"consumer_identity\":\"10.44.0.6 {AT}\"}}', 'running', '{AT}'),
                 ('rule', 'n1', 'firewall.allow', '{{\"source\":\"n2\"}}', 'succeeded', '{AT}'),
                 ('gone', 'ghost', 'node.remove', '{{\"node\":\"ghost\"}}', 'succeeded', '{AT}'),
-                ('earlier', 'n1', 'node.role_relocate', '{{\"from\":\"n2\"}}', 'failed', '{BEFORE}');
+                ('earlier', 'again', 'node.role_relocate', '{{\"from\":\"n2\"}}', 'failed', '{BEFORE}');
              INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at) VALUES
                 ('10.44.0.5 {AT}', 's', 'node', 'f', 'copy', '{AT}'),
                 ('10.44.0.5 {AT} instance 42', 's', 'instance', 'f', 'copy', '{AT}'),
@@ -266,6 +267,26 @@ fn start(path: &Path) -> Result<(), String> {
         laravel::db::default_connection().unwrap().close().await;
         result
     }))
+}
+
+/// Goes back to the release before, as a deploy that does not stay does.
+fn undo(path: &Path) {
+    laravel::testing::__run(hub(path).scope(async || {
+        let connection = laravel::db::default_connection().unwrap();
+        connection
+            .schema()
+            .without_foreign_key_constraints(async |tx| {
+                upgrade::undo(tx).await?;
+                tx.query("DELETE FROM migrations WHERE migration = ?1")
+                    .bind(upgrade::MIGRATION)
+                    .statement()
+                    .await
+                    .map(drop)
+            })
+            .await
+            .unwrap();
+        connection.close().await;
+    }));
 }
 
 /// Every row of every table, and every index, view and trigger.
@@ -355,7 +376,7 @@ fn every_record_moves_to_the_identity_of_its_node_and_back() {
             format!("rule {n1} {{\"source\":\"n2\"}}"),
             // A node that was gone, and an Operation from before today's node of that name.
             "gone ghost {\"node\":\"ghost\"}".into(),
-            "earlier n1 {\"from\":\"n2\"}".into(),
+            "earlier again {\"from\":\"n2\"}".into(),
         ]
     );
     assert_eq!(
@@ -413,22 +434,7 @@ fn every_record_moves_to_the_identity_of_its_node_and_back() {
     assert_eq!(contents(&db), upgraded, "a restart changes nothing");
     drop(db);
 
-    laravel::testing::__run(hub(&path).scope(async || {
-        let connection = laravel::db::default_connection().unwrap();
-        connection
-            .schema()
-            .without_foreign_key_constraints(async |tx| {
-                upgrade::undo(tx).await?;
-                tx.query("DELETE FROM migrations WHERE migration = ?1")
-                    .bind(upgrade::MIGRATION)
-                    .statement()
-                    .await
-                    .map(drop)
-            })
-            .await
-            .unwrap();
-        connection.close().await;
-    }));
+    undo(&path);
     let returned = contents(&open(&path));
     for (table, rows) in &before {
         assert_eq!(&returned[table], rows, "{table}");
@@ -633,6 +639,153 @@ fn a_record_from_before_a_younger_node_stops_the_upgrade() {
             "{statement}: {refused}"
         );
         assert_eq!(contents(&db), before, "{statement}");
+    }
+}
+
+/// A record without a time, and a sign-in from before its node came, stop the upgrade when an earlier node had the name:
+/// a node that took it would get a Mac hint, what the Metrics node may read, or a sign-in that is not its own.
+#[test]
+fn a_record_that_an_earlier_node_may_have_left_stops_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    for (number, (statement, record)) in [
+        ("UPDATE task_project_runners SET node = 'again'", "task_project_runners.node"),
+        ("UPDATE metrics_stack SET node = 'again'", "metrics_stack.node"),
+        ("UPDATE analytics_stack SET node = 'again'", "analytics_stack.node"),
+        ("UPDATE instance_replicas SET source = 'again'", "instance_replicas.source"),
+        ("UPDATE private_dns_records SET requester = 'again'", "private_dns_records.requester"),
+        // Started at 23:59:59 on the day before the node came, and not over yet.
+        (
+            "UPDATE nodes SET created_at = '2999-01-01 00:00:00+00:00' WHERE name = 'again';
+             UPDATE github_oauth_states SET caller_node = 'again', expires_at = '2999-01-01 00:09:59+00:00'",
+            "github_oauth_states.caller_node",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{number}.db"));
+        former(&path);
+        let db = open(&path);
+        db.execute_batch(statement).unwrap();
+        let before = contents(&db);
+        let refused = start(&path).unwrap_err();
+        assert!(
+            refused.contains(&format!("{record} names node \"again\"")),
+            "{statement}: {refused}"
+        );
+        assert_eq!(contents(&db), before, "{statement}");
+    }
+}
+
+/// What the deployment has on the node, or the time of the sign-in, shows that the node is today's.
+#[test]
+fn a_record_of_a_reused_name_follows_the_node_it_is_shown_to_mean() {
+    let dir = tempfile::tempdir().unwrap();
+    for (number, (statement, table, column)) in [
+        (
+            "UPDATE routes SET node = 'again';
+             UPDATE metrics_stack SET node = 'again', route_id = (SELECT id FROM routes);",
+            "metrics_stack",
+            "node",
+        ),
+        (
+            "UPDATE processes SET node = 'again', name = 'metrics-grafana-' || (SELECT deployment FROM metrics_stack);
+             UPDATE metrics_stack SET node = 'again';",
+            "metrics_stack",
+            "node",
+        ),
+        (
+            "UPDATE processes SET node = 'again', name = 'analytics-plausible-' || (SELECT deployment FROM analytics_stack);
+             UPDATE analytics_stack SET node = 'again';
+             UPDATE analytics_runtime SET node = 'again';",
+            "analytics_runtime",
+            "node",
+        ),
+        (
+            "UPDATE nodes SET created_at = '2999-01-01 00:00:00+00:00' WHERE name = 'again';
+             UPDATE github_oauth_states SET caller_node = 'again', expires_at = '2999-01-01 00:10:01+00:00';",
+            "github_oauth_states",
+            "caller_node",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{number}.db"));
+        former(&path);
+        let db = open(&path);
+        db.execute_batch(&format!("DELETE FROM node_removals; {statement}")).unwrap();
+        start(&path).unwrap();
+        assert_eq!(
+            texts(&db, &format!("SELECT {column} FROM {table}")),
+            texts(&db, "SELECT id FROM nodes WHERE name = 'again'"),
+            "{statement}"
+        );
+    }
+}
+
+/// The Mac in the encrypted spec of a Project schedule moves like a task's, and back.
+#[test]
+fn the_mac_of_a_project_schedule_moves_with_its_encrypted_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let schedule = |path: &Path, node: &str, updated: &str| {
+        laravel::testing::__run(hub(path).scope(async || {
+            let spec = serde_json::json!({"calendar": "hourly", "title": "t", "brief": "b", "objectives": [],
+                "runner": {"node": node, "vm_template": "base"}, "mode": "automated"});
+            orbit_hub_core::db::sql(
+                "INSERT INTO project_schedules (id, project_id, name, environments, spec, target_kind, created_at, updated_at)
+                 VALUES ('schedule', (SELECT id FROM projects), 'nightly', '[]', ?1, 'task', ?2, ?3)",
+            )
+            .unwrap()
+            .bind(orbit_hub_core::db::encrypt(spec).await.unwrap())
+            .bind(BEFORE)
+            .bind(updated)
+            .statement()
+            .await
+            .unwrap();
+            laravel::db::default_connection().unwrap().close().await;
+        }));
+    };
+    let stored = |path: &Path| -> String {
+        laravel::testing::__run(hub(path).scope(async || {
+            let row =
+                orbit_hub_core::db::sql("SELECT spec FROM project_schedules WHERE id = 'schedule'")
+                    .unwrap()
+                    .select_one()
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let spec = orbit_hub_core::db::secret_map(&row, 0).unwrap();
+            laravel::db::default_connection().unwrap().close().await;
+            spec["runner"]["node"].as_str().unwrap().to_owned()
+        }))
+    };
+    let path = dir.path().join("moves.db");
+    former(&path);
+    schedule(&path, "n1", AT);
+    start(&path).unwrap();
+    assert_eq!(
+        [stored(&path)],
+        *texts(&open(&path), "SELECT id FROM nodes WHERE name = 'n1'")
+    );
+    undo(&path);
+    assert_eq!(stored(&path), "n1");
+    // Nobody has the name, an earlier node may be meant, and an earlier one must be.
+    for (number, (node, updated)) in [("ghost", AT), ("again", AT), ("n1", BEFORE)]
+        .into_iter()
+        .enumerate()
+    {
+        let path = dir.path().join(format!("{number}.db"));
+        former(&path);
+        schedule(&path, node, updated);
+        let refused = start(&path).unwrap_err();
+        assert!(
+            refused.contains(&format!(
+                "the runner of Project schedule schedule names node \"{node}\""
+            )),
+            "{refused}"
+        );
+        assert_eq!(stored(&path), node);
     }
 }
 
