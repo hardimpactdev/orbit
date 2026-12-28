@@ -40,6 +40,9 @@ pub struct Numbered {
     pub change: Option<Change>,
     /// Something `wanted` was built from changed since ([`lan_changed`]), so no node is in sync with it.
     pub stale: bool,
+    /// The node said it holds something this Hub never sent it. That stands, whatever an older report of the node says,
+    /// until an operator's converge gives out a higher number or the node itself says otherwise.
+    pub conflict: bool,
 }
 
 /// A rule change sent to a node, saved before its order.
@@ -315,7 +318,8 @@ pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Res
         .transpose()
         .map_err(|e| laravel::Error::msg(format!("serialize the firewall change: {e}")))?;
     sql(
-        "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0
+        "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
+             firewall_conflict = 0
          WHERE name = ?1",
     )?
     .bind(node)
@@ -325,6 +329,19 @@ pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Res
     .update()
     .await?;
     super::realtime::updated(super::realtime::Record::Node(node)).await
+}
+
+/// Records that `node` said it holds something this Hub never sent it.
+pub async fn set_conflict(node: &str) -> Result<()> {
+    let marked =
+        sql("UPDATE nodes SET firewall_conflict = 1 WHERE name = ?1 AND firewall_conflict = 0")?
+            .bind(node)
+            .update()
+            .await?;
+    if marked > 0 {
+        super::realtime::updated(super::realtime::Record::Node(node)).await?;
+    }
+    Ok(())
 }
 
 /// The running rule changes of `node`: each Operation and the rule it names.

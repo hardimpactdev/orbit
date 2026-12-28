@@ -302,6 +302,116 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     );
 }
 
+/// A Hub restored from a backup, with the report the node sent before an allow was revoked still in its bucket. The node
+/// itself is ahead: it holds the revocation, under the number this Hub gives out next or a higher one.
+#[laravel::test(app = app)]
+async fn an_old_report_never_lets_a_restored_hub_reopen_a_revoked_allow(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    for (at, ahead_by) in [1, 3].into_iter().enumerate() {
+        // The node is ahead from the start, or only turns out to be when the change arrives.
+        for late in [false, true] {
+            let name = format!("n{at}-{late}");
+            let name = name.as_str();
+            node(state, name, Node::default()).await;
+            let revoked = held(state, name, "allow", "8080").await;
+            reports(state, name).await;
+            let backup = numbered(name).await.wanted.unwrap();
+            let ports = state.firewall_ports.transport();
+            let ahead = Snapshot::new(backup.revision + ahead_by, Vec::new(), ports, Vec::new());
+            agent.firewall(name, |f| {
+                if late {
+                    f.overtaken_by = Some(ahead.clone());
+                } else {
+                    f.held = Some(ahead.clone());
+                }
+            });
+            let shown = async || {
+                let record = db::get_node(name).await.unwrap().unwrap();
+                let (report, _) = state.node_states.newest(name).unwrap();
+                assert_eq!(report.firewall.unwrap().applied, Some(backup));
+                let desired = crate::converge::desired(&record, &[], None, None);
+                let items = crate::converge::items(&desired, Some(&report), None);
+                let item = items.into_iter().find(|item| item.family == "firewall");
+                item.unwrap().drift
+            };
+
+            let added = adds(name, "deny", "25").await;
+            let error = change(state, name, &added).await.unwrap_err();
+            ended(&added).await;
+            assert_eq!(error.code(), "firewall_rule.revision_conflict", "{name}");
+            assert_eq!(rule(name, &added).await.unwrap().status, status::FAILED);
+            assert_eq!(shown().await, [REVISION_CONFLICT], "{name}");
+
+            // No other sender goes past it, on this Hub or after a restart with the same old report.
+            for hub in [state, &restarted(state)] {
+                let skipped = deliver(hub, name).await.unwrap();
+                assert_eq!(skipped["skipped"], REVISION_CONFLICT);
+                assert!(
+                    beside(hub, name, action::NODE_CONVERGE)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                fdb::lan_changed(fdb::Lan::Node(name)).await.unwrap();
+                let again = adds(name, "deny", "26").await;
+                change(hub, name, &again).await.unwrap_err();
+                ended(&again).await;
+                fdb::delete(again.rule).await.unwrap();
+            }
+            assert_eq!(
+                agent.firewall(name, |f| f.held.clone()),
+                Some(ahead.clone())
+            );
+            assert_eq!(shown().await, [REVISION_CONFLICT], "{name}");
+
+            overrule(state, name).await.unwrap();
+            let next = numbered(name).await;
+            assert!(!next.conflict && next.wanted.unwrap().revision > ahead.revision);
+            deliver(state, name).await.unwrap();
+            assert_eq!(agent.firewall(name, |f| f.applied()), next.wanted);
+            let rules = agent.firewall(name, |f| f.rules());
+            assert_eq!(rules, [revoked.rule.unsigned_abs()]);
+        }
+    }
+}
+
+/// The answer and the readback are lost, and the node's next word is a conflict: the waiting change ends with it.
+#[laravel::test(app = app)]
+async fn a_waiting_change_ends_when_the_node_reports_a_conflict(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    node(state, "n1", Node::default()).await;
+    deliver(state, "n1").await.unwrap();
+    let added = adds("n1", "deny", "25").await;
+    let task = unanswered(state, "n1", &added).await;
+    agent.firewall("n1", |f| {
+        f.unreadable = true;
+        f.held.as_mut().unwrap().revision = 9;
+        f.held.as_mut().unwrap().rules.clear();
+    });
+    lose_answer(state);
+    drop(Queue::enter(state, "n1").await.unwrap());
+    agent.firewall("n1", |f| f.unreadable = false);
+    reports(state, "n1").await;
+    let error = task.await.unwrap().unwrap_err();
+    assert_eq!(error.code(), "firewall_rule.revision_conflict");
+    let record = rule("n1", &added).await.unwrap();
+    assert_eq!(
+        (record.status.as_str(), record.held),
+        (status::FAILED, Some(false))
+    );
+    assert_eq!(agent.firewall("n1", |f| f.applied()).unwrap().revision, 9);
+
+    // A node set up anew holds nothing of the other Hub's any more, and says so.
+    let fresh = Snapshot::new(1, Vec::new(), state.firewall_ports.transport(), Vec::new());
+    agent.firewall("n1", |f| f.held = Some(fresh));
+    reports(state, "n1").await;
+    let numbered = numbered("n1").await;
+    assert!(!numbered.conflict);
+    assert_eq!(agent.firewall("n1", |f| f.applied()), numbered.wanted);
+}
+
 #[laravel::test(app = app)]
 async fn a_node_with_rules_the_hub_does_not_know_keeps_them(app: Application) {
     let state = &*crate::testing::state(&app).await;

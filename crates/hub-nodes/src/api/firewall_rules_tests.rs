@@ -201,8 +201,8 @@ async fn live_drift_is_stored_and_survives_an_unverifiable_read(app: Application
         .collect();
     assert_eq!(
         reads.len(),
-        5,
-        "the first contact, one read after each mutation and one live list"
+        7,
+        "one read before each new number, one after each mutation and one live list"
     );
     assert!(reads.iter().all(|run| run.order.starts_with("rpc-")));
     let live = &res["data"][0];

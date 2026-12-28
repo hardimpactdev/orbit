@@ -323,6 +323,7 @@ async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> Job
     if let Some(node) = db::get_node(&node.name).await.map_err(db_err)? {
         desired.firewall = node.firewall.wanted;
         desired.firewall_stale = node.firewall.stale;
+        desired.firewall_conflict = node.firewall.conflict;
     }
     let items = converge::items(
         &desired,

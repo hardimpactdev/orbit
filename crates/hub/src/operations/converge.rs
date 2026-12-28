@@ -687,6 +687,7 @@ async fn prepare(
         firewall: node.firewall.wanted,
         firewall_stale: node.firewall.stale
             || !orbit_hub_core::firewall::snapshot::current(state, &node).await?,
+        firewall_conflict: node.firewall.conflict,
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),

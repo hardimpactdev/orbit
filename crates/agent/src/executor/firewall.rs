@@ -429,21 +429,23 @@ fn input_invalid() -> ActionError {
     coded("firewall.input_invalid")
 }
 
-/// The files an agent kept before snapshots. The first start with this build converts them into [`Stored`] and leaves
-/// them as they are, so an agent update that rolls back finds them.
+/// The files an agent kept before snapshots. The first start with this build converts them into [`Stored`]. From then on
+/// it keeps them at what the node holds ([`HostFirewall::keep`]): an agent without snapshots, pinned by an operator or
+/// brought back by an update that rolled back, loads its table from them before it asks anyone.
 mod earlier {
     use super::*;
 
-    #[derive(Deserialize)]
+    #[derive(PartialEq, Serialize, Deserialize)]
     pub(super) struct Configuration {
         pub mode: PolicyMode,
         pub transport_ports: Option<TransportPorts>,
     }
 
-    #[derive(Default, Deserialize)]
+    #[derive(Default, Serialize, Deserialize)]
     pub(super) struct Rules {
         pub rules: Vec<FirewallRule>,
         /// Older still: the ports the rules file held before `firewall.json`.
+        #[serde(skip_serializing)]
         pub ports: Option<Ports>,
     }
 
@@ -467,6 +469,13 @@ mod earlier {
             }
         }
     }
+}
+
+/// Writes one root-only JSON file, atomically and durably.
+fn write_json(path: &Path, content: &impl Serialize) -> Result<(), String> {
+    let data = serde_json::to_vec(content).expect("the stored firewall serializes");
+    orbit_atomic_file::publish_file(path, &data, 0o600)
+        .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))
 }
 
 /// One JSON file, or `None` when it does not exist.
@@ -733,20 +742,28 @@ impl<N: Copy> HostFirewall<'_, N> {
         }
     }
 
+    /// The mode and ports, the rules, and the Cluster LAN peers of an agent from before snapshots.
+    fn earlier_paths(&self) -> [PathBuf; 3] {
+        [
+            "firewall.json",
+            "firewall/rules.json",
+            "cluster-lan-allows.json",
+        ]
+        .map(|name| Path::new(&self.roles.state).join(name))
+    }
+
     /// Reads the files of an agent from before snapshots, so that they render the same table.
     fn convert(&self) -> Result<Stored, String> {
-        let state = Path::new(&self.roles.state);
-        let config: Option<earlier::Configuration> = read_json(&state.join("firewall.json"))?;
-        let earlier::Rules { rules, ports } =
-            read_json(&state.join("firewall/rules.json"))?.unwrap_or_default();
+        let [config, rules, lan] = self.earlier_paths();
+        let config: Option<earlier::Configuration> = read_json(&config)?;
+        let earlier::Rules { rules, ports } = read_json(&rules)?.unwrap_or_default();
         // An agent from before snapshots rendered its table without a list it could not read.
-        let mut cluster_lan: Vec<ClusterLanAllow> =
-            read_json(&state.join("cluster-lan-allows.json"))
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "cannot read the Cluster LAN firewall policy");
-                    None
-                })
-                .unwrap_or_default();
+        let mut cluster_lan: Vec<ClusterLanAllow> = read_json(&lan)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot read the Cluster LAN firewall policy");
+                None
+            })
+            .unwrap_or_default();
         cluster_lan.retain(|allow| allow.source.is_private());
         cluster_lan.sort_unstable();
         cluster_lan.dedup();
@@ -989,11 +1006,32 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         }
     }
 
-    fn save(&self, stored: &Stored) -> Result<(), String> {
-        let path = self.stored_path();
-        let data = serde_json::to_vec(stored).expect("the stored firewall serializes");
-        orbit_atomic_file::publish_file(&path, &data, 0o600)
-            .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))
+    /// Has an agent from before snapshots load the table of `stored` ([`earlier`]). Writes only what differs.
+    fn save_earlier(&self, stored: &Stored) -> Result<(), String> {
+        let [config, rules, lan] = self.earlier_paths();
+        let held = read_json::<earlier::Rules>(&rules);
+        if !held.is_ok_and(|held| held.unwrap_or_default().rules == stored.rules) {
+            let rules_only = earlier::Rules {
+                rules: stored.rules.clone(),
+                ports: None,
+            };
+            write_json(&rules, &rules_only)?;
+        }
+        let held = read_json::<Vec<ClusterLanAllow>>(&lan);
+        if !held.is_ok_and(|held| held.unwrap_or_default() == stored.cluster_lan) {
+            write_json(&lan, &stored.cluster_lan)?;
+        }
+        // Without a mode that agent probes for one, as this one does.
+        if let Some(mode) = stored.mode {
+            let wanted = earlier::Configuration {
+                mode,
+                transport_ports: stored.transport_ports,
+            };
+            if !read_json(&config).is_ok_and(|held| held.as_ref() == Some(&wanted)) {
+                write_json(&config, &wanted)?;
+            }
+        }
+        Ok(())
     }
 
     /// The mode and what the node holds, once a start restored them.
@@ -1114,17 +1152,19 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         Ok(changed)
     }
 
-    /// Saves `next` unless the node's own file already holds it.
+    /// Saves `next` unless the node's own file already holds it. That file comes last: until it is written, the node
+    /// still holds `current`, and the next start puts the earlier files back to it.
     fn keep(&self, current: &Stored, next: &Stored) -> Result<(), String> {
+        self.save_earlier(next)?;
         if next == current && self.stored_path().exists() {
             return Ok(());
         }
-        self.save(next)
+        write_json(&self.stored_path(), next)
     }
 
     /// Loads the table of `next` and saves it. Answers whether the table changed, and what the external firewall's
-    /// tool had to say. A new snapshot is applied whole or not at all: when a part fails, the table of `current` comes
-    /// back, so the revision the node reports is always the one its table comes from.
+    /// tool had to say. A new snapshot is applied whole or not at all: when a part fails, the table and the files of
+    /// `current` come back, so the revision the node reports is always the one its table comes from.
     fn commit(
         &self,
         current: &Stored,
@@ -1153,8 +1193,8 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         });
         match (committed, current.mode) {
             (Err(error), Some(before)) if next.revision != current.revision => {
-                match load(current, before) {
-                    Ok(_) => Err(error),
+                match load(current, before).and_then(|_| self.save_earlier(current)) {
+                    Ok(()) => Err(error),
                     Err(restore) => Err(format!("{error}; restore: {restore}")),
                 }
             }
@@ -2319,6 +2359,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(kernel.ruleset(), applied);
             fs::remove_file(host.stored_path()).unwrap();
+            fs::remove_file(dir.path().join("firewall.json")).unwrap();
         }
     }
 
@@ -3545,7 +3586,7 @@ Port invalid
             host.restore(|| panic!("the mode is known")).unwrap();
             assert_eq!(kernel.replaces.get(), replaces, "{mode:?}: the same table");
             assert_eq!(kernel.applied(&settings), None, "no snapshot applied yet");
-            // An agent update that rolls back finds its files as they were.
+            // They say the same as before, so they are left as they were.
             for (name, content) in &earlier {
                 let left = fs::read_to_string(dir.path().join(name)).unwrap();
                 assert_eq!(left, content.to_string(), "{name}");
@@ -3557,6 +3598,99 @@ Port invalid
             kernel.reboot();
             host.restore(|| panic!("the mode is known")).unwrap();
             assert_eq!(kernel.ruleset(), before, "{mode:?}");
+            // An agent without snapshots would have loaded them, so they are put right.
+            assert_eq!(table_of_an_earlier_agent(&host), before, "{mode:?}");
+        }
+    }
+
+    /// The table an agent from before snapshots loads when it starts, from its own files alone: that release's
+    /// `Configuration`, `rules.json` and `cluster-lan-allows.json`, and its policy.
+    fn table_of_an_earlier_agent(host: &HostFirewall<'_, &TestKernel>) -> Ruleset {
+        let read = |name: &str| -> Value {
+            let path = Path::new(&host.roles.state).join(name);
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        };
+        let config = read("firewall.json");
+        let mode = PolicyMode::deserialize(&config["mode"]).unwrap();
+        let ports = TransportPorts::deserialize(&config["transport_ports"]).unwrap();
+        let rules =
+            Vec::<FirewallRule>::deserialize(&read("firewall/rules.json")["rules"]).unwrap();
+        let mut policy = host_policy_for(host.roles, mode, vec![22], ports, None);
+        policy.cluster_lan_allows =
+            serde_json::from_value(read("cluster-lan-allows.json")).unwrap();
+        let (input, forward) = rules::table_rules(&rules);
+        orbit_firewall::policy::render_with_policy("orbit_firewall", &input, &forward, &policy)
+            .unwrap()
+    }
+
+    /// An operator pins the agent back to a release from before snapshots, or its update rolls back, after the rules
+    /// changed: that agent loads the node's current table.
+    #[test]
+    fn an_agent_switched_back_to_an_earlier_release_loads_the_current_rules() {
+        for mode in [PolicyMode::Enforce, PolicyMode::Coexist] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(&dir);
+            fs::create_dir_all(dir.path().join("firewall")).unwrap();
+            let allow = rule(1, Verdict::Allow, "8080");
+            for (name, content) in [
+                (
+                    "firewall.json",
+                    json!({"mode": mode, "transport_ports": test_ports()}),
+                ),
+                ("firewall/rules.json", json!({"rules": [allow]})),
+                (
+                    "cluster-lan-allows.json",
+                    json!([lan(40, ClusterLanProtocol::Udp, 51820)]),
+                ),
+            ] {
+                fs::write(dir.path().join(name), content.to_string()).unwrap();
+            }
+            let kernel = TestKernel::default();
+            let mut host = kernel.host(&settings);
+            host.restore(|| panic!("the mode is known")).unwrap();
+            let comments = |ruleset: &Ruleset| -> Vec<String> {
+                let input = ruleset.rules.iter().filter(|rule| rule.chain == "input");
+                input
+                    .map(|rule| rule.comment.clone())
+                    .filter(|comment| comment.starts_with("orbit:"))
+                    .collect()
+            };
+            assert_eq!(
+                comments(&table_of_an_earlier_agent(&host)),
+                ["orbit:rule-1"]
+            );
+
+            // The allow is revoked, a deny added, and another peer admitted.
+            let deny = rule(2, Verdict::Deny, "5432");
+            let peers = vec![lan(41, ClusterLanProtocol::Udp, 51820)];
+            let next = snapshot(1, vec![deny.clone()], peers.clone());
+            host.apply_snapshot(&only(next)).unwrap();
+            let current = kernel.ruleset();
+            assert_eq!(comments(&current), ["orbit:rule-2"]);
+            assert_eq!(table_of_an_earlier_agent(&host), current, "{mode:?}");
+
+            // A snapshot that is not applied leaves that agent the former table too.
+            host.sync_ufw_cluster_lan = |_, allows| {
+                if allows.len() == 1 {
+                    Ok(Default::default())
+                } else {
+                    Err("ufw refused".into())
+                }
+            };
+            if mode == PolicyMode::Coexist {
+                host.apply_snapshot(&only(snapshot(2, Vec::new(), Vec::new())))
+                    .unwrap_err();
+            }
+            assert_eq!(table_of_an_earlier_agent(&host), current, "{mode:?}");
+
+            // A start repairs files that a crash left behind the node's own.
+            fs::write(
+                dir.path().join("firewall/rules.json"),
+                json!({"rules": [allow]}).to_string(),
+            )
+            .unwrap();
+            host.restore(|| panic!("the mode is known")).unwrap();
+            assert_eq!(table_of_an_earlier_agent(&host), current, "{mode:?}");
         }
     }
 

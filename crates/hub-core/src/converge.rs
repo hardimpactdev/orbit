@@ -1140,6 +1140,8 @@ pub struct Desired {
     pub firewall: Option<Applied>,
     /// Whether the Hub wants other content than that by now, so that no report is in sync.
     pub firewall_stale: bool,
+    /// Whether the node said it holds something this Hub never sent it, whatever its last report says.
+    pub firewall_conflict: bool,
     /// The roles the node's agent said it accepts ([`NodeStates::known_roles`]).
     pub agent_roles: KnownRoles,
 }
@@ -1161,6 +1163,7 @@ impl Default for Desired {
             transport_ports: None,
             firewall: None,
             firewall_stale: false,
+            firewall_conflict: false,
             agent_roles: KnownRoles::default(),
         }
     }
@@ -1438,6 +1441,7 @@ pub fn desired(
         transport_ports: None,
         firewall: node.firewall.wanted,
         firewall_stale: node.firewall.stale,
+        firewall_conflict: node.firewall.conflict,
         agent_roles: KnownRoles::default(),
     }
 }
@@ -1647,7 +1651,7 @@ fn snapshot_drift(
     use crate::firewall::snapshot::{REVISION_CONFLICT, REVISION_MISMATCH};
 
     let wanted = desired.firewall;
-    if applied.is_some_and(|held| held.conflicts_with(wanted)) {
+    if desired.firewall_conflict || applied.is_some_and(|held| held.conflicts_with(wanted)) {
         return Some(REVISION_CONFLICT);
     }
     let settled = wanted.is_some() && applied == wanted && !desired.firewall_stale;

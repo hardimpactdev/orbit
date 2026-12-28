@@ -27,6 +27,8 @@ pub struct Node {
     pub fails: Option<&'static str>,
     /// It cannot read its table, so no one learns what it holds.
     pub unreadable: bool,
+    /// What another Hub has it hold by the time the next snapshot arrives.
+    pub overtaken_by: Option<Snapshot>,
 }
 
 impl Node {
@@ -72,6 +74,9 @@ impl Node {
     fn apply(&mut self, Apply { snapshot, adds }: Apply) -> Result<Value, ActionError> {
         let refuse = |code: &str| Err(ActionError::coded(code, "refused by the test node"));
         let answer = |changed, rules: usize| json!({"table": "orbit_firewall", "changed": changed, "rules": rules});
+        if let Some(other) = self.overtaken_by.take() {
+            self.held = Some(other);
+        }
         if let Some(code) = self.fails {
             return refuse(code);
         }

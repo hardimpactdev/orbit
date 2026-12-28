@@ -11,6 +11,8 @@
 //!   change's Operation keeps running ([`settled`]), and it never sends the change again.
 //! - A change of the Cluster LAN records marks the snapshots built from them ([`fdb::lan_changed`]). A marked node is not in
 //!   sync, and gets what the Hub wants now once the change is committed ([`renumber`]) or with its next report.
+//! - A new number is given out only right after the node itself said what it holds ([`Queue::prepare`]). Its last report
+//!   does not count: it can be older than a revocation this Hub, restored from a backup, knows nothing about.
 //! - A node that holds something this Hub never sent it (a Hub restored from a backup) gets nothing: only a converge an
 //!   operator starts goes past it ([`overrule`]).
 
@@ -156,6 +158,9 @@ pub async fn change(state: &AppState, node: &str, change: &Change) -> Result<End
         Answer::Ended(ended) => Ok(ended),
         Answer::Refused(error) => Err(error),
         Answer::Unknown(lost) => match settled(state, node, &saved).await {
+            Ok(Ended::Refused(code)) if code == conflict_code(node) => {
+                Err(super::rule_failure(conflict(node)))
+            }
             Ok(Ended::Refused(_)) => Err(failed(&saved, lost).await?),
             Ok(ended) => Ok(ended),
             Err(error) => Err(failed(&saved, error).await?),
@@ -382,8 +387,16 @@ pub(crate) fn reported(state: &AppState, node: &db::Node) {
         return;
     }
     let revision = numbered.wanted.map_or(0, |wanted| wanted.revision);
+    // The node reports what this Hub sent it again, for example after it was set up anew.
+    let resolved = numbered.conflict
+        && state
+            .node_states
+            .latest(&node.name)
+            .and_then(|report| report.firewall?.applied)
+            .is_some_and(|held| !held.conflicts_with(numbered.wanted));
     if numbered.change.is_none()
         && !numbered.stale
+        && !resolved
         && state.firewall_attempts.made(state, &node.name, revision)
     {
         return;
@@ -473,14 +486,17 @@ impl<'a> Queue<'a> {
         let numbered = self.record().await?.firewall;
         let mut rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
         let first = numbered.wanted.is_none() || rules.iter().any(|rule| rule.held.is_none());
-        let report = if first || numbered.change.is_some() {
-            Some(self.ask().await?)
-        } else {
-            None
-        };
-        let applied = report
-            .as_ref()
-            .map_or_else(|| self.applied(), |report| report.applied);
+        let reported = self.applied();
+        let ask = first
+            || operator
+            || numbered.change.is_some()
+            || numbered.conflict
+            || reported.is_some_and(|held| held.conflicts_with(numbered.wanted))
+            || self
+                .differs(&numbered, &rules, change, planned.clone())
+                .await?;
+        let report = if ask { Some(self.ask().await?) } else { None };
+        let applied = report.as_ref().map_or(reported, |report| report.applied);
         // Rules of a node from before snapshots that this Hub has no record of: leaving them out would change access.
         let unknown = applied.is_none()
             && numbered.wanted.is_none()
@@ -491,20 +507,24 @@ impl<'a> Queue<'a> {
                     .any(|held| !rules.iter().any(|rule| wire(rule).as_ref() == Ok(held)))
             });
         let conflict = unknown || applied.is_some_and(|held| held.conflicts_with(numbered.wanted));
-        if conflict && !operator {
-            tracing::warn!(
-                node = self.node,
-                "the node's firewall is ahead of this Hub's records"
-            );
-            return Ok(None);
-        }
+        // The node answered for the saved change too, also when that answer is a conflict.
         if let (Some(saved), Some(report)) = (&numbered.change, &report) {
-            let ended = if !conflict && applied == numbered.wanted {
+            let ended = if conflict {
+                Ended::Refused(conflict_code(self.node))
+            } else if applied == numbered.wanted {
                 confirmed(saved, report)
             } else {
                 Ended::Refused(operations::interrupt::CODE.into())
             };
             self.settle(saved, &ended).await?;
+        }
+        if conflict && !operator {
+            tracing::warn!(
+                node = self.node,
+                "the node's firewall is ahead of this Hub's records"
+            );
+            fdb::set_conflict(self.node).await.map_err(db_err)?;
+            return Ok(None);
         }
         if let Some(report) = report.filter(|_| first) {
             let holds: Vec<i64> = rules
@@ -537,10 +557,23 @@ impl<'a> Queue<'a> {
             }
         };
         let next = snapshot.applied();
-        if change.is_some() || numbered.stale || numbered.wanted != Some(next) {
+        if change.is_some() || numbered.stale || numbered.conflict || numbered.wanted != Some(next)
+        {
             fdb::number(self.node, next, change).await.map_err(db_err)?;
         }
         Ok(Some(snapshot))
+    }
+
+    /// Whether the Hub wants other content than what it numbered last, so that it needs a new number.
+    async fn differs(
+        &self,
+        numbered: &fdb::Numbered,
+        rules: &[fdb::Rule],
+        change: Option<&Change>,
+        planned: Option<Cluster>,
+    ) -> Result<bool, JobError> {
+        let content = content(self.state, self.node, rules, change, planned).await?;
+        Ok(numbered.wanted.map(|wanted| wanted.digest) != Some(content.digest()))
     }
 
     async fn send(&self, apply: Apply) -> Result<OrderReceiptOutcome, JobError> {
@@ -570,10 +603,27 @@ impl<'a> Queue<'a> {
             snapshot,
             adds: None,
         };
-        match self.send(apply).await? {
+        self.send_alone(apply).await
+    }
+
+    /// Sends a snapshot that carries no rule change. A node that answers with a conflict is asked and marked at once.
+    async fn send_alone(&self, apply: Apply) -> JobResult {
+        let wanted = apply.snapshot.applied();
+        let answer = match self.send(apply).await? {
             OrderReceiptOutcome::Receipt(receipt) => receipt.into_result(),
             OrderReceiptOutcome::FencedPreStart => Err(rpc::cancelled()),
+        };
+        if let Err(error) = &answer
+            && matches!(
+                error.code(),
+                "firewall.revision_stale" | "firewall.revision_conflict"
+            )
+            && let Some(held) = self.ask().await?.applied
+            && held.conflicts_with(Some(wanted))
+        {
+            fdb::set_conflict(self.node).await.map_err(db_err)?;
         }
+        answer
     }
 
     /// Settles the saved `change` and wakes the job that waits for it.
@@ -638,6 +688,19 @@ impl<'a> Queue<'a> {
                 self.settle(change, &ended).await?;
                 Ok(Answer::Ended(ended))
             }
+            // Someone else numbered this node's firewall. Taking the change back would send this Hub's older records over
+            // it, so nothing follows until an operator converges the node.
+            Ok(report)
+                if report
+                    .applied
+                    .is_some_and(|held| held.conflicts_with(Some(wanted))) =>
+            {
+                let error = super::rule_failure(conflict(self.node));
+                fdb::set_conflict(self.node).await.map_err(db_err)?;
+                self.settle(change, &Ended::Refused(error.code().to_owned()))
+                    .await?;
+                Ok(Answer::Refused(error))
+            }
             Ok(_) => {
                 self.settle(change, &Ended::Refused(error.code().to_owned()))
                     .await?;
@@ -681,10 +744,7 @@ impl<'a> Queue<'a> {
             snapshot,
             adds: None,
         };
-        match self.send(apply).await? {
-            OrderReceiptOutcome::Receipt(receipt) => receipt.into_result().map(drop),
-            OrderReceiptOutcome::FencedPreStart => Ok(()),
-        }
+        self.send_alone(apply).await.map(drop)
     }
 }
 
@@ -696,6 +756,11 @@ fn confirmed(change: &Change, report: &Report) -> Ended {
         rules: report.rules.len(),
         revision: report.applied.map_or(0, |applied| applied.revision),
     })
+}
+
+/// The code of a rule change a conflict refuses.
+fn conflict_code(node: &str) -> String {
+    super::rule_failure(conflict(node)).code().to_owned()
 }
 
 fn conflict(node: &str) -> JobError {
