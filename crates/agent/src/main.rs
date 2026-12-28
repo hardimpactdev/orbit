@@ -218,6 +218,14 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             }
             Ok(std::process::ExitCode::SUCCESS)
         }
+        cli::LinuxAction::FirewallEmergency(minutes) => {
+            init_host_command_tracing();
+            print!(
+                "{}",
+                executor::firewall::emergency::command(minutes).map_err(anyhow::Error::msg)?
+            );
+            Ok(std::process::ExitCode::SUCCESS)
+        }
         cli::LinuxAction::Egress(mode) => {
             executor::processes::egress::run(mode)?;
             Ok(std::process::ExitCode::SUCCESS)
@@ -343,28 +351,37 @@ async fn initial_nats_connect<T, F: Future<Output = Result<T, async_nats::Connec
     Err(last)
 }
 
+/// Connects as `node` with its own nkey under `name`. Its NATS user may receive replies only under its own inbox prefix.
+#[cfg(target_os = "linux")]
+fn nats_options(
+    credentials: &std::path::Path,
+    node: &str,
+    name: &str,
+) -> anyhow::Result<async_nats::ConnectOptions> {
+    let seed = credentials::nats_seed(credentials)?;
+    Ok(async_nats::ConnectOptions::with_nkey(seed)
+        .custom_inbox_prefix(subject::inbox(node))
+        .name(name))
+}
+
 #[cfg(target_os = "linux")]
 async fn connect_nats(
     config: &Config,
     connection: tokio::sync::watch::Sender<(u64, bool)>,
     budget: Duration,
 ) -> anyhow::Result<async_nats::Client> {
-    // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
-    let seed = credentials::nats_seed(&config.nats_credentials)?;
     let refresh = std::sync::Arc::new(orbit_ai_forwarder::PermissionRefresh::default());
-    let options = async_nats::ConnectOptions::with_nkey(seed)
-        .custom_inbox_prefix(subject::inbox(&config.node))
-        .name(format!("orbit-agent {}", config.node))
-        .event_callback({
-            let refresh = std::sync::Arc::clone(&refresh);
-            move |event| {
-                let (connection, refresh) = (connection.clone(), std::sync::Arc::clone(&refresh));
-                async move {
-                    orbit_ai_forwarder::track_connection(&connection, &event);
-                    refresh.on_event(&event);
-                }
+    let name = format!("orbit-agent {}", config.node);
+    let options = nats_options(&config.nats_credentials, &config.node, &name)?.event_callback({
+        let refresh = std::sync::Arc::clone(&refresh);
+        move |event| {
+            let (connection, refresh) = (connection.clone(), std::sync::Arc::clone(&refresh));
+            async move {
+                orbit_ai_forwarder::track_connection(&connection, &event);
+                refresh.on_event(&event);
             }
-        });
+        }
+    });
     let client = initial_nats_connect(
         || options.clone().connect(&config.nats_url),
         budget,
@@ -376,7 +393,7 @@ async fn connect_nats(
     Ok(client)
 }
 
-/// Restores the saved netlink firewall table BEFORE connecting to NATS so host policy and saved deny rules are
+/// Restores the last confirmed netlink firewall table BEFORE connecting to NATS so host policy and saved deny rules are
 /// enforced immediately at boot even if NATS is unreachable.
 #[cfg(target_os = "linux")]
 async fn boot_connect<R, C, F>(
@@ -399,6 +416,7 @@ where
 async fn serve() -> anyhow::Result<()> {
     let mut config = Config::from_env()?;
     config.validate()?;
+    executor::firewall::confirm::through(&config);
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
     // The broker observation resolves the effective broker from this and the switch state on every read.

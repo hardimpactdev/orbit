@@ -19,6 +19,11 @@ pub fn ruleset(table: &Ruleset) -> String {
     if !table.comment.is_empty() {
         let _ = writeln!(out, "\tcomment \"{}\"", table.comment);
     }
+    for set in &table.sets {
+        let _ = writeln!(out, "\tset {} {{", set.name);
+        let _ = writeln!(out, "\t\ttype {}", key_type(set.key_type));
+        let _ = writeln!(out, "\t\tflags timeout\n\t}}\n");
+    }
     for (idx, chain) in table.chains.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -27,6 +32,15 @@ pub fn ruleset(table: &Ruleset) -> String {
     }
     out.push('}');
     out
+}
+
+/// The `nft` name of a set's key type. The policy table has these two.
+fn key_type(number: u32) -> String {
+    match number {
+        13 => "inet_service".into(),
+        41 => "ifname".into(),
+        other => other.to_string(),
+    }
 }
 
 /// Formats a single [`Rule`] as one `nft` statement line (without leading indentation).
@@ -70,7 +84,8 @@ fn format_exprs(exprs: &[Expr]) -> Vec<String> {
     let mut i = 0;
     while i < exprs.len() {
         let rest = &exprs[i..];
-        if let Some((text, n)) = match_icmp(rest)
+        if let Some((text, n)) = match_lookup(rest)
+            .or_else(|| match_icmp(rest))
             .or_else(|| match_ip_payload(rest))
             .or_else(|| match_ct_ip(rest))
             .or_else(|| match_simple(rest))
@@ -105,6 +120,32 @@ fn nfproto_eq(slice: &[Expr]) -> Option<u8> {
 fn l4proto_eq(slice: &[Expr]) -> Option<u8> {
     match meta_cmp(slice)? {
         (MetaKey::L4PROTO, CmpOp::EQ, [p]) => Some(*p),
+        _ => None,
+    }
+}
+
+fn match_lookup(slice: &[Expr]) -> Option<(String, usize)> {
+    match slice {
+        [
+            Expr::Meta {
+                key: MetaKey::IIFNAME,
+                ..
+            },
+            Expr::Lookup { set, .. },
+            ..,
+        ] => Some((format!("iifname @{set}"), 2)),
+        [
+            Expr::Meta { .. },
+            Expr::Cmp { .. },
+            Expr::Payload {
+                base: Base::TRANSPORT,
+                offset: 2,
+                len: 2,
+                ..
+            },
+            Expr::Lookup { set, .. },
+            ..,
+        ] if l4proto_eq(slice) == Some(6) => Some((format!("tcp dport @{set}"), 4)),
         _ => None,
     }
 }

@@ -99,7 +99,7 @@ struct Params {
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
 /// "dns"?: {commit, sha256, url}, "nats"?: broker config, "bus"?: {release?, server},
-/// "mail_target"?: {address, port}, "hub_public_key"?: base64url}`.
+/// "mail_target"?: {address, port}, "hub_public_key"?: base64url, "retry_firewall"?: bool}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     super::bulk::pin_hub_key(ctx, params)?;
     converge_with_post_app_dev(
@@ -107,10 +107,13 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         params,
         crate::host_maintenance::converge_unattended_upgrades,
         |ca, prefix| ca.install(&Files::system(), &mut SystemHost, prefix),
-        super::firewall::reconcile,
+        if params[orbit_proto::firewall::confirm::RETRY_PARAM] == true {
+            super::firewall::reconcile
+        } else {
+            super::firewall::reconcile_unasked
+        },
         super::instance::reconcile_conn_after_runtime,
     )
-    .map_err(ActionError::from)
 }
 
 #[cfg(test)]
@@ -119,8 +122,8 @@ pub(super) fn converge_with(
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
-    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), String>,
-) -> Result<Value, String> {
+    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), ActionError>,
+) -> Result<Value, ActionError> {
     converge_with_post_app_dev(
         ctx,
         params,
@@ -140,9 +143,9 @@ fn converge_with_post_app_dev(
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
-    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), String>,
+    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), ActionError>,
     reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, RuntimeChange, bool) -> PostRuntime,
-) -> Result<Value, String> {
+) -> Result<Value, ActionError> {
     converge_with_hooks(
         &super::providers::Host::live(&ctx.roles),
         ctx,
@@ -163,7 +166,7 @@ pub(super) fn converge_with_hooks(
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
-    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), String>,
+    configure_firewall: impl FnOnce(&roles::Settings, &Sent) -> Result<(), ActionError>,
     mut apply_role: impl FnMut(
         &roles::Settings,
         &str,
@@ -176,11 +179,11 @@ pub(super) fn converge_with_hooks(
         &crate::observer::state::SessionKey,
     ) -> orbit_proto::state::NodeState,
     reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, RuntimeChange, bool) -> PostRuntime,
-) -> Result<Value, String> {
+) -> Result<Value, ActionError> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
-    let firewall = Sent::of(params).map_err(|error| error.to_string())?;
+    let firewall = Sent::of(params)?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
-        return Err(format!("unknown role: {bad}"));
+        return Err(format!("unknown role: {bad}").into());
     }
     // One role under two names: an order names it once, or the node would record it twice.
     if [orbit_proto::HUB_ROLE, orbit_proto::LEGACY_HUB_ROLE]
@@ -191,7 +194,8 @@ pub(super) fn converge_with_hooks(
             "invalid roles: {} and {} name one role; order one of them",
             orbit_proto::HUB_ROLE,
             orbit_proto::LEGACY_HUB_ROLE
-        ));
+        )
+        .into());
     }
     if let Some(rs) = &p.settings {
         rs.validate()
@@ -220,6 +224,7 @@ pub(super) fn converge_with_hooks(
         .transpose()
         .map_err(|e| e.to_string())?;
     let lock = role::lock(&ctx.roles)?;
+    let order = super::firewall::RoleOrder::begin(&ctx.roles)?;
     configure_apt()?;
     if let Some(ca) = &fleet_root_ca {
         install_fleet_root_ca(ca, &ctx.roles.prefix).map_err(|e| e.to_string())?;
@@ -436,6 +441,7 @@ pub(super) fn converge_with_hooks(
         }
     }
     configure_firewall(&after, &firewall)?;
+    order.done();
     if conn_server_problem.is_none()
         && problem.is_none()
         && run.provider_failure.is_none()
@@ -535,17 +541,32 @@ mod tests {
             br#"{"rules":[],"ports":{"nats":4222,"agent_nats":4222,"wireguard":51820}}"#;
         fs::write(&rules, old_rules).unwrap();
 
-        let run = |nats, agent, realtime, wireguard| {
-            converge_with(&ctx, &json!({
-                "roles": [],
-                "transport_ports": {
-                    "nats": nats, "agent_nats": agent, "realtime": realtime, "wireguard": wireguard,
-                },
-            }), || Ok(()), |_, _| unreachable!(), |roles, sent| kernel.send(roles, sent)).unwrap()
+        let run = |revision, [nats, agent_nats, realtime, wireguard]: [u16; 4]| {
+            let port = std::num::NonZeroU16::new;
+            let ports = orbit_proto::firewall::TransportPorts {
+                nats: port(nats).unwrap(),
+                realtime: port(realtime),
+                wireguard: port(wireguard),
+                ..orbit_proto::firewall::TransportPorts::bootstrap(port(agent_nats).unwrap())
+            };
+            let snapshot =
+                orbit_proto::firewall::Snapshot::new(revision, Vec::new(), ports, Vec::new());
+            converge_with(
+                &ctx,
+                &json!({
+                    "roles": [],
+                    "transport_ports": ports,
+                    orbit_proto::firewall::SNAPSHOT_PARAM: snapshot,
+                }),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |roles, sent| Ok(kernel.send(roles, sent)?),
+            )
+            .unwrap()
         };
-        run(4252, 4253, 4254, 51821);
+        run(1, [4252, 4253, 4254, 51821]);
         let before = kernel.ruleset();
-        run(4352, 4353, 4354, 51822);
+        run(2, [4352, 4353, 4354, 51822]);
         let after = kernel.ruleset();
         for label in [
             "floor:role-nats",
@@ -583,6 +604,21 @@ mod tests {
     }
 
     #[test]
+    fn a_converge_answers_with_the_firewalls_own_code() {
+        for code in ["firewall.unconfirmed", "firewall.busy"] {
+            let failed = converge_with(
+                &ctx(),
+                &json!({"roles": []}),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |_, _| Err(ActionError::coded(code, "synthetic")),
+            );
+            let receipt = crate::orders::finalize(uuid::Uuid::nil(), "node.converge", failed);
+            assert_eq!(receipt.error_code.as_deref(), Some(code));
+        }
+    }
+
+    #[test]
     fn params_carry_the_recorded_development_addresses() {
         let p = Params::deserialize(&json!({
             "roles": ["app-dev"],
@@ -600,7 +636,7 @@ mod tests {
         );
     }
 
-    fn converge_for_test(ctx: &Context, params: &Value) -> Result<Value, String> {
+    fn converge_for_test(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         converge_with(
             ctx,
             params,
@@ -662,7 +698,7 @@ mod tests {
         // An order with both names is refused before it writes a second mark.
         let both = json!({"roles": [HUB_ROLE, LEGACY_HUB_ROLE], "full": true});
         let refused = converge_for_test(&ctx, &both).unwrap_err();
-        assert!(refused.contains("name one role"), "{refused}");
+        assert!(refused.message().contains("name one role"), "{refused}");
         assert_eq!(marks(), [(LEGACY_HUB_ROLE.into(), digest.clone())]);
         let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
@@ -764,7 +800,7 @@ mod tests {
         let ctx = ctx();
         assert_eq!(
             converge_for_test(&ctx, &json!({"roles": ["nope"]})).unwrap_err(),
-            "unknown role: nope"
+            "unknown role: nope".into()
         );
         assert!(converge_for_test(&ctx, &json!({"roles": [], "base": true})).is_ok());
         assert!(converge_for_test(&ctx, &json!({})).is_err());
@@ -1054,8 +1090,8 @@ mod tests {
             }
         });
         let err = converge_for_test(&ctx, &bad_commit).unwrap_err();
-        assert!(err.starts_with("invalid conn_server:"), "{err}");
-        assert!(!err.contains("secret"), "{err}");
+        assert!(err.message().starts_with("invalid conn_server:"), "{err}");
+        assert!(!err.message().contains("secret"), "{err}");
 
         // Plaintext HTTP URL is refused.
         let bad_url = json!({
@@ -1068,8 +1104,8 @@ mod tests {
             }
         });
         let err = converge_for_test(&ctx, &bad_url).unwrap_err();
-        assert!(err.starts_with("invalid conn_server:"), "{err}");
-        assert!(!err.contains("secret"), "{err}");
+        assert!(err.message().starts_with("invalid conn_server:"), "{err}");
+        assert!(!err.message().contains("secret"), "{err}");
 
         // The pin has one name: an order that calls it anything else carries none.
         let retired = json!({"station": bad_url["conn_server"]});

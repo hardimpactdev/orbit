@@ -309,6 +309,9 @@ pub async fn fail(id: i64, code: &str) -> Result<()> {
     set_status(id, status::FAILED, Some(code), Utc::now()).await
 }
 
+/// How many revisions back a node may still hold one and have it confirmed. It misses as many changes in a row before.
+const FORMER_REVISIONS: i64 = 100;
+
 /// Gives `node` the number `wanted`, and saves the rule change it carries out.
 pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Result<()> {
     let revision = i64::try_from(wanted.revision)
@@ -317,18 +320,53 @@ pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Res
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| laravel::Error::msg(format!("serialize the firewall change: {e}")))?;
-    sql(
-        "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
-             firewall_conflict = 0
-         WHERE name = ?1",
+    super::transaction(async |_| {
+        // The same number comes again with the same content only.
+        sql(
+            "INSERT INTO firewall_revisions (node, revision, digest)
+             SELECT name, firewall_revision, firewall_digest FROM nodes WHERE name = ?1 AND firewall_digest IS NOT NULL
+             ON CONFLICT (node, revision) DO NOTHING",
+        )?
+        .bind(node)
+        .statement()
+        .await?;
+        sql("DELETE FROM firewall_revisions WHERE node = ?1 AND revision < ?2")?
+            .bind(node)
+            .bind(revision.saturating_sub(FORMER_REVISIONS))
+            .delete()
+            .await?;
+        sql(
+            "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
+                 firewall_conflict = 0
+             WHERE name = ?1",
+        )?
+        .bind(node)
+        .bind(revision)
+        .bind(wanted.digest.to_string())
+        .bind(&change)
+        .update()
+        .await?;
+        super::realtime::updated(super::realtime::Record::Node(node)).await
+    })
+    .await
+}
+
+/// Whether the Hub gave out the snapshot `applied` to the enrolled `node`, now or before.
+pub async fn issued(node: &str, applied: Applied) -> Result<bool> {
+    let Ok(revision) = i64::try_from(applied.revision) else {
+        return Ok(false);
+    };
+    Ok(sql(
+        "SELECT 1 FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL
+         AND ((firewall_revision = ?2 AND firewall_digest = ?3)
+             OR EXISTS (SELECT 1 FROM firewall_revisions WHERE node = ?1 AND revision = ?2 AND digest = ?3))",
     )?
     .bind(node)
     .bind(revision)
-    .bind(wanted.digest.to_string())
-    .bind(change)
-    .update()
-    .await?;
-    super::realtime::updated(super::realtime::Record::Node(node)).await
+    .bind(applied.digest.to_string())
+    .scalar::<i64>()
+    .await?
+    .is_some())
 }
 
 /// Records that `node` said it holds something this Hub never sent it.

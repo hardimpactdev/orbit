@@ -76,6 +76,7 @@ export const catalog: Record<Topology, Proof[]> = {
       covers: ["firewall-rule/destroy", "firewall-rule/list"],
       seconds: 80,
     },
+    { test: "firewall/confirm", chart: "firewall-rule/create", seconds: 150 },
     {
       test: "process/lifecycle",
       chart: "process/create",

@@ -276,6 +276,8 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
         detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
         transport_ports: Some(s.firewall_ports.transport()),
         in_sync: Some(true),
+        unconfirmed: None,
+        emergency_open: None,
         wireguard_listen_port: None,
         applied: None,
     });

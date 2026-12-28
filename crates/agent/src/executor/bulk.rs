@@ -74,11 +74,14 @@ fn peers_of(artifact: &str) -> String {
 
 fn admit(settings: &Settings, artifact: &str, from: &[Ipv4Addr]) -> Result<(), String> {
     let port = firewall::bulk_port(settings);
-    for &source in from {
-        let key = format!("{}{source}", peers_of(artifact));
-        firewall::set_lan_peer(settings, &key, LanPeerPort { source, port })?;
-    }
-    Ok(())
+    let peers: Vec<_> = from
+        .iter()
+        .map(|&source| {
+            let key = format!("{}{source}", peers_of(artifact));
+            (key, LanPeerPort { source, port })
+        })
+        .collect();
+    firewall::set_lan_peers(settings, &peers)
 }
 
 /// Removes a staged artifact, its offer and its firewall rules. Every part may be gone already.
