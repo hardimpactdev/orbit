@@ -40,6 +40,7 @@ NATS_PACKAGES = {
     "orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects",
     "orbit-hub-schedules", "orbit-hub-websockets", "orbit-proto",
 }
+NO_NATS = {RELEASE_PACKAGES["orbit-dns"], RELEASE_PACKAGES["orbit-bus"]}
 # Dynamic sharding splits for hosted Linux runners so full-workspace runs fan out across free
 # GitHub Team slots while small single-crate PRs only spawn the shard(s) they actually touch.
 # Any crate not in `orbit-hub` or AGENT_SHARD_PACKAGES automatically lands in the `crates`
@@ -390,14 +391,18 @@ class Plan:
     proof: bool
     nightly: bool = False  # the Core YAML nightly updater's feature-enabled clippy and tests
     direct: list[str] = field(default_factory=list)  # packages that own or read a changed path, for attribution
+    # Packages the change reaches only because their tests run against a server that uses no NATS (NO_NATS). They test
+    # again, and their live NATS tests have nothing new to show.
+    nats_free: list[str] = field(default_factory=list)
 
     def outputs(self):
+        nats = [p for p in self.packages if p in NATS_PACKAGES and p not in self.nats_free]
         return {
             "rust": bool(self.packages),
             "packages": " ".join(self.packages),
             "rust_shards": json.dumps(rust_shards(self.packages, self.doctests, self.nightly), separators=(",", ":")),
-            "nats_packages": " ".join(p for p in self.packages if p in NATS_PACKAGES),
-            "nats_shards": json.dumps(nats_shards(self.packages), separators=(",", ":")),
+            "nats_packages": " ".join(nats),
+            "nats_shards": json.dumps(nats_shards(nats), separators=(",", ":")),
             "macos_agent": RELEASE_PACKAGES["orbit-agent"] in self.packages,
             "doctests": " ".join(self.doctests),
             "releases": json.dumps(self.releases, separators=(",", ":")),
@@ -478,6 +483,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
         sources.update(current.paths)
     affected = closure(sources, current.normal)
     tests = affected | {dependent for p in affected for dependent in current.dev[p]}
+    reads_nats = affected | {dependent for p in affected - NO_NATS for dependent in current.dev[p]}
     proof = any(path.startswith("dev/fanout/") for path in changed)
     if proof:
         tests.add(PROOF)
@@ -490,7 +496,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
     return Plan(sorted(tests), sorted(tests & current.doctests),
                 binaries,
                 full or docs or ".github/workflows/ci.yml" in changed,
-                proof, nightly or CORE_YAML in tests, sorted(direct))
+                proof, nightly or CORE_YAML in tests, sorted(direct), sorted(tests - reads_nats))
 
 
 def with_base(root, base, changed, full=False, *, releases_only=False):

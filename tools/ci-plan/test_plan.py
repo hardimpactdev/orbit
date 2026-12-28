@@ -461,6 +461,24 @@ class PlannerTests(unittest.TestCase):
                 self.assertFalse(out["dns_changed"])
                 self.assertNotIn("orbit-bus", out["nats_packages"].split())
 
+    def test_a_server_without_nats_tests_who_runs_it_in_tests_but_not_against_nats(self):
+        """The Hub's tests run a real `orbit-bus`. A change of it tests the Hub again, releases the server alone and
+        starts no live NATS job. Any other way to the Hub in the same change does start one."""
+        from unittest.mock import patch
+        edges = {"orbit-bus": [], "orbit-hub": EDGES["orbit-hub"] + [("orbit-bus", "dev")]}
+        with patch.dict(NAMES, {"orbit-bus": "crates/orbit-bus"}), patch.dict(EDGES, edges):
+            workspace = self.make_workspace(self.root / "bus-tests")
+        server = "crates/orbit-bus/src/broker.rs"
+        result = plan(workspace, None, {server})
+        self.assertEqual((result.packages, result.releases), (["orbit-bus", "orbit-hub"], ["orbit-bus"]))
+        self.assertEqual((result.outputs()["nats_packages"], result.outputs()["nats_shards"]), ("", "[]"))
+        self.assertEqual(orbit_jobs(result), {"rust", "rust-clippy"})
+        for path in ("crates/hub/src/main.rs", "crates/shared/lib.rs", "crates/agent/src/main.rs"):
+            with self.subTest(path=path):
+                both = plan(workspace, None, {server, path})
+                self.assertIn("orbit-hub", both.outputs()["nats_packages"].split())
+                self.assertIn("nats", orbit_jobs(both))
+
     def test_the_change_that_introduces_a_binary_compares_nothing_with_base(self):
         base = self.make_workspace(self.root / "base")
         current = self.dns_workspace("head-dns")

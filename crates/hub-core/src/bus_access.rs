@@ -25,8 +25,9 @@ pub struct Access {
     /// The connection over which the bus holds what the records say; none before it took them, and after it did not take a
     /// change. Read without waiting for a change that is on its way.
     serving_over: Lock<Option<Id>>,
-    /// Nodes that no bus lets in while their identity changes or they are removed, whatever the records still say.
-    barred: Lock<BTreeSet<String>>,
+    /// Nodes that no bus lets in while their identity changes or they are removed, whatever the records still say. Each with
+    /// a number of its own: the name may be barred anew while someone looks whether the time before is over.
+    barred: Lock<BTreeMap<String, u64>>,
     /// The records changed, or the bus did not confirm it. [`Self::retry`] says when to give them to it again.
     unconfirmed: Notify,
 }
@@ -102,9 +103,9 @@ fn tickets<'a>(directory: &'a Directory, user: &str) -> Option<&'a Generation> {
 
 /// Forgets the tickets that ended with the `directory` which the bus `at` confirmed. Those of a `barred` node may count again:
 /// what barred it can fail, and leave the node as it was.
-async fn settle(at: &Endpoint, directory: &Directory, barred: &BTreeSet<String>) {
+async fn settle(at: &Endpoint, directory: &Directory, barred: &BTreeMap<String, u64>) {
     let settled = db::bus_access::confirmed(at, |node, generation| {
-        barred.contains(node)
+        barred.contains_key(node)
             || tickets(directory, node).is_some_and(|own| HEXLOWER.encode(own) == generation)
     });
     if let Err(error) = settled.await {
@@ -150,11 +151,11 @@ impl Access {
     async fn principals(
         &self,
         at: &Endpoint,
-        barred: &BTreeSet<String>,
+        barred: &BTreeMap<String, u64>,
     ) -> Result<BTreeMap<Principal, Acl>, SyncError> {
         let mut all = BTreeMap::new();
         let mut nodes = db::bus_access::nodes().await.map_err(records)?;
-        nodes.retain(|node, _| !barred.contains(node));
+        nodes.retain(|node, _| !barred.contains_key(node));
         for (node, generation) in nodes {
             match fleet::node_acl(&node) {
                 Some(acl) => drop(all.insert(Principal::Node(node), Acl { generation, ..acl })),
@@ -165,7 +166,7 @@ impl Access {
         }
         let users = db::bus_access::users(self.serving.as_deref());
         let mut users = users.await.map_err(records)?;
-        users.retain(|node, _| !barred.contains(node));
+        users.retain(|node, _| !barred.contains_key(node));
         for (node, user) in users {
             let generation = user.tickets(at);
             let acl = fleet::user_acl();
@@ -178,7 +179,7 @@ impl Access {
         &self,
         at: &Endpoint,
         version: u64,
-        barred: &BTreeSet<String>,
+        barred: &BTreeMap<String, u64>,
     ) -> Result<Directory, SyncError> {
         let key = db::hub_key::signing_key().await.map_err(records)?;
         Ok(Directory {
@@ -188,9 +189,13 @@ impl Access {
         })
     }
 
-    /// Keeps `node` off every bus from the next list on, so that a change of who it is finds nobody there.
+    /// Keeps `node` off every bus from the next list on, so that a change of who it is finds nobody there. It ends with the
+    /// claim that the caller holds ([`crate::bus_link`]).
     pub fn bar(&self, node: &str) {
-        self.lock_barred().insert(node.to_owned());
+        let mut barred = self.lock_barred();
+        let next = barred.values().max().map_or(0, |last| last + 1);
+        barred.insert(node.to_owned(), next);
+        drop(barred);
         // Whoever barred it may be gone before it ends that.
         self.unconfirmed();
     }
@@ -200,12 +205,20 @@ impl Access {
         self.lock_barred().remove(node);
     }
 
-    /// The nodes that are kept off.
-    pub fn barred(&self) -> BTreeSet<String> {
+    /// [`Self::unbar`], unless the node was barred again since [`Self::barred`] answered `number`.
+    pub fn unbar_since(&self, node: &str, number: u64) {
+        let mut barred = self.lock_barred();
+        if barred.get(node) == Some(&number) {
+            barred.remove(node);
+        }
+    }
+
+    /// The nodes that are kept off, each with its number.
+    pub fn barred(&self) -> BTreeMap<String, u64> {
         self.lock_barred().clone()
     }
 
-    fn lock_barred(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+    fn lock_barred(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
         self.barred.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

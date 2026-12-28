@@ -330,6 +330,13 @@ async fn a_lost_holder_is_removed_and_replaced(app: Application) {
         .json(serde_json::to_value(&request).unwrap())
         .await;
     assert_eq!(certified.status(), StatusCode::OK, "{}", certified.text());
+    let document: Value =
+        serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+    let answers = &document["paths"]["/api/v1/nodes/bus-certificate"]["post"]["responses"];
+    let documented = answers["200"]
+        .pointer("/content/application~1json/schema/properties/data/properties")
+        .unwrap();
+    assert_eq!(keys(&certified.json()["data"]), keys(documented));
     db::access::add_grant("holder", SERVING_NODE, Utc::now())
         .await
         .unwrap();
@@ -449,4 +456,46 @@ async fn a_changed_identity_leaves_nobody_on_the_bus(app: Application) {
     let renamed = settings("desk", json!({"name": "tower"})).await;
     assert_eq!(renamed.status(), StatusCode::OK, "{}", renamed.text());
     out(&second).await;
+}
+
+/// A device is replaced by another one of the same name before the fleet has a bus. The Hub connects to the first holder at
+/// once, and the new device gets its ticket with no other change.
+#[laravel::test(app = with_bus_hook)]
+async fn a_device_replaced_before_the_first_bus_gets_its_ticket(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    laravel::task::spawn(bus_link::follow(s.clone()));
+    let path = format!("/api/v1/nodes/{SERVING_NODE}/access/laptop");
+    for replaced in [false, true] {
+        if replaced {
+            let removal = app
+                .delete("/api/v1/nodes/laptop")
+                .with_ip(SERVING_IP)
+                .json(json!({"offline": true, "force": true}))
+                .await;
+            assert_eq!(removal.status(), StatusCode::ACCEPTED, "{}", removal.text());
+            let body: Value = removal.json();
+            let operation = body["data"]["id"].as_str().unwrap();
+            let done = crate::api::tests::finished(&state(&app).await, operation).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        }
+        let added = app
+            .post("/api/v1/nodes")
+            .with_ip(SERVING_IP)
+            .json(json!({
+                "name": "laptop", "agent": false, "platform": "macos", "wireguard_ip": "10.44.0.13",
+            }))
+            .await;
+        assert_eq!(added.status(), StatusCode::CREATED, "{}", added.text());
+        let granted = app.put(&path).with_ip(SERVING_IP).await;
+        assert_eq!(granted.status(), StatusCode::OK, "{}", granted.text());
+    }
+    let mut bus = LiveBus::down(&s, BUS).await;
+    bus.start().await;
+    holder().await;
+    until(&s, true).await;
+    let ticket = grant(&app, &s, LAPTOP, "laptop").await.unwrap();
+    let client = bus.dial(Credentials::Ticket(ticket));
+    tokio::time::timeout(LIMIT, client.connected())
+        .await
+        .unwrap();
 }

@@ -23,6 +23,7 @@ use orbit_bus_client::link::{CONNECTION_WINDOW, Tuning};
 use orbit_bus_client::{Client, Config, Credentials, Error};
 use orbit_bus_proto::{Endpoint, Id, PORT, Principal, code, principal::generation_name};
 use orbit_proto::node_key::{Certified, Certify};
+use tokio::time::Instant;
 
 use crate::access::{self, RevokeFailureCode, WireGuardNetwork};
 use crate::bus_access::SyncError;
@@ -319,6 +320,8 @@ async fn give_lists(state: &AppState, dialed: &Dialed) {
     let Dialed { client, at, .. } = dialed;
     let mut status = client.status();
     let mut given = None;
+    // When the bus gets the changes that the Hub heard of. Kept here, as whatever ends the wait below would lose it.
+    let mut due = None;
     loop {
         let connected = {
             let now = status.borrow_and_update();
@@ -328,6 +331,7 @@ async fn give_lists(state: &AppState, dialed: &Dialed) {
             now.connected.as_ref().map(|c| c.connection_id)
         };
         if let Some(new) = connected.filter(|_| connected != given) {
+            unbar(state).await;
             let took =
                 tokio::time::timeout(CONFIRM, state.bus_access.connected(client, at, new)).await;
             let error = match took {
@@ -343,41 +347,36 @@ async fn give_lists(state: &AppState, dialed: &Dialed) {
             tokio::time::sleep(RETRY).await;
             continue;
         }
+        if due.is_none() && !state.bus_access.barred().is_empty() {
+            // Nobody has to say when a change ends that was given up.
+            due = Some(Instant::now() + RETRY);
+        }
         tokio::select! {
             changed = status.changed() => if changed.is_err() {
                 return;
             },
             // Every change of the records, whether or not somebody waits for it. A new connection meanwhile brings all.
-            () = async {
-                state.bus_access.retry().await;
-                tokio::time::sleep(RETRY).await;
-            } => {
-                let still = unbar(state).await;
+            () = state.bus_access.retry(), if due.is_none() => due = Some(Instant::now() + RETRY),
+            () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                due = None;
                 if let Err(code) = sync(state).await {
                     tracing::warn!(?code, "the message bus does not know a change of the records yet");
                 }
-                if still {
-                    state.bus_access.unconfirmed();
-                }
-            },
+            }
         }
     }
 }
 
-/// Lets the nodes in again whose change or removal is over, however it ended. Answers whether one still runs: it holds the
-/// node's access claim, or the claim of its removal.
-async fn unbar(state: &AppState) -> bool {
-    let mut still = false;
-    for node in state.bus_access.barred() {
+/// Lets the nodes in again whose change or removal is over, however it ended: nothing holds the node's access claim or the
+/// claim of its removal. So before every list the Hub gives, as a node of the same name may be another one by then.
+async fn unbar(state: &AppState) {
+    for (node, number) in state.bus_access.barred() {
         let key = crate::locks::Locks::node_access_key(&node);
         let leaves = db::node_removal::claimed(&node).await.unwrap_or(true);
-        if state.locks.held(&key) || leaves {
-            still = true;
-        } else {
-            state.bus_access.unbar(&node);
+        if !leaves && !state.locks.held(&key) {
+            state.bus_access.unbar_since(&node, number);
         }
     }
-    still
 }
 
 /// A bus that can be used now.
@@ -507,6 +506,7 @@ pub async fn sync(state: &AppState) -> Result<Told, RevokeFailureCode> {
         return Ok(Told::Away);
     };
     let client = &dialed.client;
+    unbar(state).await;
     let why = match tokio::time::timeout(CONFIRM, state.bus_access.sync(client, &dialed.at)).await {
         Ok(Ok(())) => return Ok(Told::Confirmed(dialed.at)),
         Ok(Err(SyncError::Records(error))) => {
@@ -622,8 +622,8 @@ async fn may_admit(
         })
 }
 
-/// The identity of `node` changed, or the change was given up: the bus lets it in again as the records have it. The caller
-/// still holds the node's access claim.
+/// The records hold the new identity of `node`, or a new node of that name, or none any more: the bus lets in whom they
+/// name. The caller still holds what claims the node.
 pub async fn reidentified(state: &AppState, node: &str) {
     state.bus_access.unbar(node);
     changed(state, "a node's new identity").await;
@@ -664,6 +664,10 @@ impl access::AccessRemovalHook for AccessRemoval {
                 state.bus_access.bar(node);
             }
             let (confirmed, code) = match sync(state).await {
+                // A list that had the node again says nothing, as when the caller's claim ended too early.
+                Ok(Told::Confirmed(_)) if ends && !state.bus_access.barred().contains_key(node) => {
+                    (None, RevokeFailureCode::Internal)
+                }
                 Ok(Told::Confirmed(at)) => (Some(at), RevokeFailureCode::Unreachable),
                 Ok(Told::Away) => (None, RevokeFailureCode::Unreachable),
                 Err(code) => (None, code),
@@ -1047,6 +1051,10 @@ mod tests {
         on(&b).await;
 
         let identity = access::Revocation::Identity;
+        // Without a claim on the node nobody keeps it off.
+        let unclaimed = revoke(&state, "b", identity).await;
+        assert_eq!(unclaimed, Err(RevokeFailureCode::Internal));
+        let _claim = state.locks.claim_revoking(["b"]).await.unwrap();
         let away = Err(RevokeFailureCode::Unreachable);
         // The Hub has not noticed yet at the first, and has at the second.
         bus.reachable(false);
@@ -1112,6 +1120,63 @@ mod tests {
         reidentified(&state, "b").await;
         on(&agent(&bus, &state, "b", &other).await).await;
         off(&b).await;
+    }
+
+    /// A device is removed and another one takes its name while the fleet has no bus, so nobody was told of either. The first
+    /// list has the new one, though no other change follows. One whose access changes at that moment is not on it, and is
+    /// once that ends.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_first_list_has_everybody_whose_change_is_over(app: Application) {
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        crate::testing::record_serving().await;
+        laravel::task::spawn(follow(state.clone()));
+        node("a", "10.44.0.21").await;
+        let mut bus = LiveBus::down(&state, "10.44.0.21").await;
+        bus.start().await;
+        let serving = crate::testing::SERVING_NODE;
+        let add = async |name: &str| {
+            node(name, "10.44.0.30").await;
+            db::access::add_grant(name, serving, Utc::now())
+                .await
+                .unwrap();
+        };
+        let at = bus_at("10.44.0.21");
+        let admitted = async |name: &str| {
+            let user = state.bus_access.user(name).await.unwrap().unwrap();
+            state.bus_access.admits(&at, name, &user.tickets(&at)).await
+        };
+        add("b").await;
+        let removal = access::Revocation::Removal { offline: true };
+        assert_eq!(revoke(&state, "b", removal).await, Ok(()));
+        assert!(db::node_removal::delete("b", true).await.unwrap());
+        add("b").await;
+        node("c", "10.44.0.31").await;
+        db::access::add_grant("c", serving, Utc::now())
+            .await
+            .unwrap();
+        let claim = state.locks.claim_revoking(["c"]).await.unwrap();
+        let identity = access::Revocation::Identity;
+        assert_eq!(revoke(&state, "c", identity).await, Ok(()));
+
+        hold("a").await;
+        until(&state, Some("10.44.0.21")).await;
+        assert!(admitted("b").await, "the first list has the new device");
+        for _ in 0..2 {
+            assert!(!admitted("c").await, "its access still changes");
+            // Another connection, and another list.
+            bus.stop().await;
+            until(&state, None).await;
+            bus.start().await;
+            until(&state, Some("10.44.0.21")).await;
+        }
+        assert!(!admitted("c").await);
+        drop(claim);
+        let back = async {
+            while !admitted("c").await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(LIMIT, back).await.unwrap();
     }
 
     /// The fleet's root is replaced and the bus's node converged, at the same address and with the Hub running.

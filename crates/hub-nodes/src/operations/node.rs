@@ -729,7 +729,7 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
     if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
         tracing::warn!(%node, %error, "disconnecting the node's NATS connections after removal failed");
     }
-    crate::bus_link::changed(&state, "a removed node").await;
+    crate::bus_link::reidentified(&state, &node).await;
     if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
         tracing::warn!(%node, %error, "purging the node's state key after removal failed");
     }

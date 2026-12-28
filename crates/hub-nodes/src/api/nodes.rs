@@ -852,6 +852,7 @@ async fn add_without_agent(
         find_node(&body.name).await
     })
     .await?;
+    bus_link::reidentified(state, &node.name).await;
     crate::vpn::refresh(state).await;
     let default_resolver = crate::vpn::default_resolver().await?;
     let hub_destination = crate::vpn::hub_destination(state).await?;
@@ -2180,7 +2181,7 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn a_node_is_certified_at_its_own_address_with_its_own_key(app: Application) {
         use orbit_hub_test_support::HubRequests as _;
-        use orbit_proto::node_key::{CERTIFY_PATH, Certified, Certify, NodeKey};
+        use orbit_proto::node_key::{Certified, Certify, NodeKey};
 
         const TLS_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEASJytGEMvX0FpQ4KB4dGON1fcpbncHlQ2+cDStE1ILNU=\n-----END PUBLIC KEY-----\n";
         let (key, stranger) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
@@ -2291,21 +2292,6 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let document: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
-        let documented = document["paths"][CERTIFY_PATH]["post"]["responses"]["200"]
-            .pointer("/content/application~1json/schema/properties/data/properties")
-            .unwrap();
-        let fields = |value: &serde_json::Value| {
-            value
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        assert_eq!(fields(&body["data"]), fields(documented));
-
         // The former key, a revoked one and a removed node.
         crate::db::set_nats_key("beast", &NodeKey::generate().unwrap().public())
             .await
