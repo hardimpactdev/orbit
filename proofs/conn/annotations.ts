@@ -219,7 +219,7 @@ export async function targets({ w, steps, project, instance, as }: Context) {
   expect(resolve({ origin: external, surface })).toMatchObject({ outcome: "resolved", target: { project_id: only, instance_id: null, route: "external_domain" } });
   expect(resolve({ app_bundle_id: "com.Proof.Only", surface: "native_app", expected_target: { project_id: only } }).target).toMatchObject({ project_id: only, instance_id: null, route: "app_bundle_id" });
   const says = (outcome: string, body: object, from?: Guest) => expect(resolve(body, from)).toEqual({ outcome });
-  says("stale", { origin: external, surface: "commander_browser", expected_target: { project_id: only, instance_id: 999999 } });
+  says("stale", { origin: external, surface: "conn_browser", expected_target: { project_id: only, instance_id: 999999 } });
   says("ambiguous", { origin: "https://proof-shared.example.com", surface });
   says("ambiguous", { app_bundle_id: "com.proof.shared", surface: "native_app" });
   says("unresolved", { origin: "https://www.proof-only.example.com", surface });
@@ -239,7 +239,7 @@ export async function targets({ w, steps, project, instance, as }: Context) {
   const mine = { project_id: project.id, instance_id: instance.id };
   expect(resolve({ origin: direct, surface }).target).toMatchObject({ ...mine, route: "direct" });
   expect(resolve({ origin: front, surface }).target).toMatchObject({ ...mine, route: "public_proxy" });
-  says("stale", { origin: direct, surface: "commander_browser", expected_target: { project_id: 999999 } });
+  says("stale", { origin: direct, surface: "conn_browser", expected_target: { project_id: 999999 } });
   // One who may not see the Node learns that much, whatever it already believes.
   ok("PUT", `/nodes/${as}/access/${as}`);
   says("unauthorized", { origin: direct, surface, expected_target: { project_id: 999999 } }, as);

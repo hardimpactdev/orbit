@@ -2090,7 +2090,7 @@ exit 1
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("opt/orbit-runtime");
-        let dest = dir.path().join("cache/station.tar.gz");
+        let dest = dir.path().join("cache/conn-server.tar.gz");
         let id = "a".repeat(40);
         let body = b"conn-server-archive-payload";
         let sha256: String = sha2::Sha256::digest(body)
@@ -2119,11 +2119,11 @@ exit 1
                 stream.write_all(header.as_bytes()).unwrap();
                 stream.write_all(&payload).unwrap();
             });
-            format!("http://{addr}/station.tar.gz?X-Amz-Signature=topsecret123")
+            format!("http://{addr}/conn-server.tar.gz?X-Amz-Signature=topsecret123")
         };
 
         // Plaintext HTTP rejected by production HTTPS-only fetch_conn_server, without echoing secret.
-        let http_url = "http://s3.example.test/station.tar.gz?X-Amz-Signature=topsecret123";
+        let http_url = "http://s3.example.test/conn-server.tar.gz?X-Amz-Signature=topsecret123";
         let err = fetch_conn_server(&root, &id, &sha256, bytes, Some(http_url), &dest).unwrap_err();
         assert!(!err.contains("topsecret123"), "{err}");
         assert!(!dest.exists());

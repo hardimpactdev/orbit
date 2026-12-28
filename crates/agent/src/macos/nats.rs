@@ -3019,9 +3019,9 @@ pub(super) mod tests {
             assert!(out.get("provider_cli_problem").is_none());
         }
         let agent = json!({"manager":"agent","package":"orbit-agent","status":"installed"});
-        let out = converge_receipt(vec![agent.clone()], || Err("conn.host_station_busy"));
+        let out = converge_receipt(vec![agent.clone()], || Err("conn.host_conn_server_busy"));
         assert_eq!(out["tools"], json!([agent]));
-        assert_eq!(out["provider_cli_problem"], "conn.host_station_busy");
+        assert_eq!(out["provider_cli_problem"], "conn.host_conn_server_busy");
     }
 
     /// The agent Tool comes last in a converge, and a second agent Tool is refused.
@@ -3955,10 +3955,10 @@ pub(super) mod tests {
         let orbit_installed =
             json!({"manager": "orbit", "package": "orbit-agent", "status": "installed"});
         let out = converge_receipt(vec![orbit_installed.clone()], || {
-            Err("conn.host_station_busy")
+            Err("conn.host_conn_server_busy")
         });
         assert_eq!(out["tools"], json!([orbit_installed]));
-        assert_eq!(out["provider_cli_problem"], "conn.host_station_busy");
+        assert_eq!(out["provider_cli_problem"], "conn.host_conn_server_busy");
     }
 
     #[test]

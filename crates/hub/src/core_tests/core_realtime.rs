@@ -766,7 +766,7 @@ async fn realtime_annotation_changes_send_one_opaque_invalidation_after_commit(a
                 .unwrap()
                 .clone(),
         },
-        created_by: "node:station".into(),
+        created_by: "node:conn-server".into(),
         owner: owner("thread-a"),
         project_id: project,
         instance_id: None,

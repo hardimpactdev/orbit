@@ -2388,9 +2388,9 @@ fn scripted(app_state: &AppState, scripts: &Scripts) -> AppState {
     let presence = app_state.presence.clone();
     let scripts = Arc::clone(scripts);
     let agent = crate::bus::fake::Agent::new_with_node(move |node_name, kind, params| {
-        if kind == action::NODE_CONVERGE && params["host_station"] == true {
+        if kind == action::NODE_CONVERGE && params["host_conn_server"] == true {
             return Ok(
-                json!({"roles":{}, "host_station_error":"conn.host_station_restart_failed"}),
+                json!({"roles":{}, "host_conn_server_error":"conn.host_conn_server_restart_failed"}),
             );
         }
         if kind == action::NODE_CONVERGE && params["provider_cli"] == true {
@@ -2678,7 +2678,7 @@ async fn host_conn_server_rollout_agent_fleet_isolated_from_provider_and_restart
     assert_eq!(failed.status, db::Status::Failed);
     assert_eq!(
         failed.error_code.as_deref(),
-        Some("conn.host_station_restart_failed")
+        Some("conn.host_conn_server_restart_failed")
     );
     assert!(!paused().await);
 }

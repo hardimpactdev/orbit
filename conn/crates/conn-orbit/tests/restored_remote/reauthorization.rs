@@ -312,7 +312,7 @@ async fn node_access_required_during_retry_backoff_ends_the_remote() {
 async fn drops_and_restarts_recover_without_a_new_hold() {
     let mut remote = Remote::start([
         Visit::DropOnRequest,
-        Visit::Refuse(503, "station.starting"),
+        Visit::Refuse(503, "conn_server.starting"),
         conn_server::SERVICE_RESTART,
         Visit::Serve,
     ])

@@ -2197,8 +2197,9 @@ async fn a_nested_destroy_carries_the_fleet_for_a_cold_detach(app: Application) 
             .expect("destroy order");
         assert_eq!(sent.params["nested"], nested, "{slug}");
         if nested {
-            // This node's Agent never said it reads the present names.
-            assert_eq!(sent.params["fleet"]["gateway"], "gateway");
+            // The order names the inner Hub's guest `hub`, whatever the node's Agent announces.
+            assert_eq!(sent.params["fleet"]["hub"], fleet.hub);
+            assert!(sent.params["fleet"].get("gateway").is_none());
             let sent: orbit_proto::nested_fleet::NestedFleet =
                 serde_json::from_value(sent.params["fleet"].clone()).unwrap();
             assert_eq!(sent, fleet);

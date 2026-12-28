@@ -256,9 +256,9 @@ pub async fn logout_host_admin_session(url: &str, admin_session: &str) {
 /// Codes the serving node's Orbit Agent answers when the registered host Conn Server is not one it can issue on: none
 /// installed or usable, another environment, or more than one. Each refuses as `conn.environment_unavailable`.
 const HOST_CONN_SERVER_UNUSABLE: [&str; 4] = [
-    "conn.host_station_missing",
-    "conn.host_station_unavailable",
-    "conn.host_station_ambiguous",
+    "conn.host_conn_server_missing",
+    "conn.host_conn_server_unavailable",
+    "conn.host_conn_server_ambiguous",
     "conn.environment_mismatch",
 ];
 

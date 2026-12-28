@@ -54,8 +54,8 @@ sequenceDiagram
     B->>A: Pull order<br/>durable consumer node-{node}
     Note over A: Find the host Conn Server<br/>systemd unit or launchd job · state folder
     %%> Refuses:
-    %%> - `conn.host_station_missing` or `conn.host_station_unavailable` when no installed server can be used
-    %%> - `conn.environment_mismatch` when its state folder names another environment, `conn.host_station_ambiguous` when two serve it
+    %%> - `conn.host_conn_server_missing` or `conn.host_conn_server_unavailable` when no installed server can be used
+    %%> - `conn.environment_mismatch` when its state folder names another environment, `conn.host_conn_server_ambiguous` when two serve it
     A->>S: Issue a session as its account<br/>auth session issue --ttl until-revoked
     %%> How:
     %%> - runs the installed server's own CLI with its state folder, first revoking any session an earlier run left under the same subject

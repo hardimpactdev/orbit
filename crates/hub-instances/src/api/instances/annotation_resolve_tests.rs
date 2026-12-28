@@ -20,7 +20,7 @@ use crate::db::{
 const URI: &str = "/api/v1/annotations/resolve-target";
 const PEER_IP: [u8; 4] = [10, 44, 0, 21];
 const PEER: &str = "peer";
-const SURFACES: [&str; 2] = ["chrome", "commander_browser"];
+const SURFACES: [&str; 2] = ["chrome", "conn_browser"];
 
 async fn post(app: &Application, body: Value, ip: Option<[u8; 4]>) -> (StatusCode, Value) {
     let mut request = app.post(URI).json(body);
@@ -456,7 +456,7 @@ async fn access_follows_the_callers_grants_now(app: Application) {
         .await
         .unwrap();
     assert_eq!(
-        resolve(&app, "split.example", "commander_browser", None, ip).await,
+        resolve(&app, "split.example", "conn_browser", None, ip).await,
         resolved(split_project, split, "public_proxy")
     );
 
@@ -698,7 +698,7 @@ async fn routes_take_precedence_over_external_domains(app: Application) {
         resolved(routed, instance, "direct")
     );
     assert_eq!(
-        resolve(&app, "routed.example", "commander_browser", None, None).await,
+        resolve(&app, "routed.example", "conn_browser", None, None).await,
         resolved(routed, instance, "public_proxy")
     );
     // A Route change touching a proxy: `ambiguous`, never the declaring Project.

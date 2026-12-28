@@ -455,7 +455,7 @@ async fn annotation_scope_routes_the_rowless_checkout_to_the_hub_and_keeps_other
     assert_eq!(body["thread_id"], CHECKOUT_THREAD);
     assert_eq!(
         body["target"],
-        json!({"surface": "commander_browser", "origin": "https://app.example.com",
+        json!({"surface": "conn_browser", "origin": "https://app.example.com",
             "expected_target": {"project_id": ORBIT_PROJECT}})
     );
 
@@ -795,7 +795,7 @@ fn annotation_target_follows_panel_then_app_then_https_origin() {
     .unwrap();
     assert_eq!(
         page,
-        json!({"surface": "commander_browser", "origin": "https://shop.example.com",
+        json!({"surface": "conn_browser", "origin": "https://shop.example.com",
             "expected_target": expected})
     );
     // No capture address (the Device panel): the Instance's own address.
@@ -1275,7 +1275,7 @@ async fn annotation_draft_replay_on_launch_sends_each_pin_and_its_screenshot_the
         assert_eq!(body["capture"]["comment"], format!("Note {id}"));
         assert_eq!(
             body["target"],
-            json!({"surface": "commander_browser", "origin": "https://app.example.com",
+            json!({"surface": "conn_browser", "origin": "https://app.example.com",
                 "expected_target": {"project_id": ORBIT_PROJECT}})
         );
     }

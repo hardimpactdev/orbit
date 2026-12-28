@@ -386,7 +386,6 @@ pub enum OrbitInstanceAvailability {
     /// Not active on the Hub (provisioning, failed, archived, …).
     Unavailable,
     /// Active, but the Hub lists no Conn Server (`conn` environment) for it.
-    #[serde(rename = "no_station")]
     NoConnServer,
 }
 

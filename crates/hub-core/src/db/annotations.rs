@@ -241,10 +241,18 @@ fn sha256(value: &Value) -> String {
 }
 
 /// The fingerprint of a capture's immutable content.
+///
+/// Conn's browser is hashed under the name its surface had first. Live rows, tombstones and request receipts keep only the
+/// digest, and a comment or payload may have changed since, so none can be computed again: hashing the present name would
+/// turn every replay of an earlier capture into a conflict. The name is no input: the API refuses it as a surface.
 #[must_use]
 pub fn capture_fingerprint(capture: &Capture) -> String {
+    let surface = match capture.surface.as_str() {
+        "conn_browser" => "commander_browser",
+        surface => surface,
+    };
     sha256(&json!({
-        "surface": capture.surface,
+        "surface": surface,
         "comment": capture.comment,
         "payload": capture.payload,
     }))
@@ -1358,7 +1366,7 @@ mod tests {
                 comment: comment.into(),
                 payload,
             },
-            created_by: "node:station".into(),
+            created_by: "node:conn-server".into(),
             owner: owner("t1"),
             project_id,
             instance_id: None,
@@ -1368,7 +1376,7 @@ mod tests {
 
     fn key(key: &str) -> RequestKey {
         RequestKey {
-            caller: "node:station".into(),
+            caller: "node:conn-server".into(),
             key: key.into(),
         }
     }
@@ -2032,6 +2040,109 @@ mod tests {
         );
         assert_eq!(next.number, 2);
         assert!(next.id > a.id);
+    }
+
+    /// A browser capture of `capture_id` as Conn Server sends it.
+    fn browser(project_id: i64, capture_id: &str) -> NewAnnotation {
+        let mut request = new(project_id, capture_id, "Fix");
+        request.capture.surface = "conn_browser".into();
+        request.screenshot_expected = true;
+        request
+    }
+
+    /// Puts what the release before the surface's present name stored for [`browser`]'s captures in place, with the
+    /// digests that release computed, and upgrades.
+    async fn upgrade_browser_captures() {
+        for statement in [
+            "UPDATE annotations SET surface = 'commander_browser' WHERE surface = 'conn_browser'",
+            "UPDATE annotations SET capture_fingerprint = '3635a06016bcc6de2c9e663bd0e860a4d8e88960ca601645b39031f65cc83693'
+             WHERE surface = 'commander_browser'",
+            "UPDATE annotation_tombstones
+             SET capture_fingerprint = '3635a06016bcc6de2c9e663bd0e860a4d8e88960ca601645b39031f65cc83693'",
+            "UPDATE annotation_requests
+             SET fingerprint = '1b502094fbb9c71e6caab4039f563cb7da1b806153d8098131f8901fdcc8c7b0'
+             WHERE capture_id = 'cap-1'",
+            "DELETE FROM migrations WHERE migration = '2026_12_28_210000_annotation_conn_browser'",
+        ] {
+            sql(statement).unwrap().statement().await.unwrap();
+        }
+        crate::app::migrate().await.unwrap();
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_browser_capture_from_before_the_upgrade_replays_under_the_present_surface() {
+        let p = project("shop", "SHP").await;
+        let request = browser(p, "cap-1");
+        let first = created(
+            intake(&request, Some(&key("k1")), &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        upgrade_browser_captures().await;
+
+        // The interrupted request again, then the same capture under another key.
+        for k in ["k1", "k2"] {
+            let again = intake(&request, Some(&key(k)), &NoTasks, Utc::now()).await;
+            let Intake::Replayed(a) = again.unwrap() else {
+                panic!("{k} replays");
+            };
+            assert_eq!((a.id, a.surface.as_str()), (first.id, "conn_browser"));
+            assert_eq!(a.screenshot_state, "expected", "its upload is still due");
+        }
+        assert_eq!(count("annotations").await, 1);
+
+        // Other content is a conflict still, under the used key, another key and another surface.
+        let mut changed = request.clone();
+        changed.capture.comment = "Other".into();
+        let mut chrome = request.clone();
+        chrome.capture.surface = "chrome".into();
+        for other in [changed, chrome] {
+            for (k, answer) in [("k1", Intake::KeyConflict), ("k3", Intake::CaptureConflict)] {
+                let refused = intake(&other, Some(&key(k)), &NoTasks, Utc::now()).await;
+                assert_eq!(refused.unwrap(), answer);
+            }
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_edited_moved_or_removed_browser_capture_keeps_its_answer_after_the_upgrade() {
+        let p = project("shop", "SHP").await;
+        let mut rows = Vec::new();
+        for capture_id in ["edited", "moved", "removed"] {
+            let request = browser(p, capture_id);
+            rows.push(created(
+                intake(&request, None, &NoTasks, Utc::now()).await.unwrap(),
+            ));
+        }
+        let patch = Patch {
+            comment: Some("Reworded"),
+            screenshot_missing: false,
+        };
+        let now = Utc::now();
+        edit(rows[0].id, &owner("t1"), 1, patch, &NoTasks, now)
+            .await
+            .unwrap();
+        let (from, to, unbound) = (owner("t1"), owner("t2"), Binding::default());
+        reassign(rows[1].id, &from, 1, &to, unbound, &NoTasks, now)
+            .await
+            .unwrap();
+        remove(rows[2].id, &from, now).await.unwrap();
+        upgrade_browser_captures().await;
+
+        let replay = async |id: &str| {
+            intake(&browser(p, id), None, &NoTasks, Utc::now())
+                .await
+                .unwrap()
+        };
+        let Intake::Replayed(edited) = replay("edited").await else {
+            panic!("the edited capture replays");
+        };
+        assert_eq!(
+            (edited.id, edited.comment.as_str()),
+            (rows[0].id, "Reworded")
+        );
+        assert_eq!(replay("moved").await, Intake::Moved);
+        assert_eq!(replay("removed").await, Intake::Removed);
     }
 
     #[laravel::test(app = crate::testing::testing)]

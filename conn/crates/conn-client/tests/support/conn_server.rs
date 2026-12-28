@@ -86,7 +86,7 @@ impl ConnServer {
                 serving.visits.fetch_add(1, Ordering::SeqCst);
                 let visit = lock(&serving.script)
                     .pop_front()
-                    .unwrap_or(Visit::Refuse(503, "station.unscripted"));
+                    .unwrap_or(Visit::Refuse(503, "conn_server.unscripted"));
                 tokio::spawn(play(tcp, visit, Arc::clone(&serving)));
             }
         });

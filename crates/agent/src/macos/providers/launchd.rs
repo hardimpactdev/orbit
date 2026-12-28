@@ -72,7 +72,7 @@ impl Job {
             return Ok(None);
         };
         if !jobs.is_empty() {
-            return Err("conn.host_station_ambiguous");
+            return Err("conn.host_conn_server_ambiguous");
         }
         let job = job.map_err(|_| UNAVAILABLE)?;
         let conn_server = host::resolve(host, &job).map_err(|_| UNAVAILABLE)?;

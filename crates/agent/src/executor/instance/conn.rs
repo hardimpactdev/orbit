@@ -1184,7 +1184,7 @@ fn service_started(project: &str, name: &str) -> Result<chrono::DateTime<chrono:
             UNIT,
         ],
     )?;
-    conn_guest::systemd_time(out.trim()).ok_or_else(|| "conn.station_changed".into())
+    conn_guest::systemd_time(out.trim()).ok_or_else(|| "conn.conn_server_changed".into())
 }
 
 /// Prints the main process id of unit `$1` and `current` when it runs with the runtime `$2`'s `PATH` and `SHELL` and
@@ -1212,12 +1212,15 @@ fn service_environment_with(
     run: impl FnOnce(&[&str]) -> Result<String, String>,
 ) -> Result<(u32, bool), String> {
     let out = run(&["sh", "-c", SERVICE_ENVIRONMENT_SCRIPT, "sh", UNIT, root])?;
-    let (pid, status) = out.trim().split_once(' ').ok_or("conn.station_changed")?;
-    let pid = pid.parse::<u32>().map_err(|_| "conn.station_changed")?;
+    let (pid, status) = out
+        .trim()
+        .split_once(' ')
+        .ok_or("conn.conn_server_changed")?;
+    let pid = pid.parse::<u32>().map_err(|_| "conn.conn_server_changed")?;
     match status {
         "current" => Ok((pid, true)),
         "old" => Ok((pid, false)),
-        _ => Err("conn.station_changed".into()),
+        _ => Err("conn.conn_server_changed".into()),
     }
 }
 
@@ -1231,7 +1234,7 @@ pub(super) fn requires_environment_adoption(
         && !service_environment(project, name, &roles::runtime::root(s))?.1)
 }
 
-const SERVICE_CHANGED: &str = "conn.station_changed";
+const SERVICE_CHANGED: &str = "conn.conn_server_changed";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RunningConnIdentity {

@@ -766,7 +766,7 @@ fn mac_provider_host_daemon_stale_process_retries_refresh_and_revokes() {
 fn mac_provider_host_absent_and_ambiguous_are_untouched() {
     let f = Fixture::new(true);
     f.ambiguous.set(true);
-    assert_eq!(f.run(&[]), Err("conn.host_station_ambiguous"));
+    assert_eq!(f.run(&[]), Err("conn.host_conn_server_ambiguous"));
     fs::remove_file(&f.source).unwrap();
     assert_eq!(f.run(&[]), Ok(()));
     assert!(!f.root().exists());

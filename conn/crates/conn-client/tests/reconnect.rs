@@ -849,7 +849,7 @@ async fn orbit_sessions_recover_from_drops_and_restarts() {
 
     let conn_server = ConnServer::start([
         Visit::DropOnRequest,
-        Visit::Refuse(503, "station.starting"),
+        Visit::Refuse(503, "conn_server.starting"),
         SERVICE_RESTART,
         Visit::Serve,
     ])

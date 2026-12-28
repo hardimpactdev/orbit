@@ -207,6 +207,48 @@ async fn an_owner_uploads_downloads_and_replays_one_screenshot(app: Application)
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// The Hub took the capture, the upload was interrupted and the Hub was upgraded: Conn Server's replay gets the annotation
+/// and stores the screenshot.
+#[laravel::test(app = crate::app::testing)]
+async fn an_upload_interrupted_before_the_browser_surface_got_its_name_finishes(app: Application) {
+    fleet().await;
+    let root = store_root(&app).await;
+    let mut body = capture("t1", "cap-1", "Look", "shop.example.com");
+    body["target"]["surface"] = json!("conn_browser");
+    body["screenshot"] = json!("expected");
+    let (status, first) = create(&app, Some("cap-1"), body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    for statement in [
+        "UPDATE annotations SET surface = 'commander_browser'",
+        "DELETE FROM migrations WHERE migration = '2026_12_28_210000_annotation_conn_browser'",
+    ] {
+        db::sql(statement).unwrap().statement().await.unwrap();
+    }
+    crate::app::migrate().await.unwrap();
+
+    for key in ["cap-1", "another"] {
+        let (status, again) = create(&app, Some(key), body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["meta"]["replayed"], true);
+        assert_eq!(again["data"]["id"], first["data"]["id"]);
+        assert_eq!(again["data"]["capture"]["surface"], "conn_browser");
+    }
+    let stored = upload(
+        &app,
+        &first["data"]["id"],
+        "t1",
+        "image/png",
+        fixtures::png(4, 3),
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{}", stored.json);
+
+    body["target"]["surface"] = json!("commander_browser");
+    let (status, refused) = create(&app, None, body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn broken_oversized_and_mistyped_uploads_are_refused_and_leave_nothing(app: Application) {
     fleet().await;

@@ -713,7 +713,7 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
     f.units.borrow_mut().push(unit);
     assert_eq!(
         f.converge(&[], &[]).0["provider_cli_problem"],
-        "conn.host_station_ambiguous"
+        "conn.host_conn_server_ambiguous"
     );
 }
 
@@ -833,7 +833,7 @@ fn provider_cli_host_removal_retires_pending_work_without_claiming_refresh() {
     f.units.borrow_mut().clear();
     assert_eq!(
         f.converge(&[], &[]).0["provider_cli_problem"],
-        "conn.host_station_missing"
+        "conn.host_conn_server_missing"
     );
     assert!(!host.pending.exists());
     assert!(!host.needs_work());
@@ -846,7 +846,7 @@ fn provider_cli_host_removal_retires_pending_work_without_claiming_refresh() {
     assert_eq!(
         host.prepare(&mut roles::Run::default(), true, false, false)
             .map(|_| ()),
-        Err("conn.host_station_missing")
+        Err("conn.host_conn_server_missing")
     );
     assert!(!host.needs_work());
 }
@@ -900,7 +900,7 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
     f.units.borrow_mut().push(unit);
     assert_eq!(
         f.converge(&[], &[]).0["provider_cli_problem"],
-        "conn.host_station_ambiguous"
+        "conn.host_conn_server_ambiguous"
     );
     let unit = f.units.borrow_mut().pop().unwrap();
     // The descriptor is still present but no longer resolves. Keep the
@@ -908,7 +908,7 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
     f.units.borrow_mut()[0].program[0] = f.dir.path().join("missing").display().to_string();
     assert_eq!(
         f.converge(&[], &[]).0["provider_cli_problem"],
-        "conn.host_station_missing"
+        "conn.host_conn_server_missing"
     );
     assert!(host.pending.is_file());
     assert!(host.needs_work());

@@ -1146,7 +1146,7 @@ mod tests {
             _ => Err("incus unreachable".to_owned()),
         };
 
-        let s = settings("stations");
+        let s = settings("conn-servers");
         let state = observe(&s, "n1", &SessionKey::new().unwrap());
         // `observe` reads the host install only; the running Orbit Agent adds each Instance's outcome.
         assert!(
