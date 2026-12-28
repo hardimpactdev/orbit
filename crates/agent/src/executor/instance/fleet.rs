@@ -62,7 +62,7 @@ use orbit_proto::phases::millis;
 use serde_json::{Value, json};
 
 pub use published::{BRANCH, GitHub, Releases, github_repository};
-pub use runtime::{Origin, trim};
+pub use runtime::{Origin, compact_segments, trim};
 
 use super::incus;
 

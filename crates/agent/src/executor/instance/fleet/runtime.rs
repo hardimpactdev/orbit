@@ -41,9 +41,18 @@
 //!
 //! Before a nested default's seed is taken, [`trim`] deletes everything else under `target`: a main deploy installs
 //! published binaries, so nothing would ever refresh or remove what a build left there. The binaries stay for 2, 3 and 5.
+//! [`compact_segments`] rewrites what the stopped guests' Incus databases keep allocated on the inner volume.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::path::Path;
 
 use orbit_proto::ActionError;
-use orbit_proto::nested_fleet::budget;
+use orbit_proto::nested_fleet::{NestedFleet, budget};
+use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, ResolveFlags, Uid};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1204,6 +1213,344 @@ pub fn trim(sh: &mut impl Inside) -> Result<Value, ActionError> {
     Ok(json!(trimmed))
 }
 
+/// A guest's root folder on the inner volume lies here under the guest's name: the inner Incus keeps its pool in the
+/// volume's `pool` folder (`dev/fanout/inner-setup.sh`).
+const INNER_CONTAINERS: &str = "pool/containers";
+/// A guest's own Incus, and the folder in it where cowsql keeps the global database's Raft log.
+const GUEST_INCUS: &str = "var/lib/incus";
+const GUEST_RAFT: &str = "database/global";
+
+/// The most a copied segment is read at once: a multiple of every block size, so no block is written twice.
+const COPY_BYTES: usize = 1 << 20;
+
+/// What [`compact_segments`] did.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct Compacted {
+    rewritten: u64,
+    /// What the old segments held on disk beyond their copies. A snapshot that still holds one keeps its share.
+    freed_bytes: u64,
+}
+
+/// Answers how many bytes of extents the open file with this inode number keeps allocated.
+type Backing<'a> = &'a dyn Fn(BorrowedFd<'_>, u64) -> std::io::Result<u64>;
+
+/// Rewrites the closed Raft segments of each inner node's Incus that keep more disk allocated than they hold data.
+/// Only for a nested default about to take its seed: every node must be `Stopped`, which [`super::stop`] alone does not
+/// show, as it stops only the running ones.
+///
+/// cowsql preallocates a segment at 8 MiB and truncates it when it closes it, on every stop of the guest. Btrfs keeps
+/// the whole extent while any part of it is in use, so 150 KiB of log hold 8 MiB. A copy gets an extent of its size.
+///
+/// Unlike [`TRIM`] this runs on the node, on the inner volume mounted at `volume`: only the kernel's extent records
+/// show the allocation, and it gives them to no root but the initial user namespace's, so to nobody in the container.
+/// The guests own what lies there: no link in it is followed, and errors name only the guest and the segment.
+///
+/// # Errors
+///
+/// When a node is not stopped, a link stands for a folder or a segment, or a segment cannot be read or replaced. A
+/// segment is either its old file or its whole copy then, and no temporary file stays.
+pub fn compact_segments(
+    sh: &mut impl Inside,
+    fleet: &NestedFleet,
+    volume: &Path,
+) -> Result<Value, ActionError> {
+    compact_with(sh, fleet, volume, &backing_bytes)
+}
+
+fn compact_with(
+    sh: &mut impl Inside,
+    fleet: &NestedFleet,
+    volume: &Path,
+    backing: Backing<'_>,
+) -> Result<Value, ActionError> {
+    let failed = |e: String| ActionError::from(format!("compacting the Raft segments: {e}"));
+    let busy: Vec<String> = super::states(sh, fleet)?
+        .into_iter()
+        .filter(|(guest, state)| *guest != fleet.hub && state != "Stopped")
+        .map(|(guest, state)| format!("{guest} is {state}, not Stopped"))
+        .collect();
+    if !busy.is_empty() {
+        return Err(failed(busy.join("; ")));
+    }
+    let volume = rustix::fs::open(volume, FOLDER, Mode::empty())
+        .map_err(|e| failed(format!("the inner volume: {e}")))?;
+    let mut done = Compacted::default();
+    for guest in &fleet.nodes {
+        raft_folder(&volume, guest)
+            .and_then(|folder| match folder {
+                Some(folder) => compact_folder(&folder, backing, &mut done),
+                None => Ok(()),
+            })
+            .map_err(|e| failed(format!("{guest}: {e}")))?;
+    }
+    tracing::info!(
+        rewritten = done.rewritten,
+        freed_bytes = done.freed_bytes,
+        "inner Raft segments compacted"
+    );
+    Ok(json!(done))
+}
+
+const FOLDER: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// The Raft folder of a stopped guest; none for a guest without an Incus of its own.
+fn raft_folder(volume: &OwnedFd, guest: &str) -> Result<Option<OwnedFd>, String> {
+    let open = |at: &OwnedFd, path: &str| {
+        rustix::fs::openat2(
+            at,
+            path,
+            FOLDER,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+    };
+    let named = |what: &'static str| {
+        move |e: Errno| match e {
+            Errno::LOOP | Errno::NOTDIR => format!("{what} is behind a symlink or not a folder"),
+            e => format!("{what}: {e}"),
+        }
+    };
+    let root = open(volume, &format!("{INNER_CONTAINERS}/{guest}/rootfs"))
+        .map_err(named("its root folder"))?;
+    let incus = match open(&root, GUEST_INCUS) {
+        Err(Errno::NOENT) => return Ok(None),
+        opened => opened.map_err(named("its Incus folder"))?,
+    };
+    open(&incus, GUEST_RAFT)
+        .map(Some)
+        .map_err(named("its Raft folder"))
+}
+
+/// Whether cowsql names a closed segment so: its first and last log index, 16 digits each. An open one is `open-<n>`.
+fn is_segment(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(first, last)| {
+        [first, last]
+            .iter()
+            .all(|index| index.len() == 16 && index.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// What a segment's copy is called until it is whole. cowsql ignores the name.
+fn copy_name(segment: &str) -> String {
+    format!(".{segment}.compact")
+}
+
+fn is_copy(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".compact"))
+        .is_some_and(is_segment)
+}
+
+fn compact_folder(
+    folder: &OwnedFd,
+    backing: Backing<'_>,
+    done: &mut Compacted,
+) -> Result<(), String> {
+    let listed = |e: Errno| format!("its Raft folder: {e}");
+    let mut segments = Vec::new();
+    for entry in rustix::fs::Dir::read_from(folder).map_err(listed)? {
+        let entry = entry.map_err(listed)?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if is_segment(name) {
+            segments.push(name.to_owned());
+        } else if is_copy(name) {
+            // An agent that died while it copied left this.
+            rustix::fs::unlinkat(folder, name, AtFlags::empty()).map_err(listed)?;
+        }
+    }
+    segments.sort();
+    // Data gets its extents when it is written back, so what the guest wrote last shows none before this.
+    rustix::fs::syncfs(folder).map_err(listed)?;
+    let block = rustix::fs::fstatvfs(folder).map_err(listed)?.f_bsize.max(1);
+    let before = done.rewritten;
+    for name in &segments {
+        if let Some(freed) = compact_segment(folder, name, block, backing)
+            .map_err(|e| format!("segment {name}: {e}"))?
+        {
+            done.rewritten += 1;
+            done.freed_bytes += freed;
+        }
+    }
+    if done.rewritten > before {
+        rustix::fs::fsync(folder).map_err(listed)?;
+    }
+    Ok(())
+}
+
+/// Replaces the segment `name` by a copy when its extents are larger than its blocks; answers the difference.
+fn compact_segment(
+    folder: &OwnedFd,
+    name: &str,
+    block: u64,
+    backing: Backing<'_>,
+) -> std::io::Result<Option<u64>> {
+    let kind = |stat: &rustix::fs::Stat| FileType::from_raw_mode(stat.st_mode);
+    match kind(&rustix::fs::statat(
+        folder,
+        name,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?) {
+        FileType::RegularFile => {}
+        FileType::Symlink => return Err(std::io::Error::other("it is a symlink")),
+        _ => return Ok(None),
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut segment = File::from(rustix::fs::openat(folder, name, flags, Mode::empty())?);
+    let stat = rustix::fs::fstat(&segment)?;
+    if kind(&stat) != FileType::RegularFile {
+        return Err(std::io::Error::other("it changed while it was read"));
+    }
+    let size = u64::try_from(stat.st_size).map_err(std::io::Error::other)?;
+    let compact = size.div_ceil(block) * block;
+    let allocated = backing(segment.as_fd(), stat.st_ino)?;
+    if allocated <= compact {
+        return Ok(None);
+    }
+    let temporary = copy_name(name);
+    let mut copy = File::from(rustix::fs::openat(
+        folder,
+        &temporary,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let replaced = (|| {
+        if copy_bytes(&mut segment, &mut copy)? != size {
+            return Err(std::io::Error::other(
+                "its size changed while it was copied",
+            ));
+        }
+        // The owner first: changing it clears set-ID bits.
+        rustix::fs::fchown(
+            &copy,
+            Some(Uid::from_raw(stat.st_uid)),
+            Some(Gid::from_raw(stat.st_gid)),
+        )?;
+        rustix::fs::fchmod(&copy, Mode::from_raw_mode(stat.st_mode))?;
+        copy.sync_all()?;
+        // One that is no smaller would be rewritten by every take.
+        let copied = backing(copy.as_fd(), rustix::fs::fstat(&copy)?.st_ino)?;
+        if copied > compact {
+            return Err(std::io::Error::other("its copy is not compact"));
+        }
+        rustix::fs::renameat(folder, &temporary, folder, name)?;
+        Ok(allocated - copied)
+    })();
+    replaced.map(Some).map_err(|e| {
+        match rustix::fs::unlinkat(folder, &temporary, AtFlags::empty()) {
+            Ok(()) => e,
+            Err(left) => {
+                std::io::Error::other(format!("{e}. Removing its copy failed too: {left}"))
+            }
+        }
+    })
+}
+
+/// Copies through memory. [`std::io::copy`] would have Btrfs share the source's extents, the very ones to get rid of.
+fn copy_bytes(from: &mut File, to: &mut File) -> std::io::Result<u64> {
+    let mut buffer = vec![0; COPY_BYTES];
+    let mut copied = 0;
+    loop {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match from.read(&mut buffer[filled..])? {
+                0 => break,
+                read => filled += read,
+            }
+        }
+        if filled == 0 {
+            return Ok(copied);
+        }
+        to.write_all(&buffer[..filled])?;
+        copied += filled as u64;
+    }
+}
+
+/// `struct btrfs_ioctl_search_args` of `linux/btrfs.h`.
+#[repr(C)]
+struct TreeSearch {
+    /// 0: the tree the open file is in.
+    tree: u64,
+    objectid: [u64; 2],
+    offset: [u64; 2],
+    transid: [u64; 2],
+    kind: [u32; 2],
+    /// The most items wanted, then how many were found.
+    items: u32,
+    unused: u32,
+    reserved: [u64; 4],
+    found: [u8; 3992],
+}
+
+/// `_IOWR(BTRFS_IOCTL_MAGIC, 17, struct btrfs_ioctl_search_args)`.
+const TREE_SEARCH: u32 = 0xd000_9411;
+const _: () = assert!(size_of::<TreeSearch>() == 4096);
+/// `BTRFS_EXTENT_DATA_KEY`.
+const EXTENT_DATA: u32 = 108;
+
+/// The bytes of every extent on disk the Btrfs file uses any part of, each extent once. The file's length, its block
+/// count and `FIEMAP` all count only the part in use.
+fn backing_bytes(file: BorrowedFd<'_>, inode: u64) -> std::io::Result<u64> {
+    let mut extents = BTreeMap::new();
+    let mut from = Some(0);
+    while let Some(start) = from {
+        let mut search = TreeSearch {
+            tree: 0,
+            objectid: [inode; 2],
+            offset: [start, u64::MAX],
+            transid: [0, u64::MAX],
+            kind: [EXTENT_DATA; 2],
+            items: u32::MAX,
+            unused: 0,
+            reserved: [0; 4],
+            found: [0; 3992],
+        };
+        // SAFETY: the descriptor is open, and the kernel writes at most this whole structure.
+        if unsafe { libc::ioctl(file.as_raw_fd(), TREE_SEARCH as _, &raw mut search) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if search.items == 0 {
+            break;
+        }
+        let last = file_extents(&search.found, search.items, &mut extents)
+            .ok_or_else(|| std::io::Error::other("unreadable Btrfs extent records"))?;
+        from = last.checked_add(1);
+    }
+    Ok(extents.values().sum())
+}
+
+/// Reads the `items` found: adds each extent's `disk_num_bytes` under its `disk_bytenr` and answers the last file offset.
+/// `None` for records that are not whole.
+fn file_extents(found: &[u8], items: u32, extents: &mut BTreeMap<u64, u64>) -> Option<u64> {
+    const HEADER: usize = 32;
+    /// `BTRFS_FILE_EXTENT_INLINE`: the data lies in the record and there is no extent.
+    const INLINE: u8 = 0;
+    let mut rest = found;
+    let mut last = None;
+    for _ in 0..items {
+        let (header, after) = rest.split_at_checked(HEADER)?;
+        // `struct btrfs_ioctl_search_header`: transid, objectid, offset, type, len, as this machine orders bytes.
+        last = Some(u64::from_ne_bytes(header[16..24].try_into().ok()?));
+        let length = u32::from_ne_bytes(header[28..].try_into().ok()?) as usize;
+        let (item, next) = after.split_at_checked(length)?;
+        rest = next;
+        // `struct btrfs_file_extent_item`: as it is on disk, little-endian and packed.
+        let number = |at: usize| Some(u64::from_le_bytes(item.get(at..at + 8)?.try_into().ok()?));
+        if *item.get(20)? != INLINE {
+            let (address, bytes) = (number(21)?, number(29)?);
+            // Address 0 is a hole.
+            if address != 0 {
+                extents.insert(address, bytes);
+            }
+        }
+    }
+    last
+}
+
 /// Runs [`trim`]'s command on this machine with `root` in place of the container's `/`.
 #[cfg(test)]
 pub(super) fn run_trim(root: &std::path::Path, argv: &[&str]) -> Result<String, String> {
@@ -1256,6 +1603,7 @@ pub(super) fn run_planner(base: &str, source: &str, target: &str) -> Result<Stri
 mod tests {
     use super::*;
     use published::Fetched;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1331,6 +1679,423 @@ mod tests {
             let mut out = Default::default();
             walk(&self.at(""), &self.at(""), &mut out);
             out
+        }
+    }
+
+    /// An inner volume under a scratch folder with the Raft folders of its stopped nodes.
+    struct Volume {
+        dir: tempfile::TempDir,
+        states: Vec<(&'static str, &'static str)>,
+        /// The segments an 8 MiB extent backs. Open, so that no new file gets one's inode number.
+        pinned: Vec<File>,
+    }
+
+    impl Inside for Volume {
+        fn guests(&mut self, names: &[&str]) -> Result<Vec<Option<String>>, String> {
+            Ok(names
+                .iter()
+                .map(|n| self.states.iter().find(|(g, _)| g == n))
+                .map(|state| state.map(|(_, s)| (*s).to_owned()))
+                .collect())
+        }
+        fn set_running(&mut self, _: &str, _: bool) -> Result<(), String> {
+            unreachable!()
+        }
+        fn in_guest(&mut self, _: &str, _: u64, _: &[&str]) -> Result<String, String> {
+            unreachable!()
+        }
+        fn outer(&mut self, _: u64, _: &[&str]) -> Result<String, String> {
+            unreachable!()
+        }
+        fn push(&mut self, _: &Path, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn push_tool(&mut self, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn pause(&mut self, _: Duration) {
+            unreachable!()
+        }
+    }
+
+    const EXTENT: u64 = 8 << 20;
+    const SEGMENT: &str = "0000000000002049-0000000000002064";
+    const NEXT: &str = "0000000000002065-0000000000002080";
+
+    impl Volume {
+        fn new() -> Self {
+            Self::under(&std::env::temp_dir())
+        }
+
+        fn under(parent: &Path) -> Self {
+            let volume = Self {
+                dir: tempfile::tempdir_in(parent).unwrap(),
+                states: vec![
+                    ("hub", "Stopped"),
+                    ("app-dev", "Stopped"),
+                    ("app-prod", "Stopped"),
+                ],
+                pinned: Vec::new(),
+            };
+            for guest in ["app-dev", "app-prod"] {
+                std::fs::create_dir_all(volume.raft(guest)).unwrap();
+            }
+            volume
+        }
+
+        fn raft(&self, guest: &str) -> PathBuf {
+            self.dir.path().join(format!(
+                "pool/containers/{guest}/rootfs/var/lib/incus/database/global"
+            ))
+        }
+
+        fn write(&self, guest: &str, name: &str) -> PathBuf {
+            let path = self.raft(guest).join(name);
+            let content: Vec<u8> = (0..153_008_u32).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+
+        fn pin(&mut self, guest: &str, name: &str) -> PathBuf {
+            let path = self.write(guest, name);
+            self.pinned.push(File::open(&path).unwrap());
+            path
+        }
+
+        fn backing(&self) -> impl Fn(BorrowedFd<'_>, u64) -> std::io::Result<u64> + use<> {
+            use std::os::unix::fs::MetadataExt;
+            let pinned: Vec<u64> = self
+                .pinned
+                .iter()
+                .map(|f| f.metadata().unwrap().ino())
+                .collect();
+            move |file, inode| {
+                let size = rustix::fs::fstat(file)?.st_size as u64;
+                Ok(if pinned.contains(&inode) {
+                    EXTENT
+                } else {
+                    size.next_multiple_of(4096)
+                })
+            }
+        }
+
+        fn compact(&mut self) -> Result<Value, ActionError> {
+            let backing = self.backing();
+            self.compact_with(&backing)
+        }
+
+        fn compact_with(&mut self, backing: Backing<'_>) -> Result<Value, ActionError> {
+            let volume = self.dir.path().to_owned();
+            compact_with(self, &orbit_fleet(), &volume, backing)
+        }
+
+        /// Every name in a guest's Raft folder with its inode number.
+        fn listing(&self, guest: &str) -> BTreeMap<String, u64> {
+            use std::os::unix::fs::DirEntryExt;
+            std::fs::read_dir(self.raft(guest))
+                .unwrap()
+                .map(|e| e.unwrap())
+                .map(|e| (e.file_name().into_string().unwrap(), e.ino()))
+                .collect()
+        }
+    }
+
+    fn orbit_fleet() -> NestedFleet {
+        serde_json::from_value(json!({
+            "api": "http://10.232.2.11:8080",
+            "hub": "hub",
+            "nodes": ["app-dev", "app-prod"],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_compaction_rewrites_only_pinned_closed_segments_and_a_second_one_nothing() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        let mut volume = Volume::new();
+        let segment = volume.pin("app-dev", SEGMENT);
+        volume.pin("app-prod", NEXT);
+        // A group of this user's other than its own, where it has one, shows that the group is carried over.
+        let own = rustix::process::getegid();
+        if let Some(other) = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .find(|g| *g != own)
+        {
+            // A group the user namespace does not map cannot be given.
+            let _ = chown(&segment, None, Some(other.as_raw()));
+        }
+        std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = segment.metadata().unwrap();
+        let content = std::fs::read(&segment).unwrap();
+        // Never touched, whatever backs them: a compact segment and every name that is not exactly a closed segment's.
+        volume.write("app-dev", NEXT);
+        for name in [
+            "open-1",
+            "metadata1",
+            "snapshot-1-2048-1234",
+            "snapshot-1-2048-1234.meta",
+            "000000000002049-0000000000002064",
+            "0000000000002049-0000000000002064x",
+            "0000000000002049-000000000000206a",
+            "0000000000002049_0000000000002064",
+        ] {
+            volume.pin("app-dev", name);
+        }
+        let folder = "0000000000002081-0000000000002096";
+        std::fs::create_dir(volume.raft("app-dev").join(folder)).unwrap();
+        // What an agent that died while it copied left goes.
+        volume.write("app-prod", &copy_name(SEGMENT));
+        let listed = volume.listing("app-dev");
+
+        let out = volume.compact().unwrap();
+        let freed = 2 * (EXTENT - 155_648);
+        assert_eq!(out, json!({"rewritten": 2, "freed_bytes": freed}));
+        let after = segment.metadata().unwrap();
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!(std::fs::read(&segment).unwrap(), content);
+        assert_eq!(
+            (after.uid(), after.gid(), after.mode()),
+            (before.uid(), before.gid(), before.mode())
+        );
+        let mut relisted = volume.listing("app-dev");
+        assert_eq!(
+            relisted.insert(SEGMENT.into(), before.ino()),
+            Some(after.ino())
+        );
+        assert_eq!(relisted, listed);
+        assert_eq!(
+            volume.listing("app-prod").into_keys().collect::<Vec<_>>(),
+            [NEXT]
+        );
+
+        let settled = volume.listing("app-dev");
+        let out = volume.compact().unwrap();
+        assert_eq!(out, json!({"rewritten": 0, "freed_bytes": 0}));
+        assert_eq!(volume.listing("app-dev"), settled);
+    }
+
+    /// `stop` passes over a guest in any state but `Running`, so the compaction itself refuses one that is not stopped,
+    /// before it touches the other.
+    #[test]
+    fn a_compaction_touches_nothing_unless_both_nodes_are_stopped() {
+        for (guest, state) in [
+            ("app-dev", "Running"),
+            ("app-dev", "Frozen"),
+            ("app-prod", "Error"),
+            ("app-prod", "Stopping"),
+        ] {
+            let mut volume = Volume::new();
+            volume.pin("app-dev", SEGMENT);
+            volume.pin("app-prod", SEGMENT);
+            for entry in &mut volume.states {
+                if entry.0 == guest {
+                    entry.1 = state;
+                }
+            }
+            let listed = [volume.listing("app-dev"), volume.listing("app-prod")];
+            if state != "Running" {
+                assert!(super::super::stop(&mut volume, &orbit_fleet()).is_ok());
+            }
+            let err = volume.compact().unwrap_err();
+            assert!(
+                err.message()
+                    .contains(&format!("{guest} is {state}, not Stopped")),
+                "{err}"
+            );
+            assert_eq!(
+                [volume.listing("app-dev"), volume.listing("app-prod")],
+                listed
+            );
+        }
+        let mut volume = Volume::new();
+        volume.states.pop();
+        assert!(volume.compact().is_err(), "a missing guest is not stopped");
+    }
+
+    #[test]
+    fn a_compaction_refuses_links_without_following_them() {
+        use std::os::unix::fs::symlink;
+        // Each folder from the volume's root to the Raft folder in turn, moved away with a link in its place.
+        let deepest = "pool/containers/app-dev/rootfs/var/lib/incus/database/global";
+        let folders: Vec<&str> = deepest
+            .match_indices('/')
+            .map(|(at, _)| &deepest[..at])
+            .chain([deepest])
+            .collect();
+        assert_eq!(folders.len(), 9);
+        for folder in folders {
+            let mut volume = Volume::new();
+            volume.pin("app-dev", SEGMENT);
+            let at = volume.dir.path().join(folder);
+            let away = volume.dir.path().join("away");
+            std::fs::rename(&at, &away).unwrap();
+            symlink(&away, &at).unwrap();
+            let listed = volume.listing("app-dev");
+            let err = volume.compact().unwrap_err();
+            assert!(
+                err.message().contains("behind a symlink"),
+                "{folder}: {err}"
+            );
+            assert!(!err.message().contains("away"), "{err}");
+            assert_eq!(volume.listing("app-dev"), listed, "{folder}");
+        }
+
+        let mut volume = Volume::new();
+        let target = volume.pin("app-dev", "outside");
+        let link = volume.raft("app-dev").join(SEGMENT);
+        symlink(&target, &link).unwrap();
+        let listed = volume.listing("app-dev");
+        let err = volume.compact().unwrap_err();
+        assert!(err.message().contains("it is a symlink"), "{err}");
+        assert!(!err.message().contains("outside"), "{err}");
+        assert_eq!(volume.listing("app-dev"), listed);
+    }
+
+    /// A node without an Incus has nothing to compact; one whose Incus keeps its database elsewhere fails the take.
+    #[test]
+    fn a_compaction_skips_a_node_without_incus_but_not_one_without_its_database() {
+        let mut volume = Volume::new();
+        volume.pin("app-prod", SEGMENT);
+        let incus = volume
+            .dir
+            .path()
+            .join(format!("{INNER_CONTAINERS}/app-dev/rootfs/{GUEST_INCUS}"));
+        std::fs::remove_dir_all(incus.join("database")).unwrap();
+        let err = volume.compact().unwrap_err();
+        assert!(err.message().contains("app-dev: its Raft folder"), "{err}");
+        std::fs::remove_dir(&incus).unwrap();
+        assert_eq!(volume.compact().unwrap()["rewritten"], 1);
+    }
+
+    #[test]
+    fn a_failed_copy_keeps_the_segment_and_leaves_no_temporary_file() {
+        use std::os::unix::fs::MetadataExt;
+        let mut volume = Volume::new();
+        let segment = volume.pin("app-dev", SEGMENT);
+        let inode = segment.metadata().unwrap().ino();
+        let content = std::fs::read(&segment).unwrap();
+        let listed = volume.listing("app-dev");
+        let real = volume.backing();
+
+        // The extents of the copy cannot be read, or are no smaller.
+        for (copy, why) in [
+            (Err(Errno::IO), "Input/output error"),
+            (Ok(EXTENT), "not compact"),
+        ] {
+            let backing = |file: BorrowedFd<'_>, at: u64| {
+                if at == inode {
+                    real(file, at)
+                } else {
+                    copy.map_err(Into::into)
+                }
+            };
+            let err = volume.compact_with(&backing).unwrap_err();
+            assert!(err.message().contains(why), "{err}");
+            assert!(
+                err.message()
+                    .contains(&format!("app-dev: segment {SEGMENT}"))
+            );
+            assert_eq!(volume.listing("app-dev"), listed);
+            assert_eq!(std::fs::read(&segment).unwrap(), content);
+        }
+
+        // Only a part can be copied: the segment loses its end after its size was read.
+        let cut = |file: BorrowedFd<'_>, at: u64| {
+            let bytes = real(file, at);
+            File::options()
+                .write(true)
+                .open(&segment)
+                .and_then(|f| f.set_len(4096))
+                .unwrap();
+            bytes
+        };
+        let err = volume.compact_with(&cut).unwrap_err();
+        assert!(err.message().contains("its size changed"), "{err}");
+        assert_eq!(volume.listing("app-dev"), listed);
+    }
+
+    /// Two records of one truncated 8 MiB extent, a rewritten block, a hole and inline data, as the kernel answers them.
+    #[test]
+    fn extent_records_count_each_whole_extent_once() {
+        let mut found = Vec::new();
+        for (offset, kind, address, bytes) in [
+            (0_u64, 1_u8, 1 << 30, EXTENT),
+            (4096, 1, 1 << 31, 4096),
+            (8192, 2, 1 << 30, EXTENT),
+            (16384, 1, 0, 0),
+        ] {
+            for number in [7_u64, 257, offset] {
+                found.extend(number.to_ne_bytes());
+            }
+            found.extend(EXTENT_DATA.to_ne_bytes());
+            found.extend(53_u32.to_ne_bytes());
+            let mut item = vec![0; 53];
+            item[20] = kind;
+            item[21..29].copy_from_slice(&u64::to_le_bytes(address));
+            item[29..37].copy_from_slice(&bytes.to_le_bytes());
+            found.extend(item);
+        }
+        let mut extents = BTreeMap::new();
+        assert_eq!(file_extents(&found, 4, &mut extents), Some(16384));
+        assert_eq!(extents.values().sum::<u64>(), EXTENT + 4096);
+        assert_eq!(file_extents(&found[..100], 2, &mut extents), None);
+
+        // Inline data is shorter than an extent's record.
+        found.truncate(32 + 21 + 5);
+        found[28..32].copy_from_slice(&26_u32.to_ne_bytes());
+        found[32 + 20] = 0;
+        let mut none = BTreeMap::new();
+        assert_eq!(file_extents(&found, 1, &mut none), Some(0));
+        assert!(none.is_empty());
+    }
+
+    /// The real extents: a segment preallocated and truncated as cowsql does holds 8 MiB until it is rewritten.
+    #[test]
+    #[ignore = "requires ORBIT_TEST_BTRFS_DIR, a folder on Btrfs, and root outside any user namespace"]
+    fn a_compaction_shrinks_real_btrfs_extents_once() {
+        use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, chown};
+        let parent = std::env::var_os("ORBIT_TEST_BTRFS_DIR").expect("set ORBIT_TEST_BTRFS_DIR");
+        let mut volume = Volume::under(Path::new(&parent));
+        let allocated = |path: &Path| {
+            let file = File::open(path).unwrap();
+            backing_bytes(file.as_fd(), file.metadata().unwrap().ino()).unwrap()
+        };
+        let content = vec![7; 153_008];
+        let mut paths = Vec::new();
+        for (guest, name) in [
+            ("app-dev", SEGMENT),
+            ("app-dev", "open-1"),
+            ("app-prod", NEXT),
+        ] {
+            let path = volume.raft(guest).join(name);
+            let file = File::create(&path).unwrap();
+            rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, EXTENT).unwrap();
+            for (i, part) in content.chunks(4096).enumerate() {
+                file.write_all_at(part, i as u64 * 4096).unwrap();
+                file.sync_data().unwrap();
+            }
+            file.set_len(content.len() as u64).unwrap();
+            chown(&path, Some(1_000_000), Some(1_000_001)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            file.sync_all().unwrap();
+            assert_eq!(allocated(&path), EXTENT);
+            assert_eq!(path.metadata().unwrap().blocks() * 512, 155_648);
+            paths.push(path);
+        }
+        let root = volume.dir.path().to_owned();
+        let mut compact = || compact_segments(&mut volume, &orbit_fleet(), &root).unwrap();
+        let freed = 2 * (EXTENT - 155_648);
+        assert_eq!(compact(), json!({"rewritten": 2, "freed_bytes": freed}));
+        assert_eq!(compact(), json!({"rewritten": 0, "freed_bytes": 0}));
+        for (path, bytes) in paths.iter().zip([155_648, EXTENT, 155_648]) {
+            assert_eq!(allocated(path), bytes);
+            assert_eq!(std::fs::read(path).unwrap(), content);
+            let meta = path.metadata().unwrap();
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+                (1_000_000, 1_000_001, 0o600)
+            );
         }
     }
 

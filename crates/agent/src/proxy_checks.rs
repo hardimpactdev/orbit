@@ -9,8 +9,8 @@ use std::{
 };
 
 use orbit_ai_forwarder::{
-    Access, BridgeState, CredentialDecision, CredentialVerifier, Guards, InstanceCredential,
-    Pending, Router, RouterKey, TaskGuardDecision, Upstream, Upstreams,
+    Access, BridgeState, CredentialDecision, CredentialVerifier, InstanceCredential, Pending,
+    Router, RouterKey, Upstream, Upstreams,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -22,7 +22,7 @@ use tokio::{
 // NATS requests. Only these operations cross the local socket.
 //
 // An update restarts the agent first and replaces the door only once the agent stayed healthy. A rollback has them the
-// other way around. So the doors and agents of this release and of `437e9493` read each other's answers.
+// other way around. So the doors and agents of this release and of `60f6ad36` read each other's answers.
 #[derive(Serialize, Deserialize)]
 enum Request {
     Verify(InstanceCredential),
@@ -30,30 +30,19 @@ enum Request {
     State,
     /// Where a model request that presents this credential goes.
     Upstream(InstanceCredential),
-    /// A `437e9493` door asks this before each model request. The agent allows it itself: nothing is guarded any more.
-    Guard {},
 }
 
-/// The Hub's origin on the socket. A `437e9493` door reads the node's guard snapshot in its place, so it finds one without
-/// a rule beside it.
+/// The Hub's origin on the socket.
 #[derive(Serialize, Deserialize)]
 struct HubOrigin {
     origin: Option<SocketAddr>,
-    #[serde(skip_deserializing)]
-    guards: Guards,
 }
 
 /// [`Upstream`] on the socket. It carries the node's router key, so it has no Debug output. Only a request whose
 /// credential the node admitted gets the key.
 #[derive(Serialize, Deserialize)]
 enum Answer {
-    Direct {
-        url: String,
-        key: String,
-        /// Always false. A `437e9493` door does not read the answer without it.
-        #[serde(default)]
-        guarded: bool,
-    },
+    Direct { url: String, key: String },
     Unrouted,
     Refused(CredentialDecision),
 }
@@ -64,7 +53,6 @@ impl From<Upstream> for Answer {
             Upstream::Direct(router) => Self::Direct {
                 url: router.url,
                 key: router.key.expose().to_owned(),
-                guarded: false,
             },
             Upstream::Unrouted => Self::Unrouted,
             Upstream::Refused(decision) => Self::Refused(decision),
@@ -76,7 +64,7 @@ impl From<Upstream> for Answer {
 impl From<Answer> for Upstream {
     fn from(answer: Answer) -> Self {
         match answer {
-            Answer::Direct { url, key, .. } => Self::Direct(Router {
+            Answer::Direct { url, key } => Self::Direct(Router {
                 url,
                 key: RouterKey::new(key),
             }),
@@ -87,8 +75,7 @@ impl From<Answer> for Upstream {
 }
 
 /// The Hub's address for the annotation and device routes: what the agent heard with its access state, else what the
-/// internet policy in `policies` names. A Hub of the previous release names it only there, and the file is also there
-/// before the agent heard anything.
+/// internet policy in `policies` names, which is there before the agent heard anything.
 pub(crate) async fn hub_origin(heard: Option<SocketAddr>, policies: &Path) -> Option<SocketAddr> {
     if heard.is_some() {
         return heard;
@@ -97,8 +84,7 @@ pub(crate) async fn hub_origin(heard: Option<SocketAddr>, policies: &Path) -> Op
     orbit_proto::egress::Snapshot::decode(&policy).ok()?.origin
 }
 
-/// The agent's own answer for [`Checks::origin`]. A `437e9493` door on a Mac does not read the internet policy, so the agent
-/// does it for every door.
+/// The agent's own answer for [`Checks::origin`].
 pub(crate) fn origin(
     access: Arc<Access>,
     policies: PathBuf,
@@ -217,11 +203,9 @@ where
                 let active = (self.active)().await;
                 let hub = HubOrigin {
                     origin: (self.origin)().await,
-                    guards: Guards::default(),
                 };
                 serde_json::to_vec(&(active, hub))?
             }
-            Request::Guard {} => serde_json::to_vec(&TaskGuardDecision::Allow)?,
         };
         socket.write_all(&answer).await?;
         Ok(())
@@ -334,55 +318,73 @@ mod tests {
         }
     }
 
-    /// During an update and its rollback, a door and an agent of this release and of `437e9493` meet on the socket, in
+    /// During an update and its rollback, a door and an agent of this release and of `60f6ad36` meet on the socket, in
     /// either order.
     #[tokio::test]
     async fn doors_and_agents_of_this_release_and_the_previous_one_read_each_other() {
+        let key = InstanceCredential::new("instance-7.synthetic".into());
+        let origin = Some("10.44.0.1:8080".parse().unwrap());
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("checks.sock");
-        let checks = Checks {
-            credentials: Node(direct),
-            upstreams: Node(direct),
-            origin: || std::future::ready(Some("10.44.0.1:8080".parse().unwrap())),
-            active: || std::future::ready(true),
-        };
-        let serving = tokio::spawn(checks.serve(UnixListener::bind(&path).unwrap()));
-        let ask = |request| testing::ask(&path, request);
-        // The previous door needs each of these fields, and stops every request it gets no snapshot for.
-        let (models, snapshot): (bool, Option<orbit_ai_forwarder::Snapshot>) =
-            serde_json::from_value(ask(serde_json::json!("State")).await).unwrap();
-        let snapshot = snapshot.unwrap();
-        assert!(models);
-        assert_eq!(snapshot.origin, Some("10.44.0.1:8080".parse().unwrap()));
-        assert_eq!(snapshot.guards, Guards::default());
-        assert_eq!(
-            ask(serde_json::json!({"Upstream": "instance-7.synthetic"})).await,
-            serde_json::json!({"Direct": {
-                "url": "https://router.test", "key": "orbit-node-synthetic", "guarded": false,
-            }})
-        );
-        let guard = serde_json::json!({"Guard": {"container": "instance-7", "model": "any"}});
-        assert_eq!(ask(guard).await, serde_json::json!({"decision": "allow"}));
-        serving.abort();
+        let refused = [
+            || Upstream::Refused(CredentialDecision::Revoked),
+            || {
+                Upstream::Refused(CredentialDecision::Unissued {
+                    instance_id: 7,
+                    guarded: false,
+                })
+            },
+        ];
+        let answers: [fn() -> Upstream; 4] =
+            [direct, || Upstream::Unrouted, refused[0], refused[1]];
+        for (n, answer) in answers.into_iter().enumerate() {
+            let path = dir.path().join(format!("{n}.sock"));
+            let checks = Checks {
+                credentials: Node(answer),
+                upstreams: Node(answer),
+                origin: move || std::future::ready(origin),
+                active: || std::future::ready(true),
+            };
+            let serving = tokio::spawn(checks.serve(UnixListener::bind(&path).unwrap()));
+            assert_eq!(
+                testing::ask(&path, serde_json::json!("State")).await,
+                serde_json::json!([true, {"origin": "10.44.0.1:8080"}])
+            );
+            let door = testing::PreviousDoor(path);
+            assert_eq!(door.state().await, (true, origin));
+            assert_eq!(door.upstream(&key).await, answer());
+            assert_eq!(door.verify(&key).await, CredentialDecision::Unknown);
+            serving.abort();
+        }
+        // Neither release asks for a guard, so the agent knows no such request.
+        let guard = serde_json::json!({"Guard": {}});
+        assert!(serde_json::from_value::<Request>(guard).is_err());
 
-        // This door beside the previous agent, which knows no origin until its Hub names one.
-        let path = dir.path().join("previous.sock");
-        testing::previous_agent(
-            UnixListener::bind(&path).unwrap(),
-            "https://router.test",
-            "orbit-node-synthetic",
-            None,
-        );
+        // This door beside the previous agent, before and after its Hub named an origin.
         let policy = r#"{"revision":1,"origin":"10.44.0.2:8080","instances":{}}"#;
         std::fs::write(dir.path().join("egress.json"), policy).unwrap();
-        let state = Agent(path.clone())
-            .bridge_state(dir.path(), "proof".into())
-            .await
-            .unwrap();
-        assert!(state.models);
-        assert_eq!(state.origin, Some("10.44.0.2:8080".parse().unwrap()));
-        let key = InstanceCredential::new("instance-7.synthetic".into());
-        assert_eq!(Agent(path).upstream(&key).await, direct());
+        for (name, heard, expected) in [
+            ("before", None, Some("10.44.0.2:8080".parse().unwrap())),
+            ("after", origin, origin),
+        ] {
+            let path = dir.path().join(name);
+            testing::previous_agent(
+                UnixListener::bind(&path).unwrap(),
+                "https://router.test",
+                "orbit-node-synthetic",
+                heard,
+            );
+            let agent = Agent(path);
+            let state = agent.bridge_state(dir.path(), "proof".into()).await;
+            let state = state.unwrap();
+            assert!(state.models);
+            assert_eq!(state.origin, expected, "{name}");
+            assert_eq!(agent.upstream(&key).await, direct());
+            let verified = CredentialDecision::Verified {
+                instance_id: 7,
+                guarded: false,
+            };
+            assert_eq!(agent.verify(&key).await, verified);
+        }
     }
 
     #[test]
@@ -405,28 +407,30 @@ mod tests {
     }
 }
 
-/// What the door tests of both platforms share: the documents a Hub at `437e9493` sent, and the servers behind a door.
+/// What the door tests of both platforms share: the documents a Hub at `60f6ad36` sent, the doors and agents of that
+/// release, and the servers behind a door.
 #[cfg(test)]
 pub(crate) mod testing {
-    use orbit_ai_forwarder::{AccessState, AccessUpdate};
+    use orbit_ai_forwarder::{AccessState, AccessUpdate, Forwarder};
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
-    pub(crate) fn previous_state(router: SocketAddr) -> AccessState {
+    /// The state for Instance 7, with the test's own addresses.
+    pub(crate) fn previous_state(router: SocketAddr, origin: Option<SocketAddr>) -> AccessState {
         let mut state: AccessState = serde_json::from_str(include_str!(
-            "../../ai-forwarder/testdata/437e9493/access-state.json"
+            "../../ai-forwarder/testdata/60f6ad36/access-state.json"
         ))
         .unwrap();
-        // Only the router's address is the test's own.
         state.router.as_mut().unwrap().url = format!("http://{router}/router");
+        state.origin = origin;
         state
     }
 
     /// Replaces credential `A` of [`previous_state`] with `B`.
     pub(crate) fn previous_issued() -> AccessUpdate {
         serde_json::from_str(include_str!(
-            "../../ai-forwarder/testdata/437e9493/access-issued.json"
+            "../../ai-forwarder/testdata/60f6ad36/access-issued.json"
         ))
         .unwrap()
     }
@@ -451,7 +455,128 @@ pub(crate) mod testing {
         serde_json::from_slice(&answer).unwrap()
     }
 
-    /// The checks socket as an agent at `437e9493` answers it for guarded Instance 7.
+    /// Ends Instance 7's credential, right after [`previous_issued`].
+    pub(crate) fn revoked() -> AccessUpdate {
+        let mut update = previous_issued();
+        update.version.revision += 1;
+        update.change = orbit_ai_forwarder::AccessChange::Revoked { instance_id: 7 };
+        update
+    }
+
+    /// What a door at `60f6ad36` reads from the checks socket at this path, by the rules it reads it with.
+    #[derive(Clone)]
+    pub(crate) struct PreviousDoor(pub(crate) PathBuf);
+
+    #[derive(Deserialize)]
+    struct PreviousOrigin {
+        origin: Option<SocketAddr>,
+    }
+
+    #[derive(Deserialize)]
+    enum PreviousAnswer {
+        Direct {
+            url: String,
+            key: String,
+            #[serde(default)]
+            guarded: bool,
+        },
+        Unrouted,
+        Refused(PreviousDecision),
+    }
+
+    /// It has no default for `guarded`.
+    #[derive(Deserialize)]
+    #[serde(tag = "decision", rename_all = "snake_case")]
+    enum PreviousDecision {
+        Verified { instance_id: i64, guarded: bool },
+        Unissued { instance_id: i64, guarded: bool },
+        Revoked,
+        Unknown,
+        InstanceDenied,
+        Unavailable,
+    }
+
+    impl From<PreviousDecision> for CredentialDecision {
+        fn from(decision: PreviousDecision) -> Self {
+            match decision {
+                PreviousDecision::Verified {
+                    instance_id,
+                    guarded,
+                } => Self::Verified {
+                    instance_id,
+                    guarded,
+                },
+                PreviousDecision::Unissued {
+                    instance_id,
+                    guarded,
+                } => Self::Unissued {
+                    instance_id,
+                    guarded,
+                },
+                PreviousDecision::Revoked => Self::Revoked,
+                PreviousDecision::Unknown => Self::Unknown,
+                PreviousDecision::InstanceDenied => Self::InstanceDenied,
+                PreviousDecision::Unavailable => Self::Unavailable,
+            }
+        }
+    }
+
+    impl PreviousDoor {
+        async fn read<T: serde::de::DeserializeOwned>(&self, request: serde_json::Value) -> T {
+            serde_json::from_value(ask(&self.0, request).await).unwrap()
+        }
+
+        /// Whether the node forwards models, and the Hub's origin.
+        pub(crate) async fn state(&self) -> (bool, Option<SocketAddr>) {
+            let state: (bool, Option<PreviousOrigin>) = self.read(serde_json::json!("State")).await;
+            (state.0, state.1.unwrap().origin)
+        }
+
+        /// The whole door, with the node's `proof`.
+        pub(crate) fn open(self, policies: PathBuf, proof: &'static str) -> Forwarder {
+            Forwarder::new(self.clone(), self.clone(), move || {
+                let (door, policies) = (self.clone(), policies.clone());
+                Box::pin(async move {
+                    let (models, heard) = door.state().await;
+                    Some(BridgeState {
+                        models,
+                        origin: hub_origin(heard, &policies).await,
+                        proof: proof.into(),
+                    })
+                })
+            })
+            .unwrap()
+        }
+    }
+
+    impl CredentialVerifier for PreviousDoor {
+        fn verify<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
+            Box::pin(async move {
+                let request = serde_json::json!({ "Verify": key });
+                self.read::<PreviousDecision>(request).await.into()
+            })
+        }
+    }
+
+    impl Upstreams for PreviousDoor {
+        fn upstream<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, Upstream> {
+            Box::pin(async move {
+                match self.read(serde_json::json!({ "Upstream": key })).await {
+                    PreviousAnswer::Direct { url, key, guarded } => {
+                        assert!(!guarded);
+                        Upstream::Direct(Router {
+                            url,
+                            key: RouterKey::new(key),
+                        })
+                    }
+                    PreviousAnswer::Unrouted => Upstream::Unrouted,
+                    PreviousAnswer::Refused(decision) => Upstream::Refused(decision.into()),
+                }
+            })
+        }
+    }
+
+    /// The checks socket as an agent at `60f6ad36` answers it for Instance 7. This door asks it nothing else.
     pub(crate) fn previous_agent(
         listener: UnixListener,
         router: &str,
@@ -459,11 +584,10 @@ pub(crate) mod testing {
         origin: Option<SocketAddr>,
     ) -> tokio::task::JoinHandle<()> {
         let state = serde_json::json!([true, {
-            "hub_credentials": true,
             "origin": origin,
-            "guards": {"revision": 3, "models": {}, "guarded": ["instance-7"]},
+            "guards": {"revision": 0, "models": {}},
         }]);
-        let direct = serde_json::json!({"Direct": {"url": router, "key": key, "guarded": true}});
+        let direct = serde_json::json!({"Direct": {"url": router, "key": key, "guarded": false}});
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -472,9 +596,8 @@ pub(crate) mod testing {
                 let answer = match request.split('"').nth(1).unwrap() {
                     "State" => state.clone(),
                     "Upstream" => direct.clone(),
-                    "Guard" => serde_json::json!({"decision": "allow"}),
                     "Verify" => serde_json::json!({
-                        "decision": "verified", "instance_id": 7, "guarded": true,
+                        "decision": "verified", "instance_id": 7, "guarded": false,
                     }),
                     other => panic!("{other}"),
                 };
@@ -532,7 +655,7 @@ pub(crate) mod testing {
         }
     }
 
-    async fn get(door: SocketAddr, path: &str, letter: char) {
+    async fn get(door: SocketAddr, path: &str, letter: char, status: u16) -> String {
         let key = key(letter);
         let mut guest = TcpStream::connect(door).await.unwrap();
         let request = format!(
@@ -544,12 +667,20 @@ pub(crate) mod testing {
             .await
             .expect("answer")
             .unwrap();
-        assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+        let expected = format!("HTTP/1.1 {status} ");
+        assert!(answer.starts_with(&expected), "{path}: {answer}");
+        answer
+    }
+
+    /// The door refuses a model request with a credential that ended.
+    pub(crate) async fn revoked_model(door: SocketAddr, letter: char) {
+        let answer = get(door, "/v1/models", letter, 401).await;
+        assert!(answer.contains("model_key_revoked"), "{answer}");
     }
 
     /// A model request reaches `router` with the node's key.
     pub(crate) async fn model(door: SocketAddr, letter: char, router: &Site) {
-        get(door, "/v1/models", letter).await;
+        get(door, "/v1/models", letter, 200).await;
         let request = router.request().await;
         assert!(request.starts_with("GET /router/v1/models "), "{request}");
         assert!(request.contains("Bearer node-secret\r\n"), "{request}");
@@ -568,7 +699,7 @@ pub(crate) mod testing {
     }
 
     async fn vouched(door: SocketAddr, path: &str, letter: char, hub: &Site, proof: &str) {
-        get(door, path, letter).await;
+        get(door, path, letter, 200).await;
         let request = hub.request().await;
         assert!(request.starts_with(&format!("GET {path} ")), "{request}");
         assert!(request.contains("x-orbit-instance: 7\r\n"), "{request}");

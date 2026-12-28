@@ -3,10 +3,10 @@
   border-bottom: 1px solid var(--line);
   flex: none;
 }
-/* The grid sizes both views, including any scrollbar on a narrow panel. */
+/* The grid sizes both views. */
 .board-insights-scroll {
   overflow-x: auto;
-  scrollbar-width: thin;
+  scrollbar-width: none;
 }
 .board-insights-scroll[inert] {
   visibility: hidden;
@@ -73,6 +73,7 @@
 .board-metric-summary > span,
 .board-metric-summary small {
   font-size: 13px;
+  line-height: 20px;
   color: var(--muted);
 }
 .board-metric-summary [data-tone="good"] {
@@ -103,13 +104,14 @@
   position: absolute;
   inset: 0;
 }
-.board-insight-expanded > .tool {
+.board-insight-expanded > .lab-icon-button {
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: 8px;
+  right: 8px;
 }
-.board-insight-expanded > .board-metric-label {
-  padding-inline-end: 32px;
+/* Clear of the close button. */
+.board-insight-expanded > :is(.board-metric-label, .board-metric-summary) {
+  padding-inline-end: 40px;
 }
 .board-metric-summary small {
   margin-left: auto;
@@ -146,7 +148,8 @@
   width: 40px;
   text-align: right;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 20px;
 }
 .board-metric-change {
   display: inline-flex;
@@ -166,7 +169,8 @@
 .board-chart-axis {
   display: flex;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 20px;
   color: var(--muted);
 }
 .board-chart-readout {
@@ -175,7 +179,8 @@
   top: 0;
   right: 4px;
   background: var(--pop);
-  padding: 2px 6px;
+  padding: 0 8px;
   font-size: 12px;
-  border-radius: 4px;
+  line-height: 20px;
+  border-radius: 8px;
 }

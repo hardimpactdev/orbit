@@ -219,7 +219,7 @@ pub fn issue_node_key() -> (String, String) {
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Hub's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Hub's object relay for its own in-bucket's objects
-/// ([`orbit_proto::object`]). An agent of the previous release can request its model guard snapshot. A node can ask the Hub to confirm its firewall ([`orbit_proto::firewall::confirm`]) and request its Instances' AI Router credentials and its own AI router access, and receive committed guard and access updates.
+/// ([`orbit_proto::object`]). A node can ask the Hub to confirm its firewall ([`orbit_proto::firewall::confirm`]) and request its Instances' AI Router credentials and its own AI router access, and receive committed access updates.
 /// Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<String>, Vec<String>) {
@@ -248,8 +248,6 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
     ));
     publish.push(subject::object_read(prefix, node));
     publish.push(orbit_proto::egress::request(prefix, node));
-    publish.push(orbit_ai_forwarder::snapshot_subject(prefix, node));
-    publish.push(orbit_ai_forwarder::task_guard_subject(prefix, node));
     publish.push(orbit_ai_forwarder::credential_subject(prefix, node));
     publish.push(orbit_ai_forwarder::activation_subject(prefix, node));
     publish.push(orbit_ai_forwarder::access_subject(prefix, node));
@@ -259,7 +257,6 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         orbit_proto::managed::changed_subject(prefix, node),
         orbit_proto::conn::inventory_changed(prefix),
         orbit_proto::egress::updates(prefix, node),
-        orbit_ai_forwarder::guard_subject(prefix, node),
         orbit_ai_forwarder::activation_changed(prefix),
         orbit_ai_forwarder::access_updates(prefix, node),
         orbit_ai_forwarder::access_changed(prefix),
@@ -2037,15 +2034,11 @@ mod unit_tests {
         assert!(publish.contains(&json!("alt.agent.a.progress")));
         assert!(publish.contains(&json!("alt.agent.a.schedule_runs")));
         assert!(publish.contains(&json!("alt.agent.a.power")));
-        for kept in [
-            "ai_router_credential",
-            "ai_router_guards",
-            "ai_router_task_guard",
-            "model_forwarding",
-            "model_access",
-        ] {
+        for kept in ["ai_router_credential", "model_forwarding", "model_access"] {
             assert!(publish.contains(&json!(format!("alt.agent.a.{kept}"))));
         }
+        let guard = |subject: &serde_json::Value| subject.as_str().unwrap().contains("guard");
+        assert!(!publish.iter().chain(subscribe).any(guard));
         assert!(publish.contains(&json!("alt.agent.a.egress_policy")));
         assert_eq!(
             subscribe,
@@ -2055,7 +2048,6 @@ mod unit_tests {
                 json!("alt.agent.a.managed.changed"),
                 json!("alt.conn.inventory_changed"),
                 json!("$KV.alt_egress_policy.a"),
-                json!("$KV.alt_ai_router_guards.a"),
                 json!("alt.model_forwarding.changed"),
                 json!("alt.agent.a.model_access_updates"),
                 json!("alt.model_access.changed")

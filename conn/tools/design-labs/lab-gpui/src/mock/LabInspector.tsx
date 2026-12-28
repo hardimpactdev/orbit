@@ -115,14 +115,17 @@ export function LabInspector({ appearance, panel }: { appearance: string; panel:
                   <span>{control.label}</span>
                   <div>
                     {control.options.map((option) => {
-                      const value = readChoice(control.section, control.key, control.fallback);
+                      const value =
+                        control.route?.value ?? readChoice(control.section, control.key, control.fallback);
                       return (
                         <button
                           type="button"
                           key={option}
                           role="radio"
                           aria-checked={value === option}
-                          onClick={() => writeChoice(control, option)}
+                          onClick={() =>
+                            control.route ? control.route.select(option) : writeChoice(control, option)
+                          }
                         >
                           {option}
                         </button>

@@ -8,7 +8,7 @@ import "./ErrorCallout.css";
 export const CALLOUT = {
   maxWidth: 220, // and never wider than the card
   bodyHeight: 26, // one line; the padding centres the cap height in it
-  radius: 7,
+  radius: 8,
   arrowWidth: 12,
   arrowHeight: 6,
   tipRadius: 1.5,

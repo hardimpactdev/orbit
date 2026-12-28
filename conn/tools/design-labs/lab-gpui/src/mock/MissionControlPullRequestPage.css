@@ -1,0 +1,10 @@
+/* Almost every branch goes to main: that goes first when the row is short. */
+@container mc-page (max-width: 479.98px) {
+  .mc-target {
+    display: none;
+  }
+}
+.panel .mc-detail-plain > p {
+  margin: 0;
+  padding: 0;
+}
