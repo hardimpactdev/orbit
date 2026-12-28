@@ -20,6 +20,17 @@ pub struct ReadyTaskGroup {
     pub items: Vec<String>,
 }
 
+/// An Instance that already holds the work a new task goes on with: an active restricted Linux copy on its own branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedInstance {
+    /// Its ID.
+    pub instance: i64,
+    /// Its name, which is also its branch.
+    pub name: String,
+    /// The commit its checkout started from, not the one it is at.
+    pub base_commit: String,
+}
+
 /// The task a Project schedule creates on each run, as [`TaskGroups::check_scheduled`] admitted it. Its values keep the
 /// form `task:create` takes, and each run checks them again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +72,18 @@ pub enum TaskEnd {
 pub trait TaskGroups: Send + Sync + 'static {
     /// Creates a todo task group inside the caller's SQLite transaction.
     fn create_ready(&self, project: i64, draft: ReadyTaskGroup) -> BoxFuture<'_, HostResult<i64>>;
+
+    /// Creates the automated task that goes on in `prepared`, inside the caller's SQLite transaction: it is bound to that
+    /// Instance, with its first turn queued, so nothing clones, resets or cleans the checkout. The turn goes out once the
+    /// transaction commits. The task names Project schedule run `run` in its source link, and owns the Instance from then
+    /// on: its end destroys it. Refuses an Instance that is no such copy, or that another task names.
+    fn create_ready_with_instance<'a>(
+        &'a self,
+        project: i64,
+        run: &'a str,
+        draft: ReadyTaskGroup,
+        prepared: &'a PreparedInstance,
+    ) -> BoxFuture<'a, HostResult<i64>>;
 
     /// The first of the given tasks that has not ended. A failed or deleted task is not open.
     fn first_open<'a>(&'a self, tasks: &'a [i64]) -> BoxFuture<'a, HostResult<Option<i64>>>;

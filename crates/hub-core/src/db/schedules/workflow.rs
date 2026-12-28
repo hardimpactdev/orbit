@@ -402,6 +402,24 @@ pub async fn publishing_due(now: DateTime<Utc>) -> Result<Vec<String>> {
     .await
 }
 
+/// Gives running run `id` with its Instance to repair task `task`, in the transaction that creates the task. Answers
+/// `false` when something else owns the run, its deadline has passed or it has another Instance: the caller then takes the
+/// task back. The run stays `running`, and [`finish_task_run`] ends it as the task ends.
+pub async fn hand_off(id: &str, task: i64, instance_id: i64, now: DateTime<Utc>) -> Result<bool> {
+    let handed = sql("UPDATE project_schedule_runs
+         SET lifecycle_phase = 'handed_off', task_id = ?2, status = 'running', summary = ?3
+         WHERE id = ?1 AND status = 'running' AND lifecycle_phase = 'running' AND task_id IS NULL
+             AND instance_id = ?4 AND timeout_at > ?5")?
+    .bind(id)
+    .bind(task)
+    .bind(format!("Task {task} repairs what the workflow committed."))
+    .bind(instance_id)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(handed == 1)
+}
+
 /// Ends run `id`, whose Instance is confirmed gone or never was, as [`begin_cleanup`] recorded it.
 pub async fn finish(id: &str, now: DateTime<Utc>) -> Result<bool> {
     let ended = sql("UPDATE project_schedule_runs

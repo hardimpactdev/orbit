@@ -232,7 +232,8 @@
               "api/project-schedule/runs",
               "api/project-schedule/destroy",
               "api/schedule-run/complete",
-              "api/schedule-run/publish"
+              "api/schedule-run/publish",
+              "api/schedule-run/repair"
             ]
           },
           {

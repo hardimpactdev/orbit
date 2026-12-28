@@ -11,7 +11,8 @@ use orbit_ext_ai_router::{InstanceCredentials, TaskPolicy};
 use orbit_extension::{
     AgentHomeFile, Elsewhere, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED,
     InstanceFacts, MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts,
-    Refusal, RestrictedClone, RouteFacts, TaskPageFacts, task_groups::TaskEnd,
+    Refusal, RestrictedClone, RouteFacts, TaskPageFacts,
+    task_groups::{PreparedInstance, TaskEnd},
     task_merge::PullRequestState,
 };
 use orbit_proto::instance::{
@@ -124,10 +125,15 @@ enum Origin {
     Requested(Vec<String>),
     /// Unknown (a task provisioned before origins were recorded): the live allowlist is kept as it is.
     Unknown,
+    /// No guard is written yet: the Instance was there before its task ([`bind_prepared`]). AI Router refuses every
+    /// model to a restricted Instance without one, so the first turn writes it from the role models.
+    Unwritten,
 }
 
 /// What `task_instances.applied_policy` holds for a guard written from the role models.
 const DEFAULT_ORIGIN: &str = "default";
+/// What it holds until the first turn of a task in a prepared Instance wrote that guard ([`Origin::Unwritten`]).
+const UNWRITTEN_ORIGIN: &str = "unwritten";
 
 impl Start {
     /// A quota-only start keeps a fixed allowlist. Only an explicit replacement
@@ -152,7 +158,7 @@ impl Start {
             return Ok(());
         };
         self.allowed_models = match origin(task).await? {
-            Origin::Default => None,
+            Origin::Default | Origin::Unwritten => None,
             Origin::Requested(mut models) => {
                 if let Some(live) = TaskPolicy::allowed(host, instance).await? {
                     models.retain(|model| live.contains(model));
@@ -179,6 +185,7 @@ async fn origin(task: i64) -> HostResult<Origin> {
     Ok(match store::applied_policy(task).await?.as_deref() {
         None => Origin::Unknown,
         Some(DEFAULT_ORIGIN) => Origin::Default,
+        Some(UNWRITTEN_ORIGIN) => Origin::Unwritten,
         Some(text) => match Start::stored(text)?.allowed_models {
             Some(models) => Origin::Requested(models),
             None => Origin::Default,
@@ -206,7 +213,7 @@ async fn reconcile_model(
     widen: impl AsyncFnOnce() -> HostResult<()>,
 ) -> HostResult<()> {
     match origin {
-        Origin::Default => return widen().await,
+        Origin::Default | Origin::Unwritten => return widen().await,
         Origin::Requested(models) if !models.iter().any(|m| m == model) => {
             return Err(not_allowed(model));
         }
@@ -238,7 +245,7 @@ pub(crate) async fn policy_allows(
         return Ok(());
     };
     let origin = origin(task).await?;
-    if matches!(origin, Origin::Default) {
+    if matches!(origin, Origin::Default | Origin::Unwritten) {
         return Ok(());
     }
     let model = crate::roles::concrete_model(host, &selection.provider, &selection.model).await?;
@@ -253,15 +260,21 @@ pub(crate) async fn policy_allows(
 
 /// Before a relay request: the guard must allow the request's frozen model. A guard from the role models takes it
 /// beside the models it already allows, so a turn still running keeps its own, with the same request limit and count.
-/// A fixed allowlist refuses it (`tasks.model_not_allowed`). The task Instance must then hold its own active AI Router
-/// credential ([`InstanceCredentials::ready`]): every turn, the first one of a fresh, reused or recovered start
+/// A guard still to be written is written first ([`write_guard`]). A fixed allowlist refuses the model
+/// (`tasks.model_not_allowed`). The task Instance must then hold its own active AI Router credential
+/// ([`InstanceCredentials::ready`]): every turn, the first one of a fresh, reused or recovered start
 /// included, goes out only through here, so no agent starts on an Instance that cannot reach its models.
 pub(crate) async fn allow_dispatch(host: &dyn Host, task: i64, model: &str) -> HostResult<()> {
     let Some(instance) = instance_of(task).await? else {
         return Ok(());
     };
+    let mut origin = origin(task).await?;
+    if matches!(origin, Origin::Unwritten) {
+        write_guard(host, task, instance).await?;
+        origin = Origin::Default;
+    }
     reconcile_model(
-        origin(task).await?,
+        origin,
         model,
         || TaskPolicy::allowed(host, instance),
         || TaskPolicy::allow(host, instance, model),
@@ -269,6 +282,17 @@ pub(crate) async fn allow_dispatch(host: &dyn Host, task: i64, model: &str) -> H
     .await?;
     // After the guard is reconciled, so the credential's guard tag is the one this turn runs under.
     InstanceCredentials::ready(host, instance).await
+}
+
+/// Writes the default guard, that of the role models, to a prepared Instance. The marker goes only once the guard is
+/// there, so a failure or a restart in between writes it again before any turn goes out.
+async fn write_guard(host: &dyn Host, task: i64, instance: i64) -> HostResult<()> {
+    let project = group(task).await?.project_id;
+    let start = Start::default();
+    let policy = start.policy(&crate::roles::required_models(host, task, project).await?)?;
+    policy.apply(host, instance).await?;
+    store::set_applied_policy(task, Some(&start.origin_text())).await?;
+    Ok(())
 }
 
 async fn group(id: i64) -> HostResult<Row> {
@@ -2546,6 +2570,90 @@ pub(crate) async fn bind_base(
         workflow::changed(id).await
     })
     .await
+}
+
+/// Binds new task `id` to `prepared`, an Instance that already holds the work it goes on with, and saves its first turn,
+/// pending, in the caller's transaction. No provisioning attempt ever runs for the task, so nothing clones over the
+/// checkout, resets it or removes it as a refused base. The first turn goes out once the transaction commits; a restart
+/// resends it ([`workflow::reconcile`]), and its failure flags the task and retries as any turn's does.
+///
+/// The Instance must be the copy a start of the task would have made and be ready for a turn now: that start's own
+/// identity checks ([`wake::copy_of`], [`linux_copy`]), the base commit the caller names, and no other task.
+pub(crate) async fn bind_prepared(id: i64, prepared: &PreparedInstance) -> HostResult<()> {
+    let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(crate::database_error)?
+        .into();
+    let unavailable = || {
+        Refusal::conflict(
+            "tasks.instance_unavailable",
+            "The task needs an active restricted Linux Instance on its own branch that no other task has.",
+        )
+    };
+    let copy = host
+        .instance(prepared.instance)
+        .await?
+        .ok_or_else(unavailable)?;
+    if copy.name != prepared.name
+        || copy.status != "active"
+        || copy.power != "awake"
+        || copy.vm_template.is_some()
+        || copy.starting_commit.as_ref() != Some(&prepared.base_commit)
+        || crate::scheduled::names_instance(&prepared.name, prepared.instance).await?
+    {
+        return Err(unavailable());
+    }
+    store::reserve_instance(id, &prepared.name).await?;
+    let task = group(id).await?;
+    let binding = store::task_instance(id).await?.ok_or_else(superseded)?;
+    let target = Target::Linux { interactive: false };
+    if !wake::copy_of(&task, &binding, &copy)
+        || !linux_copy(&*host, &binding, &target, &copy).await?
+    {
+        return Err(unavailable());
+    }
+    store::provisioned(id, prepared.instance, Utc::now()).await?;
+    store::set_applied_policy(id, Some(UNWRITTEN_ORIGIN)).await?;
+    store::record_actual_base(id, Some(&prepared.base_commit), None).await?;
+    workflow::queue_first_turn(id, None).await?;
+    laravel::db::after_commit(move || async move {
+        spawn_counted(async move {
+            if let Err(error) = Box::pin(first_prepared_turn(&host, id)).await {
+                tracing::warn!(
+                    task = id,
+                    code = error.code,
+                    "The first turn in a prepared Instance did not go out"
+                );
+            }
+        })
+        .await;
+        Ok(())
+    })
+    .await
+    .map_err(crate::database_error)
+}
+
+/// Sends the first turn [`bind_prepared`] saved, unless a cancel ended the task meanwhile.
+async fn first_prepared_turn(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
+    let _lock = host.lock(SLUG, &id.to_string()).await?;
+    if !store::get(id).await?.is_some_and(|task| {
+        tasks::status_of(&task).is_ok_and(TaskStatus::active) && task.attention.is_none()
+    }) {
+        return Ok(());
+    }
+    // The nodes relay Conn only for the Instances of tasks, and this one just became one.
+    crate::relay::changed(&**host).await;
+    let sent = workflow::resume(host, id).await;
+    if let Err(error) = &sent {
+        // A turn Conn or the guard refused is flagged already, with its retry.
+        let flagged = store::get(id)
+            .await?
+            .is_none_or(|task| task.attention.is_some());
+        if !flagged {
+            crate::flag_attention(id, AttentionReason::TurnFailed, Some(&error.message)).await?;
+        }
+    }
+    sent
 }
 
 /// [`bind_base`] with no recorded base, for a test.

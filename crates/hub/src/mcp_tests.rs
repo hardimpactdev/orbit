@@ -1142,6 +1142,7 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
         "instance-exec",
         "schedule-run-complete",
         "schedule-run-publish",
+        "schedule-run-repair",
     ] {
         let op = api::catalogue()
             .iter()

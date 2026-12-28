@@ -205,3 +205,133 @@ async fn every_end_of_a_task_is_reported_to_the_hub(_app: Application) {
         assert_eq!(ended(id).await.unwrap(), Some(end));
     }
 }
+
+fn prepared() -> PreparedInstance {
+    PreparedInstance {
+        instance: wake_tests::INSTANCE,
+        name: wake_tests::NAME.into(),
+        base_commit: wake_tests::BASE.into(),
+    }
+}
+
+fn repair() -> ReadyTaskGroup {
+    ReadyTaskGroup {
+        title: "Repair nightly".into(),
+        brief: BRIEF.into(),
+        review: "Verify that the checks pass.",
+        items: Vec::new(),
+    }
+}
+
+/// The Instance is as its run left it: at its base commit's branch, with `change`.
+fn prepares(fake: &wake_tests::Fake, change: fn(&mut orbit_extension::InstanceFacts)) {
+    *fake.instance_override.lock().unwrap() = Some(Box::new(move |live| {
+        live.starting_commit = Some(wake_tests::BASE.into());
+        live.branch = Some(wake_tests::NAME.into());
+        change(live);
+    }));
+}
+
+async fn rows() -> i64 {
+    sql(
+        "SELECT (SELECT count(*) FROM tasks) + (SELECT count(*) FROM task_instances)
+             + (SELECT count(*) FROM task_workflows) + (SELECT count(*) FROM task_start_queue)",
+    )
+    .unwrap()
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+/// The task starts bound, with its first turn saved, so no start of its own ever looks for a copy or makes one.
+#[laravel::test(app = wake_tests::app)]
+async fn a_prepared_task_is_bound_to_its_instance_with_its_first_turn(_app: Application) {
+    projects().await;
+    let fake = wake_tests::fake("awake").await;
+    prepares(&fake, |_| {});
+    let task = tasks::transaction(create_prepared(1, "run-1", repair(), &prepared()))
+        .await
+        .unwrap();
+    lifecycle::starts_settled().await;
+
+    assert_eq!(find(1, "run-1").await.unwrap(), Some(task));
+    let row = store::get(task).await.unwrap().unwrap();
+    assert_eq!(
+        (row.status.as_str(), row.mode),
+        ("running", TaskMode::Automated)
+    );
+    let binding = store::task_instance(task).await.unwrap().unwrap();
+    assert_eq!(binding.name, wake_tests::NAME);
+    assert_eq!(binding.instance_id, Some(wake_tests::INSTANCE));
+    assert!(!binding.requested, "no start is queued");
+    assert_eq!(
+        store::actual_base(task).await.unwrap(),
+        (Some(wake_tests::BASE.into()), None)
+    );
+    // AI Router cannot be reached here, so the guard is still owed and the turn waits for its automatic retry.
+    let state = sql("SELECT state FROM task_workflows WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.contains("Implement the requested work."), "{state}");
+    assert_eq!(
+        store::applied_policy(task).await.unwrap().as_deref(),
+        Some("unwritten")
+    );
+    let retries = sql("SELECT count(*) FROM task_retries WHERE task_id = ?1").unwrap();
+    assert_eq!(retries.bind(task).scalar::<i64>().await.unwrap(), Some(1));
+
+    // A boot finds nothing stranded, and no path cloned or destroyed anything.
+    assert_eq!(store::stranded().await.unwrap(), [0_i64; 0]);
+    assert_eq!(
+        store::conn_instances().await.unwrap(),
+        [wake_tests::INSTANCE]
+    );
+    lifecycle::queue_unqueued(&*fake.host()).await.unwrap();
+    lifecycle::resume_waiting(&fake.host(), None, lifecycle::Claim::Wait)
+        .await
+        .unwrap();
+    for call in ["instance_clone", "instance_destroy"] {
+        assert!(!fake.calls().contains(&call), "{call}");
+    }
+
+    // The Instance has its task now.
+    let again = tasks::transaction(create_prepared(1, "run-2", repair(), &prepared())).await;
+    assert_eq!(again.unwrap_err().code, "tasks.instance_unavailable");
+    assert_eq!(find(1, "run-2").await.unwrap(), None);
+}
+
+#[laravel::test(app = wake_tests::app)]
+async fn a_task_takes_over_no_instance_its_own_start_would_not_make(_app: Application) {
+    type Change = fn(&mut orbit_extension::InstanceFacts);
+    projects().await;
+    let fake = wake_tests::fake("awake").await;
+    let changes: [(&str, Change); 10] = [
+        ("project", |live| live.project_id = 3),
+        ("name", |live| live.name = "other".into()),
+        ("branch", |live| live.branch = Some("main".into())),
+        ("domain", |live| live.domain = Some("x.test".into())),
+        ("unrestricted", |live| live.restricted = false),
+        ("production", |live| live.production = true),
+        ("status", |live| live.status = "destroying".into()),
+        ("power", |live| live.power = "asleep".into()),
+        ("base", |live| {
+            live.starting_commit = Some(wake_tests::HEAD.into());
+        }),
+        ("mac", |live| live.node = "mini".into()),
+    ];
+    for (name, change) in changes {
+        prepares(&fake, change);
+        let refused = tasks::transaction(create_prepared(1, "run-1", repair(), &prepared())).await;
+        assert_eq!(
+            refused.unwrap_err().code,
+            "tasks.instance_unavailable",
+            "{name}"
+        );
+        assert_eq!(rows().await, 0, "{name}");
+    }
+}

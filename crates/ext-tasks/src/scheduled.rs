@@ -4,11 +4,14 @@
 //!
 //! Each task names its run in its source link, so a Hub that stopped between the two finds the task again. A run has at
 //! most one task, and two runs never share a link.
+//!
+//! The run of a `workflow` may instead end in a task that repairs what it committed, in the Instance the run already has
+//! ([`create_prepared`]).
 
 use chrono::Utc;
 use orbit_extension::{
     Host, HostResult, Refusal,
-    task_groups::{ScheduledTask, TaskEnd},
+    task_groups::{PreparedInstance, ReadyTaskGroup, ScheduledTask, TaskEnd},
 };
 use orbit_hub_operations::task::TaskObjective;
 use serde_json::{Map, Value, json};
@@ -130,7 +133,26 @@ pub(crate) async fn create(project: i64, run: &str, task: &ScheduledTask) -> Hos
     created.await.map_err(redacted)
 }
 
-/// The task [`create`] made for `run`.
+/// Creates the task that repairs the work of `run` in its own Instance, in the caller's transaction
+/// ([`lifecycle::bind_prepared`]).
+pub(crate) async fn create_prepared(
+    project: i64,
+    run: &str,
+    draft: ReadyTaskGroup,
+    prepared: &PreparedInstance,
+) -> HostResult<i64> {
+    let id = tasks::record_ready(project, draft).await?;
+    let provenance = draft::Provenance {
+        source_link: Some(source_link(run)),
+        ..draft::Provenance::default()
+    };
+    draft::record_provenance(id, &provenance, Utc::now()).await?;
+    lifecycle::bind_prepared(id, prepared).await?;
+    tasks::publish(tasks::CREATED, id).await?;
+    Ok(id)
+}
+
+/// The task [`create`] or [`create_prepared`] made for `run`.
 pub(crate) async fn find(project: i64, run: &str) -> HostResult<Option<i64>> {
     Ok(sql(
         "SELECT t.id FROM task_provenance p JOIN tasks t ON t.id = p.task_id
