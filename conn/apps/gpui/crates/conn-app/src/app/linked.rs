@@ -1159,8 +1159,16 @@ impl ConnMacApp {
         }
     }
 
-    /// Remembers the General scratch project `environment` made, until its shell lists it.
+    /// Remembers the General scratch project `environment` made, until its shell lists it, and
+    /// with its saved shell for the next start.
     pub(super) fn record_linked_scratch(&mut self, project_id: String, environment: String) {
+        if self
+            .linked
+            .shells
+            .set_scratch_project(&environment, &project_id)
+        {
+            self.linked.dirty.insert(environment.clone());
+        }
         self.linked.opened_scratch.insert(environment, project_id);
     }
 
@@ -1174,8 +1182,16 @@ impl ConnMacApp {
             .or_else(|| self.linked.shells.scratch_root(environment))
     }
 
+    /// Whether linked `environment`'s server has named its General project or that one's folder, now
+    /// or when its shell was saved.
+    pub(super) fn linked_scratch_known(&self, environment: &str) -> bool {
+        self.linked_scratch_root(environment).is_some()
+            || self.linked.shells.scratch_project(environment).is_some()
+    }
+
     /// Classifies whether `project_id` is a General (scratch) project in linked `environment`,
-    /// using that environment's own shell and canonical project root.
+    /// using that environment's own shell: the General project it is known to have (also from its
+    /// saved copy, before its config arrives), or the canonical project root.
     pub(super) fn is_linked_scratch_project(
         &self,
         environment: &str,
@@ -1187,6 +1203,7 @@ impl ConnMacApp {
             .opened_scratch
             .get(environment)
             .is_some_and(|opened| opened == project_id)
+            || self.linked.shells.scratch_project(environment) == Some(project_id)
         {
             return true;
         }
@@ -1643,9 +1660,14 @@ impl ConnMacApp {
                 changed = true;
             }
         }
-        // The General folder too: a shell listed again since its config arrived lacks it.
+        // Its General project too: a shell listed again since its server named it lacks it.
         for (target, root) in &self.linked.scratch_roots {
             if self.linked.shells.set_scratch_root(target, Some(root)) {
+                self.linked.dirty.insert(target.clone());
+            }
+        }
+        for (target, project) in &self.linked.opened_scratch {
+            if self.linked.shells.set_scratch_project(target, project) {
                 self.linked.dirty.insert(target.clone());
             }
         }
@@ -2505,6 +2527,8 @@ impl ConnMacApp {
             self.linked.shells.set_primary_configured_id(None);
             self.linked.revalidate_saved_shells(&files)
         } else {
+            // Which project is General was the server's word: it can be newer than the files.
+            let general = self.linked.shells.scratch_identities();
             self.linked.shells = LinkedShells::default();
             let mut read = 0;
             if let Some(store) = &self.linked.store {
@@ -2513,6 +2537,8 @@ impl ConnMacApp {
                     restore_saved_shell(&bytes, &self.linked.settings, &mut self.linked.shells);
                 }
             }
+            let newer = self.linked.shells.adopt_scratch_identities(general);
+            self.linked.dirty.extend(newer);
             LinkedReload {
                 full: true,
                 read,
@@ -4192,6 +4218,42 @@ mod tests {
                     "the order reading every file gives"
                 );
                 assert_eq!(owner(&app.linked.shells), "changed");
+            });
+        });
+    }
+
+    /// The General project a server named last through a switch of the primary connection, which
+    /// reads the saved shells again and forgets the configs: from the file, and newer than it.
+    #[gpui_kit::test]
+    fn a_reset_keeps_which_linked_project_is_general(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().expect("config directory");
+        let store = LinkedStore::at(dir.path());
+        let save = |shells: &LinkedShells| {
+            let snapshot = shells.snapshot("mini").expect("a shell");
+            store
+                .save_shell("mini", &snapshot.to_json().expect("serializes"))
+                .expect("saved");
+        };
+        let mut running = LinkedShells::default();
+        running.ensure("mini", "mini");
+        running.restore("mini", shell_with_a_thread());
+        running.set_scratch_project("mini", "general-1");
+        save(&running);
+        let (_, app) = crate::ui_tests::mount_app(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.linked.store = Some(store.clone());
+                app.reset_linked_environments();
+                assert!(app.linked.configs.is_empty());
+                let general =
+                    |app: &ConnMacApp, id: &str| app.is_linked_scratch_project("mini", id, None);
+                assert!(general(app, "general-1"), "as the file says");
+
+                app.record_linked_scratch("general-2".to_owned(), "mini".to_owned());
+                app.reset_linked_environments();
+                assert!(general(app, "general-2"), "not written yet");
+                assert!(!general(app, "general-1"));
+                assert!(app.linked.dirty.contains("mini"), "still to be written");
             });
         });
     }

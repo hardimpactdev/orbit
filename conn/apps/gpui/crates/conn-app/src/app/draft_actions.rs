@@ -753,7 +753,7 @@ impl ConnMacApp {
     pub(super) fn general_is_known(&self, environment: Option<&str>) -> bool {
         match environment {
             Some(environment) => {
-                self.linked_scratch_root(environment).is_some()
+                self.linked_scratch_known(environment)
                     || self
                         .linked_server_config(environment)
                         .is_some_and(conn_state::providers::ServerConfigState::is_loaded)
@@ -778,18 +778,18 @@ impl ConnMacApp {
     }
 
     /// Whether `project_id` is General in `environment`, to tell where New thread goes. Before that
-    /// environment's server named General's folder (its config can be slower than its shell, and
+    /// environment's server named General or its folder (its config can be slower than its shell, and
     /// a shell saved by an older version lacks it), what the server gave the project decides
     /// ([`looks_like_general`]). Nothing launches into a project on those looks.
     pub(super) fn is_general_project(&self, environment: Option<&str>, project_id: &str) -> bool {
         if self.is_scratch_project_in_environment(environment, project_id, None) {
             return true;
         }
-        let root = match environment {
-            Some(environment) => self.linked_scratch_root(environment),
-            None => self.scratch_workspace_root.as_deref(),
+        let named = match environment {
+            Some(environment) => self.linked_scratch_known(environment),
+            None => self.scratch_workspace_root.is_some() || self.scratch_project_id.is_some(),
         };
-        root.is_none()
+        !named
             && self
                 .project_on(environment, project_id)
                 .is_some_and(looks_like_general)

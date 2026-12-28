@@ -1589,6 +1589,110 @@ fn new_thread_from_a_cached_general_thread_starts_on_the_agent(cx: &mut TestAppC
     assert_eq!(studio.saw("projects.ensureScratch"), 0);
 }
 
+/// The whole way of a restart: studio's server named its General project while it was connected,
+/// and that is saved with its shell. After the start studio is away, its config never comes and
+/// nothing asks it for General, yet its General thread leads New thread to the agent. The project
+/// has a new name and is not in the configured folder: only its saved identity tells it. The
+/// project beside it, which even has General's old name, stays a project.
+#[gpui_kit::test]
+fn new_thread_from_a_saved_general_thread_needs_no_config(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let nodes = [
+        ("nick", &nick, false),
+        ("agent", &agent, true),
+        ("studio", &studio, false),
+    ];
+    let mut shell = kitchen_sink_shell();
+    let row = |id: &str, title: &str, folder: &str| {
+        let mut row = conn_contract::to_json(&kitchen_sink_shell().projects[0]);
+        row["id"] = json!(id);
+        row["title"] = json!(title);
+        row["workspaceRoot"] = json!(folder);
+        conn_contract::from_json(row).expect("a project row")
+    };
+    shell.projects = vec![
+        row("studio-scratch", "Odds and ends", "/srv/odds"),
+        row("studio-app", "No project", "/srv/app"),
+    ];
+    shell
+        .threads
+        .retain(|t| ["thread-selected", "thread-pinned"].contains(&t.id.as_str()));
+    for thread in &mut shell.threads {
+        thread.project_id = match thread.id.as_str() {
+            "thread-selected" => "studio-scratch".to_owned(),
+            _ => "studio-app".to_owned(),
+        };
+    }
+
+    // The last session: a General draft on studio made its server name the project.
+    let before = FleetApp::mount(cx, &nodes, &["agent", "studio"]);
+    before.new_thread(cx);
+    before.pick(cx, "studio");
+    before.wait_for_project(cx, "studio-scratch");
+    let saved = cx.update(|cx| {
+        before.app.update(cx, |app, cx| {
+            app.add_linked_shell_for_test("studio", "studio", shell, cx);
+            app.linked_snapshot_for_test("studio")
+                .expect("a saved shell")
+        })
+    });
+    let saved = conn_state::environments::LinkedShellSnapshot::from_json(&saved)
+        .expect("a readable snapshot");
+    assert_eq!(saved.scratch_project_id.as_deref(), Some("studio-scratch"));
+    let (asked, configs) = (
+        studio.saw("projects.ensureScratch"),
+        studio.saw("subscribeServerConfig"),
+    );
+
+    // The next one: only the agent answers.
+    let after = FleetApp::mount(cx, &nodes, &["agent"]);
+    for (thread, project, title) in [
+        ("thread-selected", "agent-scratch", "Odds and ends"),
+        ("thread-pinned", "studio-app", "No project"),
+    ] {
+        for from_header in [true, false] {
+            let mut saved = saved.clone();
+            // The last thread there, so that leaving it plans a new one.
+            saved.threads.retain(|t| t.id == thread);
+            let bytes = saved.to_json().expect("serializes");
+            cx.update(|cx| {
+                after.app.update(cx, |app, cx| {
+                    app.set_linked_environment_enabled("studio", false, cx);
+                    app.set_linked_environment_enabled("studio", true, cx);
+                    app.set_shell(conn_state::ShellState::default(), cx);
+                    app.restore_linked_snapshot_for_test(&bytes, cx);
+                    app.select_thread(thread, cx);
+                    assert_eq!(app.linked_environment_of_thread(thread), Some("studio"));
+                    assert!(app.environment_catalog(Some("studio")).is_none());
+                })
+            });
+            cx.run_until_parked();
+            if from_header {
+                after.click(cx, &format!("New thread in {title}"));
+            } else {
+                cx.update(|cx| {
+                    after
+                        .app
+                        .update(cx, |app, cx| app.delete_thread_for_test(thread, cx))
+                });
+            }
+            after.wait_for_project(cx, project);
+            let chip = after.chip(cx).expect("the machine chip");
+            assert_eq!(
+                chip.starts_with("agent"),
+                project == "agent-scratch",
+                "{thread}, header {from_header}: {chip}"
+            );
+        }
+    }
+    assert_eq!(studio.saw("projects.ensureScratch"), asked);
+    assert_eq!(studio.saw("subscribeServerConfig"), configs);
+}
+
 /// An older file whose project bears no mark at all: its draft can't launch before studio says
 /// which project is General. If it is this one, the draft goes to the agent with its text;
 /// otherwise it stays in its project and launches there.
