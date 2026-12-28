@@ -2031,6 +2031,92 @@ fn files_without_a_shared_path_stay_apart(cx: &mut TestAppContext) {
     assert!(patches.iter().all(|patch| !patch.contains(MARKER)));
 }
 
+/// Studio has the inert tab of a report outside the workspace that nick opened, and one of another.
+/// The same chat link, opened on studio, shows the report in that very tab. Its close button closes
+/// it on both Macs, and nothing brings it back. The other file stays apart throughout.
+#[gpui_kit::test]
+fn a_link_opens_its_file_in_the_inert_tab(cx: &mut TestAppContext) {
+    let (hub, nick, studio) = two_macs(cx);
+    let owner = thread();
+    nick.hear(cx);
+    studio.hear(cx);
+    let folder = tempfile::tempdir().expect("a folder");
+    let link = |name: &str| {
+        let path = folder.path().join(format!("{MARKER}-{name}.md"));
+        std::fs::write(&path, name).expect("written");
+        conn_markdown::markdown::FileLink {
+            location: conn_contract::source::SourceLocation {
+                path: path.to_str().expect("UTF-8").to_owned(),
+                lines: None,
+            },
+            relative: false,
+        }
+    };
+    let [report, other] = [link("report"), link("other")];
+    for link in [&report, &other] {
+        nick.update(cx, |app, cx| app.open_chat_file(link.clone(), cx));
+    }
+    settle(cx);
+    studio.hear(cx);
+    studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+    let alike = PanelSurface::Kind(RightPanelTab::File);
+    assert_eq!(studio.tabs(cx, &owner), [alike.clone(), alike.clone()]);
+    let shared = nick.shared(cx, &owner).tabs;
+    let [a, b] = [0, 1].map(|at: usize| shared[at].id.clone());
+
+    let file =
+        |link: &conn_markdown::markdown::FileLink| PanelSurface::File(link.location.path.clone());
+    let quiet = |cx: &mut TestAppContext| {
+        for _ in 0..2 {
+            settle(cx);
+            nick.hear(cx);
+            studio.hear(cx);
+        }
+        assert_eq!(nick.shared(cx, &owner), studio.shared(cx, &owner));
+    };
+    // By its position in the strip: the identity of each tab, and whether it shows as selected.
+    let strip = |cx: &mut TestAppContext| -> Vec<(TabId, bool)> {
+        render_frames(cx, studio.window);
+        cx.read(|cx| {
+            let tabs = studio.app.read(cx).right_panel_tabs();
+            let active = tabs.active_id();
+            tabs.ids()
+                .map(|id| (id.clone(), Some(id) == active))
+                .collect()
+        })
+    };
+    studio.update(cx, |app, cx| app.open_chat_file(report.clone(), cx));
+    for _ in 0..2 {
+        assert_eq!(strip(cx), [(a.clone(), true), (b.clone(), false)]);
+        assert_eq!(studio.tabs(cx, &owner), [file(&report), alike.clone()]);
+        let selected = cx.update_window(studio.window, |_, window, cx| {
+            window.render_frame(cx);
+            [
+                format!("right-panel-tab-0-{MARKER}-report.md"),
+                format!("right-panel-tab-1-file.{}", b.as_str()),
+            ]
+            .map(|name| window.find(name).selected() == Some(true))
+        });
+        assert_eq!(selected.expect("the window is open"), [true, false]);
+        quiet(cx);
+    }
+    assert_eq!(nick.shared(cx, &owner).selected, Some(a));
+
+    let closed = cx.update_window(studio.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("right-panel-tab-close-0", cx);
+    });
+    closed.expect("the window is open");
+    for _ in 0..2 {
+        assert_eq!(strip(cx), [(b.clone(), true)]);
+        assert_eq!(studio.tabs(cx, &owner), std::slice::from_ref(&alike));
+        quiet(cx);
+        assert_eq!(nick.tabs(cx, &owner), [file(&other)]);
+    }
+    let patches = locked(&hub.patches);
+    assert!(patches.iter().all(|patch| !patch.contains(MARKER)));
+}
+
 /// Nick quits with only Files open, and studio closes it meanwhile. A launch with a saved Orbit
 /// session reads the profile before its server says which threads there are, and then restores the
 /// thread. The saved session still names Files, and must not bring it back. Without any word of the

@@ -290,8 +290,15 @@ impl RightPanelTabs {
         index.is_some()
     }
 
+    /// Opens a tab for `surface`, or shows it in the tab that has its identity already: a file that
+    /// another device opened, whose path stayed there, until the same file is opened here.
     fn append(&mut self, surface: PanelSurface) -> usize {
-        self.views.push(TabView::new(&surface));
+        let view = TabView::new(&surface);
+        if let Some(index) = self.index_of_id(&view.id) {
+            self.tabs[index] = surface;
+            return index;
+        }
+        self.views.push(view);
         self.tabs.push(surface);
         self.emptied = false;
         self.tabs.len() - 1
@@ -2398,6 +2405,51 @@ mod tests {
             tabs.open(RightPanelTab::Terminal);
             assert!(tabs.terminal_asked().is_some(), "{case}");
         }
+    }
+
+    /// A file whose path stayed on the device that opened it is one tab here, before and after the
+    /// same file is opened by its path, through further merges and a restart, and closes as one.
+    #[test]
+    fn thread_tabs_open_a_file_in_its_own_placeholder() {
+        let owner = PanelOwner::new("env", "t1");
+        let [report, other] =
+            ["/tmp/report.md", "/tmp/other.md"].map(|p| PanelSurface::File(p.into()));
+        let mut theirs = RightPanelTabs::default();
+        theirs.activate(report.clone());
+        theirs.activate(other);
+        let sent = theirs.share(&owner).expect("shared");
+        assert!(sent.tabs.iter().all(|tab| tab.destination.is_none()));
+        let [id, behind] = [0, 1].map(|at| sent.tabs[at].id.clone());
+
+        let mut panels = ThreadPanels::default();
+        let mut shown = ThreadPanel::default();
+        panels.switch(Some(owner.clone()), &mut shown);
+        panels.adopt(None, &sent, &mut shown.tabs, |_| false);
+        let placeholder = PanelSurface::Kind(RightPanelTab::File);
+        assert_eq!(
+            shown.tabs.tabs(),
+            [placeholder.clone(), placeholder.clone()]
+        );
+        shown.tabs.activate(report.clone());
+        let one = [report.clone(), placeholder.clone()];
+        assert_eq!(shown.tabs.tabs(), one);
+        assert_eq!(shown.tabs.active_id(), Some(&id));
+        let mine = shown.tabs.share(&owner).expect("shared");
+        assert_eq!(mine.tabs, sent.tabs, "nothing but the selection changed");
+        panels.adopt(Some(&mine), &mine, &mut shown.tabs, |_| false);
+        assert_eq!(shown.tabs.tabs(), one);
+
+        let saved = panels.save(&shown, |_| None);
+        let saved = SavedThreadPanels::from_json(&saved.to_json()).expect("this format");
+        let mut panels = ThreadPanels::default();
+        let mut shown = ThreadPanel::default();
+        panels.restore(saved, &mut shown.tabs);
+        panels.switch(Some(owner), &mut shown);
+        assert_eq!(shown.tabs.tabs(), one);
+        assert_eq!(shown.tabs.ids().collect::<Vec<_>>(), [&id, &behind]);
+        shown.tabs.close(&report);
+        assert_eq!(shown.tabs.tabs(), [placeholder]);
+        assert_eq!(shown.tabs.active_id(), Some(&behind));
     }
 
     /// Two documents and a file keep their own tabs through a save, the older-tab rewrite every
