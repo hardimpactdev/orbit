@@ -165,6 +165,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::INSTANCE_TASK_EXPORT => orbit_proto::instance_publish::EXPORT_TIMEOUT,
         action::INSTANCE_TASK_MERGE_BASE => Duration::from_mins(5),
         action::INSTANCE_REPLICA
+        | action::BULK_FETCH
         | action::INSTANCE_TRANSFER_EXPORT
         | action::INSTANCE_TRANSFER_IMPORT => TRANSFER_ACTION_TIMEOUT,
         action::PROCESS_CREATE
@@ -390,6 +391,8 @@ struct Steps {
 
 tokio::task_local! {
     static STEPS: Steps;
+    /// Whether the job ran before the Hub restarted ([`resumed`]).
+    pub(crate) static RESUMED: bool;
     /// The step scope of the sub-job the current job runs ([`in_step_scope`]).
     static STEP_SCOPE: String;
 }
@@ -418,6 +421,18 @@ pub fn scoped_step(step: &str) -> String {
     STEP_SCOPE
         .try_with(|scope| format!("{scope}.{step}"))
         .unwrap_or_else(|_| step.to_owned())
+}
+
+/// Whether the current job ran before the Hub restarted: the Hub that ran it, of this or an earlier release, may have
+/// sent an order whose answer it never recorded. An Operation that still waited in the queue had no job yet.
+pub fn resumed() -> bool {
+    RESUMED.try_with(|ran| *ran).unwrap_or(false)
+}
+
+/// Runs `part` of the current job, which is [`resumed`] only when that part `began` before the Hub restarted. The part is
+/// boxed: a job inside a job is too large for the stack.
+pub async fn run_part<F: Future>(began: bool, part: F) -> F::Output {
+    RESUMED.scope(began && resumed(), Box::pin(part)).await
 }
 
 /// The Operation the current job runs for; none outside an Operation.
@@ -1271,7 +1286,8 @@ pub async fn resume(
         };
         if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
-            drop(spawn(state, op, job.job, job.guard, job.claim));
+            let work = RESUMED.scope(op.status == Status::Running, job.job);
+            drop(spawn(state, op, work, job.guard, job.claim));
         } else {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;

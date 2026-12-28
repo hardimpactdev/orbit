@@ -121,6 +121,7 @@ pub(crate) fn run(
         checkout,
         object,
         base,
+        ..
     } = parse("instance.task_export", params)?;
     let failed = |detail: &dyn std::fmt::Display| bundle_failed(NOT_TRANSFERRED, detail);
     let guest = GuestVm::new(host, checkout.instance_id);

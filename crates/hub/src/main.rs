@@ -37,6 +37,7 @@ mod mcp;
 mod node_maintenance;
 use orbit_hub_core::{AppState, Config};
 mod model_forwarder;
+use orbit_hub_core::bulk;
 use orbit_hub_core::nats_auth;
 use orbit_hub_core::nats_config;
 use orbit_hub_core::objects;
