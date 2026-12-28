@@ -8,6 +8,7 @@ import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { StatusRing } from "../../../lab-ios/src/components/Icon";
 import { Icon, Tool } from "./Icon";
 import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
+import { StatePill } from "./MissionControlProperties";
 import {
   checksSummary,
   findPullRequest,
@@ -889,9 +890,6 @@ function PullRequestPage({
               <Tool icon="close" label="Cancel editing" onClick={() => setTitleDraft(null)} />
             </form>
           )}
-          <span className="mc-pr-state" data-state={stateLabels[pr.state]}>
-            {stateLabels[pr.state]}
-          </span>
           <Tool
             label={condensed ? "Show details" : "Hide details"}
             icon={condensed ? "chevron-down" : "chevron-up"}
@@ -899,75 +897,81 @@ function PullRequestPage({
             onClick={() => setCondensed(!condensed)}
           />
         </div>
-        {!condensed && (
-          <dl className="mc-pr-meta">
-            <MetaRow icon="folder-git" label="Repository">
-              {pr.repo}
-            </MetaRow>
-            <MetaRow icon="agent" label="Author">
-              {pr.author}
-            </MetaRow>
-            <MetaRow icon="clock" label="Updated at">
-              {formatAge(pr.updated)}
-            </MetaRow>
-            <MetaRow icon="branch" label="Branch">
-              <span className="mc-pr-branch">{pr.branch} → main</span>
-              <Tool
-                label={copy}
-                icon={copy === "Branch copied" ? "check" : "copy"}
-                onClick={async () => setCopy((await copyFeedText(pr.branch)) ? "Branch copied" : "Copy unavailable")}
-                onPointerLeave={() => setCopy("Copy branch")}
-              />
-            </MetaRow>
-            <MetaRow icon="file-diff" label="Changes">
-              <Counts added={pr.added} removed={pr.removed} />
-            </MetaRow>
-            <MetaRow icon="layers" label="Labels">
-              {labels.length ? (
-                labels.map((name) => (
-                  <span key={name} className="mc-pr-label">
-                    {name}
-                  </span>
-                ))
-              ) : (
-                <span className="mc-pr-muted">None</span>
-              )}
-              <MenuTool icon="edit" label="Edit labels" menuLabel="Labels" align="start">
-                {() => (
-                  <PickMenu
-                    title="Labels"
-                    options={allLabels}
-                    chosen={labels}
-                    onToggle={(name) => setLabels(toggled(labels, name))}
+        <dl className="mc-pr-meta">
+          <MetaRow icon="pull-request" label="Status">
+            <StatePill state={pr.state} />
+          </MetaRow>
+          {/* Hidden details leave the state in sight. */}
+          {!condensed && (
+            <>
+                <MetaRow icon="folder-git" label="Repository">
+                  {pr.repo}
+                </MetaRow>
+                <MetaRow icon="agent" label="Author">
+                  {pr.author}
+                </MetaRow>
+                <MetaRow icon="clock" label="Updated at">
+                  {formatAge(pr.updated)}
+                </MetaRow>
+                <MetaRow icon="branch" label="Branch">
+                  <span className="mc-pr-branch">{pr.branch} → main</span>
+                  <Tool
+                    label={copy}
+                    icon={copy === "Branch copied" ? "check" : "copy"}
+                    onClick={async () => setCopy((await copyFeedText(pr.branch)) ? "Branch copied" : "Copy unavailable")}
+                    onPointerLeave={() => setCopy("Copy branch")}
                   />
+                </MetaRow>
+                <MetaRow icon="file-diff" label="Changes">
+                  <Counts added={pr.added} removed={pr.removed} />
+                </MetaRow>
+                <MetaRow icon="layers" label="Labels">
+                  {labels.length ? (
+                    labels.map((name) => (
+                      <span key={name} className="mc-pr-label">
+                        {name}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="mc-pr-muted">None</span>
+                  )}
+                  <MenuTool icon="edit" label="Edit labels" menuLabel="Labels" align="start">
+                    {() => (
+                      <PickMenu
+                        title="Labels"
+                        options={allLabels}
+                        chosen={labels}
+                        onToggle={(name) => setLabels(toggled(labels, name))}
+                      />
+                    )}
+                  </MenuTool>
+                </MetaRow>
+                <MetaRow icon="users" label="Reviewers">
+                  {reviewers.length ? reviewers.join(", ") : <span className="mc-pr-muted">None</span>}
+                  <MenuTool icon="edit" label="Request reviewers" menuLabel="Request reviewers" align="start">
+                    {() => (
+                      <PickMenu
+                        title="Request reviewers"
+                        options={allReviewers.map((name) => ({ name }))}
+                        chosen={reviewers}
+                        onToggle={(name) => setReviewers(toggled(reviewers, name))}
+                      />
+                    )}
+                  </MenuTool>
+                </MetaRow>
+                {mergeStatus.length > 0 && (
+                  <MetaRow icon="merge" label="Merge">
+                    {mergeStatus.map((item, index) => (
+                      <span key={item.text} className="mc-pr-merge-status" data-tone={item.tone}>
+                        {index > 0 && "· "}
+                        {item.text}
+                      </span>
+                    ))}
+                  </MetaRow>
                 )}
-              </MenuTool>
-            </MetaRow>
-            <MetaRow icon="users" label="Reviewers">
-              {reviewers.length ? reviewers.join(", ") : <span className="mc-pr-muted">None</span>}
-              <MenuTool icon="edit" label="Request reviewers" menuLabel="Request reviewers" align="start">
-                {() => (
-                  <PickMenu
-                    title="Request reviewers"
-                    options={allReviewers.map((name) => ({ name }))}
-                    chosen={reviewers}
-                    onToggle={(name) => setReviewers(toggled(reviewers, name))}
-                  />
-                )}
-              </MenuTool>
-            </MetaRow>
-            {mergeStatus.length > 0 && (
-              <MetaRow icon="merge" label="Merge">
-                {mergeStatus.map((item, index) => (
-                  <span key={item.text} className="mc-pr-merge-status" data-tone={item.tone}>
-                    {index > 0 && "· "}
-                    {item.text}
-                  </span>
-                ))}
-              </MetaRow>
-            )}
-          </dl>
-        )}
+            </>
+          )}
+        </dl>
         <nav className="detail-tabs" aria-label="Pull request sections">
           {SECTIONS.map((tab) => (
             <button key={tab.id} type="button" aria-pressed={tab.id === active} onClick={() => onSection(tab.id)}>

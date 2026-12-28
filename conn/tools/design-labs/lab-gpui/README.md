@@ -88,6 +88,7 @@ Still a guess:
 What the lab changes on top of the shipped pages. Only Mission Control has these; the standalone `?panel=tasks` and `?panel=pull-requests` pages keep the shipped look. Values are CSS pixels.
 
 - **Breadcrumbs** (`MissionControlBreadcrumb.tsx`, on both pages): plain text, `Pull requests / #1931` and `Tasks / ORB-303 #503`, without a pill or a chevron. The first word is a link to the list: muted, foreground on hover, no background, a 28px high click area and the 1px focus ring. It starts on the left edge of the page title. The current item is medium weight in the foreground colour. 13px text, 8px around a separator in muted at 60%, in the same 49px bar as before.
+- **Pull request status:** the first property, above Repository, instead of a badge under the title. The value is a solid pill (`StatePill`, 20px high like a label, 12px medium) with the theme's near-black as text (`#0d0f12` dark, `#27272a` light). Fills and contrast, dark then light: Open `#00bc7d` 7.8 and 6.0, Draft `#8e9092` 6.0 and `#9999a1` 5.3, Merged `#bb97e9` 8.0 and 6.2, Closed `#fb414a` 5.4 and `#ff6761` 5.2. In light, Draft, Merged and Closed are lighter than their tokens to stay above 4.5:1.
 
 ## Live GPUI states
 

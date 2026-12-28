@@ -1,0 +1,24 @@
+/* A pull request's state, inverted: the theme's near-black on the solid state colour. The fills are
+   the state tokens; where one would fall below 4.5:1 in light, it is lightened, never the text. */
+.panel dd .mc-state-pill[data-state] {
+  --fill: var(--status-success);
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: var(--fill);
+  color: light-dark(var(--native-text), var(--native-canvas));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.panel dd .mc-state-pill[data-state="draft"] {
+  --fill: light-dark(color-mix(in oklab, var(--muted) 70%, white), var(--muted));
+}
+/* The merged colour's dark value reads on both themes; its light value is too dark for this text. */
+.panel dd .mc-state-pill[data-state="merged"] {
+  --fill: #bb97e9;
+}
+.panel dd .mc-state-pill[data-state="closed"] {
+  --fill: light-dark(color-mix(in oklab, var(--native-error) 80%, white), var(--native-error));
+}

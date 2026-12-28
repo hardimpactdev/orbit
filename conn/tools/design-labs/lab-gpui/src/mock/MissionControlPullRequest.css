@@ -45,9 +45,13 @@
   }
   .mc-pr-title {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
     padding: 14px var(--mc-pr-pad-x);
+  }
+  /* The 28px details toggle centres on the title's first 24px line without making it taller. */
+  .mc-pr-title > .tool {
+    margin-block: -2px;
   }
   &.mc-pr .mc-pr-title h2 {
     margin: 0;
@@ -62,7 +66,6 @@
     line-height: 24px;
     font-weight: 500;
   }
-  .mc-pr-state,
   .mc-pr-label {
     border-radius: 10px;
     background: var(--raised);
@@ -72,15 +75,6 @@
       system-ui,
       sans-serif;
     white-space: nowrap;
-  }
-  .mc-pr-state[data-state="Open"] {
-    color: var(--mc-pr-added);
-  }
-  .mc-pr-state[data-state="Merged"] {
-    color: light-dark(#7c4ac1, #bf9ee9);
-  }
-  .mc-pr-state[data-state="Closed"] {
-    color: var(--mc-pr-removed);
   }
   &.mc-pr > .detail-tabs {
     padding-inline: var(--mc-pr-pad-x);
@@ -964,19 +958,18 @@
       flex-wrap: wrap;
       justify-content: flex-end;
     }
-    &.mc-pr .mc-pr-title {
-      align-items: flex-start;
-      flex-wrap: wrap;
-    }
     &.mc-pr .mc-pr-title h2 {
-      flex-basis: 100%;
       white-space: normal;
       overflow-wrap: anywhere;
       display: -webkit-box;
       -webkit-line-clamp: 3;
       -webkit-box-orient: vertical;
     }
-    /* Metadata stacks its label above the value instead of a fixed 112px column. */
+    /* Metadata stacks its label above the value instead of a fixed 112px column. The first label
+       starts as far below the title as a task page's first row does. */
+    &.mc-pr .mc-pr-meta {
+      padding-top: 20px;
+    }
     &.mc-pr .mc-pr-meta > div {
       flex-direction: column;
       align-items: flex-start;
