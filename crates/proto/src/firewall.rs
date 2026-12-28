@@ -197,10 +197,19 @@ pub struct TransportPorts {
     /// transfer runs. A Hub or an agent from before the bulk lane names none ([`BULK_PEER_PORT`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bulk: Option<NonZeroU16>,
+    /// The UDP port the `bus` node's message bus (`orbit-bus`) listens on. A Hub or an agent from before the message bus
+    /// names none ([`BUS_PORT`]), and neither does a
+    /// [`Snapshot`]: an agent from before the message bus refuses one with a member it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<NonZeroU16>,
 }
 
 /// The default of [`TransportPorts::bulk`].
 pub const BULK_PEER_PORT: NonZeroU16 = NonZeroU16::new(4460).expect("4460 is nonzero");
+
+/// The default of [`TransportPorts::bus`]: the port the message bus's own protocol names (`orbit_bus_proto::PORT`, which
+/// the Hub checks at compile time).
+pub const BUS_PORT: NonZeroU16 = NonZeroU16::new(4470).expect("4470 is nonzero");
 
 impl TransportPorts {
     /// The floor for a node that has yet to receive transport configuration.
@@ -212,14 +221,19 @@ impl TransportPorts {
             wireguard: None,
             broker_external: false,
             bulk: None,
+            bus: None,
         }
     }
 
-    /// Whether a node that reports `reported` holds these ports. An agent from before the bulk lane drops
-    /// [`Self::bulk`], so a report without it says nothing about that port.
+    /// Whether a node that reports `reported` holds these ports. An agent from before the bulk lane or the message bus
+    /// drops [`Self::bulk`] or [`Self::bus`], so a report without one says nothing about that port.
     #[must_use]
     pub fn held_as(self, reported: Self) -> bool {
-        self == reported || (reported.bulk.is_none() && Self { bulk: None, ..self } == reported)
+        Self {
+            bulk: reported.bulk.and(self.bulk),
+            bus: reported.bus.and(self.bus),
+            ..self
+        } == reported
     }
 }
 
@@ -314,6 +328,82 @@ mod tests {
             (earlier.nats, earlier.agent_nats),
             (new.nats, new.agent_nats)
         );
+    }
+
+    /// An agent from before the message bus, which needs `nats` and `agent_nats`, reads the ports of a newer Hub, and one
+    /// that knows the bus reads those of an older Hub.
+    #[test]
+    fn transport_ports_name_the_bus_beside_the_broker() {
+        let new = TransportPorts {
+            bulk: Some(BULK_PEER_PORT),
+            bus: Some(BUS_PORT),
+            ..TransportPorts::bootstrap(NonZeroU16::new(4223).unwrap())
+        };
+        let encoded = serde_json::to_value(new).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "nats": 4222, "agent_nats": 4223, "realtime": null, "wireguard": null, "bulk": 4460, "bus": 4470
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<TransportPorts>(encoded.clone()).unwrap(),
+            new
+        );
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Earlier {
+            nats: NonZeroU16,
+            agent_nats: NonZeroU16,
+            realtime: Option<NonZeroU16>,
+            wireguard: Option<NonZeroU16>,
+            #[serde(default)]
+            broker_external: bool,
+            #[serde(default)]
+            bulk: Option<NonZeroU16>,
+        }
+        let earlier: Earlier = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(
+            earlier,
+            Earlier {
+                nats: new.nats,
+                agent_nats: new.agent_nats,
+                realtime: None,
+                wireguard: None,
+                broker_external: false,
+                bulk: new.bulk,
+            }
+        );
+
+        let mut older = encoded;
+        older.as_object_mut().unwrap().remove("bus");
+        let older: TransportPorts = serde_json::from_value(older).unwrap();
+        assert_eq!(older, TransportPorts { bus: None, ..new });
+        // What the older agent reports back is the configuration it was sent.
+        assert!(new.held_as(older));
+        for neither in [
+            TransportPorts {
+                bulk: None,
+                ..older
+            },
+            TransportPorts { bulk: None, ..new },
+        ] {
+            assert!(new.held_as(neither), "{neither:?}");
+        }
+        for other in [
+            TransportPorts {
+                bus: NonZeroU16::new(4471),
+                ..new
+            },
+            TransportPorts {
+                agent_nats: new.nats,
+                ..older
+            },
+        ] {
+            assert!(!new.held_as(other), "{other:?}");
+        }
+        // A Hub that names no bus port has nothing for a report to contradict only while the report names none either.
+        assert!(!older.held_as(new));
     }
 
     #[test]

@@ -18,8 +18,10 @@ pub mod snapshot;
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
-use orbit_proto::firewall::{BULK_PEER_PORT, Report, SNAPSHOT_PARAM, Snapshot, TransportPorts};
-use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
+use orbit_proto::firewall::{
+    BULK_PEER_PORT, BUS_PORT, Report, SNAPSHOT_PARAM, Snapshot, TransportPorts,
+};
+use orbit_proto::{BUS_ROLE, HUB_ROLE, LEGACY_HUB_ROLE};
 
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use serde::Serialize;
@@ -132,6 +134,9 @@ fn entry(name: &'static str, role: Option<&str>, port: u16, protocol: &'static s
 /// The default UDP listen port of the WireGuard tunnel and hub.
 pub const DEFAULT_WIREGUARD_PORT: u16 = 51820;
 
+// `orbit-proto` names the message bus's port without its protocol crate; the two are one number.
+const _: () = assert!(BUS_PORT.get() == orbit_bus_proto::PORT);
+
 /// Whether an order of `kind` configures the node, its firewall with it.
 fn configures(kind: &str) -> bool {
     use orbit_proto::action;
@@ -167,6 +172,7 @@ impl HubPorts {
             wireguard: Some(self.wireguard),
             broker_external: self.broker_external,
             bulk: Some(BULK_PEER_PORT),
+            bus: Some(BUS_PORT),
         }
     }
 
@@ -383,6 +389,7 @@ pub fn protected(
                     }
                 }
             }
+            BUS_ROLE => out.push(entry("bus", Some(role), BUS_PORT.get(), "udp")),
             "vpn" => out.push(entry(
                 "wireguard-hub",
                 Some(role),
@@ -737,6 +744,7 @@ mod tests {
             assert_eq!(ports.realtime.unwrap().get(), 4254);
             assert_eq!(ports.wireguard.unwrap().get(), 51821);
             assert_eq!(ports.bulk, Some(BULK_PEER_PORT));
+            assert_eq!(ports.bus, Some(BUS_PORT));
         }
 
         let mut params = json!({"rule": {}});
@@ -937,6 +945,17 @@ mod tests {
         for port in ["8080", "80", "443"] {
             assert_eq!(guard(&broker, port), None, "{port}");
         }
+        // The node that runs the message bus protects its port, and the broker's ports stay the broker's.
+        let bus = protected(&["bus".into()], hub, NodePorts::default(), &[]);
+        assert_eq!(names(&bus), [("bus", "4470".to_owned())]);
+        let entry = bus.iter().find(|e| e.name == "bus").unwrap();
+        assert_eq!(entry.protocol, "udp");
+        assert_eq!(guard(&bus, "4460:4480").map(|e| e.name), Some("bulk"));
+        assert_eq!(guard(&bus, "4470").map(|e| e.name), Some("bus"));
+        for port in ["4252", "4253", "4254", "8080", "80", "443"] {
+            assert_eq!(guard(&bus, port), None, "{port}");
+        }
+        assert_eq!(guard(&broker, "4470"), None);
         // Co-located with the Hub, each transport port stays protected once and `hub` keeps it.
         for roles in [["hub", "nats"], ["nats", "hub"]] {
             let roles: Vec<String> = roles.iter().map(|&r| r.to_owned()).collect();

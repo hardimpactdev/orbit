@@ -33,7 +33,11 @@ use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use orbit_hub_core::development_mail;
 use orbit_proto::{
-    action, firewall::PolicyMode, is_singleton_role, ownership_name, state::NodeState,
+    action,
+    firewall::PolicyMode,
+    is_singleton_role, ownership_name,
+    server_binary::{BinaryPin, Server},
+    state::NodeState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -889,9 +893,12 @@ async fn apply(
         if work.provider_cli || work.host_conn_server {
             attach_provider_clis(&mut params, &target.node).await?;
         }
-        attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
+        attach_dns_pin(&mut params, &work.roles, &target.node, state).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
+        }
+        if let Some(bus) = bus_params(state, &target.node, &work.roles).await? {
+            params["bus"] = bus;
         }
         let start = Instant::now();
         let res = send_order(
@@ -1262,34 +1269,49 @@ async fn attach_conn_server(
 /// The `dns` role owner moves port 53 to `orbit-dns.service` once it holds a verified build, so a converge that sends
 /// `dns` carries the `orbit-dns` pin. Without one the payload carries no `dns` and the node keeps the private DNS it
 /// serves: a missing pin never fails converge.
-async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, github_api: &str) {
+async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, state: &AppState) {
     if !roles.iter().any(|r| r == "dns") {
         return;
     }
-    if let Some(pin) = dns_pin_for(node, github_api).await {
-        params["dns"] = pin;
+    if let Some(pin) = server_pin(state, Server::Dns, node).await {
+        params["dns"] = json!(pin);
     }
 }
 
-/// The `orbit-dns` pin for the managed Linux `node`, signed for it alone; `None` without a verified build. Only an
-/// order that installs or converges the `dns` role carries it: `dns.converge` zone updates never mint a download grant.
-async fn dns_pin_for(node: &str, github_api: &str) -> Option<Value> {
+/// The build of `server` for the managed Linux `node`, signed for it alone; `None` without a verified one
+/// ([`orbit_hub_core::state::Hooks::server_pin`]). Only an order that installs or converges the server's role carries it:
+/// `dns.converge` zone updates never mint a download grant.
+pub(crate) async fn server_pin(state: &AppState, server: Server, node: &str) -> Option<BinaryPin> {
     match db::get_node(node).await {
         Ok(Some(n)) if n.agent && n.platform == "linux" => {}
         _ => return None,
     }
-    match crate::hub_release::agent_assets::dns_pin(github_api, node).await {
-        Ok(pin) => pin.map(|pin| json!(pin)),
+    match crate::hub_release::agent_assets::server_pin(&state.github_api, server, node).await {
+        Ok(pin) => pin,
         Err(err) => {
-            tracing::warn!(%node, "dns order carries no orbit-dns pin: {err}");
+            let binary = server.binary();
+            tracing::warn!(%node, binary, "the order carries no build of the server: {err}");
             None
         }
     }
 }
 
-/// The `dns` role install's pin (`role.add dns`, [`orbit_hub_core::state::Hooks::dns_pin`]).
-pub(crate) async fn dns_pin_params(state: &AppState, node: &str) -> Option<Value> {
-    dns_pin_for(node, &state.github_api).await
+/// The message bus's part ([`orbit_hub_core::bus_role::params`]) of a converge of `roles` on `node` that includes `bus`. The
+/// server's key is in it, so it goes only into the sealed `node.converge` params and is never logged or recorded.
+async fn bus_params(
+    state: &AppState,
+    node: &str,
+    roles: &[String],
+) -> Result<Option<Value>, String> {
+    if !roles.iter().any(|r| r == orbit_proto::BUS_ROLE) {
+        return Ok(None);
+    }
+    let Some(record) = db::get_node(node).await.map_err(db_err)? else {
+        return Err("node was removed".into());
+    };
+    orbit_hub_core::bus_role::params(state, &record)
+        .await
+        .map(Some)
 }
 
 /// The broker config ([`orbit_proto::nats::BrokerConfig`]) for a converge of `roles` on `node` that includes `nats`,

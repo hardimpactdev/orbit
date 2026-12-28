@@ -1961,7 +1961,7 @@ async fn node_role_relocate_tool_refuses_hub_before_any_operation(app: Applicati
         assert_eq!(
             body["error"]["details"]["role"],
             json!([
-                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
+                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, bus, vpn, dns."
             ]),
             "{body}"
         );

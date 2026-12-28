@@ -1223,7 +1223,7 @@ async fn hub_relocate_is_refused_with_or_without_force_before_any_operation(app:
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
+                "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, bus, vpn, dns."
             ]),
             "{body}"
         );

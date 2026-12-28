@@ -186,7 +186,7 @@ test(
 
         const path = "/nodes/node-b/roles/nats/relocate";
         const state = () => [roles("gateway"), roles("node-b"), listeners("gateway")];
-        const fixed = "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns.";
+        const fixed = "Role [hub] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, bus, vpn, dns.";
         const bad = (path: string, body: object) => [422, "validation.failed", "POST", path, body] as Refused;
         refuse(
           [

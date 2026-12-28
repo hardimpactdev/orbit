@@ -6,7 +6,7 @@ use super::{
 use crate::{AppState, bootstrap::Target, db};
 use chrono::{DateTime, Utc};
 use orbit_hub_core::development_mail;
-use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE, ROLES, action};
+use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE, ROLES, action, server_binary::Server};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -531,10 +531,16 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
     // `dns` installs with the destination's own `orbit-dns` pin, so a cold DNS-only install moves port 53 to the
     // service at once; without a verified build the node keeps its in-process private DNS.
     if role == "dns"
-        && let Some(dns_pin) = state.hooks.dns_pin
-        && let Some(pin) = dns_pin(state, node).await
+        && let Some(server_pin) = state.hooks.server_pin
+        && let Some(pin) = server_pin(state, Server::Dns, node).await
     {
-        params["dns"] = pin;
+        params["dns"] = json!(pin);
+    }
+    // The bus's build and its config: the key of its certificate travels only inside this sealed order.
+    if role == orbit_proto::BUS_ROLE {
+        params["bus"] = orbit_hub_core::bus_role::params(state, &record)
+            .await
+            .map_err(|e| format!("role {role}: {e}"))?;
     }
     send_step(state, node, action::ROLE_ADD, step, params)
         .await

@@ -761,9 +761,9 @@ pub struct Hooks {
     pub egress_changed: Option<fn(db::egress::Scope) -> BoxFuture<'static, ()>>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
     pub converge_runtimes: Option<ConvergeRuntimes>,
-    /// The destination-specific `orbit-dns` pin a `dns` role install carries (`role.add`), or `None` when the Hub has
-    /// no verified build: the node keeps its in-process private DNS.
-    pub dns_pin: Option<DnsPin>,
+    /// The build of one of Orbit's own servers for the node that runs it, which its role's install carries (`role.add`), or
+    /// `None` when the Hub has no verified build: the node keeps the one it has.
+    pub server_pin: Option<ServerPin>,
     /// Refuses a native Operation that a Project may not schedule.
     pub check_scheduled_operation: Option<CheckScheduledOperation>,
     /// Starts the native Operation of a queued Project schedule run.
@@ -802,7 +802,11 @@ pub type PublishRun =
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
 pub type DnsOutstanding = for<'a> fn(&'a AppState) -> BoxFuture<'a, laravel::Result<bool>>;
 pub type SyncClusterLan = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, ()>;
-pub type DnsPin = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, Option<serde_json::Value>>;
+pub type ServerPin = for<'a> fn(
+    &'a AppState,
+    orbit_proto::server_binary::Server,
+    &'a str,
+) -> BoxFuture<'a, Option<orbit_proto::server_binary::BinaryPin>>;
 pub type ResolveBootstrapAgent =
     fn(&AppState) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
 pub type VerifyDarwinAgentPin =

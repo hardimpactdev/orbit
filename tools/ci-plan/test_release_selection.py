@@ -24,7 +24,7 @@ from unittest import mock
 
 import plan
 import release_selection as rs
-from release_selection import (CONN_IOS, CONN_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
+from release_selection import (BUS_LINUX, CONN_IOS, CONN_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
                                CONN_SERVER_DARWIN, CONN_SERVER_LINUX, AGENT_DARWIN, AGENT_LINUX)
 import surfaces
 
@@ -68,6 +68,7 @@ class InterfaceTests(unittest.TestCase):
             "agent-linux-x86_64": {"component": "agent", "platform": "linux-x86_64"},
             "agent-darwin-arm64": {"component": "agent", "platform": "darwin-arm64"},
             "dns-linux-x86_64": {"component": "dns", "platform": "linux-x86_64"},
+            "bus-linux-x86_64": {"component": "bus", "platform": "linux-x86_64"},
             "conn-server-linux-x86_64": {"component": "conn-server", "platform": "linux-x86_64"},
             "conn-server-darwin-arm64": {"component": "conn-server", "platform": "darwin-arm64"},
             "conn-darwin-arm64": {"component": "conn", "platform": "darwin-arm64"},
@@ -80,11 +81,14 @@ class InterfaceTests(unittest.TestCase):
         reached.update((ORBIT_MACOS, rs.REMOTE_CONTROL))
         self.assertEqual(reached, set(COMPONENTS), "every artifact has a real build root")
 
-    def test_orbit_dns_is_a_linux_only_artifact_of_release_binaries(self):
-        self.assertEqual(rs.BINARY_ARTIFACTS["orbit-dns"], (DNS_LINUX,))
-        self.assertIn(DNS_LINUX, rs.RELEASE_WORKFLOWS[".github/workflows/ci.yml"]["release-binaries"])
-        self.assertNotIn(DNS_LINUX, rs.RELEASE_WORKFLOWS[".github/workflows/ci.yml"]["release-agent-darwin"])
-        self.assertEqual([a for a in COMPONENTS if COMPONENTS[a]["component"] == "dns"], [DNS_LINUX])
+    def test_orbit_dns_and_orbit_bus_are_linux_only_artifacts_of_release_binaries(self):
+        jobs = rs.RELEASE_WORKFLOWS[".github/workflows/ci.yml"]
+        for component, artifact in (("dns", DNS_LINUX), ("bus", BUS_LINUX)):
+            with self.subTest(component):
+                self.assertEqual(rs.BINARY_ARTIFACTS[f"orbit-{component}"], (artifact,))
+                self.assertIn(artifact, jobs["release-binaries"])
+                self.assertNotIn(artifact, jobs["release-agent-darwin"])
+                self.assertEqual([a for a in COMPONENTS if COMPONENTS[a]["component"] == component], [artifact])
 
     @real_graph
     def test_the_result_is_json_safe_and_complete(self):
@@ -611,6 +615,14 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/agent-vpn/src/dns.rs"), {AGENT_LINUX, AGENT_DARWIN},
                            {AGENT_LINUX, AGENT_DARWIN})
         self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
+
+    def test_bus_only_selects_the_bus_server_and_its_wire_reaches_the_hub(self):
+        result = select("crates/orbit-bus/src/broker.rs")
+        self.assertSelects(result, {BUS_LINUX}, {BUS_LINUX})
+        self.assertNotIn("nats", result["checks"])
+        # The Hub issues the server's certificate and names its principal and port.
+        self.assertLessEqual({BUS_LINUX, HUB}, set(select("contracts/bus-proto/src/lib.rs")["artifacts"]))
+        self.assertSelects(select("crates/orbit-bus/tests/bus/binary.rs"), set())
 
     def test_broker_handoff_selects_the_hub_and_agents(self):
         # The Hub runs the handoff in-process for a local agentless broker; the Orbit Agent runs it on managed nodes.

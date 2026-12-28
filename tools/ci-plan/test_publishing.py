@@ -82,7 +82,8 @@ def simulate_ci(outputs, *, event="push", ref="refs/heads/main", repo="hardimpac
 def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardimpactdev/orbit"):
     return gate.verdict(needs, json.loads(outputs["selected"]), proved=False, event=event, ref=ref, repo=repo,
                         hub_changed=outputs["hub_changed"], agent_changed=outputs["agent_changed"],
-                        dns_changed=outputs.get("dns_changed", False), publish=outputs["publish"],
+                        dns_changed=outputs.get("dns_changed", False),
+                        bus_changed=outputs.get("bus_changed", False), publish=outputs["publish"],
                         apple_sign_conn_server=outputs.get("apple_sign_conn_server", False),
                         apple_sign_agent=outputs.get("apple_sign_agent", False),
                         apple_sign_conn=outputs.get("apple_sign_conn", False),

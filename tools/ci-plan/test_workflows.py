@@ -398,8 +398,9 @@ class WorkflowTests(unittest.TestCase):
         job = self.jobs["release-binaries"]
         step = next(s for s in job["steps"] if s.get("id") == "build")
         self.assertEqual(step["env"]["ORBIT_DNS_BUILD_COMMIT"], "${{ github.sha }}")
+        self.assertEqual(step["env"]["ORBIT_BUS_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertEqual(step["env"]["ORBIT_HUB_BUILD_COMMIT"], "${{ github.sha }}")
-        self.assertIn('./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"', step["run"])
+        self.assertIn('"./assets/$binary" --version | grep -Fx "$binary $GITHUB_SHA"', step["run"])
         self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.release_plan.outputs.dns_changed }}")
         for name in ("release-binaries", "publish"):
             self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs[name]["if"], name)
@@ -439,12 +440,37 @@ class WorkflowTests(unittest.TestCase):
         run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
         self.assertNotEqual(run.returncode, 0)
 
+    def test_release_binaries_builds_and_smoke_checks_orbit_bus(self):
+        self.assertEqual(self.jobs["plan"]["outputs"]["bus_changed"], "${{ steps.release_plan.outputs.bus_changed }}")
+        for name in ("release-binaries", "publish"):
+            self.assertIn("needs.plan.outputs.bus_changed == 'true'", self.jobs[name]["if"], name)
+        self.assertNotIn("bus_changed", self.jobs["release-agent-darwin"]["if"])
+        verify = next(s for s in self.jobs["required"]["steps"] if s.get("name") == "Verify every stage")
+        self.assertEqual(verify["env"]["BUS_CHANGED"], "${{ needs.plan.outputs.bus_changed }}")
+        ready = next(s for s in self.jobs["linux-deploy-ready"]["steps"] if "PUBLISH_WANTED" in s.get("env", {}))
+        self.assertIn("needs.plan.outputs.bus_changed == 'true'", ready["env"]["PUBLISH_WANTED"])
+        run, tmp, sha = self.run_linux_release_build(["orbit-bus"])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((tmp / "cargo.log").read_text(), "build --locked --release -p orbit-bus --bin orbit-bus\n")
+        asset = f"orbit-bus-{sha}-linux-x86_64"
+        self.assertEqual(sorted(p.name for p in (tmp / "assets").iterdir()), [asset, f"{asset}.sha256"])
+        # A binary without the commit embedded fails the smoke check.
+        run, _, _ = self.run_linux_release_build(["orbit-bus"], embed=False)
+        self.assertNotEqual(run.returncode, 0)
+
+    def test_the_nats_jobs_stay_beside_the_bus(self):
+        self.assertIn("nats", self.jobs)
+        for job in ("verdict", "required"):
+            self.assertIn("nats", self.jobs[job]["needs"], job)
+        self.assertTrue((ROOT / ".github/workflows/warm-rust-cache.yml").is_file())
+
     def test_a_build_commit_is_read_only_by_the_crate_of_the_binary_it_stamps(self):
         """Cargo rebuilds a crate when a variable it reads at compile time changes, and every crate that depends on
         it. The release build stamps another commit each time, so a read below the binary's own crate would rebuild
         everything above it for every release, whatever the warm target holds."""
         step = next(s for s in self.jobs["release-binaries"]["steps"] if s.get("id") == "build")
-        stamped = {"ORBIT_HUB_BUILD_COMMIT": "crates/hub", "ORBIT_DNS_BUILD_COMMIT": "crates/dns"}
+        stamped = {"ORBIT_HUB_BUILD_COMMIT": "crates/hub", "ORBIT_DNS_BUILD_COMMIT": "crates/dns",
+                   "ORBIT_BUS_BUILD_COMMIT": "crates/orbit-bus"}
         self.assertEqual({name for name in step["env"] if name.endswith("_BUILD_COMMIT")}, set(stamped))
         sources = {path: path.read_text() for path in (ROOT / "crates").rglob("*.rs")}
         manifests = {path: path.read_text() for path in ROOT.glob("**/Cargo.toml")
@@ -485,7 +511,7 @@ class WorkflowTests(unittest.TestCase):
         step = next(s for s in self.jobs["publish"]["steps"]
                     if s.get("name") == "Upload the commit assets to builds-main")
         sha = "a" * 40
-        for binary in ("orbit-hub", "orbit-dns"):
+        for binary in ("orbit-hub", "orbit-dns", "orbit-bus"):
             with self.subTest(binary=binary), tempfile.TemporaryDirectory() as folder:
                 tmp = Path(folder)
                 built = tmp / "assets" / "release-linux-attempt-1"
@@ -513,6 +539,8 @@ class WorkflowTests(unittest.TestCase):
                          {"release-binaries": "success", "release-agent-darwin": "skipped", "publish": "success",
                           "apple-signing-inputs": "skipped"})
         self.assertEqual(required(needs, out), [])
+        # orbit-bus alone goes the same way.
+        self.assertEqual(simulate_ci(out | {"releases": '["orbit-bus"]', "dns_changed": False, "bus_changed": True}), needs)
         # Without dns_changed nothing builds; a pull request never builds.
         quiet = simulate_ci(out | {"dns_changed": False})
         self.assertTrue(all(quiet[job]["result"] == "skipped" for job in gate.RELEASE_JOBS))
@@ -615,7 +643,8 @@ class WorkflowTests(unittest.TestCase):
         for changed, switch in product((True, False), (True, False)):
             context = {"needs.plan.outputs.publish": str(switch).lower(),
                        "needs.plan.outputs.hub_changed": str(changed).lower(),
-                       "needs.plan.outputs.agent_changed": "false", "needs.plan.outputs.dns_changed": "false"}
+                       "needs.plan.outputs.agent_changed": "false", "needs.plan.outputs.dns_changed": "false",
+                       "needs.plan.outputs.bus_changed": "false"}
             self.assertEqual(bool(eval_github_expression(step["env"]["PUBLISH_WANTED"], context)), changed and switch)
 
     def test_main_deploy_ready_results(self):
@@ -5644,7 +5673,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
 
     def test_release_outputs_and_apple_signing_plan_use_push_before(self):
         outputs = self.jobs["plan"]["outputs"]
-        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed"):
+        for key in ("releases", "release_packages", "hub_changed", "agent_changed", "dns_changed", "bus_changed"):
             self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
             self.assertEqual(self.plan_steps["release_plan"]["env"]["PLAN_" + key.upper()],
                              f"${{{{ steps.plan.outputs.{key} }}}}", key)
@@ -5660,12 +5689,12 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
         env = {"PUSH_BEFORE": "b" * 40,
                "PLAN_RELEASES": '["orbit-agent"]', "PLAN_RELEASE_PACKAGES": '{"orbit-agent":"orbit-agent"}',
                "PLAN_HUB_CHANGED": "false",
-               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false"}
+               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "PLAN_BUS_CHANGED": "false"}
         status, outputs, _, log = run_step(script, env)
         self.assertEqual(status, 0, log)
         self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
                                   'hub_changed=false\n'
-                                  'agent_changed=true\ndns_changed=false\nsupplement_agent_base=\n')
+                                  'agent_changed=true\ndns_changed=false\nbus_changed=false\nsupplement_agent_base=\n')
 
     def test_canonical_main_push_supplements_from_builds_main(self):
         script = self.plan_steps["release_plan"]["run"]
@@ -5676,10 +5705,11 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
             "GITHUB_SERVER_URL": "https://github.com", "GH_TOKEN": "tok",
             "PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}",
             "PLAN_HUB_CHANGED": "false", "PLAN_AGENT_CHANGED": "false", "PLAN_DNS_CHANGED": "false",
+            "PLAN_BUS_CHANGED": "false",
         }
         expected = (
             'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
-            'hub_changed=false\nagent_changed=true\ndns_changed=false\n'
+            'hub_changed=false\nagent_changed=true\ndns_changed=false\nbus_changed=false\n'
             f'supplement_agent_base={"a" * 40}\n'
         )
         stubs = (
