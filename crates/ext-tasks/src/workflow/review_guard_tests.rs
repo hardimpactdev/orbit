@@ -3303,6 +3303,7 @@ async fn objective_check_failures_and_project_failures_keep_their_own_budgets(_a
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
     }
     assert!(!prompt.contains("Do no other work"), "{prompt}");
+    assert!(!prompt.contains("Do not expand scope"), "{prompt}");
     assert_eq!(failure_counters(task).await, (1, 1, Some(sha(2))));
     assert!(correction_spent(task).await);
     assert!(flagged(task).await.is_none());

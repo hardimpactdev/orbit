@@ -1016,8 +1016,9 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
     assert!(!rendered.contains("- Task diff:"), "{rendered}");
     assert!(!rendered_policy.contains("- First review:"));
     assert!(
-        rendered_policy
-            .contains("- Conflict review: the prior published head already passed review."),
+        rendered_policy.contains(
+            "- Conflict review: the prior published head already passed review. Inspect the Repair diff (scope repair) for the conflict resolution and interactions with the incoming base only."
+        ),
         "{rendered_policy}"
     );
     assert!(
