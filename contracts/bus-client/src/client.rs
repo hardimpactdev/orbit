@@ -254,7 +254,7 @@ impl std::fmt::Debug for Delivery {
 pub struct Presence {
     /// The node's id.
     pub node: String,
-    /// Its newest connection; none when it is offline.
+    /// Its newest connection that is still there; none once the last one ended.
     pub connection_id: Option<Id>,
 }
 

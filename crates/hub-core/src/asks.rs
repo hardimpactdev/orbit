@@ -7,11 +7,9 @@
 //! [`NOT_READY`], and the node asks again.
 //!
 //! A request counts only from the node its subject names, with the credentials that the records have for that node now.
-//!
-//! A node that is on both transports for a while can tell the same thing over each. [`Copies`] knows the second one.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::body::Bytes;
 use futures::future::BoxFuture;
@@ -23,10 +21,8 @@ use orbit_bus_proto::directory::Generation;
 use orbit_bus_proto::{Principal, fleet};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sha2::{Digest as _, Sha256};
 
 use crate::db;
-use crate::presence::Transport;
 
 /// The Hub does not answer this yet. The node asks again.
 pub const NOT_READY: &str = "hub.not_ready";
@@ -236,61 +232,6 @@ impl From<anyhow::Error> for Failure {
     }
 }
 
-/// How many reports [`Copies`] remembers. A copy comes within moments of the first.
-const REMEMBERED: usize = 1024;
-
-/// One report of one node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Report([u8; 32]);
-
-impl Report {
-    /// `payload`, as `node` told it. The same report has the same content, whichever way it came.
-    #[must_use]
-    pub fn of(node: &str, payload: &impl Serialize) -> Self {
-        let mut digest = Sha256::new_with_prefix((node.len() as u64).to_be_bytes());
-        digest.update(node);
-        digest.update(serde_json::to_vec(payload).unwrap_or_default());
-        Self(digest.finalize().into())
-    }
-}
-
-/// The reports the Hub took of late, and over which transport each came. NATS alone goes on as it always did: a report that
-/// comes over NATS again is a copy only of one that came over the bus.
-#[derive(Debug, Default)]
-pub struct Copies(Mutex<VecDeque<(Report, Transport)>>);
-
-impl Copies {
-    fn taken(&self) -> std::sync::MutexGuard<'_, VecDeque<(Report, Transport)>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Whether `report` came over the other transport before.
-    #[must_use]
-    pub fn came_over_other(&self, report: &Report, via: Transport) -> bool {
-        self.taken()
-            .iter()
-            .any(|(taken, before)| taken == report && *before != via)
-    }
-
-    /// Whether `report` came over `via` before.
-    #[must_use]
-    pub fn came_over(&self, report: &Report, via: Transport) -> bool {
-        self.taken().contains(&(*report, via))
-    }
-
-    /// Notes that the Hub took `report`.
-    pub fn take(&self, report: Report, via: Transport) {
-        let mut taken = self.taken();
-        if taken.contains(&(report, via)) {
-            return;
-        }
-        if taken.len() == REMEMBERED {
-            taken.pop_front();
-        }
-        taken.push_back((report, via));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -363,24 +304,5 @@ mod tests {
         assert_eq!(ask(&current).await, Ok(()));
         db::revoke_unjoined_node("a").await.unwrap();
         assert_eq!(ask(&current).await, Err(UNKNOWN_NODE.into()));
-    }
-
-    #[test]
-    fn a_copy_is_what_came_over_the_other_transport() {
-        use Transport::{Bus, Nats};
-        let copies = Copies::default();
-        let report = Report::of("a", &"done");
-        copies.take(report, Nats);
-        assert!(copies.came_over_other(&report, Bus));
-        assert!(!copies.came_over_other(&report, Nats), "NATS said it once");
-        assert!(!copies.came_over(&report, Bus));
-        for other in [Report::of("b", &"done"), Report::of("a", &"running")] {
-            assert!(!copies.came_over_other(&other, Bus));
-        }
-        for n in 0..REMEMBERED {
-            copies.take(Report::of("b", &n), Bus);
-        }
-        assert!(!copies.came_over_other(&report, Bus), "it is long ago");
-        assert_eq!(copies.taken().len(), REMEMBERED);
     }
 }

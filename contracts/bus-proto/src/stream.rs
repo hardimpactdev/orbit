@@ -112,7 +112,7 @@ pub enum Answer {
     Reply,
     /// The payload is the next part of a log.
     Chunk,
-    /// A node came, or was away for longer than the grace time.
+    /// A node connected, or its last connection ended.
     Presence {
         /// The node's id.
         node: String,

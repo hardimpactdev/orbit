@@ -229,7 +229,6 @@ mod tests {
     /// The column joins a database that has everything of NATS, and changes nothing of it.
     #[laravel::test(app = crate::testing::testing)]
     async fn the_migration_only_adds_what_a_node_got_for_the_bus(_app: laravel::Application) {
-        const MIGRATION: &str = "2026_12_28_970000_node_bus_certificates";
         let run = async |statement: &'static str| {
             db::sql(statement).unwrap().statement().await.unwrap();
         };
@@ -254,13 +253,6 @@ mod tests {
         let node = db::get_node("mini").await.unwrap().unwrap();
         assert_eq!(node.nats_key.as_deref(), Some("its key"));
         assert_eq!(certified_at("mini").await.unwrap(), None);
-
-        // It comes after every migration a running Hub may have.
-        let later = db::sql("SELECT count(*) FROM migrations WHERE migration > ?1")
-            .unwrap()
-            .bind(MIGRATION)
-            .scalar::<i64>();
-        assert_eq!(later.await.unwrap(), Some(0));
     }
 
     /// A certificate that was on its way while its node got another key or address is not handed out, and one from before

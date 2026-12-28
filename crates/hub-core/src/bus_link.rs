@@ -984,6 +984,155 @@ mod tests {
         assert!(moved.offline_since.is_some());
     }
 
+    /// The Hub stays on the bus, which runs with its limits of production, and a node leaves it. NATS takes over at once, or
+    /// nobody has the node: not only when the bus or NATS would have waited for it.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_that_leaves_the_bus_is_gone_from_it_at_once(app: Application) {
+        use crate::presence::{self, ConnId, Connection, Transport};
+
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        let keys = [(), ()].map(|()| NodeKey::generate().unwrap());
+        node("a", "10.44.0.21").await;
+        for (name, address, key) in [
+            ("both", "10.44.0.22", &keys[0]),
+            ("moved", "10.44.0.23", &keys[1]),
+        ] {
+            node(name, address).await;
+            db::set_nats_key(name, &key.public()).await.unwrap();
+        }
+        let mut bus = LiveBus::down(&state, "10.44.0.21").await;
+        hold("a").await;
+        bus.start().await;
+        laravel::task::spawn(follow(state.clone()));
+        until(&state, Some("10.44.0.21")).await;
+        let nats = ConnId::new("test", 1);
+        presence::test_connect(&state, "both", nats.clone(), Utc::now()).await;
+        let reach = async |name: &str, transport: Option<Transport>| {
+            let began = std::time::Instant::now();
+            while state.presence.transport(name) != transport {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                assert!(began.elapsed() < LIMIT, "{name} is not on {transport:?}");
+            }
+            began.elapsed()
+        };
+        let offline = async |name: &str| db::get_node(name).await.unwrap().unwrap().offline_since;
+        let hub = state.bus_link.client().unwrap().connection();
+        for _ in 0..2 {
+            let both = agent(&bus, &state, "both", &keys[0]).await;
+            let moved = agent(&bus, &state, "moved", &keys[1]).await;
+            for name in ["both", "moved"] {
+                reach(name, Some(Transport::Bus)).await;
+            }
+            both.close().await;
+            moved.close().await;
+            let at_once = presence::DISCONNECT_GRACE / 5;
+            assert!(reach("both", Some(Transport::Nats)).await < at_once);
+            assert!(reach("moved", None).await < at_once);
+            let left = state.presence.connection("both");
+            assert_eq!(left, Some(Connection::Nats(nats.clone())));
+            assert!(state.presence.is_online("both") && !state.presence.is_online("moved"));
+            let written = async {
+                while offline("moved").await.is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(at_once, written).await.unwrap();
+            assert_eq!(offline("both").await, None);
+        }
+        assert_eq!(state.bus_link.client().unwrap().connection(), hub);
+    }
+
+    /// The Hub loses the bus while its records are busy. Nobody counts as being on it any more, although nothing can be written
+    /// down yet. What is written and told then is what really happened.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn nobody_stays_on_a_lost_bus_while_the_records_are_busy(app: Application) {
+        use crate::presence::{self, ConnId, Transport};
+
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        node("a", "10.44.0.21").await;
+        let names = ["n1", "n2", "n3", "n4", "both"];
+        let mut keys = Vec::new();
+        for (n, name) in names.iter().enumerate() {
+            node(name, &format!("10.44.0.{}", 30 + n)).await;
+            let key = NodeKey::generate().unwrap();
+            db::set_nats_key(name, &key.public()).await.unwrap();
+            keys.push(key);
+        }
+        let mut bus = LiveBus::down(&state, "10.44.0.21").await;
+        hold("a").await;
+        bus.start().await;
+        laravel::task::spawn(follow(state.clone()));
+        until(&state, Some("10.44.0.21")).await;
+        presence::test_connect(&state, "both", ConnId::new("test", 1), Utc::now()).await;
+        let mut agents = Vec::new();
+        for (name, key) in names.iter().zip(&keys) {
+            agents.push(agent(&bus, &state, name, key).await);
+        }
+        let reached = async |wanted: [Option<Transport>; 5]| {
+            let all = async {
+                while names.map(|name| state.presence.transport(name)) != wanted {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(LIMIT, all).await.expect("in time");
+        };
+        let updates = async || {
+            let nodes = std::cell::RefCell::new(Vec::new());
+            crate::realtime::drain(&state, |subject, payload| {
+                if subject.ends_with(".events.node.updated") {
+                    let event: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    nodes.borrow_mut().push(event.to_string());
+                }
+                std::future::ready(true)
+            })
+            .await;
+            nodes.into_inner()
+        };
+        reached([Some(Transport::Bus); 5]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = updates().await;
+
+        // The one connection to the records.
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (taken, held) = tokio::sync::oneshot::channel::<()>();
+        let busy = laravel::task::spawn(async move {
+            db::transaction(async |_| {
+                taken.send(()).unwrap();
+                released.await.unwrap();
+                Ok(())
+            })
+            .await
+        });
+        held.await.unwrap();
+        bus.stop().await;
+        reached([None, None, None, None, Some(Transport::Nats)]).await;
+        assert!(!busy.is_finished(), "nothing was written until here");
+        assert!(updates().await.is_empty());
+        release.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+
+        let written = async {
+            for name in &names[..4] {
+                while db::get_node(name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .offline_since
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        tokio::time::timeout(LIMIT, written).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let both = db::get_node("both").await.unwrap().unwrap();
+        assert_eq!(both.offline_since, None);
+        let told = updates().await;
+        assert_eq!(told.len(), 4, "{told:?}");
+        assert!(told.iter().all(|event| !event.contains("\"both\"")));
+    }
+
     /// Nobody tells the bus of a change but the Hub itself: at once while it is there, and with the whole list when it comes
     /// back or runs elsewhere.
     #[laravel::test(app = crate::testing::testing)]

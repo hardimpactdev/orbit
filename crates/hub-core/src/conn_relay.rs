@@ -1,8 +1,8 @@
 //! The Hub owns the Conn relay inventory. Extensions opt in by Instance ID.
 //!
 //! A node reports what happens in its chats as observations, over JetStream or the message bus. Either way the extensions of
-//! the Hub get them, one at a time for each node and Instance. One that a node tells over both reaches them once
-//! ([`Chats`]).
+//! the Hub get them, one at a time for each node and Instance. One that they took does not reach them again, whichever way it
+//! comes ([`Chats`]).
 
 pub mod catalog;
 
@@ -24,10 +24,10 @@ use orbit_proto::{
     },
     stream,
 };
+use sha2::{Digest as _, Sha256};
 
-use crate::asks::{self, Failure, Report};
+use crate::asks::{self, Failure};
 use crate::node_requests::NodeRequests;
-use crate::presence::Transport;
 use crate::{AppState, api, db, extensions};
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
@@ -92,21 +92,68 @@ pub fn answer_chats(state: &AppState) {
     });
 }
 
-/// The observations of late, whichever way they came.
-///
-/// What JetStream delivers again for its own reasons goes to the extensions as it always did. Only what already came over the
-/// other transport is left out, and what a node repeats over the bus because an answer was lost.
+/// One observation of one node, by its whole content. The same event told anew, such as with the chats that an agent finds when
+/// it starts, is another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Report([u8; 32]);
+
+impl Report {
+    fn of(observation: &conn::Observation) -> anyhow::Result<Self> {
+        let content = serde_json::to_vec(observation)?;
+        Ok(Self(Sha256::digest(content).into()))
+    }
+}
+
+/// How many observations of each node the Hub remembers. One comes again within minutes: JetStream repeats what was not
+/// acknowledged after [`OBSERVATION_ACK_WAIT`], and a node what it got no answer for.
+const REMEMBERED: usize = 1024;
+
+/// What the Hub knows of the observations that one node sent of late.
+#[derive(Default)]
+struct Told {
+    /// Those that every extension took.
+    taken: VecDeque<Report>,
+    /// Those that one refused when they came over the bus, and how often.
+    refused: VecDeque<(Report, i64)>,
+}
+
+impl Told {
+    fn refusals(&self, report: Report) -> i64 {
+        let known = self.refused.iter().find(|(other, _)| *other == report);
+        known.map_or(0, |(_, refusals)| *refusals)
+    }
+
+    /// Notes another refusal, and answers how many there are by now.
+    fn refuse(&mut self, report: Report) -> i64 {
+        let refusals = self.refusals(report) + 1;
+        self.refused.retain(|(other, _)| *other != report);
+        remember(&mut self.refused, (report, refusals));
+        refusals
+    }
+
+    fn take(&mut self, report: Report) {
+        self.refused.retain(|(other, _)| *other != report);
+        remember(&mut self.taken, report);
+    }
+}
+
+fn remember<T>(all: &mut VecDeque<T>, one: T) {
+    if all.len() == REMEMBERED {
+        all.pop_front();
+    }
+    all.push_back(one);
+}
+
+/// The observations of late, whichever way they came. An acknowledgement or an answer can get lost, and a node can be on both
+/// transports: what the extensions took once is not given to them again. A Hub that restarted remembers none, and the
+/// extensions know a repeat by its content.
 #[derive(Default)]
 pub struct Chats {
-    copies: asks::Copies,
-    /// How often each refused observation came over the bus. A handful at any time.
-    refused: std::sync::Mutex<VecDeque<(Report, i64)>>,
+    /// By node, so that none makes the Hub forget another one's.
+    told: std::sync::Mutex<HashMap<String, Told>>,
     /// One observation of a [`LaneKey`] at a time.
     lanes: std::sync::Mutex<HashMap<LaneKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
-
-/// How many refused observations the Hub counts at once.
-const REFUSED: usize = 256;
 
 impl Chats {
     async fn lane(&self, key: LaneKey) -> tokio::sync::OwnedMutexGuard<()> {
@@ -123,68 +170,55 @@ impl Chats {
         lane.lock_owned().await
     }
 
-    /// Has `deliver` give the observation to the extensions, unless it came over the bus before. Answers whether they took
-    /// it, then or now.
-    async fn over_nats(
+    fn told<T>(&self, node: &str, with: impl FnOnce(&mut Told) -> T) -> T {
+        let mut told = self.told.lock().expect("conn reports lock poisoned");
+        with(told.entry(node.to_owned()).or_default())
+    }
+
+    /// Has `deliver` give the observation to the extensions, unless they took it before. Answers whether they did, then or
+    /// now. One they did not take can come again.
+    async fn once(
         &self,
         node: &str,
         observation: &conn::Observation,
         deliver: impl Future<Output = anyhow::Result<bool>>,
     ) -> anyhow::Result<bool> {
-        let report = Report::of(node, observation);
+        let report = Report::of(observation)?;
         let _lane = self.lane((node.to_owned(), observation.instance_id)).await;
-        if self.copies.came_over_other(&report, Transport::Nats) {
+        if self.told(node, |told| told.taken.contains(&report)) {
             return Ok(true);
         }
         let taken = deliver.await?;
         if taken {
-            self.copies.take(report, Transport::Nats);
+            self.told(node, |told| told.take(report));
         }
         Ok(taken)
     }
 
-    /// [`Self::over_nats`] for one that comes over the bus, unless it came before over either. One that was refused too often
-    /// is dropped, as JetStream's are ([`settle`]).
+    /// [`Self::once`] for one that comes over the bus, where nothing else counts how often it was refused. One that was
+    /// refused too often is dropped there, as JetStream's are ([`settle`]).
     async fn over_bus(
         &self,
         node: &str,
         observation: &conn::Observation,
         deliver: impl Future<Output = anyhow::Result<bool>>,
     ) -> anyhow::Result<bool> {
-        let report = Report::of(node, observation);
-        let _lane = self.lane((node.to_owned(), observation.instance_id)).await;
-        if self.copies.came_over_other(&report, Transport::Bus)
-            || self.copies.came_over(&report, Transport::Bus)
-        {
+        let report = Report::of(observation)?;
+        if self.told(node, |told| told.refusals(report)) >= HOOK_DELIVERIES {
             return Ok(true);
         }
-        let taken = deliver.await.unwrap_or_else(|error| {
+        let taken = self.once(node, observation, deliver).await;
+        let taken = taken.unwrap_or_else(|error| {
             let (instance, event) = (observation.instance_id, &observation.event_id);
             tracing::warn!(%error, instance, %event, "Conn observation delivery failed");
             false
         });
-        let deliveries = self.count(report, taken);
-        if settle(taken, deliveries) == Settle::Redeliver {
-            return Ok(false);
-        }
-        self.copies.take(report, Transport::Bus);
-        Ok(true)
-    }
-
-    /// How often `report` came by now, if it was not `taken`. One that was needs no count any more.
-    fn count(&self, report: Report, taken: bool) -> i64 {
-        let mut refused = self.refused.lock().expect("conn refusals lock poisoned");
-        let known = refused.iter().position(|(other, _)| *other == report);
-        let before = known
-            .and_then(|at| refused.remove(at))
-            .map_or(0, |(_, before)| before);
-        if !taken && before + 1 < HOOK_DELIVERIES {
-            if refused.len() == REFUSED {
-                refused.pop_front();
-            }
-            refused.push_back((report, before + 1));
-        }
-        before + 1
+        let refusals = if taken {
+            0
+        } else {
+            self.told(node, |told| told.refuse(report))
+        };
+        Ok(settle(taken, refusals) == Settle::Acknowledge)
     }
 }
 
@@ -623,7 +657,7 @@ pub async fn serve_observations(
         let chats = std::sync::Arc::clone(&state.chats);
         async move {
             let deliver = deliver(&node, &observation);
-            chats.over_nats(&node, &observation, deliver).await
+            chats.once(&node, &observation, deliver).await
         }
     })
     .await
@@ -1407,44 +1441,99 @@ mod tests {
         assert_eq!(settle(true, 1), Settle::Acknowledge);
     }
 
-    /// What a node tells over both transports, or again over the bus, reaches the extensions once. JetStream alone goes on as
-    /// before: what a node says there twice, they hear twice.
+    /// Extensions that `answer`, and how often they were asked.
+    async fn extension(calls: &AtomicUsize, answer: anyhow::Result<bool>) -> anyhow::Result<bool> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        answer
+    }
+
     #[tokio::test]
-    async fn an_observation_reaches_the_extensions_once_over_both_transports() {
-        let chats = Arc::new(Chats::default());
+    async fn an_observation_that_was_taken_reaches_no_extension_again() {
+        let chats = Chats::default();
         let calls = AtomicUsize::new(0);
-        let deliver = |taken: bool| {
-            let calls = &calls;
-            async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                tokio::task::yield_now().await;
-                anyhow::Ok(taken)
-            }
-        };
         let told = || calls.swap(0, Ordering::SeqCst);
-        let [first, second, third] = ["a", "b", "c"].map(|event| observation(7, event));
+        let tell = async |node: &str, observation: &conn::Observation, bus: bool| {
+            let deliver = extension(&calls, Ok(true));
+            let taken = if bus {
+                chats.over_bus(node, observation, deliver).await
+            } else {
+                chats.once(node, observation, deliver).await
+            };
+            assert!(taken.unwrap());
+        };
+        for (event, ways) in [
+            ("nats, bus, nats", [false, true, false]),
+            ("bus, nats, bus", [true, false, true]),
+            ("nats", [false; 3]),
+            ("bus", [true; 3]),
+        ] {
+            let one = observation(7, event);
+            for bus in ways {
+                tell("n1", &one, bus).await;
+            }
+            assert_eq!(told(), 1, "{event}");
+        }
+        // Another node or Instance is another one, and many of them make the Hub forget nothing of n1.
+        let one = observation(7, "one");
+        let elsewhere = conn::Observation {
+            instance_id: 8,
+            ..one.clone()
+        };
+        tell("n1", &one, false).await;
+        tell("n2", &one, false).await;
+        tell("n1", &elsewhere, true).await;
+        assert_eq!(told(), 3);
+        for n in 0..=REMEMBERED {
+            tell("n2", &observation(7, &n.to_string()), true).await;
+        }
+        assert_eq!(told(), REMEMBERED + 1);
+        tell("n1", &one, false).await;
+        assert_eq!(told(), 0);
 
-        assert!(chats.over_nats("n1", &first, deliver(true)).await.unwrap());
-        assert!(chats.over_bus("n1", &first, deliver(true)).await.unwrap());
+        // Over both at the same moment.
+        let moment = observation(7, "moment");
+        tokio::join!(tell("n1", &moment, false), tell("n1", &moment, true));
         assert_eq!(told(), 1);
-        assert!(chats.over_nats("n1", &first, deliver(true)).await.unwrap());
-        assert_eq!(told(), 1, "JetStream says it again");
+    }
 
-        assert!(chats.over_bus("n1", &second, deliver(true)).await.unwrap());
-        assert!(chats.over_bus("n1", &second, deliver(true)).await.unwrap());
-        assert!(chats.over_nats("n1", &second, deliver(true)).await.unwrap());
-        assert_eq!(told(), 1);
-        // Another node that names the Instance stands in for nobody.
-        assert!(chats.over_bus("n2", &second, deliver(true)).await.unwrap());
-        assert_eq!(told(), 1);
-
-        // Both at the same moment.
-        let (nats, bus) = tokio::join!(
-            chats.over_nats("n1", &third, deliver(true)),
-            chats.over_bus("n1", &third, deliver(true)),
-        );
-        assert!(nats.unwrap() && bus.unwrap());
-        assert_eq!(told(), 1);
+    /// The acknowledgement of an observation gets lost, so JetStream delivers it again. The agent did not hear that it was
+    /// stored either, and publishes it once more, which is another message.
+    #[tokio::test]
+    async fn a_lost_acknowledgement_does_not_repeat_an_observation() {
+        let (send, receive) = futures::channel::mpsc::unbounded::<Result<Fake, String>>();
+        let chats = Arc::new(Chats::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let relay = tokio::spawn(super::relay_with(
+            receive,
+            HELD_TIMEOUT,
+            |err: &String| jetstream::classify_status_text(err),
+            move |node, observation| {
+                let (chats, calls) = (Arc::clone(&chats), Arc::clone(&seen));
+                async move {
+                    // The first time an extension is not there.
+                    let taken = calls.load(Ordering::SeqCst) > 0;
+                    let deliver = extension(&calls, Ok(taken));
+                    chats.once(&node, &observation, deliver).await
+                }
+            },
+        ));
+        let payload = serde_json::to_vec(&observation(7, "a")).unwrap();
+        let mut acks = Vec::new();
+        for (sequence, deliveries) in [(1, 1), (1, 2), (1, 3), (2, 1)] {
+            let (message, recorder) = delivery(sequence, deliveries, payload.clone());
+            send.unbounded_send(Ok(message)).unwrap();
+            until("it is settled", || !recorder.sent().is_empty()).await;
+            acks.extend(recorder.sent());
+        }
+        drop(send);
+        relay.await.unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "refused once, taken once");
+        let refused = Sent::Nak(Some(REDELIVER_AFTER));
+        assert_eq!(acks[0], refused);
+        assert_eq!(acks.len(), 4);
+        assert!(!acks[1..].contains(&refused), "{acks:?}");
     }
 
     /// As with JetStream, a node tells a refused one again, and the last refusal drops it.
@@ -1453,36 +1542,30 @@ mod tests {
         let chats = Chats::default();
         let [refused, taken] = ["a", "b"].map(|event| observation(7, event));
         let calls = AtomicUsize::new(0);
-        let deliver = |answer: anyhow::Result<bool>| {
-            let calls = &calls;
-            async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                answer
-            }
-        };
         for attempt in 1..=HOOK_DELIVERIES {
             let answer = if attempt == 1 {
                 Err(anyhow::anyhow!("the database is locked"))
             } else {
                 Ok(false)
             };
-            let over = chats.over_bus("n1", &refused, deliver(answer)).await;
+            let over = chats
+                .over_bus("n1", &refused, extension(&calls, answer))
+                .await;
             assert_eq!(over.unwrap(), attempt == HOOK_DELIVERIES, "{attempt}");
         }
-        assert!(
-            chats
-                .over_bus("n1", &refused, deliver(Ok(false)))
-                .await
-                .unwrap()
-        );
+        let over = chats.over_bus("n1", &refused, extension(&calls, Ok(true)));
+        assert!(over.await.unwrap());
         assert_eq!(calls.swap(0, Ordering::SeqCst), 5, "it is over");
+        // Nobody took it, so what JetStream has of it is still worth a try.
+        let over = chats.once("n1", &refused, extension(&calls, Ok(true)));
+        assert!(over.await.unwrap());
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
 
         for (answer, over) in [(false, false), (true, true), (true, true)] {
-            let got = chats.over_bus("n1", &taken, deliver(Ok(answer))).await;
-            assert_eq!(got.unwrap(), over);
+            let got = chats.over_bus("n1", &taken, extension(&calls, Ok(answer)));
+            assert_eq!(got.await.unwrap(), over);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(chats.refused.lock().unwrap().is_empty());
     }
 
     #[laravel::test(app = crate::testing::testing)]

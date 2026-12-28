@@ -451,9 +451,7 @@ pub struct AppState {
     pub bus_access: Arc<bus_access::Access>,
     /// What the Hub answers the nodes over the message bus.
     pub asks: asks::Asks,
-    /// The phase reports of late, to know one that comes over both transports.
-    pub progress_copies: Arc<asks::Copies>,
-    /// The Conn observations of late, likewise.
+    /// The Conn observations of late, to know one that comes again.
     pub chats: Arc<crate::conn_relay::Chats>,
     /// The NATS broker this Hub resolved at startup; agents are told its agent URL.
     pub broker: Arc<EffectiveBroker>,
@@ -612,7 +610,6 @@ impl AppState {
                 config.serving.as_ref().map(|serving| serving.node.clone()),
             )),
             asks: asks::Asks::default(),
-            progress_copies: Arc::default(),
             chats: Arc::default(),
             nats,
             broker: Arc::new(config.broker.clone()),
@@ -690,7 +687,6 @@ impl AppState {
                 crate::testing::SERVING_NODE.into(),
             ))),
             asks: asks::Asks::default(),
-            progress_copies: Arc::default(),
             chats: Arc::default(),
             nats,
             broker: Arc::new(EffectiveBroker::from_env_values(None, None)),

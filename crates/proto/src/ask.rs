@@ -5,7 +5,9 @@
 //! A node sends what it sends on its NATS subject, and gets the same bytes back. Where the Hub leaves a NATS request without
 //! an answer, a call is refused with a code. [`NODE_ENDPOINTS`] says what stands for which NATS subject.
 
-/// The node's whole [`crate::state::NodeState`], which it puts into a KV bucket on NATS ([`crate::kv`]).
+/// The node's whole [`crate::state::NodeState`], which it puts into a KV bucket on NATS ([`crate::kv`]). Over the bus it also
+/// says which connection it is about ([`state_report`]). A node reports again, with a new `seq`, on each connection: what the
+/// Hub knew from the one before counts no more.
 pub const STATE: &str = "state";
 /// One [`crate::Progress`] of a running order. The result repeats it, so nothing depends on this one.
 pub const PROGRESS: &str = "progress";
@@ -73,6 +75,36 @@ pub fn all() -> impl Iterator<Item = &'static str> {
     std::iter::once(STATE).chain(endpoints.copied())
 }
 
+/// The member of a [`STATE`] report that names the node's connection to the bus.
+const BUS_CONNECTION: &str = "bus_connection";
+
+/// `report` as a node tells it over `connection`, the id the bus gave that connection. The report itself is the same as over
+/// NATS. One that names no connection says nothing about what holds only while the node is connected.
+///
+/// # Errors
+/// The report is no JSON object.
+pub fn state_report(
+    report: &crate::state::NodeState,
+    connection: &str,
+) -> serde_json::Result<Vec<u8>> {
+    let mut report = serde_json::to_value(report)?;
+    let members = report.as_object_mut().ok_or_else(|| {
+        <serde_json::Error as serde::ser::Error>::custom("a node state is an object")
+    })?;
+    members.insert(BUS_CONNECTION.to_owned(), connection.into());
+    serde_json::to_vec(&report)
+}
+
+/// The connection that a [`state_report`] is about.
+#[must_use]
+pub fn state_connection(report: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Over {
+        bus_connection: Option<String>,
+    }
+    serde_json::from_slice::<Over>(report).ok()?.bus_connection
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -89,6 +121,24 @@ mod tests {
         }
         let endpoints: BTreeSet<_> = NODE_ENDPOINTS.iter().map(|(name, _)| name).collect();
         assert_eq!(endpoints.len(), NODE_ENDPOINTS.len());
+    }
+
+    #[test]
+    fn a_state_report_names_its_connection_beside_the_same_state() {
+        let state = serde_json::json!({
+            "node": "a", "observed_at": "2026-12-28T00:00:00Z", "roles": {}, "tools": {}, "settings": "s",
+            "instance_power": {"7": "awake"},
+        });
+        let state: crate::state::NodeState = serde_json::from_value(state).unwrap();
+        let report = state_report(&state, "00ff").unwrap();
+        assert_eq!(state_connection(&report).as_deref(), Some("00ff"));
+        assert_eq!(
+            serde_json::from_slice::<crate::state::NodeState>(&report).unwrap(),
+            state
+        );
+        let over_nats = serde_json::to_vec(&state).unwrap();
+        assert_eq!(state_connection(&over_nats), None);
+        assert_eq!(state_connection(b"x"), None);
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub struct Report {
     pub hub_session_id: Option<String>,
     /// Every connection.
     pub connections: Vec<Connection>,
-    /// The nodes that count as online, the grace time included.
+    /// The nodes that are connected.
     pub nodes_online: Vec<String>,
     /// Open streams that last, control streams excluded. A call or a log counts at both of its ends.
     pub streams: u32,
