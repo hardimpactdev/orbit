@@ -460,6 +460,9 @@ fn spec_hash(input: &DockerInput, restart: &str) -> String {
     if let Some(startup) = &input.startup {
         canonical["startup"] = json!(startup);
     }
+    // Without this the keys keep their order here when another crate of the same build turns on serde_json's
+    // `preserve_order`, and the next agent would recreate every container.
+    canonical.sort_all_objects();
     format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()))
 }
 
