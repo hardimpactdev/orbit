@@ -115,6 +115,10 @@ impl ConnMacApp {
                     cx.spawn(async move |this, cx| {
                         let _ = this.update(cx, |app, cx| {
                             let chat = app.chat.clone();
+                            // Its files stay the thread's server's, whatever shows by now.
+                            let server = app
+                                .context_server_url(app.linked_environment_of_thread(&thread_id))
+                                .map(str::to_owned);
                             let returned = send_window.and_then(|window| {
                                 window
                                     .update(cx, |_, window, cx| {
@@ -123,6 +127,7 @@ impl ConnMacApp {
                                                 &thread_id,
                                                 text.clone(),
                                                 attachments.clone(),
+                                                server.clone(),
                                                 Some(window),
                                                 cx,
                                             );
@@ -132,7 +137,14 @@ impl ConnMacApp {
                             });
                             if returned.is_none() {
                                 app.chat.update(cx, |chat, cx| {
-                                    chat.return_unsent(&thread_id, text, attachments, None, cx);
+                                    chat.return_unsent(
+                                        &thread_id,
+                                        text,
+                                        attachments,
+                                        server,
+                                        None,
+                                        cx,
+                                    );
                                 });
                             }
                             cx.notify();

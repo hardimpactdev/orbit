@@ -136,6 +136,7 @@ impl ConnMacApp {
             "selected": self.layout.selected_thread_id,
             "draft": self.draft.as_ref().map(|d| serde_json::json!({
                 "projectId": d.project_id,
+                "machine": d.machine.as_ref().map(|m| &m.server_id),
                 "useWorktree": d.use_worktree,
                 "runtimeMode": d.runtime_mode,
                 "interactionMode": d.interaction_mode,

@@ -192,41 +192,1923 @@ async fn new_thread_starts_general_on_the_primary_agent_node(cx: &mut TestAppCon
     assert_eq!(owner.as_deref(), Some("agent"));
 }
 
-/// An agent Node that is not connected (here, nothing listens on its port) never takes General:
-/// New thread opens it on the primary connection, as it did before agent Nodes.
-#[gpui_kit::test]
-async fn new_thread_falls_back_to_the_primary_while_the_agent_node_is_unreachable(
-    cx: &mut TestAppContext,
-) {
-    cx.executor().allow_parking();
-    let (primary_url, primary_tags, mut primary_launch) = spawn_scratch_server("nick-scratch");
-    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .expect("free loopback port");
-    let agent_url = url::Url::parse(&format!("http://127.0.0.1:{closed_port}")).expect("agent URL");
-    let (window, app) = mount_with_agent_node(cx, primary_url, &primary_tags, agent_url);
-    cx.run_until_parked();
-    assert!(!cx.read(|cx| app.read(cx).linked_connected_for_test("agent")));
+/// Gives answers that must change nothing the time to arrive.
+fn let_answers_land(cx: &mut TestAppContext) {
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
-    let start = cx
-        .update_window(window, |_, window, cx| {
-            app.update(cx, |app, cx| app.start_general_draft(Some(window), cx))
+/// What a [`Machine`] does with an upload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadAnswer {
+    Store,
+    Fail,
+    /// No answer, so the file stays uploading.
+    Hang,
+}
+
+/// A loopback Conn Server of one fleet Node: its own General project (`<name>-scratch`), one
+/// model (`<name>-model`) and attachment ids (`<name>-file`). It records what reached it.
+struct Machine {
+    name: &'static str,
+    url: url::Url,
+    tags: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    launches: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    /// `projects.ensureScratch` waits while this is set.
+    hold_scratch: tokio::sync::watch::Sender<bool>,
+    /// The machine is off: its connections end and new ones get no answer.
+    down: tokio::sync::watch::Sender<bool>,
+    /// The message `orchestration.launchThread` fails with.
+    refuse_launch: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    uploads: std::sync::Arc<std::sync::Mutex<UploadAnswer>>,
+}
+
+impl Machine {
+    fn start(name: &'static str) -> Self {
+        let (hold_scratch, held) = tokio::sync::watch::channel(false);
+        let (down, is_down) = tokio::sync::watch::channel(false);
+        let listener = RT
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let machine = Self {
+            name,
+            url: url::Url::parse(&format!("http://{addr}")).expect("loopback URL"),
+            tags: std::sync::Arc::default(),
+            launches: std::sync::Arc::default(),
+            hold_scratch,
+            down,
+            refuse_launch: std::sync::Arc::default(),
+            uploads: std::sync::Arc::new(std::sync::Mutex::new(UploadAnswer::Store)),
+        };
+        let (tags, launches) = (machine.tags.clone(), machine.launches.clone());
+        let (refuse_launch, uploads) = (machine.refuse_launch.clone(), machine.uploads.clone());
+        RT.spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if *is_down.borrow() {
+                    continue;
+                }
+                let (tags, launches) = (tags.clone(), launches.clone());
+                let (refuse_launch, uploads) = (refuse_launch.clone(), uploads.clone());
+                let (mut held, mut is_down) = (held.clone(), is_down.clone());
+                tokio::spawn(async move {
+                    let mut head = [0u8; 4096];
+                    let Ok(read) = tcp.peek(&mut head).await else {
+                        return;
+                    };
+                    if head[..read].starts_with(b"POST ") {
+                        let answer = *uploads.lock().expect("uploads");
+                        return answer_upload(tcp, answer).await;
+                    }
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                        return;
+                    };
+                    loop {
+                        let text = tokio::select! {
+                            _ = is_down.wait_for(|down| *down) => return,
+                            message = ws.next() => match message {
+                                Some(Ok(Message::Text(text))) => text,
+                                Some(Ok(_)) => continue,
+                                _ => return,
+                            },
+                        };
+                        for frame in conn_ws::decode_client_message(&text).unwrap_or_default() {
+                            let conn_ws::FromClient::Request(req) = frame else {
+                                continue;
+                            };
+                            tags.lock().expect("tags").push(req.tag.clone());
+                            let exit = match req.tag.as_str() {
+                                "subscribeServerConfig" => {
+                                    let chunk = conn_ws::FromServer::Chunk {
+                                        request_id: req.id,
+                                        values: vec![machine_config(name)],
+                                    };
+                                    let _ = ws
+                                        .send(Message::Text(
+                                            conn_ws::encode_server_frame(&chunk).into(),
+                                        ))
+                                        .await;
+                                    continue;
+                                }
+                                "projects.ensureScratch" => {
+                                    let _ = held.wait_for(|held| !*held).await;
+                                    conn_ws::Exit::success(
+                                        json!({"projectId": format!("{name}-scratch")}),
+                                    )
+                                }
+                                "orchestration.launchThread" => {
+                                    launches.lock().expect("launches").push(req.payload);
+                                    match refuse_launch.lock().expect("refusal").clone() {
+                                        Some(message) => {
+                                            conn_ws::Exit::fail(json!({"message": message}))
+                                        }
+                                        None => conn_ws::Exit::success(
+                                            json!({"threadId": format!("{name}-thread")}),
+                                        ),
+                                    }
+                                }
+                                "orchestration.dispatchCommand" => {
+                                    conn_ws::Exit::success(json!({"sequence": 1}))
+                                }
+                                "attachments.createUploadUrl" => conn_ws::Exit::success(json!({
+                                    "attachmentId": format!("{name}-file"),
+                                    "relativeUrl": format!("/api/attachments/upload/{name}"),
+                                    "expiresAt": 1_900_000_000_000_i64,
+                                })),
+                                _ => continue,
+                            };
+                            let reply = conn_ws::FromServer::Exit {
+                                request_id: req.id,
+                                exit,
+                            };
+                            let _ = ws
+                                .send(Message::Text(conn_ws::encode_server_frame(&reply).into()))
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+        machine
+    }
+
+    fn launches(&self) -> Vec<serde_json::Value> {
+        self.launches.lock().expect("launches").clone()
+    }
+
+    fn saw(&self, tag: &str) -> usize {
+        let tags = self.tags.lock().expect("tags");
+        tags.iter().filter(|seen| *seen == tag).count()
+    }
+
+    fn config(&self) -> ServerConfig {
+        ServerConfig {
+            http_base_url: self.url.clone(),
+            credential: Credential::Bearer("test-token".to_owned()),
+        }
+    }
+}
+
+async fn answer_upload(mut tcp: tokio::net::TcpStream, answer: UploadAnswer) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let Ok(read @ 1..) = tcp.read(&mut buf).await else {
+            return;
+        };
+        raw.extend_from_slice(&buf[..read]);
+        // Every file here is the five bytes `hello`.
+        if raw.ends_with(b"hello") {
+            break;
+        }
+    }
+    let status = match answer {
+        UploadAnswer::Store => "200 OK",
+        UploadAnswer::Fail => "500 Internal Server Error",
+        UploadAnswer::Hang => return std::future::pending().await,
+    };
+    let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}");
+    let _ = tcp.write_all(reply.as_bytes()).await;
+}
+
+/// The config snapshot of machine `name`: one provider with one model, and a scratch root.
+fn machine_config(name: &str) -> serde_json::Value {
+    let mut event: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
+    ))
+    .expect("fixture is JSON");
+    let config = &mut event["config"];
+    config["environment"]["environmentId"] = json!(format!("{name}-own-id"));
+    config["scratchWorkspaceRoot"] = json!(format!("/scratch/{name}"));
+    let providers = config["providers"].as_array_mut().expect("providers");
+    providers.truncate(1);
+    let models = providers[0]["models"].as_array_mut().expect("models");
+    models.truncate(1);
+    models[0]["slug"] = json!(format!("{name}-model"));
+    models[0]["name"] = json!(format!("Model of {name}"));
+    event
+}
+
+/// The fleet: `(server id, name, address, is the primary agent)` for each Node, and an Instance.
+fn fleet_of(nodes: &[(&str, &Machine, bool)]) -> conn_desktop::orbit::OrbitFleet {
+    use conn_desktop::orbit::{OrbitFleet, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
+    let target = |id: &str, label: &str, url: &str, kind| OrbitServerTarget {
+        server_id: id.to_owned(),
+        label: label.to_owned(),
+        url: url.to_owned(),
+        server_version: None,
+        registered_by: None,
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind,
+    };
+    let mut targets: Vec<OrbitServerTarget> = nodes
+        .iter()
+        .map(|(id, machine, agent)| {
+            let kind = OrbitTargetKind::Node {
+                node_name: machine.name.to_owned(),
+                roles: if *agent {
+                    vec!["agent".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                is_primary_agent: *agent,
+            };
+            target(id, machine.name, machine.url.as_str(), kind)
+        })
+        .collect();
+    targets.push(target(
+        "srv-instance",
+        "task-copy",
+        "http://127.0.0.1:9/",
+        OrbitTargetKind::Instance {
+            instance_id: 7,
+            instance_name: "task-copy".to_owned(),
+            project_id: None,
+            project_name: None,
+            project_slug: None,
+            node_name: Some("agent".to_owned()),
+            instance_url: None,
+            power_state: None,
+        },
+    ));
+    OrbitFleet::from_targets(targets, None)
+}
+
+/// The app on primary connection `nodes[0]`, with that fleet and every Node of `linked` connected.
+struct FleetApp {
+    window: gpui_kit::AnyWindowHandle,
+    app: gpui_kit::Entity<crate::app::ConnMacApp>,
+}
+
+impl FleetApp {
+    fn mount(cx: &mut TestAppContext, nodes: &[(&str, &Machine, bool)], linked: &[&str]) -> Self {
+        cx.executor().allow_parking();
+        let (primary_id, primary, _) = nodes[0];
+        let (window, app) = mount_app_with_server(
+            cx,
+            Some(crate::live::StartupServer {
+                config: primary.config(),
+                label: Some(primary.name.to_owned()),
+                orbit_server_id: Some(primary_id.to_owned()),
+            }),
+        );
+        let this = Self { window, app };
+        this.wait(cx, "the primary connection", |app, _| {
+            app.primary_connected_for_test()
+        });
+        cx.update(|cx| {
+            this.app.update(cx, |app, cx| {
+                app.set_shell(two_project_shell(), cx);
+                app.set_fleet_for_test(fleet_of(nodes));
+                for (id, machine, _) in nodes.iter().filter(|(id, ..)| linked.contains(id)) {
+                    app.connect_linked_for_test(id, machine.config(), cx);
+                }
+            });
+        });
+        for id in linked {
+            this.wait(cx, "a linked machine", |app, _| {
+                app.linked_connected_for_test(id) && app.environment_catalog(Some(id)).is_some()
+            });
+        }
+        this
+    }
+
+    fn wait(
+        &self,
+        cx: &mut TestAppContext,
+        what: &str,
+        done: impl Fn(&crate::app::ConnMacApp, &gpui_kit::App) -> bool,
+    ) {
+        let reached = pump_until(cx, |cx| cx.read(|cx| done(self.app.read(cx), cx)));
+        assert!(
+            reached,
+            "timed out waiting for {what}; draft {:?}, error {:?}, labels {:?}",
+            self.draft(cx),
+            self.error(cx),
+            self.labels(cx),
+        );
+    }
+
+    /// The labels of the machine chip and the open menu's rows, sorted.
+    fn labels(&self, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let mut labels: Vec<String> = window
+                .elements()
+                .iter()
+                .filter_map(|element| element.label().map(str::to_owned))
+                .filter(|label| label.starts_with("Machine: ") || label.starts_with("Start on "))
+                .collect();
+            labels.sort();
+            labels
+        })
+        .expect("test window")
+    }
+
+    /// The chip's label, without `Machine: `.
+    fn chip(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.labels(cx)
+            .into_iter()
+            .find_map(|label| label.strip_prefix("Machine: ").map(str::to_owned))
+    }
+
+    fn click(&self, cx: &mut TestAppContext, label: &str) {
+        click_row(cx, self.window, label, MouseButton::Left);
+        cx.run_until_parked();
+    }
+
+    /// Opens the picker and presses the row of the machine `row` names (`studio`, or with its
+    /// state, `studio, offline`).
+    fn pick(&self, cx: &mut TestAppContext, row: &str) {
+        let chip = self.chip(cx).expect("the machine chip");
+        self.click(cx, &format!("Machine: {chip}"));
+        self.click(cx, &format!("Start on {row}"));
+    }
+
+    fn draft(&self, cx: &mut TestAppContext) -> Option<(String, String)> {
+        cx.read(|cx| self.app.read(cx).open_draft_for_test())
+    }
+
+    fn draft_id(&self, cx: &mut TestAppContext) -> String {
+        self.draft(cx).expect("an open draft").0
+    }
+
+    fn wait_for_project(&self, cx: &mut TestAppContext, project: &str) {
+        self.wait(cx, project, |app, _| {
+            app.open_draft_for_test().is_some_and(|(_, p)| p == project)
+        });
+    }
+
+    fn composer(&self, cx: &mut TestAppContext) -> gpui_kit::Entity<crate::chat::ComposerForTest> {
+        let chat = cx.read(|cx| self.app.read(cx).chat_for_test());
+        cx.read(|cx| chat.read(cx).composer_for_test())
+    }
+
+    fn text(&self, cx: &mut TestAppContext) -> String {
+        self.labels(cx);
+        let composer = self.composer(cx);
+        cx.read(|cx| composer.read(cx).draft_text_for_test(cx))
+    }
+
+    fn model(&self, cx: &mut TestAppContext) -> Option<String> {
+        let chat = cx.read(|cx| self.app.read(cx).chat_for_test());
+        cx.read(|cx| chat.read(cx).current_model_selection(cx))
+            .map(|(_, model, _)| model)
+    }
+
+    fn error(&self, cx: &mut TestAppContext) -> Option<String> {
+        let chat = cx.read(|cx| self.app.read(cx).chat_for_test());
+        cx.read(|cx| chat.read(cx).error_for_test())
+    }
+
+    fn type_text(&self, cx: &mut TestAppContext, text: &str) {
+        super::type_into_composer(cx, self.window, &self.app, text);
+        cx.run_until_parked();
+    }
+
+    /// Sends the composer's draft as `Enter` does.
+    fn send(&self, cx: &mut TestAppContext) {
+        let composer = self.composer(cx);
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            composer.update(cx, |composer, cx| composer.submit(window, cx));
         })
         .expect("test window");
-    let draft_id = start.await.expect("opened General draft");
-    assert_eq!(
-        cx.read(|cx| app.read(cx).open_draft_for_test()),
-        Some((draft_id, "nick-scratch".to_owned()))
+        cx.run_until_parked();
+    }
+
+    fn press(&self, cx: &mut TestAppContext, keys: &str) {
+        let chat = cx.read(|cx| self.app.read(cx).chat_for_test());
+        cx.update_window(self.window, |_, window, cx| {
+            chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+            window.render_frame(cx);
+            window.press(keys, cx);
+            window.render_frame(cx);
+        })
+        .expect("test window");
+        cx.run_until_parked();
+    }
+
+    fn attach(&self, cx: &mut TestAppContext, name: &str) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"hello").expect("write temp file");
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            self.app.update(cx, |app, cx| {
+                app.attach_paths_to_composer(vec![path], window, cx)
+            });
+        })
+        .expect("test window");
+    }
+
+    fn files(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let composer = self.composer(cx);
+        cx.read(|cx| composer.read(cx).attachment_states_for_test())
+            .into_iter()
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    fn wait_for_file(&self, cx: &mut TestAppContext, state: &str) {
+        let reached = pump_until(cx, |cx| {
+            self.files(cx).iter().any(|file| file.starts_with(state))
+        });
+        assert!(reached, "no file is {state}: {:?}", self.files(cx));
+    }
+
+    /// Opens New thread and waits for the agent's General project.
+    fn new_thread(&self, cx: &mut TestAppContext) {
+        self.start_new_thread(cx);
+        self.wait_for_project(cx, "agent-scratch");
+    }
+
+    /// What `⌘N` and the sidebar's New thread do.
+    fn start_new_thread(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            self.app.update(cx, |app, cx| {
+                app.start_general_draft(Some(window), cx).detach()
+            });
+            window.render_frame(cx);
+        })
+        .expect("test window");
+        cx.run_until_parked();
+    }
+
+    fn assert_refused(&self, cx: &mut TestAppContext, machine: &str, draft: &str, text: &str) {
+        let error = self.error(cx).expect("an error");
+        assert!(
+            error.contains(machine),
+            "the error names {machine}: {error}"
+        );
+        assert_eq!(self.draft_id(cx), draft, "the draft stays open");
+        assert_eq!(self.text(cx), text, "the text stays");
+        assert!(
+            self.chip(cx).is_some_and(|chip| chip.starts_with(machine)),
+            "the draft stays on {machine}"
+        );
+    }
+}
+
+/// An Orbit Hub that answers the held-session reads of `environment` with `answer`, counted.
+struct SessionHub {
+    environment: String,
+    answer: (u16, serde_json::Value),
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl SessionHub {
+    /// The Hub hands out a session on `machine`.
+    fn session(environment: &str, machine: &Machine) -> std::sync::Arc<Self> {
+        Self::install(
+            environment,
+            200,
+            json!({"data": {
+                "environment_id": environment,
+                "url": machine.url.as_str().trim_end_matches('/'),
+                "token_type": "Bearer",
+                "access_token": "synthetic-session",
+                "expires_at": null,
+            }}),
+        )
+    }
+
+    fn install(environment: &str, status: u16, body: serde_json::Value) -> std::sync::Arc<Self> {
+        let hub = std::sync::Arc::new(Self {
+            environment: environment.to_owned(),
+            answer: (status, body),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        crate::orbit_sync::held_session_hub::install(environment, hub.clone());
+        hub
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn uninstall(&self) {
+        crate::orbit_sync::held_session_hub::clear(&self.environment);
+    }
+}
+
+impl conn_desktop::orbit::HubTransport for SessionHub {
+    fn send(
+        &self,
+        _request: conn_desktop::orbit::HubRequest,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<conn_desktop::orbit::HubResponse, conn_desktop::orbit::HubError>,
+    > {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = (self.answer.0, self.answer.1.to_string());
+        Box::pin(async move { Ok(conn_desktop::orbit::HubResponse { status, body }) })
+    }
+}
+
+/// The picker lists the fleet's Nodes, the primary connection among them, by the names Orbit
+/// gives their server ids, and no Instance. A fresh draft starts on the agent.
+#[gpui_kit::test]
+fn new_thread_machine_picker_lists_every_fleet_node(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
     );
+    let nodes = [
+        ("srv-1", &nick, false),
+        ("srv-2", &agent, true),
+        ("srv-3", &studio, false),
+    ];
+    let ui = FleetApp::mount(cx, &nodes, &["srv-2"]);
+    ui.new_thread(cx);
+    assert_eq!(ui.labels(cx), ["Machine: agent"]);
+    ui.click(cx, "Machine: agent");
+    assert_eq!(
+        ui.labels(cx),
+        [
+            "Machine: agent",
+            "Start on agent",
+            "Start on nick",
+            "Start on studio, not connected",
+        ]
+    );
+    ui.press(cx, "escape");
+    assert_eq!(ui.labels(cx), ["Machine: agent"], "Escape closes the menu");
+
+    // Without a primary agent (or with Orbit off) there is no choice: New thread stays on the
+    // primary connection.
+    let nodes = [("srv-1", &nick, false), ("srv-3", &studio, false)];
     cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.select_model("codex", "test-model", None, cx);
-            app.send_prompt("Help with Mini".into(), cx);
+        ui.app
+            .update(cx, |app, _| app.set_fleet_for_test(fleet_of(&nodes)))
+    });
+    ui.start_new_thread(cx);
+    ui.wait_for_project(cx, "nick-scratch");
+    assert_eq!(ui.labels(cx), Vec::<String>::new());
+    assert!(studio.launches().is_empty() && studio.saw("projects.ensureScratch") == 0);
+}
+
+/// A project draft keeps its project until the user picks a machine. The pick makes that same
+/// draft General there, with its text, and the project's next draft is another one.
+#[gpui_kit::test]
+fn new_thread_project_draft_turns_general_only_by_a_machine_pick(cx: &mut TestAppContext) {
+    let (nick, agent) = (Machine::start("nick"), Machine::start("agent"));
+    let ui = FleetApp::mount(
+        cx,
+        &[("nick", &nick, false), ("agent", &agent, true)],
+        &["agent"],
+    );
+    let open_project = |cx: &mut TestAppContext| {
+        cx.update_window(ui.window, |_, window, cx| {
+            ui.app.update(cx, |app, cx| {
+                app.open_project_draft("proj-other".to_owned(), Some(window), cx)
+            })
+        })
+        .expect("test window")
+    };
+    let draft = open_project(cx);
+    ui.type_text(cx, "Fix the build");
+    assert_eq!(ui.chip(cx).as_deref(), Some("nick"), "where the project is");
+    assert_eq!(
+        ui.draft(cx),
+        Some((draft.clone(), "proj-other".to_owned())),
+        "showing the picker changes nothing"
+    );
+
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+    assert_eq!(ui.draft_id(cx), draft, "the same draft");
+    assert_eq!(ui.text(cx), "Fix the build");
+    assert_ne!(
+        open_project(cx),
+        draft,
+        "the project has its own next draft"
+    );
+    assert_eq!(ui.text(cx), "");
+}
+
+/// A Node this app has no session with yet: the pick reads one from the Hub, connects, makes its
+/// General project and shows its catalog. The one launch, and the follow-up, go there.
+#[gpui_kit::test]
+fn new_thread_picking_an_unlinked_machine_connects_and_launches_only_there(
+    cx: &mut TestAppContext,
+) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let hub = SessionHub::session("srv-unlinked", &studio);
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", &nick, false),
+            ("agent", &agent, true),
+            ("srv-unlinked", &studio, false),
+        ],
+        &["agent"],
+    );
+    ui.new_thread(cx);
+    let draft = ui.draft_id(cx);
+    ui.type_text(cx, "Help with studio");
+    assert_eq!(ui.model(cx).as_deref(), Some("agent-model"));
+    // A choice made on the agent must not follow the draft.
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            let mut options = serde_json::Map::new();
+            options.insert("effort".to_owned(), json!("agent-only"));
+            app.select_model("codex", "agent-pick", Some(&options), cx);
         })
     });
-    let launch = primary_launch.recv().await.expect("launch on the primary");
-    assert_eq!(launch["projectId"], "nick-scratch");
+
+    ui.pick(cx, "studio, not connected");
+    ui.wait_for_project(cx, "studio-scratch");
+    ui.wait(cx, "studio's catalog", |app, cx| {
+        let chat = app.chat_for_test();
+        chat.read(cx)
+            .current_model_selection(cx)
+            .is_some_and(|(_, model, options)| model == "studio-model" && options.is_none())
+    });
+    hub.uninstall();
+    assert_eq!(hub.reads(), 1);
+    assert_eq!(ui.chip(cx).as_deref(), Some("studio"));
+    assert_eq!(ui.draft_id(cx), draft);
+    assert_eq!(ui.text(cx), "Help with studio");
+
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("studio-thread")
+    });
+    let launches = studio.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0]["projectId"], "studio-scratch");
+    assert_eq!(launches[0]["initialMessage"]["text"], "Help with studio");
+    assert_eq!(launches[0]["modelSelection"]["model"], "studio-model");
+    assert_eq!(launches[0]["modelSelection"]["options"], json!(null));
+    assert!(nick.launches().is_empty() && agent.launches().is_empty());
+
+    ui.type_text(cx, "And one more thing");
+    ui.send(cx);
+    assert!(
+        pump_until(cx, |_| studio.saw("orchestration.dispatchCommand") > 0),
+        "the follow-up goes to studio"
+    );
+    assert_eq!(nick.saw("orchestration.dispatchCommand"), 0);
+    assert_eq!(agent.saw("orchestration.dispatchCommand"), 0);
+    assert_eq!(ui.chip(cx), None, "a launched thread stays where it is");
+}
+
+/// Picks made while General projects are still being looked up: a late answer of a machine that
+/// was left changes nothing, and Send launches on the last pick, even before its answer.
+#[gpui_kit::test]
+fn new_thread_only_the_last_picked_machine_launches(cx: &mut TestAppContext) {
+    let (nick, agent, studio, mini) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+        Machine::start("mini"),
+    );
+    for machine in [&agent, &studio, &mini] {
+        machine.hold_scratch.send_replace(true);
+    }
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", &nick, false),
+            ("agent", &agent, true),
+            ("studio", &studio, false),
+            ("mini", &mini, false),
+        ],
+        &["agent", "studio", "mini"],
+    );
+    ui.start_new_thread(cx);
+    ui.type_text(cx, "Only once");
+    assert_eq!(ui.chip(cx).as_deref(), Some("agent"), "usable at once");
+    ui.pick(cx, "studio");
+    assert!(pump_until(cx, |_| studio.saw("projects.ensureScratch") == 1));
+    ui.pick(cx, "mini");
+    assert!(pump_until(cx, |_| mini.saw("projects.ensureScratch") == 1));
+
+    agent.hold_scratch.send_replace(false);
+    studio.hold_scratch.send_replace(false);
+    let_answers_land(cx);
+    assert_eq!(
+        ui.draft(cx).map(|(_, project)| project).as_deref(),
+        Some(""),
+        "the machines that were left name no project"
+    );
+    assert_eq!(ui.model(cx).as_deref(), Some("mini-model"));
+
+    ui.send(cx);
+    mini.hold_scratch.send_replace(false);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("mini-thread")
+    });
+    assert_eq!(mini.launches().len(), 1);
+    assert_eq!(mini.launches()[0]["projectId"], "mini-scratch");
+    assert_eq!(mini.launches()[0]["initialMessage"]["text"], "Only once");
+    for machine in [&nick, &agent, &studio] {
+        assert!(machine.launches().is_empty(), "{}", machine.name);
+    }
+}
+
+/// Every fresh General draft starts on the agent: New thread, New thread from the header of a
+/// General thread on another machine, and settling or deleting the last such thread. A draft
+/// reopened from the sidebar keeps its machine.
+#[gpui_kit::test]
+fn new_thread_from_general_on_another_machine_starts_on_the_agent(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", &nick, false),
+            ("agent", &agent, true),
+            ("studio", &studio, false),
+        ],
+        &["agent", "studio"],
+    );
+    ui.new_thread(cx);
+    ui.pick(cx, "studio");
+    ui.wait_for_project(cx, "studio-scratch");
+    ui.type_text(cx, "For studio");
+    let on_studio = ui.draft_id(cx);
+    ui.new_thread(cx);
+    assert_ne!(ui.draft_id(cx), on_studio, "a fresh draft");
+    assert_eq!(
+        (ui.chip(cx).as_deref(), ui.text(cx).as_str()),
+        (Some("agent"), "")
+    );
+    cx.update_window(ui.window, |_, window, cx| {
+        ui.app
+            .update(cx, |app, cx| app.open_draft(&on_studio, Some(window), cx))
+    })
+    .expect("test window");
+    assert_eq!(ui.chip(cx).as_deref(), Some("studio"));
+    assert_eq!(ui.text(cx), "For studio");
+
+    // General threads on studio, the only ones in the list.
+    let general_on_studio = || {
+        let mut shell = kitchen_sink_shell();
+        shell.projects[0].id = "studio-scratch".to_owned();
+        shell.projects[0].title = "No project".to_owned();
+        shell.projects[0].workspace_root = "/scratch/studio".to_owned();
+        shell.threads.retain(|t| t.id == "thread-selected");
+        shell.threads[0].project_id = "studio-scratch".to_owned();
+        shell
+    };
+    let open_thread = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            ui.app.update(cx, |app, cx| {
+                app.set_shell(conn_state::ShellState::default(), cx);
+                app.add_linked_shell_for_test("studio", "studio", general_on_studio(), cx);
+                app.select_thread("thread-selected", cx);
+                assert_eq!(
+                    app.linked_environment_of_thread("thread-selected"),
+                    Some("studio")
+                );
+            })
+        });
+        cx.run_until_parked();
+    };
+    let on_agent = |cx: &mut TestAppContext, how: &str| {
+        ui.wait_for_project(cx, "agent-scratch");
+        assert_eq!(ui.chip(cx).as_deref(), Some("agent"), "{how}");
+    };
+
+    open_thread(cx);
+    // What the next start knows of studio before it answers.
+    let saved = cx
+        .read(|cx| ui.app.read(cx).linked_snapshot_for_test("studio"))
+        .and_then(|bytes| conn_state::environments::LinkedShellSnapshot::from_json(&bytes))
+        .expect("a saved shell");
+    assert_eq!(
+        saved.scratch_workspace_root.as_deref(),
+        Some("/scratch/studio")
+    );
+    ui.click(cx, "New thread in No project");
+    on_agent(cx, "New thread in the header");
+
+    open_thread(cx);
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.settle_thread("thread-selected".to_owned(), true, cx)
+        })
+    });
+    on_agent(cx, "settling the last thread");
+
+    open_thread(cx);
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.delete_thread_for_test("thread-selected", cx)
+        })
+    });
+    on_agent(cx, "deleting the last thread");
+
+    // Listed again after its link was off, the shell is still saved with its General folder,
+    // which studio's config named before.
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("studio", false, cx);
+            app.set_linked_environment_enabled("studio", true, cx);
+            app.add_linked_shell_for_test("studio", "studio", general_on_studio(), cx);
+        })
+    });
+    let saved = cx
+        .read(|cx| ui.app.read(cx).linked_snapshot_for_test("studio"))
+        .and_then(|bytes| conn_state::environments::LinkedShellSnapshot::from_json(&bytes))
+        .expect("a saved shell");
+    assert_eq!(
+        saved.scratch_workspace_root.as_deref(),
+        Some("/scratch/studio")
+    );
+}
+
+/// An agent Node nobody can reach: New thread still opens on it, Send says so by name and
+/// launches nowhere, and the picker moves the same draft to a machine that is there.
+#[gpui_kit::test]
+fn new_thread_never_leaves_an_unreachable_agent_node_by_itself(cx: &mut TestAppContext) {
+    let (nick, agent) = (Machine::start("nick"), Machine::start("agent"));
+    agent.down.send_replace(true);
+    let nodes = [("nick", &nick, false), ("agent", &agent, true)];
+    let ui = FleetApp::mount(cx, &nodes, &[]);
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.connect_linked_for_test("agent", agent.config(), cx)
+        })
+    });
+    ui.start_new_thread(cx);
+    let draft = ui.draft_id(cx);
+    ui.type_text(cx, "Do not lose this");
+    ui.wait(cx, "the offline agent", |app, cx| {
+        let chat = app.chat_for_test();
+        chat.read(cx)
+            .error_for_test()
+            .is_some_and(|error| error.contains("agent is offline"))
+    });
+    ui.send(cx);
+    ui.assert_refused(cx, "agent", &draft, "Do not lose this");
+    assert!(nick.launches().is_empty());
+    assert_eq!(nick.saw("projects.ensureScratch"), 0);
+
+    ui.pick(cx, "nick");
+    ui.wait_for_project(cx, "nick-scratch");
+    assert_eq!(ui.error(cx), None);
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("nick-thread")
+    });
+    assert_eq!(nick.launches().len(), 1);
+    assert_eq!(
+        nick.launches()[0]["initialMessage"]["text"],
+        "Do not lose this"
+    );
+    assert_eq!(nick.launches()[0]["modelSelection"]["model"], "nick-model");
+    assert!(agent.launches().is_empty());
+}
+
+/// The machine goes away between the pick and Send, then leaves the fleet: each time Send names
+/// it, keeps the draft there and launches nowhere, until another machine is picked.
+#[gpui_kit::test]
+fn new_thread_refuses_a_machine_that_left_before_send(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", &nick, false),
+            ("agent", &agent, true),
+            ("studio", &studio, false),
+        ],
+        &["agent", "studio"],
+    );
+    ui.new_thread(cx);
+    ui.pick(cx, "studio");
+    ui.wait_for_project(cx, "studio-scratch");
+    let draft = ui.draft_id(cx);
+    ui.type_text(cx, "Keep me");
+
+    studio.down.send_replace(true);
+    ui.wait(cx, "the disconnect", |app, _| {
+        !app.linked_connected_for_test("studio")
+    });
+    ui.send(cx);
+    ui.assert_refused(cx, "studio", &draft, "Keep me");
+    assert_eq!(ui.chip(cx).as_deref(), Some("studio, offline"));
+
+    studio.down.send_replace(false);
+    ui.wait(cx, "the reconnect", |app, _| {
+        app.linked_connected_for_test("studio")
+    });
+    assert_eq!(ui.error(cx), None, "the error goes with the outage");
+
+    // Orbit takes the machine out of the fleet; its connection may still stand.
+    let left = [("nick", &nick, false), ("agent", &agent, true)];
+    cx.update(|cx| {
+        ui.app
+            .update(cx, |app, _| app.set_fleet_for_test(fleet_of(&left)))
+    });
+    ui.send(cx);
+    ui.assert_refused(cx, "studio", &draft, "Keep me");
+    for machine in [&nick, &agent, &studio] {
+        assert!(machine.launches().is_empty(), "{}", machine.name);
+    }
+
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("agent-thread")
+    });
+    assert_eq!(agent.launches().len(), 1);
+    assert_eq!(agent.launches()[0]["initialMessage"]["text"], "Keep me");
+    assert!(nick.launches().is_empty() && studio.launches().is_empty());
+}
+
+/// A machine whose link the user turned off can't be picked, and a draft already on it opens no
+/// connection and launches nowhere.
+#[gpui_kit::test]
+fn new_thread_respects_a_turned_off_link(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let hub = SessionHub::session("srv-off", &studio);
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", &nick, false),
+            ("agent", &agent, true),
+            ("srv-off", &studio, false),
+        ],
+        &["agent", "srv-off"],
+    );
+    ui.new_thread(cx);
+    ui.pick(cx, "studio");
+    ui.wait_for_project(cx, "studio-scratch");
+    let draft = ui.draft_id(cx);
+    ui.type_text(cx, "Not there");
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("srv-off", false, cx)
+        })
+    });
+    ui.send(cx);
+    ui.assert_refused(cx, "studio", &draft, "Not there");
+    assert!(
+        ui.error(cx)
+            .is_some_and(|error| error.contains("turned off")),
+    );
+
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+    ui.pick(cx, "studio, turned off");
+    let_answers_land(cx);
+    assert!(
+        ui.chip(cx).is_some_and(|chip| chip == "agent"),
+        "the row does nothing"
+    );
+    hub.uninstall();
+    assert_eq!(hub.reads(), 0, "no session was asked for");
+    assert!(!cx.read(|cx| ui.app.read(cx).linked_connected_for_test("srv-off")));
+    for machine in [&nick, &agent, &studio] {
+        assert!(machine.launches().is_empty(), "{}", machine.name);
+    }
+}
+
+/// What the Hub or a server answers can quote a credential: the error names the machine and
+/// never shows it.
+#[gpui_kit::test]
+fn new_thread_machine_errors_never_show_credentials(cx: &mut TestAppContext) {
+    const CANARY: &str = "synthetic-canary-credential";
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let hub = SessionHub::install(
+        "srv-refused",
+        403,
+        json!({"error": {"code": "auth.forbidden", "message": format!("Bearer {CANARY}")}}),
+    );
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", &nick, false),
+            ("agent", &agent, true),
+            ("srv-refused", &studio, false),
+        ],
+        &["agent"],
+    );
+    ui.new_thread(cx);
+    let draft = ui.draft_id(cx);
+    ui.type_text(cx, "Say it plainly");
+    ui.pick(cx, "studio, not connected");
+    ui.wait(cx, "the failed pairing", |app, cx| {
+        let chat = app.chat_for_test();
+        chat.read(cx).error_for_test().is_some()
+    });
+    ui.assert_refused(cx, "studio", &draft, "Say it plainly");
+    assert!(!ui.error(cx).is_some_and(|error| error.contains(CANARY)));
+    hub.uninstall();
+    ui.send(cx);
+    ui.assert_refused(cx, "studio", &draft, "Say it plainly");
+    assert!(!ui.error(cx).is_some_and(|error| error.contains(CANARY)));
+
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+    *agent.refuse_launch.lock().expect("refusal") =
+        Some(format!("upstream said 401 for Bearer {CANARY}"));
+    ui.send(cx);
+    ui.wait(cx, "the refused launch", |app, cx| {
+        let chat = app.chat_for_test();
+        chat.read(cx).error_for_test().is_some()
+    });
+    ui.assert_refused(cx, "agent", &draft, "Say it plainly");
+    let error = ui.error(cx).expect("an error");
+    assert!(error.contains("upstream said 401"), "{error}");
+    assert!(!error.contains(CANARY), "{error}");
+    assert!(nick.launches().is_empty() && studio.launches().is_empty());
+}
+
+/// New thread before Orbit listed the fleet: nothing launches on the primary connection in the
+/// meantime, and the draft moves to the agent once Orbit names it.
+#[gpui_kit::test]
+fn new_thread_opened_before_orbit_answers_moves_to_the_agent(cx: &mut TestAppContext) {
+    let (nick, agent) = (Machine::start("nick"), Machine::start("agent"));
+    let nodes = [("nick", &nick, false), ("agent", &agent, true)];
+    let ui = FleetApp::mount(cx, &nodes, &["agent"]);
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.set_fleet_for_test(conn_desktop::orbit::OrbitFleet::default());
+            app.await_fleet_for_test(None, cx);
+        })
+    });
+    ui.start_new_thread(cx);
+    ui.wait_for_project(cx, "nick-scratch");
+    let draft = ui.draft_id(cx);
+    ui.type_text(cx, "Early bird");
+    ui.send(cx);
+    assert!(ui.error(cx).is_some_and(|error| error.contains("Orbit")));
+    assert_eq!(ui.text(cx), "Early bird");
+    assert!(nick.launches().is_empty());
+
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.await_fleet_for_test(Some(fleet_of(&nodes)), cx)
+        })
+    });
+    ui.wait_for_project(cx, "agent-scratch");
+    assert_eq!(ui.draft_id(cx), draft);
+    assert_eq!(ui.text(cx), "Early bird");
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("agent-thread")
+    });
+    assert!(nick.launches().is_empty());
+}
+
+/// The profile read Settings › Sync now makes on a Hub whose registries do not answer.
+fn read_with_registries_down(node: &str) -> crate::orbit_sync::OrbitFetchResult {
+    let hub = std::sync::Arc::new(SessionHub {
+        environment: String::new(),
+        answer: (
+            503,
+            json!({"error": {"code": "unavailable", "message": "down"}}),
+        ),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let node = fleet_read(node, conn_desktop::orbit::OrbitFleet::default()).node;
+    RT.block_on(crate::orbit_sync::read_after_me(
+        hub,
+        node,
+        0,
+        None,
+        crate::orbit_sync::ProfileTrigger::Settings,
+    ))
+    .expect("the profile read itself succeeds")
+}
+
+/// A profile read that listed `fleet`.
+fn fleet_read(
+    node: &str,
+    fleet: conn_desktop::orbit::OrbitFleet,
+) -> crate::orbit_sync::OrbitFetchResult {
+    let mut read = crate::app::late_connect_cache_tests::orbit_fetch(Vec::new(), node);
+    read.fleet = Some(fleet);
+    read
+}
+
+/// A fleet read that failed says nothing of the agent: the known one stays, and General never
+/// turns to the primary connection. A read that did list no agent keeps General there.
+#[gpui_kit::test]
+fn new_thread_keeps_the_agent_through_a_failed_fleet_read(cx: &mut TestAppContext) {
+    let (nick, agent) = (Machine::start("nick"), Machine::start("agent"));
+    let nodes = [("nick", &nick, false), ("agent", &agent, true)];
+    let ui = FleetApp::mount(cx, &nodes, &["agent"]);
+    let finish = |cx: &mut TestAppContext, read| {
+        cx.update(|cx| {
+            ui.app
+                .update(cx, |app, cx| app.finish_profile_read_for_test(Ok(read), cx))
+        });
+    };
+    finish(cx, fleet_read("nick", fleet_of(&nodes)));
+    finish(cx, read_with_registries_down("nick"));
+
+    ui.new_thread(cx);
+    assert_eq!(ui.chip(cx).as_deref(), Some("agent"));
+    ui.type_text(cx, "Still the agent");
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("agent-thread")
+    });
+    assert_eq!(agent.launches().len(), 1);
+    assert!(nick.launches().is_empty());
+
+    finish(cx, fleet_read("nick", fleet_of(&nodes[..1])));
+    ui.start_new_thread(cx);
+    ui.wait_for_project(cx, "nick-scratch");
+    assert_eq!(ui.chip(cx), None, "no agent, nothing to choose");
+    ui.type_text(cx, "No agent here");
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("nick-thread")
+    });
+    assert_eq!(nick.launches().len(), 1);
+}
+
+/// The first reads after a start fail, the registries alone or the whole profile: nothing is
+/// known of an agent, so Send waits for Orbit, until the user picks the primary connection.
+#[gpui_kit::test]
+fn new_thread_waits_for_orbit_after_failed_first_reads(cx: &mut TestAppContext) {
+    let (nick, agent) = (Machine::start("nick"), Machine::start("agent"));
+    let ui = FleetApp::mount(
+        cx,
+        &[("nick", &nick, false), ("agent", &agent, true)],
+        &["agent"],
+    );
+    cx.update(|cx| {
+        ui.app
+            .update(cx, |app, cx| app.await_fleet_for_test(None, cx))
+    });
+    ui.start_new_thread(cx);
+    ui.wait_for_project(cx, "nick-scratch");
+    let draft = ui.draft_id(cx);
+    ui.type_text(cx, "Not on nick");
+    let unreachable = conn_desktop::orbit::ProfileError::Unreachable("down".to_owned());
+    for outcome in [Ok(read_with_registries_down("nick")), Err(unreachable)] {
+        cx.update(|cx| {
+            ui.app.update(cx, |app, cx| {
+                app.finish_profile_read_for_test(outcome, cx);
+                // The test build runs with Orbit off, which another Hub identity would restore.
+                app.await_fleet_for_test(None, cx);
+            })
+        });
+        assert_eq!(ui.chip(cx).as_deref(), Some("Waiting for Orbit"));
+        ui.send(cx);
+        assert!(ui.error(cx).is_some_and(|error| error.contains("Orbit")));
+        assert_eq!(ui.draft_id(cx), draft);
+        assert_eq!(ui.text(cx), "Not on nick");
+    }
+    let_answers_land(cx);
+    assert!(nick.launches().is_empty() && agent.launches().is_empty());
+
+    ui.pick(cx, "nick");
+    ui.wait_for_project(cx, "nick-scratch");
+    assert_eq!(ui.chip(cx).as_deref(), Some("nick"));
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("nick-thread")
+    });
+    assert_eq!(nick.launches().len(), 1);
+}
+
+/// The fleet's only Node is the agent and the primary connection. Orbit removes it while its
+/// socket stays open: the draft on it launches nothing, and moves on once Orbit lists another.
+#[gpui_kit::test]
+fn new_thread_refuses_the_last_machine_orbit_removed(cx: &mut TestAppContext) {
+    let (agent, studio) = (Machine::start("agent"), Machine::start("studio"));
+    let ui = FleetApp::mount(cx, &[("agent", &agent, true)], &[]);
+    ui.new_thread(cx);
+    let draft = ui.draft_id(cx);
+    ui.type_text(cx, "Keep this one");
+    let list = |cx: &mut TestAppContext, fleet| {
+        cx.update(|cx| {
+            ui.app
+                .update(cx, |app, cx| app.await_fleet_for_test(Some(fleet), cx))
+        });
+    };
+    list(cx, conn_desktop::orbit::OrbitFleet::default());
+    assert!(cx.read(|cx| ui.app.read(cx).primary_connected_for_test()));
+    ui.send(cx);
+    ui.assert_refused(cx, "agent", &draft, "Keep this one");
+    assert_eq!(ui.chip(cx).as_deref(), Some("agent, unavailable"));
+    let_answers_land(cx);
+    assert!(agent.launches().is_empty());
+
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.connect_linked_for_test("studio", studio.config(), cx)
+        })
+    });
+    list(cx, fleet_of(&[("studio", &studio, false)]));
+    ui.wait(cx, "studio", |app, _| {
+        app.linked_connected_for_test("studio")
+    });
+    ui.pick(cx, "studio");
+    ui.wait_for_project(cx, "studio-scratch");
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("studio-thread")
+    });
+    assert_eq!(
+        studio.launches()[0]["initialMessage"]["text"],
+        "Keep this one"
+    );
+    assert!(agent.launches().is_empty());
+}
+
+/// How a saved shell lists the project of its one thread.
+#[derive(Clone, Copy)]
+struct SavedProject {
+    title: &'static str,
+    folder: &'static str,
+    icon: Option<&'static str>,
+    repository: bool,
+    /// The General folder saved with the shell; none in a file of an older version.
+    scratch_root: Option<&'static str>,
+}
+
+const PLAIN: SavedProject = SavedProject {
+    title: "Odds and ends",
+    folder: "/srv/studio",
+    icon: None,
+    repository: false,
+    scratch_root: None,
+};
+
+/// Lists studio from a saved shell only, as a start does before studio answers, and opens its
+/// one thread.
+fn open_saved_thread(ui: &FleetApp, cx: &mut TestAppContext, project: SavedProject) {
+    let mut shell = kitchen_sink_shell();
+    let mut row = conn_contract::to_json(&shell.projects[0]);
+    row["id"] = json!("studio-project");
+    row["title"] = json!(project.title);
+    row["workspaceRoot"] = json!(project.folder);
+    if let Some(icon) = project.icon {
+        row["projectIcon"] = json!({"kind": "lucide", "name": icon, "color": "gray"});
+    }
+    if project.repository {
+        row["repositoryIdentity"] = json!({
+            "canonicalKey": "github.com/acme/studio",
+            "locator": {
+                "source": "git-remote",
+                "remoteName": "origin",
+                "remoteUrl": "https://github.com/acme/studio.git",
+            },
+        });
+    }
+    shell.projects = vec![conn_contract::from_json(row).expect("a project row")];
+    shell.threads.retain(|t| t.id == "thread-selected");
+    shell.threads[0].project_id = "studio-project".to_owned();
+    let mut saved =
+        conn_state::environments::LinkedShellSnapshot::capture("studio", "studio", &shell);
+    saved.scratch_workspace_root = project.scratch_root.map(str::to_owned);
+    let bytes = saved.to_json().expect("serializes");
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("studio", false, cx);
+            app.set_linked_environment_enabled("studio", true, cx);
+            app.set_shell(conn_state::ShellState::default(), cx);
+            app.restore_linked_snapshot_for_test(&bytes, cx);
+            app.select_thread("thread-selected", cx);
+            assert_eq!(
+                app.linked_environment_of_thread("thread-selected"),
+                Some("studio")
+            );
+        })
+    });
+    cx.run_until_parked();
+}
+
+/// A start lists studio's saved threads while studio is away, so its config is not known. A
+/// General thread there leads New thread to the agent, told by the saved scratch folder or, in a
+/// file of an older version, by any mark the server gave General, also after a rename. A
+/// project's thread leads to its project. The same holds after the last such thread is deleted.
+#[gpui_kit::test]
+fn new_thread_from_a_cached_general_thread_starts_on_the_agent(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", &nick, false),
+            ("agent", &agent, true),
+            ("studio", &studio, false),
+        ],
+        &["agent"],
+    );
+    let general = [
+        SavedProject {
+            scratch_root: Some("/srv/studio"),
+            ..PLAIN
+        },
+        SavedProject {
+            title: "No project",
+            ..PLAIN
+        },
+        // Renamed, with the icon the server gave it, or in the server's default folder.
+        SavedProject {
+            icon: Some("message-square-dashed"),
+            ..PLAIN
+        },
+        SavedProject {
+            folder: "/Users/studio/.conn/scratch",
+            ..PLAIN
+        },
+    ];
+    let projects = [
+        PLAIN,
+        SavedProject {
+            title: "No project",
+            scratch_root: Some("/scratch/other"),
+            ..PLAIN
+        },
+        SavedProject {
+            folder: "/Users/studio/code/scratch",
+            repository: true,
+            ..PLAIN
+        },
+    ];
+    for (saved, is_general) in general
+        .into_iter()
+        .map(|saved| (saved, true))
+        .chain(projects.into_iter().map(|saved| (saved, false)))
+    {
+        for from_header in [true, false] {
+            open_saved_thread(&ui, cx, saved);
+            if from_header {
+                ui.click(cx, &format!("New thread in {}", saved.title));
+            } else {
+                cx.update(|cx| {
+                    ui.app.update(cx, |app, cx| {
+                        app.delete_thread_for_test("thread-selected", cx)
+                    })
+                });
+            }
+            let (project, chip) = if is_general {
+                ("agent-scratch", "agent")
+            } else {
+                ("studio-project", "studio, not connected")
+            };
+            ui.wait_for_project(cx, project);
+            assert_eq!(
+                ui.chip(cx).as_deref(),
+                Some(chip),
+                "{} in {}, header {from_header}",
+                saved.title,
+                saved.folder
+            );
+        }
+    }
+    assert_eq!(studio.saw("projects.ensureScratch"), 0);
+}
+
+/// The whole way of a restart: studio's server named its General project while it was connected,
+/// and that is saved with its shell. After the start studio is away, its config never comes and
+/// nothing asks it for General, yet its General thread leads New thread to the agent. The project
+/// has a new name and is not in the configured folder: only its saved identity tells it. The
+/// project beside it, which even has General's old name, stays a project.
+#[gpui_kit::test]
+fn new_thread_from_a_saved_general_thread_needs_no_config(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let nodes = [
+        ("nick", &nick, false),
+        ("agent", &agent, true),
+        ("studio", &studio, false),
+    ];
+    let mut shell = kitchen_sink_shell();
+    let row = |id: &str, title: &str, folder: &str| {
+        let mut row = conn_contract::to_json(&kitchen_sink_shell().projects[0]);
+        row["id"] = json!(id);
+        row["title"] = json!(title);
+        row["workspaceRoot"] = json!(folder);
+        conn_contract::from_json(row).expect("a project row")
+    };
+    shell.projects = vec![
+        row("studio-scratch", "Odds and ends", "/srv/odds"),
+        row("studio-app", "No project", "/srv/app"),
+    ];
+    shell
+        .threads
+        .retain(|t| ["thread-selected", "thread-pinned"].contains(&t.id.as_str()));
+    for thread in &mut shell.threads {
+        thread.project_id = match thread.id.as_str() {
+            "thread-selected" => "studio-scratch".to_owned(),
+            _ => "studio-app".to_owned(),
+        };
+    }
+
+    // The last session: a General draft on studio made its server name the project.
+    let before = FleetApp::mount(cx, &nodes, &["agent", "studio"]);
+    before.new_thread(cx);
+    before.pick(cx, "studio");
+    before.wait_for_project(cx, "studio-scratch");
+    let saved = cx.update(|cx| {
+        before.app.update(cx, |app, cx| {
+            app.add_linked_shell_for_test("studio", "studio", shell, cx);
+            app.linked_snapshot_for_test("studio")
+                .expect("a saved shell")
+        })
+    });
+    let saved = conn_state::environments::LinkedShellSnapshot::from_json(&saved)
+        .expect("a readable snapshot");
+    assert_eq!(saved.scratch_project_id.as_deref(), Some("studio-scratch"));
+    let (asked, configs) = (
+        studio.saw("projects.ensureScratch"),
+        studio.saw("subscribeServerConfig"),
+    );
+
+    // The next one: only the agent answers.
+    let after = FleetApp::mount(cx, &nodes, &["agent"]);
+    for (thread, project, title) in [
+        ("thread-selected", "agent-scratch", "Odds and ends"),
+        ("thread-pinned", "studio-app", "No project"),
+    ] {
+        for from_header in [true, false] {
+            let mut saved = saved.clone();
+            // The last thread there, so that leaving it plans a new one.
+            saved.threads.retain(|t| t.id == thread);
+            let bytes = saved.to_json().expect("serializes");
+            cx.update(|cx| {
+                after.app.update(cx, |app, cx| {
+                    app.set_linked_environment_enabled("studio", false, cx);
+                    app.set_linked_environment_enabled("studio", true, cx);
+                    app.set_shell(conn_state::ShellState::default(), cx);
+                    app.restore_linked_snapshot_for_test(&bytes, cx);
+                    app.select_thread(thread, cx);
+                    assert_eq!(app.linked_environment_of_thread(thread), Some("studio"));
+                    assert!(app.environment_catalog(Some("studio")).is_none());
+                })
+            });
+            cx.run_until_parked();
+            if from_header {
+                after.click(cx, &format!("New thread in {title}"));
+            } else {
+                cx.update(|cx| {
+                    after
+                        .app
+                        .update(cx, |app, cx| app.delete_thread_for_test(thread, cx))
+                });
+            }
+            after.wait_for_project(cx, project);
+            let chip = after.chip(cx).expect("the machine chip");
+            assert_eq!(
+                chip.starts_with("agent"),
+                project == "agent-scratch",
+                "{thread}, header {from_header}: {chip}"
+            );
+        }
+    }
+    assert_eq!(studio.saw("projects.ensureScratch"), asked);
+    assert_eq!(studio.saw("subscribeServerConfig"), configs);
+}
+
+/// An older file whose project bears no mark at all: its draft can't launch before studio says
+/// which project is General. If it is this one, the draft goes to the agent with its text;
+/// otherwise it stays in its project and launches there.
+#[gpui_kit::test]
+fn new_thread_beside_an_unproven_project_settles_once_its_machine_answers(cx: &mut TestAppContext) {
+    for (folder, is_general) in [("/scratch/studio", true), ("/srv/studio", false)] {
+        let (nick, agent, studio) = (
+            Machine::start("nick"),
+            Machine::start("agent"),
+            Machine::start("studio"),
+        );
+        let ui = FleetApp::mount(
+            cx,
+            &[
+                ("nick", &nick, false),
+                ("agent", &agent, true),
+                ("studio", &studio, false),
+            ],
+            &["agent"],
+        );
+        open_saved_thread(&ui, cx, SavedProject { folder, ..PLAIN });
+        ui.click(cx, "New thread in Odds and ends");
+        let draft = ui.draft_id(cx);
+        ui.type_text(cx, "Wait for studio");
+        ui.send(cx);
+        ui.assert_refused(cx, "studio", &draft, "Wait for studio");
+
+        // Studio answers. Its config names `/scratch/studio` as General's folder.
+        cx.update(|cx| {
+            ui.app.update(cx, |app, cx| {
+                app.connect_linked_for_test("studio", studio.config(), cx)
+            })
+        });
+        ui.wait(cx, "studio's config", |app, _| {
+            app.linked_connected_for_test("studio")
+                && app
+                    .environment_catalog(Some("studio"))
+                    .is_some_and(|catalog| catalog.default_model().is_some())
+        });
+        let (on, elsewhere, project) = if is_general {
+            (&agent, &studio, "agent-scratch")
+        } else {
+            (&studio, &agent, "studio-project")
+        };
+        ui.wait_for_project(cx, project);
+        assert_eq!(ui.chip(cx).as_deref(), Some(on.name));
+        assert_eq!(ui.draft_id(cx), draft, "the same draft");
+        assert_eq!(ui.text(cx), "Wait for studio");
+        ui.send(cx);
+        assert!(
+            pump_until(cx, |_| on.launches().len() == 1),
+            "launched on {}",
+            on.name
+        );
+        assert_eq!(on.launches()[0]["projectId"], project);
+        assert!(elsewhere.launches().is_empty() && nick.launches().is_empty());
+    }
+}
+
+/// Turning off the link behind a project draft takes the project off the list, not the draft off
+/// its machine: Send names the machine and reaches no server until the user picks another one.
+#[gpui_kit::test]
+fn new_thread_project_draft_stays_home_when_its_link_is_turned_off(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", &nick, false),
+            ("agent", &agent, true),
+            ("srv-home", &studio, false),
+        ],
+        &["agent", "srv-home"],
+    );
+    let mut shell = kitchen_sink_shell();
+    shell.projects[0].id = "proj-studio".to_owned();
+    shell.projects[0].title = "studio-app".to_owned();
+    shell.threads.clear();
+    let draft = cx
+        .update_window(ui.window, |_, window, cx| {
+            ui.app.update(cx, |app, cx| {
+                app.add_linked_shell_for_test("srv-home", "studio", shell, cx);
+                let draft = app.open_project_draft("proj-studio".to_owned(), Some(window), cx);
+                app.select_model("codex", "studio-pick", None, cx);
+                draft
+            })
+        })
+        .expect("test window");
+    ui.type_text(cx, "For the studio app");
+    assert_eq!(ui.chip(cx).as_deref(), Some("studio"));
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("srv-home", false, cx);
+            assert_eq!(app.linked_environment_of_project("proj-studio"), None);
+        })
+    });
+    ui.send(cx);
+    ui.assert_refused(cx, "studio", &draft, "For the studio app");
+    assert!(
+        ui.error(cx)
+            .is_some_and(|error| error.contains("turned off"))
+    );
+    assert_eq!(
+        ui.draft(cx),
+        Some((draft.clone(), "proj-studio".to_owned())),
+        "its project stays"
+    );
+    let_answers_land(cx);
+    for machine in [&nick, &agent, &studio] {
+        assert!(machine.launches().is_empty(), "{}", machine.name);
+    }
+
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+    assert_eq!(ui.draft_id(cx), draft);
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("agent-thread")
+    });
+    let launches = agent.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0]["modelSelection"]["model"], "agent-model");
+    assert!(nick.launches().is_empty() && studio.launches().is_empty());
+}
+
+const MARKED: &str = "Attachment not on this machine: remove and reattach";
+const LOCKED: &str = "studio. Remove the attached files to switch machines";
+
+/// Studio beside the agent, with an empty draft on studio.
+fn mount_on_studio(
+    cx: &mut TestAppContext,
+    nick: &Machine,
+    agent: &Machine,
+    studio: &Machine,
+) -> FleetApp {
+    let ui = FleetApp::mount(
+        cx,
+        &[
+            ("nick", nick, false),
+            ("agent", agent, true),
+            ("studio", studio, false),
+        ],
+        &["agent", "studio"],
+    );
+    ui.new_thread(cx);
+    ui.pick(cx, "studio");
+    ui.wait_for_project(cx, "studio-scratch");
+    ui
+}
+
+/// A file locks the picker while it uploads, once it is up and after it failed; the chip says
+/// what to do. Removing it unlocks the picker.
+#[gpui_kit::test]
+fn new_thread_machine_attachment_locks_the_picker_until_it_is_removed(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let ui = mount_on_studio(cx, &nick, &agent, &studio);
+    for (answer, state) in [
+        (UploadAnswer::Hang, "uploading"),
+        (UploadAnswer::Store, "ready:studio-file"),
+        (UploadAnswer::Fail, "error:"),
+    ] {
+        *studio.uploads.lock().expect("uploads") = answer;
+        // The menu closes when a file lands while it is open.
+        ui.click(cx, "Machine: studio");
+        ui.attach(cx, "notes.txt");
+        ui.wait_for_file(cx, state);
+        assert_eq!(ui.labels(cx), [format!("Machine: {LOCKED}")], "{state}");
+        ui.click(cx, &format!("Machine: {LOCKED}"));
+        assert_eq!(ui.labels(cx).len(), 1, "{state}: the menu stays closed");
+        cx.update(|cx| {
+            ui.app
+                .update(cx, |app, cx| app.select_draft_machine("agent", cx))
+        });
+        assert_eq!(ui.chip(cx).as_deref(), Some(LOCKED), "{state}");
+
+        ui.click(cx, "Remove attachment");
+        assert_eq!(ui.files(cx), Vec::<String>::new());
+        assert_eq!(ui.chip(cx).as_deref(), Some("studio"), "{state}: unlocked");
+    }
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+}
+
+/// A file attached after the pick goes up to that machine only, and the launch there carries its
+/// id.
+#[gpui_kit::test]
+fn new_thread_machine_attachment_uploads_and_launches_on_the_picked_machine(
+    cx: &mut TestAppContext,
+) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let ui = mount_on_studio(cx, &nick, &agent, &studio);
+    ui.type_text(cx, "Read this");
+    ui.attach(cx, "notes.txt");
+    ui.wait_for_file(cx, "ready:studio-file");
+
+    // A launch the machine refuses gives the file back with the text.
+    *studio.refuse_launch.lock().expect("refusal") = Some("busy".to_owned());
+    ui.send(cx);
+    ui.wait(cx, "the refused launch", |app, cx| {
+        let chat = app.chat_for_test();
+        chat.read(cx).error_for_test().is_some()
+    });
+    assert_eq!(ui.text(cx), "Read this");
+    assert_eq!(ui.files(cx), ["ready:studio-file"]);
+    *studio.refuse_launch.lock().expect("refusal") = None;
+
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("studio-thread")
+    });
+    let launches = studio.launches();
+    let files = launches[1]["initialMessage"]["attachments"]
+        .as_array()
+        .expect("attachments");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["id"], "studio-file");
+    for machine in [&nick, &agent] {
+        assert_eq!(machine.saw("attachments.createUploadUrl"), 0);
+        assert!(machine.launches().is_empty(), "{}", machine.name);
+    }
+}
+
+/// A stash carries its files' machine. Restored on another machine they are marked, hold the
+/// launch and lock the picker until they are removed; stashed again and restored on their own
+/// machine they are good.
+#[gpui_kit::test]
+fn new_thread_machine_attachment_from_a_stash_never_launches_elsewhere(cx: &mut TestAppContext) {
+    let (nick, agent, studio) = (
+        Machine::start("nick"),
+        Machine::start("agent"),
+        Machine::start("studio"),
+    );
+    let ui = mount_on_studio(cx, &nick, &agent, &studio);
+    ui.type_text(cx, "With a file");
+    ui.attach(cx, "notes.txt");
+    ui.wait_for_file(cx, "ready:studio-file");
+    let marked = |cx: &mut TestAppContext| {
+        cx.update_window(ui.window, |_, window, cx| has_label(window, cx, MARKED))
+            .expect("test window")
+    };
+    let restore = |cx: &mut TestAppContext| {
+        ui.press(cx, "cmd-s");
+        ui.press(cx, "enter");
+        assert_eq!(ui.text(cx), "With a file");
+        assert_eq!(ui.files(cx), ["ready:studio-file"]);
+    };
+    ui.press(cx, "cmd-s");
+    assert_eq!((ui.text(cx).as_str(), ui.files(cx).len()), ("", 0));
+
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+    restore(cx);
+    assert!(marked(cx));
+    assert!(
+        ui.chip(cx)
+            .is_some_and(|chip| chip.starts_with("agent. Remove"))
+    );
+    ui.send(cx);
+    let_answers_land(cx);
+    assert_eq!(ui.text(cx), "With a file", "nothing was sent");
+    for machine in [&nick, &agent, &studio] {
+        assert!(machine.launches().is_empty(), "{}", machine.name);
+    }
+
+    // Back on its own machine the file is sendable again.
+    ui.press(cx, "cmd-s");
+    ui.pick(cx, "studio");
+    ui.wait_for_project(cx, "studio-scratch");
+    restore(cx);
+    assert!(!marked(cx));
+
+    // On the agent once more: without the file, the text goes.
+    ui.press(cx, "cmd-s");
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+    restore(cx);
+    ui.click(cx, "Remove attachment");
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("agent-thread")
+    });
+    let launches = agent.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0]["initialMessage"]["text"], "With a file");
+    assert!(!launches[0].to_string().contains("studio-file"));
+    assert!(studio.launches().is_empty());
+}
+
+/// A draft saved before Conn kept which server holds a file: the file is marked, wherever it
+/// shows, and its id never goes out, also through the stash onto another machine.
+#[gpui_kit::test]
+fn new_thread_machine_attachment_of_an_older_draft_is_never_sent(cx: &mut TestAppContext) {
+    let (nick, agent) = (Machine::start("nick"), Machine::start("agent"));
+    let ui = FleetApp::mount(
+        cx,
+        &[("nick", &nick, false), ("agent", &agent, true)],
+        &["agent"],
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("drafts.json");
+    // The file exactly as the version before this one wrote it.
+    let older = json!({
+        "version": 1,
+        "drafts": [{
+            "session": {
+                "draft_id": "gpui-draft-older",
+                "environment_id": "nick",
+                "project_id": "proj-other",
+                "created_at_ms": 1,
+                "model_instance_id": null,
+                "model_slug": null,
+                "model_options": null,
+                "runtime_mode": "full-access",
+                "interaction_mode": "default",
+                "use_worktree": false,
+                "branch": null,
+                "worktree_path": null,
+                "start_from_origin": false,
+            },
+            "content": {
+                "text": "An older note",
+                "attachments": [{
+                    "name": "notes.txt",
+                    "size_bytes": 5,
+                    "attachment": {
+                        "type": "file",
+                        "id": "nick-file",
+                        "name": "notes.txt",
+                        "mimeType": "text/plain",
+                        "sizeBytes": 5,
+                    },
+                }],
+            },
+        }],
+        "slots": [["nick:proj-other", "gpui-draft-older"]],
+        "threads": [],
+    });
+    std::fs::write(&path, older.to_string()).expect("write drafts");
+    cx.update_window(ui.window, |_, window, cx| {
+        ui.app.update(cx, |app, cx| {
+            app.set_drafts_path_for_test(path);
+            app.restore_saved_drafts_for_test(cx);
+            app.open_draft("gpui-draft-older", Some(window), cx);
+        })
+    })
+    .expect("test window");
+    let assert_held = |cx: &mut TestAppContext| {
+        assert_eq!(ui.text(cx), "An older note");
+        assert_eq!(ui.files(cx), ["ready:nick-file"]);
+        ui.send(cx);
+        let_answers_land(cx);
+        assert_eq!(ui.text(cx), "An older note", "nothing was sent");
+        let marked = cx
+            .update_window(ui.window, |_, window, cx| has_label(window, cx, MARKED))
+            .expect("test window");
+        assert!(marked);
+        assert!(nick.launches().is_empty() && agent.launches().is_empty());
+    };
+    assert_held(cx);
+    ui.press(cx, "cmd-s");
+    ui.pick(cx, "agent");
+    ui.wait_for_project(cx, "agent-scratch");
+    ui.press(cx, "cmd-s");
+    ui.press(cx, "enter");
+    assert_held(cx);
+
+    ui.click(cx, "Remove attachment");
+    ui.send(cx);
+    ui.wait(cx, "the thread", |app, _| {
+        app.selected_thread_for_test() == Some("agent-thread")
+    });
+    assert!(!agent.launches()[0].to_string().contains("nick-file"));
+    assert!(nick.launches().is_empty());
+}
+
+/// A file attached while New thread waited for Orbit went to the primary connection. The draft
+/// still moves to the agent Orbit names, with the file marked and nothing sent.
+#[gpui_kit::test]
+fn new_thread_machine_attachment_from_before_orbit_answered_is_marked(cx: &mut TestAppContext) {
+    let (nick, agent) = (Machine::start("nick"), Machine::start("agent"));
+    let nodes = [("nick", &nick, false), ("agent", &agent, true)];
+    let ui = FleetApp::mount(cx, &nodes, &["agent"]);
+    cx.update(|cx| {
+        ui.app
+            .update(cx, |app, cx| app.await_fleet_for_test(None, cx))
+    });
+    ui.start_new_thread(cx);
+    ui.wait_for_project(cx, "nick-scratch");
+    ui.type_text(cx, "With a file");
+    ui.attach(cx, "notes.txt");
+    ui.wait_for_file(cx, "ready:nick-file");
+    cx.update(|cx| {
+        ui.app.update(cx, |app, cx| {
+            app.await_fleet_for_test(Some(fleet_of(&nodes)), cx)
+        })
+    });
+    ui.wait_for_project(cx, "agent-scratch");
+    ui.send(cx);
+    let_answers_land(cx);
+    assert!(
+        cx.update_window(ui.window, |_, window, cx| has_label(window, cx, MARKED))
+            .expect("test window")
+    );
+    assert_eq!(ui.text(cx), "With a file");
+    assert!(nick.launches().is_empty() && agent.launches().is_empty());
 }
 
 #[gpui_kit::test]

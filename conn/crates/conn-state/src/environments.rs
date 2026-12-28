@@ -44,6 +44,16 @@ pub struct LinkedShellSnapshot {
     /// `environment_id` or is known at all. A file without it says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_environment_id: Option<String>,
+    /// The folder of the environment's General (scratch) project, from its server config, so its
+    /// General threads are told apart before that server answers again. A file without it says
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_workspace_root: Option<String>,
+    /// The environment's General (scratch) project. Its id outlives a rename and a move of its
+    /// folder, so this tells General even where the folder no longer does. A file without it
+    /// says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_project_id: Option<String>,
 }
 
 impl LinkedShellSnapshot {
@@ -62,6 +72,8 @@ impl LinkedShellSnapshot {
             sequence: shell.sequence,
             older: None,
             configured_environment_id: None,
+            scratch_workspace_root: None,
+            scratch_project_id: None,
         }
     }
 
@@ -108,6 +120,38 @@ struct LinkedShell {
     shell: ShellState,
     /// The id this environment's server config reports for itself, once known (or cached).
     configured_id: Option<String>,
+    /// Its General project, once its server named it or its folder (or cached).
+    scratch: ScratchIdentity,
+}
+
+/// Which project of an environment is its General (scratch) one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScratchIdentity {
+    /// The folder its server config names.
+    pub root: Option<String>,
+    pub project_id: Option<String>,
+}
+
+impl LinkedShell {
+    fn scratch_project(&self) -> Option<&str> {
+        let in_folder = self.scratch.root.as_deref().and_then(|root| {
+            let root = root.trim_end_matches('/');
+            self.shell
+                .projects
+                .iter()
+                .find(|project| project.workspace_root.trim_end_matches('/') == root)
+        });
+        in_folder
+            .map(|project| project.id.as_str())
+            .or(self.scratch.project_id.as_deref())
+    }
+
+    fn scratch_identity(&self) -> ScratchIdentity {
+        ScratchIdentity {
+            root: self.scratch.root.clone(),
+            project_id: self.scratch_project().map(str::to_owned),
+        }
+    }
 }
 
 /// One shell per linked environment, in the order the environments were first seen.
@@ -133,8 +177,86 @@ impl LinkedShells {
                 label: label.to_owned(),
                 shell: ShellState::default(),
                 configured_id: None,
+                scratch: ScratchIdentity::default(),
             },
         );
+    }
+
+    /// Records the General project's folder `environment_id`'s server config names, for the next
+    /// [`Self::snapshot`]. The project known as General stays so when the folder changes: Conn
+    /// Server moves General with its id. Ignored for an environment not held. Returns whether it
+    /// changed.
+    pub fn set_scratch_root(&mut self, environment_id: &str, root: Option<&str>) -> bool {
+        let Some(linked) = self.shells.get_mut(environment_id) else {
+            return false;
+        };
+        if linked.scratch.root.as_deref() == root {
+            return false;
+        }
+        linked.scratch.project_id = linked.scratch_project().map(str::to_owned);
+        linked.scratch.root = root.map(str::to_owned);
+        true
+    }
+
+    /// Records the General project `environment_id`'s server named (`projects.ensureScratch`), as
+    /// [`Self::set_scratch_root`] does its folder.
+    pub fn set_scratch_project(&mut self, environment_id: &str, project_id: &str) -> bool {
+        let Some(linked) = self.shells.get_mut(environment_id) else {
+            return false;
+        };
+        if linked.scratch.project_id.as_deref() == Some(project_id) {
+            return false;
+        }
+        linked.scratch.project_id = Some(project_id.to_owned());
+        true
+    }
+
+    /// The General project's folder of a held environment, live or from its saved copy.
+    #[must_use]
+    pub fn scratch_root(&self, environment_id: &str) -> Option<&str> {
+        self.shells.get(environment_id)?.scratch.root.as_deref()
+    }
+
+    /// The General project of a held environment, live or from its saved copy: the listed one in
+    /// General's folder, else the one last known as General.
+    #[must_use]
+    pub fn scratch_project(&self, environment_id: &str) -> Option<&str> {
+        self.shells.get(environment_id)?.scratch_project()
+    }
+
+    /// What is known of each held environment's General project, to carry over a reload of the
+    /// saved copies ([`Self::adopt_scratch_identities`]).
+    #[must_use]
+    pub fn scratch_identities(&self) -> HashMap<String, ScratchIdentity> {
+        self.shells
+            .iter()
+            .map(|(id, linked)| (id.clone(), linked.scratch_identity()))
+            .collect()
+    }
+
+    /// Gives the held environments what `known` says of their General project, over what their
+    /// saved copy said. Returns the environments it changed.
+    pub fn adopt_scratch_identities(
+        &mut self,
+        known: HashMap<String, ScratchIdentity>,
+    ) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (id, identity) in known {
+            let Some(linked) = self.shells.get_mut(&id) else {
+                continue;
+            };
+            let merged = ScratchIdentity {
+                root: identity.root.or_else(|| linked.scratch.root.clone()),
+                project_id: identity
+                    .project_id
+                    .or_else(|| linked.scratch.project_id.clone()),
+            };
+            if merged != linked.scratch {
+                linked.scratch = merged;
+                changed.push(id);
+            }
+        }
+        changed
     }
 
     /// Records the environment id `environment_id`'s server config reports for itself. A task's
@@ -248,6 +370,9 @@ impl LinkedShells {
         snapshot
             .configured_environment_id
             .clone_from(&linked.configured_id);
+        let scratch = linked.scratch_identity();
+        snapshot.scratch_workspace_root = scratch.root;
+        snapshot.scratch_project_id = scratch.project_id;
         Some(snapshot)
     }
 
@@ -262,6 +387,12 @@ impl LinkedShells {
             linked
                 .configured_id
                 .clone_from(&snapshot.configured_environment_id);
+        }
+        if linked.scratch == ScratchIdentity::default() {
+            linked.scratch = ScratchIdentity {
+                root: snapshot.scratch_workspace_root.clone(),
+                project_id: snapshot.scratch_project_id.clone(),
+            };
         }
         if linked.shell.sequence.is_some() {
             return;
@@ -1184,6 +1315,89 @@ mod tests {
             ..saved
         });
         assert_eq!(linked.shell("mini").map(|s| s.threads.len()), current);
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_general_folder_and_an_older_file_says_nothing_of_it() {
+        let mut running = linked();
+        assert!(running.set_scratch_root("mini", Some("/home/mini/scratch")));
+        assert!(!running.set_scratch_root("mini", Some("/home/mini/scratch")));
+        assert!(!running.set_scratch_root("gone", Some("/x")), "not held");
+        let bytes = running
+            .snapshot("mini")
+            .expect("a shell")
+            .to_json()
+            .expect("serializes");
+        let read = |bytes: &[u8]| {
+            let mut fresh = LinkedShells::default();
+            fresh.restore_snapshot(LinkedShellSnapshot::from_json(bytes).expect("a snapshot"));
+            fresh.scratch_root("mini").map(str::to_owned)
+        };
+        assert_eq!(read(&bytes).as_deref(), Some("/home/mini/scratch"));
+
+        let mut older: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+        older
+            .as_object_mut()
+            .expect("an object")
+            .remove("scratchWorkspaceRoot");
+        assert_eq!(read(older.to_string().as_bytes()), None);
+    }
+
+    /// General is known by its id once its folder named it or its server did: a changed folder, a
+    /// start and a reload keep it, until the folder or the server names another project.
+    #[test]
+    fn the_general_project_is_known_by_its_id_across_a_moved_folder_and_a_restart() {
+        let project = |id: &str, root: &str| -> ProjectShell {
+            conn_contract::from_json(serde_json::json!({
+                "id": id,
+                "title": id,
+                "workspaceRoot": root,
+                "defaultModelSelection": null,
+                "scripts": [],
+                "createdAt": "2026-11-20T09:00:00.000Z",
+                "updatedAt": "2026-11-20T09:00:00.000Z",
+            }))
+            .expect("a project")
+        };
+        let mut running = LinkedShells::default();
+        running.ensure("mini", "mini");
+        running.restore(
+            "mini",
+            ShellState::from_parts(
+                vec![project("general", "/old/"), project("app", "/srv/app")],
+                Vec::new(),
+                Vec::new(),
+                Some(1),
+            ),
+        );
+        assert_eq!(running.scratch_project("mini"), None);
+        running.set_scratch_root("mini", Some("/old"));
+        assert_eq!(running.scratch_project("mini"), Some("general"));
+        // The config names the new folder before General's row moves there.
+        running.set_scratch_root("mini", Some("/new"));
+        assert_eq!(running.scratch_project("mini"), Some("general"));
+
+        let bytes = running
+            .snapshot("mini")
+            .expect("a shell")
+            .to_json()
+            .expect("serializes");
+        let mut fresh = LinkedShells::default();
+        fresh.restore_snapshot(LinkedShellSnapshot::from_json(&bytes).expect("a snapshot"));
+        assert_eq!(fresh.scratch_project("mini"), Some("general"));
+
+        let mut reloaded = LinkedShells::default();
+        reloaded.ensure("mini", "mini");
+        assert_eq!(
+            reloaded.adopt_scratch_identities(fresh.scratch_identities()),
+            ["mini"]
+        );
+        assert_eq!(reloaded.scratch_project("mini"), Some("general"));
+
+        assert!(fresh.set_scratch_project("mini", "remade"));
+        assert_eq!(fresh.scratch_project("mini"), Some("remade"));
+        fresh.set_scratch_root("mini", Some("/srv/app"));
+        assert_eq!(fresh.scratch_project("mini"), Some("app"));
     }
 
     #[test]

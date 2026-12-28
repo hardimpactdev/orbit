@@ -271,7 +271,7 @@ async fn an_unconnected_orchestrator_starts_nothing_anywhere(cx: &mut TestAppCon
     cx.run_until_parked();
     assert!(!cx.read(|cx| app.read(cx).linked_connected_for_test("agent")));
 
-    // General falls back to the primary; the orchestrator action does not.
+    // General waits on the agent Node too: neither falls back to the primary.
     let general = open_general(cx, window, &app).await;
     type_in_composer(cx, window, &app);
     while primary_tags.try_recv().is_ok() {}
@@ -295,8 +295,8 @@ async fn an_unconnected_orchestrator_starts_nothing_anywhere(cx: &mut TestAppCon
     );
     assert_eq!(
         cx.read(|cx| app.read(cx).open_draft_for_test()),
-        Some((general, "nick-scratch".to_owned())),
-        "the open draft stays"
+        Some((general, String::new())),
+        "the open draft stays, on the agent Node that has not named its General project"
     );
     assert_eq!(composer_text(cx, &app), UNSENT);
 }

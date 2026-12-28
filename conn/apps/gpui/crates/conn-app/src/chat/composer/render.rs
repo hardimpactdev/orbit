@@ -41,6 +41,9 @@ use super::{
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::ConnTooltipExt as _;
 
+/// Why Send waits while the draft has files its machine is not known to hold.
+const FOREIGN_FILES_REASON: &str = "Remove and reattach the marked files";
+
 impl Composer {
     fn render_context_strip(&self, tokens: &Tokens, cx: &mut Context<'_, Self>) -> AnyElement {
         let muted = hsla(tokens.muted_foreground);
@@ -177,9 +180,14 @@ impl Render for Composer {
             .iter()
             .filter(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)))
             .count();
+        let foreign_files = self
+            .attachments
+            .iter()
+            .any(|a| a.is_foreign_to(self.server.as_deref()));
         let attachment_block_reason = match uploading_count {
             // An answer to a question carries no files, so a failed one does not hold it.
             0 if attachments_ready || self.pending_request.question.is_some() => None,
+            0 if foreign_files => Some(FOREIGN_FILES_REASON.to_owned()),
             0 => Some("Retry or remove the failed attachment".to_owned()),
             1 => Some("Attachment still uploading".to_owned()),
             _ => Some("Attachments still uploading".to_owned()),
@@ -312,6 +320,9 @@ impl Render for Composer {
             })
             .when(has_suffix, |el| el.child(suffix));
 
+        // A draft's machine stays on screen whatever its catalog says, so it can always be left.
+        let machine_chip = self.render_machine_chip(&tokens, cx);
+
         // Footer mode block: conditional permissions chip + Plan / Build toggle.
         let runtime_options = self.runtime_mode_options();
         let show_footer_permissions = footer_permissions_visible(
@@ -350,7 +361,9 @@ impl Render for Composer {
 
         // The least width the model picker and the chips beside it keep on the microphone's line.
         let controls_min_px = footer::controls_min_px(
-            usize::from(permissions_chip.is_some()) + usize::from(mode_toggle.is_some()),
+            usize::from(machine_chip.is_some())
+                + usize::from(permissions_chip.is_some())
+                + usize::from(mode_toggle.is_some()),
             context_meter.is_some(),
         );
 
@@ -369,7 +382,9 @@ impl Render for Composer {
                 .send_disabled_reason
                 .clone()
                 .or(attachment_block_reason),
-            environment_unavailable: self.environment_unavailable || self.connection.is_none(),
+            // With a machine to name, Send says what is wrong with it instead of staying dead.
+            environment_unavailable: self.environment_unavailable
+                || (self.connection.is_none() && self.machine_picker.is_none()),
             preparing_worktree: self.preparing_worktree,
             has_sendable_content: has_sendable,
             can_resume: self.can_resume && !self.working,
@@ -602,7 +617,10 @@ impl Render for Composer {
             }
             for att in &self.attachments {
                 let local_id = att.local_id;
-                if let Some(preview) = self.attachment_previews.get(&local_id) {
+                let foreign = att.is_foreign_to(self.server.as_deref());
+                if let Some(preview) = self.attachment_previews.get(&local_id)
+                    && !foreign
+                {
                     strip = strip.child(attachment_thumb::staged_image_chip(
                         local_id,
                         &att.name,
@@ -620,12 +638,18 @@ impl Render for Composer {
                 }
                 let file_icon = crate::file_icons::file_icon(&att.name, tokens.appearance);
                 let status_label = match &att.status {
+                    _ if foreign => "Remove and reattach".to_owned(),
                     AttachmentUploadStatus::Uploading(p) => format!("{}%", (p * 100.0).round()),
                     AttachmentUploadStatus::Ready(_) => format_byte_size(att.size_bytes),
                     AttachmentUploadStatus::Error(_) => "Failed · Retry".to_owned(),
                 };
-                let is_err = matches!(att.status, AttachmentUploadStatus::Error(_));
+                let can_retry = matches!(att.status, AttachmentUploadStatus::Error(_));
+                let is_err = foreign || can_retry;
                 let leading = match &att.status {
+                    _ if foreign => {
+                        icons::icon(icons::ERROR_CIRCLE, 14.0, hsla(tokens.destructive))
+                            .into_any_element()
+                    }
                     AttachmentUploadStatus::Uploading(p) => {
                         attachment_thumb::progress_ring(14.0, *p, fg)
                     }
@@ -638,6 +662,14 @@ impl Render for Composer {
                     }
                 };
                 let tooltip = match &att.status {
+                    _ if foreign && att.server.is_none() => format!(
+                        "{}: Conn doesn’t know which machine has it. Remove it and attach it again.",
+                        att.name
+                    ),
+                    _ if foreign => format!(
+                        "{}: uploaded to another machine. Remove it and attach it again.",
+                        att.name
+                    ),
                     AttachmentUploadStatus::Error(err) => {
                         format!("{}: {err}. Click to retry.", att.name)
                     }
@@ -647,9 +679,16 @@ impl Render for Composer {
                     div()
                         .id(SharedString::from(format!("composer-att-{local_id}")))
                         .test_support()
-                        .a11y_group(format!("composer.attachment.{local_id}"), "Attachment")
+                        .a11y_group(
+                            format!("composer.attachment.{local_id}"),
+                            if foreign {
+                                "Attachment not on this machine: remove and reattach"
+                            } else {
+                                "Attachment"
+                            },
+                        )
                         .conn_tooltip(tooltip, &tokens)
-                        .when(is_err, |chip| {
+                        .when(can_retry, |chip| {
                             chip.cursor_pointer().on_click(cx.listener(
                                 move |composer, _, _, cx| {
                                     composer.retry_attachment(local_id, cx);
@@ -697,6 +736,7 @@ impl Render for Composer {
                         .child(
                             div()
                                 .id(SharedString::from(format!("composer-att-rm-{local_id}")))
+                                .test_support()
                                 .a11y_button(
                                     SharedString::from(format!("composer.att.rm.{local_id}")),
                                     "Remove attachment",
@@ -864,6 +904,7 @@ impl Render for Composer {
                                     .flex_grow(1.0)
                                     .flex_basis(px(0.0))
                                     .min_w(px(controls_min_px))
+                                    .when_some(machine_chip, |el, chip| el.child(chip))
                                     .when(!provider_unavailable, |el| {
                                         el.child(model_trigger)
                                             .when_some(permissions_chip, |el, chip| el.child(chip))

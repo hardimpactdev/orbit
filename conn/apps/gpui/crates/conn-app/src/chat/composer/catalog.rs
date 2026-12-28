@@ -85,6 +85,22 @@ impl Composer {
         cx.notify();
     }
 
+    /// Goes back to the catalog's default model, or to none until the catalog arrives: the open
+    /// draft has no choice of its own, and what shows may be another server's.
+    pub(crate) fn reset_model_selection(&mut self, cx: &mut Context<'_, Self>) {
+        let (instance, driver, model) = self.catalog.default_model().map_or_else(
+            || (None, None, "Default model".to_owned()),
+            |default| {
+                (
+                    Some(default.instance_id.clone()),
+                    Some(default.driver.clone()),
+                    default.picker_selection("").to_owned(),
+                )
+            },
+        );
+        self.set_model_selection(instance, driver, model, None, cx);
+    }
+
     /// Sets only the model display label (compatibility with `ChatView::set_model_label`).
     #[expect(
         dead_code,
@@ -229,6 +245,7 @@ impl Composer {
             changed = true;
         }
         for open in [
+            &mut self.machine_menu_open,
             &mut self.footer_permissions_open,
             &mut self.strip_permissions_open,
             &mut self.implement_menu_open,
@@ -262,6 +279,7 @@ impl Composer {
     /// True while any composer popup, menu, or drawer is open.
     pub(super) fn any_overlay_open(&self) -> bool {
         self.model_picker_open
+            || self.machine_menu_open
             || self.footer_permissions_open
             || self.strip_permissions_open
             || self.implement_menu_open

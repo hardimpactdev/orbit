@@ -22,10 +22,10 @@ use crate::panels::chrome::ConnTooltipExt as _;
 /// Footer control height (`ComposerControl size="sm"`, `h-7`).
 pub(super) const FOOTER_CONTROL_HEIGHT_PX: f32 = 28.0;
 /// A footer chip squeezed to its 16px icon and padding.
-const ICON_ONLY_CHIP_PX: f32 = 30.0;
+pub(super) const ICON_ONLY_CHIP_PX: f32 = 30.0;
 /// How much faster than the model picker the permissions and mode chips shrink: in a narrow
 /// thread their labels truncate before the model's name does.
-const GIVES_WAY_FIRST: f32 = 100.0;
+pub(super) const GIVES_WAY_FIRST: f32 = 100.0;
 /// The model picker's least width: its provider mark and the start of its name.
 const MODEL_TRIGGER_MIN_PX: f32 = 80.0;
 /// The gap between footer controls.

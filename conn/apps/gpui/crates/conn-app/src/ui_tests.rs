@@ -733,6 +733,8 @@ fn mount_with_agent_node(
                 },
                 cx,
             );
+            // Its own catalog: a launch there never takes a model from another machine.
+            app.set_linked_config_for_test("agent", fixture_server_config());
         })
     });
     (window, app)

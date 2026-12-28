@@ -348,7 +348,7 @@ impl ConnMacApp {
     }
 
     /// `planForwardNavigation`: the next active thread after `thread_id` in sidebar order
-    /// (wrapping) that is not in `parked`, else a new thread in its project.
+    /// (wrapping) that is not in `parked`, else a new thread in its project, or General.
     pub(super) fn plan_forward_navigation(
         &self,
         thread_id: &str,
@@ -357,20 +357,31 @@ impl ConnMacApp {
         let ordered = crate::sidebar::thread_list::ordered_active_thread_ids(&self.shell);
         match conn_state::next_after_settle(&ordered, thread_id, |id| parked.contains(id)) {
             Some(next) => ForwardNavigation::Thread(next.to_owned()),
-            None => ForwardNavigation::NewThread(
-                self.shell
-                    .find_thread(thread_id)
-                    .map(|t| t.project_id.clone()),
-            ),
+            // General has no project to stay in: its next draft starts on the fleet's agent,
+            // whichever machine this thread is on. So does a thread whose machine does not list
+            // its project (any more).
+            None => {
+                let environment = self.linked_environment_of_thread(thread_id);
+                ForwardNavigation::NewThread(
+                    self.shell
+                        .find_thread(thread_id)
+                        .map(|t| t.project_id.clone())
+                        .filter(|project| {
+                            self.project_on(environment, project).is_some()
+                                && !self.is_general_project(environment, project)
+                        })
+                        .map(|project| (project, environment.map(str::to_owned))),
+                )
+            }
         }
     }
 
     pub(super) fn go_forward(&mut self, forward: ForwardNavigation, cx: &mut Context<'_, Self>) {
         match forward {
             ForwardNavigation::Thread(next) => self.select_thread(next, cx),
-            ForwardNavigation::NewThread(project_id) => {
-                if let Some(project) = project_id {
-                    self.open_project_draft(project, None, cx);
+            ForwardNavigation::NewThread(project) => {
+                if let Some((project, environment)) = project {
+                    self.open_draft_beside(project, environment.as_deref(), None, cx);
                 } else {
                     self.start_general_draft(None, cx).detach();
                 }
