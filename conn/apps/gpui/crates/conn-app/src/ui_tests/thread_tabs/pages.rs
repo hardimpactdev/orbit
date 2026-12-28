@@ -751,6 +751,134 @@ fn links_open_without_a_thread(cx: &mut TestAppContext) {
     assert_eq!(open(cx), [of_eight]);
 }
 
+/// The page add-on Radar shows now, thread or none.
+fn live_radar(cx: &mut TestAppContext, mac: &Mac) -> Option<Entity<WebPanelHost>> {
+    render_frames(cx, mac.window);
+    cx.read(|cx| {
+        let panel = mac.app.read(cx).right_panel_for_test().read(cx);
+        panel.addon_host_for_test(RADAR)
+    })
+}
+
+/// Has `page` ask for a tab at `url`, and says whether one opened.
+fn page_opens_a_tab(
+    cx: &mut TestAppContext,
+    mac: &Mac,
+    page: &Entity<WebPanelHost>,
+    url: &str,
+) -> bool {
+    let open = |cx: &mut TestAppContext| {
+        cx.read(|cx| mac.app.read(cx).right_panel_tabs().browser_ids().count())
+    };
+    let before = open(cx);
+    let (url, background) = (url.to_owned(), true);
+    cx.update(|cx| {
+        page.update(cx, |_, cx| {
+            cx.emit(WebPanelEvent::OpenTab { url, background })
+        })
+    });
+    render_frames(cx, mac.window);
+    open(cx) != before
+}
+
+/// With no thread on screen, one add-on's tab stays when the profile changes, and its page does
+/// not: each profile's page comes from its own registration and speaks to its own tabs only. The
+/// other's is put away, typed text and all. This holds when both register it alike, too.
+#[gpui_kit::test]
+fn a_profile_shows_only_its_own_addon_pages_without_a_thread(cx: &mut TestAppContext) {
+    const SEVENS: &str = "https://radar.test/app/";
+    const EIGHTS: &str = "https://radar-eight.test/app/";
+    for alike in [false, true] {
+        let (hub, nick, _studio) = two_macs(cx);
+        if !alike {
+            let row = json!({
+                "id": RADAR, "driver": "orbit", "name": "Radar", "url": EIGHTS,
+                "needsProject": false, "capabilities": ["api.send"],
+            });
+            locked(&hub.radar).insert(8, vec![row]);
+        }
+        let of_eight = if alike { SEVENS } else { EIGHTS };
+        let shows = |cx: &mut TestAppContext, page: &Entity<WebPanelHost>| {
+            cx.read(|cx| {
+                let page = page.read(cx);
+                (page.current_url(), page.grants_for_test().len())
+            })
+        };
+        nick.hear(cx);
+        nick.update(cx, |app, cx| app.clear_thread_for_test(cx));
+        nick.pick(cx, "right-panel-add-Browser");
+        let browser = nick.active_browser(cx);
+
+        nick.read(cx, nick.settings(8));
+        nick.pick(cx, "right-panel-add-addon.radar");
+        let theirs = live_radar(cx, &nick).expect("mounted");
+        let granted = usize::from(!alike);
+        assert_eq!(shows(cx, &theirs), (of_eight.to_owned(), granted));
+        let typed = conn_panel_browser::isolated_surface::SurfaceEvent::UserInput { typed: true };
+        cx.update(|cx| {
+            theirs.update(cx, |page, cx| page.surface_event_for_test(&typed, cx));
+        });
+
+        nick.hear(cx);
+        let mine = live_radar(cx, &nick).expect("mounted");
+        assert_ne!(mine.entity_id(), theirs.entity_id());
+        assert_eq!(shows(cx, &mine), (SEVENS.to_owned(), 0));
+        assert!(!page_opens_a_tab(cx, &nick, &theirs, "https://eight.test/"));
+        assert!(page_opens_a_tab(cx, &nick, &mine, "https://seven.test/"));
+        cx.read(|cx| {
+            let tabs = nick.app.read(cx).right_panel_tabs();
+            assert_eq!(tabs.active(), Some(&addon(RADAR)), "the tab still shows");
+            assert_eq!(tabs.browser_ids().next(), Some(browser));
+        });
+
+        nick.read(cx, nick.settings(8));
+        let back = live_radar(cx, &nick).expect("mounted");
+        assert_eq!(back.entity_id(), theirs.entity_id());
+        assert!(cx.read(|cx| back.read(cx).has_unsaved_work()));
+        assert!(!page_opens_a_tab(cx, &nick, &mine, "https://seven.test/"));
+        assert!(page_opens_a_tab(cx, &nick, &back, "https://eight.test/"));
+
+        // A page whose tab closed meanwhile does not come back, and one whose profile registers it
+        // elsewhere by then is made anew. A profile without the add-on shows no page.
+        nick.hear(cx);
+        let moved = "https://radar.test/moved/";
+        let row = json!({"id": RADAR, "driver": "orbit", "name": "Radar", "url": moved});
+        locked(&hub.radar).insert(8, vec![row]);
+        nick.read(cx, nick.settings(8));
+        let fresh = live_radar(cx, &nick).expect("mounted");
+        assert_eq!(shows(cx, &fresh), (moved.to_owned(), 0));
+        locked(&hub.radar).insert(9, Vec::new());
+        nick.read(cx, nick.settings(9));
+        assert!(live_radar(cx, &nick).is_none());
+        nick.update(cx, |app, cx| app.close_right_panel_tab(&addon(RADAR), cx));
+        nick.read(cx, nick.settings(8));
+        assert!(live_radar(cx, &nick).is_none());
+        nick.pick(cx, "right-panel-add-addon.radar");
+        let new = live_radar(cx, &nick).expect("mounted");
+        assert_ne!(new.entity_id(), fresh.entity_id());
+    }
+}
+
+/// A profile's registrations read during an update handover still count once its tabs take over
+/// afterwards, not those it had when it was last bound.
+#[gpui_kit::test]
+fn a_profile_read_during_a_handover_brings_its_registrations(cx: &mut TestAppContext) {
+    let (hub, nick, _studio) = two_macs(cx);
+    nick.hear(cx);
+    nick.update(cx, |app, cx| app.clear_thread_for_test(cx));
+    nick.pick(cx, "right-panel-add-addon.radar");
+    nick.read(cx, nick.settings(8));
+    let moved = "https://radar.test/moved/";
+    let row = json!({"id": RADAR, "driver": "orbit", "name": "Radar", "url": moved});
+    locked(&hub.radar).insert(7, vec![row]);
+    let handover = crate::handover::TestHandover::incoming();
+    nick.hear(cx);
+    drop(handover);
+    nick.update(cx, |app, cx| app.resume_tab_sync_for_test(cx));
+    let page = live_radar(cx, &nick).expect("mounted");
+    assert_eq!(cx.read(|cx| page.read(cx).current_url()), moved);
+}
+
 /// A page with typed text outlives the cap on hidden pages. When it goes on by itself, the text is
 /// gone and the tab follows; when the user went on from it, that is a move made here.
 #[gpui_kit::test]

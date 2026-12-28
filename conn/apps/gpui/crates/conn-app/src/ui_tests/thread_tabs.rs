@@ -49,6 +49,8 @@ struct Profile {
 struct Hub {
     profiles: Mutex<BTreeMap<i64, Profile>>,
     patches: Mutex<Vec<String>>,
+    /// The add-on rows of a profile that does not register Radar like the others.
+    radar: Mutex<BTreeMap<i64, Vec<Value>>>,
 }
 
 fn locked<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -71,15 +73,18 @@ impl Hub {
         })
     }
 
-    fn document(id: i64, profile: &Profile) -> Value {
-        let radar = json!({
+    fn document(&self, id: i64, profile: &Profile) -> Value {
+        let default = json!({
             "id": RADAR, "driver": "orbit", "name": "Radar", "url": "https://radar.test/app/"
         });
+        let radar = locked(&self.radar).get(&id).cloned();
+        let mut items = radar.unwrap_or_else(|| vec![default]);
         let pulls = crate::panels::addons::PULL_REQUEST_ADDON_ID;
         let pulls = crate::panels::addons::hosted_panel_row_for_test(pulls);
+        items.push(pulls);
         let mut settings = json!({
             "workspaces": [],
-            "panels": {"schema": 2, "items": [radar, pulls]},
+            "panels": {"schema": 2, "items": items},
         });
         if let Some(tabs) = &profile.tabs {
             settings[SECTION] = tabs.clone();
@@ -101,7 +106,7 @@ impl Hub {
         let mut profiles = locked(&self.profiles);
         let profile = profiles.entry(id).or_default();
         if request.method == HubMethod::Get {
-            return (200, Self::document(id, profile));
+            return (200, self.document(id, profile));
         }
         let body = request.body.clone().unwrap_or_default();
         let mut sent: Value = serde_json::from_str(&body).expect("a patch");
@@ -117,7 +122,7 @@ impl Hub {
         profile.tabs = Some(section["value"].clone());
         profile.version += 1;
         profile.section += 1;
-        (200, Self::document(id, profile))
+        (200, self.document(id, profile))
     }
 }
 

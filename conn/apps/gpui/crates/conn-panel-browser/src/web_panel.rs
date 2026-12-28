@@ -3293,6 +3293,13 @@ impl WebPanelHost {
         &self.context
     }
 
+    /// What the page's own registration lets it do at its address.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn grants_for_test(&self) -> HashSet<String> {
+        self.config
+            .effective_capabilities(self.config.external_url.as_deref().unwrap_or_default())
+    }
+
     /// The bridge address and token, as the page receives them in `setBridge`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn bridge_for_test(&self) -> Option<(String, String)> {

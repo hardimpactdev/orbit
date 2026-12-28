@@ -427,6 +427,9 @@ type Waiting = (conn_state::PanelOwner, PanelSurface, Option<Destination>);
 /// One profile's add-on pages while another profile is bound: hidden, and out of agents' reach.
 struct ProfilePages {
     pages: HashMap<conn_state::PanelOwner, HashMap<RightPanelTab, Entity<web_panel::WebPanelHost>>>,
+    /// The pages of an empty workspace. Its tabs stay when the profile changes, but a page has the
+    /// address, the grants and the event scope of the profile it was made in.
+    unowned: HashMap<String, Entity<web_panel::WebPanelHost>>,
     waiting: Vec<Waiting>,
     /// The add-ons the pages were made from, to tell which still fit.
     addons: Arc<[addons::PanelAddon]>,
@@ -1360,8 +1363,12 @@ impl RightPanel {
         scope: Option<i64>,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        // Parks the shown thread's pages with the others.
+        // Parks the shown thread's pages with the others, and leaves those that no thread owns.
         self.set_owner(None, cx);
+        let unowned = std::mem::take(&mut self.addon_hosts);
+        self.pending_pr_command = None;
+        self.pr_addon_last_mode = None;
+        self.in_flight_pr_transition = None;
         if self.task_agent.take().is_some() {
             cx.emit(RightPanelEvent::CloseTaskAgent);
         }
@@ -1369,6 +1376,7 @@ impl RightPanel {
         let known = next.is_some();
         let next = next.unwrap_or_else(|| ProfilePages {
             pages: HashMap::new(),
+            unowned: HashMap::new(),
             waiting: Vec::new(),
             addons: Arc::clone(&self.addons),
             task: None,
@@ -1376,13 +1384,16 @@ impl RightPanel {
         });
         let left = ProfilePages {
             pages: std::mem::replace(&mut self.parked_web_panels, next.pages),
+            unowned,
             waiting: std::mem::replace(&mut self.waiting, next.waiting),
             addons: std::mem::replace(&mut self.addons, next.addons),
             task: std::mem::replace(&mut self.selected_task_id, next.task),
             pending_task: std::mem::replace(&mut self.pending_open_task_id, next.pending_task),
         };
-        for host in left.pages.values().flat_map(HashMap::values) {
+        let parked = left.pages.values().flat_map(HashMap::values);
+        for host in parked.chain(left.unowned.values()) {
             host.update(cx, |host, cx| {
+                host.set_visible(false, cx);
                 host.set_preview_handles(Vec::new(), Default::default(), cx);
             });
         }
@@ -1390,6 +1401,14 @@ impl RightPanel {
         self.page_scope = scope;
         // The next sync hands the pages in place their tabs.
         self.addon_preview_tabs.clear();
+        for (id, host) in next.unowned {
+            if addon_tab_open(&self.tabs, &id) {
+                self.resume_page(&host, cx);
+                self.addon_hosts.insert(id, host);
+            }
+        }
+        self.context_dirty = true;
+        cx.notify();
         known
     }
 
@@ -2809,6 +2828,16 @@ impl RightPanel {
         }
     }
 
+    /// Gives a page that was put away what changed meanwhile.
+    fn resume_page(&self, host: &Entity<web_panel::WebPanelHost>, cx: &mut Context<'_, Self>) {
+        host.update(cx, |page, cx| {
+            page.set_tokens(self.tokens.clone(), cx);
+            if let Some(environment_id) = self.environment_id.clone() {
+                page.set_environment(environment_id, cx);
+            }
+        });
+    }
+
     fn switch_web_panels(
         &mut self,
         next: Option<&conn_state::PanelOwner>,
@@ -2845,14 +2874,8 @@ impl RightPanel {
             self.parked_web_panels.insert(owner.clone(), pages);
         }
         if let Some(pages) = next.and_then(|owner| self.parked_web_panels.remove(owner)) {
-            let environment_id = self.environment_id.clone();
             for (tab, host) in pages {
-                host.update(cx, |page, cx| {
-                    page.set_tokens(self.tokens.clone(), cx);
-                    if let Some(env_id) = environment_id.clone() {
-                        page.set_environment(env_id, cx);
-                    }
-                });
+                self.resume_page(&host, cx);
                 if let RightPanelTab::Addon(id) = tab {
                     self.addon_hosts.insert(id, host);
                 }

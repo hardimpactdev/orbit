@@ -442,7 +442,10 @@ impl ConnMacApp {
             // It waited while another profile was bound.
             return;
         }
-        self.show_profile(read.profile_id, cx);
+        if self.show_profile(read.profile_id, cx) {
+            // The read waited, and the profile's add-ons came before its pages were in place.
+            self.reload_panel_addons(cx);
+        }
         // A read can finish after a push that started later.
         let latest = self.tab_sync.latest.as_ref();
         if latest.is_some_and(|latest| latest.version > read.version) {
@@ -625,6 +628,12 @@ impl ConnMacApp {
         self.save_adopted_panels(cx);
         cx.notify();
         true
+    }
+
+    /// The update handover ended.
+    #[cfg(test)]
+    pub(crate) fn resume_tab_sync_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.resume_tab_sync(cx);
     }
 
     /// Shares through `client` instead of the live Hub.
