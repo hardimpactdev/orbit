@@ -39,7 +39,7 @@ This endpoint is HTTP only and has no MCP tool.
 | `403` | `instance_caller.refused` | The call names an Instance as its caller. |
 | `404` | `not_found` | No run has this ID. |
 | `409` | `workflow.run_required` | The run belongs to a `command`, an `operation` or a `task`. |
-| `409` | `workflow.run_owned` | The run is being published, or a task has taken it over. Its Instance stays. |
+| `409` | `workflow.run_owned` | The run is [being published](/api/schedule-run/publish), or a task has taken it over. Its Instance stays. |
 | `409` | `workflow.run_ended` | The run has ended, or is ending, another way: with another outcome or past its deadline. |
 | `422` | `validation.failed` | A field is missing, unknown or outside its bounds. |
 | `500` | `internal` | Internal Hub error. |

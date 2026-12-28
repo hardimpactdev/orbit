@@ -1,0 +1,57 @@
+---
+title: "schedule-run:publish"
+sidebarTitle: "schedule-run:publish"
+openapi: "/openapi.json POST /api/v1/schedule-runs/{run}/publish"
+description: "Publish the commit a workflow made in its run's Instance as one grouped pull request, then end the run."
+---
+
+```sh
+curl -s -X POST "$HUB/api/v1/schedule-runs/$RUN/publish" \
+  -H 'Content-Type: application/json' \
+  -d '{"head_commit": "'"$COMMIT"'", "pr_title": "Upgrade dependencies", "pr_body": "Updates two packages."}'
+```
+
+## Behavior
+
+- **Authentication**: The caller needs access to the Hub itself: the serving host, or a grant to it. A grant to the Instance's node is not enough, and a call an Instance makes through its host is refused.
+- **Target**: A `running` run of a Project schedule with `target_kind: "workflow"` whose `spec` names a `publish_branch`. See [Workflows outside Orbit](/concepts/schedules#workflows-outside-orbit).
+- **Request** (unknown fields are refused with `422 validation.failed`):
+  - `head_commit`: the full SHA of the commit that the Instance has checked out on its own branch. Commit first: changed files that are not committed are not published.
+  - `pr_title`: one line of 1 to 256 characters.
+  - `pr_body`: 1 to 32,768 bytes.
+- **Execution**: The Hub checks the checkout, records what it publishes, and moves the run to `publishing`. It takes the commit from the Instance as a Git bundle, pushes it to `publish_branch`, and opens a pull request to the default branch that is not a draft. If its own pull request is open on that branch, it updates the commit, title and body of that one. Then the run is `cleaning_up`, and `terminal` and `succeeded` once the node confirmed that the Instance is gone. The answer does not wait for that.
+- **What is never overwritten**: The Hub replaces a commit on `publish_branch` only when it published that commit for the same Project schedule. If someone else pushed to the branch or opened its pull request, the run ends with `workflow.publish_branch_conflict`, and the branch stays as it is. Merge or delete the branch before the next run.
+- **Unreachable GitHub or node**: The answer is `503 workflow.publish_pending` with `details.retryable: true`. The run stays `publishing` and keeps its Instance, also past its `timeout_at`. The Hub tries again by itself after 30 seconds and doubles the pause up to 10 minutes. It also goes on after a restart, and when nobody repeats the request. After 8 tries, the run ends with `workflow.publish_failed`.
+- **Retry**: Repeat the request with the same `head_commit` to read how the publication went. A request before `publish_next_retry_at` starts no try. The first texts stay. Another `head_commit` is refused.
+- **Text**: The Hub redacts recognized credentials and the Instance's environment values in `pr_title` and `pr_body` before it stores or publishes them. Do not send secrets.
+
+This endpoint is HTTP only and has no MCP tool.
+
+## Flow
+
+<div className="flow-at" data-chart="schedule-run/publish"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to the Hub itself. |
+| `403` | `instance_caller.refused` | The call names an Instance as its caller. |
+| `404` | `not_found` | No run has this ID. |
+| `409` | `workflow.run_required` | The run belongs to a `command`, an `operation` or a `task`. |
+| `409` | `workflow.run_unclaimed` | The run is still `queued`. [Claim it](/api/instance/create) first. |
+| `409` | `workflow.run_owned` | The run publishes another commit, or a task has taken it over. |
+| `409` | `workflow.run_ended` | The run has ended, or is ending, without publishing this commit, or its deadline has passed. |
+| `409` | `workflow.publish_branch_required` | The Project schedule named no `publish_branch` when the run was queued. |
+| `409` | `workflow.publish_branch_default` | `publish_branch` is the Project's default branch now. |
+| `409` | `workflow.instance_unavailable` | The run has no active, awake, restricted Linux Instance on its own branch. |
+| `409` | `workflow.nothing_to_publish` | `head_commit` is the commit the Instance started from. |
+| `409` | `tasks.head_drift` | The Instance does not have `head_commit` checked out on its branch. |
+| `409` | `workflow.publish_branch_conflict` | Someone else changed the branch or its pull request. Nothing was overwritten, and the run ends `failed`. |
+| `409` | `workflow.stale_base` | The default branch no longer has the commit the Instance started from. The run ends `failed`. |
+| `409` | `workflow.publish_failed` | The last try failed. The run ends `failed`. |
+| `422` | `validation.failed` | A field is missing, unknown or outside its bounds. |
+| `422`, `409` | `tasks.github_app_required` | The Project does not use the GitHub App. |
+| `503` | `workflow.publish_pending` | The publication goes on. `details` holds `retryable`, `cause`, `publish_attempts` and `publish_next_retry_at`. |
+| `503` | `workflow.checkout_unavailable` | The node could not check the Instance. The run is still `running`; repeat the request. |
+| `500` | `internal` | Internal Hub error. |

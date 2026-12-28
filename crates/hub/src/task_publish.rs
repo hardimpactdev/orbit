@@ -16,8 +16,12 @@ use uuid::Uuid;
 use crate::{
     AppState,
     api::ApiError,
-    db::{github as gdb, instances},
-    github::{Repository, git_push, task_pr},
+    db::{github as gdb, instances, schedules::workflow::Publication},
+    github::{
+        Repository,
+        git_push::{self, grouped},
+        task_pr,
+    },
     objects,
     operations::{self, instances as operations_instances},
 };
@@ -210,6 +214,22 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
     }
 }
 
+/// Refuses a checkout that no longer has the commit on its branch.
+async fn verify(state: &AppState, target: &Target) -> HostResult<()> {
+    operations::require_online(state, &target.node)
+        .await
+        .map_err(node_failure)?;
+    operations::send_action(
+        state,
+        &target.node,
+        action::INSTANCE_TASK_VERIFY,
+        serde_json::json!(target.checkout),
+    )
+    .await
+    .map_err(node_failure)?;
+    Ok(())
+}
+
 pub(crate) async fn push(
     state: &AppState,
     id: i64,
@@ -232,20 +252,7 @@ pub(crate) async fn push(
             &target.checkout,
             expected_head.as_ref(),
             remote,
-            async || {
-                operations::require_online(state, &target.node)
-                    .await
-                    .map_err(node_failure)?;
-                operations::send_action(
-                    state,
-                    &target.node,
-                    action::INSTANCE_TASK_VERIFY,
-                    serde_json::json!(target.checkout),
-                )
-                .await
-                .map_err(node_failure)?;
-                Ok(())
-            },
+            async || verify(state, &target).await,
         )
         .await
     })
@@ -291,6 +298,13 @@ pub(crate) async fn prove_base_update(
     git_push::base_update::prove(&update, remote).await
 }
 
+async fn app() -> HostResult<gdb::App> {
+    gdb::app()
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| Refusal::conflict("tasks.github_app_required", "The Hub has no GitHub App."))
+}
+
 pub(crate) async fn ready(
     state: &AppState,
     id: i64,
@@ -298,9 +312,7 @@ pub(crate) async fn ready(
 ) -> HostResult<PublishedPullRequest> {
     // Only GitHub changes: a parked Instance need not wake for its pull request's text.
     let (_, target) = located(id, review.commit.clone()).await?;
-    let app = gdb::app().await.map_err(ApiError::from)?.ok_or_else(|| {
-        Refusal::conflict("tasks.github_app_required", "The Hub has no GitHub App.")
-    })?;
+    let app = app().await?;
     task_pr::with_token(&state.github_api, &target.repository, async |token| {
         let branch = task_pr::Branch {
             repository: &target.repository,
@@ -311,4 +323,86 @@ pub(crate) async fn ready(
         task_pr::ready(&state.github_api, token, branch, review).await
     })
     .await
+}
+
+/// Tries once to publish the commit of a `workflow` run as the one pull request of its branch.
+///
+/// Whatever an earlier try left counts, so a try after a crash never opens a second pull request: a branch that has the
+/// run's commit is not pushed again, and the pull request that is open on it is updated in place. A branch or a pull
+/// request that the Hub did not leave there is refused and stays as it is.
+pub(crate) async fn publish_run(
+    state: &AppState,
+    run: &Publication,
+) -> HostResult<PublishedPullRequest> {
+    let commit = |text: &str| Commit::parse(text).ok_or_else(unavailable);
+    let head = commit(&run.head_commit)?;
+    let published: Vec<Commit> = run
+        .published
+        .iter()
+        .filter_map(|text| Commit::parse(text))
+        .collect();
+    // An adoption changes GitHub alone. Only a push needs the Instance awake.
+    let (_, target) = located(run.instance_id, head.clone()).await?;
+    if run.branch == target.base_branch {
+        return Err(Refusal::conflict(
+            "workflow.publish_branch_default",
+            "The publish branch is the Project's default branch.",
+        ));
+    }
+    let base = commit(&run.base_commit)?;
+    let app = app().await?;
+    let api = &state.github_api;
+    task_pr::with_token(api, &target.repository, async |token| {
+        let branch = task_pr::Branch {
+            repository: &target.repository,
+            head: &run.branch,
+            base: &target.base_branch,
+            app_slug: &app.identity.slug,
+        };
+        let url = target.repository.https_url();
+        let remote = git_push::Remote::GitHub { url: &url, token };
+        #[cfg(test)]
+        let remote = state
+            .task_git_remote
+            .as_deref()
+            .map_or(remote, git_push::Remote::Local);
+        task_pr::check_owned(api, token, &branch)
+            .await
+            .map_err(foreign)?;
+        let found = grouped::head(&run.branch, remote).await?;
+        let step = grouped::step(found, &head, &published)?;
+        grouped::check_base(&base, &target.base_branch, remote).await?;
+        if let grouped::Step::Push(replaced) = step {
+            let bundle = export(state, run.instance_id, head.clone()).await?;
+            grouped::push(
+                &bundle,
+                &base,
+                &target.checkout,
+                &run.branch,
+                replaced.as_ref(),
+                remote,
+                async || verify(state, &target).await,
+            )
+            .await?;
+        }
+        let review = ReviewedPullRequest {
+            draft: false,
+            commit: head.clone(),
+            title: run.title.clone(),
+            body: run.body.clone(),
+            pull_request: None,
+        };
+        task_pr::ready(api, token, branch, review)
+            .await
+            .map_err(foreign)
+    })
+    .await
+}
+
+/// A pull request that is not the Hub's is a conflict of the publish branch.
+fn foreign(refusal: Refusal) -> Refusal {
+    match refusal.code {
+        task_pr::UNOWNED | task_pr::AMBIGUOUS => grouped::conflict(),
+        _ => refusal,
+    }
 }

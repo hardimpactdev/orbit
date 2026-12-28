@@ -11,6 +11,10 @@ use std::time::Duration;
 use super::{Access, Repository, token};
 
 const HEAD_MISMATCH: &str = "tasks.pull_request_head_mismatch";
+/// The branch has an open pull request that the Hub's GitHub App did not open.
+pub const UNOWNED: &str = "tasks.pull_request_unowned";
+/// The branch has several open pull requests.
+pub const AMBIGUOUS: &str = "tasks.pull_request_ambiguous";
 /// GitHub can answer with an open pull request's previous head for a moment after a push.
 const HEAD_LAG: [Duration; 3] = [
     Duration::from_millis(500),
@@ -144,7 +148,7 @@ impl Branch<'_> {
                 .is_some_and(|user| user.kind == "Bot" && user.login.eq_ignore_ascii_case(&bot))
         {
             return Err(Refusal::conflict(
-                "tasks.pull_request_unowned",
+                UNOWNED,
                 "The pull request is outside the task's GitHub App publication.",
             ));
         }
@@ -168,10 +172,7 @@ impl Branch<'_> {
         loop {
             let mut open = list().await?;
             if open.len() > 1 {
-                return Err(Refusal::conflict(
-                    "tasks.pull_request_ambiguous",
-                    "More than one open pull request uses the task branch.",
-                ));
+                return Err(ambiguous());
             }
             let Some(pull) = open.pop() else {
                 return Ok(None);
@@ -184,6 +185,13 @@ impl Branch<'_> {
             }
         }
     }
+}
+
+fn ambiguous() -> Refusal {
+    Refusal::conflict(
+        AMBIGUOUS,
+        "More than one open pull request uses the task branch.",
+    )
 }
 
 fn not_open() -> Refusal {
@@ -213,6 +221,32 @@ fn target(open: Option<Pull>, recorded: Option<u64>) -> HostResult<Target> {
     }
 }
 
+/// Reads the open pull requests of `branch`.
+async fn list(api: &str, token: &str, branch: &Branch<'_>) -> HostResult<Vec<Pull>> {
+    let path = format!("{}/pulls", branch.repository.path());
+    let source = format!("{}:{}", branch.repository.owner, branch.head);
+    send(
+        request(api, token, Method::GET, &path)
+            .cache(orbit_github_api::CachePolicy::Conditional)
+            .query([
+                ("state".to_owned(), "open".to_owned()),
+                ("head".to_owned(), source),
+            ]),
+    )
+    .await
+}
+
+/// Refuses a branch whose open pull request the Hub's GitHub App did not open, or that has several. Its commit is not
+/// judged: GitHub can answer with an earlier one for a moment.
+pub async fn check_owned(api: &str, token: &str, branch: &Branch<'_>) -> HostResult<()> {
+    let open = list(api, token, branch).await?;
+    if open.len() > 1 {
+        return Err(ambiguous());
+    }
+    open.iter()
+        .try_for_each(|pull| branch.verify(pull, &pull.head.sha))
+}
+
 pub async fn ready(
     api: &str,
     token: &str,
@@ -221,23 +255,13 @@ pub async fn ready(
 ) -> HostResult<PublishedPullRequest> {
     let path = format!("{}/pulls", branch.repository.path());
     let call = |method, path: &str| request(api, token, method, path);
-    let source = format!("{}:{}", branch.repository.owner, branch.head);
     let text = Text {
         title: &review.title,
         body: &review.body,
     };
     let commit = review.commit.as_str();
     let open = branch
-        .open_pull(commit, &HEAD_LAG, || {
-            send(
-                call(Method::GET, &path)
-                    .cache(orbit_github_api::CachePolicy::Conditional)
-                    .query([
-                        ("state".to_owned(), "open".to_owned()),
-                        ("head".to_owned(), source.clone()),
-                    ]),
-            )
-        })
+        .open_pull(commit, &HEAD_LAG, || list(api, token, &branch))
         .await?;
     let pull: Pull = match target(open, review.pull_request)? {
         Target::Open => {

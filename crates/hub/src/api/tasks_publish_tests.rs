@@ -771,3 +771,6 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
     })
     .await;
 }
+
+#[path = "tasks_workflow_publish_tests.rs"]
+mod workflow_publish;

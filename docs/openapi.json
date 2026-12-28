@@ -16168,6 +16168,112 @@
         }
       }
     },
+    "/api/v1/schedule-runs/{run}/publish": {
+      "post": {
+        "operationId": "schedule-run-publish",
+        "summary": "Publish the run of a workflow",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Publishes the commit that the run's Instance has checked out as the one pull request of the run's `publish_branch`. The Hub pushes it and opens the pull request, or updates the one an earlier run opened, with its GitHub App. Then it destroys the Instance and ends the run `succeeded`. While it publishes, the run is `publishing` and keeps its Instance. When GitHub or the node cannot be reached the answer is `503` with `details.retryable: true`, and the Hub tries again by itself, at most 8 times, whether the request is repeated or not. A branch or a pull request that Orbit did not leave there is never overwritten. The same `head_commit` again answers a published run as it is; its texts are not replaced. Needs access to the Hub itself. HTTP only: MCP has no tool for it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleRunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "head_commit",
+                  "pr_title",
+                  "pr_body"
+                ],
+                "properties": {
+                  "head_commit": {
+                    "type": "string",
+                    "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$",
+                    "description": "The full SHA of the commit that the Instance has checked out on its own branch. It is not the run's `base_commit`."
+                  },
+                  "pr_title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The title of the pull request, one line. Recognized credentials are redacted."
+                  },
+                  "pr_body": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32768,
+                    "description": "The body of the pull request, at most 32768 bytes. Recognized credentials are redacted."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The published run with its `pr_number` and `pr_url`, `cleaning_up` or `terminal`. Read it again with `project-schedule-runs`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectScheduleRun"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The run cannot be published: it is not one of a `workflow` (`workflow.run_required`), nobody claimed it (`workflow.run_unclaimed`), it publishes another commit or a task has it (`workflow.run_owned`), or it has ended or its deadline has passed (`workflow.run_ended`). Or the request does not fit it, and the run stays `running`: `workflow.publish_branch_required`, `workflow.publish_branch_default`, `workflow.instance_unavailable`, `workflow.nothing_to_publish` or `tasks.head_drift`. Or the publication failed for good, and the run ends `failed` with the same code: `workflow.publish_branch_conflict` when someone else changed the branch or its pull request, `workflow.stale_base` when the default branch no longer has the `base_commit`, `workflow.publish_failed` after the last try, `workflow.publish_branch_default`, `tasks.head_drift` or `tasks.github_app_required`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request data is invalid (`validation.failed`), or the Project reads its repository through the GitHub CLI (`tasks.github_app_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Repeat the request. `workflow.publish_pending`: the run is being published. The Hub tries again at `details.publish_next_retry_at` by itself. `workflow.checkout_unavailable`: the node did not answer, and the run is still `running`. `details.retryable` is `true`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project}/dev-deploy-steps": {
       "get": {
         "operationId": "project-dev-deploy-step-list",
@@ -38723,7 +38829,7 @@
               "cancelled",
               "skipped"
             ],
-            "description": "A run with an Operation has the status of that Operation. For a `command`, a `manual` run ends when the node has started the command, and how that command ended is the Schedule's `last_run_status`; a `scheduled` run is `succeeded` or `failed`, as the command ended. The run of a `task` is `running` while its task is open, `succeeded` when the task was completed, and `failed` when it failed, was cancelled or deleted, or was never created. The run of a `workflow` is `queued` until it is claimed, `running` until its Instance is gone, then `succeeded` for the outcomes `noop` and `ineligible`, else `failed`. `skipped` runs started nothing.",
+            "description": "A run with an Operation has the status of that Operation. For a `command`, a `manual` run ends when the node has started the command, and how that command ended is the Schedule's `last_run_status`; a `scheduled` run is `succeeded` or `failed`, as the command ended. The run of a `task` is `running` while its task is open, `succeeded` when the task was completed, and `failed` when it failed, was cancelled or deleted, or was never created. The run of a `workflow` is `queued` until it is claimed, `running` until its Instance is gone, then `succeeded` for the outcomes `noop` and `ineligible` and for a published run, else `failed`. `skipped` runs started nothing.",
             "example": "succeeded"
           },
           "summary": {
@@ -38747,7 +38853,7 @@
               "string",
               "null"
             ],
-            "description": "The error code of the Operation or of the refusal to start it, `schedule.run_active` or `provider.check_running` for a `skipped` run, `tasks.failed`, `tasks.cancelled` or `tasks.deleted` when the task of a `task` run ended so, or `schedule.interrupted` when a Hub restart ended it. For a `workflow`: `workflow.upgrade_failed` or `workflow.cancelled` as it was completed, `workflow.queue_timeout` when nobody claimed it in time, `workflow.timeout` when it did not end in time, `workflow.interrupted` when the request that claimed it stopped halfway, or the code its Instance was refused with."
+            "description": "The error code of the Operation or of the refusal to start it, `schedule.run_active` or `provider.check_running` for a `skipped` run, `tasks.failed`, `tasks.cancelled` or `tasks.deleted` when the task of a `task` run ended so, or `schedule.interrupted` when a Hub restart ended it. For a `workflow`: `workflow.upgrade_failed` or `workflow.cancelled` as it was completed, `workflow.queue_timeout` when nobody claimed it in time, `workflow.timeout` when it did not end in time, `workflow.interrupted` when the request that claimed it stopped halfway, the code its Instance was refused with, or the code its publication failed with, such as `workflow.publish_failed`, `workflow.publish_branch_conflict` or `workflow.stale_base`."
           },
           "schedule_id": {
             "type": [
@@ -38869,6 +38975,52 @@
             ],
             "format": "date-time",
             "description": "When a claimed run is ended and its Instance destroyed. Only for a `workflow`."
+          },
+          "head_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The commit that `schedule-run-publish` publishes. Only for a `workflow`."
+          },
+          "publish_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pending",
+              "succeeded",
+              "failed",
+              null
+            ],
+            "description": "How far the publication is: the Hub works on it or tries again (`pending`), the pull request has the commit (`succeeded`), or it failed for good (`failed`). `null` for a run that was never published. Only for a `workflow`."
+          },
+          "publish_attempts": {
+            "type": "integer",
+            "description": "How many tries the publication has started. Only for a `workflow`."
+          },
+          "publish_next_retry_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the Hub tries to publish again. Only for a `workflow`."
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The pull request that has the commit. Only for a `workflow`."
+          },
+          "pr_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its link. Only for a `workflow`."
           }
         }
       },
