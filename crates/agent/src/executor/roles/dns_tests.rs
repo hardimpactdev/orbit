@@ -15,14 +15,14 @@ fn pin() -> DnsBinaryPin {
     DnsBinaryPin {
         commit: "a".repeat(40),
         sha256: "b".repeat(64),
-        url: "https://gateway.orbit/api/v1/hub/agent-assets/x/download?binary=orbit-dns".into(),
+        url: "https://hub.orbit/api/v1/hub/agent-assets/x/download?binary=orbit-dns".into(),
     }
 }
 
 fn published(listen: &str) -> Published {
     serde_json::from_value(json!({
         "listen": listen,
-        "zone": {"records": {"gateway.orbit": "10.6.0.2"}, "suffixes": {"test": "10.6.0.7"}}
+        "zone": {"records": {"hub.orbit": "10.6.0.2"}, "suffixes": {"test": "10.6.0.7"}}
     }))
     .unwrap()
 }
@@ -31,7 +31,7 @@ fn dual(listen: &str, lan: &str, hub: &str) -> Published {
     serde_json::from_value(json!({
         "listen": listen,
         "lan": lan,
-        "zone": {"records": {"gateway.orbit": hub}, "suffixes": {"test": "10.6.0.7"}}
+        "zone": {"records": {"hub.orbit": hub}, "suffixes": {"test": "10.6.0.7"}}
     }))
     .unwrap()
 }
@@ -191,7 +191,7 @@ fn staging_failures_change_nothing() {
 
     // An invalid pin is refused before any download; the error never echoes the grant.
     let bad = DnsBinaryPin {
-        url: "http://gateway.orbit/secret".into(),
+        url: "http://hub.orbit/secret".into(),
         ..pin()
     };
     let err = activate(&mut changing(&log), &file, Some(&bad)).unwrap_err();
@@ -520,7 +520,7 @@ fn cold_dns_install_starts_standalone_service_on_first_zone() {
     let mut next = zone.clone();
     next.zone
         .records
-        .insert("gateway.orbit".into(), "10.6.0.30".parse().unwrap());
+        .insert("hub.orbit".into(), "10.6.0.30".parse().unwrap());
     let out = publish(&mut service, &file, next.clone()).unwrap();
     assert_eq!(out["started"], false);
     assert_eq!(file.saved().unwrap(), Some(next.clone()));
@@ -576,7 +576,7 @@ fn failed_dns_service_never_binds_port_53_in_agent() {
     let mut next = before.clone();
     next.zone
         .records
-        .insert("gateway.orbit".into(), "10.6.0.40".parse().unwrap());
+        .insert("hub.orbit".into(), "10.6.0.40".parse().unwrap());
     let err = publish(&mut service, &file, next).unwrap_err();
     assert!(
         err.starts_with("dns.verify_failed: orbit-dns exited at start"),
@@ -622,7 +622,7 @@ fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
     let mut next = before.clone();
     next.zone
         .records
-        .insert("gateway.orbit".into(), "10.6.0.20".parse().unwrap());
+        .insert("hub.orbit".into(), "10.6.0.20".parse().unwrap());
     let err = publish(&mut service, &file, next.clone()).unwrap_err();
     assert!(err.starts_with("dns.verify_failed"), "{err}");
     assert!(err.ends_with("the previous zone is saved again"), "{err}");

@@ -3,13 +3,13 @@
 use super::*;
 
 /// A `vpn/dns.json` as the agent wrote it before the zone moved here (captured from `orbit-agent-vpn` at
-/// 91abb4f2): exact, suffix, requester (IPv4 and IPv6) and LAN override rules. Its SHA-256,
-/// `5579373d…067b4a`, is pinned in `orbit-agent-vpn`'s `dns::tests`.
-const PUBLISHED: &str = r#"{"listen":"10.6.0.1","zone":{"records":{"app.test":"10.6.0.9","gateway.orbit":"10.6.0.2","shop.example.com":"10.6.0.9"},"suffixes":{"beast":"10.6.0.5","dev.test":"10.6.0.8","test":"10.6.0.7"},"requesters":{"10.6.0.5":"beast","10.6.0.6":"sabre","10.6.0.10":"laptop","fd00::7":"phone"},"overrides":{"beast":{"app.test":"192.168.6.20","test":"192.168.6.20"},"sabre":{"test":"192.168.6.20"}}}}"#;
+/// 91abb4f2, with the Hub's private name renamed since): exact, suffix, requester (IPv4 and IPv6) and LAN override
+/// rules. Its SHA-256, `08affc42…a055f7`, is pinned in `orbit-agent-vpn`'s `dns::tests`.
+const PUBLISHED: &str = r#"{"listen":"10.6.0.1","zone":{"records":{"app.test":"10.6.0.9","hub.orbit":"10.6.0.2","shop.example.com":"10.6.0.9"},"suffixes":{"beast":"10.6.0.5","dev.test":"10.6.0.8","test":"10.6.0.7"},"requesters":{"10.6.0.5":"beast","10.6.0.6":"sabre","10.6.0.10":"laptop","fd00::7":"phone"},"overrides":{"beast":{"app.test":"192.168.6.20","test":"192.168.6.20"},"sabre":{"test":"192.168.6.20"}}}}"#;
 
 /// The Hub's bare `dns` payload for a Cluster with a LAN member, as `vpn_zone::build` serialized it before the zone
-/// moved here (captured from `orbit-hub-core` at 91abb4f2), with `hub.orbit` added since.
-const HUB_DNS: &str = r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","hub.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{"member":{"shop.example.net":"192.168.6.20","test":"192.168.6.20"}}}"#;
+/// moved here (captured from `orbit-hub-core` at 91abb4f2), with the Hub's private name renamed since.
+const HUB_DNS: &str = r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gw.orbit":"10.44.0.2","hub.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{"member":{"shop.example.net":"192.168.6.20","test":"192.168.6.20"}}}"#;
 
 fn published() -> Published {
     serde_json::from_str(PUBLISHED).unwrap()
@@ -47,8 +47,8 @@ fn an_optional_lan_listener_keeps_the_old_envelope_and_digest() {
     assert_eq!(p.listeners(), vec![ip("10.6.0.1")]);
     assert_eq!(p.to_bytes(), PUBLISHED.as_bytes());
     // The digest `orbit-agent-vpn`'s `dns::tests` pins for this file, before `lan` existed.
-    assert!(p.digest().starts_with("5579373d"), "{}", p.digest());
-    assert!(p.digest().ends_with("067b4a"), "{}", p.digest());
+    assert!(p.digest().starts_with("08affc42"), "{}", p.digest());
+    assert!(p.digest().ends_with("a055f7"), "{}", p.digest());
 
     let with_lan = PUBLISHED.replacen(
         r#"{"listen":"10.6.0.1","#,
@@ -105,7 +105,7 @@ fn lookups_follow_the_override_record_suffix_precedence() {
     let lan = Answer::Address(v4("192.168.6.20"));
     // Exact record, any case, with the final dot.
     assert_eq!(
-        a(&z, "Gateway.Orbit.", "10.6.0.10"),
+        a(&z, "Hub.Orbit.", "10.6.0.10"),
         Answer::Address(v4("10.6.0.2"))
     );
     // A suffix answers itself and every descendant, never a sibling sharing its last characters.

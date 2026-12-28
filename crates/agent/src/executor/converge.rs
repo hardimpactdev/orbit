@@ -10,8 +10,9 @@
 //! A role outcome lists in `problems` what its steps met without failing, such as a development container app-dev
 //! could not pin; each also drifts the role, so the next converge tries again.
 //!
-//! The Hub's role has two names, `hub` and the older `gateway`. An order under one name moves the node's record from the
-//! other ([`role::adopt_name`]) and finds the role in sync: a rename never runs a step or uninstalls anything.
+//! The Hub's role has two names, `hub` and the older [`orbit_proto::LEGACY_HUB_ROLE`]. An order under one name moves the
+//! node's record from the other ([`role::adopt_name`]) and finds the role in sync: a rename never runs a step or
+//! uninstalls anything.
 //!
 //! `database_servers` is every database server the Hub records on the node, with its status. The agent first makes
 //! its list of active servers match it ([`database_server::sync_active`]); only those servers' containers are watched
@@ -182,7 +183,11 @@ pub(super) fn converge_with_hooks(
         .iter()
         .all(|name| p.roles.iter().any(|r| r == name))
     {
-        return Err("invalid roles: hub and gateway name one role; order one of them".into());
+        return Err(format!(
+            "invalid roles: {} and {} name one role; order one of them",
+            orbit_proto::HUB_ROLE,
+            orbit_proto::LEGACY_HUB_ROLE
+        ));
     }
     if let Some(rs) = &p.settings {
         rs.validate()
@@ -483,14 +488,13 @@ mod tests {
             content: "config".into(),
             check: None,
         });
-        let error =
-            role::apply(&ctx.roles, "gateway", &steps, &mut roles::Run::default()).unwrap_err();
+        let error = role::apply(&ctx.roles, "hub", &steps, &mut roles::Run::default()).unwrap_err();
         let out = failed_role(&error, Instant::now());
         assert_eq!(out["status"], "failed");
         assert_eq!(out["error_code"], "role.prerequisite_conflict");
         assert!(occupied.is_dir());
         assert!(!first.exists());
-        assert!(role::applied(&ctx.roles, "gateway").is_none());
+        assert!(role::applied(&ctx.roles, "hub").is_none());
     }
 
     #[test]
@@ -506,7 +510,7 @@ mod tests {
         ctx.roles.state = dir.path().to_str().unwrap().into();
         let marks = ctx.roles.role_marks();
         fs::create_dir_all(&marks).unwrap();
-        fs::write(Path::new(&marks).join("gateway"), "installed").unwrap();
+        fs::write(Path::new(&marks).join("hub"), "installed").unwrap();
 
         TestKernel::install_vpn(&ctx.roles);
         let kernel = TestKernel::default();
@@ -599,6 +603,8 @@ mod tests {
     /// its digest, and no step runs.
     #[test]
     fn renaming_the_hub_role_moves_its_record_without_running_a_step() {
+        use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
+
         let ctx = ctx();
         let marks = || {
             let mut marks: Vec<_> = std::fs::read_dir(ctx.roles.role_marks())
@@ -612,9 +618,13 @@ mod tests {
             marks.sort();
             marks
         };
-        converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        converge_for_test(&ctx, &json!({"roles": [LEGACY_HUB_ROLE]})).unwrap();
         let [(_, digest)] = marks().try_into().unwrap();
-        for (order, former) in [("hub", "gateway"), ("gateway", "hub"), ("hub", "gateway")] {
+        for (order, former) in [
+            (HUB_ROLE, LEGACY_HUB_ROLE),
+            (LEGACY_HUB_ROLE, HUB_ROLE),
+            (HUB_ROLE, LEGACY_HUB_ROLE),
+        ] {
             let out = converge_with_hooks(
                 &crate::executor::providers::Host::live(&ctx.roles),
                 &ctx,
@@ -634,15 +644,15 @@ mod tests {
         }
 
         // A Hub that restarted during a rename keeps the former name: a full converge under it leaves that mark alone.
-        let full = json!({"roles": ["gateway"], "full": true});
+        let full = json!({"roles": [LEGACY_HUB_ROLE], "full": true});
         let out = converge_for_test(&ctx, &full).unwrap();
-        assert_eq!(out["roles"]["gateway"]["status"], "converged");
-        assert_eq!(marks(), [("gateway".into(), digest.clone())]);
+        assert_eq!(out["roles"][LEGACY_HUB_ROLE]["status"], "converged");
+        assert_eq!(marks(), [(LEGACY_HUB_ROLE.into(), digest.clone())]);
         // An order with both names is refused before it writes a second mark.
-        let both = json!({"roles": ["hub", "gateway"], "full": true});
+        let both = json!({"roles": [HUB_ROLE, LEGACY_HUB_ROLE], "full": true});
         let refused = converge_for_test(&ctx, &both).unwrap_err();
         assert!(refused.contains("name one role"), "{refused}");
-        assert_eq!(marks(), [("gateway".into(), digest.clone())]);
+        assert_eq!(marks(), [(LEGACY_HUB_ROLE.into(), digest.clone())]);
         let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
 
@@ -650,15 +660,15 @@ mod tests {
     fn an_in_sync_role_is_skipped_unless_full() {
         let ctx = ctx();
         // Hub installs nothing, so converging it touches nothing on the host.
-        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
-        assert_eq!(out["roles"]["gateway"]["status"], "converged");
-        assert!(out["state"]["roles"]["gateway"]["applied"].is_string());
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"]})).unwrap();
+        assert_eq!(out["roles"]["hub"]["status"], "converged");
+        assert!(out["state"]["roles"]["hub"]["applied"].is_string());
 
-        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
-        assert_eq!(out["roles"]["gateway"]["status"], "unchanged");
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"]})).unwrap();
+        assert_eq!(out["roles"]["hub"]["status"], "unchanged");
 
-        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"], "full": true})).unwrap();
-        assert_eq!(out["roles"]["gateway"]["status"], "converged");
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"], "full": true})).unwrap();
+        assert_eq!(out["roles"]["hub"]["status"], "converged");
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 
@@ -671,13 +681,13 @@ mod tests {
         };
         let out = converge_for_test(
             &ctx,
-            &json!({"roles": ["gateway"], "settings": {"caddy_http_port": 8480}}),
+            &json!({"roles": ["hub"], "settings": {"caddy_http_port": 8480}}),
         )
         .unwrap();
         assert_eq!(out["state"]["role_settings"], initial.digest());
         assert_eq!(ctx.roles.effective().http_port, 8480);
 
-        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"], "settings": {}})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"], "settings": {}})).unwrap();
         assert_eq!(
             out["state"]["role_settings"],
             orbit_proto::RoleSettings::default().digest()
@@ -691,27 +701,26 @@ mod tests {
         use orbit_proto::runtimes::NodeRuntimes;
         let ctx = ctx();
         // Before a Hub sends a set, the node serves the default PHP minor alone.
-        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"]})).unwrap();
         assert_eq!(out["state"]["runtimes"], NodeRuntimes::default().digest());
 
         let bun = orbit_proto::runtimes::bun().default;
         let sent = json!({"php": ["8.5"], "bun": [bun]});
-        let out =
-            converge_for_test(&ctx, &json!({"roles": ["gateway"], "runtimes": sent})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"], "runtimes": sent})).unwrap();
         let held: NodeRuntimes = serde_json::from_value(sent).unwrap();
         assert_eq!(out["state"]["runtimes"], held.digest());
         assert_eq!(ctx.roles.effective().runtimes(), held);
         // A converge without a set keeps the recorded one.
-        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"]})).unwrap();
         assert_eq!(out["state"]["runtimes"], held.digest());
 
         // A minor this build does not pin is dropped and the default PHP minor kept, without refusing the converge.
         let out = converge_for_test(
             &ctx,
-            &json!({"roles": ["gateway"], "runtimes": {"php": ["7.0"], "bun": [bun, "9.9"]}}),
+            &json!({"roles": ["hub"], "runtimes": {"php": ["7.0"], "bun": [bun, "9.9"]}}),
         )
         .unwrap();
-        assert_ne!(out["roles"]["gateway"]["status"], "failed");
+        assert_ne!(out["roles"]["hub"]["status"], "failed");
         assert_eq!(ctx.roles.effective().runtimes(), held);
         assert_eq!(out["state"]["runtimes"], held.digest());
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
@@ -722,7 +731,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let ctx = ctx();
         let pki = json!({"root": "ROOT", "intermediate": "INTER", "key": "THE KEY"});
-        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"], "pki": pki})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"], "pki": pki})).unwrap();
         let held: orbit_proto::pki::NodePki = serde_json::from_value(pki).unwrap();
         assert_eq!(out["state"]["pki"], held.digest());
         let path = ctx.roles.pki_path();
@@ -733,7 +742,7 @@ mod tests {
         // The answer and the node state never carry the key.
         assert!(!out.to_string().contains("THE KEY"));
         // Without a PKI the node keeps none.
-        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["hub"]})).unwrap();
         assert!(out["state"].get("pki").is_none(), "{out}");
         assert!(!std::path::Path::new(&path).exists());
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
@@ -1005,7 +1014,7 @@ mod tests {
         let called = std::cell::Cell::new(false);
         converge_with_post_app_dev(
             &ctx,
-            &json!({"roles": ["gateway"]}),
+            &json!({"roles": ["hub"]}),
             || Ok(()),
             |_, _| unreachable!(),
             crate::executor::firewall::reconcile,
@@ -1025,7 +1034,7 @@ mod tests {
 
         // Invalid commit SHA is refused before locking or mutating state.
         let bad_commit = json!({
-            "roles": ["gateway"],
+            "roles": ["hub"],
             "conn_server": {
                 "commit": "not-a-sha",
                 "sha256": "b".repeat(64),
@@ -1039,7 +1048,7 @@ mod tests {
 
         // Plaintext HTTP URL is refused.
         let bad_url = json!({
-            "roles": ["gateway"],
+            "roles": ["hub"],
             "conn_server": {
                 "commit": "a".repeat(40),
                 "sha256": "b".repeat(64),
@@ -1058,7 +1067,7 @@ mod tests {
         // Converging a non-app-dev role with a valid ConnServerPin does not write conn-server.json
         // and NodeState.conn_server stays absent (truthful reporting: Conn Server not installed).
         let valid_pin = json!({
-            "roles": ["gateway"],
+            "roles": ["hub"],
             "conn_server": {
                 "commit": "a".repeat(40),
                 "sha256": "b".repeat(64),

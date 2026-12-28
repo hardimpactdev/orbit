@@ -441,7 +441,7 @@ async fn access_follows_the_callers_grants_now(app: Application) {
     }
     // A client cannot claim another surface or smuggle an identity into the body.
     for forged in [
-        json!({"origin": "https://split.test", "surface": "gateway"}),
+        json!({"origin": "https://split.test", "surface": "panel"}),
         json!({"origin": "https://split.test", "surface": "chrome", "node": "work"}),
         json!({"origin": "https://split.test", "surface": "chrome", "instance_id": split}),
         json!({"origin": "https://split.test", "surface": "chrome",

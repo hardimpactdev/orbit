@@ -1554,7 +1554,7 @@ mod tests {
     fn annotation_delivery_pending_survives_restart() {
         use laravel::crypt::{Cipher, Encrypter};
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gateway.db");
+        let path = dir.path().join("hub.db");
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
         for first in [true, false] {
             let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));

@@ -12,7 +12,7 @@ mod tests {
 
     fn zone() -> Zone {
         serde_json::from_value(serde_json::json!({
-            "records": {"gateway.orbit": "10.6.0.2", "shop.example.com": "10.6.0.9", "app.test": "10.6.0.9"},
+            "records": {"hub.orbit": "10.6.0.2", "shop.example.com": "10.6.0.9", "app.test": "10.6.0.9"},
             "suffixes": {"test": "10.6.0.7", "beast": "10.6.0.5", "dev.test": "10.6.0.8"},
             "requesters": {"10.6.0.5": "beast", "10.6.0.6": "sabre", "10.6.0.10": "laptop"},
             "overrides": {
@@ -31,7 +31,7 @@ mod tests {
     fn exact_records_answer_any_case_with_the_final_dot() {
         let z = zone();
         assert_eq!(
-            a(&z, "Gateway.Orbit.", "10.6.0.10"),
+            a(&z, "Hub.Orbit.", "10.6.0.10"),
             Answer::Address("10.6.0.2".parse().unwrap())
         );
     }

@@ -144,9 +144,9 @@ fn nats_config_reuses_valid_pem_and_reissues_when_expiring_or_mismatched() {
     assert_eq!(pem.metadata().unwrap().permissions().mode() & 0o777, 0o640);
 }
 
-/// `orbit-gateway nats-config` output, byte for byte.
-pub(crate) const GOLDEN_AUTHORIZATION: &str = r##"# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed
-# stays in the Gateway's environment (ORBIT_NATS_SEED).
+/// `orbit-hub nats-config` output, byte for byte.
+pub(crate) const GOLDEN_AUTHORIZATION: &str = r##"# Orbit NATS authorization, from `orbit-hub nats-config`. Public keys only; the seed
+# stays in the Hub's environment (ORBIT_NATS_SEED).
 ping_interval: 20s
 ping_max: 2
 system_account: SYS
@@ -168,7 +168,7 @@ imports: [
 ]
 }
 }
-# The Gateway admits node nkeys and short-lived realtime WebSocket grants.
+# The Hub admits node nkeys and short-lived realtime WebSocket grants.
 authorization { auth_callout { issuer: AD4P6GADBEQFJ65QHZ7P273DUMULP7HOZC22T5KTHCJB7WGHNDGLGTMB, account: ORBIT, auth_users: [ UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA ] } }
 "##;
 

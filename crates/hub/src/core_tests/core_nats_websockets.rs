@@ -25,8 +25,8 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
     db::websockets::create(
         "gateway",
         "reserved",
-        "gateway-key",
-        "gateway-secret",
+        "hub-key",
+        "hub-secret",
         chrono::Utc::now(),
     )
     .await

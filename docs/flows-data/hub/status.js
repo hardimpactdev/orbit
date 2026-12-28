@@ -2,11 +2,11 @@
 (() => {
   const store = (window.orbitFlows ??= { charts: {} });
   store.charts["hub/status"] = {
-    kind: "gateway.status",
+    kind: "hub.status",
     src: [
       "sequenceDiagram",
       "  %% command: hub:status",
-      "  %% kind: gateway.status",
+      "  %% kind: hub.status",
       "  autonumber",
       "  %% lane C icon=terminal pill=caller tone=gray",
       "  %% lane G icon=gateway pill=intent tone=blue",

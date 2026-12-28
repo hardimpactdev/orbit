@@ -27,7 +27,7 @@ const HOST: &str = "10.44.0.5";
 const HOST_IP: [u8; 4] = [10, 44, 0, 5];
 const CLIENT: [u8; 4] = [10, 44, 0, 13];
 const SESSION: &str = "/api/v1/conn/environments/env-default/session";
-const REALTIME_URL: &str = "wss://gateway.alt.test:4223";
+const REALTIME_URL: &str = "wss://hub.alt.test:4223";
 const SESSION_ID: &str = "34b47148-e42d-4eb9-ba80-136a207be51f";
 
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
@@ -372,7 +372,7 @@ fn conn_client_flow() {
     let dir = tempfile::tempdir().unwrap();
     let agent = Agent::new(answer);
     let app = crate::app::testing_on_changed(
-        &dir.path().join("gateway.db"),
+        &dir.path().join("hub.db"),
         &Encrypter::generate_key(Cipher::Aes256Cbc),
         Arc::clone(&agent),
         Arc::default(),
@@ -916,7 +916,7 @@ fn held_session_answers_match_the_shared_contract_fixture() {
         move |kind, params| contract_answer(&host, kind, params)
     });
     let app = crate::app::testing_on_changed(
-        &dir.path().join("gateway.db"),
+        &dir.path().join("hub.db"),
         &Encrypter::generate_key(Cipher::Aes256Cbc),
         Arc::clone(&agent),
         Arc::default(),

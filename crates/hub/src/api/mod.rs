@@ -393,6 +393,7 @@ mod origin_tests {
 
     use super::origin_allowed;
     use crate::access::HubHosts;
+    use crate::vpn::zone::LEGACY_HUB_NAME;
 
     fn allowed(pairs: &[(&'static str, &str)], forwarded: bool) -> bool {
         let mut headers = HeaderMap::new();
@@ -412,13 +413,13 @@ mod origin_tests {
     /// Hub under another suffix admits both, beside its own names and a release origin still at the older one.
     #[test]
     fn a_custom_domain_suffix_admits_the_fixed_private_names() {
-        let hosts = HubHosts::for_suffix("mesh").with("gateway.orbit");
+        let hosts = HubHosts::for_suffix("mesh").with(LEGACY_HUB_NAME);
         let admitted = |host: &str| {
             let mut headers = HeaderMap::new();
             headers.append("host", host.parse().unwrap());
             origin_allowed(&hosts, &headers, &Uri::from_static("/api/v1/nodes"), false)
         };
-        for host in ["hub.orbit", "gateway.orbit", "hub.mesh", "gateway.mesh"] {
+        for host in ["hub.orbit", LEGACY_HUB_NAME, "hub.mesh", "gateway.mesh"] {
             assert!(admitted(host), "{host}");
         }
         for host in ["hub.orbit.mesh", "evil.hub.orbit", "node.orbit", "hub.test"] {
@@ -430,7 +431,7 @@ mod origin_tests {
     fn requests_to_the_hubs_own_names_and_addresses_pass() {
         // Agents and scripts: a host, no browser headers.
         assert!(allowed(&[("host", "10.44.0.1:8080")], false));
-        for host in ["hub.orbit", "gateway.orbit"] {
+        for host in ["hub.orbit", LEGACY_HUB_NAME] {
             assert!(allowed(&[("host", host)], false), "{host}");
         }
         // A client that is no browser may leave the host out.
@@ -445,13 +446,13 @@ mod origin_tests {
             false,
         ));
         assert!(allowed(
-            &[("host", "gateway.orbit"), ("sec-fetch-site", "none")],
+            &[("host", "hub.orbit"), ("sec-fetch-site", "none")],
             false,
         ));
         // Behind the trusted proxy the browser's scheme is the forwarded one.
         let proxied = [
-            ("host", "gateway.orbit"),
-            ("origin", "https://gateway.orbit"),
+            ("host", "hub.orbit"),
+            ("origin", "https://hub.orbit"),
             ("x-forwarded-proto", "https"),
             ("sec-fetch-site", "same-origin"),
         ];
@@ -465,8 +466,8 @@ mod origin_tests {
     #[test]
     fn origin_allowed_uses_only_the_last_forwarded_proto_entry() {
         let mut headers = vec![
-            ("host", "gateway.orbit"),
-            ("origin", "https://gateway.orbit"),
+            ("host", "hub.orbit"),
+            ("origin", "https://hub.orbit"),
             ("x-orbit-forwarded-proto", "https"),
         ];
         assert!(!allowed(&headers, true));
@@ -499,14 +500,14 @@ mod origin_tests {
         // An older browser sends no Sec-Fetch-Site at all.
         assert!(!allowed(&[("host", "attacker.example:8080")], false));
         // Names that only resemble the Hub's.
-        for host in ["gateway.orbit.attacker.example", "evil.gateway.orbit"] {
+        for host in ["hub.orbit.attacker.example", "evil.hub.orbit"] {
             assert!(!allowed(&[("host", host)], false), "{host}");
         }
         // A forwarded host does not stand in for the Host the request arrived with.
         assert!(!allowed(
             &[
                 ("host", "attacker.example"),
-                ("x-forwarded-host", "gateway.orbit"),
+                ("x-forwarded-host", "hub.orbit"),
                 ("origin", "https://attacker.example"),
                 ("x-forwarded-proto", "https"),
             ],
@@ -518,30 +519,30 @@ mod origin_tests {
     fn cross_origin_and_malformed_requests_are_refused() {
         assert!(!allowed(
             &[
-                ("host", "gateway.orbit"),
+                ("host", "hub.orbit"),
                 ("origin", "https://attacker.example"),
             ],
             false,
         ));
         assert!(!allowed(
-            &[("host", "gateway.orbit"), ("sec-fetch-site", "cross-site")],
+            &[("host", "hub.orbit"), ("sec-fetch-site", "cross-site")],
             false,
         ));
         assert!(!allowed(
-            &[("host", "gateway.orbit"), ("sec-fetch-site", "same-site")],
+            &[("host", "hub.orbit"), ("sec-fetch-site", "same-site")],
             false,
         ));
         // An Origin needs a host to compare with.
-        assert!(!allowed(&[("origin", "http://gateway.orbit")], false));
+        assert!(!allowed(&[("origin", "http://hub.orbit")], false));
         // Two Host headers name no single host.
         assert!(!allowed(
-            &[("host", "gateway.orbit"), ("host", "attacker.example")],
+            &[("host", "hub.orbit"), ("host", "attacker.example")],
             false,
         ));
         let mut headers = HeaderMap::new();
         headers.insert(
             header::HOST,
-            axum::http::HeaderValue::from_bytes(b"gateway.orbit\xff").unwrap(),
+            axum::http::HeaderValue::from_bytes(b"hub.orbit\xff").unwrap(),
         );
         assert!(!origin_allowed(
             &HubHosts::for_suffix("orbit"),
@@ -558,7 +559,7 @@ mod origin_tests {
         assert!(origin_allowed(
             &hosts,
             &headers,
-            &Uri::from_static("https://gateway.orbit/api/v1/nodes"),
+            &Uri::from_static("https://hub.orbit/api/v1/nodes"),
             false,
         ));
         assert!(!origin_allowed(

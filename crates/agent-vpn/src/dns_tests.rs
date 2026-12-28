@@ -33,7 +33,7 @@ mod tempfile_dir {
 
 fn zone() -> Zone {
     serde_json::from_value(json!({
-        "records": {"gateway.orbit": "10.6.0.2"},
+        "records": {"hub.orbit": "10.6.0.2"},
         "suffixes": {"test": "10.6.0.7"},
         "requesters": {"127.0.0.1": "beast"},
         "overrides": {"beast": {"test": "192.168.6.20"}}
@@ -115,9 +115,10 @@ fn a_repeat_apply_reports_no_change_and_bad_zones_are_refused() {
     }
 }
 
-/// A `vpn/dns.json` and its digest as this agent wrote them before the zone moved to `orbit-vpn-zone` (91abb4f2).
-const PUBLISHED: &str = r#"{"listen":"10.6.0.1","zone":{"records":{"app.test":"10.6.0.9","gateway.orbit":"10.6.0.2","shop.example.com":"10.6.0.9"},"suffixes":{"beast":"10.6.0.5","dev.test":"10.6.0.8","test":"10.6.0.7"},"requesters":{"10.6.0.5":"beast","10.6.0.6":"sabre","10.6.0.10":"laptop","fd00::7":"phone"},"overrides":{"beast":{"app.test":"192.168.6.20","test":"192.168.6.20"},"sabre":{"test":"192.168.6.20"}}}}"#;
-const PUBLISHED_DIGEST: &str = "5579373d17b6491cfcedc116791458b1ffee8d3258c89c0910f672c001067b4a";
+/// A `vpn/dns.json` and its digest as this agent wrote them before the zone moved to `orbit-vpn-zone` (91abb4f2), with
+/// the Hub's private name renamed since.
+const PUBLISHED: &str = r#"{"listen":"10.6.0.1","zone":{"records":{"app.test":"10.6.0.9","hub.orbit":"10.6.0.2","shop.example.com":"10.6.0.9"},"suffixes":{"beast":"10.6.0.5","dev.test":"10.6.0.8","test":"10.6.0.7"},"requesters":{"10.6.0.5":"beast","10.6.0.6":"sabre","10.6.0.10":"laptop","fd00::7":"phone"},"overrides":{"beast":{"app.test":"192.168.6.20","test":"192.168.6.20"},"sabre":{"test":"192.168.6.20"}}}}"#;
+const PUBLISHED_DIGEST: &str = "08affc421d693365159d138028a3f445c6ae8d9c50e118dfe11a5c1627a055f7";
 
 #[test]
 fn the_saved_file_and_its_digest_are_unchanged_by_the_shared_zone() {
@@ -154,11 +155,11 @@ fn an_invalid_saved_zone_is_refused_and_left_on_disk() {
 
 #[test]
 fn the_wire_format_round_trips_a_query_and_its_answer() {
-    let query = wire::query(0x1234, "Gateway.Orbit.").unwrap();
+    let query = wire::query(0x1234, "Hub.Orbit.").unwrap();
     let (id, flags, name, kind, class) = wire::parse_query(&query).unwrap();
     assert_eq!(
         (id, name.as_str(), kind, class),
-        (0x1234, "gateway.orbit", 1, 1)
+        (0x1234, "hub.orbit", 1, 1)
     );
     let reply = wire::reply(&query, flags, Some(Some("10.6.0.2".parse().unwrap())), TTL);
     let parsed = wire::Reply::parse(&reply).unwrap();
@@ -222,7 +223,7 @@ fn a_stale_answer_fails_verification_of_the_new_zone() {
     new.suffixes
         .insert("test".into(), "10.6.0.70".parse().unwrap());
     new.records
-        .insert("gateway.orbit".into(), "10.6.0.20".parse().unwrap());
+        .insert("hub.orbit".into(), "10.6.0.20".parse().unwrap());
     // The server still answers the old zone: the changed names are asked first and refuse it.
     let err = verify_answers(address, &new, Some(&old), Duration::from_secs(2)).unwrap_err();
     assert!(err.contains("published zone answers"), "{err}");
@@ -233,7 +234,7 @@ fn a_stale_answer_fails_verification_of_the_new_zone() {
         .insert("docs.orbit".into(), "10.6.0.3".parse().unwrap());
     assert_eq!(
         probe_names(&grown, Some(&old)),
-        ["docs.orbit", "gateway.orbit", "test"]
+        ["docs.orbit", "hub.orbit", "test"]
     );
     assert_eq!(probe_names(&grown, Some(&grown))[0], "docs.orbit");
 }
@@ -249,7 +250,7 @@ fn a_server_reading_the_file_answers_each_published_zone() {
     let mut next = first.clone();
     next.zone
         .records
-        .insert("gateway.orbit".into(), "10.6.0.99".parse().unwrap());
+        .insert("hub.orbit".into(), "10.6.0.99".parse().unwrap());
     file.apply(next.clone()).unwrap();
     verify_answers(
         server.address(),

@@ -265,7 +265,7 @@ async fn create_validates_every_field(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn a_deny_never_covers_a_protected_port(app: Application) {
     let state = state(&app).await;
-    node("gw", &["gateway"]).await;
+    node("gw", &["hub"]).await;
     node("n1", &[]).await;
     for (node, port) in [
         ("gw", "22"),
@@ -331,7 +331,7 @@ fn configured_hub() -> Application {
 #[laravel::test(app = configured_hub)]
 async fn configured_service_ports_are_managed_and_block_denies(app: Application) {
     let state = state(&app).await;
-    node("gw", &["gateway"]).await;
+    node("gw", &["hub"]).await;
     node("broker", &["nats"]).await;
     node("ingress", &["ingress"]).await;
     node("vpn", &["vpn", "dns"]).await;
@@ -351,7 +351,7 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
         (
             "gw",
             &[
-                ("gateway-api", "8452", "tcp"),
+                ("hub-api", "8452", "tcp"),
                 ("bulk-hub", "4461", "tcp"),
                 ("bulk", "4460", "tcp"),
                 ("nats", "4252", "tcp"),
@@ -531,7 +531,7 @@ async fn an_allow_inside_orbits_own_access_records_no_rule(app: Application) {
     let state = state(&app).await;
     online_firewall_node(&state, "web").await;
     let now = Utc::now();
-    for role in ["app-dev", "gateway", "database", "vpn", "nats"] {
+    for role in ["app-dev", "hub", "database", "vpn", "nats"] {
         db::set_role("web", role, "active", now).await.unwrap();
     }
     let _server = db::databases::upsert_server("pg", "pgsql", "web", "18", 5432, now)
@@ -757,7 +757,7 @@ async fn firewall_rules_need_a_linux_node(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Application) {
     let state = state(&app).await;
-    node("a", &["gateway"]).await;
+    node("a", &["hub"]).await;
     node("b", &[]).await;
     for body in [
         json!({"action": "deny", "port": "5432", "protocol": "tcp"}),
@@ -807,7 +807,7 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
             "http",
             "https",
             "nats",
-            "gateway-api",
+            "hub-api",
             "bulk-hub"
         ]
     );
@@ -824,15 +824,15 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
     use std::num::NonZeroU16;
 
     let state = state(&app).await;
-    node("gw", &["gateway"]).await;
+    node("gw", &["hub"]).await;
     node("plain", &[]).await;
 
-    // Both a node with the `gateway` role and the serving host (even with no roles) protect HTTP/HTTPS.
+    // Both a node with the `hub` role and the serving host (even with no roles) protect HTTP/HTTPS.
     for target in ["gw", crate::api::tests::SERVING_NODE] {
         let (status, res) = list(&state, &format!("?node={target}&managed=true")).await;
         assert_eq!(status, StatusCode::OK, "{target}: {res}");
         let entries = res["data"][0]["managed"].as_array().unwrap();
-        for (name, port) in [("http", "80"), ("https", "443"), ("gateway-api", "8080")] {
+        for (name, port) in [("http", "80"), ("https", "443"), ("hub-api", "8080")] {
             assert!(
                 entries
                     .iter()
@@ -858,7 +858,7 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
         }
     }
 
-    // An ordinary node without `gateway` or web roles can still deny 443 and 80.
+    // An ordinary node without `hub` or web roles can still deny 443 and 80.
     for body in [
         json!({"action": "deny", "port": "443", "protocol": "tcp"}),
         json!({"action": "deny", "port": "80", "protocol": "any"}),

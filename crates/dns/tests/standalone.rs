@@ -27,7 +27,7 @@ const WAIT: Duration = Duration::from_secs(20);
 /// What the fake upstream answers for every name.
 const UPSTREAM_ANSWER: &str = "203.0.113.7";
 
-const ZONE: &str = r#"{"listen":"10.6.0.1","zone":{"records":{"gateway.orbit":"10.6.0.2"},"suffixes":{"test":"10.6.0.7"},"requesters":{"127.0.0.1":"beast"},"overrides":{"beast":{"test":"192.168.6.20"}}}}"#;
+const ZONE: &str = r#"{"listen":"10.6.0.1","zone":{"records":{"hub.orbit":"10.6.0.2"},"suffixes":{"test":"10.6.0.7"},"requesters":{"127.0.0.1":"beast"},"overrides":{"beast":{"test":"192.168.6.20"}}}}"#;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -220,8 +220,8 @@ fn serves_the_zone_and_reloads_the_file_atomically() {
 
     // An A record, authoritative, TTL 30, on UDP and TCP.
     for reply in [
-        ask(port, "Gateway.Orbit.", RecordType::A),
-        ask_tcp(port, "gateway.orbit.", RecordType::A),
+        ask(port, "Hub.Orbit.", RecordType::A),
+        ask_tcp(port, "hub.orbit.", RecordType::A),
     ] {
         assert_eq!(reply.metadata.id, 4242);
         assert!(reply.metadata.authoritative);
@@ -258,8 +258,8 @@ fn serves_the_zone_and_reloads_the_file_atomically() {
 
     // valid -> valid: a new zone, swapped in by rename, on the same socket.
     let with_metrics = ZONE.replace(
-        r#""gateway.orbit""#,
-        r#""metrics.orbit":"10.6.0.3","gateway.orbit""#,
+        r#""hub.orbit""#,
+        r#""metrics.orbit":"10.6.0.3","hub.orbit""#,
     );
     publish(&zone, &with_metrics);
     server.wait_for("zone loaded");
@@ -295,7 +295,7 @@ fn serves_the_zone_and_reloads_the_file_atomically() {
     );
 
     // -> valid again: the new zone replaces it whole (metrics.orbit goes back to the upstream).
-    publish(&zone, &ZONE.replace("gateway.orbit", "docs.orbit"));
+    publish(&zone, &ZONE.replace("hub.orbit", "docs.orbit"));
     server.wait_for("zone loaded");
     assert_eq!(
         addresses(&ask(port, "docs.orbit.", RecordType::A)),
@@ -336,7 +336,7 @@ fn no_answering_upstream_is_servfail() {
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
     // Zone names never depend on an upstream.
     assert_eq!(
-        addresses(&ask(server.port, "gateway.orbit.", RecordType::A)),
+        addresses(&ask(server.port, "hub.orbit.", RecordType::A)),
         vec![("10.6.0.2".to_string(), 30)]
     );
     drop(server);
@@ -400,8 +400,8 @@ fn serves_the_wireguard_and_lan_addresses_over_udp_and_tcp() {
     let (wireguard, lan) = (wireguard.unwrap(), lan.unwrap());
     for at in [wireguard, lan] {
         for reply in [
-            ask_udp_at("127.0.0.1", at, "gateway.orbit.", RecordType::A),
-            ask_tcp_at(at, "gateway.orbit.", RecordType::A),
+            ask_udp_at("127.0.0.1", at, "hub.orbit.", RecordType::A),
+            ask_tcp_at(at, "hub.orbit.", RecordType::A),
         ] {
             assert!(reply.metadata.authoritative);
             assert_eq!(addresses(&reply), vec![("10.6.0.2".to_string(), 30)]);
@@ -409,7 +409,7 @@ fn serves_the_wireguard_and_lan_addresses_over_udp_and_tcp() {
     }
 
     // Without `lan` the LAN listener is retired; the WireGuard one serves the new zone.
-    publish(&zone, &ZONE.replace("gateway.orbit", "docs.orbit"));
+    publish(&zone, &ZONE.replace("hub.orbit", "docs.orbit"));
     server.wait_for("zone loaded");
     let retired = server.wait_for("private DNS retired");
     assert!(retired.contains(&format!("address={lan}")), "{retired}");
@@ -433,7 +433,7 @@ fn a_lan_bind_failure_keeps_the_last_valid_config() {
     let server = Server::spawn(&zone, port, &[]);
     assert_eq!(server.serving().port(), port);
 
-    let docs = ZONE.replace("gateway.orbit", "docs.orbit");
+    let docs = ZONE.replace("hub.orbit", "docs.orbit");
     publish(
         &zone,
         &docs.replace(
@@ -444,8 +444,8 @@ fn a_lan_bind_failure_keeps_the_last_valid_config() {
     let failed = server.wait_for("private DNS listen failed");
     assert!(failed.contains("keeping the last valid config"), "{failed}");
     for reply in [
-        ask(port, "gateway.orbit.", RecordType::A),
-        ask_tcp(port, "gateway.orbit.", RecordType::A),
+        ask(port, "hub.orbit.", RecordType::A),
+        ask_tcp(port, "hub.orbit.", RecordType::A),
     ] {
         assert_eq!(addresses(&reply), vec![("10.6.0.2".to_string(), 30)]);
     }
@@ -482,14 +482,14 @@ fn reloads_offline_with_no_upstream_reachable() {
         &zone,
         &["--upstream", &closed, "--upstream-timeout-ms", "300"],
     );
-    publish(&zone, &ZONE.replace("gateway.orbit", "docs.orbit"));
+    publish(&zone, &ZONE.replace("hub.orbit", "docs.orbit"));
     server.wait_for("zone loaded");
     assert_eq!(
         addresses(&ask(server.port, "docs.orbit.", RecordType::A)),
         vec![("10.6.0.2".to_string(), 30)]
     );
     assert_eq!(
-        ask_tcp(server.port, "gateway.orbit.", RecordType::A)
+        ask_tcp(server.port, "hub.orbit.", RecordType::A)
             .metadata
             .response_code,
         ResponseCode::ServFail

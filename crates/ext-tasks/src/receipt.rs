@@ -793,7 +793,7 @@ mod tests {
         json!({
             "verdict": "blocked",
             "commit": SHA,
-            "capability": " gateway_api ",
+            "capability": " hub_api ",
             "reason": "The task instance has no Hub API token.",
             "required_evidence": ["Run swamp proof-verify task/start.", " cargo test -p orbit-hub "],
         })

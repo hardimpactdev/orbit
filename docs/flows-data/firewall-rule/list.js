@@ -28,7 +28,7 @@
       "    %% path: managed",
       "    Note over GW: Add the protected ports<br/>name · role",
       "    %%> What it does:",
-      "    %%> - adds the ports Orbit protects against denies on the node: SSH, WireGuard (fleet port and any reported local `ListenPort`), Caddy HTTP/HTTPS and Hub API on the `gateway` node or serving host, NATS transport (`nats`, `nats-agent`, `nats-ws`) on the `gateway` node / serving host and the `nats` node (the `gateway` allowances stay until broker cutover), the bulk lane's `bulk` (`4460/tcp`) on every node and `bulk-hub` (`4461/tcp`) on the `hub` node or serving host, and each role's ports; a role's port names its role",
+      "    %%> - adds the ports Orbit protects against denies on the node: SSH, WireGuard (fleet port and any reported local `ListenPort`), Caddy HTTP/HTTPS and Hub API on the `hub` node or serving host, NATS transport (`nats`, `nats-agent`, `nats-ws`) on the `hub` node / serving host and the `nats` node (the `hub` allowances stay until broker cutover), the bulk lane's `bulk` (`4460/tcp`) on every node and `bulk-hub` (`4461/tcp`) on the `hub` node or serving host, and each role's ports; a role's port names its role",
       "  end",
       "  opt live",
       "    %% path: live",

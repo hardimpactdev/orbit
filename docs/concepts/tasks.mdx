@@ -163,7 +163,7 @@ The scope of a change comes from the repository's own planner. A repository whos
 
 #### Merge admission
 
-With [`auto_merge`](/concepts/factory) on, Orbit checks the live head before queueing or merging a task pull request, including in a dependency group. The GitHub App’s pull request must be open and ready on the task branch, with no pending feedback, repair, conflict or queue hold. The latest independent task review receipt for that SHA must approve it, or a [clean update](#updates-from-the-default-branch) must have carried the task's latest approval to it. A brief verdict cannot qualify.
+With [`auto_merge`](#autonomous-delivery) on, Orbit checks the live head before queueing or merging a task pull request, including in a dependency group. The GitHub App’s pull request must be open and ready on the task branch, with no pending feedback, repair, conflict or queue hold. The latest independent task review receipt for that SHA must approve it, or a [clean update](#updates-from-the-default-branch) must have carried the task's latest approval to it. A brief verdict cannot qualify.
 
 CI must pass on **that same SHA**. Every check run must finish with `success`, `neutral` or `skipped`, every commit status must succeed and at least one result must succeed. In `hardimpactdev/orbit` and wherever a run or status reports `Required checks`, the `Required checks` run must succeed from GitHub Actions (App 15368). A matching status or another App’s job cannot substitute. If the head moves, green CI from the previous commit never admits it, and neither does its approval unless Orbit carried it.
 
@@ -351,6 +351,55 @@ After a [refused turn](/api/task/model-set#turn-records-and-retries), correct th
 
 Usage and line-diff metrics are **pull-only**: the Hub pulls them from Conn Server through `orbit-agent` at workflow checkpoints (an agent's turn ends or the task completes) and prices usage that Conn did not cost. A cost that had no price then is estimated on read, with the prices in effect when the usage was recorded. It never runs a periodic polling loop, and a read never pulls: [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and live updates answer what the last checkpoint stored, without opening a Conn session or waking the task instance. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
 
+## Autonomous delivery
+
+With a Project's opt-in, Tasks carries work past review without a person: it merges verified pull requests and keeps dependencies current. It also runs CI places on your nodes and reports how delivery goes. Enable `tasks` with [`extension:enable`](/api/extension/enable); it needs [`ai-router`](/concepts/ai-router).
+
+With a Project's `auto_merge` on, the Hub queues a task pull request once CI passes on the approved head. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, the Hub squash-merges that head directly. The same applies to eligible pull requests opened outside tasks.
+
+Tasks responds to red CI, trusted feedback and merge conflicts whether or not `auto_merge` is on. The [publish and merge flow](#while-the-pull-request-is-open) shows each reaction.
+
+### Project settings: `auto_merge` and `maintenance`
+
+Configure autonomy per Project with the Tasks settings on [`project:update`](/api/project/update):
+
+- **`auto_merge`:** Enables webhook-driven merging of task pull requests, and of trusted pull requests opened outside tasks, once required checks pass.
+- **`maintenance`:** Enables periodic dependency scanning and automated maintenance rounds.
+
+### Webhook-driven auto-merge and authorship guard
+
+Queueing and direct merging both require an open, ready pull request that passes the [review and CI checks](#merge-admission) on its current commit. Hub always uses the queue when the base branch has one. Without a queue, Hub can merge only into the Project's default branch and only after GitHub confirms the pull request is mergeable. GitHub still enforces branch protection.
+
+If GitHub refuses a direct merge, Hub holds that head until you push a new commit or reopen the pull request. You can also merge it manually on GitHub. For a task pull request, [`task:show`](/api/task/show) reports `tasks.pr_merge.direct_merge_refused`; for one opened outside tasks, Hub only logs the refusal.
+
+- **Webhook-driven:** Tasks reacts to GitHub webhook events and reads open pull requests again every ten minutes in case a delivery was lost. With `auto_merge` on, that includes eligible pull requests opened outside tasks.
+- **Authorship guard:** Hub only queues or merges task pull requests opened by the Orbit GitHub App. A merged pull request completes its task (see [task lifecycle](#the-task-instance-lives-until-the-pull-request-merges)). Outside tasks, Hub accepts pull requests from the trusted account, or from the App once a trusted reviewer approves the exact head.
+- **Trusted feedback:** A `changes_requested` review or a `/fix` comment from an account on the repository's trusted list queues a repair on the task, withdraws its pull request from the merge queue, and wakes the task's Instance so its implementer can address the change. Orbit checks the new commit and requires a fresh independent review before updating the pull request.
+- **Merge conflicts:** When GitHub reports `mergeable: false` for a task pull request, the node fetches the pinned base commit and the task's implementer merges it in the task's Instance before a fresh reviewer reviews the result. Conflict rounds belong to Tasks and run with `auto_merge` off too (see [Resolve merge conflicts](#resolve-merge-conflicts)). The new head needs approval and green CI before Hub can queue or merge it.
+
+### Dependency scanning and maintenance rounds
+
+- **Dependency inspection:** Inspect locked dependencies on a Project or Instance with [`project:dependencies:show`](/api/task/project-dependencies-show) and [`instance:dependencies:show`](/api/task/instance-dependencies-show).
+- **Maintenance rounds:** When `maintenance` is on, Tasks observes outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically. A round creates at most one task per ecosystem, with at most ten packages, those with an advisory first; the rest wait for a later round. Each maintenance task is created in `todo`, so it starts at once (see [`task:start`](/api/task/start#behavior)).
+
+### Docker Process CI runners
+
+CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`), never as a core node role. Inspect runner places with [`ci:runners`](/api/task/ci-runners) and reconcile runner capacity on a node with [`ci:runners:reconcile`](/api/task/ci-runners-reconcile).
+
+### Task delivery insights
+
+Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/task/task-insights) or scrape Prometheus metrics from [`metrics:task-insights`](/api/task/metrics-task-insights).
+
+### Hub-internal Operations
+
+Tasks drives deterministic Git, merge, and maintenance steps through five Hub-internal Operations:
+
+- `tasks.pr_merge`: queues a verified Orbit-authored task pull request for merge.
+- `tasks.dependency_merge`: merges a verified dependency-update pull request.
+- `project.observe`: scans a Project's locked dependencies and open work.
+- `project.routine`: runs scheduled maintenance routines for a Project.
+- `tasks.maintenance_finish`: finalizes a completed maintenance round.
+
 ## Endpoints
 
 | Endpoint | MCP tool | Purpose |
@@ -376,3 +425,9 @@ Usage and line-diff metrics are **pull-only**: the Hub pulls them from Conn Serv
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |
+| [`task:insights`](/api/task/task-insights) | `task-insights` | Show task delivery insights. |
+| [`ci:runners`](/api/task/ci-runners) | `ci-runners` | List CI runners and places. |
+| [`ci:runners:reconcile`](/api/task/ci-runners-reconcile) | `ci-runners-reconcile` | Reconcile CI runner places on a node. |
+| [`project:dependencies:show`](/api/task/project-dependencies-show) | `project-dependencies-show` | Show a Project's locked dependencies. |
+| [`instance:dependencies:show`](/api/task/instance-dependencies-show) | `instance-dependencies-show` | Show an Instance's locked dependencies. |
+| [`metrics:task-insights`](/api/task/metrics-task-insights) | HTTP only | Scrape task delivery metrics; needs the [`metrics`](/concepts/metrics) extension. |

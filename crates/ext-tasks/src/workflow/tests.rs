@@ -3287,7 +3287,7 @@ async fn task_objective_integrated_delivery_and_independent_review(_app: Applica
     assert!(group.objectives.is_none());
     group.objectives = Some(serde_json::from_value(json!([
         {"id":"second","position":2,"title":"Test queries","verify_command":"cargo test queries","directory":"api"},
-        {"id":"first","position":1,"title":"Empty search","area":"Gateway","verify_note":"Inspect empty results"}
+        {"id":"first","position":1,"title":"Empty search","area":"Hub","verify_note":"Inspect empty results"}
     ])).unwrap());
     tasks_store::save(&group, Utc::now()).await.unwrap();
     let task = group.id;

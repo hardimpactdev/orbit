@@ -54,7 +54,7 @@ sequenceDiagram
       %%> - Failing only when measured on an online node: expired handshakes, a disconnected or still-connecting broker, a DNS probe that got no address, or a private route that resolved to another destination. A broker target other than the configured one shows in target_matches only.
       %%> - Each signal reads on its own, so a broker outage, a private DNS outage and a public DNS outage stay apart.
       Note over G: Compare the private answer for hub.orbit<br/>with the destination the private zone intends
-      %%> - private_route.verified is true only when the online node's latest private probe answered exactly the intended address. A probe of gateway.orbit, which the zone answers alike, counts the same.
+      %%> - private_route.verified is true only when the online node's latest private probe answered exactly the intended address. A probe of its former name, which the zone answers alike, counts the same.
     else Agentless, offline, no report yet, not reported, or no usable evidence
       Note over G: Read status unknown with its reason
       %%> - Unknown never counts as failure, and an unknown route is never verified. No signal changes health or drift, or starts a repair.

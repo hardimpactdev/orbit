@@ -24,7 +24,7 @@ fn a_rename_refuses_an_own_route_that_is_not_active() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -70,7 +70,7 @@ fn a_long_deploy_holds_no_route_on_its_node() {
         }
         instance_agent_answer(kind, params)
     });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -161,7 +161,7 @@ fn route_changes_and_instance_operations_hold_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -293,7 +293,7 @@ fn route_create_records_instance_domain_and_writes_app_url() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -364,7 +364,7 @@ fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
         action::PROCESS_CREATE => Ok(json!({"state": "active", "changed": true})),
         _ => answer(kind, params),
     });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -619,7 +619,7 @@ async fn create_and_update_refuse_reserved_hostnames_wildcards_and_single_labels
     };
     for reserved in [
         "gateway.orbit",
-        "Gateway.Orbit",
+        "Hub.Orbit",
         "hub.orbit",
         "metrics.orbit",
         "reverb.orbit",
@@ -699,7 +699,7 @@ fn an_update_that_loses_its_domain_at_commit_withdraws_its_candidate() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;

@@ -41,7 +41,7 @@ pub mod agent_slot_migration;
 pub const ADD_WEBHOOK_EVENTS: &str = "ALTER TABLE github_app ADD COLUMN webhook_events TEXT";
 
 /// The name of the Hub's SQLite connection, the default one.
-const CONNECTION: &str = "gateway";
+const CONNECTION: &str = "hub";
 
 /// Laravel's base path for every Hub application. Laravel reads `lang/*.json` there when it builds an
 /// application, and its default is the working directory: a Hub command run in a project's checkout would take
