@@ -280,6 +280,7 @@ async fn queued_run(now: DateTime<Utc>) -> ProjectScheduleRun {
         created_at: now,
         started_at: None,
         finished_at: None,
+        workflow: None,
     };
     assert!(sdb::insert_project_schedule_run(&run).await.unwrap());
     run
@@ -871,7 +872,7 @@ async fn only_an_allowed_operation_of_an_eligible_project_is_scheduled(app: Appl
         ),
         ("environments", json!({"environments": ["production"]})),
         ("spec", json!({"target_kind": "task"})),
-        ("target_kind", json!({"target_kind": "workflow"})),
+        ("spec", json!({"target_kind": "workflow"})),
     ] {
         let mut body = valid.clone();
         for (key, value) in change.as_object().unwrap() {

@@ -143,6 +143,18 @@ pub(crate) async fn find(project: i64, run: &str) -> HostResult<Option<i64>> {
     .map_err(store::Error::from)?)
 }
 
+/// Whether a task is bound to Instance `instance` or reserved `name`.
+pub(crate) async fn names_instance(name: &str, instance: i64) -> HostResult<bool> {
+    let named =
+        sql("SELECT EXISTS (SELECT 1 FROM task_instances WHERE name = ?1 OR instance_id = ?2)")?
+            .bind(name)
+            .bind(instance)
+            .scalar()
+            .await
+            .map_err(store::Error::from)?;
+    Ok(named.unwrap_or(false))
+}
+
 /// How task `id` ended. Every other status, a historical one too, is open.
 pub(crate) async fn ended(id: i64) -> HostResult<Option<TaskEnd>> {
     Ok(match store::get(id).await? {

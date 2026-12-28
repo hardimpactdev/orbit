@@ -3,8 +3,8 @@
 //!
 //! Rules follow Orbit's `ScheduleDefinitionRequest` and its actions: a name, one or two environments, and a spec
 //! `{command, calendar, timeout_seconds}` that passes the Schedule rules. An update replaces all three and keeps the
-//! optional `enabled` and `concurrency` it leaves out. `target_kind` is `command`, `operation` or `task` and never
-//! changes.
+//! optional `enabled` and `concurrency` it leaves out. `target_kind` is `command`, `operation`, `task` or `workflow` and
+//! never changes.
 //! `enable` and `disable` also set the timers of the Schedules already recorded from it, `run` starts each of them once,
 //! and `runs` lists the history. Orbit allows only `production`; Orbit's Instances are development ones, so
 //! `development` is allowed too, as for Project processes. The command is a secret: the spec is stored encrypted and a
@@ -16,6 +16,10 @@
 //! A `task` names no environment either. Its spec is `{calendar, title, brief, objectives, runner, excluded_changes,
 //! mode}`: the Hub's scheduler creates one automated task for each run. The Tasks extension owns the rules of those fields
 //! and which Project may have tasks ([`TaskGroups::check_scheduled`]).
+//!
+//! A `workflow` names no environment either. Its spec is `{calendar, workflow, inputs, publish_branch, timeout_seconds}`.
+//! The Hub only queues its runs: it does not know the workflow, and calls nothing that does. Its `inputs` are no place for
+//! secrets, and a list or an MCP result redacts what looks like one.
 
 use axum::{
     Json,
@@ -38,15 +42,24 @@ use crate::{
     db::{
         idempotency::is_valid_key,
         parse_time,
+        projects::Project,
         schedules::{self as sdb, Concurrency, ProjectSchedule, ProjectScheduleSpec, TargetKind},
         ts,
     },
     validation::ToolCall,
 };
 use orbit_hub_core::operations::kinds::SCHEDULABLE;
-use orbit_hub_schedules::api::schedules::{run_project_schedule, set_project_timers};
+use orbit_hub_schedules::{
+    api::schedules::{RUN_ACTIVE, run_project_schedule, set_project_timers},
+    scheduler::check_workflow_project,
+};
 
 const ENVIRONMENTS: [&str; 2] = ["production", "development"];
+/// How long a `workflow` may take, in seconds, and how long unless its spec says so.
+const WORKFLOW_TIMEOUTS: std::ops::RangeInclusive<i64> = 60..=86400;
+const WORKFLOW_TIMEOUT: i64 = 1800;
+/// The most bytes the `inputs` of a `workflow` may have as JSON.
+const WORKFLOW_INPUTS_MAX: usize = 16 * 1024;
 
 pub fn routes(route: &mut crate::api::Api<'_>) {
     route.get(
@@ -109,9 +122,17 @@ struct Spec {
     runner: Option<Value>,
     excluded_changes: Option<Value>,
     mode: Option<Value>,
+    workflow: Option<String>,
+    inputs: Option<Value>,
+    publish_branch: Option<String>,
 }
 
 impl Spec {
+    /// Whether it has a field that only a `workflow` has.
+    fn names_workflow(&self) -> bool {
+        self.workflow.is_some() || self.inputs.is_some() || self.publish_branch.is_some()
+    }
+
     /// Takes the fields that only a `task` has.
     fn take_task(&mut self) -> Map<String, Value> {
         [
@@ -151,11 +172,15 @@ fn list_view(d: &ProjectSchedule) -> Value {
     listed
 }
 
-/// The Project schedule as the API shows it; `with_command: false` leaves the command out (MCP results).
+/// The Project schedule as the API shows it; `with_command: false` leaves the command out, and redacts what looks like a
+/// credential in the `inputs` of a `workflow` (MCP results).
 fn view(d: &ProjectSchedule, with_command: bool) -> Value {
     let mut spec = json!(d.spec);
     if !with_command && let Some(spec) = spec.as_object_mut() {
         spec.remove("command");
+        if let Some(inputs) = spec.get_mut("inputs") {
+            *inputs = orbit_hub_core::redact::sanitize(inputs);
+        }
     }
     json!({
         "id": d.id,
@@ -176,7 +201,7 @@ fn view(d: &ProjectSchedule, with_command: bool) -> Value {
 /// the body leaves them out.
 async fn validate(
     b: Body,
-    project_id: i64,
+    project: &Project,
     stored: Option<ProjectSchedule>,
 ) -> ApiResult<ProjectSchedule> {
     let kept = stored.as_ref().map(|d| d.target_kind);
@@ -198,20 +223,17 @@ async fn validate(
             check_environments(&b.environments)?;
             command_spec(&b.name, b.spec)?
         }
-        TargetKind::Workflow => {
-            return Err(ApiError::validation(
-                "target_kind",
-                "must be command, operation or task; Orbit does not run a workflow yet",
-            ));
-        }
-        TargetKind::Operation | TargetKind::Task if !b.environments.is_empty() => {
+        TargetKind::Operation | TargetKind::Task | TargetKind::Workflow
+            if !b.environments.is_empty() =>
+        {
             return Err(ApiError::validation(
                 "environments",
                 "must be left out: only a command runs in Instances",
             ));
         }
         TargetKind::Operation => operation_spec(b.spec)?,
-        TargetKind::Task => task_spec(project_id, b.spec).await?,
+        TargetKind::Task => task_spec(project.id, b.spec).await?,
+        TargetKind::Workflow => workflow_spec(project, b.spec)?,
     };
     Ok(match stored {
         Some(stored) => {
@@ -234,7 +256,7 @@ async fn validate(
         None => {
             let mut created = ProjectSchedule {
                 id: Uuid::new_v4().to_string(),
-                project_id,
+                project_id: project.id,
                 name: b.name,
                 environments: b.environments,
                 target_kind,
@@ -272,13 +294,10 @@ fn check_environments(envs: &[String]) -> ApiResult<()> {
 }
 
 fn command_spec(name: &str, mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
-    let task = spec.take_task();
-    let (Some(command), Some(timeout_seconds), None, true) = (
-        spec.command,
-        spec.timeout_seconds,
-        spec.operation,
-        task.is_empty(),
-    ) else {
+    let other = !spec.take_task().is_empty() || spec.names_workflow();
+    let (Some(command), Some(timeout_seconds), None, false) =
+        (spec.command, spec.timeout_seconds, spec.operation, other)
+    else {
         return Err(ApiError::validation(
             "spec",
             "must hold command, calendar and timeout_seconds",
@@ -295,13 +314,10 @@ fn command_spec(name: &str, mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
 
 /// The messages never repeat what was sent: a caller that mixed up the targets may have sent a command.
 fn operation_spec(mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
-    let task = spec.take_task();
-    let (Some(operation), None, None, true) = (
-        spec.operation,
-        spec.command,
-        spec.timeout_seconds,
-        task.is_empty(),
-    ) else {
+    let other = !spec.take_task().is_empty() || spec.names_workflow();
+    let (Some(operation), None, None, false) =
+        (spec.operation, spec.command, spec.timeout_seconds, other)
+    else {
         return Err(ApiError::validation(
             "spec",
             "must hold operation and calendar",
@@ -331,7 +347,11 @@ fn check_calendar(calendar: &str) -> ApiResult<()> {
 /// Refuses a Project that may not have tasks, too.
 async fn task_spec(project: i64, mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
     let fields = spec.take_task();
-    if spec.command.is_some() || spec.timeout_seconds.is_some() || spec.operation.is_some() {
+    if spec.command.is_some()
+        || spec.timeout_seconds.is_some()
+        || spec.operation.is_some()
+        || spec.names_workflow()
+    {
         return Err(ApiError::validation(
             "spec",
             "must hold calendar, title, brief and objectives, and optionally runner, excluded_changes and mode",
@@ -345,10 +365,71 @@ async fn task_spec(project: i64, mut spec: Spec) -> ApiResult<ProjectScheduleSpe
     })
 }
 
-/// Refuses an Operation that this Project may not schedule.
+/// A `workflow` slug: 1 to 128 letters, digits, `.`, `_` or `-`, with a letter or a digit first.
+fn valid_workflow(name: &str) -> bool {
+    name.len() <= 128
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// The messages never repeat what was sent, as in [`operation_spec`].
+fn workflow_spec(project: &Project, mut spec: Spec) -> ApiResult<ProjectScheduleSpec> {
+    let refused = |message: &str| ApiError::validation("spec", message);
+    let task = spec.take_task();
+    let (Some(workflow), None, None, true) =
+        (spec.workflow, spec.command, spec.operation, task.is_empty())
+    else {
+        return Err(refused(
+            "must hold calendar and workflow, and optionally inputs, publish_branch and timeout_seconds",
+        ));
+    };
+    if !valid_workflow(&workflow) {
+        return Err(refused(
+            "workflow must have 1 to 128 characters from A-Z a-z 0-9 . _ -, with a letter or a digit first",
+        ));
+    }
+    check_calendar(&spec.calendar)?;
+    let timeout_seconds = spec.timeout_seconds.unwrap_or(WORKFLOW_TIMEOUT);
+    if !WORKFLOW_TIMEOUTS.contains(&timeout_seconds) {
+        return Err(refused("timeout_seconds must be from 60 to 86400"));
+    }
+    let inputs = match spec.inputs {
+        None => None,
+        Some(Value::Object(inputs)) => {
+            if json!(inputs).to_string().len() > WORKFLOW_INPUTS_MAX {
+                return Err(refused("inputs must have at most 16384 bytes"));
+            }
+            Some(inputs)
+        }
+        Some(_) => return Err(refused("inputs must be an object")),
+    };
+    if let Some(branch) = &spec.publish_branch {
+        if !super::rules::valid_branch(branch) {
+            return Err(refused("publish_branch is not a valid Git branch name"));
+        }
+        if project.default_branch.as_ref() == Some(branch) {
+            return Err(refused(
+                "publish_branch must not be the Project's default branch",
+            ));
+        }
+    }
+    Ok(ProjectScheduleSpec::Workflow {
+        workflow,
+        calendar: spec.calendar,
+        timeout_seconds,
+        inputs,
+        publish_branch: spec.publish_branch,
+    })
+}
+
+/// Refuses an Operation or a workflow that this Project may not schedule.
 async fn check_target(state: &AppState, d: &ProjectSchedule) -> ApiResult<()> {
-    let ProjectScheduleSpec::Operation { operation, .. } = &d.spec else {
-        return Ok(());
+    let operation = match &d.spec {
+        ProjectScheduleSpec::Operation { operation, .. } => operation,
+        ProjectScheduleSpec::Workflow { .. } => return check_workflow_project(d.project_id).await,
+        ProjectScheduleSpec::Command { .. } | ProjectScheduleSpec::Task { .. } => return Ok(()),
     };
     match state.hooks.check_scheduled_operation {
         Some(check) => check(operation, d.project_id).await,
@@ -412,7 +493,7 @@ async fn create(
     crate::api::transaction(async move || {
         let p = find_project(&project).await?;
         let Json(b) = body?;
-        let d = validate(b, p.id, None).await?;
+        let d = validate(b, &p, None).await?;
         if sdb::get_project_schedule(p.id, &d.name).await?.is_some() {
             return Err(name_taken());
         }
@@ -435,7 +516,7 @@ async fn update(
         let p = find_project(&project).await?;
         let stored = find(p.id, &name).await?;
         let Json(b) = body?;
-        let d = validate(b, p.id, Some(stored)).await?;
+        let d = validate(b, &p, Some(stored)).await?;
         if d.name != name && sdb::get_project_schedule(p.id, &d.name).await?.is_some() {
             return Err(name_taken());
         }
@@ -446,6 +527,8 @@ async fn update(
     .await
 }
 
+/// Refused while a run of it owns an Instance: the run goes with the Project schedule, and only the run leads to that
+/// Instance.
 async fn destroy(
     Path((project, name)): Path<(String, String)>,
     tool: Option<Extension<ToolCall>>,
@@ -453,6 +536,12 @@ async fn destroy(
     crate::api::transaction(async move || {
         let p = find_project(&project).await?;
         let d = find(p.id, &name).await?;
+        if sdb::workflow::owns_instance(&d.id).await? {
+            return Err(ApiError::conflict(
+                RUN_ACTIVE,
+                "a run of this Project schedule still has its Instance; complete the run first",
+            ));
+        }
         sdb::delete_project_schedule(&d.id).await?;
         Ok(data(view(&d, tool.is_none())))
     })
@@ -509,7 +598,7 @@ struct RunBody {
 }
 
 /// Starts one run on each linked Instance that can take it, and names the others. Refuses when it reaches none. An
-/// `operation` or a `task` has one run.
+/// `operation`, a `task` or a `workflow` has one run.
 async fn run(
     state: Inject<AppState>,
     Path((project, name)): Path<(String, String)>,

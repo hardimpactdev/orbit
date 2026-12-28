@@ -517,6 +517,9 @@ pub fn serve(
                 }
                 orbit_hub_schedules::scheduler::recover(&state).await?;
                 laravel::task::spawn(orbit_hub_schedules::scheduler::run((*state).clone()));
+                laravel::task::spawn(orbit_hub_instances::api::instances::schedule_runs::run(
+                    (*state).clone(),
+                ));
                 recovered
                     .start()
                     .await

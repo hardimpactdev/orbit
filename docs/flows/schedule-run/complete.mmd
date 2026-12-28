@@ -1,0 +1,77 @@
+sequenceDiagram
+  %% source: none (new endpoint POST /api/v1/schedule-runs/{run}/complete)
+  %% command: schedule-run:complete
+  %% kind: schedule_run.complete
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane A icon=server pill=agent tone=amber
+  participant C as HTTP<br/>central Swamp
+  participant G as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  participant A as Agent<br/>orbit-agent (app-dev)
+  C->>G: Say how the workflow ended<br/>POST /api/v1/schedule-runs/{run}/complete
+  %%> Request:
+  %%> - `POST /api/v1/schedule-runs/{run}/complete`
+  %%> - body: `outcome` (`noop`, `ineligible`, `upgrade_failed` or `cancelled`), optional `summary`, and with the last two an optional `error`, each at most 4,096 bytes
+  %%> - HTTP only: no MCP tool
+  Note over G: Check Hub access and input<br/>403 · 422
+  %%> Guards:
+  %%> - Hub access: a node grant alone (`403 node_access.required`) and a call vouched for a guest (`403 instance_caller.refused`) are refused
+  %%> - unknown fields and values are refused, and never repeated (`422 validation.failed`)
+  G->>D: Take the run for its cleanup<br/>project_schedule_runs
+  %%> What it does:
+  %%> - one conditional update moves `lifecycle_phase` from `queued` or `running` to `cleaning_up`, only without a `task_id`. A deadline, a publication or a repair that was first keeps the run
+  %%> - stores the outcome, and `summary` and `error` redacted and cut to 500 characters
+  alt it was queued or running
+    G-->>C: 200 OK<br/>data (the run)
+    %%> Result:
+    %%> - `cleaning_up`, with `status` still `running`, so `concurrency: forbid` skips the next run
+    %%> - a `queued` run has no Instance: it is `terminal` at once
+  else the same outcome was recorded before
+    G-->>C: 200 OK<br/>data (the run as it is now)
+  else refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+    %%> Errors:
+    %%> - `404 not_found`
+    %%> - `409 workflow.run_required`: the run of another target
+    %%> - `409 workflow.run_owned`: it is `publishing` or `handed_off`, or has a `task_id`. Its Instance stays
+    %%> - `409 workflow.run_ended`: it ended, or ends, another way
+  end
+  loop every 15 seconds, and at the start of the Hub
+    G->>D: End the runs that are overdue<br/>project_schedule_runs
+    %%> What it does:
+    %%> - a `queued` run past `queue_expires_at` is `failed` with `workflow.queue_timeout`. It never had an Instance
+    %%> - a `running` run past `timeout_at` goes to `cleaning_up` with `workflow.timeout`, by the same conditional update. One that is `publishing` or `handed_off`, or has a `task_id`, is left alone
+    %%> - a claimed run without an `instance_id`, whose claim no request works on any more, goes to `cleaning_up` with `workflow.interrupted`
+    %%> - goes on with each run that is `cleaning_up`
+  end
+  opt cleaning_up
+    G->>D: Find the run's own Instance<br/>project_schedule_runs · instances · task_instances
+    %%> What it does:
+    %%> - `instance_id` names it. An ID is never used again
+    %%> - without one, the Instance under the reserved `instance_name` counts only when it is in the same Project, restricted, a Linux copy, made after the claim, and named by no other run and no task
+    %%> - any other Instance under that name stays, and the run ends without one
+    alt the node is offline
+      Note over G: Try again after a pause<br/>15 seconds, doubling to 10 minutes
+      %%> - records no Operation. The run stays `cleaning_up` and `forbid` holds
+    else it is online
+      G->>A: Cancel each command that may still run<br/>operation.cancel (CancelOrder)
+      %%> What it does:
+      %%> - for an open `instance.exec`, and for one that a Hub restart ended without word from the node
+      %%> - waits until the node says that the command is over. A create that still runs is cancelled too
+      G->>A: instance.destroy Operation<br/>orbit.agent.{node}.orders
+      %%> What it does:
+      %%> - the same admission, order and receipt as `instance:destroy`
+      A-->>G: Receipt<br/>orbit.agent.{node}.receipts
+      alt the Instance is gone
+        G->>D: End the run<br/>project_schedule_runs · project_schedules
+        %%> Result:
+        %%> - `terminal`: `succeeded` for `noop` and `ineligible`, else `failed` with the code recorded before
+        %%> - moves the Project schedule's `last_run_at` and `last_run_status` forward
+      else it is not confirmed
+        Note over G: Try again after the same pause
+      end
+    end
+  end

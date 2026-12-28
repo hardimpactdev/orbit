@@ -10,7 +10,7 @@ sequenceDiagram
   participant A as Node agents<br/>orbit-agent
   participant G as Hub<br/>orbit-hub
   participant D as Database<br/>Hub records
-  loop every 15 seconds, for each enabled operation or task that is due
+  loop every 15 seconds, for each enabled operation, task or workflow that is due
     G->>D: Claim the calendar time<br/>project_schedules · project_schedule_runs
     %%> What it does:
     %%> - one transaction records a `queued` run with `trigger: scheduled` and `scheduled_for`, and moves `next_run_at` to the first calendar time from now. A calendar time has one run, so a second look at it starts nothing
@@ -25,6 +25,7 @@ sequenceDiagram
     %%> - the Operation's end ends the run
     %%> - for a `task`: one transaction creates the task with `source_link` `orbit:schedule-run:<run id>` and gives the run its `task_id` and `running`. A refusal, such as `tasks.github_app_required` or `extension.disabled`, creates no task and ends the run `failed`
     %%> - the task's end ends the run that created it
+    %%> - for a `workflow`: starts nothing. The run stays `queued` until `instance:create` claims it or its `queue_expires_at` passes (`schedule-run:complete`), and is `failed` with `tasks.github_app_required` when the Project reads its repository through the GitHub CLI
   end
   opt the Hub starts, before its first look
     G->>D: Bring open operation and task runs in line<br/>project_schedule_runs · operations · tasks
@@ -33,6 +34,7 @@ sequenceDiagram
     %%> - a run without a link takes the Operation that names it. Without one it starts once, or is `failed` with `schedule.interrupted` when the Project schedule is disabled
     %%> - a `task` run with a `task_id` ends if that task has ended, and stays `running` while it is open. One without a `task_id` takes the task whose `source_link` names it, also when the Project schedule is disabled. Without one it creates its task once, or is `failed` with `schedule.interrupted` when the Project schedule is disabled
     %%> - a destroyed Project schedule took its runs with it, so nothing is left to start
+    %%> - the run of a `workflow` is left as it is here: `schedule-run:complete` shows what ends it
     %%> - so no run stays open and blocks `forbid`
   end
   A->>G: Report an ended command<br/>orbit.agent.{node}.schedule_runs
@@ -65,6 +67,7 @@ sequenceDiagram
     G-->>C: 200 OK<br/>data[] · meta.next_cursor
     %%> Result:
     %%> - `trigger`, `status`, times, and links: `schedule_id`, `operation_id`, `task_id`, `workflow_run_id`
+    %%> - for a `workflow` also `lifecycle_phase`, `outcome`, `instance_name`, `instance_id`, `base_commit`, `publish_branch`, `queue_expires_at` and `timeout_at`
     %%> - `summary` and `error` were redacted and cut to 500 characters before they were stored
   else refused
     G--xC: Error reply<br/>403 · 404 · 422 · 500

@@ -35,7 +35,7 @@ pub const DEFAULT_TIMEOUT: i64 = 3600;
 pub const DEFAULT_LOG_LINES: u32 = 100;
 pub const MAX_LOG_LINES: u32 = 1000;
 /// The code of a run that `concurrency` `forbid` skipped.
-pub(crate) const RUN_ACTIVE: &str = "schedule.run_active";
+pub const RUN_ACTIVE: &str = "schedule.run_active";
 const INSTANCE: &str = "instance";
 const NODE: &str = "node";
 
@@ -617,8 +617,8 @@ async fn admit_project_timer(
 /// What a run of a Project schedule by hand did.
 #[derive(Debug, Serialize)]
 pub struct ProjectRuns {
-    /// One run per Instance's Schedule it reached, or the one run of an `operation` or a `task`: started now,
-    /// `skipped`, or recorded before under the same key.
+    /// One run per Instance's Schedule it reached, or the one run of an `operation`, a `task` or a `workflow`: started
+    /// now, `queued` for its workflow, `skipped`, or recorded before under the same key.
     pub runs: Vec<ProjectScheduleRun>,
     pub unavailable: Vec<UnavailableTarget>,
 }
@@ -636,7 +636,8 @@ pub struct UnavailableTarget {
 /// Instance that cannot run it now holds up no other. With `concurrency` `forbid`, a Schedule whose earlier run by hand
 /// is still open gets a `skipped` run that links it. A Schedule with a run under `key` starts nothing.
 ///
-/// An `operation` or a `task` has no Schedules: the Hub starts it itself, once ([`scheduler::run_now`]).
+/// An `operation`, a `task` or a `workflow` has no Schedules: the Hub starts or queues it itself, once
+/// ([`scheduler::run_now`]).
 pub async fn run_project_schedule(
     state: &AppState,
     definition: &ProjectSchedule,
@@ -753,6 +754,7 @@ async fn admit_project_run(
         created_at: now,
         started_at: None,
         finished_at: None,
+        workflow: None,
     };
     let op = if let Some(open) = open_run(definition, id).await? {
         run.operation_id = open.operation_id;

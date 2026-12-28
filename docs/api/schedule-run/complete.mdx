@@ -1,0 +1,44 @@
+---
+title: "schedule-run:complete"
+sidebarTitle: "schedule-run:complete"
+openapi: "/openapi.json POST /api/v1/schedule-runs/{run}/complete"
+description: "Say how the workflow of a run ended, so the Hub destroys the run's Instance and ends the run."
+---
+
+```sh
+curl -s -X POST "$HUB/api/v1/schedule-runs/$RUN/complete" \
+  -H 'Content-Type: application/json' \
+  -d '{"outcome": "noop", "summary": "Every dependency is current."}'
+```
+
+## Behavior
+
+- **Authentication**: The caller needs access to the Hub itself: the serving host, or a grant to it. A grant to the Instance's node is not enough, and a call an Instance makes through its host is refused.
+- **Target**: A run of a Project schedule with `target_kind: "workflow"` that is `queued` or `running`. See [Workflows outside Orbit](/concepts/schedules#workflows-outside-orbit).
+- **Request** (unknown fields are refused with `422 validation.failed`):
+  - `outcome`: `noop` (there was nothing to do), `ineligible` (the workflow does not work on this Project), `upgrade_failed` or `cancelled`.
+  - `summary`: what happened, at most 4,096 bytes.
+  - `error`: why it failed, at most 4,096 bytes, only with `upgrade_failed` or `cancelled`.
+- **Execution**: The run becomes `cleaning_up`, and the answer does not wait. The Hub cancels every command that may still run in the run's Instance, then destroys the Instance as [`instance:destroy`](/api/instance/destroy) does. Once the node confirmed that, the run is `terminal`: `succeeded` for `noop` and `ineligible`, `failed` for the others. A run that was never claimed has no Instance and is `terminal` at once.
+- **Unreachable node**: The run stays `cleaning_up`, and `concurrency: "forbid"` keeps skipping the next run. The Hub tries again after 15 seconds and doubles the pause up to 10 minutes. It also goes on after a restart.
+- **Retry**: Repeat the request with the same `outcome` to read the run as it is now. The first texts stay. Another `outcome` is refused.
+- **Text**: The run keeps `summary` and `error` with recognized credentials redacted, at most 500 characters each. Do not send secrets.
+
+This endpoint is HTTP only and has no MCP tool.
+
+## Flow
+
+<div className="flow-at" data-chart="schedule-run/complete"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or no access to the Hub itself. |
+| `403` | `instance_caller.refused` | The call names an Instance as its caller. |
+| `404` | `not_found` | No run has this ID. |
+| `409` | `workflow.run_required` | The run belongs to a `command`, an `operation` or a `task`. |
+| `409` | `workflow.run_owned` | The run is being published, or a task has taken it over. Its Instance stays. |
+| `409` | `workflow.run_ended` | The run has ended, or is ending, another way: with another outcome or past its deadline. |
+| `422` | `validation.failed` | A field is missing, unknown or outside its bounds. |
+| `500` | `internal` | Internal Hub error. |

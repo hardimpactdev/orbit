@@ -1086,6 +1086,7 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
         "realtime-auth",
         "node-credentials",
         "instance-exec",
+        "schedule-run-complete",
     ] {
         let op = api::catalogue()
             .iter()
@@ -1147,6 +1148,26 @@ async fn project_schedule_and_dev_deploy_step_tools_omit_commands(app: Applicati
             "project-schedule-destroy",
             json!({"schedule": "nightly"}),
             json!("nightly"),
+        ),
+        (
+            "project-schedule-create",
+            json!({
+                "name": "upgrade", "target_kind": "workflow", "spec": {
+                    "calendar": "daily", "workflow": "upgrade",
+                    "inputs": {"note": "password=test-only-secret"}
+                }
+            }),
+            json!("upgrade"),
+        ),
+        (
+            "project-schedule-show",
+            json!({"schedule": "upgrade"}),
+            json!("upgrade"),
+        ),
+        (
+            "project-schedule-destroy",
+            json!({"schedule": "upgrade"}),
+            json!("upgrade"),
         ),
         (
             "project-dev-deploy-step-create",

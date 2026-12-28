@@ -8,6 +8,9 @@
 //! 2. [`dispatch`] starts the Operation or creates the task. Its record names the run, and the run links it, in one
 //!    transaction. Its end ends the run ([`sdb::finish_operation_run`], [`sdb::finish_task_run`]).
 //!
+//! The Hub runs no workflow and calls nobody that does. The run of a `workflow` stays `queued` until someone claims it, or
+//! until its `queue_expires_at`. Its claim, end and recovery are in `orbit_hub_instances::api::instances::schedule_runs`.
+//!
 //! [`recover`] finishes at boot what the last Hub left between or after them. `project:schedule:run` takes the same two
 //! steps ([`run_now`]).
 
@@ -24,7 +27,7 @@ use crate::{
         self,
         schedules::{
             self as sdb, Closing, Concurrency, ProjectSchedule, ProjectScheduleRun,
-            ProjectScheduleSpec, RunTrigger, run_status,
+            ProjectScheduleSpec, RunTrigger, WorkflowRun, run_status, workflow::Phase,
         },
     },
 };
@@ -122,9 +125,14 @@ async fn record(
         created_at: now,
         started_at: None,
         finished_at: None,
+        workflow: queue(&definition.spec, now),
     };
     if let Some(open) = open {
         run.status = run_status::SKIPPED.into();
+        if let Some(workflow) = &mut run.workflow {
+            workflow.lifecycle_phase = Phase::Terminal;
+            workflow.queue_expires_at = None;
+        }
         // The task of an Operation is the Operation's. A run without one created its task itself.
         run.task_id = open.task_id.filter(|_| open.operation_id.is_none());
         run.operation_id = open.operation_id;
@@ -133,6 +141,35 @@ async fn record(
         run.finished_at = Some(now);
     }
     Ok(sdb::insert_project_schedule_run(&run).await?.then_some(run))
+}
+
+/// How the run of a `workflow` waits, recorded at `now`: as long as the workflow may then take.
+fn queue(spec: &ProjectScheduleSpec, now: DateTime<Utc>) -> Option<WorkflowRun> {
+    let ProjectScheduleSpec::Workflow {
+        timeout_seconds,
+        publish_branch,
+        ..
+    } = spec
+    else {
+        return None;
+    };
+    let expires = now + chrono::TimeDelta::seconds(*timeout_seconds);
+    Some(WorkflowRun::queued(expires, publish_branch.clone()))
+}
+
+/// Refuses a Project that may have no `workflow`: the result of one is published through the GitHub App.
+pub async fn check_workflow_project(project: i64) -> ApiResult<()> {
+    let project = db::projects::get_project_by_id(project)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Project"))?;
+    if project.source_access == "gh_cli" {
+        return Err(ApiError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "tasks.github_app_required",
+            "Workflows publish through the GitHub App, and this Project reads its repository through the GitHub CLI.",
+        ));
+    }
+    Ok(())
 }
 
 /// Starts what queued `run` is for. A refusal leaves the run `queued` for the caller to end.
@@ -148,6 +185,8 @@ async fn dispatch(
         ProjectScheduleSpec::Task { task, .. } => {
             create_task(definition.project_id, task, run).await
         }
+        // It is queued already. Its workflow comes for it.
+        ProjectScheduleSpec::Workflow { .. } => check_workflow_project(definition.project_id).await,
         ProjectScheduleSpec::Command { .. } => Err(unsupported()),
     }
 }
@@ -310,6 +349,10 @@ async fn recover_run(state: &AppState, run: &ProjectScheduleRun) -> ApiResult<()
     let Some(definition) = sdb::project_schedule_by_id(&run.project_schedule_id).await? else {
         return Ok(());
     };
+    // Nothing of it is the scheduler's once it is queued.
+    if run.workflow.is_some() {
+        return Ok(());
+    }
     if let Some(id) = &run.operation_id {
         let operation = match id.parse() {
             Ok(id) => db::get_operation(id).await?,
@@ -350,7 +393,7 @@ async fn recover_run(state: &AppState, run: &ProjectScheduleRun) -> ApiResult<()
             // Its task is linked also while the Project schedule is disabled.
             started = created.is_some();
         }
-        ProjectScheduleSpec::Command { .. } => {}
+        ProjectScheduleSpec::Command { .. } | ProjectScheduleSpec::Workflow { .. } => {}
     }
     if started || definition.enabled {
         start(state, &definition, run).await;
