@@ -6,7 +6,7 @@ import { Menu, type MenuEntry } from "./Menu";
 import { Delivery, type StageName } from "./MissionControlDelivery";
 import { EvidenceList } from "./MissionControlEvidence";
 import { DetailNotice, DetailPage, MissingPage, usePrompt, type Prompt } from "./MissionControlPage";
-import { LineDiff, Property, PropertyLink, PropertyList } from "./MissionControlProperties";
+import { LineDiff, More, Property, PropertyLink, PropertyList } from "./MissionControlProperties";
 import { Prose } from "./MissionControlProse";
 import { Nothing, Row, Rows } from "./MissionControlRows";
 import { isRunning, plainStatus } from "./missionControlStatus";
@@ -153,7 +153,7 @@ function Properties({
         <Property icon="help" label="Attention">
           <PropertyLink onClick={onAgents} tip="Show the agent that asks">
             <span className="mc-cut">{record.attention.who.split(" · ")[0]}</span>
-            <span className="mc-quiet">· asked {formatAge(record.attention.minutesAgo)}</span>
+            <More>· asked {formatAge(record.attention.minutesAgo)}</More>
           </PropertyLink>
         </Property>
       )}
@@ -249,37 +249,35 @@ const agentStates = {
 function Agents({ agents }: { agents: readonly AgentRecord[] }) {
   if (!agents.length) return <Nothing>No agent has started.</Nothing>;
   return (
-    <div className="mc-agents-tab">
-      <Rows label="Agents">
-        {agents.map((agent) => {
-          const asks = agent.attention !== undefined && agent.state !== "Failed";
-          return (
-            <Row
-              key={agent.role}
-              icon={
-                <span className="mc-agent-mark" data-provider={agent.provider}>
-                  <Icon name={agent.provider === "claudeAgent" ? "claude" : "openai"} />
-                </span>
-              }
-              title={agent.role}
-              note={
-                <>
-                  {agent.model}
-                  {agent.usage &&
-                    ` · ${formatCount(agent.usage.input)} in, ${formatCount(agent.usage.output)} out · $${agent.usage.cost.toFixed(2)}`}
-                </>
-              }
-              end={
-                <>
-                  <StateIcon state={asks ? "question" : agentStates[agent.state]} />
-                  {asks ? "Needs an answer" : agent.state}
-                </>
-              }
-            />
-          );
-        })}
-      </Rows>
-    </div>
+    <Rows label="Agents">
+      {agents.map((agent) => {
+        const asks = agent.attention !== undefined && agent.state !== "Failed";
+        return (
+          <Row
+            key={agent.role}
+            icon={
+              <span className="mc-agent-mark" data-provider={agent.provider}>
+                <Icon name={agent.provider === "claudeAgent" ? "claude" : "openai"} />
+              </span>
+            }
+            title={agent.role}
+            note={
+              <>
+                {agent.model}
+                {agent.usage &&
+                  ` · ${formatCount(agent.usage.input)} in, ${formatCount(agent.usage.output)} out · $${agent.usage.cost.toFixed(2)}`}
+              </>
+            }
+            end={
+              <>
+                <StateIcon state={asks ? "question" : agentStates[agent.state]} />
+                {asks ? "Needs an answer" : agent.state}
+              </>
+            }
+          />
+        );
+      })}
+    </Rows>
   );
 }
 

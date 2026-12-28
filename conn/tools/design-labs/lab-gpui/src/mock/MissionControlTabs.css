@@ -53,14 +53,7 @@
   background: color-mix(in srgb, var(--ink) 80%, transparent);
 }
 .mc-tabs > button > span {
-  display: inline-grid;
-  justify-items: start;
   color: var(--muted);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
-}
-.mc-tabs > button > span::after {
-  height: 0;
-  visibility: hidden;
-  content: attr(data-widest);
 }

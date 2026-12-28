@@ -1,8 +1,15 @@
 // What Mission Control's redesigned pages say about a task: one state, in plain words.
 import type { StateName } from "./StateIcon";
 import type { Revision, TaskRecord } from "./missionControlTasks";
-import { findPullRequest, formatAge, type PullRequestRecord } from "./pullRequestFixture";
+import { findPullRequest, formatAge, type PullRequestRecord, type ReviewDecision } from "./pullRequestFixture";
 import { taskPullRequest, type BoardTask } from "./tasksFixture";
+
+/** What a pull request's review says, with the state it is: its words have that colour everywhere. */
+export const REVIEWS = {
+  approved: { text: "Approved", state: "passed" },
+  "changes-requested": { text: "Changes requested", state: "failed" },
+  "review-required": { text: "Review required", state: "waiting" },
+} as const satisfies Record<ReviewDecision, { text: string; state: StateName }>;
 
 export interface PlainStatus {
   readonly text: string;

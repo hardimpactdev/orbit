@@ -43,7 +43,13 @@ export function Row({
       <span className="mc-row-icon">{icon}</span>
       <div className="mc-row-title">
         {title}
-        {detail && <span className="mc-row-detail">{detail}</span>}
+        {detail && (
+          <>
+            {/* A space, not a margin: at the end of a line it takes no room on the next one. */}
+            <span className="mc-row-gap"> </span>
+            <span className="mc-row-detail">{detail}</span>
+          </>
+        )}
       </div>
       {end && <span className="mc-row-end">{end}</span>}
       {(note || children) && (

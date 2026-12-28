@@ -1,18 +1,3 @@
-/* Two looks of one action; the page's width says which. */
-.mc-if-wide,
-.mc-if-narrow {
-  display: contents;
-}
-@container mc-page (max-width: 559.98px) {
-  .mc-if-wide {
-    display: none;
-  }
-}
-@container mc-page (min-width: 560px) {
-  .mc-if-narrow {
-    display: none;
-  }
-}
 /* Almost every branch goes to main: that goes first when the row is short. */
 @container mc-page (max-width: 479.98px) {
   .mc-target {

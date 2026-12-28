@@ -1,7 +1,7 @@
 // Mission Control's redesigned pull request page. The shipped one is `MissionControlPullRequest.tsx`.
 import { useState } from "react";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
-import { Button, IconButton, InlineIconButton } from "./Button";
+import { Button, InlineIconButton, ShrinkingButton } from "./Button";
 import { shortName } from "./generatedName";
 import { Menu, type MenuEntry } from "./Menu";
 import { CheckList } from "./MissionControlChecks";
@@ -12,13 +12,14 @@ import { DetailPage, MissingPage, usePrompt } from "./MissionControlPage";
 import {
   FittingPills,
   LineDiff,
+  More,
   Property,
   PropertyLink,
   PropertyList,
   StatePill,
 } from "./MissionControlProperties";
 import { Prose } from "./MissionControlProse";
-import { plainStatus } from "./missionControlStatus";
+import { plainStatus, REVIEWS } from "./missionControlStatus";
 import { DetailTabs } from "./MissionControlTabs";
 import { taskRecord } from "./missionControlTasks";
 import { Reactions } from "./MissionControlThreads";
@@ -91,12 +92,6 @@ function mainAction(pr: PullRequestRecord, prompt: ReturnType<typeof usePrompt>)
   };
 }
 
-const reviews = {
-  approved: { text: "Approved", state: "passed" },
-  "changes-requested": { text: "Changes requested", state: "failed" },
-  "review-required": { text: "Review required", state: "waiting" },
-} as const;
-
 const toggled = (list: readonly string[], name: string) =>
   list.includes(name) ? list.filter((entry) => entry !== name) : [...list, name];
 const picks = (all: readonly string[], chosen: readonly string[], set: (names: readonly string[]) => void): MenuEntry[] =>
@@ -166,7 +161,7 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
   const active = TABS.find((tab) => tab === section) ?? "description";
   const isOpen = pr.state === "open" || pr.state === "draft";
   const checks = checksSummary(pr);
-  const review = pr.review && reviews[pr.review];
+  const review = pr.review && REVIEWS[pr.review];
   const task = BOARD_TASKS.find((entry) => entry.pr === pr.number && taskPullRequest(entry)?.id === pullRequestId(pr));
   const taskStatus = task && plainStatus(task, taskRecord(task.id)!.record, BOARD_NOW);
 
@@ -219,15 +214,7 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
       title={canEdit ? <EditableTitle text={title} /> : <h2>{title.value}</h2>}
       actions={
         <>
-          {/* The same action twice: with its word where the page has room, else as an icon. */}
-          <span className="mc-if-wide">
-            <Button icon="external-link" onClick={openInBrowser}>
-              Open in browser
-            </Button>
-          </span>
-          <span className="mc-if-narrow">
-            <IconButton icon="external-link" label="Open in browser" onClick={openInBrowser} />
-          </span>
+          <ShrinkingButton icon="external-link" label="Open in browser" onClick={openInBrowser} />
           {main && (
             <Button
               variant="primary"
@@ -295,12 +282,14 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
                   <span>{review.text}</span>
                 </>
               )}
-              {reviewers.length > 0 && (
-                <span className={review ? "mc-cut mc-quiet" : "mc-cut"} data-tip={reviewers.join(", ")}>
-                  {review && "· "}
-                  {reviewers.join(", ")}
-                </span>
-              )}
+              {reviewers.length > 0 &&
+                (review ? (
+                  <More tip={reviewers.join(", ")}>· {reviewers.join(", ")}</More>
+                ) : (
+                  <span className="mc-cut" data-tip={reviewers.join(", ")}>
+                    {reviewers.join(", ")}
+                  </span>
+                ))}
               {canEdit && isOpen && (
                 <Menu
                   label="Request reviewers"
@@ -345,7 +334,7 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
           </Property>
           <Property icon="agent" label="Author">
             <span className="mc-cut">{pr.author}</span>
-            <span className="mc-quiet mc-gives">· updated {formatAge(pr.updated)}</span>
+            <More>· updated {formatAge(pr.updated)}</More>
           </Property>
           <Property icon="folder-git" label="Repository">
             <span className="mc-cut">{pr.repo}</span>

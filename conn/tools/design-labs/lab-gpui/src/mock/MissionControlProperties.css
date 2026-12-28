@@ -14,6 +14,11 @@
   vertical-align: middle;
 }
 
+/* A fill without a border. The control fill is white in light, and would not be seen there. */
+.desktop {
+  --chip: light-dark(rgb(0 0 0 / 0.06), var(--raised));
+}
+
 /* A pull request's state, inverted: the theme's near-black on the solid state colour. The fills are
    the state tokens; where one would fall below 4.5:1 in light, it is lightened, never the text. */
 .panel dd .mc-state-pill[data-state] {
@@ -95,11 +100,25 @@
   color: var(--state-bad);
 }
 /* The part of a value that gives way when the row is too narrow. */
-/* Less important than the value before it: this gives way first. */
-.mc-gives {
-  flex-shrink: 1000;
+/* One line high: words that do not get 6 letters of room move to a second line, which is not seen. */
+.mc-more {
+  display: flex;
+  flex: 0 1000 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  height: 20px;
+  overflow: hidden;
 }
-.mc-gives,
+.mc-more::before {
+  height: 20px;
+  content: "";
+}
+.mc-more > span {
+  flex: 1 1 6ch;
+  max-width: max-content;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .mc-cut {
   min-width: 0;
   overflow: hidden;
@@ -157,7 +176,7 @@
 .mc-pill {
   padding: 0 8px;
   border-radius: 999px;
-  background: var(--raised);
+  background: var(--chip);
   font-weight: 500;
 }
 .mc-pill[data-hidden] {

@@ -11,11 +11,6 @@
   width: 14px;
   height: 14px;
 }
-/* The states of the agents line up at their icons, not at the end of their words. */
-.mc-agents-tab .mc-row-end {
-  justify-content: flex-start;
-  gap: 6px;
-}
 .panel .mc-objectives-note {
   margin: 8px 0 0;
   padding: 0 var(--page-pad);

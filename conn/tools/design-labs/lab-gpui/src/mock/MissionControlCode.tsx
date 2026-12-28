@@ -1,7 +1,7 @@
 // The Code tab of Mission Control's pull request page: the changed files, and the review of one of
 // them. The lab draws no patch; the file opens in Conn's own Code view.
 import { useState } from "react";
-import { Button, IconButton } from "./Button";
+import { IconButton, ShrinkingButton } from "./Button";
 import { Glyph } from "./Glyph";
 import { LineDiff } from "./MissionControlProperties";
 import { Nothing, Row, Rows, TabToolbar } from "./MissionControlRows";
@@ -41,9 +41,32 @@ export function Code({
   return (
     <section aria-label="Code">
       <TabToolbar
-        summary={`${files.length} changed ${files.length === 1 ? "file" : "files"} · ${viewed.length} of ${files.length} viewed`}
+        summary={
+          listed ? (
+            `${files.length} changed ${files.length === 1 ? "file" : "files"} · ${viewed.length} of ${files.length} viewed`
+          ) : (
+            // Without the list nothing else says which file this is.
+            <span className="mc-open-file">
+              <Path>{open.path}</Path>
+              <span>{open.change}</span>
+            </span>
+          )
+        }
       >
-        <IconButton icon="files" label="Show changed file list" aria-pressed={listed} onClick={() => setListed(!listed)} />
+        <ShrinkingButton
+          icon={isViewed ? "check" : "show"}
+          label={isViewed ? "Viewed" : "Mark as viewed"}
+          {...(isViewed ? { active: true } : {})}
+          onClick={() => setViewed(isViewed ? viewed.filter((path) => path !== open.path) : [...viewed, open.path])}
+        />
+        <ShrinkingButton icon="file-code" label="Open in Code" />
+        <IconButton
+          icon="files"
+          label="Show changed file list"
+          active={listed}
+          aria-pressed={listed}
+          onClick={() => setListed(!listed)}
+        />
       </TabToolbar>
       <div className="mc-code" data-listed={listed || undefined}>
         {listed && (
@@ -73,17 +96,7 @@ export function Code({
           </nav>
         )}
         <section aria-label={open.path}>
-          <header>
-            <Path>{open.path}</Path>
-            <span className="mc-row-detail">{open.change}</span>
-            <Button
-              {...(isViewed ? { icon: "check", active: true } : {})}
-              onClick={() => setViewed(isViewed ? viewed.filter((path) => path !== open.path) : [...viewed, open.path])}
-            >
-              {isViewed ? "Viewed" : "Mark as viewed"}
-            </Button>
-            <Button icon="file-code">Open in Code</Button>
-          </header>
+          <h3>Review threads</h3>
           {threads.length ? (
             <Rows label="Review threads on this file">
               {threads.map((thread) => (

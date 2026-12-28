@@ -93,6 +93,13 @@ export function PropertyLink({
   );
 }
 
+/** Quiet words after a value. They give way before it does, and go when less than a word would be left. */
+export const More = ({ children, tip }: { children: ReactNode; tip?: string }) => (
+  <span className="mc-more" data-tip={tip}>
+    <span className="mc-quiet">{children}</span>
+  </span>
+);
+
 /** Lines added and removed, short; the tooltip has the exact numbers. */
 export function LineDiff({ added, removed }: { added: number; removed: number }) {
   const exact = `${added.toLocaleString("en-US")} lines added, ${removed.toLocaleString("en-US")} removed`;

@@ -1,24 +1,10 @@
-/* The files, then the open one under them; beside them when the page has room for both. */
-.mc-code > section > header {
+/* The files, then the review of the open one under them; beside them when the page has room for both. */
+.mc-open-file {
   display: flex;
-  align-items: center;
   gap: 8px;
-  position: relative;
-  height: 44px;
-  min-height: 0;
-  margin: 0 var(--page-pad);
-  padding: 0;
 }
-.mc-code > section > header::before {
-  position: absolute;
-  inset: 0 0 auto;
-  height: 1px;
-  content: "";
-  background: var(--line);
-}
-.mc-code > section > header > .mc-row-detail {
-  flex: 1;
-  margin: 0;
+.mc-open-file > :first-child {
+  color: var(--ink);
 }
 .mc-path {
   display: flex;
@@ -35,14 +21,39 @@
   flex-shrink: 10000;
   color: var(--muted);
 }
-/* The open row of the list above says it already. */
-@container mc-page (max-width: 559.98px) {
-  .mc-code > section > header > .mc-row-detail,
-  .mc-code > section > header > .mc-path > span:first-child {
+/* Only under the list it needs a name, and stands like a row of it. */
+.mc-code h3 {
+  display: none;
+  position: relative;
+  margin: 0 var(--page-pad);
+  padding: 12px 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.mc-code h3::before,
+.mc-code .mc-nothing::before {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  content: "";
+  background: var(--line);
+}
+.panel .mc-code .mc-nothing {
+  position: relative;
+  margin: 0 var(--page-pad);
+  padding: 12px 0;
+}
+@container mc-page (max-width: 879.98px) {
+  .mc-code[data-listed] h3 {
+    display: block;
+  }
+  .mc-code[data-listed] h3 + .mc-rows > li:first-child::before,
+  .mc-code[data-listed] h3 + .mc-nothing::before {
     display: none;
   }
-  .mc-code > section > header > .mc-path {
-    flex: 1;
+  .panel .mc-code[data-listed] h3 + .mc-nothing {
+    padding-top: 0;
   }
 }
 @container mc-page (min-width: 880px) {

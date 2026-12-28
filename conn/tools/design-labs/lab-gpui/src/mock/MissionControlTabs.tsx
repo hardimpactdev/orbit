@@ -7,7 +7,7 @@ export interface DetailTab {
   readonly label: string;
   /** How much the tab holds. Left out when that is nothing. */
   readonly count?: number | undefined;
-  /** Counts up to this number: `4/12`. The tab keeps the room for `12/12`. */
+  /** Counts up to this number: `4/12`. */
   readonly of?: number;
 }
 
@@ -29,11 +29,7 @@ export function DetailTabs({
           {index > 0 && <i aria-hidden="true" />}
           <button type="button" role="tab" aria-selected={tab.id === active} onClick={() => onSelect(tab.id)}>
             {tab.label}
-            {tab.of ? (
-              <span data-widest={`${tab.of}/${tab.of}`}>{`${tab.count}/${tab.of}`}</span>
-            ) : (
-              !!tab.count && <span>{tab.count}</span>
-            )}
+            {tab.of ? <span>{`${tab.count}/${tab.of}`}</span> : !!tab.count && <span>{tab.count}</span>}
           </button>
         </Fragment>
       ))}

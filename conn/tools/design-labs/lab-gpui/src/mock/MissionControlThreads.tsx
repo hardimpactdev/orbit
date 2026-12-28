@@ -81,9 +81,12 @@ export function ThreadRow({ thread, title, onOpen }: { thread: PullRequestThread
         <div key={comment.id} className="mc-reply">
           <span>{comment.author}</span>
           {index > 0 && (
-            <span className="mc-row-detail">
-              <Age minutes={comment.minutesAgo} />
-            </span>
+            <>
+              <span className="mc-row-gap"> </span>
+              <span className="mc-row-detail">
+                <Age minutes={comment.minutesAgo} />
+              </span>
+            </>
           )}
           <Said comment={comment} />
         </div>

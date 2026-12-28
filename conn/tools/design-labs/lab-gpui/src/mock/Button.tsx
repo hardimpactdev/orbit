@@ -1,5 +1,5 @@
 // The lab's buttons. There are three, and they differ in nothing but what is written here.
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import type { ButtonHTMLAttributes } from "react";
 import { Icon } from "./Icon";
 import "./Button.css";
 
@@ -34,13 +34,44 @@ export function Button({
 export function IconButton({
   icon,
   label,
-  children,
+  active,
   ...props
-}: Props & { icon?: string; label: string; children?: ReactNode }) {
+}: Props & {
+  icon: string;
+  label: string;
+  /** For a choice that is on or off. */
+  active?: boolean | undefined;
+}) {
   return (
-    <button type="button" className="lab-icon-button" aria-label={label} data-tip={label} {...props}>
-      {icon ? <Icon name={icon} /> : children}
+    <button type="button" className="lab-icon-button" data-active={active} aria-label={label} data-tip={label} {...props}>
+      <Icon name={icon} />
     </button>
+  );
+}
+
+/** A Button that is an Icon button below 560px of page width. */
+export function ShrinkingButton({
+  icon,
+  label,
+  active,
+  onClick,
+}: {
+  icon: string;
+  label: string;
+  active?: boolean | undefined;
+  onClick?: () => void;
+}) {
+  return (
+    <>
+      <span className="lab-if-wide">
+        <Button icon={icon} active={active} onClick={onClick}>
+          {label}
+        </Button>
+      </span>
+      <span className="lab-if-narrow">
+        <IconButton icon={icon} label={label} active={active} onClick={onClick} />
+      </span>
+    </>
   );
 }
 

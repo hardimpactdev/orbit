@@ -38,6 +38,9 @@ const EXCEPTIONS = [
 function audit(view) {
   const root = document.querySelector(".mc");
   const page = root.querySelector(".mc-page");
+  const STATE_GLYPHS = new Set(
+    "check-circle error-circle circle-dashed-dot clock circle help remove theme-dark pull-request pull-request-draft pull-request-closed merge merge-queue check".split(" "),
+  );
   const problems = [];
   const round = (n) => Math.round(n * 100) / 100;
   const nameOf = (element) => {
@@ -67,6 +70,7 @@ function audit(view) {
   };
   const line = colour("var(--line)");
   const muted = colour("var(--muted)");
+  const ground0 = colour("var(--bg)");
   probe.remove();
   const visible = (element) => {
     if (!element.checkVisibility({ visibilityProperty: true })) return false;
@@ -201,11 +205,76 @@ function audit(view) {
     const [r, g, b] = [...canvas.getImageData(0, 0, 1, 1).data].map((c) => (c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4));
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
+  /** A colour that lets some of the page through, as it looks on the page. */
+  const over = (value) => {
+    light(ground0);
+    return light(value);
+  };
+  const ground = light(ground0);
   for (const element of root.querySelectorAll("dd span")) {
     const { backgroundColor, color } = getComputedStyle(element);
     if (clear(backgroundColor) || backgroundColor === control || !visible(element)) continue;
-    const [a, b] = [light(backgroundColor), light(color)].sort((x, y) => y - x);
+    const [a, b] = [over(backgroundColor), light(color)].sort((x, y) => y - x);
     if ((a + 0.05) / (b + 0.05) < 4.5) fail("contrast", `${round((a + 0.05) / (b + 0.05))}:1`, element);
+  }
+
+  // A fill without a border must be seen on the page behind it.
+  for (const element of page.querySelectorAll("dd span, code")) {
+    const style = getComputedStyle(element);
+    if (clear(style.backgroundColor) || parseFloat(style.borderTopWidth) || !visible(element)) continue;
+    const fill = over(style.backgroundColor);
+    const ratio = (Math.max(fill, ground) + 0.05) / (Math.min(fill, ground) + 0.05);
+    if (ratio < 1.08) fail("contrast", `a fill that is hardly there (${round(ratio)}:1)`, element);
+  }
+  // A quiet word is cut to something, or it is gone: never to its dot.
+  for (const element of page.querySelectorAll("dd span"))
+    if (visible(element) && !element.children.length && element.textContent.trim().startsWith("·") && element.getBoundingClientRect().y < element.parentElement.getBoundingClientRect().bottom && element.scrollWidth > element.clientWidth + 1 && element.clientWidth < 32)
+      fail("cut", `"${element.textContent.trim().slice(0, 20)}" is cut to ${element.clientWidth}px`, element);
+  // Every line of a row's title starts where the first one does.
+  for (const title of page.querySelectorAll(".mc-row-title")) {
+    if (!visible(title)) continue;
+    const range = document.createRange();
+    range.selectNodeContents(title);
+    const start = title.getBoundingClientRect().x;
+    const lines = [];
+    for (const rect of [...range.getClientRects()].filter((rect) => rect.width > 1)) {
+      const middle = rect.y + rect.height / 2;
+      const line = lines.find((other) => Math.abs(other.middle - middle) < 8);
+      if (line) line.x = Math.min(line.x, rect.x);
+      else lines.push({ middle, x: rect.x });
+    }
+    for (const { x } of lines) if (x - start > 1) fail("column", `a line of a title starts ${round(x - start)}px in`, title);
+  }
+
+  // The words of a state, each with the colour it says it in: its own, its pill's, or its icon's.
+  const WORDS = /^(changes( requested)?|approved|review required|conflicts( with main)?|unresolved|in merge queue|open|draft|merged|closed|passed|failed|running|done|working|idle|in review|in progress|stopped|needs an answer|waiting (to merge|for checks|for your answer))$/;
+  const family = (value) => {
+    canvas.fillStyle = value;
+    canvas.fillRect(0, 0, 1, 1);
+    const [r, g, b] = canvas.getImageData(0, 0, 1, 1).data;
+    const [high, low] = [Math.max(r, g, b), Math.min(r, g, b)];
+    if (high - low < 40) return "grey";
+    const hue = ((high === r ? (g - b) / (high - low) : high === g ? 2 + (b - r) / (high - low) : 4 + (r - g) / (high - low)) * 60 + 360) % 360;
+    return hue < 12 || hue > 330 ? "red" : hue < 70 ? "amber" : hue < 180 ? "green" : hue < 245 ? "blue" : "purple";
+  };
+  const said = [];
+  const words = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
+  while (words.nextNode()) {
+    const [word] = words.currentNode.data.trim().toLowerCase().replace(/^[\d/]+ /, "").split(" · ");
+    const element = words.currentNode.parentElement;
+    if (!WORDS.test(word) || !visible(element) || element.closest("header, h2, [role=tab], [popover], [data-prose], .mc-crumbs, .board-card-open")) continue;
+    const own = getComputedStyle(element);
+    const row = element.closest("li, dd");
+    if (!row || element.closest("button")?.matches(".lab-button")) continue;
+    const icon = [...row.querySelectorAll("[data-glyph] svg")]
+      .filter((svg) => svg.compareDocumentPosition(words.currentNode) & Node.DOCUMENT_POSITION_FOLLOWING && STATE_GLYPHS.has(svg.closest("[data-glyph]").dataset.glyph))
+      .at(-1);
+    // On a list the mark's badge is the pull request's state, not its review's.
+    const badge = icon?.closest("[aria-label]")?.ariaLabel?.toLowerCase();
+    const speaks = icon && (view.kind === "detail" || badge === word);
+    const solid = !clear(own.backgroundColor) && own.backgroundColor !== control;
+    const tone = family(own.color) !== "grey" ? family(own.color) : solid ? family(own.backgroundColor) : speaks ? family(getComputedStyle(icon).fill) : "grey";
+    said.push([word, tone, nameOf(element)]);
   }
 
   // Beside the title: Open in browser, the one thing to do now, "⋯". Nothing else, in that order.
@@ -271,9 +340,7 @@ function audit(view) {
   }
 
   // Icons. The drawn shape is the bounds of the path itself, put through the matrix that draws it.
-  const STATE = new Set(
-    "check-circle error-circle circle-dashed-dot clock circle help remove theme-dark pull-request pull-request-draft pull-request-closed merge merge-queue check".split(" "),
-  );
+  const STATE = STATE_GLYPHS;
   const paths = (window.__shapes ??= new Map());
   const shapeOf = (svg, glyph) => {
     if (!paths.has(glyph)) {
@@ -375,8 +442,8 @@ function audit(view) {
       place(`delivery line ${[...root.querySelectorAll("[aria-label=Delivery] ol")].indexOf(list)}`, "y", shape.y, svg);
       if (list.querySelector("svg") === svg) place("first column", "x", shape.x, svg);
     } else if (list && content) {
-      const near = shape.x - content.x < 60;
-      place(near ? "first column" : "row ends", "x", shape.x, svg);
+      // Icons at a row's end stand before their words, which end on one line instead.
+      if (shape.x - content.x < 60) place("first column", "x", shape.x, svg);
     }
   }
   if (starts.size > 1) fail("motion", "running icons are not in step", page);
@@ -404,11 +471,24 @@ function audit(view) {
       const text = range.getBoundingClientRect();
       facts.toolbar = `button ${round(box.y - strip.bottom)}px below the tabs, ${round(box.height)}px high; text ${round(text.x - strip.x)}px in, ${round(text.y - strip.bottom)}px down`;
       facts.toolbarAt = nameOf(tool);
+      // All of a tab's buttons stand in that one row; only a form has its own.
+      const middle = box.y + box.height / 2;
+      for (const button of content.querySelectorAll("button")) {
+        const { y, height } = button.getBoundingClientRect();
+        if (visible(button) && parseFloat(getComputedStyle(button).borderTopWidth) && !button.closest("form, [popover]") && Math.abs(y + height / 2 - middle) > 0.5)
+          fail("toolbar", `button ${round(y + height / 2 - middle)}px under the tab's toolbar`, button);
+      }
     }
+    const paths = [...content.querySelectorAll("[data-tip]")].filter((element) => visible(element) && element.dataset.tip.includes("/") && element.textContent === element.dataset.tip);
+    for (const path of paths)
+      if (paths.find((other) => other.dataset.tip === path.dataset.tip) !== path) fail("twice", "a file's name stands twice on the tab", path);
     const ends = [page.querySelector("button[aria-label$=' actions']"), tool, ...content.querySelectorAll("time, .mc-row-end")];
     for (const end of ends) {
       if (!end || !visible(end)) continue;
-      const off = end.getBoundingClientRect().right - right;
+      // The words themselves: a box can reach the edge while its words do not.
+      const words = document.createRange();
+      words.selectNodeContents(end);
+      const off = (end.matches("button") ? end : words).getBoundingClientRect().right - right;
       if (Math.abs(off) > 0.5 && Math.abs(off) < 48) fail("right edge", `${round(off)}px from the page's inset`, end);
     }
     // Words that do not fit end in an ellipsis on the inset, they do not run past it.
@@ -446,22 +526,28 @@ function audit(view) {
     facts.summary = content.innerText.split("\n")[0];
     facts.overflow = tabs.scrollWidth - tabs.clientWidth;
     facts.scrolls = getComputedStyle(tabs).overflowX;
-    // The next tab keeps its place whatever number of digits the running checks have.
-    const ratio = [...tabs.querySelectorAll("[role=tab]")].find((tab) => /\d\/\d\d$/.test(tab.innerText));
-    const text = ratio && document.createTreeWalker(ratio.querySelector("span"), NodeFilter.SHOW_TEXT).nextNode();
-    if (text) {
-      const next = ratio.nextElementSibling;
-      const before = text.data;
-      const at = [`1/${before.split("/")[1]}`, `10/${before.split("/")[1]}`].map((value) => {
-        text.data = value;
-        return next.getBoundingClientRect().x;
-      });
-      text.data = before;
-      if (Math.abs(at[0] - at[1]) > 0.1) fail("tabs", `the next tab moves ${round(at[1] - at[0])}px at a second digit`, ratio);
-    }
+    // The words of two tabs stand 24px apart, or closer by the same amount when the row is short.
+    const ends24 = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
+      // The letters, not the boxes around them.
+      const letters = [];
+      const texts = document.createTreeWalker(tab, NodeFilter.SHOW_TEXT);
+      while (texts.nextNode()) {
+        const range = document.createRange();
+        range.selectNodeContents(texts.currentNode);
+        letters.push(range.getBoundingClientRect());
+      }
+      return { tab, words: { x: letters[0].x, right: letters.at(-1).right }, box: tab.getBoundingClientRect() };
+    });
+    const gaps = ends24.slice(1).map((next, k) => next.words.x - ends24[k].words.right);
+    const short = tabs.lastElementChild.getBoundingClientRect().right > right - 1;
+    gaps.forEach((gap, k) => {
+      if (Math.abs(gap - (short ? gaps[0] : 24)) > 0.5) fail("tabs", `${round(gap)}px after it, not ${short ? round(gaps[0]) : 24}px`, ends24[k].tab);
+    });
+    for (const { tab, words, box } of ends24)
+      if (Math.abs(words.right - box.right) > 0.5 || Math.abs(words.x - box.x) > 0.5) fail("tabs", `${round(box.width - words.right + words.x)}px wider than its words, and its underline too`, tab);
   }
   if (root.scrollWidth > root.clientWidth || page.scrollWidth > page.clientWidth) fail("overflow", "the page is wider than its panel", page);
-  return { problems: problems.map(({ element, ...rest }) => rest), counts, table, facts, matched: problems.map((p) => p.element) };
+  return { problems: problems.map(({ element, ...rest }) => rest), counts, table, facts, said, matched: problems.map((p) => p.element) };
 }
 
 /** Runs in the page: `audit` with the exceptions taken out. */
@@ -593,7 +679,7 @@ async function openPage() {
     call,
     /** The width of the panel, not of the window around it. */
     async size(width) {
-      await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 2, mobile: false });
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
       await evaluate(`{
         const panel = document.querySelector(".desktop > .panel");
         panel.style.cssText = "position: fixed; inset: 0; z-index: 99; width: ${width}px; margin: 0";
@@ -656,6 +742,9 @@ async function visitItem(page, { view, item, tabs, main }) {
       await page.evaluate(at(`&section=${tab}`, theme));
       await page.evaluate(`document.querySelectorAll(".mc-page details").forEach((details) => (details.open = true)); settle()`);
       await look(page, { kind: "detail", page: view, item, tab, main, name: `${name}, ${tab}`, width });
+      if (tab !== "code") continue;
+      if (width === 1200 && (await page.evaluate(`press("Mark as viewed")`))) await look(page, { kind: "detail", page: view, item, tab, main, name: `${name}, ${tab}, viewed`, width });
+      if (await page.evaluate(`press("Show changed file list")`)) await look(page, { kind: "detail", page: view, item, tab, main, name: `${name}, ${tab}, list closed`, width });
     }
   }
   await page.size(1200);
@@ -971,6 +1060,12 @@ for (const width of new Set(tabbed.map((view) => view.width))) {
   const usual = common(bars.map((view) => view.facts.toolbar));
   for (const view of bars) if (view.facts.toolbar !== usual) complain("toolbar", `${view.facts.toolbar}; elsewhere: ${usual}`, view.facts.toolbarAt, view);
 }
+// One state word, one colour, on every page.
+const spoken = results.flatMap((view) => (view.said ?? []).map(([word, tone, where]) => ({ word, tone, where, view })));
+for (const [word, uses] of Map.groupBy(spoken, (use) => use.word)) {
+  const usual = common(uses.map((use) => use.tone));
+  for (const use of uses) if (use.tone !== usual) complain("state colour", `"${word}" is ${use.tone}; elsewhere: ${usual}`, use.where, use.view);
+}
 const countStyle = common(tabbed.flatMap((view) => view.facts.tabs.map((tab) => tab.style).filter(Boolean)));
 for (const view of tabbed) {
   const { tabs, checks, files, summary, overflow, scrolls } = view.facts;
@@ -991,7 +1086,7 @@ for (const crash of new Set(crashes)) problems.push({ rule: "crash", what: crash
 
 const total = (key) => results.reduce((sum, view) => sum + view.counts[key], 0);
 console.log(
-  `${results.length} views in ${Math.round((Date.now() - started) / 1000)}s: ${total("state")} state icons (${total("running")} running), ${total("label")} property icons, ${results.reduce((sum, view) => sum + (view.made ?? 0), 0)} expectations.`,
+  `${results.length} views in ${Math.round((Date.now() - started) / 1000)}s: ${total("state")} state icons (${total("running")} running), ${total("label")} property icons, ${spoken.length} state words, ${results.reduce((sum, view) => sum + (view.made ?? 0), 0)} expectations.`,
 );
 const table = {};
 for (const view of results) for (const [glyph, side] of Object.entries(view.table)) (table[`${glyph}${view.kind === "list" ? " (badge)" : ""}`] ??= new Set()).add(side);

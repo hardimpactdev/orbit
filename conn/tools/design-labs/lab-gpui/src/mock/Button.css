@@ -49,7 +49,7 @@
 .lab-button[data-active="false"] {
   color: var(--muted);
 }
-.lab-button[data-active="true"] {
+:is(.lab-button, .lab-icon-button)[data-active="true"] {
   background: linear-gradient(var(--selected), var(--selected)), var(--raised);
 }
 .lab-button[data-variant="primary"] {
@@ -67,6 +67,24 @@
 }
 .lab-button[data-variant]:enabled:not([aria-disabled="true"]) > .icon {
   color: inherit;
+}
+
+.lab-icon-button[data-active="true"] {
+  color: var(--ink);
+}
+.lab-if-wide,
+.lab-if-narrow {
+  display: contents;
+}
+@container mc-page (max-width: 559.98px) {
+  .lab-if-wide {
+    display: none;
+  }
+}
+@container mc-page (min-width: 560px) {
+  .lab-if-narrow {
+    display: none;
+  }
 }
 
 /* Hover, focus and disabled are the same for all of them. */

@@ -9,7 +9,8 @@ import { SearchField } from "./Field";
 import { Menu } from "./Menu";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { prProjectMark } from "./pullRequestBadge";
-import { StateBadge } from "./StateIcon";
+import { REVIEWS } from "./missionControlStatus";
+import { StateBadge, toneOf } from "./StateIcon";
 import {
   checksSummary,
   formatAge,
@@ -37,12 +38,6 @@ const openViews: readonly { id: string; label: string; pill: string; matches: (p
 ];
 
 const stateLabels = { open: "Open", draft: "Draft", queued: "In merge queue", merged: "Merged", closed: "Closed" } as const;
-
-const reviews = {
-  approved: { label: "Approved", tone: "success" },
-  "changes-requested": { label: "Changes requested", tone: "warning" },
-  "review-required": { label: "Review required", tone: undefined },
-} as const;
 
 /** Project or Author: every value with its open count, and a field to find one. */
 function Filter({
@@ -140,13 +135,13 @@ function Row({ pr, width, onOpen }: { pr: PullRequestRecord; width: number; onOp
         </span>
       ),
     });
-  if (pr.conflicts && isOpen(pr)) facts.push({ key: "conflicts", node: <span data-tone="warning">Conflicts</span> });
+  if (pr.conflicts && isOpen(pr)) facts.push({ key: "conflicts", node: <span data-state-tone={toneOf("attention")}>Conflicts</span> });
   if (!isOpen(pr)) facts.push({ key: "end", node: <span>{stateLabels[pr.state]}</span> });
   else if (pr.queue) facts.push({ key: "queue", node: <span>In merge queue · {ordinal(pr.queue)}</span> });
   else if (pr.review)
     facts.push({
       key: "review",
-      node: <span data-tone={reviews[pr.review].tone}>{reviews[pr.review].label}</span>,
+      node: <span data-state-tone={toneOf(REVIEWS[pr.review].state)}>{REVIEWS[pr.review].text}</span>,
     });
   return (
     <li>

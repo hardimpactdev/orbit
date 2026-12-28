@@ -220,11 +220,8 @@
   width: 12px;
   height: 12px;
 }
-.pr-list-fact [data-tone="warning"] {
-  color: var(--native-warningForeground);
-}
-.pr-list-fact [data-tone="success"] {
-  color: var(--pr-added);
+.pr-list-fact [data-state-tone] {
+  color: var(--tone);
 }
 .pr-list-empty {
   display: grid;

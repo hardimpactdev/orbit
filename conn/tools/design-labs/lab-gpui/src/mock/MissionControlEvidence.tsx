@@ -10,11 +10,12 @@ import "./MissionControlEvidence.css";
 const short = (commit: string) => <code>{commit.slice(0, 12)}</code>;
 const checks = { Passed: "passed", Failed: "failed", Unverified: "attention" } as const satisfies Record<string, StateName>;
 const verdicts = { Approved: "passed", "Changes requested": "failed" } as const satisfies Record<string, StateName>;
+/** "Open" is a pull request's word, and green: a finding that is open is unsolved. */
 const findings = {
-  Open: "failed",
-  "Resolved by a later approval": "passed",
-  "Superseded by a later review": "skipped",
-} as const satisfies Record<string, StateName>;
+  Open: { state: "failed", words: "Not solved yet" },
+  "Resolved by a later approval": { state: "passed", words: "Resolved by a later approval" },
+  "Superseded by a later review": { state: "skipped", words: "Superseded by a later review" },
+} as const satisfies Record<string, { state: StateName; words: string }>;
 
 const newestFirst = <T,>(entries: readonly T[]) => [...entries].reverse();
 
@@ -64,9 +65,9 @@ export function EvidenceList({ record }: { record: TaskRecord }) {
         {newestFirst(record.findings).map((finding) => (
           <Row
             key={finding.description}
-            icon={<StateIcon state={findings[finding.state]} />}
+            icon={<StateIcon state={findings[finding.state].state} />}
             title={finding.category[0]!.toUpperCase() + finding.category.slice(1)}
-            detail={finding.state}
+            detail={findings[finding.state].words}
             note={finding.description}
             end={<Age minutes={finding.minutesAgo} />}
           />

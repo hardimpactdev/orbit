@@ -71,8 +71,8 @@ button.mc-row .mc-row-title {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.mc-row-detail {
-  margin-inline-start: 8px;
+.mc-row-gap {
+  word-spacing: 4px;
 }
 .mc-row-detail,
 .mc-row-note,
@@ -91,11 +91,14 @@ button.mc-row .mc-row-title {
   height: 20px;
   vertical-align: top;
 }
+/* Its letters stand elsewhere on their line than the text's: a box of its own keeps the line 20px. */
 .mc-row :is(.mc-row-detail, .mc-row-note) code {
+  display: inline-block;
+  vertical-align: top;
   font-family: "JetBrains Mono", ui-monospace, monospace;
   font-size: 12px;
 }
-/* Ends line up at the right; the states of agents line up at their icons. */
+/* Whatever a row ends with ends on the inset. */
 .mc-row-end {
   display: flex;
   align-items: center;
@@ -105,6 +108,11 @@ button.mc-row .mc-row-title {
   padding-inline-start: 10px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+/* An icon stands as close to its word as everywhere: 8px from shape to letter. */
+.mc-row-end > .state-icon {
+  margin-inline-end: -2px;
 }
 
 .mc-tab-toolbar {
