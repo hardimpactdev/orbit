@@ -3,11 +3,13 @@ use std::time::Duration;
 use chrono::Utc;
 use laravel::Application;
 
+use serde_json::Value;
+
 use super::*;
 use crate::bus::{Bus, fake::Agent};
 use crate::db::firewall::{NewRule, Rule, status};
 use crate::firewall::fake::{self, Node, announce};
-use crate::operations::kinds::firewall::ALLOW;
+use crate::operations::kinds::firewall::{ALLOW, REMOVE};
 use crate::presence;
 
 fn app() -> Application {
@@ -55,15 +57,27 @@ async fn adds(node: &str, action: &str, port: &str) -> Change {
         operation: operation.id,
         rule,
         removes: false,
+        held: false,
     }
 }
 
-fn removes(change: &Change) -> Change {
+/// The Operation that removes the rule of `change`, as the API records it.
+async fn removes(node: &str, change: &Change) -> Change {
+    let operation = operations::record(node, REMOVE, json!({"rule_id": change.rule}))
+        .await
+        .unwrap();
     Change {
-        operation: Uuid::new_v4(),
+        operation: operation.id,
         removes: true,
         ..change.clone()
     }
+}
+
+/// Removes the rule of `added` from a node that takes the change.
+async fn removed(state: &AppState, node: &str, added: &Change) {
+    let gone = removes(node, added).await;
+    change(state, node, &gone).await.unwrap();
+    ended(&gone).await;
 }
 
 async fn ended(change: &Change) {
@@ -130,10 +144,7 @@ async fn revision_rises_only_when_content_changes(app: Application) {
     assert_eq!(revision("n1").await, 2);
     // A repeat of the rule, and every other sender, keeps the number.
     let repeat = change(state, "n1", &added).await.unwrap();
-    assert!(matches!(
-        repeat,
-        Changed::Applied { answer, held: true, revision: 2 } if answer["changed"] == false
-    ));
+    assert!(matches!(repeat, Ended::Applied(outcome) if outcome.held && outcome.revision == 2));
     deliver(state, "n1").await.unwrap();
     let mut params = json!({"roles": []});
     let (queue, snapshot) = beside(state, "n1", action::NODE_CONVERGE)
@@ -160,7 +171,7 @@ async fn revision_rises_only_when_content_changes(app: Application) {
     .unwrap();
     deliver(&moved, "n1").await.unwrap();
     assert_eq!(revision("n1").await, 3);
-    change(&moved, "n1", &removes(&added)).await.unwrap();
+    removed(&moved, "n1", &added).await;
     assert_eq!(revision("n1").await, 4);
     assert!(rule("n1", &added).await.is_none());
     let firewall = state.bus.agent().unwrap().firewall("n1", |f| f.clone());
@@ -242,7 +253,7 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     let revoked = held(state, "n1", "allow", "8080").await;
     // The backup is taken here: it still holds the allow. Then an operator revokes it.
     let backup = numbered("n1").await.wanted.unwrap();
-    change(state, "n1", &removes(&revoked)).await.unwrap();
+    removed(state, "n1", &revoked).await;
     let ahead = agent.firewall("n1", |f| f.applied()).unwrap();
     assert!(ahead.revision > backup.revision);
     db::sql(
@@ -359,7 +370,7 @@ async fn refused_addition_stays_out(app: Application) {
     agent.firewall("n1", |f| f.protects = true);
     let covered = adds("n1", "allow", "443").await;
     let changed = change(state, "n1", &covered).await.unwrap();
-    assert_eq!(changed, Changed::Protected);
+    assert_eq!(changed, Ended::Protected);
     assert!(rule("n1", &covered).await.is_none());
     assert_eq!(agent.firewall("n1", |f| f.rules()).len(), 2);
     assert_eq!(numbered("n1").await.change, None);
@@ -373,7 +384,9 @@ async fn failed_removal_keeps_the_rule(app: Application) {
     let deny = held(state, "n1", "deny", "25").await;
     let kept = [deny.rule.unsigned_abs()];
     agent.firewall("n1", |f| f.fails = Some("firewall.apply_failed"));
-    let error = change(state, "n1", &removes(&deny)).await.unwrap_err();
+    let gone = removes("n1", &deny).await;
+    let error = change(state, "n1", &gone).await.unwrap_err();
+    ended(&gone).await;
     assert_eq!(error.code(), "firewall_rule.apply_failed");
     let record = rule("n1", &deny).await.unwrap();
     assert_eq!(
@@ -389,7 +402,7 @@ async fn failed_removal_keeps_the_rule(app: Application) {
         agent.firewall("n1", |f| f.applied()),
         numbered("n1").await.wanted
     );
-    change(state, "n1", &removes(&deny)).await.unwrap();
+    removed(state, "n1", &deny).await;
     assert!(agent.firewall("n1", |f| f.rules()).is_empty());
 }
 
@@ -398,7 +411,7 @@ async fn unanswered(
     state: &AppState,
     node: &'static str,
     sent: &Change,
-) -> tokio::task::JoinHandle<Result<Changed, JobError>> {
+) -> tokio::task::JoinHandle<Result<Ended, JobError>> {
     let agent = state.bus.agent().unwrap();
     agent.hold_kind(action::FIREWALL_APPLY);
     let (hub, sent) = (state.clone(), sent.clone());
@@ -423,36 +436,44 @@ async fn lost_answer_is_settled_from_the_report(app: Application) {
     let agent = state.bus.agent().unwrap();
     node(state, "n1", Node::default()).await;
     deliver(state, "n1").await.unwrap();
+    let applied = |held, rules, revision| {
+        Ended::Applied(Outcome {
+            held,
+            table: "orbit_firewall".into(),
+            rules,
+            revision,
+        })
+    };
 
     // The node applied it, and says so at once.
     let first = adds("n1", "deny", "25").await;
     let task = unanswered(state, "n1", &first).await;
     lose_answer(state);
-    assert_eq!(
-        task.await.unwrap().unwrap(),
-        Changed::Applied {
-            answer: json!({}),
-            held: false,
-            revision: 2,
-        }
-    );
+    assert_eq!(task.await.unwrap().unwrap(), applied(false, 1, 2));
     assert_eq!(rule("n1", &first).await.unwrap().status, status::ACTIVE);
     ended(&first).await;
 
-    // The node cannot say what it holds: the change stays open, and no other sender goes past it.
+    // The node cannot say what it holds: the change and its job stay open, and no other sender goes past it.
     let second = adds("n1", "deny", "26").await;
     let task = unanswered(state, "n1", &second).await;
     agent.firewall("n1", |f| f.unreadable = true);
     lose_answer(state);
-    task.await.unwrap().unwrap_err();
-    ended(&second).await;
-    assert_eq!(numbered("n1").await.change, Some(second.clone()));
     let sent = orders(state);
     deliver(state, "n1").await.unwrap_err();
+    reports(state, "n1").await;
     assert_eq!(orders(state), sent);
+    assert!(!task.is_finished());
+    let record = rule("n1", &second).await.unwrap();
+    assert_eq!(
+        (record.status.as_str(), record.held),
+        (status::PROVISIONING, Some(false))
+    );
+    assert_eq!(numbered("n1").await.change, Some(second.clone()));
     // Its next report settles it.
     agent.firewall("n1", |f| f.unreadable = false);
     reports(state, "n1").await;
+    assert_eq!(task.await.unwrap().unwrap(), applied(false, 2, 3));
+    ended(&second).await;
     let record = rule("n1", &second).await.unwrap();
     assert_eq!(
         (record.status.as_str(), record.error_code, record.held),
@@ -460,15 +481,20 @@ async fn lost_answer_is_settled_from_the_report(app: Application) {
     );
     assert_eq!(numbered("n1").await.change, None);
 
-    // A removal whose answer is lost too: the rule is added again under its former record before the node reports.
+    // A removal whose Operation ended before the node could say so, by a cancel: the rule is added again under its
+    // former record before the node reports.
     let gone = Change {
-        operation: Uuid::new_v4(),
-        ..removes(&second)
+        held: true,
+        ..removes("n1", &second).await
     };
     let task = unanswered(state, "n1", &gone).await;
     agent.firewall("n1", |f| f.unreadable = true);
     lose_answer(state);
-    task.await.unwrap().unwrap_err();
+    while numbered("n1").await.change.is_none() {
+        tokio::task::yield_now().await;
+    }
+    task.abort();
+    ended(&gone).await;
     agent.firewall("n1", |f| f.unreadable = false);
     fdb::reprovision(second.rule, None, Utc::now())
         .await
@@ -513,6 +539,127 @@ async fn lost_answer_is_settled_from_the_report(app: Application) {
     let late: Apply = serde_json::from_value(late.unwrap().params).unwrap();
     let held = agent.firewall("n1", |f| f.applied()).unwrap();
     assert!(held.revision > late.snapshot.revision);
+}
+
+/// The agent's update rolled back to one without snapshots before it could tell what it applied.
+#[laravel::test(app = app)]
+async fn an_agent_rolled_back_during_a_change_settles_it_as_refused(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    node(state, "n1", Node::default()).await;
+    deliver(state, "n1").await.unwrap();
+    let added = adds("n1", "deny", "25").await;
+    let task = unanswered(state, "n1", &added).await;
+    agent.firewall("n1", |f| f.unreadable = true);
+    lose_answer(state);
+    drop(Queue::enter(state, "n1").await.unwrap());
+    state
+        .node_states
+        .record_known_roles("n1", Default::default());
+    reports(state, "n1").await;
+    task.await.unwrap().unwrap_err();
+    let record = rule("n1", &added).await.unwrap();
+    assert_eq!(
+        (record.status.as_str(), record.held),
+        (status::FAILED, Some(false))
+    );
+    assert_eq!(numbered("n1").await.change, None);
+}
+
+#[laravel::test(app = app)]
+async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application) {
+    use crate::db::{clusters, node_settings, vpn};
+    let state = &*crate::testing::state(&app).await;
+    let now = Utc::now();
+    for (name, lan) in [("a", 10), ("b", 11), ("c", 12)] {
+        node(state, name, Node::default()).await;
+        // Nothing renumbers them by itself here: every mark stays to be seen.
+        presence::test_go_offline(state, name, now).await;
+        node_settings::set_lan_ip(name, Some([192, 168, 6, lan].into()))
+            .await
+            .unwrap();
+        let ports = state.firewall_ports.transport();
+        let first = Snapshot::new(1, Vec::new(), ports, Vec::new());
+        fdb::number(name, first.applied(), None).await.unwrap();
+    }
+    let fields = clusters::Fields {
+        name: "Pair".into(),
+        tld: None,
+    };
+    let id = clusters::insert(&fields, now).await.unwrap();
+    // The marked nodes, each numbered again for the next step.
+    let marked = async || {
+        let mut marked = String::new();
+        for name in ["a", "b", "c"] {
+            let numbered = numbered(name).await;
+            if numbered.stale {
+                marked.push_str(name);
+                fdb::number(name, numbered.wanted.unwrap(), None)
+                    .await
+                    .unwrap();
+            }
+        }
+        marked
+    };
+    clusters::add_member(id, "a", now).await.unwrap();
+    assert_eq!(marked().await, "a");
+    clusters::add_member(id, "b", now).await.unwrap();
+    assert_eq!(marked().await, "ab");
+    node_settings::set_lan_ip("b", None).await.unwrap();
+    assert_eq!(marked().await, "ab");
+    let caddy = |port| orbit_proto::RoleSettings {
+        caddy_https_port: Some(port),
+        ..Default::default()
+    };
+    node_settings::set_settings("b", &caddy(8443))
+        .await
+        .unwrap();
+    assert_eq!(marked().await, "b");
+    let same_ports = orbit_proto::RoleSettings {
+        remote_control: Some(true),
+        ..caddy(8443)
+    };
+    node_settings::set_settings("b", &same_ports).await.unwrap();
+    assert_eq!(marked().await, "");
+    clusters::set_router(
+        id,
+        Some("a"),
+        Some("active"),
+        None,
+        clusters::State::Active,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(marked().await, "ab");
+    let settings = vpn::Settings {
+        address: "10.44.0.1/24".into(),
+        listen_port: 51821,
+        endpoint: None,
+        domain: "orbit".into(),
+        hub_node: None,
+        imported_domains: Vec::new(),
+        zone_digest: None,
+        applied_input: None,
+        peer_policy: None,
+        converged_at: None,
+    };
+    vpn::set_settings(&settings, now).await.unwrap();
+    assert_eq!(marked().await, "ab");
+    vpn::set_settings(&settings, now).await.unwrap();
+    assert_eq!(marked().await, "");
+    clusters::remove_member(id, "b", now).await.unwrap();
+    assert_eq!(marked().await, "ab");
+    clusters::record_departure(id, "b", now).await.unwrap();
+    assert_eq!(marked().await, "b");
+    clusters::finish_departure(id, "b").await.unwrap();
+    assert_eq!(marked().await, "b");
+    // A node can still be leaving a Cluster that is gone.
+    clusters::remove_member(id, "a", now).await.unwrap();
+    clusters::record_departure(id, "b", now).await.unwrap();
+    assert_eq!(marked().await, "ab");
+    clusters::delete(id).await.unwrap();
+    assert_eq!(marked().await, "b");
 }
 
 #[laravel::test(app = app)]

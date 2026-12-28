@@ -1136,9 +1136,10 @@ pub struct Desired {
     pub hub_key: Option<String>,
     /// Hub transport configuration, when planning a converge.
     pub transport_ports: Option<TransportPorts>,
-    /// The firewall snapshot the node should report ([`crate::firewall::snapshot`]). None while the Hub has numbered none,
-    /// or none of the content it wants now.
+    /// The last firewall snapshot the Hub numbered for the node ([`crate::firewall::snapshot`]), which it should report.
     pub firewall: Option<Applied>,
+    /// Whether the Hub wants other content than that by now, so that no report is in sync.
+    pub firewall_stale: bool,
     /// The roles the node's agent said it accepts ([`NodeStates::known_roles`]).
     pub agent_roles: KnownRoles,
 }
@@ -1159,6 +1160,7 @@ impl Default for Desired {
             hub_key: None,
             transport_ports: None,
             firewall: None,
+            firewall_stale: false,
             agent_roles: KnownRoles::default(),
         }
     }
@@ -1435,6 +1437,7 @@ pub fn desired(
         hub_key: None,
         transport_ports: None,
         firewall: node.firewall.wanted,
+        firewall_stale: node.firewall.stale,
         agent_roles: KnownRoles::default(),
     }
 }
@@ -1556,7 +1559,7 @@ fn compare_items(
         });
     }
     if let Some(firewall) = observed.and_then(|state| state.firewall) {
-        let snapshot = snapshot_drift(firewall.applied, desired.firewall, takes_snapshots);
+        let snapshot = snapshot_drift(firewall.applied, desired, takes_snapshots);
         out.push(firewall_item(firewall, ports, snapshot));
     }
     if let Some(disabled) = observed.and_then(|state| state.apt_auto_upgrades_disabled) {
@@ -1634,19 +1637,20 @@ fn transport_ports_mismatch(firewall: FirewallState, ports: TransportPorts) -> b
         .is_some_and(|reported| ports.held_as(reported))
 }
 
-/// How the snapshot a node `applied` differs from the `wanted` one. An agent that takes none, and was never sent any, is
+/// How the snapshot a node `applied` differs from the desired one. An agent that takes none, and was never sent any, is
 /// compared by its table and ports alone.
 fn snapshot_drift(
     applied: Option<Applied>,
-    wanted: Option<Applied>,
+    desired: &Desired,
     takes_snapshots: bool,
 ) -> Option<&'static str> {
     use crate::firewall::snapshot::{REVISION_CONFLICT, REVISION_MISMATCH};
 
+    let wanted = desired.firewall;
     if applied.is_some_and(|held| held.conflicts_with(wanted)) {
         return Some(REVISION_CONFLICT);
     }
-    let settled = wanted.is_some() && applied == wanted;
+    let settled = wanted.is_some() && applied == wanted && !desired.firewall_stale;
     (!settled && (takes_snapshots || wanted.is_some())).then_some(REVISION_MISMATCH)
 }
 
@@ -1810,7 +1814,7 @@ pub fn plan(
                     || (desired
                         .agent_roles
                         .supports(orbit_proto::FIREWALL_SNAPSHOT_CAPABILITY)
-                        && snapshot_drift(firewall.applied, desired.firewall, true).is_some())
+                        && snapshot_drift(firewall.applied, desired, true).is_some())
                     || firewall.detected_mode.is_none()
                     || firewall.needs_reconcile()
             })
@@ -2330,10 +2334,11 @@ mod tests {
         let mut state = observed();
         state.roles.clear();
         // Its own table matches what it holds, whatever the Hub wants.
-        let mut check = |applied, wanted, capable: bool| {
+        let mut check = |applied, wanted, capable: bool, stale: bool| {
             let desired = Desired {
                 transport_ports: Some(ports),
                 firewall: wanted,
+                firewall_stale: stale,
                 agent_roles: KnownRoles {
                     capabilities: capable
                         .then(|| orbit_proto::FIREWALL_SNAPSHOT_CAPABILITY.to_owned())
@@ -2361,26 +2366,34 @@ mod tests {
         };
         let drifts = |code: &str| (false, vec![code.to_owned()], true);
         let in_sync = (true, Vec::new(), false);
-        assert_eq!(check(Some(snapshot(4)), Some(snapshot(4)), true), in_sync);
+        assert_eq!(
+            check(Some(snapshot(4)), Some(snapshot(4)), true, false),
+            in_sync
+        );
+        // The Hub wants other content by now, though it has numbered none yet.
+        assert_eq!(
+            check(Some(snapshot(4)), Some(snapshot(4)), true, true),
+            drifts("firewall.revision_mismatch")
+        );
         for (applied, wanted) in [
             (Some(snapshot(3)), Some(snapshot(4))),
             (None, Some(snapshot(4))),
             (None, None),
         ] {
             assert_eq!(
-                check(applied, wanted, true),
+                check(applied, wanted, true, false),
                 drifts("firewall.revision_mismatch")
             );
         }
         // A Hub restored from a backup.
         for wanted in [Some(snapshot(4)), None] {
             assert_eq!(
-                check(Some(snapshot(5)), wanted, true),
+                check(Some(snapshot(5)), wanted, true, false),
                 drifts("firewall.revision_conflict")
             );
         }
         // An agent from before snapshots is compared by its table and ports.
-        assert_eq!(check(None, None, false), in_sync);
+        assert_eq!(check(None, None, false, false), in_sync);
     }
 
     /// An agent from before the bulk lane reports its ports without that one: it is in sync, not adrift for good.

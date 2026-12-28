@@ -20,12 +20,9 @@ use crate::{
     AppState,
     db::{
         Operation,
-        firewall::{self as fdb, Change, drift, status},
+        firewall::{self as fdb, Change, Ended, Outcome, drift},
     },
-    firewall::{
-        self,
-        snapshot::{self, Changed},
-    },
+    firewall::{self, snapshot},
     operations::interrupt,
     presence::Liveness,
 };
@@ -41,50 +38,42 @@ pub fn create_kind(rule_action: &str) -> &'static str {
 
 /// The job of the firewall Operation `op`.
 pub async fn job(state: AppState, op: Operation) -> JobResult {
-    let result = match change_of(&op) {
-        Ok(change) => carry_out(&state, &op.node, change).await,
-        Err(error) => Err(error),
-    };
+    let result = async {
+        let change = change_of(&op)?;
+        if fdb::get(&op.node, change.rule)
+            .await
+            .map_err(db_err)?
+            .is_none()
+        {
+            return Err(JobError::coded(
+                "firewall_rule.not_found",
+                format_args!("node {} has no rule {}", op.node, change.rule),
+            ));
+        }
+        let ended = snapshot::change(&state, &op.node, &change).await?;
+        answer(&state, &op, &change, ended).await
+    }
+    .await;
     crate::extensions::firewall_changed(op.node);
     result
 }
 
 /// The job of a firewall Operation a Hub restart cut off. It sends the change no second time: when it was sent, what the
-/// node applied says how it ended.
+/// node applied says how it ended, and the job waits until the node can say so.
 pub async fn resume(state: AppState, op: Operation) -> JobResult {
-    let result = settle(&state, &op).await;
+    let result = async {
+        let change = change_of(&op)?;
+        match snapshot::recover(&state, &op.node, &change).await {
+            Ok(ended) => answer(&state, &op, &change, ended).await,
+            Err(error) => {
+                fdb::fail(change.rule, error.code()).await.map_err(db_err)?;
+                Err(error)
+            }
+        }
+    }
+    .await;
     crate::extensions::firewall_changed(op.node);
     result
-}
-
-async fn settle(state: &AppState, op: &Operation) -> JobResult {
-    let change = change_of(op)?;
-    if let Err(error) = snapshot::deliver(state, &op.node).await {
-        tracing::warn!(node = %op.node, code = error.code(), %error, "an interrupted firewall change waits for the node's report");
-    }
-    let rule = fdb::get(&op.node, change.rule).await.map_err(db_err)?;
-    match rule {
-        None if change.removes => Ok(json!({"rule_id": change.rule, "outcome": "removed"})),
-        Some(rule) if change.removes && rule.held == Some(false) => {
-            fdb::delete(rule.id).await.map_err(db_err)?;
-            Ok(json!({"rule_id": rule.id, "outcome": "rule_absent"}))
-        }
-        Some(rule) if !change.removes && rule.held == Some(true) => {
-            fdb::set_status(rule.id, status::ACTIVE, None, Utc::now())
-                .await
-                .map_err(db_err)?;
-            let drift = refresh(state, &op.node).await;
-            Ok(json!({
-                "rule_id": rule.id,
-                "outcome": "applied",
-                "drift": drift.get(&rule.id).copied().unwrap_or(drift::UNVERIFIABLE),
-            }))
-        }
-        _ => {
-            interrupt::release(op).await.map_err(db_err)?;
-            Err(JobError::from(interrupt::error(op)).with_code(interrupt::CODE))
-        }
-    }
 }
 
 fn change_of(op: &Operation) -> Result<Change, JobError> {
@@ -94,49 +83,52 @@ fn change_of(op: &Operation) -> Result<Change, JobError> {
             .as_i64()
             .ok_or("the firewall Operation names no rule")?,
         removes: op.kind == REMOVE,
+        held: false,
     })
 }
 
-async fn carry_out(state: &AppState, node: &str, change: Change) -> JobResult {
-    let rule = fdb::get(node, change.rule)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| {
-            JobError::coded(
-                "firewall_rule.not_found",
-                format_args!("node {node} has no rule {}", change.rule),
-            )
-        })?;
-    let (answer, held, revision) = match snapshot::change(state, node, &change).await? {
-        Changed::Protected => {
-            refresh(state, node).await;
+/// The Operation's result for a change that `ended`, the same whether the node's answer, its report or the record of an
+/// earlier run told so.
+async fn answer(state: &AppState, op: &Operation, change: &Change, ended: Ended) -> JobResult {
+    let Outcome {
+        held,
+        table,
+        rules,
+        revision,
+    } = match ended {
+        Ended::Applied(outcome) => outcome,
+        Ended::Protected => {
+            refresh(state, &op.node).await;
             return Ok(json!({"rule_id": null, "outcome": "rule_exists", "protected": true}));
         }
-        Changed::Applied {
-            answer,
-            held,
-            revision,
-        } => (answer, held, revision),
+        Ended::Refused(code) => {
+            fdb::fail(change.rule, &code).await.map_err(db_err)?;
+            return Err(if code == interrupt::CODE {
+                JobError::from(interrupt::error(op)).with_code(code)
+            } else {
+                JobError::coded(code, "the node does not hold the change")
+            });
+        }
     };
-    let drift = refresh(state, node).await;
-    if change.removes {
-        return Ok(json!({
-            "rule_id": rule.id,
-            "outcome": if held { "removed" } else { "rule_absent" },
-            "table": answer["table"],
-            "rules": answer["rules"],
-            "revision": revision,
-        }));
-    }
-    let changed = answer["changed"].as_bool().unwrap_or(true);
-    Ok(json!({
-        "rule_id": rule.id,
-        "outcome": if changed { "applied" } else { "rule_exists" },
-        "table": answer["table"],
-        "rules": answer["rules"],
+    let drifts = refresh(state, &op.node).await;
+    let outcome = match (change.removes, held) {
+        (true, true) => "removed",
+        (true, false) => "rule_absent",
+        (false, true) => "rule_exists",
+        (false, false) => "applied",
+    };
+    let mut out = json!({
+        "rule_id": change.rule,
+        "outcome": outcome,
+        "table": table,
+        "rules": rules,
         "revision": revision,
-        "drift": drift.get(&rule.id).copied().unwrap_or(drift::UNVERIFIABLE),
-    }))
+    });
+    if !change.removes {
+        let drift = drifts.get(&change.rule).copied();
+        out["drift"] = json!(drift.unwrap_or(drift::UNVERIFIABLE));
+    }
+    Ok(out)
 }
 
 /// What a read of the node's table found.

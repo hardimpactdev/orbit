@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use laravel::db::Row;
 use serde::Serialize;
 
+use super::firewall::{Lan, lan_changed};
 use super::{Result, json, sql, time, ts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -176,6 +177,7 @@ pub async fn update(id: i64, fields: &Fields, now: DateTime<Utc>) -> Result<()> 
 }
 
 pub async fn delete(id: i64) -> Result<()> {
+    lan_changed(Lan::Cluster(id)).await?;
     sql("DELETE FROM clusters WHERE id = ?1")?
         .bind(id)
         .statement()
@@ -267,10 +269,12 @@ pub async fn add_member(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
         .bind(ts(now))
         .statement()
         .await?;
+    lan_changed(Lan::Cluster(id)).await?;
     touch(id, now).await
 }
 
 pub async fn remove_member(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    lan_changed(Lan::Cluster(id)).await?;
     sql("DELETE FROM cluster_nodes WHERE cluster_id = ?1 AND node = ?2")?
         .bind(id)
         .bind(node)
@@ -306,7 +310,7 @@ pub async fn set_router(
     .bind(ts(now))
     .statement()
     .await?;
-    Ok(())
+    lan_changed(Lan::Cluster(id)).await
 }
 
 /// Records a Cluster's routing mode with its Router fields in one statement.
@@ -330,7 +334,7 @@ pub async fn set_routing(
     .bind(ts(now))
     .statement()
     .await?;
-    Ok(())
+    lan_changed(Lan::Cluster(id)).await
 }
 
 pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
@@ -358,10 +362,11 @@ pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result
     .bind(ts(now))
     .statement()
     .await?;
-    Ok(())
+    lan_changed(Lan::Node(node)).await
 }
 
 pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
+    lan_changed(Lan::Node(node)).await?;
     sql("DELETE FROM cluster_departures WHERE node = ?1 AND cluster_id = ?2")?
         .bind(node)
         .bind(id)

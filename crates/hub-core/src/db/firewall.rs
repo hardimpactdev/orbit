@@ -38,6 +38,8 @@ pub struct Numbered {
     pub wanted: Option<Applied>,
     /// The rule change `wanted` carries out, until the node's answer or report settles it.
     pub change: Option<Change>,
+    /// Something `wanted` was built from changed since ([`lan_changed`]), so no node is in sync with it.
+    pub stale: bool,
 }
 
 /// A rule change sent to a node, saved before its order.
@@ -48,17 +50,103 @@ pub struct Change {
     pub rule: i64,
     /// Whether it removes the rule rather than adds it.
     pub removes: bool,
+    /// Whether the node held the rule before.
+    pub held: bool,
 }
 
-/// How a saved [`Change`] ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Settled<'a> {
+/// How a [`Change`] ended, kept as a step of its Operation, so the job reads the same outcome after a Hub restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
     /// The node holds the snapshot with it.
-    Applied,
+    Applied(Outcome),
     /// The node's own policy already opens what the rule asks for, so it holds no rule.
     Protected,
     /// The node does not hold it, for the reason this code names. An added rule stays out, a removed one stays in.
-    Refused(&'a str),
+    Refused(String),
+}
+
+/// What the node holds after a change it applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outcome {
+    /// Whether it held the rule before.
+    pub held: bool,
+    pub table: String,
+    /// How many operator rules it holds.
+    pub rules: usize,
+    pub revision: u64,
+}
+
+/// The Operation step [`settle`] records.
+const ENDED: &str = "firewall.ended";
+
+/// How the change of Operation `operation` ended, once [`settle`] recorded it.
+pub async fn ended(operation: Uuid) -> Result<Option<Ended>> {
+    super::operation_step(operation, ENDED)
+        .await?
+        .map(|step| {
+            serde_json::from_value(step.result).map_err(|e| {
+                laravel::Error::msg(format!("the firewall outcome does not read: {e}"))
+            })
+        })
+        .transpose()
+}
+
+/// The nodes whose Cluster LAN peers a record change touches.
+#[derive(Debug, Clone, Copy)]
+pub enum Lan<'a> {
+    /// The members of this Cluster, and the nodes leaving it.
+    Cluster(i64),
+    /// This node, and everyone in its Cluster.
+    Around(&'a str),
+    /// This node alone.
+    Node(&'a str),
+    /// Every member of every Cluster.
+    All,
+}
+
+/// Marks the snapshots of the nodes in `lan` as built from other Cluster LAN records than the current ones, in the
+/// transaction that changes them. Such a node is not in sync until the Hub numbered what it wants now. That happens once
+/// the change is committed, or with the node's next report, whatever becomes of the VPN's own publication.
+///
+/// A change that takes a member away calls this before it does.
+pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
+    let (cluster, around, node) = match lan {
+        Lan::Cluster(id) => (Some(id), None, None),
+        Lan::Around(node) => (None, Some(node), Some(node)),
+        Lan::Node(node) => (None, None, Some(node)),
+        Lan::All => (None, None, None),
+    };
+    let marked = sql(
+        "WITH lan (node, cluster_id) AS (
+             SELECT node, cluster_id FROM cluster_nodes UNION SELECT node, cluster_id FROM cluster_departures
+         )
+         UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND name IN (
+             SELECT node FROM lan WHERE cluster_id = ?1
+                 OR cluster_id IN (SELECT cluster_id FROM lan WHERE node = ?2)
+                 OR node = ?3
+                 OR (?1 IS NULL AND ?2 IS NULL AND ?3 IS NULL)
+         ) RETURNING name",
+    )?
+    .bind(cluster)
+    .bind(around)
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect::<Result<Vec<String>>>()?;
+    for node in &marked {
+        super::realtime::updated(super::realtime::Record::Node(node)).await?;
+    }
+    if marked.is_empty() {
+        return Ok(());
+    }
+    laravel::db::after_commit(move || async move {
+        crate::firewall::snapshot::renumber(marked).await;
+        Ok(())
+    })
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -226,14 +314,17 @@ pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Res
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| laravel::Error::msg(format!("serialize the firewall change: {e}")))?;
-    sql("UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4 WHERE name = ?1")?
-        .bind(node)
-        .bind(revision)
-        .bind(wanted.digest.to_string())
-        .bind(change)
-        .update()
-        .await?;
-    Ok(())
+    sql(
+        "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0
+         WHERE name = ?1",
+    )?
+    .bind(node)
+    .bind(revision)
+    .bind(wanted.digest.to_string())
+    .bind(change)
+    .update()
+    .await?;
+    super::realtime::updated(super::realtime::Record::Node(node)).await
 }
 
 /// The running rule changes of `node`: each Operation and the rule it names.
@@ -250,26 +341,30 @@ async fn running(node: &str) -> Result<Vec<(String, Option<i64>)>> {
     .collect()
 }
 
-/// Ends the saved change of `node`: the rule takes its status and its place in the node's snapshot. When a later change
-/// of the same rule runs already, the record and its status are that one's: only the place counts.
-pub async fn settle(node: &str, change: &Change, settled: Settled<'_>) -> Result<()> {
+/// Ends the saved change of `node`: the rule takes its status and its place in the node's snapshot, and the change's
+/// Operation keeps how it ended ([`ended`]). When a later change of the same rule runs already, the record and its status
+/// are that one's: only the place counts.
+pub async fn settle(node: &str, change: &Change, ended: &Ended) -> Result<()> {
+    let step = serde_json::to_value(ended)
+        .map_err(|e| laravel::Error::msg(format!("serialize the firewall outcome: {e}")))?;
     super::transaction(async |_| {
         let own = change.operation.to_string();
         let later = running(node)
             .await?
             .iter()
             .any(|(operation, rule)| *rule == Some(change.rule) && *operation != own);
-        match settled {
-            Settled::Applied if later => set_held(change.rule, !change.removes).await?,
-            Settled::Protected | Settled::Refused(_) if later => {}
-            Settled::Applied if change.removes => delete(change.rule).await?,
-            Settled::Applied => {
+        match ended {
+            Ended::Applied(_) if later => set_held(change.rule, !change.removes).await?,
+            Ended::Protected | Ended::Refused(_) if later => {}
+            Ended::Applied(_) if change.removes => delete(change.rule).await?,
+            Ended::Applied(_) => {
                 set_status(change.rule, status::ACTIVE, None, Utc::now()).await?;
                 set_held(change.rule, true).await?;
             }
-            Settled::Protected => delete(change.rule).await?,
-            Settled::Refused(code) => fail(change.rule, code).await?,
+            Ended::Protected => delete(change.rule).await?,
+            Ended::Refused(code) => fail(change.rule, code).await?,
         }
+        super::put_operation_step(change.operation, ENDED, &step, Utc::now()).await?;
         sql("UPDATE nodes SET firewall_change = NULL WHERE name = ?1")?
             .bind(node)
             .update()

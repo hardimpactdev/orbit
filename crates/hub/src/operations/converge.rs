@@ -684,7 +684,9 @@ async fn prepare(
         tools: desired_tools(&tools),
         role_settings: node.settings.digest(),
         transport_ports: Some(state.firewall_ports.transport()),
-        firewall: orbit_hub_core::firewall::snapshot::wanted(state, &node).await?,
+        firewall: node.firewall.wanted,
+        firewall_stale: node.firewall.stale
+            || !orbit_hub_core::firewall::snapshot::current(state, &node).await?,
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),

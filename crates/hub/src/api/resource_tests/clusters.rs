@@ -2568,8 +2568,16 @@ async fn the_fleet_mailpit_answers_on_both_paths_while_dns_moves(app: Applicatio
         assert!(configs[1].1.is_null(), "{kind}: {configs:?}");
         if kind == "cluster.node_remove" {
             let doors = lan_doors(&runs);
-            assert!(doors[0].0 > configs[1].0, "closed after grace: {doors:?}");
-            assert!(doors.last().unwrap().1.is_empty(), "{doors:?}");
+            // The Router's way in stays open through the grace, whoever sends the firewall meanwhile.
+            for (at, sources) in &doors {
+                let open: &[&str] = if *at < configs[1].0 {
+                    &["192.168.6.10"]
+                } else {
+                    &[]
+                };
+                assert_eq!(sources, open, "{doors:?}");
+            }
+            assert!(doors.last().unwrap().0 > configs[1].0, "{doors:?}");
             assert!(clusters::departing_nodes().await.unwrap().is_empty());
         }
     }
@@ -2919,6 +2927,9 @@ async fn a_holder_converge_retries_private_dns_the_hub_refused(app: Application)
     }))
     .unwrap();
     state.pki = crate::pki::reported("mmail").await;
+    // It holds the firewall snapshot the Hub wants.
+    let held = db::get_node("mmail").await.unwrap().unwrap().firewall;
+    state.firewall.as_mut().unwrap().applied = held.wanted;
     state.wireguard_peer = Some(report::WireGuardPeerState {
         input_digest: report::wireguard_peer_input_digest(&peer.params).unwrap(),
         public_key: MAIL_KEY.into(),

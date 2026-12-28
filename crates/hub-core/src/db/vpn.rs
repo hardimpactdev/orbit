@@ -54,6 +54,13 @@ pub async fn settings() -> Result<Option<Settings>> {
 }
 
 pub async fn set_settings(settings: &Settings, now: DateTime<Utc>) -> Result<()> {
+    // Cluster members admit each other on this port.
+    if self::settings()
+        .await?
+        .is_none_or(|current| current.listen_port != settings.listen_port)
+    {
+        super::firewall::lan_changed(super::firewall::Lan::All).await?;
+    }
     sql("INSERT INTO vpn (id, address, listen_port, endpoint, domain, hub_node, imported_domains, updated_at)
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (id) DO UPDATE SET address = excluded.address, listen_port = excluded.listen_port,

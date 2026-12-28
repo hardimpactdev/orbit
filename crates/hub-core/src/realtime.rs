@@ -228,6 +228,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'checked_in', n.seal_key IS NOT NULL OR n.version IS NOT NULL,
     'offline_since', n.offline_since,
     'firewall_revision', n.firewall_revision, 'firewall_digest', n.firewall_digest,
+    'firewall_stale', n.firewall_stale,
     'created_at', n.created_at, 'platform', n.platform,
     'wireguard_ip', n.wireguard_ip, 'lan_ip', n.lan_ip, 'agent', n.agent,
     'approval', json((SELECT record FROM provider_approval WHERE id = 1)),
@@ -536,6 +537,9 @@ struct StoredNode {
     firewall_revision: u64,
     #[serde(default)]
     firewall_digest: Option<orbit_proto::firewall::Digest>,
+    /// SQLite's 0 or 1.
+    #[serde(default)]
+    firewall_stale: i64,
     created_at: String,
     platform: String,
     wireguard_ip: Option<String>,
@@ -747,6 +751,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                             digest,
                         }),
                     change: None,
+                    stale: n.firewall_stale != 0,
                 },
             };
             let newest = state.node_states.newest(&n.name);
