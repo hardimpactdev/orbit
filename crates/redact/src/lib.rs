@@ -297,17 +297,17 @@ pub fn redact_credentials(text: &str) -> String {
 }
 
 /// Scans a double- or single-quoted string starting at `start` (where `bytes[start]` is the opening
-/// quote), stopping after the matching unescaped quote, before a raw line break, or at EOF.
+/// quote), preserving quote state across raw line breaks and stopping after the matching unescaped
+/// quote or at EOF.
 fn scan_quoted_string(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut i = start + 1;
     while i < bytes.len() {
         match bytes[i] {
             b if b == quote => return i + 1,
-            b'\r' | b'\n' => return i,
             b'\\' => {
                 i += 1;
-                if i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+                if i < bytes.len() {
                     i += 1;
                     while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
                         i += 1;
@@ -1361,6 +1361,22 @@ mod tests {
         assert_eq!(
             redact_credentials(nested_with_escapes),
             r#"{"Set-Cookie":"[REDACTED]","other":"keep"}"#
+        );
+
+        // Raw line breaks inside wrapped log strings must preserve quote tracking so an embedded `]`
+        // never terminates the array early or leaks later cookies.
+        let wrapped_array = "{\"Set-Cookie\":[\"pref=[x\n]\",\"sid=demo\"],\"other\":\"keep\"}";
+        let redacted_wrapped = redact_credentials(wrapped_array);
+        assert_eq!(
+            redacted_wrapped,
+            r#"{"Set-Cookie":"[REDACTED]","other":"keep"}"#
+        );
+        assert!(!redacted_wrapped.contains("sid=demo"));
+
+        let wrapped_crlf = "{\"Set-Cookie\":[\"pref=[x\r\n]\",\"sid=demo\"]}";
+        assert_eq!(
+            redact_credentials(wrapped_crlf),
+            r#"{"Set-Cookie":"[REDACTED]"}"#
         );
     }
 }
