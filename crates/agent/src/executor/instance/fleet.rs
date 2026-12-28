@@ -2046,7 +2046,10 @@ systemctl() {{
                     if self.no_room {
                         return Err("no third build".into());
                     }
-                    Ok(String::new())
+                    Ok(format!(
+                        "{}\n",
+                        json!({"runtime_id": LIVE, "agent_id": LIVE})
+                    ))
                 }
                 [
                     "bash",
@@ -3619,6 +3622,10 @@ systemctl() {{
         converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
         let pending = at(&sh, &format!("sh -c {PERSIST} sh {PENDING}"));
         assert!(at(&sh, &builds_run("reserve")) < pending && pending < at(&sh, RUNTIME_REFRESH));
+        assert!(
+            sh.ran[pending].contains(&json!({"runtime_id": LIVE, "agent_id": LIVE}).to_string()),
+            "the record says what was proved before it"
+        );
 
         let mut full = stale();
         full.no_room = true;

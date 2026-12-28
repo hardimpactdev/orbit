@@ -125,6 +125,10 @@ pub struct Pending {
     #[serde(rename = "gateway")]
     pub hub: Built,
     pub agent: Built,
+    /// The builds that were proved last when this publish started, as `orbit-runtime-refresh reserve` names them. They
+    /// stay until a proof, whatever is published before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proved: Option<Value>,
 }
 
 /// What the Hub's guest holds and runs. Empty strings where it holds or runs nothing.
@@ -618,6 +622,7 @@ pub(super) fn ensure(
         agent_sha256,
         hub,
         agent,
+        proved: None,
     };
     publish(
         sh,
@@ -679,13 +684,17 @@ fn publish(
     budget: &Budget,
     nodes: &[String],
     pending_path: &str,
-    pending: Pending,
+    mut pending: Pending,
     notes: Vec<String>,
     tools: &super::Tools,
 ) -> Result<Runtime, ActionError> {
     tool(sh, RUNTIME_REFRESH, "runtime")?;
     let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
-    super::builds(sh, nodes, secs, "reserve").map_err(|e| unhealthy("runtime", e))?;
+    let proved = super::builds(sh, nodes, secs, "reserve").map_err(|e| unhealthy("runtime", e))?;
+    pending.proved = Some(
+        serde_json::from_str(proved.trim())
+            .map_err(|_| unhealthy("runtime", "the script named no proved builds"))?,
+    );
     let text = serde_json::to_string(&pending).map_err(|e| unhealthy("runtime", e))?;
     sh.outer(30, &["sh", "-c", super::PERSIST, "sh", pending_path, &text])
         .map_err(|e| unhealthy("runtime", e))?;
@@ -2593,6 +2602,9 @@ systemctl() {{
                 return Err(format!("{} timed out after 30 s", args[0]));
             }
             match args {
+                ["bash", .., "reserve"] => {
+                    return Ok(r#"{"runtime_id": null, "agent_id": null}"#.into());
+                }
                 ["uname", "-m"] => return Ok(ARCH.into()),
                 ["su", .., cmd] if cmd.contains("git rev-parse HEAD") => {
                     return Ok("clean\n".into());

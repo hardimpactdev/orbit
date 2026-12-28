@@ -104,7 +104,7 @@
       "      alt Every unit runs the current file itself",
       "        Note over A: Remove each converted node's own folder<br/>Delete each build nothing uses",
       "        %%> - `orbit-hub`, `nats-server` and each node's `orbit-agent` and `orbit-proxy` must have a main process whose executable is the file in `current`, by path, device and inode. An equal file elsewhere does not count.",
-      "        %%> - A build stays while it is `current`, or while any process of any guest runs it (a draining proxy child included). Age never decides. While the record names another build, or a publish is still pending, `current` is not proved and nothing goes. What stays answers `collected: false`, and the next fleet phase collects it.",
+      "        %%> - A build stays while it is `current`, or while any process of any guest runs it (a draining proxy child included). Age never decides. While the record names another build, or a publish is still pending, `current` is not proved and nothing goes: a healthy previous pair on `current` does not prove a publish that was cut off. What stays answers `collected: false`, and the next fleet phase collects it.",
       "      else A unit runs another build, or evidence cannot be read",
       "        Note over A: Keep every build and warn<br/>collected: false · the fleet stays proved",
       "        %%> - Also for a missing main process, an unreadable executable or process list, a malformed record or pending publish and a wrong `agent` or `runtime` device.",

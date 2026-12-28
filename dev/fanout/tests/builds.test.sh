@@ -25,37 +25,40 @@ HUB = "gateway"
 HUB_SHA = "gateway_sha256"
 SECRET = "token=synthetic-secret"
 
-# Fakes: `incus` runs a guest's command with /opt and /proc in the guest's folder, and turns its device into a link.
-INCUS = r'''#!/usr/bin/python3 -IS
-import fcntl, json, os, pathlib, signal, sys
+# Fakes, in shell where a test calls them often. `incus` runs a guest's command with /opt and /proc in the guest's folder,
+# and DEVICES turns its device into a link.
+INCUS = r'''#!/bin/bash
+call="${*:1:5}"
+echo "${call%%$'\n'*}" >>"$BOX/calls"
+[ -z "${CUT:-}" ] || count=$(wc -l <"$BOX/calls")
+# The script dies at its n-th call, before or after the call did its work.
+cut() { if [ -n "${CUT:-}" ] && [ "$CUT" = "$1$count" ]; then kill -9 "$PPID"; exit 1; fi; }
+cut before
+if [ "$1" = exec ]; then
+  home=$BOX/$2 argv=()
+  for arg in "${@:4}"; do arg=${arg//\/opt\//$home/opt/}; argv+=("${arg//\/proc\//$home/proc/}"); done
+  GUEST=$2 "${argv[@]}"
+else
+  "$BOX/bin/devices" "$@"
+fi
+code=$?
+cut after
+exit $code
+'''
+
+DEVICES = r'''#!/usr/bin/python3 -IS
+import fcntl, json, os, pathlib, sys
 box = pathlib.Path(os.environ["BOX"])
 argv = sys.argv[1:]
-with open(box / "calls", "a") as log:
-    log.write(" ".join(argv[:5]).split("\n")[0] + "\n")
-count = len((box / "calls").read_text().splitlines())
-def cut(when):
-    # The script dies at its n-th call, before or after the call did its work.
-    if os.environ.get("CUT") == f"{when}{count}":
-        os.kill(os.getppid(), signal.SIGKILL)
-        sys.exit(1)
-cut("before")
-if argv[0] == "exec":
-    guest = argv[1]
-    home = box / guest
-    command = [a.replace("/opt/", f"{home}/opt/").replace("/proc/", f"{home}/proc/") for a in argv[3:]]
-    pid = os.fork()
-    if not pid:
-        os.execvpe(command[0], command, {**os.environ, "GUEST": guest})
-    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-    cut("after")
-    sys.exit(code)
 turn = open(box / "turn", "w")
 fcntl.flock(turn, fcntl.LOCK_EX)
 state = json.loads((box / "devices").read_text())
 def mountinfo(guest):
     lines = [f"1 0 0:1 /x {box}/{guest}{d['path']} {'ro' if d.get('readonly') == 'true' and (guest == 'gateway' or not (box / 'writable').exists()) else 'rw'},relatime - zfs x rw\n"
              for d in state[guest].values() if d["path"].startswith("/opt/")]
-    (box / guest / "proc/self/mountinfo").write_text("".join(lines))
+    # In one step: the other node reads its own while this one changes.
+    (box / guest / "proc/self/new").write_text("".join(lines))
+    (box / guest / "proc/self/new").rename(box / guest / "proc/self/mountinfo")
 if argv[0] == "query":
     print(json.dumps([{"name": g, "expanded_devices": d, "config": {"x": "token=synthetic-secret"}} for g, d in state.items()]))
 elif argv[:3] == ["config", "device", "add"]:
@@ -77,61 +80,56 @@ else:
 (box / "devices").write_text(json.dumps(state))
 for guest in state:
     mountinfo(guest)
-cut("after")
 '''
 
 # A unit is a file (its enablement); its main process is in pids/<unit>, whose executable is a link in both /proc folders.
-SYSTEMCTL = r'''#!/usr/bin/python3 -IS
-import os, pathlib, sys
-box = pathlib.Path(os.environ["BOX"]); home = box / os.environ["GUEST"]
-verb, *args = [a for a in sys.argv[1:] if a not in ("-q", "--value", "-p")]
-if verb in ("start", "stop", "restart"):
-    with open(box / "log", "a") as log:
-        log.write(f"{home.name} {verb} {' '.join(args)}\n")
-def pid(unit):
-    path = home / "pids" / unit
-    return path.read_text() if path.exists() else "0"
-def stop(unit):
-    if pid(unit) != "0":
-        for root in (home, box):
-            (root / "proc" / pid(unit) / "exe").unlink()
-            (root / "proc" / pid(unit)).rmdir()
-        (home / "pids" / unit).unlink()
-def start(unit):
-    if pid(unit) != "0" or unit.endswith(".socket"):
-        return
-    name = unit.removesuffix(".service")
-    folder, binary = ("orbit-agent", "orbit-agent") if name in ("orbit-agent", "orbit-proxy") else ("orbit-runtime", name)
-    exe = os.path.realpath(home / "opt" / folder / "current/bin" / binary)
-    if not os.access(exe, os.X_OK):
-        sys.exit(1)
-    new = str(max([100, *(int(p.name) for p in (box / "proc").iterdir())]) + 1)
-    while True:
-        try:
-            (box / "proc" / new).mkdir()
-            break
-        except FileExistsError:
-            new = str(int(new) + 1)
-    (home / "proc" / new).mkdir()
-    for root in (home, box):
-        (root / "proc" / new / "exe").symlink_to(exe)
-    (home / "pids" / unit).write_text(new)
-full = lambda u: u if "." in u else u + ".service"
-if verb == "show":
-    unit = full(args[1])
-    print(pid(unit) if args[0] == "MainPID" else "loaded" if (home / "units" / unit).exists() else "not-found")
-elif verb == "is-enabled":
-    sys.exit(0 if (home / "units" / full(args[0])).exists() else 1)
-elif verb == "is-active":
-    sys.exit(0 if pid(full(args[0])) != "0" else 3)
-else:
-    for unit in map(full, args):
-        if verb != "start":
-            stop(unit)
-        if verb != "stop":
-            start(unit)
+SYSTEMCTL = r'''#!/bin/bash
+shopt -s nullglob
+home=$BOX/$GUEST args=()
+for arg in "${@:2}"; do case "$arg" in -q | --value | -p) ;; *) args+=("$arg") ;; esac; done
+case "$1" in start | stop | restart) echo "$GUEST $1 ${args[*]}" >>"$BOX/log" ;; esac
+full() { case "$1" in *.*) unit=$1 ;; *) unit=$1.service ;; esac; }
+pid() { if [ -e "$home/pids/$1" ]; then pid=$(<"$home/pids/$1"); else pid=0; fi; }
+stop() {
+  pid "$1"
+  [ "$pid" != 0 ] || return 0
+  rm "$home/proc/$pid/exe" "$BOX/proc/$pid/exe" "$home/pids/$1" && rmdir "$home/proc/$pid" "$BOX/proc/$pid"
+}
+start() {
+  pid "$1"
+  [ "$pid" = 0 ] || return 0
+  case "$1" in
+    *.socket) return 0 ;;
+    orbit-agent.service | orbit-proxy.service) exe=orbit-agent/current/bin/orbit-agent ;;
+    *) exe=orbit-runtime/current/bin/${1%.service} ;;
+  esac
+  exe=$(readlink -f "$home/opt/$exe") && [ -x "$exe" ] || exit 1
+  # A new process has the highest number. From 8000 on are the processes of no unit.
+  # The lock keeps two nodes from the same number: not every mkdir fails on a folder made at the same moment.
+  exec 8>"$BOX/pid-turn"; flock 8
+  pid=100
+  for p in "$BOX"/proc/*; do p=${p##*/}; if [ "$p" -lt 8000 ] && [ "$p" -gt "$pid" ]; then pid=$p; fi; done
+  pid=$((pid + 1))
+  mkdir "$BOX/proc/$pid" "$home/proc/$pid"
+  exec 8>&-
+  ln -s "$exe" "$home/proc/$pid/exe"
+  ln -s "$exe" "$BOX/proc/$pid/exe"
+  printf %s "$pid" >"$home/pids/$1"
+}
+case "$1" in
+  show)
+    full "${args[1]}"
+    if [ "${args[0]}" = MainPID ]; then pid "$unit"; echo "$pid"; elif [ -e "$home/units/$unit" ]; then echo loaded; else echo not-found; fi ;;
+  is-enabled) full "${args[0]}"; [ -e "$home/units/$unit" ] ;;
+  is-active) full "${args[0]}"; pid "$unit"; [ "$pid" != 0 ] || exit 3 ;;
+  *)
+    for unit in "${args[@]}"; do
+      full "$unit"
+      [ "$1" = start ] || stop "$unit" || exit 1
+      [ "$1" = stop ] || start "$unit" || exit 1
+    done ;;
+esac
 '''
-
 
 # The role converge moves a proxy by a handover: a new process on current, and the old one drains (forever with `drains`).
 # Its check, as `check`, needs every agent on current. Both fail where fleet-fails exists.
@@ -177,7 +175,7 @@ class BuildsTest(unittest.TestCase):
         # The script dies in the publish of the first or second folder where CUT_CHOWN says so.
         chown = ('#!/bin/sh\necho x >>"$BOX/chowns"\n'
                  '[ "$(wc -l <"$BOX/chowns")" != "${CUT_CHOWN:-}" ] || kill -9 "$PPID"\n')
-        for name, body in {"incus": INCUS, "systemctl": SYSTEMCTL, "chown": chown, "fleet": FLEET}.items():
+        for name, body in {"incus": INCUS, "devices": DEVICES, "systemctl": SYSTEMCTL, "chown": chown, "fleet": FLEET}.items():
             self.executable(box / "bin" / name, body)
         self.executable(self.rt / "cache/nats-server", "nats")
         (box / "hub.service").touch()
@@ -277,7 +275,7 @@ class BuildsTest(unittest.TestCase):
         return lines
 
     def held(self, root):
-        return {p.name for p in root.iterdir() if len(p.name) == 12 and not p.name.startswith("0ld")}
+        return {p.name for p in root.iterdir() if len(p.name) == 12 and not p.name.startswith(("0ld", "."))}
 
     def exe(self, guest, unit):
         pid = (self.box / guest / "pids" / f"{unit}.service").read_text()
@@ -335,12 +333,14 @@ class BuildsTest(unittest.TestCase):
         record, then the script."""
         self.executable(self.box / "release/orbit-hub", hub)
         self.executable(self.box / "release/orbit-agent", agent)
+        sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+        pending = {"commit": "head", HUB_SHA: sha(hub), "agent_sha256": sha(agent)}
         if not older:
             out = self.refresh("reserve", *NODES, code=code)
             if code:
                 return out
-        sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
-        (self.box / "pending").write_text(json.dumps({"commit": "head", HUB_SHA: sha(hub), "agent_sha256": sha(agent)}))
+            pending["proved"] = json.loads(out)
+        (self.box / "pending").write_text(json.dumps(pending))
         return self.publish(hub, agent, code)
 
     # ---- the conversion
@@ -688,6 +688,40 @@ class BuildsTest(unittest.TestCase):
         self.record(self.NOW, self.NOW)
         return self.outer_publish(hub, agent, code, older=True)
 
+    def proved_pair(self):
+        """A proved pair whose ids are the ones a publish of the same files gets."""
+        self.converted()
+        pair = self.publish("hub a", "agent a")
+        self.assertEqual(self.prove(), "")
+        self.log()
+        return pair
+
+    def test_the_proved_build_outlives_every_publish_until_a_proof(self):
+        # Each publish is interrupted before its proof. Some leave one of the two files as it was proved, so `current` of
+        # that folder is the proved build and the other one is not.
+        reverts = ([("b", "b"), ("c", "a"), ("d", "d")], [("b", "b"), ("a", "c"), ("d", "d")],
+                   [("b", "a"), ("b", "c"), ("d", "c"), ("d", "d")])
+        # A record names the proved build itself, so one order is enough there.
+        # "unrecorded" is an outer agent before its first proof, such as of a staged default.
+        for name, pairs in [*((n, p) for n in ("standalone", "unrecorded") for p in reverts),
+                            *((n, reverts[0]) for n in ("recorded", "older"))]:
+            with self.subTest(publisher=name, pairs=pairs), tempfile.TemporaryDirectory() as box:
+                self.make(Path(box))
+                rt, ag = self.proved_pair()
+                if name in ("recorded", "older"):
+                    self.record(rt, ag)
+                for hub, agent in pairs:
+                    if name == "standalone":
+                        self.publish(f"hub {hub}", f"agent {agent}")
+                    else:
+                        self.outer_publish(f"hub {hub}", f"agent {agent}", older=name == "older")
+                    self.assertIn(rt, self.held(self.rt))
+                    self.assertIn(ag, self.held(self.ag))
+                    self.assertLessEqual(max(len(self.held(self.rt)), len(self.held(self.ag))), 2)
+                    self.refresh("agents")
+                    self.fleet("converge")
+                self.assertFalse([l for l in self.log() if "proxy" in l])
+
     def test_a_publish_after_an_unproved_one_keeps_the_proved_build(self):
         for name in ("standalone", "recorded", "older"):
             for stage in ("publish", "agents", "converge"):
@@ -795,6 +829,33 @@ cmd_runtime c
                     self.log()
                     self.assertIn("fits HEAD; no build", self.clone_runtime())
                     self.assertEqual(self.log(), ["fleet converge"])
+
+    def test_a_healthy_previous_pair_does_not_prove_a_publish_that_was_cut_off(self):
+        # One file changed, and the publish stopped before its link: VERSION names HEAD and everything runs the old pair.
+        for hub, agent, cut in (("hub a", "next", "2"), ("next", "agent a", "1"), ("next", "next", "1")):
+            with self.subTest(hub=hub, agent=agent), tempfile.TemporaryDirectory() as box:
+                self.make(Path(box))
+                rt, ag = self.proved_pair()
+                self.executable(self.box / "release/orbit-hub", hub)
+                self.executable(self.box / "release/orbit-agent", agent)
+                (self.box / "chowns").unlink()
+                self.refresh(code=None, HEAD="head", CUT_CHOWN=cut)
+                self.assertEqual((os.readlink(self.rt / "current"), os.readlink(self.ag / "current")), (rt, ag))
+                pending, held = (self.box / "pending").read_text(), (self.held(self.rt), self.held(self.ag))
+                self.fleet("converge")
+                for _ in range(2):
+                    self.assertIn("the last publish is not finished", self.refresh("collect", code=1))
+                    self.assertEqual((self.box / "pending").read_text(), pending)
+                    self.assertEqual((self.held(self.rt), self.held(self.ag)), held)
+                out = self.clone_runtime()
+                self.assertIn("finishing the publish", out)
+                self.assertNotIn("BUILD", out)
+                rt, ag = (os.readlink(root / "current") for root in (self.rt, self.ag))
+                self.assertEqual((self.rt / rt / "bin/orbit-hub").read_text(), hub)
+                self.assertEqual((self.ag / ag / "bin/orbit-agent").read_text(), agent)
+                self.assert_shared(ag)
+                self.assertFalse((self.box / "pending").exists())
+                self.assertEqual((self.held(self.rt), self.held(self.ag)), ({rt}, {ag}))
 
     def test_a_clones_runtime_builds_when_the_cut_off_publish_lost_its_binaries(self):
         self.converted()

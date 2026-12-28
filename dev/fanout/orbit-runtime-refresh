@@ -11,7 +11,8 @@
 #
 #   orbit-runtime-refresh                    publish. It never changes an app guest's mount: an orbit-agent from before
 #                                            the shared mount runs this script and then writes to the guest's own folder.
-#   orbit-runtime-refresh reserve [node...]  only the first step of a publish: room for the build in target/release.
+#   orbit-runtime-refresh reserve [node...]  only the first step of a publish: room for the build in target/release. Prints
+#                                            the last proved builds as JSON, for the caller's pending record.
 #   orbit-runtime-refresh resume             exit 0 when that build is a publish of the checkout's commit that is not proved
 #                                            yet: publish it again. 3 when such a publish needs a build first, 1 for none.
 #   orbit-runtime-refresh agents [node...]   each node mounts /srv/orbit-agent and runs its current agent. Checks the mounts
@@ -53,6 +54,8 @@ HUB = "gateway"
 DRAIN_WAIT = 60
 # The members of the outer orbit-agent records that name a Hub and an agent.
 HUB_SHA, AGENT_SHA = "gateway_sha256", "agent_sha256"
+# The proved builds in the pending publish.
+KEYS = {RUNTIME: "runtime_id", AGENT: "agent_id"}
 MOUNTS = {"runtime": (RUNTIME, "/opt/orbit-runtime"), "agent": (AGENT, "/opt/orbit-agent")}
 
 
@@ -209,8 +212,8 @@ def names(root, record, build):
 
 
 def proved(root):
-    """The last proved build: the one the outer agent recorded. Without such a record current is proved, unless the
-    pending publish names it: then the build beside it is."""
+    """The last proved build: the one the outer agent recorded. Without such a record it is the one that the pending publish
+    says was proved before it, whatever was published and not proved since. With no pending publish current is proved."""
     now, held = current(root), builds(root)
     record = read(RECORD, "runtime_id")
     if record:
@@ -218,6 +221,12 @@ def proved(root):
         if found:
             return found
     publish = read(PENDING)
+    if publish and "proved" in publish:
+        try:
+            return {publish["proved"][KEYS[root]]} & held
+        except (KeyError, TypeError):
+            raise Failed(f"cannot read {PENDING}") from None
+    # A pending publish from an orbit-agent that does not say so yet.
     if publish and now and names(root, publish, now):
         return held - {now}
     return {now} & held
@@ -254,10 +263,10 @@ def room(root, new, move):
     sweep(root, keep | {new})
     if not crowded():
         return
-    if current(root) not in keep:
+    if len(keep) > 1:
+        raise Failed(f"{root} has no single proved build")
+    if keep and current(root) not in keep:
         # An earlier publish was never proved. The proved build takes its place again and stays whatever follows.
-        if len(keep) != 1:
-            raise Failed(f"{root} has no single proved build beside an unproved one")
         link(root, *keep)
     move()
     # Then wait for the last connections of a draining proxy.
@@ -283,18 +292,27 @@ def withdraw_agents(nodes):
         raise Failed("the fleet did not converge on its proved agent: no third build")
 
 
+def last_proved():
+    """The proved builds as the pending publish names them."""
+    found = {KEYS[root]: sorted(proved(root)) for root in KEYS}
+    if any(len(names) > 1 for names in found.values()):
+        raise Failed("no single proved build")
+    return {key: names[0] if names else None for key, names in found.items()}
+
+
 def note(commit, hub, agent):
-    """Records the publish that starts now, unless the outer orbit-agent did."""
-    try:
-        held = read(PENDING)
-    except Failed:
-        held = None
-    if held and (held["commit"], held[HUB_SHA], held[AGENT_SHA]) == (commit, hub, agent):
-        return
+    """Records the publish that starts now, or completes the record of the outer orbit-agent."""
+    held, before = read(PENDING), last_proved()
     source = {"from": "build", "commit": commit}
+    record = {"commit": commit, HUB_SHA: hub, AGENT_SHA: agent, "gateway": source, "agent": source}
+    if held and (held["commit"], held[HUB_SHA], held[AGENT_SHA]) == (commit, hub, agent):
+        if "proved" in held:
+            return
+        record = held
+    record["proved"] = before
     os.makedirs(os.path.dirname(PENDING), exist_ok=True)
     with open(f"{PENDING}.new", "w") as file:
-        json.dump({"commit": commit, HUB_SHA: hub, AGENT_SHA: agent, "gateway": source, "agent": source}, file)
+        json.dump(record, file)
         file.flush()
         os.fsync(file.fileno())
     os.rename(f"{PENDING}.new", PENDING)
@@ -495,6 +513,10 @@ def collect(nodes):
     # The outer orbit-agent drops the pending publish once it recorded the proof.
     if record and (publish or not all(current(root) and names(root, record, current(root)) for root in (RUNTIME, AGENT))):
         raise Failed("the current build is not proved")
+    # A publish that was cut off can leave a healthy previous pair on current. That pair does not prove it: its record and
+    # its builds stay until it is finished.
+    if publish and not all(current(root) and names(root, publish, current(root)) for root in (RUNTIME, AGENT)):
+        raise Failed("the last publish is not finished: publish it again")
     held = devices()
 
     def attest(guest):
@@ -534,6 +556,7 @@ def main():
             attach(guest, name)
     elif MODE == "reserve":
         reserve({RUNTIME: ARGS[0], AGENT: ARGS[1]}, ARGS[2:])
+        print(json.dumps(last_proved()))
     elif MODE == "note":
         note(*ARGS)
     elif MODE == "resume":
@@ -597,8 +620,8 @@ printf 'commit=%s\n' "$commit" > "$ag_stage/VERSION"
 build_id() { (cd "$1" && sha256sum bin/* | sha256sum | cut -c1-12); }
 rt=$(build_id "$rt_stage")
 ag=$(build_id "$ag_stage")
-builds reserve "$rt" "$ag" "$@"
-[ "$mode" = publish ] || exit 0
+last=$(builds reserve "$rt" "$ag" "$@")
+[ "$mode" = publish ] || { echo "$last"; exit 0; }
 # From here until the proof the publish is pending: a retry finishes it, and the previous build stays.
 builds note "$commit" "$(sha256sum "$rt_stage/bin/orbit-hub" | cut -d' ' -f1)" "$(sha256sum "$ag_stage/bin/orbit-agent" | cut -d' ' -f1)"
 

@@ -44,7 +44,7 @@ relative `current` link. `orbit-runtime-refresh` alone writes to them:
 
 - **Publish** (no argument) adds a build and flips `current`. At rest a folder holds one build, and two until the new one is
   proved. The proof is the outer `orbit-agent`'s record, or in a base or clone the `collect` that follows. Until then
-  `/var/lib/orbit/nested-fleet-runtime.pending` names the publish.
+  `/var/lib/orbit/nested-fleet-runtime.pending` names the publish and the builds that were proved before it.
 - **After a publish that was never proved**, the next one keeps the last proved build and takes the unproved one back: agents, Hub
   and NATS restart on the proved build, and a proxy moves only through `fanout-fleet.py converge`. If that fails, or its old
   connections last longer than a minute, the publish is refused and both builds stay. `reserve` runs only this step.
@@ -56,7 +56,9 @@ relative `current` link. `orbit-runtime-refresh` alone writes to them:
   with another source, or a writable or shifted one, is refused.
 - **`collect`** runs after a converge. It checks that `orbit-hub`, `nats-server` and each node's `orbit-agent` and `orbit-proxy`
   run the file in `current`, removes `/opt/orbit-agent.local`, and deletes each build that no process runs.
-  It refuses while `current` is not proved; in a base or clone it runs `fanout-fleet.py check` for that. A proxy can drain old connections for up to 15 minutes: its build is reported as `deferred`, and the next `collect` takes it.
+  It refuses while `current` is not proved. In a base or clone it runs `fanout-fleet.py check` for that, and `current`
+  must be the pair that the pending publish names: after one that was cut off, publish again first. A proxy can drain old
+  connections for up to 15 minutes: its build is reported as `deferred`, and the next `collect` takes it.
 
 An agent that updates itself needs a writable folder, so test that in its own harness, not in this fleet.
 
