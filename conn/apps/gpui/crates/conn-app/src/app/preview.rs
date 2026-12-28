@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use conn_desktop::orbit::{OrbitTasksClient, TaskDetail};
 
 use super::ConnMacApp;
-use crate::preview_host::{DesiredTab, EnvConnection, UiRequest, is_panel_tab, panel_tab_id};
+use crate::preview_host::{DesiredTab, EnvConnection, UiRequest, is_panel_tab};
 
 /// Opening an Orbit task's live preview in a Browser tab. Each request reads the task again from
 /// Hub (`GET /tasks/{id}`) and opens only the preview that fresh read names; no earlier read and
@@ -137,7 +137,7 @@ impl ConnMacApp {
             else {
                 continue;
             };
-            let id = panel_tab_id(&owner, &addon_id);
+            let id = self.addon_tab_id(&owner, &addon_id);
             panel_tabs.entry(addon_id).or_default().push(id);
             tabs.push(DesiredTab {
                 owner,
@@ -161,6 +161,14 @@ impl ConnMacApp {
         } else {
             envs
         };
+        let elsewhere = self
+            .thread_panels
+            .all_browser_tabs(&self.right_panel_tabs)
+            .into_iter()
+            .filter(|(owner, id)| !self.hosts_tab(owner, &PanelSurface::Browser(*id)))
+            .map(|(_, id)| id)
+            .collect();
+        self.preview_host.set_elsewhere(elsewhere);
         self.preview_host.sync(envs, tabs);
         self.right_panel
             .update(cx, |panel, cx| panel.set_addon_preview_tabs(panel_tabs, cx));
@@ -211,6 +219,11 @@ impl ConnMacApp {
         self.sync_preview_host(cx);
     }
 
+    /// The desktop tab of add-on `addon`'s page in thread `owner`, for the bound profile.
+    pub(crate) fn addon_tab_id(&self, owner: &PanelOwner, addon: &str) -> BrowserTabId {
+        crate::panels::page_tab_id(owner, self.tab_sync.page_scope(), addon)
+    }
+
     /// Every thread's open web-panel tab, as `(owner, add-on id)`. Drafts have no server thread.
     fn preview_panel_tabs(&self) -> Vec<(PanelOwner, String)> {
         self.thread_panels
@@ -241,7 +254,7 @@ impl ConnMacApp {
             let tabs = self.preview_panel_tabs().into_iter();
             let mut tabs = tabs.filter(|(candidate, _)| candidate == owner);
             tabs.find(|(_, addon)| {
-                let tab = panel_tab_id(owner, addon);
+                let tab = self.addon_tab_id(owner, addon);
                 self.preview_host.panel_record_matches(tab, owner, record)
             })
             .map(|(_, addon)| PanelSurface::Kind(conn_state::RightPanelTab::Addon(addon)))
@@ -391,7 +404,7 @@ impl ConnMacApp {
             let target = self
                 .preview_panel_tabs()
                 .into_iter()
-                .find(|(owner, addon)| panel_tab_id(owner, addon) == id);
+                .find(|(owner, addon)| self.addon_tab_id(owner, addon) == id);
             if let Some((owner, addon)) = target
                 && let Ok(target) = self.owner_panel_target(&owner, &addon)
             {
@@ -446,7 +459,7 @@ impl ConnMacApp {
             let tab = self
                 .preview_panel_tabs()
                 .into_iter()
-                .find(|(owner, addon)| panel_tab_id(owner, addon) == id);
+                .find(|(owner, addon)| self.addon_tab_id(owner, addon) == id);
             if let Some((owner, addon)) = tab {
                 self.right_panel.update(cx, |panel, cx| {
                     panel.addon_used_by_agent(&owner, &addon, cx);

@@ -145,6 +145,10 @@ impl ConnMacApp {
             self.thread_panels
                 .owner_of_browser(id, &self.right_panel_tabs)
         });
+        if from.is_some() && owner.is_none() {
+            // A page whose tab closed, or belongs to a profile that is not bound now.
+            return;
+        }
         self.open_browser_tab_for_owner(owner.as_ref(), url, background, cx);
     }
 

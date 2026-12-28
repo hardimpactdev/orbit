@@ -212,18 +212,26 @@ fn another_macs_selection_starts_no_terminal(cx: &mut TestAppContext) {
         "a restart asks for nothing"
     );
     studio.update(cx, |app, cx| app.select_right_panel_surface(surface, cx));
-    assert_eq!(
-        terminal(cx, &studio).0,
-        TerminalStart::Start,
-        "the user does"
-    );
+    let asked = |start| matches!(start, TerminalStart::Asked(_));
+    assert!(asked(terminal(cx, &studio).0), "the user does");
+
+    // A drawer that a restart leaves open asks for nothing either, with or without a tab.
+    nick.update(cx, |app, cx| {
+        app.select_thread(THREAD, cx);
+        app.close_right_panel_tab(&PanelSurface::Kind(RightPanelTab::Terminal), cx);
+        app.set_drawer_and_width_for_test(true, 500.0);
+        app.save_thread_panels_for_test(cx);
+    });
+    let nick = nick.restart(cx, folder.path());
+    assert!(cx.read(|cx| nick.app.read(cx).right_panel_state_for_test().1));
+    assert_eq!(terminal(cx, &nick), (TerminalStart::Join, false));
 }
 
 /// The same thread and add-on in two profiles have two pages. Neither sees where the other went,
 /// and each finds its own again, typed text and all.
 #[gpui_kit::test]
 fn each_profile_keeps_its_addon_pages(cx: &mut TestAppContext) {
-    let (hub, nick, _studio) = two_macs(cx);
+    let (hub, nick, studio) = two_macs(cx);
     let owner = thread();
     nick.hear(cx);
     nick.pick(cx, "right-panel-add-addon.radar");
@@ -280,14 +288,54 @@ fn each_profile_keeps_its_addon_pages(cx: &mut TestAppContext) {
     settle(cx);
     let stored = hub.thread(7, &owner).expect("shared");
     assert_eq!(stored.tabs[0].destination, Destination::route("/private"));
-    // Parked while another profile is bound, a page is just as safe.
+    // Parked while another profile is bound, a page is just as safe. What it still does then is
+    // not for that profile's tabs, and neither is where another Mac takes this one's.
     nick.update(cx, |app, cx| app.clear_thread_for_test(cx));
-    nick.read(cx, nick.settings(8));
+    studio.hear(cx);
+    studio.update(cx, |app, cx| {
+        app.select_thread(THREAD, cx);
+        app.add_right_panel_tab(RightPanelTab::PullRequests, cx);
+        let link = "https://github.com/acme/app/pull/7".to_owned();
+        app.open_pull_request_detail(None, "acme/app".to_owned(), 7, link, cx);
+    });
+    settle(cx);
     nick.hear(cx);
+    nick.read(cx, nick.settings(8));
+    let before = nick.shared(cx, &owner);
+    cx.update(|cx| {
+        mine.update(cx, |_, cx| {
+            cx.emit(WebPanelEvent::OpenTab {
+                url: TRAPKAST.to_owned(),
+                background: false,
+            });
+            cx.emit(WebPanelEvent::HostAction(
+                HostPanelAction::OpenPullRequestsInbox,
+            ));
+        });
+    });
+    settle(cx);
+    assert_eq!(nick.shared(cx, &owner), before);
+    nick.hear(cx);
+    let place = nick.shared(cx, &owner).tabs[1].destination.clone();
+    assert_eq!(
+        place,
+        Destination::pull_request("github.com", "acme/app", 7)
+    );
     nick.update(cx, |app, cx| app.select_thread(THREAD, cx));
     assert_eq!(
         addon_page(cx, &nick, &owner, RADAR).entity_id(),
         mine.entity_id()
+    );
+    let queued = cx.read(|cx| {
+        let panel = nick.app.read(cx).right_panel_for_test().read(cx);
+        panel
+            .owner_addon_host_for_test(&owner, PULLS)
+            .map(|page| page.read(cx).invoked_tools_for_test().to_vec())
+    });
+    assert_eq!(
+        queued,
+        Some(vec!["open_pull_request".to_owned()]),
+        "it goes there now"
     );
 }
 
@@ -469,6 +517,23 @@ fn the_pull_requests_tab_follows_both_ways(cx: &mut TestAppContext) {
         "{after:?}"
     );
 
+    // A pull request that arrives while the panel is closed is not lost with the thread.
+    studio.update(cx, |app, cx| app.toggle_right_panel(cx));
+    click(cx, Some(8));
+    studio.update(cx, |app, cx| {
+        app.select_thread(OTHER, cx);
+        app.select_thread(THREAD, cx);
+    });
+    let seen = calls(cx, &studio);
+    assert_ne!(
+        seen.last().map(String::as_str),
+        Some("open_pull_request"),
+        "not shown yet"
+    );
+    studio.update(cx, |app, cx| app.toggle_right_panel(cx));
+    let after = calls(cx, &studio);
+    assert_eq!(after[seen.len()..], ["open_pull_request"]);
+
     // An agent opens one by its address, in a thread studio does not show.
     studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
     let args = json!({
@@ -586,6 +651,57 @@ fn a_restart_goes_where_the_tab_went(cx: &mut TestAppContext) {
     assert_eq!(hub.writes(), writes);
 }
 
+/// A page with typed text outlives the cap on hidden pages. When it goes on by itself, the text is
+/// gone and the tab follows; when the user went on from it, that is a move made here.
+#[gpui_kit::test]
+fn a_form_left_behind_ends_where_it_should(cx: &mut TestAppContext) {
+    for by_the_user in [false, true] {
+        let (hub, nick, studio) = two_macs(cx);
+        let owner = thread();
+        let id = share_a_page(cx, &nick, &studio, TRAPKAST);
+        studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+        let theirs = studio.browser(cx, &owner, &id);
+        let form = studio.page(cx, theirs);
+        cx.update(|cx| form.update(cx, |form, _| form.type_text_for_test()));
+        let mine = nick.browser(cx, &owner, &id);
+        type_url(cx, &nick, mine, "https://trapkast.test/next");
+        settle(cx);
+        studio.hear(cx);
+        studio.update(cx, |app, cx| app.select_thread(OTHER, cx));
+        for page in 0..12 {
+            studio.update(cx, |app, cx| {
+                app.open_browser_tab(format!("https://trapkast.test/{page}"), false, cx);
+            });
+        }
+        assert_eq!(studio.page(cx, theirs).entity_id(), form.entity_id());
+        settle(cx);
+
+        let writes = hub.writes();
+        cx.update(|cx| {
+            form.update(cx, |form, cx| {
+                if by_the_user {
+                    form.click_for_test(cx);
+                }
+                form.load_start_for_test(cx);
+                if by_the_user {
+                    form.address_changed_for_test("https://trapkast.test/sent", cx);
+                }
+            });
+        });
+        settle(cx);
+        let place = studio.shared(cx, &owner).tabs[0].destination.clone();
+        let at = studio.address(cx, theirs);
+        if by_the_user {
+            assert_eq!(place, url("https://trapkast.test/sent"));
+            assert_eq!(hub.writes(), writes + 1);
+        } else {
+            assert_eq!(at.as_deref(), Some("https://trapkast.test/next"));
+            assert_eq!(place, url("https://trapkast.test/next"));
+            assert_eq!(hub.writes(), writes, "nothing stale goes back");
+        }
+    }
+}
+
 /// Tabs saved before they were shared keep their pages when they first are, in a thread that never
 /// showed since. What is not safe stays here, and an empty tab stays empty.
 #[gpui_kit::test]
@@ -681,7 +797,20 @@ fn a_page_that_only_shows_is_not_hosted_twice(cx: &mut TestAppContext) {
     cx.update(|cx| page.update(cx, |page, cx| page.click_for_test(cx)));
     render_frames(cx, studio.window);
     assert_eq!(hosted(cx, &studio), [theirs]);
-    record_of(cx, &studio, theirs);
+    let record = record_of(cx, &studio, theirs);
+    // Its page is the one the user has, so an agent that names the tab reaches it at once.
+    let handles = cx.read(|cx| studio.app.read(cx).preview_handles_for_test());
+    let handle = cx.read(|cx| page.read(cx).host_handle());
+    assert!(Arc::ptr_eq(&handles.get_or_create(theirs), &handle));
+    handle.set_scripted_page(Some(Arc::new(AnsweringPage)));
+    wait_for(cx, "request stream", |_| server.live_streams() == 1);
+    server.agent_asks(
+        &record,
+        PreviewAutomationOperation::Press,
+        json!({"key": "Enter"}),
+    );
+    wait_for(cx, "answer", |_| !server.agent_answers().is_empty());
+    assert!(server.agent_answers()[0]);
     stop_hosting(cx, &studio, &server);
 }
 
@@ -734,5 +863,85 @@ fn a_lost_answer_brings_no_tab_back(cx: &mut TestAppContext) {
         let kinds: Vec<_> = mine.tabs.iter().map(|tab| tab.kind.name()).collect();
         assert_eq!(kinds, ["browser", "files"], "restart: {restart}");
         assert_eq!(mine.tabs[0].destination, url("https://trapkast.test/later"));
+    }
+}
+
+/// While nick is away it opens a file, fails to share it, and closes it again. Studio opens the same
+/// file at another line: that tab is studio's, and stays on both, line and all.
+#[gpui_kit::test]
+fn a_failed_open_closes_no_other_macs_file(cx: &mut TestAppContext) {
+    for restart in [false, true] {
+        let (hub, nick, studio) = two_macs(cx);
+        let owner = thread();
+        share_a_page(cx, &nick, &studio, TRAPKAST);
+        let open_at = |mac: &Mac, cx: &mut TestAppContext, line| {
+            let lines = conn_contract::source::SourceLines {
+                start_line: line,
+                end_line: line,
+            };
+            let location = conn_contract::source::SourceLocation {
+                path: "notes.md".to_owned(),
+                lines: Some(lines),
+            };
+            mac.update(cx, |app, cx| app.show_source_location(&location, cx));
+            settle(cx);
+        };
+        let file = PanelSurface::File("notes.md".to_owned());
+        nick.go_online(false);
+        let writes = hub.writes();
+        open_at(&nick, cx, 10);
+        assert_eq!(hub.writes(), writes, "it never reached the Hub");
+        nick.update(cx, |app, cx| app.close_right_panel_tab(&file, cx));
+        settle(cx);
+        studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
+        open_at(&studio, cx, 80);
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let nick = if restart {
+            nick.restart(cx, folder.path())
+        } else {
+            nick
+        };
+        nick.go_online(true);
+        for _ in 0..3 {
+            nick.hear(cx);
+            studio.hear(cx);
+            settle(cx);
+        }
+        for mac in [&nick, &studio] {
+            assert!(mac.tabs(cx, &owner).contains(&file), "restart: {restart}");
+            let shared = mac.shared(cx, &owner);
+            let place = shared.tabs.iter().find_map(|tab| match &tab.destination {
+                place @ Some(Destination::File { .. }) => place.clone(),
+                _ => None,
+            });
+            assert_eq!(place, Destination::file("notes.md", Some(80)));
+        }
+
+        // The Hub takes the next open and its answer is lost: that one closes for good, even after
+        // studio moved it to another line.
+        nick.update(cx, |app, cx| {
+            app.close_right_panel_tab(&file, cx);
+        });
+        settle(cx);
+        studio.hear(cx);
+        assert!(!studio.tabs(cx, &owner).contains(&file));
+        nick.link.drops_answer.store(true, Ordering::SeqCst);
+        open_at(&nick, cx, 10);
+        assert!(!nick.link.online.load(Ordering::SeqCst));
+        nick.update(cx, |app, cx| app.close_right_panel_tab(&file, cx));
+        settle(cx);
+        studio.hear(cx);
+        assert!(studio.tabs(cx, &owner).contains(&file), "the Hub has it");
+        open_at(&studio, cx, 80);
+        nick.go_online(true);
+        for _ in 0..3 {
+            nick.hear(cx);
+            settle(cx);
+            studio.hear(cx);
+        }
+        for mac in [&nick, &studio] {
+            assert!(!mac.tabs(cx, &owner).contains(&file));
+        }
     }
 }

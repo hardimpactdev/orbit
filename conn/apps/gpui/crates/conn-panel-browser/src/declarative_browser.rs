@@ -16,7 +16,7 @@
 //! history/new-tab page, `preview_host`, and macOS Annotator hit-testing).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -787,11 +787,15 @@ impl DeclarativeBrowserPanel {
             .visible
             .then_some(self.active_surface_id.as_deref())
             .flatten();
-        let parked = self
-            .surfaces_by_use
+        // A page with typed text stays: only its page holds the text.
+        let typed: HashSet<&str> = self
+            .surfaces
             .iter()
-            .filter(|sid| Some(sid.as_str()) != shown)
-            .count();
+            .filter(|(_, entry)| entry.browser.read(cx).has_unsaved_text())
+            .map(|(sid, _)| sid.as_str())
+            .collect();
+        let goes = |sid: &str| Some(sid) != shown && !typed.contains(sid);
+        let parked = self.surfaces_by_use.iter().filter(|sid| goes(sid)).count();
         let over = parked.saturating_sub(MAX_PARKED_SURFACES);
         if over == 0 {
             return;
@@ -799,7 +803,7 @@ impl DeclarativeBrowserPanel {
         let evicted: Vec<String> = self
             .surfaces_by_use
             .iter()
-            .filter(|sid| Some(sid.as_str()) != shown)
+            .filter(|sid| goes(sid))
             .take(over)
             .cloned()
             .collect();

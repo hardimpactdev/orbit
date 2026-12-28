@@ -382,7 +382,9 @@ pub struct ThreadTabs {
     /// The selected tab, one of `tabs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<TabId>,
-    /// Tabs a user or agent closed, the latest first.
+    /// Tabs a user or agent closed, the latest first. A device also leaves one mark of its last
+    /// write here, an id no tab has (`push:<device>:<random>`), to learn after a lost answer whether
+    /// the write arrived. Pass on what you do not know.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed: Vec<TabId>,
 }

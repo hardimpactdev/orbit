@@ -19,8 +19,8 @@
 use std::collections::BTreeSet;
 
 use conn_state::thread_tabs::{
-    EnvironmentId, SCHEMA, SECTION, Tab, TabId, ThreadId, ThreadTabs, ThreadTabsSection,
-    merge_thread_tabs,
+    EnvironmentId, MAX_CLOSED, SCHEMA, SECTION, TabId, ThreadId, ThreadTabs, ThreadTabsSection,
+    merge_thread_tabs, random_tab_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -36,22 +36,30 @@ pub struct ThreadTabsSync {
     shared: Vec<ThreadTabs>,
     /// Threads the section had no room for, as they were then. They wait for another change.
     withheld: Vec<ThreadTabs>,
-    /// Pushes that no answer confirmed. The profile may have taken one of them.
+    /// Pushes that no answer confirmed, the oldest first. The profile may have taken one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sent: Vec<Sent>,
+    /// What this device's marks start with, once it has pushed ([`Sent::mark`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    unconfirmed: Option<Unconfirmed>,
+    device: Option<String>,
 }
 
-/// What pushes without an answer sent, and the section's version the first was written over.
+/// A push that no answer confirmed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Unconfirmed {
+struct Sent {
+    /// A random id the push adds to the closed tabs of every thread it writes. No tab ever has it,
+    /// and every device passes the closed tabs on, so a thread that names it took this push. What
+    /// else the thread holds proves nothing: a file has the same tab id on every device.
+    mark: TabId,
+    /// The section's version the push was written over.
     version: i64,
-    /// Each push's threads, the oldest first and no two alike.
-    pushes: Vec<Vec<ThreadTabs>>,
+    /// The threads changed here, as they were then.
+    threads: Vec<ThreadTabs>,
 }
 
 /// How many unconfirmed pushes are kept: the first, which most likely arrived before the network
 /// went, and the latest ones.
-const MAX_UNCONFIRMED: usize = 8;
+const MAX_SENT: usize = 8;
 
 /// The tabs every device should show, and what this one still has to share.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +70,9 @@ pub struct ThreadTabsMerge {
     pub sync: ThreadTabsSync,
     /// The threads with changes the profile does not have, ordered by thread.
     pending: Vec<ThreadTabs>,
+    /// The mark of the push that writes them ([`Sent::mark`]), and what this device's marks start
+    /// with. An older mark of its own goes.
+    mark: Option<(TabId, String)>,
 }
 
 type Key<'a> = (&'a EnvironmentId, &'a ThreadId);
@@ -78,36 +89,53 @@ impl ThreadTabsSync {
         for threads in [&mut self.shared, &mut self.withheld] {
             threads.retain(|thread| find(local, thread.key()).is_some());
         }
-        for push in self
-            .unconfirmed
-            .iter_mut()
-            .flat_map(|sent| &mut sent.pushes)
-        {
-            push.retain(|thread| find(local, thread.key()).is_some());
+        for push in &mut self.sent {
+            push.threads
+                .retain(|thread| find(local, thread.key()).is_some());
         }
         self
     }
 
     /// This state while a push of `local` over `latest` runs. Keep it, saved with the tabs, until
-    /// the push answers: when the answer is lost, the next merge finds out whether the profile took
-    /// the push, so a tab opened by it and closed since does not look like another device's.
+    /// the push answers. When the answer is lost, the next merge finds the push's mark in the
+    /// threads the profile took: what changed here since is then a change to those tabs. Without
+    /// the mark they never arrived, and a tab like one of them is another device's.
     #[must_use]
     pub fn sending(&self, local: &[ThreadTabs], latest: &OrbitProfileSettings) -> Self {
-        let version = section_version(latest, SECTION);
-        let mut sent = self.unconfirmed.clone().unwrap_or(Unconfirmed {
-            version,
-            pushes: Vec::new(),
-        });
-        sent.version = sent.version.min(version);
-        sent.pushes.retain(|push| push != local);
-        if sent.pushes.len() == MAX_UNCONFIRMED {
-            sent.pushes.remove(1);
+        let device = self
+            .device
+            .clone()
+            .unwrap_or_else(|| format!("push:{}:", &random_tab_id().as_str()[..8]));
+        let changed = |thread: &&ThreadTabs| {
+            find(&self.shared, thread.key())
+                .is_none_or(|base| base.tabs != thread.tabs || base.selected != thread.selected)
+        };
+        let mark = format!("{device}{}", random_tab_id().as_str());
+        let mut sent = self.sent.clone();
+        if sent.len() == MAX_SENT {
+            sent.remove(1);
         }
-        sent.pushes.push(local.to_vec());
+        sent.push(Sent {
+            mark: TabId::new(&mark).unwrap_or_else(random_tab_id),
+            version: section_version(latest, SECTION),
+            threads: local.iter().filter(changed).cloned().collect(),
+        });
         Self {
-            unconfirmed: Some(sent),
+            sent,
+            device: Some(device),
             ..self.clone()
         }
+    }
+
+    /// `key`'s thread as the latest push that `theirs` took sent it.
+    fn taken(&self, key: Key<'_>, theirs: Option<&ThreadTabs>) -> Option<&ThreadTabs> {
+        let closed = &theirs?.closed;
+        let mut taken = self
+            .sent
+            .iter()
+            .rev()
+            .filter(|push| closed.contains(&push.mark));
+        taken.find_map(|push| find(&push.threads, key))
     }
 
     /// Merges this device's tabs with the profile's. A thread missing from either side changes
@@ -123,20 +151,23 @@ impl ThreadTabsSync {
         settings: &OrbitProfileSettings,
     ) -> ProfileResult<ThreadTabsMerge> {
         let remote = read_section(settings)?;
-        // Until the section changed, the profile cannot have taken the push.
+        // Once the section changed, a push is in it or never will be: its version is taken.
         let version = section_version(settings, SECTION);
-        let (waiting, sent) = match &self.unconfirmed {
-            Some(sent) if version > sent.version => (None, sent.pushes.as_slice()),
-            waiting => (waiting.clone(), &[][..]),
-        };
+        let waiting = self.sent.iter().filter(|push| push.version >= version);
         let keys: BTreeSet<Key<'_>> = local.iter().chain(&remote).map(ThreadTabs::key).collect();
         let mut merge = ThreadTabsMerge {
             threads: Vec::with_capacity(keys.len()),
             sync: Self {
-                unconfirmed: waiting,
+                sent: waiting.cloned().collect(),
+                device: self.device.clone(),
                 ..Self::default()
             },
             pending: Vec::new(),
+            mark: self
+                .sent
+                .last()
+                .map(|push| push.mark.clone())
+                .zip(self.device.clone()),
         };
         for key in keys {
             let theirs = find(&remote, key);
@@ -145,12 +176,8 @@ impl ThreadTabsSync {
                 merge.sync.shared.extend(theirs.cloned());
                 continue;
             };
-            let base = find(&self.shared, key);
-            let sent: Vec<&ThreadTabs> = sent.iter().filter_map(|push| find(push, key)).collect();
-            let taken = theirs
-                .filter(|_| !sent.is_empty())
-                .map(|theirs| base_after_push(base, &sent, theirs));
-            let base = taken.as_ref().or(base);
+            // A push the profile took is what this device last shared, its closes included.
+            let base = self.taken(key, theirs).or(find(&self.shared, key));
             let merged = merge_thread_tabs(base, mine, theirs);
             let changed = match theirs.or(base) {
                 Some(known) => merged != *known,
@@ -170,63 +197,6 @@ impl ThreadTabsSync {
         }
         Ok(merge)
     }
-}
-
-/// The base once the profile may have taken one of the pushes `sent` that no answer confirmed:
-/// `base` with every part of them that `theirs` shows. What `theirs` does not show, the profile
-/// never took or another device changed since, so it stays a change made here.
-fn base_after_push(
-    base: Option<&ThreadTabs>,
-    sent: &[&ThreadTabs],
-    theirs: &ThreadTabs,
-) -> ThreadTabs {
-    let mut after = base.cloned().unwrap_or_else(|| ThreadTabs {
-        tabs: Vec::new(),
-        selected: None,
-        closed: Vec::new(),
-        ..theirs.clone()
-    });
-    // A tab a push closed: opening it again since is a new open.
-    after.tabs.retain(|tab| {
-        let closed = sent.iter().any(|push| push.tab(&tab.id).is_none());
-        !(closed && theirs.closed.contains(&tab.id))
-    });
-    for tab in &theirs.tabs {
-        let ours: Vec<&Tab> = sent.iter().filter_map(|push| push.tab(&tab.id)).collect();
-        let Some(latest) = ours.last() else {
-            continue;
-        };
-        let at = after.tabs.iter().position(|known| known.id == tab.id);
-        let at = at.unwrap_or_else(|| {
-            after.tabs.push((*latest).clone());
-            after.tabs.len() - 1
-        });
-        let known = &mut after.tabs[at];
-        if ours.iter().any(|ours| ours.title == tab.title) {
-            known.title.clone_from(&tab.title);
-        }
-        if ours.iter().any(|ours| ours.destination == tab.destination) {
-            known.destination.clone_from(&tab.destination);
-        }
-    }
-    let order = |thread: &ThreadTabs, other: &ThreadTabs| -> Vec<TabId> {
-        let shared = thread
-            .tabs
-            .iter()
-            .filter(|tab| other.tab(&tab.id).is_some());
-        shared.map(|tab| tab.id.clone()).collect()
-    };
-    let same_order = |push: &&&ThreadTabs| order(push, theirs) == order(theirs, push);
-    if let Some(push) = sent.iter().rev().find(same_order) {
-        let place = |tab: &Tab| push.tabs.iter().position(|ours| ours.id == tab.id);
-        after
-            .tabs
-            .sort_by_key(|tab| place(tab).unwrap_or(usize::MAX));
-    }
-    if sent.iter().any(|push| push.selected == theirs.selected) {
-        after.selected.clone_from(&theirs.selected);
-    }
-    after
 }
 
 /// The base after a merge: what the profile has now, or had before it evicted the thread. A tab
@@ -255,8 +225,8 @@ impl ThreadTabsMerge {
         let mut threads: Vec<ThreadTabs> = self
             .pending
             .iter()
+            .map(|thread| self.marked(thread))
             .filter(|thread| thread.check().is_ok())
-            .cloned()
             .collect();
         if threads.is_empty() {
             return Ok(None);
@@ -274,8 +244,27 @@ impl ThreadTabsMerge {
         }
     }
 
+    /// `thread` with the push's mark, unless that leaves it no room.
+    fn marked(&self, thread: &ThreadTabs) -> ThreadTabs {
+        let Some((mark, device)) = &self.mark else {
+            return thread.clone();
+        };
+        let mut marked = thread.clone();
+        marked
+            .closed
+            .retain(|id| !id.as_str().starts_with(device.as_str()));
+        marked.closed.insert(0, mark.clone());
+        marked.closed.truncate(MAX_CLOSED);
+        if marked.check().is_ok() {
+            marked
+        } else {
+            thread.clone()
+        }
+    }
+
     /// After a push: what is still not in the profile found no room there.
     fn pushed(mut self) -> Self {
+        self.sync.sent.clear();
         self.sync.withheld.append(&mut self.pending);
         self
     }
@@ -330,7 +319,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    use conn_state::thread_tabs::{Destination, MAX_TABS, TabKind, Title};
+    use conn_state::thread_tabs::{Destination, MAX_TABS, Tab, TabKind, Title};
     use serde_json::json;
 
     use super::*;
@@ -778,22 +767,37 @@ mod tests {
         assert_eq!(third.thread(&last), &expected);
     }
 
+    /// A file's tab, which has one id on every device, at `line`.
+    fn file(line: u32) -> Tab {
+        Tab {
+            id: TabId::new("file:notes").expect("an id"),
+            kind: TabKind::File,
+            title: None,
+            destination: Destination::file("notes.md", Some(line)),
+        }
+    }
+
     /// The Hub takes a push and its answer is lost. What this Mac changes before it hears again is
-    /// still its own change: a close, another page, another order. Other Macs' tabs stay.
+    /// still its own change: a close, another page. Another Mac's writes meanwhile change nothing
+    /// about that, and its own tabs stay.
     #[tokio::test]
     async fn thread_tabs_survive_a_lost_answer() {
         for restart in [false, true] {
             let wire = wire();
             let mut nick = Mac::new(&wire, vec![thread("t1", &["a"])]).await;
             nick.push().await.expect("shares");
-            nick.thread("t1").tabs.extend([tab("b"), tab("c")]);
+            nick.thread("t1")
+                .tabs
+                .extend([tab("b"), tab("c"), file(10)]);
             nick.thread("t1").selected = TabId::new("b");
-            let sending = nick.sync.sending(&nick.local, &nick.read);
+            nick.sync = nick.sync.sending(&nick.local, &nick.read);
+            let before = (nick.sync.clone(), nick.local.clone(), nick.read.clone());
             nick.push().await.expect("the Hub takes it");
-            // As if the answer never came: the old state, but for what was being sent.
-            nick.sync = sending;
-            nick.local[0] = thread("t1", &["a", "b", "c"]);
+            assert!(nick.sync.sent.is_empty(), "an answer settles it");
+            // As if the answer never came.
+            (nick.sync, nick.local, nick.read) = before;
             nick.close("t1", "b");
+            nick.close("t1", "file:notes");
             let moved = Destination::url("https://later.test/");
             nick.thread("t1").tabs[1].destination = moved.clone();
             // It tries again meanwhile, and that never arrives.
@@ -807,8 +811,11 @@ mod tests {
             studio.pull().await;
             studio.thread("t1").tabs.push(tab("theirs"));
             studio.push().await.expect("shares");
+            studio.thread("t1").tabs[3].destination = file(80).destination;
+            studio.push().await.expect("shares");
 
             assert!(nick.pull().await);
+            nick.sync = nick.sync.sending(&nick.local, &nick.read);
             nick.push().await.expect("shares");
             let sent = patches(&wire);
             for _ in 0..2 {
@@ -818,16 +825,48 @@ mod tests {
             assert_eq!(nick.ids("t1"), ["a", "c", "theirs"]);
             assert_eq!(nick.thread("t1").tabs[1].destination, moved);
             assert_eq!(nick.local, studio.local);
+            let section = wire.0.lock().expect("hub").section.clone();
+            let section = ThreadTabsSection::decode(&section.expect("a section")).expect("valid");
+            let closed = &section.threads[0].closed;
+            let marks = closed.iter().filter(|id| id.as_str().starts_with("push:"));
+            assert_eq!(marks.count(), 1, "a device leaves one mark: {closed:?}");
         }
+    }
 
-        // A push that never arrived is no reason to close what another Mac opened alike.
-        let wire = wire();
-        let mut nick = Mac::new(&wire, vec![thread("t1", &["files"])]).await;
-        nick.sync = nick.sync.sending(&nick.local, &nick.read);
-        nick.local.clear();
-        nick.local.push(thread("t1", &["n"]));
-        assert!(nick.pull().await, "nothing was taken");
-        assert_eq!(nick.ids("t1"), ["n"]);
+    /// A push fails before it reaches the Hub. The tab it opened closes here again, and another Mac
+    /// opens the same file at another line: that is its own tab, and stays.
+    #[tokio::test]
+    async fn thread_tabs_a_push_that_never_arrived_closes_nothing() {
+        for restart in [false, true] {
+            let wire = wire();
+            let mut nick = Mac::new(&wire, vec![thread("t1", &["a"])]).await;
+            nick.push().await.expect("shares");
+            let mut studio = Mac::new(&wire, Vec::new()).await;
+            studio.pull().await;
+            nick.thread("t1").tabs.push(file(10));
+            for _ in 0..3 {
+                nick.sync = nick.sync.sending(&nick.local, &nick.read);
+            }
+            nick.close("t1", "file:notes");
+            nick.sync = nick.sync.sending(&nick.local, &nick.read);
+            if restart {
+                nick.sync = nick.sync.clone().restored(&nick.local);
+            }
+            studio.thread("t1").tabs.push(file(80));
+            studio.sync = studio.sync.sending(&studio.local, &studio.read);
+            studio.push().await.expect("shares");
+            for _ in 0..3 {
+                assert!(!nick.pull().await && !studio.pull().await);
+            }
+            assert_eq!(nick.ids("t1"), ["a", "file:notes"]);
+            assert_eq!(nick.thread("t1").tabs[1], file(80));
+            assert_eq!(nick.local, studio.local);
+            // It is shared now: closing it here closes it everywhere.
+            nick.close("t1", "file:notes");
+            nick.push().await.expect("shares");
+            assert!(!studio.pull().await);
+            assert_eq!(studio.ids("t1"), ["a"]);
+        }
     }
 
     #[tokio::test]

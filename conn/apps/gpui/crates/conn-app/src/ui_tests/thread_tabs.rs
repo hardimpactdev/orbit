@@ -664,7 +664,7 @@ fn synced_tabs_do_not_execute_or_discard(cx: &mut TestAppContext) {
             terminal.read(cx).target_for_test().start
         })
     };
-    assert_eq!(start(&nick, cx), TerminalStart::Start);
+    assert!(matches!(start(&nick, cx), TerminalStart::Asked(_)));
     studio.update(cx, |app, cx| app.select_thread(THREAD, cx));
     assert_eq!(start(&studio, cx), TerminalStart::Join);
     let sessions = cx.read(|cx| {

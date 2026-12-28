@@ -545,10 +545,55 @@ fn a_terminal_another_mac_opened_is_joined_and_never_started(cx: &mut TestAppCon
     assert_eq!(server.count("terminal.close"), 0, "there was none to end");
 
     // Opening the terminal here after such a refusal starts it too.
-    let mut opened = joined(TerminalStart::Start);
+    let mut opened = joined(TerminalStart::Asked(1));
     opened.key.thread = Some("thread-b".to_owned());
     show(cx, &panel, opened, Some(server.connection.clone()));
     assert_eq!(failure(cx, &panel), None);
+}
+
+/// One request starts one shell. When the server loses it, neither the reconnect, nor a new
+/// connection, nor drawing the terminal again starts another: the user asks for the next one.
+#[gpui_kit::test]
+fn a_reconnect_starts_no_shell_the_user_did_not_ask_for(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let panel = new_panel(cx);
+    let asked = |request| TerminalTarget {
+        start: TerminalStart::Asked(request),
+        ..target(Some("agent"), "thread-a", "/srv/a", true)
+    };
+    let folders = |server: &mut ScriptedServer| {
+        let heard = server.requests().iter();
+        let attaches = heard.filter(|(_, tag, _)| tag == "terminal.attach");
+        attaches
+            .filter(|(_, _, payload)| payload.get("cwd").is_some())
+            .count()
+    };
+    show(cx, &panel, asked(1), Some(server.connection.clone()));
+    wait_until(cx, "the shell", |cx| first_row(cx, &panel) == "agent$");
+    assert_eq!(folders(&mut server), 1);
+
+    server.tell(Control::Restart);
+    wait_until(cx, "the loss", |cx| failure(cx, &panel).is_some());
+    for _ in 0..20 {
+        show(cx, &panel, asked(1), Some(server.connection.clone()));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+    }
+    assert_eq!(folders(&mut server), 1, "nobody asked again");
+
+    // The same terminal over a renewed connection, from another server that has none either.
+    let mut renewed = ScriptedServer::start();
+    renewed.tell(Control::Restart);
+    show(cx, &panel, asked(1), Some(renewed.connection.clone()));
+    wait_until(cx, "the refusal", |cx| failure(cx, &panel).is_some());
+    assert_eq!(folders(&mut renewed), 0);
+
+    show(cx, &panel, asked(2), Some(renewed.connection.clone()));
+    wait_until(cx, "the shell asked for", |cx| {
+        first_row(cx, &panel) == "agent$"
+    });
+    assert_eq!(folders(&mut renewed), 1);
 }
 
 #[gpui_kit::test]
@@ -1191,6 +1236,7 @@ fn a_remote_bound_thread_sends_its_folder_unchanged_and_reattaches(cx: &mut Test
     assert!(!cx.read(|cx| panel.read(cx).checking_folder_for_test()));
     assert_eq!(failure(cx, &panel), None);
 
+    wait_until(cx, "the shell", |cx| first_row(cx, &panel) == "agent$");
     server.tell(Control::Drop);
     wait_until(cx, "the reattach", |_| server.count("terminal.attach") == 2);
     let attaches: Vec<Value> = server
@@ -1199,8 +1245,10 @@ fn a_remote_bound_thread_sends_its_folder_unchanged_and_reattaches(cx: &mut Test
         .filter(|(_, tag, _)| tag == "terminal.attach")
         .map(|(_, _, payload)| payload.clone())
         .collect();
+    assert_eq!(attaches[0]["cwd"], remote_folder, "forwarded unchanged");
+    // The shell is there, so the second one only joins it.
+    assert_eq!(attaches[1].get("cwd"), None);
     for attach in &attaches {
-        assert_eq!(attach["cwd"], remote_folder, "forwarded unchanged");
         assert_eq!(attach["threadId"], "thread-a");
         assert_eq!(attach["terminalId"], "term-1");
     }

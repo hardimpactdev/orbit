@@ -43,7 +43,10 @@ pub enum TerminalStart {
     /// Join the thread's terminal, or start it.
     #[default]
     Start,
-    /// Another Mac opened this tab: join its terminal while it runs, and never start one.
+    /// The user or an agent here asked for the terminal. Each request, told by its number, may
+    /// start one shell; from then on this is [`Self::Join`].
+    Asked(u64),
+    /// Nobody here asked for it: join the thread's terminal while it runs, and never start one.
     Join,
     /// Another Mac's tab names no terminal this app can show.
     Never,

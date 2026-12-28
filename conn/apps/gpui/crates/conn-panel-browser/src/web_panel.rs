@@ -1813,9 +1813,14 @@ impl WebPanelHost {
             SurfaceEvent::PageLoaded { url } => {
                 self.page_loaded = true;
                 self.load_failure = None;
-                self.page_use.document_started();
+                let by_itself = self.page_use.document_started();
                 self.address = Some(url.clone());
                 cx.emit(WebPanelEvent::AddressChanged);
+                if by_itself {
+                    self.show_route(cx);
+                }
+                // The user went on from it, or it is there now.
+                self.route = None;
                 let expected = super::addons::origin_of_url(&self.target_url);
                 if expected.is_some() && super::addons::origin_of_url(url) != expected {
                     self.live_tools = None;
@@ -3015,6 +3020,7 @@ impl WebPanelHost {
             self.page_use.follow();
         } else if self.page_use.is_unsaved() {
             self.page_use.stay_behind();
+            self.route = Some(route);
         } else if let Some(url) = address_at(&self.target_url, &route) {
             self.page_use = PageUse::default();
             if self

@@ -11,6 +11,8 @@ pub(crate) struct PageUse {
     typed: bool,
     /// Another Mac moved the tab on while this page had typed text, so the page stayed.
     left_behind: bool,
+    /// The user went on using the page that stayed behind.
+    carried_on: bool,
 }
 
 impl PageUse {
@@ -28,6 +30,7 @@ impl PageUse {
     pub(crate) fn touch(&mut self) -> bool {
         let first = !self.used && !self.left_behind;
         self.used = !self.left_behind;
+        self.carried_on = self.left_behind;
         first
     }
 
@@ -41,19 +44,26 @@ impl PageUse {
     pub(crate) fn follow(&mut self) {
         self.used = false;
         self.left_behind = false;
+        self.carried_on = false;
     }
 
     /// The page keeps its typed text and does not go where another Mac moved the tab.
     pub(crate) fn stay_behind(&mut self) {
         self.used = false;
         self.left_behind = true;
+        self.carried_on = false;
     }
 
-    /// A new document started. Going on from a page left behind is a move made here.
-    pub(crate) fn document_started(&mut self) {
-        self.used |= self.left_behind;
+    /// A new document started, so the typed text is gone. Going on from a page left behind is a
+    /// move made here when the user did it. Whether the page went by itself, and should now follow
+    /// its tab.
+    pub(crate) fn document_started(&mut self) -> bool {
+        let by_itself = self.left_behind && !self.carried_on;
+        self.used |= self.carried_on;
         self.left_behind = false;
+        self.carried_on = false;
         self.typed = false;
+        by_itself
     }
 
     /// Whether the page's address is one this Mac chose.

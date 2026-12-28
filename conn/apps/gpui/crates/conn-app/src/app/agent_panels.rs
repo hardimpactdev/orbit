@@ -566,6 +566,7 @@ impl ConnMacApp {
         };
         // Where the Pull requests page went is known once the call succeeded.
         let (owner, tool) = (owner.clone(), tool_name.to_owned());
+        let profile = self.tab_sync.profile;
         let (tx, rx) = tokio::sync::oneshot::channel();
         cx.spawn(async move |this, cx| {
             let outcome = call
@@ -574,7 +575,12 @@ impl ConnMacApp {
             if let Ok(answer) = &outcome
                 && let Some(shown) = pull_request_shown_by(&tool, &args, answer)
             {
-                let _ = this.update(cx, |app, cx| app.note_pull_request(&owner, shown, cx));
+                let _ = this.update(cx, |app, cx| {
+                    // Another profile's page went there, if it was bound meanwhile.
+                    if app.tab_sync.profile == profile {
+                        app.note_pull_request(&owner, shown, cx);
+                    }
+                });
             }
             let _ = tx.send(outcome);
         })
@@ -1210,28 +1216,13 @@ fn pull_request_shown_by(
     args: &serde_json::Value,
     answer: &serde_json::Value,
 ) -> Option<Option<conn_state::thread_tabs::Destination>> {
-    let field = |name: &str| {
-        let given = (tool == "open_pull_request")
-            .then(|| args.get(name))
-            .flatten();
-        answer.get(name).or(given)
-    };
-    let text = |name: &str| field(name).and_then(serde_json::Value::as_str);
+    use crate::panels::pull_request_of;
     match tool {
         "open_inbox" => Some(None),
-        "open_pull_request" | "open_detail" | "switch_tab" => {
-            let host = text("host").map(str::to_owned).or_else(|| {
-                let url = url::Url::parse(text("url")?).ok()?;
-                let host = url.host_str()?;
-                Some(
-                    url.port()
-                        .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
-                )
-            })?;
-            let number = field("number")?.as_u64()?;
-            let repository = text("repository")?;
-            conn_state::thread_tabs::Destination::pull_request(&host, repository, number).map(Some)
-        }
+        "open_pull_request" => pull_request_of(answer)
+            .or_else(|| pull_request_of(args))
+            .map(Some),
+        "open_detail" | "switch_tab" => pull_request_of(answer).map(Some),
         _ => None,
     }
 }

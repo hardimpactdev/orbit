@@ -12,7 +12,8 @@ use crate::layout::{
     RIGHT_PANEL_DEFAULT_WIDTH, RightPanelTab,
 };
 use crate::thread_tabs::{
-    Destination, EnvironmentId, Tab, TabId, TabKind, ThreadId, ThreadTabs, Title, merge_thread_tabs,
+    Destination, EnvironmentId, Tab, TabId, TabKind, ThreadId, ThreadTabs, Title,
+    merge_thread_tabs, random_tab_id,
 };
 
 /// The right panel's open tabs and the active one.
@@ -38,9 +39,9 @@ pub struct RightPanelTabs {
     /// Tabs another device closed that stay here for their unsaved work ([`Self::adopt`]). They
     /// are closed everywhere else, so they are neither shared nor saved.
     kept: Vec<TabId>,
-    /// The user or an agent here asked for the terminal since the app started, and no other device
-    /// chose it since ([`Self::terminal_asked`]).
-    terminal_asked: bool,
+    /// The last time the user or an agent here asked for the terminal, unless another device chose
+    /// it since ([`Self::terminal_asked`]).
+    terminal_asked: Option<u64>,
 }
 
 /// The part of a tab other devices may see.
@@ -53,7 +54,7 @@ struct TabView {
 
 impl TabView {
     fn new(surface: &PanelSurface) -> Self {
-        let random = || TabId::from_random(uuid::Uuid::new_v4().as_u128());
+        let random = random_tab_id;
         let named = |name: &str| TabId::new(name).unwrap_or_else(random);
         let (id, destination) = match surface {
             PanelSurface::Browser(_) | PanelSurface::Kind(RightPanelTab::File) => (random(), None),
@@ -77,6 +78,12 @@ impl TabView {
             destination,
         }
     }
+}
+
+/// A number no other request for a terminal has while the app runs.
+fn next_terminal_request() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// FNV-1a: a tab's identity must not change with the build that computes it.
@@ -184,16 +191,17 @@ impl RightPanelTabs {
         }
     }
 
-    /// Whether showing the terminal may start its shell: someone here asked for it. A terminal that
-    /// came from another device, from a restart or from another device's selection is only joined.
+    /// Which request here the terminal shows for. Each has a number of its own and may start one
+    /// shell. A terminal that came from another device, from a restart or from another device's
+    /// selection has none: it is only joined.
     #[must_use]
-    pub fn terminal_asked(&self) -> bool {
+    pub fn terminal_asked(&self) -> Option<u64> {
         self.terminal_asked
     }
 
     /// These tabs come back after a restart, which asks for nothing.
     pub fn forget_terminal_request(&mut self) {
-        self.terminal_asked = false;
+        self.terminal_asked = None;
     }
 
     /// The user asked for this thread's shell here, whoever opened its tab.
@@ -202,7 +210,7 @@ impl RightPanelTabs {
         if let Some(id) = self.id_of(&terminal).cloned() {
             self.mark_used(&id);
         }
-        self.terminal_asked = true;
+        self.terminal_asked = Some(next_terminal_request());
     }
 
     fn index_of_id(&self, id: &TabId) -> Option<usize> {
@@ -254,7 +262,7 @@ impl RightPanelTabs {
             return;
         };
         if self.surface(&id) == Some(&PanelSurface::Kind(RightPanelTab::Terminal)) {
-            self.terminal_asked = !self.arrived(&id);
+            self.terminal_asked = (!self.arrived(&id)).then(next_terminal_request);
         } else {
             self.mark_used(&id);
         }
@@ -392,7 +400,7 @@ impl RightPanelTabs {
         let view = self.views.remove(index);
         match surface {
             PanelSurface::Browser(id) => self.browser_recency.retain(|shown| *shown != id),
-            PanelSurface::Kind(RightPanelTab::Terminal) => self.terminal_asked = false,
+            PanelSurface::Kind(RightPanelTab::Terminal) => self.terminal_asked = None,
             _ => {}
         }
         self.mark_used(&view.id);
@@ -539,7 +547,7 @@ impl RightPanelTabs {
                 None => self.active = None,
             }
             if self.active() == Some(&PanelSurface::Kind(RightPanelTab::Terminal)) {
-                self.terminal_asked = false;
+                self.terminal_asked = None;
             }
         }
         adopted
@@ -1143,7 +1151,7 @@ impl SavedThreadPanels {
                 match known.find(|tab| tab.kind == TabKind::Browser) {
                     Some(tab) => tab.destination = tab.destination.take().or(page),
                     None => added.push(Tab {
-                        id: TabId::from_random(uuid::Uuid::new_v4().as_u128()),
+                        id: random_tab_id(),
                         kind: TabKind::Browser,
                         title: None,
                         destination: page,

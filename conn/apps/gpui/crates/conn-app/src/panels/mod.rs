@@ -366,6 +366,37 @@ pub(crate) enum RightPanelEvent {
 
 impl gpui_kit::EventEmitter<RightPanelEvent> for RightPanel {}
 
+/// The pull request `args` name, as the Pull requests page's tools take and answer it: the host is
+/// its own field or its address's.
+pub(crate) fn pull_request_of(args: &serde_json::Value) -> Option<Destination> {
+    let text = |name: &str| args.get(name).and_then(serde_json::Value::as_str);
+    let host = text("host").map(str::to_owned).or_else(|| {
+        let url = url::Url::parse(text("url")?).ok()?;
+        let host = url.host_str()?;
+        Some(
+            url.port()
+                .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
+        )
+    })?;
+    let number = args.get("number")?.as_u64()?;
+    Destination::pull_request(&host, text("repository")?, number)
+}
+
+/// The desktop tab of add-on `id`'s page in thread `owner`. Each profile's page has its own, so an
+/// agent that drives one never finds itself on another profile's ([`page_owner_key`]).
+pub(crate) fn page_tab_id(
+    owner: &conn_state::PanelOwner,
+    scope: Option<i64>,
+    id: &str,
+) -> BrowserTabId {
+    let Some(profile) = scope else {
+        return crate::preview_host::panel_tab_id(owner, id);
+    };
+    let thread = format!("{}{PROFILE_MARK}{profile}", owner.thread);
+    let owner = conn_state::PanelOwner::new(owner.environment.clone(), thread);
+    crate::preview_host::panel_tab_id(&owner, id)
+}
+
 /// Separates a page's thread from its profile in [`page_owner_key`]. No id holds it.
 const PROFILE_MARK: char = '\u{1e}';
 
@@ -399,6 +430,9 @@ struct ProfilePages {
     waiting: Vec<Waiting>,
     /// The add-ons the pages were made from, to tell which still fit.
     addons: Arc<[addons::PanelAddon]>,
+    /// The task Mission Control shows, and one it still has to open.
+    task: Option<i64>,
+    pending_task: Option<i64>,
 }
 
 /// The Files panel location of a debug-bar source link, or `None` for a path that is not
@@ -1337,11 +1371,15 @@ impl RightPanel {
             pages: HashMap::new(),
             waiting: Vec::new(),
             addons: Arc::clone(&self.addons),
+            task: None,
+            pending_task: None,
         });
         let left = ProfilePages {
             pages: std::mem::replace(&mut self.parked_web_panels, next.pages),
             waiting: std::mem::replace(&mut self.waiting, next.waiting),
             addons: std::mem::replace(&mut self.addons, next.addons),
+            task: std::mem::replace(&mut self.selected_task_id, next.task),
+            pending_task: std::mem::replace(&mut self.pending_open_task_id, next.pending_task),
         };
         for host in left.pages.values().flat_map(HashMap::values) {
             host.update(cx, |host, cx| {
@@ -1666,17 +1704,21 @@ impl RightPanel {
     /// views of tabs left open in threads the user moved on from, or that went away.
     fn evict_parked_browsers(&mut self, cx: &App) {
         let shown = self.shown_browser();
-        let parked = self
-            .browsers_by_use
+        // A page with typed text stays: only its page holds the text.
+        let typed: HashSet<BrowserTabId> = self
+            .browsers
             .iter()
-            .filter(|id| Some(**id) != shown)
-            .count();
+            .filter(|(_, browser)| browser.read(cx).has_unsaved_text())
+            .map(|(id, _)| *id)
+            .collect();
+        let goes = |id: &BrowserTabId| Some(*id) != shown && !typed.contains(id);
+        let parked = self.browsers_by_use.iter().filter(|id| goes(id)).count();
         let over = parked.saturating_sub(MAX_PARKED_BROWSERS);
         let evicted: Vec<BrowserTabId> = self
             .browsers_by_use
             .iter()
             .copied()
-            .filter(|id| Some(*id) != shown)
+            .filter(goes)
             .take(over)
             .collect();
         for id in evicted {
@@ -1686,7 +1728,7 @@ impl RightPanel {
             };
             let (_, browser) = self.browsers.remove(index);
             let page = browser.read(cx);
-            let (url, title) = (page.page_url(), page.tab_title());
+            let (url, title) = (page.saved_url(), page.tab_title());
             // Dropping the last handle releases its frame and closes its Chromium view.
             drop(browser);
             self.pending_browser_urls.retain(|(tab, ..)| *tab != id);
@@ -2264,7 +2306,7 @@ impl RightPanel {
     fn addon_serving_tab(&self, id: &str) -> Option<BrowserTabId> {
         self.owner
             .as_ref()
-            .map(|owner| crate::preview_host::panel_tab_id(owner, id))
+            .map(|owner| page_tab_id(owner, self.page_scope, id))
     }
 
     /// Sets the desktop tabs of each add-on's panel (one per thread that holds it) and hands
@@ -2301,7 +2343,7 @@ impl RightPanel {
         let attach = |owner: &conn_state::PanelOwner,
                       host: &Entity<web_panel::WebPanelHost>,
                       cx: &mut Context<'_, Self>| {
-            let tab = crate::preview_host::panel_tab_id(owner, id);
+            let tab = page_tab_id(owner, self.page_scope, id);
             let tabs = registered
                 .filter(|tabs| tabs.contains(&tab))
                 .map(|_| (tab, handles.get_or_create(tab)))
@@ -2452,10 +2494,13 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let scope = self.page_scope;
         cx.subscribe_in(
             host,
             window,
             move |this, _, event: &web_panel::WebPanelEvent, window, cx| match event {
+                // Another profile is bound: what this page does is not for its tabs.
+                _ if this.page_scope != scope => {}
                 web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
                 web_panel::WebPanelEvent::PageChanged => {
                     cx.emit(RightPanelEvent::BrowserNavChanged)
@@ -2682,7 +2727,7 @@ impl RightPanel {
                 page.set_environment(owner.environment.clone(), cx);
                 page.set_visible(false, cx);
                 if let RightPanelTab::Addon(id) = tab {
-                    page.set_serving_tab(Some(crate::preview_host::panel_tab_id(owner, id)), cx);
+                    page.set_serving_tab(Some(page_tab_id(owner, self.page_scope, id)), cx);
                 }
             });
             let addon_id = match tab {
@@ -2773,8 +2818,9 @@ impl RightPanel {
             return;
         }
         // Clear any unconsumed PR command/mode and per-owner tab list so thread A's state never
-        // leaks into thread B when the right panel is closed or switches owners.
-        self.pending_pr_command = None;
+        // leaks into thread B when the right panel is closed or switches owners. Where the command
+        // was going waits for thread A.
+        self.requeue_pull_request();
         self.pr_addon_last_mode = None;
         self.in_flight_pr_transition = None;
         // Read the leaving thread's tabs as they go: its open panels park as open and keep
@@ -3927,6 +3973,7 @@ impl RightPanel {
         self.panel_open = visibility.open;
         self.sync_surface_visibility(cx);
         self.show_waiting_line(cx);
+        self.show_waiting_pull_request(cx);
     }
 
     /// Marks the line another Mac opened the shown file at. A panel that is closed or covered draws
@@ -4129,12 +4176,10 @@ impl RightPanel {
         if self.tab == RightPanelTab::File || tab == RightPanelTab::Files {
             self.files.update(cx, |p, cx| p.show_tree(cx));
         }
-        if tab == RightPanelTab::PullRequests {
-            self.show_waiting_pull_request(cx);
-        }
         let tab_changed = self.tab != tab;
         let is_terminal = tab == RightPanelTab::Terminal;
         self.tab = tab.clone();
+        self.show_waiting_pull_request(cx);
         if sync_pr_mode
             && tab == RightPanelTab::PullRequests
             && self.pr_addon_last_mode.is_none()
@@ -4153,8 +4198,13 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Goes where another Mac left the shown thread's Pull requests tab: a pull request or the inbox.
+    /// Goes where another Mac left the shown thread's Pull requests tab: a pull request or the
+    /// inbox. It waits while the tab does not show, so only the last place counts then, and another
+    /// thread or profile showing meanwhile does not lose it.
     fn show_waiting_pull_request(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.surface_visible || self.tab != RightPanelTab::PullRequests {
+            return;
+        }
         let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
         match self.take_waiting(&surface) {
             Some(Some(Destination::PullRequest {
@@ -4863,6 +4913,31 @@ impl RightPanel {
         self.set_tab_internal(RightPanelTab::PullRequests, false, cx);
         cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequests));
         self.report_pull_request(shown, cx);
+    }
+
+    /// Keeps where the queued command of the shown thread's Pull requests page was going, for when
+    /// the thread shows again.
+    fn requeue_pull_request(&mut self) {
+        let Some((tool, args)) = self.pending_pr_command.take() else {
+            return;
+        };
+        let place = match tool {
+            "open_inbox" => None,
+            "open_pull_request" => match pull_request_of(&args) {
+                Some(shown) => Some(shown),
+                None => return,
+            },
+            _ => return,
+        };
+        let surface = PanelSurface::Kind(RightPanelTab::PullRequests);
+        if let Some(owner) = self.owner.clone()
+            && !self
+                .waiting
+                .iter()
+                .any(|(of, waiting, _)| *of == owner && *waiting == surface)
+        {
+            self.waiting.push((owner, surface, place));
+        }
     }
 
     /// The shown thread's Pull requests tab went to `shown`, or to its inbox.

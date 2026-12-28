@@ -1044,9 +1044,12 @@ impl BrowserPanel {
     fn on_load_start(&mut self, cx: &mut Context<'_, Self>) {
         // A new document has no focused field yet; its watcher reports one once the bridge is in.
         self.inline_logins.reset();
-        self.page_use.document_started();
-        self.moved_to = None;
+        let by_itself = self.page_use.document_started();
         self.leaving = None;
+        if let Some(url) = self.moved_to.take().filter(|_| by_itself) {
+            // The form went without the user, on a timer or a sign-out.
+            self.restore(url, cx);
+        }
         self.visits.load_started();
         // The page that asked for a passkey is gone: end its ceremony and close the pipe to Vault.
         self.cancel_passkey(cx);
@@ -2241,7 +2244,8 @@ impl BrowserPanel {
 
     pub fn go_back(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
-        self.page_use.touch();
+        let first = self.page_use.touch();
+        self.use_page(first, cx);
         if let Some(view) = self.view.borrow().as_ref() {
             view.go_back();
             cx.notify();
@@ -2250,7 +2254,8 @@ impl BrowserPanel {
 
     pub fn go_forward(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
-        self.page_use.touch();
+        let first = self.page_use.touch();
+        self.use_page(first, cx);
         if let Some(view) = self.view.borrow().as_ref() {
             view.go_forward();
             cx.notify();
@@ -2259,6 +2264,8 @@ impl BrowserPanel {
 
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
+        let first = self.page_use.touch();
+        self.use_page(first, cx);
         if let Some(view) = self.view.borrow().as_ref() {
             view.reload();
             cx.notify();

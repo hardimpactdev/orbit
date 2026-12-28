@@ -286,13 +286,14 @@ impl ConnMacApp {
     /// What showing the shown thread's terminal may do.
     pub(super) fn terminal_start(&self) -> TerminalStart {
         let tabs = &self.right_panel_tabs;
+        if let Some(request) = tabs.terminal_asked() {
+            return TerminalStart::Asked(request);
+        }
         let terminal = PanelSurface::Kind(RightPanelTab::Terminal);
         let Some(id) = tabs.id_of(&terminal) else {
-            return TerminalStart::Start;
+            // The drawer a restart left open.
+            return TerminalStart::Join;
         };
-        if tabs.terminal_asked() && !tabs.arrived(id) {
-            return TerminalStart::Start;
-        }
         match tabs.destination(id) {
             // One of ours that was not shared yet: it is the only terminal this app opens.
             None if !tabs.arrived(id) => TerminalStart::Join,
@@ -435,6 +436,10 @@ impl ConnMacApp {
     ) {
         if self.tab_sync.pushing || !may_sync() {
             self.tab_sync.wait(read);
+            return;
+        }
+        if self.orbit.active_profile_id() != Some(read.profile_id) {
+            // It waited while another profile was bound.
             return;
         }
         self.show_profile(read.profile_id, cx);
@@ -599,6 +604,8 @@ impl ConnMacApp {
             sync: std::mem::replace(&mut self.tab_sync.sync, next.sync),
         };
         self.tab_sync.others.insert(old, left);
+        // A task preview still on its way was for the tabs that went.
+        self.task_previews.begin();
         self.tab_sync.latest = None;
         self.tab_sync.scheduled = None;
         self.right_panel_tabs = RightPanelTabs::default();
