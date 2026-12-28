@@ -244,6 +244,11 @@ pub const BULK_LANE_CAPABILITY: &str = "bulk.lane";
 /// applied ([`firewall::FirewallState::applied`]). It refuses the orders that changed one rule at a time.
 pub const FIREWALL_SNAPSHOT_CAPABILITY: &str = "firewall.snapshot";
 
+/// The agent renders named source sets, exposures and strict access from a firewall snapshot
+/// ([`firewall::exposure::Access`]). An agent without it refuses a snapshot with a member it does not know, so the Hub
+/// sends it none of these.
+pub const FIREWALL_STRICT_CAPABILITY: &str = "firewall.strict";
+
 /// The agent runs a docker Process with the `command` its order carries, in place of the image's `CMD`. An older agent
 /// would drop the member, or read a confined order that has one as a systemd unit, so the Hub sends it no such order.
 pub const PROCESS_DOCKER_COMMAND_CAPABILITY: &str = "process.docker_command";
@@ -256,6 +261,7 @@ pub const CAPABILITIES: &[&str] = &[
     HUB_KEY_PIN_CAPABILITY,
     BULK_LANE_CAPABILITY,
     FIREWALL_SNAPSHOT_CAPABILITY,
+    FIREWALL_STRICT_CAPABILITY,
     PROCESS_DOCKER_COMMAND_CAPABILITY,
 ];
 

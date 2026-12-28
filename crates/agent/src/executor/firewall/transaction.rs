@@ -90,8 +90,7 @@ pub(super) fn unconfirmed(why: impl std::fmt::Display) -> String {
 
 /// `content` rendered on `facts`.
 pub(super) fn render(mut content: Stored, facts: Facts, moved: Option<Moved>) -> Stored {
-    let mut policy = facts.policy(content.transport_ports, moved);
-    policy.cluster_lan_allows.clone_from(&content.cluster_lan);
+    let mut policy = content.policy(&facts, moved);
     content.mode = Some(facts.mode());
     content.rendered = Some(Rendered {
         protected_wireguard_ports: std::mem::take(&mut policy.protected_wireguard_ports),
@@ -368,7 +367,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         let mut next = confirmed.clone();
         match sent {
             Sent::Snapshot(snapshot) if confirmed.is_older_than(snapshot)? => {
-                next = confirmed.with(snapshot)?;
+                next = confirmed.with(snapshot, self.zones)?;
             }
             Sent::Ports(ports) if confirmed.revision == 0 => next.transport_ports = Some(*ports),
             Sent::Snapshot(_) | Sent::Ports(_) | Sent::Nothing => {}
@@ -385,9 +384,16 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         part: Part<'_>,
     ) -> Result<Changed, String> {
         let confirmed = self.settled(mode)?;
-        let next = self
+        let mut next = self
             .content(&confirmed, sent)
             .map_err(|error| error.to_string())?;
+        // An operator's converge also follows an address or a default route that moved to another interface.
+        if part == Part::All
+            && let Some(strict) = &mut next.strict
+        {
+            strict.zones =
+                (self.zones)(strict.lan_address).map_err(|error| unresolved(error).to_string())?;
+        }
         let Some(held) = &confirmed.rendered else {
             if *sent != Sent::Nothing {
                 return Err("firewall.mode_unknown: cannot apply new transport ports".into());
@@ -410,7 +416,12 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         // Newer content names the transport ports itself.
         let moved = held.moved.filter(|_| !newer(&next, &confirmed));
         let tried = part.tried(&node, &reverted);
-        self.transact(&confirmed, &render(next, facts, moved), tried)
+        let next = render(next, facts, moved);
+        if let Some(rendered) = &next.rendered {
+            let checked = rendered.policy.check_strict();
+            checked.map_err(|error| error.to_string())?;
+        }
+        self.transact(&confirmed, &next, tried)
     }
 
     /// Without a mode, a node with no table gets the coexistence one, and one with a table keeps it.
@@ -631,12 +642,13 @@ fn with_transport(confirmed: &Stored, held: &Rendered, content: &Stored, node: &
     } else {
         held.moved
     };
-    let transport = facts.policy(confirmed.transport_ports, moved);
+    let transport = facts.policy(confirmed.transport_ports, None, moved);
     Stored {
         rendered: Some(Rendered {
             policy: HostPolicy {
                 wireguard_interface: transport.wireguard_interface,
                 wireguard_ports: transport.wireguard_ports,
+                isolates_peers: transport.isolates_peers,
                 ..held.policy.clone()
             },
             protected_wireguard_ports: transport.protected_wireguard_ports,

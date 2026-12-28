@@ -91,6 +91,10 @@ const SET_DYNAMIC: u32 = SET_TIMED | 0x20;
 /// `NFT_DYNSET_OP_UPDATE`: add the element, or restart the timeout of the one that is there.
 const DYNSET_UPDATE: u32 = 1;
 
+/// `nft`'s number for `ipv4_addr` as a set's key.
+pub(crate) const TYPE_IPV4: u32 = 7;
+/// `nft`'s number for `ipv6_addr` as a set's key.
+pub(crate) const TYPE_IPV6: u32 = 8;
 /// `nft`'s number for an interface name as a set's key.
 pub(crate) const TYPE_IFNAME: u32 = 41;
 /// libnftnl's user-data TLV that says a set's keys are in host byte order (type 0, `BYTEORDER_HOST_ENDIAN`). Without it
@@ -304,8 +308,35 @@ pub struct Rule {
     pub exprs: Vec<Expr>,
 }
 
-/// A set whose elements expire. Rules fill it with [`Expr::Record`], each element with its own counter, or the agent
-/// does ([`Ruleset::elements`]) and rules read it with [`Expr::Lookup`].
+/// How a [`Set`] gets its elements, and whether they leave again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SetKind {
+    /// The agent adds them ([`Ruleset::elements`]), and they stay until the next table.
+    Fixed,
+    /// The agent adds them, each with the time after which the kernel takes it out.
+    Timed,
+    /// Rules add them with [`Expr::Record`], each with its own counter, and they expire.
+    Dynamic,
+}
+
+impl SetKind {
+    const fn flags(self) -> u32 {
+        match self {
+            Self::Fixed => 0,
+            Self::Timed => SET_TIMED,
+            Self::Dynamic => SET_DYNAMIC,
+        }
+    }
+
+    fn of(flags: u32) -> Option<Self> {
+        [Self::Fixed, Self::Timed, Self::Dynamic]
+            .into_iter()
+            .find(|kind| kind.flags() == flags)
+    }
+}
+
+/// A named set. Rules read it with [`Expr::Lookup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Set {
     /// The name.
@@ -318,8 +349,8 @@ pub struct Set {
     pub size: u32,
     /// How long an element lives after its last packet, in milliseconds; 0 where each element brings its own.
     pub timeout_ms: u64,
-    /// Whether rules fill it.
-    pub dynamic: bool,
+    /// Who fills it, and for how long.
+    pub kind: SetKind,
 }
 
 /// One element of a [`Set`].
@@ -329,7 +360,7 @@ pub struct Element {
     pub key: Vec<u8>,
     /// The packets its counter holds, when it has one.
     pub packets: Option<u64>,
-    /// The time left until it expires, in milliseconds. None for one that stays, which Orbit never adds.
+    /// The time left until it expires, in milliseconds. None for one that stays.
     pub expires_ms: Option<u64>,
 }
 
@@ -553,7 +584,7 @@ pub(crate) fn replace_family(
             );
             w.string(SET_TABLE, table);
             w.string(SET_NAME, &set.name);
-            w.be32(SET_FLAGS, if set.dynamic { SET_DYNAMIC } else { SET_TIMED });
+            w.be32(SET_FLAGS, set.kind.flags());
             w.be32(SET_KEY_TYPE, set.key_type);
             w.be32(SET_KEY_LEN, set.key_len);
             w.be32(SET_ID, id);
@@ -571,7 +602,7 @@ pub(crate) fn replace_family(
             }
             w.end();
         }
-        for (set, element) in &ruleset.elements {
+        for elements in ruleset.elements.chunk_by(|a, b| a.0 == b.0) {
             w.begin(
                 SUBSYS | MSG_NEWSETELEM,
                 nl::F_REQUEST | nl::F_ACK | nl::F_CREATE,
@@ -579,14 +610,16 @@ pub(crate) fn replace_family(
                 &nfgen(family, 0),
             );
             w.string(ELEMENTS_TABLE, table);
-            w.string(ELEMENTS_SET, set);
+            w.string(ELEMENTS_SET, &elements[0].0);
             w.open(ELEMENTS_LIST);
-            w.open(LIST_ELEM);
-            data(&mut w, ELEMENT_KEY, &element.key);
-            if let Some(left) = element.expires_ms {
-                w.be64(ELEMENT_TIMEOUT, left);
+            for (_, element) in elements {
+                w.open(LIST_ELEM);
+                data(&mut w, ELEMENT_KEY, &element.key);
+                if let Some(left) = element.expires_ms {
+                    w.be64(ELEMENT_TIMEOUT, left);
+                }
+                w.close();
             }
-            w.close();
             w.close();
             w.end();
         }
@@ -700,7 +733,7 @@ pub enum Dumped {
         /// The expressions, in order.
         exprs: Vec<Expr>,
     },
-    /// A set whose elements expire, and the table that owns it.
+    /// A set of a [`SetKind`], and the table that owns it.
     Set {
         /// The table.
         table: String,
@@ -943,7 +976,8 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
         MSG_NEWSET => {
             let num = |kind| nl::find(&attrs, kind).and_then(nl::be32).unwrap_or(0);
             let desc = nl::attrs(nl::find(&attrs, SET_DESC).unwrap_or_default())?;
-            matches!(num(SET_FLAGS), SET_TIMED | SET_DYNAMIC).then(|| Dumped::Set {
+            // The kernel leaves the flags out when there are none.
+            SetKind::of(num(SET_FLAGS)).map(|kind| Dumped::Set {
                 table: text(SET_TABLE),
                 set: Set {
                     name: text(SET_NAME),
@@ -955,7 +989,7 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
                     timeout_ms: nl::find(&attrs, SET_TIMEOUT)
                         .and_then(nl::be64)
                         .unwrap_or(0),
-                    dynamic: num(SET_FLAGS) == SET_DYNAMIC,
+                    kind,
                 },
             })
         }
@@ -1244,7 +1278,7 @@ mod tests {
                     key_len: 16,
                     size: 1024,
                     timeout_ms: 2_592_000_000,
-                    dynamic: true,
+                    kind: SetKind::Dynamic,
                 },
                 Set {
                     name: "ports".into(),
@@ -1252,17 +1286,32 @@ mod tests {
                     key_len: 2,
                     size: 0,
                     timeout_ms: 0,
-                    dynamic: false,
+                    kind: SetKind::Timed,
+                },
+                Set {
+                    name: "peers".into(),
+                    key_type: TYPE_IPV6,
+                    key_len: 16,
+                    size: 0,
+                    timeout_ms: 0,
+                    kind: SetKind::Fixed,
                 },
             ],
-            elements: vec![(
-                "ports".into(),
-                Element {
-                    key: vec![0, 22],
-                    packets: None,
-                    expires_ms: Some(90_000),
-                },
-            )],
+            elements: [
+                ("ports", vec![0, 22], Some(90_000)),
+                ("peers", vec![0xfd; 16], None),
+                ("peers", vec![0xfe; 16], None),
+            ]
+            .map(|(set, key, expires_ms)| {
+                let packets = None;
+                let element = Element {
+                    key,
+                    packets,
+                    expires_ms,
+                };
+                (set.to_owned(), element)
+            })
+            .into(),
             chains: Vec::new(),
             rules: vec![
                 rule(Expr::Record {
@@ -1293,6 +1342,7 @@ mod tests {
             [
                 (t(), Ok(ruleset.sets[0].clone())),
                 (t(), Ok(ruleset.sets[1].clone())),
+                (t(), Ok(ruleset.sets[2].clone())),
                 (t(), Err(ruleset.rules[0].exprs.clone())),
                 (t(), Err(ruleset.rules[1].exprs.clone())),
             ],
@@ -1311,6 +1361,15 @@ mod tests {
             nl::find(&element, ELEMENT_TIMEOUT).and_then(nl::be64),
             Some(90_000)
         );
+        // One message holds all fixed elements of a set, and they read back as they were sent.
+        let fixed: Vec<_> = messages
+            .iter()
+            .filter(|m| m.kind == SUBSYS | MSG_NEWSETELEM)
+            .skip(1)
+            .map(|m| parse(m.kind, m.payload).unwrap().unwrap())
+            .collect();
+        let peers = ruleset.elements[1..].iter().map(|(_, e)| e.clone());
+        assert_eq!(fixed, [Dumped::Elements(peers.collect())]);
     }
 
     /// One `NFT_MSG_NEWSETELEM` as the kernel dumps it.

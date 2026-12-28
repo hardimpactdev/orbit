@@ -177,6 +177,11 @@ socketserver.ThreadingTCPServer(("0.0.0.0", ${port}), Peer).serve_forever()'`,
         expect(reach("node-b", vpn("node-c"))).toBe(vpn("node-b"));
         expect(reach("node-c", vpn("node-b"))).toBe(vpn("node-c"));
         expect(received(tunnel(hub), at.key)).toBeGreaterThan(before);
+        // Only the hub's firewall forwards between peers.
+        for (const name of names) {
+          const forward = exec(w, guests[name], ["nft", "list", "chain", "inet", "orbit_firewall", "forward"]);
+          expect({ name, forwards: forward.includes("floor:wireguard-forward") }).toEqual({ name, forwards: name === hub });
+        }
         expect(exec(w, "node-b", ["ip", "-4", "route", "get", vpn("node-c")])).toContain("dev orbit src " + vpn("node-b"));
         expect(exec(w, "node-b", ["ip", "-4", "route", "get", lan("node-a")])).toContain("dev eth0");
 

@@ -65,18 +65,20 @@ sequenceDiagram
         Note over GW: Build and number the snapshot<br/>Save it with the rule change
         %%> What it does:
         %%> - holds everything the Hub decides about the node's firewall: the operator rules, the transport ports and the Cluster LAN peers. Roles, SSH ports and bridges stay facts the agent reads itself; it renders the snapshot on the ones the Hub confirmed, so a failed role order never comes in with a rule
+        %%> - for an agent that announces `firewall.strict` it also names the node's access, which is `legacy`, and its LAN address. Any other agent never gets these members; a missing `access` means `legacy`
         %%> - a rule belongs to it when the last acknowledged snapshot held it or this change adds it; no other sender carries this rule before the change is settled
         %%> - at the first contact with an agent that takes snapshots, the node's own `firewall.list` says which recorded rules it holds
         %%> - the revision rises only when the content differs from the last numbered one. Before it gives out a new one, the Hub asks the node what it holds (`firewall.list`); its last report can be older than a revocation
         %%> - when the node reports a revision this Hub never gave out, or the same one with other content (a Hub restored from a backup), nothing is sent (`firewall.revision_conflict`) until an operator converges the node
         GW->>N: Send the order<br/>firewall.apply · NATS
         %%> Inputs:
-        %%> - `snapshot` (`revision`, `rules`, `transport_ports`, `cluster_lan`) and `adds`, the id of the added rule; the label stays in the Hub
+        %%> - `snapshot` (`revision`, `rules`, `transport_ports`, `cluster_lan`, and with `firewall.strict` also `access`, `lan_address`, `source_sets` and `exposures`) and `adds`, the id of the added rule; the label stays in the Hub
         %%> How:
         %%> - one order on the node's JetStream consumer, its params sealed to the node's key
         Note over N: Wait for its turn, compare the revision<br/>and plan the table
         %%> What it does:
         %%> - refuses a member it does not know (`firewall.input_invalid`), a lower revision (`firewall.revision_stale`), and the applied revision with other content (`firewall.revision_conflict`)
+        %%> - refuses a `strict` snapshot whose `admin` set is empty (`firewall.admin_set_empty`), that names a source set it does not carry (`firewall.source_set_unknown`), or whose zone no interface of the node is in (`firewall.zone_unresolved`), before the kernel changes
         %%> - a repeat of the applied snapshot succeeds with `changed: false` and does not touch the table; the agent repairs a table that drifted by itself
         %%> - checks only the added rule against its own policy, so a rule the node held before never blocks another
         %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`)
