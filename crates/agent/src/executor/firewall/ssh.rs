@@ -1,45 +1,88 @@
-//! The TCP ports `sshd` is configured to listen on, read from its files as `sshd` reads them: `Port`, a `ListenAddress`
-//! that names its own port, and `Include`.
+//! The TCP ports `sshd` listens on for others, read from its configuration as `sshd` reads it: `sshd_config`, and only
+//! the files that one includes. A file beside them that nothing includes says nothing about SSH.
 
-use std::collections::VecDeque;
+use std::net::IpAddr;
 
 use super::*;
 
 /// How deep `sshd` follows `Include`.
 const INCLUDES: usize = 16;
 
-/// One line that says something about the ports.
+/// Each port, and what names it.
+pub(super) type Ports = BTreeMap<u16, Vec<String>>;
+
+/// One line that decides where `sshd` listens.
 #[derive(Debug, PartialEq, Eq)]
 enum Directive {
     Port(u16),
+    /// `ListenAddress` with a port of its own, or none when it listens on every `Port`.
+    Listen(Option<u16>),
     Include(Vec<String>),
+    /// What follows counts for some connections only, and `sshd` takes none of the above there.
+    Match,
+}
+
+/// The words of a line as `sshd` splits it: at blanks and at the `=` after the keyword, with quotes kept together, up to
+/// a comment.
+fn words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut rest = line.trim_start();
+    while let Some(first) = rest.chars().next() {
+        if first == '#' {
+            break;
+        }
+        let (word, after) = if matches!(first, '"' | '\'') {
+            rest[1..].split_once(first).unwrap_or((&rest[1..], ""))
+        } else {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || (c == '=' && words.is_empty()))
+                .unwrap_or(rest.len());
+            rest.split_at(end)
+        };
+        words.push(word.to_owned());
+        rest = after.trim_start();
+        if words.len() == 1 {
+            rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        }
+    }
+    words
+}
+
+fn port(text: &str) -> Option<u16> {
+    text.parse().ok().filter(|&port| port > 0)
 }
 
 fn directive(line: &str) -> Option<Directive> {
-    let line = line.split('#').next()?.trim();
-    let (keyword, rest) = line.split_once(|c: char| c.is_whitespace() || c == '=')?;
-    // `Port 22`, `Port=22` and `Port = 22` are one directive.
-    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-    let mut values = rest.split_whitespace().map(|value| value.trim_matches('"'));
-    let port = |text: &str| text.parse().ok().filter(|&port| port > 0);
+    let words = words(line);
+    let (keyword, values) = words.split_first()?;
     match keyword.to_ascii_lowercase().as_str() {
-        "port" => port(values.next()?).map(Directive::Port),
-        "listenaddress" => port(own_port(values.next()?)?).map(Directive::Port),
-        "include" => Some(Directive::Include(values.map(str::to_owned).collect())),
+        "port" => port(values.first()?).map(Directive::Port),
+        "listenaddress" => listen(values.first()?).map(Directive::Listen),
+        "include" => Some(Directive::Include(values.to_vec())),
+        "match" => Some(Directive::Match),
         _ => None,
     }
 }
 
-/// The port of `host:port` or `[address]:port`. An address alone listens on the `Port`s, and an IPv6 address without
-/// brackets names none.
-fn own_port(address: &str) -> Option<&str> {
-    match address.strip_prefix('[') {
-        Some(bracketed) => bracketed.split_once("]:").map(|(_, port)| port),
-        None => address
-            .split_once(':')
-            .map(|(_, port)| port)
-            .filter(|port| !port.contains(':')),
+/// `host`, `host:port`, `[address]` or `[address]:port`; an IPv6 address without brackets names no port. None for the
+/// node's own loopback, which nobody else reaches, and for a port that is none.
+fn listen(address: &str) -> Option<Option<u16>> {
+    let (host, own) = match address.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, after) = bracketed.split_once(']')?;
+            (host, after.strip_prefix(':'))
+        }
+        None => match address.split_once(':') {
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            _ => (address, None),
+        },
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if loopback {
+        return None;
     }
+    own.map_or(Some(None), |own| port(own).map(Some))
 }
 
 /// Whether `name` matches `pattern` as `sshd` matches it: `*` stands for any text, `?` for one character and `[...]` for
@@ -116,133 +159,129 @@ fn included(etc_ssh: &Path, pattern: &str) -> Vec<PathBuf> {
     found
 }
 
-/// Reads SSH ports and their sources from `etc_ssh/sshd_config`, `etc_ssh/sshd_config.d/*.conf`, the files they include,
-/// and an optional `ORBIT_SSH_PORT` value, always including port 22.
-pub(super) fn collect_ssh_ports<E>(
-    etc_ssh: &Path,
-    ssh_port_env: Option<u16>,
-    mut on_err: impl FnMut(&Path, io::Error) -> Result<(), E>,
-) -> Result<BTreeMap<u16, Vec<String>>, E> {
-    let mut ports: BTreeMap<u16, Vec<String>> = BTreeMap::from([(22, vec!["default".into()])]);
-    if let Some(port) = ssh_port_env.filter(|&p| p > 0) {
-        ports.entry(port).or_default().push("ORBIT_SSH_PORT".into());
+/// What one read of the configuration found.
+#[derive(Default)]
+struct Found {
+    /// The `Port`s.
+    ports: Ports,
+    /// The ports that a `ListenAddress` names itself.
+    own: Ports,
+    /// Whether there is any `ListenAddress`, and whether one of them listens on the `Port`s.
+    addresses: bool,
+    on_ports: bool,
+    read: BTreeSet<PathBuf>,
+}
+
+fn name(ports: &mut Ports, port: u16, source: &Path) {
+    let sources = ports.entry(port).or_default();
+    let source = source.display().to_string();
+    if !sources.contains(&source) {
+        sources.push(source);
     }
-    let mut files = VecDeque::from([(etc_ssh.join("sshd_config"), 0)]);
-    let drop_in = etc_ssh.join("sshd_config.d");
-    match fs::read_dir(&drop_in) {
-        Ok(_) => files.extend(
-            included(etc_ssh, "sshd_config.d/*.conf")
-                .into_iter()
-                .map(|path| (path, 1)),
-        ),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => on_err(&drop_in, err)?,
-    }
-    let mut read = BTreeSet::new();
-    while let Some((path, depth)) = files.pop_front() {
-        if !read.insert(path.clone()) {
-            continue;
+}
+
+impl Found {
+    fn file<E>(
+        &mut self,
+        etc_ssh: &Path,
+        path: PathBuf,
+        depth: usize,
+        on_err: &mut impl FnMut(&Path, io::Error) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if depth > INCLUDES || !self.read.insert(path.clone()) {
+            return Ok(());
         }
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                on_err(&path, err)?;
-                continue;
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return on_err(&path, err),
         };
-        for found in text.lines().filter_map(directive) {
-            match found {
-                Directive::Port(port) => {
-                    let sources = ports.entry(port).or_default();
-                    let source = path.display().to_string();
-                    if !sources.contains(&source) {
-                        sources.push(source);
+        for line in text.lines() {
+            match directive(line) {
+                Some(Directive::Port(port)) => name(&mut self.ports, port, &path),
+                Some(Directive::Listen(own)) => {
+                    self.addresses = true;
+                    match own {
+                        Some(port) => name(&mut self.own, port, &path),
+                        None => self.on_ports = true,
                     }
                 }
-                Directive::Include(patterns) if depth < INCLUDES => files.extend(
-                    patterns
-                        .iter()
-                        .flat_map(|pattern| included(etc_ssh, pattern))
-                        .map(|path| (path, depth + 1)),
-                ),
-                Directive::Include(_) => {}
+                Some(Directive::Include(patterns)) => {
+                    for file in patterns.iter().flat_map(|p| included(etc_ssh, p)) {
+                        self.file(etc_ssh, file, depth + 1, on_err)?;
+                    }
+                }
+                Some(Directive::Match) => break,
+                // An address of the loopback is one all the same: `sshd` then listens on no other by itself.
+                None => {
+                    self.addresses |= words(line)
+                        .first()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("listenaddress"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The ports on which others reach `sshd`, with the files that name them. Without a `Port` it is 22.
+pub(super) fn listening<E>(
+    etc_ssh: &Path,
+    mut on_err: impl FnMut(&Path, io::Error) -> Result<(), E>,
+) -> Result<Ports, E> {
+    let mut found = Found::default();
+    found.file(etc_ssh, etc_ssh.join("sshd_config"), 0, &mut on_err)?;
+    let mut ports = found.own;
+    if found.on_ports || !found.addresses {
+        if found.ports.is_empty() {
+            found.ports.insert(22, vec!["default".into()]);
+        }
+        for (port, sources) in found.ports {
+            ports.entry(port).or_default().extend(sources);
+        }
+    }
+    Ok(ports)
+}
+
+/// The SSH ports of the host floor, with their sources: 22 always, an optional `ORBIT_SSH_PORT`, and those `sshd` listens
+/// on.
+pub(super) fn floor<E>(
+    etc_ssh: &Path,
+    declared: Option<u16>,
+    on_err: impl FnMut(&Path, io::Error) -> Result<(), E>,
+) -> Result<Ports, E> {
+    let mut ports = Ports::from([(22, vec!["default".into()])]);
+    if let Some(port) = declared.filter(|&p| p > 0) {
+        ports.entry(port).or_default().push("ORBIT_SSH_PORT".into());
+    }
+    for (port, sources) in listening(etc_ssh, on_err)? {
+        let known = ports.entry(port).or_default();
+        for source in sources {
+            if !known.contains(&source) {
+                known.push(source);
             }
         }
     }
     Ok(ports)
 }
 
-/// [`collect_ssh_ports`] without the sources, from what can be read.
-pub(super) fn ssh_ports_from_disk(etc_ssh: &Path, ssh_port_env: Option<u16>) -> Vec<u16> {
-    let Ok(ports) =
-        collect_ssh_ports::<std::convert::Infallible>(etc_ssh, ssh_port_env, |_, _| Ok(()));
+/// The ports of [`floor`], from what can be read.
+pub(super) fn floor_ports(etc_ssh: &Path, declared: Option<u16>) -> Vec<u16> {
+    let Ok(ports) = floor::<std::convert::Infallible>(etc_ssh, declared, |_, _| Ok(()));
     ports.into_keys().collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ports_come_from_port_and_from_a_listen_address_that_names_one() {
-        let ports = |config: &str| -> Vec<u16> {
-            config
-                .lines()
-                .filter_map(directive)
-                .map(|found| match found {
-                    Directive::Port(port) => port,
-                    Directive::Include(_) => panic!("{found:?}"),
-                })
-                .collect()
-        };
-        assert_eq!(
-            ports(
-                "# Port 9999\nPort 2222\n  port   2200 # custom\nPort=2201\nPort = \"2202\"\n\
-                 PermitRootLogin no\nPort 0\nPort invalid\nPort"
-            ),
-            [2222, 2200, 2201, 2202]
-        );
-        assert_eq!(
-            ports(
-                "ListenAddress 0.0.0.0:2222\nlistenaddress [::]:2223\nListenAddress [2001:db8::1]:2224 rdomain x\n\
-                 ListenAddress ssh.example:2225\nListenAddress=192.0.2.1:2226\n\
-                 ListenAddress 0.0.0.0\nListenAddress ::\nListenAddress 2001:db8::1\nListenAddress [::1]\n\
-                 ListenAddress 0.0.0.0:0"
-            ),
-            [2222, 2223, 2224, 2225, 2226]
-        );
-    }
-
-    #[test]
-    fn included_files_count_once_and_a_loop_ends() {
-        let dir = tempfile::tempdir().unwrap();
-        let write = |name: &str, text: &str| {
-            let path = dir.path().join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
-        write(
-            "sshd_config",
-            &format!(
-                "Include site/*/ssh-?.conf {}/absolute missing/*\nInclude sshd_config\nInclude class/[0-8]?-[!x].conf\n",
-                dir.path().display()
-            ),
-        );
-        write("site/a/ssh-1.conf", "ListenAddress 0.0.0.0:2301\n");
-        write("site/b/ssh-2.conf", "Port 2302\nInclude nested\n");
-        write("site/b/ssh-22.conf", "Port 2399\n");
-        write("site/b/.ssh-3.conf", "Port 2398\n");
-        write("nested", "Port 2303\n");
-        write("absolute", "Port 2304\n");
-        write("class/10-a.conf", "Port 2307\n");
-        write("class/90-a.conf", "Port 2396\n");
-        write("class/10-x.conf", "Port 2395\n");
-        write("sshd_config.d/10-port.conf", "Port 2305\n");
-        write("sshd_config.d/ignored", "Port 2397\n");
-        assert_eq!(
-            ssh_ports_from_disk(dir.path(), Some(2306)),
-            [22, 2301, 2302, 2303, 2304, 2305, 2306, 2307]
-        );
-    }
+/// The ports an emergency opening admits: those `sshd` listens on, and the one the node's installation declares. The
+/// opening goes ahead of an operator's rules, so it takes no port that is not SSH's.
+pub(super) fn emergency_ports(etc_ssh: &Path, declared: Option<u16>) -> Vec<u16> {
+    let Ok(ports) = listening::<std::convert::Infallible>(etc_ssh, |_, _| Ok(()));
+    let ports: BTreeSet<u16> = ports
+        .into_keys()
+        .chain(declared.filter(|&p| p > 0))
+        .collect();
+    ports.into_iter().collect()
 }
+
+#[cfg(test)]
+#[path = "ssh_tests.rs"]
+mod tests;

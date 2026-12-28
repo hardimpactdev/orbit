@@ -1,4 +1,5 @@
 use orbit_firewall::nft::Element;
+use orbit_firewall::store::Netfilter as _;
 
 use super::super::tests::{TestKernel, only, rule, settings, snapshot, test_ports};
 use super::*;
@@ -60,14 +61,14 @@ fn an_opening_covers_the_ports_sshd_listens_on_and_shows_in_the_nodes_state() {
 
     let record = host.emergency_open(60, enforce).unwrap();
     assert!(
-        record.text().contains("SSH (TCP 22, 2222)"),
+        record.text().contains("SSH (TCP 2222)"),
         "{}",
         record.text()
     );
     let (keys, left) = open(&kernel);
     let mut interface = b"orbit".to_vec();
     interface.resize(16, 0);
-    assert_eq!(keys, [vec![0, 22], 2222u16.to_be_bytes().into(), interface]);
+    assert_eq!(keys, [2222u16.to_be_bytes().into(), interface]);
     assert!((3_590_000..=3_600_000).contains(&left), "{left}");
     // The policy itself is still the confirmed one.
     assert_eq!(
@@ -171,6 +172,45 @@ fn a_failed_opening_leaves_nothing_open_that_was_not_open_before() {
 }
 
 #[test]
+fn an_sshd_for_the_node_alone_is_no_port_to_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = node(&kernel, &roles);
+    fs::create_dir_all(&host.etc_ssh).unwrap();
+    fs::write(
+        host.etc_ssh.join("sshd_config"),
+        "ListenAddress 127.0.0.1\n",
+    )
+    .unwrap();
+    let record = host.emergency_open(5, enforce).unwrap();
+    assert_eq!(open(&kernel).0.len(), 1, "WireGuard alone");
+    assert!(record.text().contains("SSH stays closed"));
+    let refused = refusal(&[], "orbit");
+    assert!(!refused.contains("proto tcp") && refused.contains("ufw prepend allow in on orbit"));
+}
+
+/// A damaged file that an opening does not need keeps nobody out.
+#[test]
+fn an_opening_needs_only_the_agents_own_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let (etc, state) = (root.path().join("etc"), root.path().join("state"));
+    fs::create_dir_all(etc.join("orbit")).unwrap();
+    fs::create_dir_all(state.join("orbit/agent")).unwrap();
+    fs::write(
+        etc.join("orbit/agent.env"),
+        "ORBIT_NATS_URL=nats://192.0.2.1:4222\nORBIT_SSH_PORT=damaged\n",
+    )
+    .unwrap();
+    for file in ["role-settings.json", crate::hub_switch::STATE_FILE] {
+        fs::write(state.join("orbit/agent").join(file), "{damaged").unwrap();
+    }
+    assert!(load_render_settings(&etc, &state, |_| None).is_err());
+    let (roles, _) = load_agent_settings(&etc, &state, |_| None).unwrap();
+    assert_eq!(roles.effective().wireguard_interface(), "orbit");
+}
+
+#[test]
 fn a_shared_host_refuses_with_the_ufw_command_to_use() {
     let dir = tempfile::tempdir().unwrap();
     let roles = settings(&dir);
@@ -195,8 +235,111 @@ fn a_shared_host_refuses_with_the_ufw_command_to_use() {
     // The table still follows UFW after someone switched it off, and the other way round.
     refused(enforce);
     kernel.configure(&roles, Some(test_ports())).unwrap();
-    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::Whole)
+    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::All)
         .unwrap();
     refused(|| Ok(PolicyMode::Coexist));
     host.emergency_open(60, enforce).unwrap();
+}
+
+/// Real packets from another machine. An active profile names SSH's port 2222, and one that nothing includes names 8080,
+/// where a public service listens that the operator denies.
+#[test]
+#[ignore = "requires root, ip and nft, and makes disposable network namespaces"]
+fn a_profile_that_sshd_does_not_read_never_opens_its_port() {
+    use std::process::{Command, Stdio};
+    let run = |program: &str, args: &[&str]| {
+        let status = Command::new(program).args(args).status().unwrap();
+        assert!(status.success(), "{program} {args:?}");
+    };
+    // SAFETY: unshare takes only flags and changes the calling test thread's namespace.
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+    let mut outside = Command::new("unshare")
+        .args(["--net", "sleep", "60"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = outside.id().to_string();
+    let own = fs::read_link("/proc/thread-self/ns/net").unwrap();
+    while fs::read_link(format!("/proc/{pid}/ns/net")).is_ok_and(|ns| ns == own) {
+        std::thread::yield_now();
+    }
+    run(
+        "ip",
+        &[
+            "link", "add", "eth9", "type", "veth", "peer", "eth0", "netns", &pid,
+        ],
+    );
+    run("ip", &["address", "add", "192.0.2.1/24", "dev", "eth9"]);
+    run("ip", &["link", "set", "eth9", "up"]);
+    let there = ["-t", &pid, "-n", "ip"];
+    run(
+        "nsenter",
+        &[
+            &there[..],
+            &["address", "add", "192.0.2.2/24", "dev", "eth0"],
+        ]
+        .concat(),
+    );
+    run(
+        "nsenter",
+        &[&there[..], &["link", "set", "eth0", "up"]].concat(),
+    );
+    let _services =
+        [2222, 8080].map(|port| std::net::TcpListener::bind(("0.0.0.0", port)).unwrap());
+    let reaches = |port: u16| {
+        let connect = format!("exec 3<>/dev/tcp/192.0.2.1/{port}");
+        let bash = ["-t", &pid, "-n", "timeout", "0.4", "bash", "-c", &connect];
+        let tried = Command::new("nsenter")
+            .args(bash)
+            .stderr(Stdio::null())
+            .status();
+        tried.unwrap().success()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let etc_ssh = dir.path().join("etc_ssh");
+    fs::create_dir_all(etc_ssh.join("sshd_config.d")).unwrap();
+    for (name, text) in [
+        ("sshd_config", "Include sshd_config.d/site-*.conf\n"),
+        ("sshd_config.d/site-a.conf", "ListenAddress 0.0.0.0:2222\n"),
+        (
+            "sshd_config.d/alternate.conf",
+            "ListenAddress 0.0.0.0:8080\n",
+        ),
+    ] {
+        fs::write(etc_ssh.join(name), text).unwrap();
+    }
+    // The first table knows only port 22, so the Hub confirms the one that follows sshd.
+    let mut host = HostFirewall {
+        etc_ssh: dir.path().join("none"),
+        confirm: &|_, _| Ok(()),
+        ..HostFirewall::system_with(&roles, NodeNetfilter, None)
+    };
+    host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+    let deny = |id, port| rule(id, orbit_proto::firewall::Verdict::Deny, port);
+    let denies = vec![deny(1, "2222"), deny(2, "8080")];
+    host.apply_snapshot(&only(snapshot(1, denies, Vec::new())))
+        .unwrap();
+    host.etc_ssh = etc_ssh;
+    assert_eq!([2222, 8080].map(reaches), [false, false]);
+
+    let record = host.emergency_open(1, enforce).unwrap();
+    assert_eq!(record.ssh_ports, [2222]);
+    assert!(record.text().contains("SSH (TCP 2222) is open"));
+    assert_eq!([2222, 8080].map(reaches), [true, false], "open");
+    host.emergency_close().unwrap();
+    assert_eq!([2222, 8080].map(reaches), [false, false], "closed");
+
+    host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+    let floor = |host: &HostFirewall<'_, NodeNetfilter>| {
+        host.held().unwrap().rendered.unwrap().policy.ssh_ports
+    };
+    assert_eq!(floor(&host), [22, 2222]);
+    assert_eq!([2222, 8080].map(reaches), [true, false], "confirmed");
+    NodeNetfilter.remove("orbit_firewall").unwrap();
+    host.restore(|| panic!("the mode is known")).unwrap();
+    assert_eq!([2222, 8080].map(reaches), [true, false], "restarted");
+    outside.kill().unwrap();
+    outside.wait().unwrap();
 }

@@ -99,7 +99,7 @@ struct Params {
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
 /// "dns"?: {commit, sha256, url}, "nats"?: broker config, "bus"?: {release?, server},
-/// "mail_target"?: {address, port}, "hub_public_key"?: base64url}`.
+/// "mail_target"?: {address, port}, "hub_public_key"?: base64url, "retry_firewall"?: bool}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     super::bulk::pin_hub_key(ctx, params)?;
     converge_with_post_app_dev(
@@ -107,7 +107,11 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         params,
         crate::host_maintenance::converge_unattended_upgrades,
         |ca, prefix| ca.install(&Files::system(), &mut SystemHost, prefix),
-        super::firewall::reconcile,
+        if params[orbit_proto::firewall::confirm::RETRY_PARAM] == true {
+            super::firewall::reconcile
+        } else {
+            super::firewall::reconcile_unasked
+        },
         super::instance::reconcile_conn_after_runtime,
     )
 }

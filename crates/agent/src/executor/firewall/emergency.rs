@@ -27,10 +27,20 @@ pub(super) struct Record {
 impl Record {
     /// What the console prints about it.
     fn text(&self) -> String {
-        let ports = csv(self.ssh_ports.iter().map(u16::to_string));
-        let interface = self.interface.as_deref().unwrap_or("(none)");
+        let ssh = match csv(self.ssh_ports.iter().map(u16::to_string)) {
+            _ if self.ssh_ports.is_empty() => {
+                "sshd listens for nobody else on this node, so SSH stays closed. ".to_owned()
+            }
+            ports => format!("SSH (TCP {ports}) is open from anywhere. "),
+        };
+        let wireguard = match &self.interface {
+            Some(interface) => {
+                format!("Everything that arrives on WireGuard ({interface}) is let in. ")
+            }
+            None => String::new(),
+        };
         format!(
-            "SSH (TCP {ports}) is open from anywhere, and everything that arrives on WireGuard ({interface}), until {}.\n\
+            "{ssh}{wireguard}This lasts until {}.\n\
              It closes by itself. Run `orbit-agent firewall emergency-close` to end it earlier.\n",
             self.until
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -79,7 +89,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         let detected = check_mode(probe);
         let _turn = self.turn(confirm::TURN)?;
         let held = self.settled(detected)?;
-        let ssh_ports = ssh_ports_from_disk(&self.etc_ssh, self.ssh_port_env);
+        let ssh_ports = ssh::emergency_ports(&self.etc_ssh, self.ssh_port_env);
         let interface = self.roles.effective().wireguard_interface().to_owned();
         if [held.mode, detected].contains(&Some(PolicyMode::Coexist)) {
             return Err(refusal(&ssh_ports, &interface));
@@ -147,10 +157,18 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
 
 /// Why a node with an active `ufw` has no emergency opening, and what to run there.
 fn refusal(ssh_ports: &[u16], interface: &str) -> String {
-    let ports = csv(ssh_ports.iter().map(u16::to_string)).replace(", ", ",");
+    let ports: Vec<_> = ssh_ports.iter().map(u16::to_string).collect();
+    let ssh = if ports.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n  ufw prepend allow proto tcp to any port {}",
+            ports.join(",")
+        )
+    };
     format!(
         "firewall.emergency_unavailable: UFW decides on this node, and an accept in Orbit's table cannot override a UFW \
-         drop. Open it in UFW instead:\n  ufw prepend allow proto tcp to any port {ports}\n  ufw prepend allow in on {interface}\n\
+         drop. Open it in UFW instead:{ssh}\n  ufw prepend allow in on {interface}\n\
          UFW does not close these by itself: remove each with `ufw delete allow ...` when you are done."
     )
 }
@@ -160,10 +178,11 @@ pub(crate) fn command(minutes: Option<u8>) -> Result<String, String> {
     if !root() {
         return Err("run this as root on the node's console".into());
     }
-    let (roles, ssh_port_env) =
-        load_render_settings(Path::new("/etc"), Path::new("/var/lib"), |name| {
-            std::env::var(name).ok()
-        })?;
+    // Only what an opening needs. A file that is damaged elsewhere must not keep the operator out.
+    let (roles, env) = load_agent_settings(Path::new("/etc"), Path::new("/var/lib"), |name| {
+        std::env::var(name).ok()
+    })?;
+    let ssh_port_env = env("ORBIT_SSH_PORT").and_then(|port| port.parse().ok());
     let host = HostFirewall::system_with(&roles, NodeNetfilter, ssh_port_env);
     let Some(minutes) = minutes else {
         return Ok(if host.emergency_close()? {

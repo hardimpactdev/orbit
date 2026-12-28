@@ -20,6 +20,10 @@ pub const TURN: Duration = Duration::from_secs(60);
 /// node is online.
 pub const CONNECTION: &str = "orbit-agent firewall confirmation";
 
+/// The member of a `node.converge` order that an operator asked for. The agent then tries the facts of the node again
+/// that the Hub did not confirm before, such as the roles a failed order left behind. An order without it leaves them.
+pub const RETRY_PARAM: &str = "retry_firewall";
+
 /// Only the authenticated agent may publish on its node's subject.
 pub fn subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.firewall_confirm")

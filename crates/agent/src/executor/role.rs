@@ -275,7 +275,10 @@ pub fn seed_role_settings_if_missing(
 /// Hub's enrollment sends none) it starts nothing and the role is recorded; the Orbit Agent never serves port 53.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     super::bulk::pin_hub_key(ctx, params)?;
-    add_with(ctx, params, super::firewall::sync)
+    let role = role_param(params)?;
+    add_with(ctx, params, |settings, sent| {
+        super::firewall::sync(settings, sent, role)
+    })
 }
 
 fn add_with(
@@ -507,7 +510,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     } else {
         None
     };
-    super::firewall::sync(s, &firewall)?;
+    super::firewall::sync(s, &firewall, role)?;
     let mut out = report(role, "removed", steps);
     if let Some(vpn) = vpn {
         out["vpn"] = vpn;

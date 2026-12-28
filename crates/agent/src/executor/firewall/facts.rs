@@ -2,10 +2,8 @@
 //! the other half ([`super::Stored`]).
 //!
 //! Both halves are saved with the confirmed policy, so that one can change without the other. A snapshot is rendered on
-//! the facts the Hub confirmed, not on those a failed role order left behind, and a fact that was put back is known again
-//! whatever snapshot came with it.
-
-use sha2::{Digest as _, Sha256};
+//! the facts the Hub confirmed, not on those a failed role order left behind. A fact that was put back stays so until it
+//! changes itself, whatever else changes about the node.
 
 use super::*;
 
@@ -13,7 +11,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Facts {
     mode: PolicyMode,
-    roles: Vec<String>,
+    roles: BTreeSet<String>,
     ssh_ports: Vec<u16>,
     http_port: u16,
     https_port: u16,
@@ -42,12 +40,16 @@ pub(super) struct Moved {
     pub wireguard: Option<NonZeroU16>,
 }
 
-/// The part of the facts an order is about. It confirms that part alone.
+/// What a change takes from the node as it is now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Part {
-    /// An order that configures the node, and the agent's own upkeep.
-    Whole,
-    /// Only the Hub's snapshot.
+pub(super) enum Part<'a> {
+    /// Everything: an operator's converge.
+    All,
+    /// Everything but the roles that were put back, unless it is this one: an order about a role.
+    Role(&'a str),
+    /// What was not put back before: the agent's own upkeep, and orders nobody asked for.
+    New,
+    /// Nothing. The change is the Hub's snapshot.
     Nothing,
     /// The LAN address private DNS answers on.
     Dns,
@@ -55,21 +57,43 @@ pub(super) enum Part {
     Tunnel,
 }
 
-impl Part {
-    /// `base` with this part from `other`.
-    pub(super) fn of(self, other: &Facts, base: &Facts) -> Facts {
+impl Part<'_> {
+    /// The facts to render on: `confirmed` ones, and those of the `node` that this part takes. What was put back is as in
+    /// `reverted`.
+    pub(super) fn of(self, node: &Facts, confirmed: &Facts, reverted: &Facts) -> Facts {
         match self {
-            Self::Whole => other.clone(),
-            Self::Nothing => base.clone(),
-            Self::Dns => Facts {
-                lan_dns: other.lan_dns.clone(),
-                ..base.clone()
-            },
-            Self::Tunnel => Facts {
-                tunnel: other.tunnel.clone(),
-                ..base.clone()
-            },
+            Self::All => node.clone(),
+            Self::Role(name) => {
+                let mut others = Facts {
+                    roles: reverted.roles.clone(),
+                    ..confirmed.clone()
+                };
+                others.roles.remove(name);
+                others.roles.extend(confirmed.roles.get(name).cloned());
+                node.changed_from(&others, confirmed)
+            }
+            Self::New => node.changed_from(reverted, confirmed),
+            Self::Nothing | Self::Dns | Self::Tunnel => self.alone(node, confirmed),
         }
+    }
+
+    /// What counts as put back after this part was tried and is not confirmed. Once it is, the same says that nothing of
+    /// it was.
+    pub(super) fn tried(self, node: &Facts, reverted: &Facts) -> Facts {
+        match self {
+            Self::All | Self::Role(_) | Self::New => node.clone(),
+            Self::Nothing | Self::Dns | Self::Tunnel => self.alone(node, reverted),
+        }
+    }
+
+    fn alone(self, node: &Facts, base: &Facts) -> Facts {
+        let mut facts = base.clone();
+        match self {
+            Self::Dns => facts.lan_dns.clone_from(&node.lan_dns),
+            Self::Tunnel => facts.tunnel.clone_from(&node.tunnel),
+            _ => {}
+        }
+        facts
     }
 }
 
@@ -86,8 +110,10 @@ impl Facts {
             ssh.insert(22);
         }
         let interface = effective.wireguard_interface();
-        let roles = role::installed_roles(&effective.role_marks());
-        let holds = |role: &str| roles.iter().any(|held| held == role);
+        let roles: BTreeSet<_> = role::installed_roles(&effective.role_marks())
+            .into_iter()
+            .collect();
+        let holds = |role: &str| roles.contains(role);
         let hub = holds("vpn");
         // During relocation only the switched destination's authorized local listener needs handshakes before role
         // installation.
@@ -138,22 +164,62 @@ impl Facts {
         self.mode
     }
 
-    /// What these facts ask of the table, whatever the Hub's snapshot says: facts that open and close the same are the
-    /// same ones here.
-    pub(super) fn identity(&self) -> String {
-        let port = |port| NonZeroU16::new(port).expect("a nonzero port");
-        let ports = TransportPorts {
-            nats: port(1),
-            agent_nats: port(2),
-            realtime: Some(port(3)),
-            wireguard: Some(port(4)),
-            broker_external: false,
-            bulk: None,
-            bus: Some(port(5)),
-        };
-        let policy = self.policy(Some(ports), None);
-        let bytes = serde_json::to_vec(&policy).expect("a host policy serializes");
-        format!("{:x}", Sha256::digest(bytes))
+    /// These facts where they differ from `other`, and `base` where they do not. Each role is a fact of its own.
+    pub(super) fn changed_from(&self, other: &Self, base: &Self) -> Self {
+        self.combined(other, base, false)
+    }
+
+    /// These facts where `other` says the same, and `base` where it does not.
+    pub(super) fn still(&self, other: &Self, base: &Self) -> Self {
+        self.combined(other, base, true)
+    }
+
+    fn combined(&self, other: &Self, base: &Self, same: bool) -> Self {
+        fn pick<T: Clone + PartialEq>(own: &T, other: &T, base: &T, same: bool) -> T {
+            if (own == other) == same { own } else { base }.clone()
+        }
+        // No field may be forgotten here: a fact that is not told apart comes in with any other.
+        let Self {
+            mode,
+            roles,
+            ssh_ports,
+            http_port,
+            https_port,
+            agent_nats_port,
+            incus_bridge,
+            bridge_input_ports,
+            lan_dns,
+            tunnel,
+        } = self;
+        let every = roles.union(&other.roles).chain(&base.roles);
+        Self {
+            mode: pick(mode, &other.mode, &base.mode, same),
+            roles: every
+                .filter(|role| {
+                    let held = |facts: &Self| facts.roles.contains(*role);
+                    pick(&held(self), &held(other), &held(base), same)
+                })
+                .cloned()
+                .collect(),
+            ssh_ports: pick(ssh_ports, &other.ssh_ports, &base.ssh_ports, same),
+            http_port: pick(http_port, &other.http_port, &base.http_port, same),
+            https_port: pick(https_port, &other.https_port, &base.https_port, same),
+            agent_nats_port: pick(
+                agent_nats_port,
+                &other.agent_nats_port,
+                &base.agent_nats_port,
+                same,
+            ),
+            incus_bridge: pick(incus_bridge, &other.incus_bridge, &base.incus_bridge, same),
+            bridge_input_ports: pick(
+                bridge_input_ports,
+                &other.bridge_input_ports,
+                &base.bridge_input_ports,
+                same,
+            ),
+            lan_dns: pick(lan_dns, &other.lan_dns, &base.lan_dns, same),
+            tunnel: pick(tunnel, &other.tunnel, &base.tunnel, same),
+        }
     }
 
     /// The host policy these facts give with the Hub's transport `ports`, of which a step can have `moved` one already.

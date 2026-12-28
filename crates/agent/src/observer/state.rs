@@ -778,7 +778,8 @@ pub async fn run(
             }
         };
         // While the agent's restart is next, the repair is left for the restarted agent.
-        if state.firewall.is_none_or(|state| state.repairs_itself())
+        if (state.firewall.is_none_or(|state| state.repairs_itself())
+            || firewall::outdated(&settings))
             && let Some(hold) = running.hold()
         {
             let settings = settings.clone();

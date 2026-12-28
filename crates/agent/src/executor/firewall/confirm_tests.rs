@@ -1,7 +1,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use orbit_firewall::nft::Ruleset;
@@ -104,7 +104,7 @@ fn a_table_equal_to_the_confirmed_one_needs_no_confirmation() {
     let again = snapshot(5, vec![deny(1, "5432")], Vec::new());
     host.apply_snapshot(&only(again.clone())).unwrap();
     assert_eq!(kernel.applied(&roles), Some(again.applied()));
-    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::Whole)
+    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::All)
         .unwrap();
     // A table that someone else changed or took away is the confirmed one again, with no Hub.
     let before = kernel.ruleset();
@@ -128,9 +128,7 @@ fn failed_role_removal_and_changed_ssh_port_stay_reverted_after_a_reboot() {
     fs::remove_file(role).unwrap();
     fs::create_dir_all(&host.etc_ssh).unwrap();
     fs::write(host.etc_ssh.join("sshd_config"), "Port 2222\n").unwrap();
-    let error = host
-        .configure(&Sent::Nothing, None, Part::Whole)
-        .unwrap_err();
+    let error = host.configure(&Sent::Nothing, None, Part::All).unwrap_err();
     assert!(error.starts_with("firewall.unconfirmed: "), "{error}");
     assert_eq!(kernel.ruleset(), before);
 
@@ -302,7 +300,7 @@ fn an_unrelated_change_in_the_same_snapshot_still_needs_confirmation() {
         }
         assert_eq!(standing(&host), None);
         host.repair(|| Some(PolicyMode::Enforce)).unwrap();
-        host.configure(&Sent::Nothing, None, Part::Whole).unwrap();
+        host.configure(&Sent::Nothing, None, Part::All).unwrap();
         assert_eq!(kernel.ruleset(), after, "after a reboot: {reboot}");
         assert_eq!(kernel.applied(&roles), held);
     }
@@ -365,7 +363,7 @@ fn a_failed_role_order_with_another_snapshot_waits_for_a_converge() {
                     "killed early" => panic!("the agent is killed"),
                     "failed early" => Err("a step failed".into()),
                     _ => host
-                        .configure(&sent, None, Part::Whole)
+                        .configure(&sent, None, Part::All)
                         .map_err(store_failure),
                 }
             })
@@ -389,17 +387,127 @@ fn a_failed_role_order_with_another_snapshot_waits_for_a_converge() {
                 assert_eq!(standing(&host), Some(Unconfirmed::Reverted), "{how}");
             }
         }
-        // The Hub catches the node up with the snapshot. That is no order about its roles.
+        // The Hub catches the node up with the snapshot, and a new Instance has it converge the node for a runtime.
+        // Neither is an order about its roles.
         host.apply_snapshot(&only(next.clone())).unwrap();
+        host.configure(&sent, Some(PolicyMode::Enforce), Part::New)
+            .unwrap();
         host.repair(|| Some(PolicyMode::Enforce)).unwrap();
         let table = kernel.ruleset();
         assert!(opens(&table, "floor:cluster-lan") && opens(&table, "floor:role-https"));
         assert_eq!(standing(&host), Some(Unconfirmed::Reverted), "{how}");
+        // Nor does another fact of the node, which gets its own try, or an order about another role.
+        fs::create_dir_all(&host.etc_ssh).unwrap();
+        fs::write(host.etc_ssh.join("sshd_config"), "Port 2222\n").unwrap();
+        assert_eq!(standing(&host), Some(Unconfirmed::Untried), "{how}");
+        host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+        mark(&roles, "bus");
+        host.configure(&Sent::Nothing, None, Part::Role("bus"))
+            .unwrap();
+        let text = orbit_firewall::format::ruleset(&kernel.ruleset());
+        assert!(text.contains("tcp dport 2222 counter accept"), "{text}");
+        let table = kernel.ruleset();
+        assert!(opens(&table, "floor:bus") && opens(&table, "floor:role-https"));
+        assert_eq!(standing(&host), Some(Unconfirmed::Reverted), "{how}");
 
-        host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::Whole)
+        host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::All)
             .unwrap();
         assert!(!opens(&kernel.ruleset(), "floor:role-https"));
         assert_eq!(standing(&host), None);
+    }
+}
+
+/// The same order sent again tries its own role. A fact that went back and changed anew is new.
+#[test]
+fn a_put_back_fact_is_tried_again_by_its_own_order_or_once_it_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let reachable = Arc::new(AtomicBool::new(false));
+    let hub = Arc::clone(&reachable);
+    let kernel = TestKernel::confirmed_by(move |applied| {
+        if hub.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            no_answer(applied)
+        }
+    });
+    let host = enforced(&kernel, &roles);
+    let (one, other) = (mark(&roles, "ingress"), mark(&roles, "nats"));
+    host.configure(&Sent::Nothing, None, Part::Role("nats"))
+        .unwrap_err();
+    reachable.store(true, Ordering::SeqCst);
+    host.configure(&Sent::Nothing, None, Part::Role("nats"))
+        .unwrap();
+    let opened = |comment| opens(&kernel.ruleset(), comment);
+    assert!(opened("floor:role-nats") && !opened("floor:role-https"));
+
+    // The role goes and comes again. The observer sees it go, although nothing is to repair then.
+    assert!(!host.outdated(None).unwrap());
+    fs::remove_file(&one).unwrap();
+    assert_eq!(standing(&host), None);
+    assert!(host.outdated(None).unwrap());
+    host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+    assert!(!host.outdated(None).unwrap());
+    mark(&roles, "ingress");
+    assert_eq!(standing(&host), Some(Unconfirmed::Untried));
+    host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+    assert!(opened("floor:role-https"));
+    assert!(other.exists());
+}
+
+/// The Hub sends an order again that a crash cut off. It starts where the first one stopped, and fails too.
+#[test]
+fn a_role_order_that_was_cut_off_and_sent_again_is_judged_from_its_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    fs::create_dir_all(roles.role_marks()).unwrap();
+    let role = mark(&roles, "ingress");
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    let before = kernel.ruleset();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ordering(&host, || -> Result<(), ActionError> {
+            fs::remove_file(&role).unwrap();
+            panic!("the agent is killed")
+        })
+    }));
+    host.restore(|| panic!("the mode is known")).unwrap();
+    ordering(&host, || Err::<(), _>("a later step failed".into())).unwrap_err();
+    for _ in 0..3 {
+        host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+        assert_eq!(kernel.ruleset(), before);
+        assert_eq!(standing(&host), Some(Unconfirmed::Reverted));
+    }
+}
+
+/// After the broker moved, `nats` opens ports that the Hub's own role beside it no longer does.
+#[test]
+fn a_failed_removal_of_the_broker_beside_the_hub_counts_as_a_change() {
+    for external in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        fs::create_dir_all(roles.role_marks()).unwrap();
+        mark(&roles, "hub");
+        let role = mark(&roles, "nats");
+        let kernel = TestKernel::default();
+        let host = enforced(&kernel, &roles);
+        let ports = TransportPorts {
+            broker_external: external,
+            ..test_ports()
+        };
+        host.apply_snapshot(&only(Snapshot::new(2, Vec::new(), ports, Vec::new())))
+            .unwrap();
+        let before = kernel.ruleset();
+        ordering(&host, || -> Result<(), ActionError> {
+            fs::remove_file(&role).unwrap();
+            Err("a step failed".into())
+        })
+        .unwrap_err();
+        host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+        assert_eq!(kernel.ruleset(), before, "broker_external: {external}");
+        // While both roles open the same ports, removing one changes nothing.
+        let left = external.then_some(Unconfirmed::Reverted);
+        assert_eq!(standing(&host), left);
     }
 }
 
@@ -442,7 +550,7 @@ fn slow_ufw_work_leaves_less_time_for_the_hub_and_never_more_for_the_candidate()
     };
     let too_slow: SyncUfw = |_, allows, until| match (allows.is_empty(), until) {
         (false, Some(_)) => Err("ufw did not finish in time".into()),
-        (true, None) => Ok(ClusterLanSync::default()),
+        (true, _) => Ok(ClusterLanSync::default()),
         other => panic!("{other:?}"),
     };
     for (sync, confirms) in [(in_time, true), (too_slow, false)] {
@@ -612,7 +720,7 @@ fn a_rejected_local_candidate_is_not_retried_in_a_loop() {
     assert_eq!(tries(), 2);
     // A converge tries the rejected one again.
     reachable.store(true, Ordering::SeqCst);
-    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::Whole)
+    host.configure(&Sent::Nothing, Some(PolicyMode::Enforce), Part::All)
         .unwrap();
     assert_eq!(tries(), 3);
     assert_eq!(standing(&host), None);
@@ -828,6 +936,35 @@ fn a_step_keeps_the_firewalls_code_and_no_other() {
     assert_eq!(other.code(), orbit_proto::ACTION_FAILED);
 }
 
+/// The agent dies after it saved the confirmed policy and before it said so.
+#[test]
+fn a_crash_after_the_save_leaves_the_confirmed_change_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    let candidates = dir.path().join("firewall/candidates.json");
+    let waiting = Arc::new(Mutex::new(Vec::new()));
+    let (seen, path) = (Arc::clone(&waiting), candidates.clone());
+    let recorded = move |_: Applied, _: std::time::Instant| {
+        *seen.lock().unwrap() = fs::read(&path).unwrap();
+        Ok(())
+    };
+    let host = HostFirewall {
+        confirm: &recorded,
+        ..host
+    };
+    mark(&roles, "ingress");
+    host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+    let table = kernel.ruleset();
+    assert!(opens(&table, "floor:role-https"));
+    fs::write(&candidates, &*waiting.lock().unwrap()).unwrap();
+    assert_eq!(standing(&host), Some(Unconfirmed::Waiting));
+    host.restore(|| panic!("the mode is known")).unwrap();
+    assert_eq!(kernel.ruleset(), table);
+    assert_eq!(standing(&host), None);
+}
+
 /// `ufw` takes the candidate's rule and does not give it back at once.
 #[test]
 fn a_restore_that_fails_is_tried_again_until_it_works() {
@@ -918,4 +1055,68 @@ fn a_save_that_was_cut_off_keeps_the_confirmed_policy() {
     )
     .unwrap();
     assert_eq!(host.load().unwrap().revision, 0);
+}
+
+/// The whole window with a real `ufw` program that hangs once, after it took the new rule.
+#[test]
+#[ignore = "waits in real time for a program that hangs"]
+fn a_hanging_ufw_keeps_no_candidate_past_its_time_and_gives_its_rules_back() {
+    static PROGRAM: OnceLock<String> = OnceLock::new();
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let state = tempfile::tempdir().unwrap();
+    let path = |name: &str| state.path().join(name);
+    let script = format!(
+        r#"#!/bin/sh
+cd {} || exit 1
+case "$1" in
+status) echo "Status: active" ;;
+show) cat rules ;;
+allow) echo "ufw $*" | sed "s/comment \(.*\)/comment '\1'/" >> rules
+    [ ! -e hang ] || {{ rm hang; exec sleep 60; }} ;;
+--force) shift 2; grep -v "$(echo "$*" | sed 's/.*comment //')" rules > next; mv next rules ;;
+esac
+"#,
+        state.path().display()
+    );
+    fs::write(path("ufw"), script).unwrap();
+    fs::set_permissions(path("ufw"), fs::Permissions::from_mode(0o755)).unwrap();
+    let foreign = "ufw allow from 192.0.2.7 to any port 9000\n";
+    fs::write(path("rules"), foreign).unwrap();
+    PROGRAM.set(path("ufw").display().to_string()).unwrap();
+
+    let kernel = TestKernel::confirmed_by(|_| Ok(()));
+    let mut host = kernel.host(&roles);
+    host.sync_ufw_cluster_lan = |prefix, allows, until| {
+        let ufw = PROGRAM.get().unwrap();
+        orbit_firewall::ufw_shim::sync_cluster_lan_with(ufw, prefix, allows, until)
+            .map_err(|error| error.to_string())
+    };
+    host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+    let peers = |last| vec![lan(last, ClusterLanProtocol::Udp, 51820)];
+    host.apply_snapshot(&only(snapshot(1, Vec::new(), peers(40))))
+        .unwrap();
+    let rules = || fs::read_to_string(path("rules")).unwrap();
+    let (table, before) = (kernel.ruleset(), rules());
+    assert!(before.starts_with(foreign) && before.contains("192.168.6.40"));
+
+    fs::write(path("hang"), "").unwrap();
+    host.limit = Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    let error = host
+        .apply_snapshot(&only(snapshot(2, Vec::new(), peers(41))))
+        .unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(error.code(), "firewall.unconfirmed", "{error}");
+    assert!(!path("hang").exists(), "it did hang");
+    assert!(took >= host.limit, "{took:?}");
+    assert!(took < host.limit + Duration::from_secs(2), "{took:?}");
+    assert_eq!((kernel.ruleset(), rules()), (table, before));
+    assert_eq!(kernel.applied(&roles).unwrap().revision, 1);
+    // The same change goes through once nothing hangs, and leaves the rule that is not Orbit's.
+    host.limit = super::LIMIT;
+    host.apply_snapshot(&only(snapshot(2, Vec::new(), peers(41))))
+        .unwrap();
+    assert!(rules().starts_with(foreign) && rules().contains("192.168.6.41"));
+    assert!(!rules().contains("192.168.6.40"));
 }

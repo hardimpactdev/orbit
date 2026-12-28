@@ -502,7 +502,7 @@ pub mod action {
     pub const NODE_SETUP: &str = "node.setup";
     /// Params `{"roles": [...], "full": bool}`. Converges each named role (`node.role_converge`), in
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
-    /// and the node's fresh state digest.
+    /// and the node's fresh state digest. [`crate::firewall::confirm::RETRY_PARAM`] comes with an operator's converge.
     pub const NODE_CONVERGE: &str = "node.converge";
     /// Read-only VMPal inspection, refresh and fenced cleanup. See [`crate::provider_template`].
     pub const PROVIDER_TEMPLATE_INSPECT: &str = "provider_template.inspect";

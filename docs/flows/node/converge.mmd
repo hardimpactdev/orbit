@@ -253,7 +253,7 @@ sequenceDiagram
       %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the snapshot's rules, transport ports and Cluster LAN peers. The snapshot names no message bus port: a `bus` node opens its fixed `4470/udp`
       %%> - an order with a lower revision, or the applied one with other content, fails; a repeat only repairs the table
       %%> - waits up to 60 seconds for another firewall change on the node, then fails with `firewall.busy`
-      %%> - a table equal to the confirmed one needs no confirmation. A converge also tries a table again that the Hub did not confirm before
+      %%> - a table equal to the confirmed one needs no confirmation. A converge that an operator starts (`retry_firewall`) also tries the node's roles and ports again that the Hub did not confirm before. Any other converge leaves them and takes only the snapshot
       %%> - installs the observation table of `firewall:audit` when it is missing or differs; a failure there is only logged
       opt The table differs from the confirmed one
         Note over N: Record and load the changed table<br/>the confirmed one stays saved
@@ -270,7 +270,7 @@ sequenceDiagram
           Note over N: Load the confirmed table again<br/>firewall.unconfirmed
           %%> Failure:
           %%> - the converge fails, and the node keeps the confirmed policy, also after a reboot; on a shared host the confirmed Cluster LAN rules in `ufw` come back too
-          %%> - the node reports the drift `firewall.unconfirmed` while its own roles or ports still ask for another table. It does not try them again by itself; the next converge does
+          %%> - the node reports the drift `firewall.unconfirmed` while its own roles or ports still ask for another table. It does not try them again by itself; the next converge an operator starts does
         end
       end
       Note over N: Reclaim Linux runtime downloads under the role lock

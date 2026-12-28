@@ -283,7 +283,11 @@ fn parse_unowned_cluster_lan(line: &str) -> Option<UnownedRule> {
     })
 }
 
-fn sync_cluster_lan_with(
+/// [`sync_cluster_lan`] with the program `ufw`.
+///
+/// # Errors
+/// As [`sync_cluster_lan`].
+pub fn sync_cluster_lan_with(
     ufw: &str,
     prefix: &str,
     allows: &[ClusterLanAllow],
