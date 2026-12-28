@@ -947,6 +947,54 @@ async fn a_hold_settled_by_a_repeated_cancel_does_not_strand_it_after_a_restart(
     assert_eq!(calls_of(&fake, "preserve_task_branch"), 1);
 }
 
+/// The repeated cancel spent its wake, found the work safe and cleared the old hold, and the Instance slept again while
+/// GitHub closed the pull request. The last check cannot read it: it holds the task anew, so that the reconciliation of
+/// the closed pull request leaves it to a person.
+#[laravel::test(app = app)]
+async fn an_instance_that_sleeps_while_the_pull_request_closes_is_held_anew(_app: Application) {
+    let (task, fake) = waiting("awake").await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(checkout(&|work| work["stashes"] = json!(1))));
+    requested(&fake, task, b"").await;
+    held_open(&fake, task, "1 stash(es)").await;
+
+    *fake.work_reply.lock().unwrap() = Some(Ok(unpublished(OTHER)));
+    *fake.power.lock().unwrap() = "asleep";
+    let sleeper = Arc::clone(&fake);
+    *queue().await.during_close.lock().unwrap() = Some(Box::new(move || {
+        *sleeper.power.lock().unwrap() = "asleep";
+    }));
+    requested(&fake, task, b"").await;
+    assert_eq!(queue().await.closed.lock().unwrap().len(), 1);
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    assert_eq!(calls_of(&fake, "instance_destroy"), 0);
+    let shown = tasks::find(task).await.unwrap().attention;
+    let shown = shown.expect("the last check records its own hold");
+    assert_eq!(shown.reason, AttentionReason::UnsavedWork);
+    let message = shown.message.unwrap();
+    assert!(message.contains("the task instance sleeps"), "{message}");
+
+    let closed = Some(Ok(PullRequestState::ClosedUnmerged));
+    queue().await.state.lock().unwrap().clone_from(&closed);
+    queue()
+        .await
+        .cancellable
+        .lock()
+        .unwrap()
+        .clone_from(&closed);
+    let cancels = operations_of(&fake, lifecycle::CANCEL);
+    for _ in 0..3 {
+        crate::merged::after_close(fake.host(), task).await.unwrap();
+        settle(&fake).await;
+    }
+    assert_eq!(operations_of(&fake, lifecycle::CANCEL), cancels);
+
+    // A person who asks again gets another wake, and the cancel ends with what was kept before.
+    requested(&fake, task, b"").await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 2);
+    assert_eq!(calls_of(&fake, "preserve_task_branch"), 1);
+    assert_eq!(status(task).await, TaskStatus::Cancelled);
+}
+
 /// Force proves nothing safe, so what an earlier cancel found stays on the task until it ends.
 #[laravel::test(app = app)]
 async fn a_forced_cancel_that_fails_keeps_the_hold_it_skipped(_app: Application) {

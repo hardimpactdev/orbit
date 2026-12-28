@@ -3018,21 +3018,22 @@ async fn run(
         },
         None => None,
     };
-    let guard = async || match instance {
+    let guard = async |task: &Row| match instance {
         Some((binding, instance)) if check != teardown::Check::Skip => {
-            teardown::guard(worker, &task, binding, instance, end, check).await
+            teardown::guard(worker, task, binding, instance, end, check).await
         }
         _ => Ok(()),
     };
-    guard().await?;
+    guard(&task).await?;
     if cancels && check != teardown::Check::Skip {
         // An earlier hold is settled. It must not outlive a restart after the close: the reconciliation of the closed
         // pull request finishes this cancel, and leaves a held one to a person.
         teardown::release_hold(id).await?;
     }
     if cancels && settle_pull_request(worker, &task, PullRequestStep::Close).await? {
-        // An agent may have committed while GitHub closed the pull request.
-        guard().await?;
+        // An agent may have committed while GitHub closed the pull request. The task is read again too: the hold it was
+        // loaded with is cleared, and a guard that still saw it would refuse without recording its own.
+        guard(&group(id).await?).await?;
     }
     if let Some((_, instance)) = instance {
         // Nothing can hold the end any more: the Project's reservation goes now, before the slow removal of the
