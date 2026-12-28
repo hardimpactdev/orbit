@@ -536,7 +536,7 @@ function audit(view, tones) {
       const icon = item.querySelector("svg, img");
       if (!icon || !visible(item) || item.closest("[data-prose]") || item.closest("[popover], [role=menu]")) continue;
       const { height } = item.getBoundingClientRect();
-      if (height < 56 && Math.abs(height - 44) > 1) fail("row", `${round(height)}px high, not 44px`, item);
+      if (height < 56 && Math.abs(height - 44) > 0.5) fail("row", `${round(height)}px high, not 44px`, item);
     }
     facts.tabs = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
       const count = tab.querySelector("span");

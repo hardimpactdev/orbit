@@ -71,6 +71,13 @@ button.mc-row .mc-row-title {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Its 13px letters would make the line 21px high. Taken off the baseline and put back by hand they
+   stand on it, and the line stays 20px. */
+.mc-row-title > .mc-row-detail {
+  position: relative;
+  top: 1px;
+  vertical-align: top;
+}
 .mc-row-gap {
   word-spacing: 4px;
 }
@@ -91,10 +98,7 @@ button.mc-row .mc-row-title {
   height: 20px;
   vertical-align: top;
 }
-/* Its letters stand elsewhere on their line than the text's: a box of its own keeps the line 20px. */
 .mc-row :is(.mc-row-detail, .mc-row-note) code {
-  display: inline-block;
-  vertical-align: top;
   font-family: "JetBrains Mono", ui-monospace, monospace;
   font-size: 12px;
 }
