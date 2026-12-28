@@ -837,6 +837,14 @@ async fn serve_route(
     }
 }
 
+/// The next connection and its peer.
+async fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let (client, peer) = listener.accept().await?;
+    #[cfg(test)]
+    let peer = fake::named_peer(peer);
+    Ok((client, peer))
+}
+
 /// Accepts connections until `stop`, then drops the listener and every connection it carries. With `track` (a Remote
 /// Control route: its [`Peers`] and Instance) each connection is recorded with its peer, so [`Routes::drop_peer`] can
 /// cancel it, and a peer a drop refuses is closed at once.
@@ -850,7 +858,7 @@ async fn serve(
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
-            accepted = listener.accept() => match accepted {
+            accepted = accept(&listener) => match accepted {
                 Ok((client, peer)) => match &track {
                     None => {
                         connections.spawn(carry(client, forward));
@@ -956,9 +964,7 @@ pub(crate) mod fake {
         static WITHHELD: OnceLock<bool> = OnceLock::new();
         *WITHHELD.get_or_init(|| {
             std::env::var_os("ORBIT_TEST_ROUTES_ON_LOOPBACK").is_some()
-                || !private_addresses()
-                    .iter()
-                    .any(|(_, addr)| refuses_a_closed_port(*addr) && accepts(*addr))
+                || !private_addresses().iter().any(|(_, addr)| usable(*addr))
         })
     }
 
@@ -978,6 +984,19 @@ pub(crate) mod fake {
                 .port()
         });
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    }
+
+    /// The peers [`connect_from`] speaks for from loopback, by the client socket's own address.
+    static NAMED_PEERS: Mutex<Option<HashMap<SocketAddr, Ipv4Addr>>> = Mutex::new(None);
+
+    /// The peer a connection from `peer` stands for: the one [`connect_from`] named for it, else `peer` itself.
+    pub(super) fn named_peer(peer: SocketAddr) -> SocketAddr {
+        let named = NAMED_PEERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .remove(&peer);
+        named.map_or(peer, |ip| SocketAddrV4::new(ip, peer.port()).into())
     }
 
     /// `at` with a port the host picks now, when it is placed elsewhere and names none.
@@ -1213,14 +1232,11 @@ pub(crate) mod fake {
     /// A private, non-loopback IPv4 address of this host that stands in for the Orbit tunnel address, with its
     /// interface. Loopback cannot stand in: VMPal's forward holds `127.0.0.1` on the same port.
     ///
-    /// The first private address that delivers connections and refuses a closed port is taken, whatever order the host
-    /// lists its interfaces in. A host's own WireGuard tunnel address may drop a connection to a closed port. When no
-    /// address does both, any will do: [`placed`] keeps the tests' sockets off it.
+    /// The first [`usable`] private address is taken, whatever order the host lists its interfaces in. When there is
+    /// none, any will do: [`placed`] keeps the tests' sockets off it.
     pub(crate) fn stand_in() -> Option<(String, Ipv4Addr)> {
         let private = private_addresses();
-        let usable = private
-            .iter()
-            .find(|(_, addr)| refuses_a_closed_port(*addr) && accepts(*addr));
+        let usable = private.iter().find(|(_, addr)| usable(*addr));
         let found = usable.or(private.first()).cloned();
         if found.is_none() {
             eprintln!(
@@ -1237,13 +1253,27 @@ pub(crate) mod fake {
             .collect()
     }
 
-    /// Whether a listener of this process on `addr` gets a connection made to it. A firewall can complete the handshake
-    /// and still withhold the connection from the listener, so only the accept counts.
+    /// Whether the tests can prove a route on `addr` itself: it delivers a connection from each source address they
+    /// connect from, loopback and `addr`, and refuses a closed port. A host's own WireGuard tunnel address may drop a
+    /// connection to a closed port.
+    fn usable(addr: Ipv4Addr) -> bool {
+        refuses_a_closed_port(addr)
+            && accepts_from(Ipv4Addr::LOCALHOST, addr)
+            && accepts_from(addr, addr)
+    }
+
+    /// Whether a listener of this process on `addr` gets a connection made to it.
     pub(crate) fn accepts(addr: Ipv4Addr) -> bool {
+        accepts_from(Ipv4Addr::UNSPECIFIED, addr)
+    }
+
+    /// Whether a listener of this process on `addr` gets a connection made to it from `from`. A firewall can complete the
+    /// handshake and still withhold the connection from the listener, so only the accept counts.
+    fn accepts_from(from: Ipv4Addr, addr: Ipv4Addr) -> bool {
         let accepted = || -> std::io::Result<bool> {
             let listener = TcpListener::bind((addr, 0))?;
             listener.set_nonblocking(true)?;
-            let _client = TcpStream::connect_timeout(&listener.local_addr()?, FREE_WAIT)?;
+            let _client = connect_bound(from, listener.local_addr()?, Some(FREE_WAIT), |_| ())?;
             let deadline = Instant::now() + FREE_WAIT;
             while Instant::now() < deadline {
                 match listener.accept() {
@@ -1486,23 +1516,56 @@ pub(crate) mod fake {
 
     /// A connection to `at` from source address `from`, so the route sees `from` as its peer.
     ///
+    /// macOS routes no other address of the host to loopback. So where the host has `at` [`placed`] on loopback, the
+    /// connection comes from there too, and [`named_peer`] gives the route the peer it stands for.
+    ///
     /// # Errors
     /// The host cannot bind `from` or connect it; [`retry_taken_port`] says when the test starts again.
     pub(crate) fn connect_from(from: Ipv4Addr, at: SocketAddrV4) -> std::io::Result<TcpStream> {
-        let failed = |call: &str, e: std::io::Error| {
-            std::io::Error::new(e.kind(), format!("{call} from {from} to {at}: {e}"))
-        };
+        let to = placed(at);
+        if to == at || from.is_loopback() {
+            return connect_bound(from, to.into(), None, |_| ());
+        }
+        // The host must still have the address, as when the connection came from it.
+        TcpListener::bind((from, 0)).map_err(|e| failed("bind", from, at.into(), e))?;
+        connect_bound(Ipv4Addr::LOCALHOST, to.into(), None, |client| {
+            NAMED_PEERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_default()
+                .insert(client, from);
+        })
+    }
+
+    fn failed(call: &str, from: Ipv4Addr, to: SocketAddr, e: std::io::Error) -> std::io::Error {
+        std::io::Error::new(e.kind(), format!("{call} from {from} to {to}: {e}"))
+    }
+
+    /// Connects from `from` to `to`, within `limit`. `bound` gets the socket's own address before it connects.
+    fn connect_bound(
+        from: Ipv4Addr,
+        to: SocketAddr,
+        limit: Option<Duration>,
+        bound: impl FnOnce(SocketAddr),
+    ) -> std::io::Result<TcpStream> {
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
+            .enable_all()
             .build()
             .expect("runtime");
         let stream = runtime.block_on(async {
             let socket = TcpSocket::new_v4()?;
             socket
                 .bind(SocketAddrV4::new(from, 0).into())
-                .map_err(|e| failed("bind", e))?;
-            let stream = socket.connect(placed(at).into()).await;
-            stream.map_err(|e| failed("connect", e))?.into_std()
+                .map_err(|e| failed("bind", from, to, e))?;
+            bound(socket.local_addr()?);
+            let connecting = socket.connect(to);
+            let stream = match limit {
+                Some(limit) => tokio::time::timeout(limit, connecting).await?,
+                None => connecting.await,
+            };
+            stream
+                .map_err(|e| failed("connect", from, to, e))?
+                .into_std()
         })?;
         stream.set_nonblocking(false)?;
         Ok(stream)
@@ -1886,6 +1949,11 @@ mod tests {
     // descriptor until exec or exit. Run each case alone so the release checks
     // still require an immediate bind, with no grace period or retries.
     fn isolated_udp_test(check: fn()) {
+        isolated_test(&[], check);
+    }
+
+    /// Runs `check` as the calling test in a process of its own, with `settings` as its environment.
+    fn isolated_test(settings: &[(&str, &str)], check: fn()) {
         const CHILD: &str = "ORBIT_TEST_UDP_RELAY_CHILD";
         let thread = std::thread::current();
         let name = thread.name().expect("libtest test name");
@@ -1895,6 +1963,7 @@ mod tests {
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
+            .envs(settings.iter().copied())
             .env(CHILD, name)
             .args(["--exact", name])
             .output()
@@ -3222,6 +3291,36 @@ mod tests {
             failures[0].starts_with("bind from 192.0.2.1"),
             "{failures:?}"
         );
+    }
+
+    /// A Mac whose firewall withholds its private addresses has every endpoint on loopback, which macOS reaches from no
+    /// other address of the host. The peers are still told apart there. Linux would route both, so the source is checked.
+    #[test]
+    fn peers_are_told_apart_where_the_host_withholds_private_addresses() {
+        isolated_test(&[("ORBIT_TEST_ROUTES_ON_LOOPBACK", "1")], || {
+            retry_taken_port(|| {
+                let Some((_, listen)) = stand_in() else {
+                    return Ok(());
+                };
+                let routes = routes_for(listen);
+                let key = Key::remote_control(7);
+                let (_rc, at) = open_claimed_guest(&routes, listen, key, "env", &[TOKEN]);
+                let mut a = open_stream_from(PEER_A, at, TOKEN)?;
+                let mut b = open_stream_from(listen, at, TOKEN)?;
+                for stream in [&a, &b] {
+                    assert_eq!(stream.local_addr()?.ip(), Ipv4Addr::LOCALHOST);
+                    assert_eq!(stream.peer_addr()?.ip(), Ipv4Addr::LOCALHOST);
+                }
+                assert_eq!(routes.drop_peer(Some(7), listen), 1);
+                assert!(ended(&mut b), "the named peer's connection closes");
+                assert_eq!(echo(&mut a, b"other peer"), b"other peer");
+                assert!(refused_from(listen, at, TOKEN)?);
+                assert_eq!(routes.drop_peer(Some(7), PEER_A), 1);
+                assert!(ended(&mut a));
+                routes.close(7);
+                Ok(())
+            });
+        });
     }
 
     #[test]
