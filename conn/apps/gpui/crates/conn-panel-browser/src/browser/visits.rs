@@ -7,8 +7,15 @@
 //! Back, forward, reload, a warm start and a restored tab never record. Redirects and the pages a
 //! site sends the user through (an auth callback) are not addresses the user opened, so Chromium's
 //! final URL is never recorded. It only supplies a title, and only for the opened address.
+//!
+//! Whether the opened address loaded is another fact than that it was opened: only a page Chromium
+//! finished at exactly that address, with a success status, confirms the visit for completion.
 
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use conn_web::{LoadOutcome, LoadReport, LoadSignal, LoadStamp, PageLoadState};
+
+use super::history::completable_url;
 
 /// `PENDING_MAX_PER_THREAD`: visits kept while the panel's project is not known yet.
 const PENDING_MAX: usize = 10;
@@ -19,6 +26,8 @@ pub(super) struct Visit {
     pub(super) url: String,
     /// Unix milliseconds.
     pub(super) at_ms: i64,
+    /// Its page loaded while the visit waited for the project.
+    pub(super) confirmed: bool,
 }
 
 /// The loaded page whose title follows, and the title last sent for it.
@@ -38,6 +47,8 @@ pub(super) struct VisitTracker {
     /// The address last opened, which the page's title belongs to.
     opened: Option<String>,
     watched: Option<Watched>,
+    /// Which of Chromium's load reports belong to the load asked for last.
+    load: PageLoadState,
 }
 
 impl VisitTracker {
@@ -69,6 +80,7 @@ impl VisitTracker {
     /// The panel accepted a navigation to `url`. Returns the visit to record now, or `None` for
     /// an address that is not a web page, or one held until the project is known.
     pub(super) fn opened(&mut self, url: &str, at_ms: i64) -> Option<Visit> {
+        self.load_asked();
         self.watched = None;
         if !is_web_url(url) {
             self.opened = None;
@@ -78,6 +90,7 @@ impl VisitTracker {
         let visit = Visit {
             url: url.to_owned(),
             at_ms,
+            confirmed: false,
         };
         if self.project_key.is_some() {
             Some(visit)
@@ -94,8 +107,46 @@ impl VisitTracker {
     /// again after eviction. Nothing is recorded, and no title follows: there is no opened
     /// address for one to belong to.
     pub(super) fn restored(&mut self) {
+        self.load_asked();
         self.opened = None;
         self.watched = None;
+    }
+
+    /// The panel asks Chromium for a page: reports of the load before it are late from now on.
+    pub(super) fn load_asked(&mut self) {
+        self.load.begin_attempt();
+    }
+
+    /// Stamps the view's load callbacks with the load they answer.
+    pub(super) fn load_stamp(&self) -> LoadStamp {
+        self.load.stamp()
+    }
+
+    /// Takes one of Chromium's load reports. Returns the opened address when the report says its
+    /// page loaded and the project is known; a visit that waits for the project remembers it.
+    /// `status` must be a success: a failed, redirected, replaced or hidden address
+    /// ([`completable_url`]) confirms nothing.
+    pub(super) fn load_reported(&mut self, report: LoadReport) -> Option<String> {
+        let succeeded = matches!(
+            &report.signal,
+            LoadSignal::Finished { status, .. } if (200..400).contains(status)
+        );
+        let Some(LoadOutcome::Loaded { url }) = self.load.apply(report) else {
+            return None;
+        };
+        let opened = self.opened.as_deref()?;
+        // Chromium hides userinfo from the page's address, so the opened one is checked too.
+        let page = completable_url(&url)?;
+        if !succeeded || completable_url(opened)? != page {
+            return None;
+        }
+        if self.project_key.is_some() {
+            return Some(page);
+        }
+        if let Some(visit) = self.pending.iter_mut().rfind(|visit| visit.url == opened) {
+            visit.confirmed = true;
+        }
+        None
     }
 
     /// The main frame began a new document: the last title no longer belongs to the page.
@@ -196,7 +247,8 @@ mod tests {
             tracker.opened(OPENED, 7),
             Some(Visit {
                 url: OPENED.to_owned(),
-                at_ms: 7
+                at_ms: 7,
+                confirmed: false,
             })
         );
     }
@@ -345,5 +397,123 @@ mod tests {
         tracker.opened("http://localhost:4000", 2);
         assert!(!tracker.is_watching());
         assert_eq!(tracker.title_for(PAGE, "Dev"), None);
+    }
+
+    fn report(tracker: &mut VisitTracker, signal: LoadSignal) -> Option<String> {
+        let report = tracker.load_stamp().report(signal);
+        tracker.load_reported(report)
+    }
+
+    fn finished(url: &str, status: i32) -> LoadSignal {
+        LoadSignal::Finished {
+            url: url.to_owned(),
+            status,
+        }
+    }
+
+    fn failed(url: &str, code: i32, main_frame: bool) -> LoadSignal {
+        LoadSignal::Failed {
+            error: conn_web::LoadError {
+                url: url.to_owned(),
+                code,
+                text: String::new(),
+            },
+            main_frame,
+        }
+    }
+
+    /// Opens `opened`, then reports a document that started and finished at `page`.
+    fn load(tracker: &mut VisitTracker, opened: &str, page: &str, status: i32) -> Option<String> {
+        tracker.opened(opened, 1);
+        assert_eq!(report(tracker, LoadSignal::Started), None);
+        report(tracker, finished(page, status))
+    }
+
+    #[test]
+    fn only_successful_final_visits_qualify() {
+        let mut tracker = ready();
+        assert_eq!(
+            load(&mut tracker, OPENED, PAGE, 200).as_deref(),
+            Some(PAGE),
+            "the opened address loaded"
+        );
+
+        // Typed or opened only: no page, or one that has not finished.
+        tracker.opened(OPENED, 2);
+        assert_eq!(report(&mut tracker, LoadSignal::Started), None);
+
+        // A redirect: the opened address is not the page, and the page was not opened.
+        assert_eq!(
+            load(&mut tracker, OPENED, "http://localhost:3000/login", 200),
+            None
+        );
+        // HTTP errors, and an answer without a status.
+        for status in [400, 404, 500, 503, 0, -1] {
+            assert_eq!(load(&mut tracker, OPENED, PAGE, status), None, "{status}");
+        }
+        // Network and TLS errors, whose error page then finishes at the same address.
+        for code in [-102, -201] {
+            tracker.opened(OPENED, 3);
+            assert_eq!(report(&mut tracker, failed(PAGE, code, true)), None);
+            assert_eq!(report(&mut tracker, LoadSignal::Started), None);
+            assert_eq!(report(&mut tracker, finished(PAGE, 200)), None, "{code}");
+        }
+        // A subframe's failure is not the page's, and its success is never reported.
+        tracker.opened(OPENED, 4);
+        report(&mut tracker, LoadSignal::Started);
+        report(&mut tracker, failed("https://ad.test/", -102, false));
+        assert!(report(&mut tracker, finished(PAGE, 200)).is_some());
+
+        // Callbacks of the load before this one, whichever address they name.
+        tracker.opened(OPENED, 5);
+        let stamp = tracker.load_stamp();
+        let late = [LoadSignal::Started, finished(PAGE, 200)].map(|signal| stamp.report(signal));
+        tracker.opened(OPENED, 6);
+        for report in late {
+            assert_eq!(tracker.load_reported(report), None);
+        }
+        assert_eq!(
+            report(&mut tracker, finished(PAGE, 200)),
+            None,
+            "an end without its start is late too"
+        );
+
+        // A restored tab opens nothing.
+        tracker.restored();
+        report(&mut tracker, LoadSignal::Started);
+        assert_eq!(report(&mut tracker, finished(PAGE, 200)), None);
+
+        // A retry of the opened address that works is a success.
+        tracker.opened(OPENED, 7);
+        report(&mut tracker, failed(PAGE, -102, true));
+        tracker.load_asked();
+        report(&mut tracker, LoadSignal::Started);
+        assert!(report(&mut tracker, finished(PAGE, 200)).is_some());
+    }
+
+    #[test]
+    fn an_address_with_something_to_hide_never_qualifies() {
+        let mut tracker = ready();
+        for (opened, page) in [
+            // Chromium names the page without the userinfo it was opened with.
+            ("https://user:pw@a.test/", "https://a.test/"),
+            ("https://a.test/?tab=1", "https://a.test/?tab=1"),
+            ("https://a.test/?token=synthetic", "https://a.test/"),
+            ("https://a.test/#part", "https://a.test/#part"),
+            ("https://a.test/reset/x9", "https://a.test/reset/x9"),
+            ("https://a.test/", "https://a.test/?tab=1"),
+        ] {
+            assert_eq!(load(&mut tracker, opened, page, 200), None, "{opened}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_loads_before_the_project_is_known_confirms_its_waiting_visit() {
+        let mut tracker = VisitTracker::default();
+        tracker.opened("https://a.test/failed", 1);
+        assert_eq!(load(&mut tracker, OPENED, PAGE, 200), None);
+        let flushed = tracker.set_context(Some("env:/repo".to_owned()), None);
+        let confirmed: Vec<bool> = flushed.iter().map(|visit| visit.confirmed).collect();
+        assert_eq!(confirmed, [false, true]);
     }
 }

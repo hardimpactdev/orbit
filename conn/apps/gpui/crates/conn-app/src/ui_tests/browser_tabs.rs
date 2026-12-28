@@ -3,8 +3,8 @@
 use conn_client::ClientEvent;
 use conn_contract::from_json;
 use conn_state::ThreadShell;
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
 use serde_json::json;
 
 use super::{mount_app, mount_two_thread_app, open_thread_browser, press, render_frames};
@@ -367,6 +367,194 @@ fn cmd_t_does_nothing_while_settings_is_open(cx: &mut TestAppContext) {
         menu_open(cx),
         "with Settings closed, Cmd+T opens the + menu"
     );
+}
+
+/// The shown thread's Browser tabs, and its active tab.
+fn open_browser_tabs(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<crate::app::ConnMacApp>,
+) -> (
+    Vec<conn_state::BrowserTabId>,
+    Option<conn_state::PanelSurface>,
+) {
+    cx.read(|cx| {
+        let tabs = app.read(cx).right_panel_tabs();
+        (tabs.browser_ids().collect(), tabs.active().cloned())
+    })
+}
+
+/// `Cmd+T` in a page or its address field adds one Browser tab on Recently used, with its address
+/// field ready for typing. The tab it was pressed in keeps its page.
+#[gpui_kit::test]
+fn cmd_t_opens_focused_browser_from_page_and_address(cx: &mut TestAppContext) {
+    use conn_state::PanelSurface;
+    const PAGE: &str = "https://source.cmd-t.test/";
+    for declarative in [true, false] {
+        let _mode = crate::panels::set_test_declarative_browser_enabled(Some(declarative));
+        let (window, app) = super::browser_history::mount_cloned_app(cx, "history-test/cmd-t");
+        let (source, page) = open_thread_browser(cx, window, &app, "thread-selected");
+        let key = cx.update(|cx| {
+            let page = page.upgrade().expect("the page is alive");
+            page.update(cx, |page, cx| {
+                page.navigate(PAGE, cx);
+                page.load_for_test(PAGE, 200);
+                page.history_context_for_test().expect("a project")
+            })
+        });
+        render_frames(cx, window);
+        let history = || crate::panels::BrowserPanelHandle::history_for_test(&key);
+        let visits = history();
+
+        for from_address in [false, true] {
+            let case = format!("declarative {declarative}, address {from_address}");
+            let (before, _) = open_browser_tabs(cx, &app);
+            let input = super::browser_history::address_input(cx, &app, &page);
+            cx.update_window(window, |_, window, cx| {
+                if from_address {
+                    input.update(cx, |input, cx| {
+                        input.focus(window, cx);
+                        input.select_all(window, cx);
+                    });
+                    window.input("source", cx);
+                } else {
+                    let page = page.upgrade().expect("the page is alive");
+                    page.update(cx, |page, cx| page.focus_for_test(window, cx));
+                }
+                window.render_frame(cx);
+            })
+            .expect("window");
+            render_frames(cx, window);
+            cx.update_window(window, |_, window, cx| {
+                let offered = window.try_find("browser-completions").is_some();
+                assert_eq!(offered, from_address, "{case}");
+                // The next keys come with no frame drawn in between.
+                window.key_down("cmd-t", false, cx);
+                window.input("new", cx);
+                window.render_frame(cx);
+            })
+            .expect("window");
+            render_frames(cx, window);
+
+            let (tabs, active) = open_browser_tabs(cx, &app);
+            assert_eq!(tabs.len(), before.len() + 1, "{case}: one tab");
+            let fresh = *tabs.last().expect("the new tab");
+            assert!(!before.contains(&fresh), "{case}");
+            assert_eq!(active, Some(PanelSurface::Browser(fresh)), "{case}");
+            assert!(
+                !cx.read(|cx| app.read(cx).right_panel_add_menu_open_for_test()),
+                "{case}: no add menu"
+            );
+            let fresh_page = cx
+                .read(|cx| app.read(cx).browser_weak_for_test(fresh, cx))
+                .expect("the new tab has a browser");
+            let input = super::browser_history::address_input(cx, &app, &fresh_page);
+            assert_eq!(cx.read(|cx| input.read(cx).value().to_string()), "new");
+            cx.update_window(window, |_, window, cx| {
+                assert!(input.focus_handle(cx).is_focused(window), "{case}");
+                assert!(window.try_find("browser-completions").is_none(), "{case}");
+                assert!(window.try_find("browser-recent-page").is_some(), "{case}");
+            })
+            .expect("window");
+            let shown = |cx: &mut TestAppContext, tab| {
+                cx.read(|cx| app.read(cx).browser_target_for_test(tab, cx))
+            };
+            assert_eq!(shown(cx, fresh).as_deref(), Some("about:blank"), "{case}");
+            assert_eq!(history(), visits, "{case}: no visit");
+
+            // Back in the tab it was pressed in.
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.select_right_panel_surface(PanelSurface::Browser(source), cx)
+                })
+            });
+            render_frames(cx, window);
+            assert_eq!(shown(cx, source).as_deref(), Some(PAGE), "{case}");
+            assert_eq!(
+                cx.read(|cx| app.read(cx).browser_weak_for_test(source, cx))
+                    .and_then(|page| page.upgrade())
+                    .map(|page| page.entity_id()),
+                page.upgrade().map(|page| page.entity_id()),
+                "{case}: the same page"
+            );
+        }
+    }
+}
+
+/// `Cmd+T` does what it did wherever a Browser tab does not have the keyboard.
+#[gpui_kit::test]
+fn cmd_t_preserves_other_contexts(cx: &mut TestAppContext) {
+    let (window, app) = mount_two_thread_app(cx);
+    let (_, page) = open_thread_browser(cx, window, &app, "thread-selected");
+    let menu_open =
+        |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).right_panel_add_menu_open_for_test());
+    let focus_page = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            let page = page.upgrade().expect("the page is alive");
+            page.update(cx, |page, cx| page.focus_for_test(window, cx));
+            window.render_frame(cx);
+        })
+        .expect("window");
+    };
+    let before = open_browser_tabs(cx, &app);
+
+    // The chat beside a shown Browser tab: the + menu.
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    cx.update_window(window, |_, window, cx| {
+        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        window.render_frame(cx);
+    })
+    .expect("window");
+    press(cx, window, "cmd-t");
+    assert!(menu_open(cx), "from the chat");
+    // With the menu open the shortcut changes nothing.
+    press(cx, window, "cmd-t");
+    assert!(menu_open(cx));
+    assert_eq!(open_browser_tabs(cx, &app), before);
+    press(cx, window, "escape");
+    assert!(!menu_open(cx));
+
+    // An overlay over a page that had the keyboard.
+    focus_page(cx);
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.open_settings(window, cx));
+        window.render_frame(cx);
+    })
+    .expect("window");
+    press(cx, window, "cmd-t");
+    assert!(!menu_open(cx), "behind Settings");
+    assert_eq!(open_browser_tabs(cx, &app), before);
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.open_settings(window, cx));
+        window.render_frame(cx);
+    })
+    .expect("window");
+
+    // A closed panel whose page had the keyboard.
+    focus_page(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+    press(cx, window, "cmd-t");
+    assert!(!menu_open(cx), "with the panel closed");
+    assert_eq!(open_browser_tabs(cx, &app), before);
+    cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+    render_frames(cx, window);
+
+    // The terminal keeps the key.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_right_panel_tab(conn_state::RightPanelTab::Terminal, cx)
+        })
+    });
+    render_frames(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        let right = app.read(cx).right_panel_for_test().read(cx);
+        let terminal = right.terminal_entity().focus_handle(cx);
+        window.focus(&terminal, cx);
+        window.render_frame(cx);
+    })
+    .expect("window");
+    press(cx, window, "cmd-t");
+    assert!(!menu_open(cx), "in the terminal");
+    assert_eq!(open_browser_tabs(cx, &app).0, before.0);
 }
 
 /// Browsers parked in tabs that do not show stay live up to a cap; past it the least recently

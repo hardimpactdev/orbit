@@ -534,6 +534,7 @@ mod tests {
             url: url.to_owned(),
             last_visited_at: NOW - ago_ms,
             title: title.map(str::to_owned),
+            completable: false,
         }
     }
 

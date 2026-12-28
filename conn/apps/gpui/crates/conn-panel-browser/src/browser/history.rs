@@ -12,6 +12,9 @@
 //! - `localhost`, `127.x.x.x`, `::1`, `0.0.0.0` and the environment's own host are one page.
 //!   The entry keeps the stable loopback spelling.
 //! - A project keeps its 50 newest pages, and the store keeps the 20 projects visited last.
+//!
+//! The address bar completes only pages marked [`HistoryEntry::completable`]: the opened address
+//! loaded, and [`completable_url`] found nothing in it to hide.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +26,8 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::watch;
 use url::Url;
+
+use crate::address_completion::complete;
 
 pub(crate) const MAX_ENTRIES_PER_PROJECT: usize = 50;
 pub(crate) const MAX_PROJECTS: usize = 20;
@@ -40,6 +45,9 @@ pub(crate) struct HistoryEntry {
     pub(crate) last_visited_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
+    /// The page loaded at exactly this address, so the address bar may complete it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) completable: bool,
 }
 
 type ByProject = BTreeMap<String, Vec<HistoryEntry>>;
@@ -108,6 +116,32 @@ impl BrowserHistory {
             .get(project_key)
             .map(|entries| entries.iter().take(limit).cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// The newest pages the address bar may complete `typed` to, at most `limit`.
+    pub(crate) fn completions(&self, project_key: &str, typed: &str, limit: usize) -> Vec<String> {
+        self.lock()
+            .get(project_key)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.completable && complete(typed, &entry.url).is_some())
+            .take(limit)
+            .map(|entry| entry.url.clone())
+            .collect()
+    }
+
+    /// The opened address `url` loaded. Its page may complete from now on. It never adds a page,
+    /// and a page kept under another spelling (a loopback alias, a redacted address) stays as it is.
+    pub(crate) fn confirm_visit(&self, project_key: &str, url: &str) {
+        let Some(url) = completable_url(url) else {
+            return;
+        };
+        self.mutate(|by_project| {
+            let entry = by_project
+                .get_mut(project_key)
+                .and_then(|entries| entries.iter_mut().find(|entry| entry.url == url));
+            entry.is_some_and(|entry| !std::mem::replace(&mut entry.completable, true))
+        });
     }
 
     /// Records a visit at `at_ms`. A page already in history moves up, and keeps its newer
@@ -405,6 +439,19 @@ pub(crate) fn normalize_history_url(raw: &str) -> Option<String> {
     (parsed.as_str().len() <= MAX_URL_LENGTH).then(|| parsed.into())
 }
 
+/// `raw` in canonical form when the address bar may offer it: an http(s) URL that history keeps
+/// whole. One with userinfo, a query, a fragment or a secret path segment is never offered, not
+/// even without that part, which would be another address than the one that loaded.
+pub(crate) fn completable_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let whole = parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && !parsed.path().contains(REDACTED_SEGMENT);
+    normalize_history_url(raw).filter(|kept| whole && kept == parsed.as_str())
+}
+
 /// `normalizeHostname`: lowercase, no IPv6 brackets, no trailing dots.
 fn normalize_hostname(host: &str) -> String {
     let lower = host.to_ascii_lowercase();
@@ -514,6 +561,8 @@ fn upsert_entry(
         _ => url.to_owned(),
     };
     let entry = HistoryEntry {
+        // Only the spelling that loaded is confirmed.
+        completable: existing.is_some_and(|entry| entry.completable && entry.url == stored_url),
         url: stored_url,
         last_visited_at,
         title: existing.and_then(|entry| entry.title.clone()),
@@ -607,7 +656,8 @@ fn migrate(raw: Option<&Value>) -> ByProject {
 }
 
 fn entry_from_json(candidate: &Value) -> Option<HistoryEntry> {
-    let url = normalize_history_url(candidate.get("url")?.as_str()?)?;
+    let raw = candidate.get("url")?.as_str()?;
+    let url = normalize_history_url(raw)?;
     let at = candidate.get("lastVisitedAt")?;
     let last_visited_at = at.as_i64().or_else(|| {
         at.as_f64()
@@ -622,10 +672,12 @@ fn entry_from_json(candidate: &Value) -> Option<HistoryEntry> {
         .and_then(Value::as_str)
         .filter(|title| !title.is_empty())
         .map(cap_title);
+    let confirmed = candidate.get("completable").and_then(Value::as_bool) == Some(true);
     Some(HistoryEntry {
         url,
         last_visited_at,
         title,
+        completable: confirmed && completable_url(raw).is_some(),
     })
 }
 
@@ -721,6 +773,7 @@ mod tests {
             url: url.to_owned(),
             last_visited_at: at,
             title: None,
+            completable: false,
         }
     }
 
@@ -1588,5 +1641,98 @@ mod tests {
         let migrated = migrate(Some(&serde_json::json!({ "p": pages })));
         assert_eq!(migrated["p"].len(), MAX_ENTRIES_PER_PROJECT);
         assert_eq!(migrated["p"][0].url, "http://p79.test/");
+    }
+
+    /// Eligibility is one flag beside the record. It lasts through a restart in its own project,
+    /// and nothing that hides a part of its address ever gets it.
+    #[test]
+    fn completion_survives_restart_in_project() {
+        const OTHER: &str = "env:/other";
+        let path = temp_file("completion.json");
+        let _ = std::fs::remove_file(&path);
+        // An older build's file: its rows stay recents and complete nothing.
+        let legacy = serde_json::json!({
+            "version": 1,
+            "byProjectKey": { KEY: [{ "url": "https://site.test/legacy", "lastVisitedAt": 1 }] }
+        });
+        std::fs::write(&path, legacy.to_string()).expect("the file is written");
+
+        let history = BrowserHistory::open(Some(path.clone()));
+        let tab = history.clone();
+        let loaded = |url: &str, at: i64| {
+            history.record_visit(KEY, url, at, None);
+            history.confirm_visit(KEY, url);
+        };
+        loaded("https://site.test/one", 2);
+        loaded("https://site.test/two", 3);
+        loaded("https://site.test/one", 4);
+        history.record_visit(KEY, "https://site.test/failed", 5, None);
+        history.record_visit(OTHER, "https://site.test/other", 6, None);
+        history.confirm_visit(OTHER, "https://site.test/other");
+        let hidden = [
+            "https://user:PASS-SECRET@site.test/userinfo",
+            "https://site.test/benign?tab=1",
+            "https://site.test/empty?",
+            "https://site.test/token?access_token=TOKEN-SECRET",
+            "https://site.test/fragment#part",
+            "https://site.test/reset/RESET-SECRET",
+            "https://site.test/reset/:redacted",
+        ];
+        for (url, at) in hidden.into_iter().zip(10..) {
+            loaded(url, at);
+        }
+        let revision = history.revision();
+        history.confirm_visit(KEY, "https://site.test/one");
+        history.confirm_visit(KEY, "https://site.test/never-opened");
+        assert_eq!(history.revision(), revision, "a page qualifies once");
+        history.flush();
+
+        let expected = ["https://site.test/one", "https://site.test/two"];
+        let restarted = BrowserHistory::open(Some(path.clone()));
+        for store in [&tab, &restarted] {
+            assert_eq!(store.completions(KEY, "site.test", 6), expected);
+            assert_eq!(store.completions(KEY, "site.test", 1), expected[..1]);
+            assert_eq!(
+                store.completions(OTHER, "site.test", 6),
+                ["https://site.test/other"]
+            );
+            assert!(store.completions("env:/none", "site.test", 6).is_empty());
+            let recents = urls(store, KEY);
+            for url in ["https://site.test/legacy", "https://site.test/failed"] {
+                assert!(recents.contains(&url.to_owned()), "{url} stays a recent");
+            }
+        }
+
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for secret in ["PASS-SECRET", "TOKEN-SECRET", "RESET-SECRET"] {
+            assert!(!text.contains(secret), "{secret} saved: {text}");
+        }
+        assert_eq!(text.matches("completable").count(), 3, "{text}");
+        assert_eq!(text.matches("https://site.test/one").count(), 1, "{text}");
+
+        // A new success qualifies the older build's row, and the bounds hold.
+        restarted.confirm_visit(KEY, "https://site.test/legacy");
+        assert_eq!(restarted.completions(KEY, "site.test/leg", 6).len(), 1);
+        for at in 100..160 {
+            restarted.record_visit(KEY, &format!("https://new.test/{at}"), at, None);
+        }
+        assert!(restarted.completions(KEY, "site.test", 6).is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A page kept under another spelling than the one that loaded is not offered.
+    #[test]
+    fn a_loopback_alias_does_not_confirm_the_kept_spelling() {
+        let env = Some("192.168.64.2");
+        let history = BrowserHistory::open(None);
+        history.record_visit(KEY, "http://192.168.64.2:5173/app", 1, env);
+        history.confirm_visit(KEY, "http://192.168.64.2:5173/app");
+        assert_eq!(history.completions(KEY, "192.168", 6).len(), 1);
+        history.record_visit(KEY, "http://localhost:5173/app", 2, env);
+        assert!(history.completions(KEY, "localhost", 6).is_empty());
+        history.confirm_visit(KEY, "http://127.0.0.1:5173/app");
+        assert!(history.completions(KEY, "localhost", 6).is_empty());
+        history.confirm_visit(KEY, "http://localhost:5173/app");
+        assert_eq!(history.completions(KEY, "localhost", 6).len(), 1);
     }
 }

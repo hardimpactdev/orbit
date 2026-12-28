@@ -126,7 +126,8 @@ pub(crate) fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-n", NewThread, None),
         // `terminal.toggle` is `mod+j` in Conn's default keybindings.
         KeyBinding::new("cmd-j", ToggleTerminal, None),
-        // `rightPanel.new` (`mod+t`, `rightPanelOpen && !terminalFocus`) opens the `+` menu.
+        // `rightPanel.new` (`mod+t`, `rightPanelOpen && !terminalFocus`) opens the `+` menu, or a
+        // new Browser tab while a Browser tab has the keyboard.
         KeyBinding::new("cmd-t", NewRightPanelSurface, None),
     ]);
 }

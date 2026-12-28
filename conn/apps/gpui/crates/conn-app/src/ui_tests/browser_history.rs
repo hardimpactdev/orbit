@@ -11,7 +11,10 @@ use crate::panels::BrowserPanelHandle;
 type Page = gpui_kit::WeakEntity<BrowserPanelHandle>;
 
 /// The shell of `mount_two_thread_app`, with both projects clones of the repository `key`.
-fn mount_cloned_app(cx: &mut TestAppContext, key: &str) -> (AnyWindowHandle, Entity<ConnMacApp>) {
+pub(super) fn mount_cloned_app(
+    cx: &mut TestAppContext,
+    key: &str,
+) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     let mut shell = two_project_shell();
     for project in &mut shell.projects {
@@ -590,4 +593,216 @@ fn declarative_browser_explicit_open_keeps_certificate_error(cx: &mut TestAppCon
     });
     render_frames(cx, window);
     assert!(shown_error(cx, window, BROWSER_VIEW).is_some());
+}
+
+type Submits = tokio::sync::mpsc::UnboundedReceiver<conn_panel_proto::PanelInbound>;
+
+/// The address field of the shown Browser tab, in either toolbar.
+pub(super) fn address_input(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnMacApp>,
+    page: &Page,
+) -> Entity<gpui_kit::component::input::InputState> {
+    let declarative = cx.read(|cx| {
+        let right = app.read(cx).right_panel_for_test().read(cx);
+        right.declarative_browser_for_test()
+    });
+    match declarative {
+        Some(panel) => cx
+            .read(|cx| panel.read(cx).address_input_for_test())
+            .expect("the toolbar has an address field"),
+        None => with_page(cx, page, |panel, _| panel.address_input_for_test()),
+    }
+}
+
+/// Typing completes to a page that loaded, a key or a click opens it once, and Escape leaves what
+/// was typed.
+#[gpui_kit::test]
+fn address_completion_accepts_and_dismisses(cx: &mut TestAppContext) {
+    let _mode = crate::panels::set_test_declarative_browser_enabled(Some(true));
+    accepts_and_dismisses(cx, true, "history-test/complete-declarative");
+}
+
+/// The built-in toolbar completes the same way. (A second app in one test would bind Enter twice.)
+#[gpui_kit::test]
+fn address_completion_accepts_and_dismisses_in_process(cx: &mut TestAppContext) {
+    let _mode = crate::panels::set_test_declarative_browser_enabled(Some(false));
+    accepts_and_dismisses(cx, false, "history-test/complete-in-process");
+}
+
+fn accepts_and_dismisses(cx: &mut TestAppContext, declarative: bool, key: &str) {
+    const FAILED: &str = "https://docs.test/Guide/failed";
+    let visited: Vec<String> = (1..=7)
+        .map(|n| format!("https://docs.test/Guide/{n}"))
+        .collect();
+    let (window, app) = mount_cloned_app(cx, key);
+    let page = open_page(cx, window, &app, "thread-selected", "about:blank");
+    with_page(cx, &page, |panel, cx| {
+        for url in &visited {
+            panel.navigate(url.clone(), cx);
+            panel.load_for_test(url, 200);
+        }
+        panel.navigate(FAILED, cx);
+        panel.load_for_test(FAILED, 404);
+        panel.navigate("about:blank", cx);
+    });
+    render_frames(cx, window);
+    let input = address_input(cx, &app, &page);
+    let asked = |cx: &mut TestAppContext| with_page(cx, &page, |panel, _| panel.asked_for_test());
+    let field = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let input = input.read(cx);
+            (
+                input.value().to_string(),
+                input.selected_value().to_string(),
+            )
+        })
+    };
+    let offered = |cx: &mut TestAppContext| -> Vec<String> {
+        cx.update_window(window, |_, window, _| {
+            (0..8)
+                .map_while(|n| window.try_find(format!("browser-completion-{n}")))
+                .map(|row| row.label().expect("a row names its address").to_owned())
+                .collect()
+        })
+        .expect("the window is open")
+    };
+    let typed = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(window, |_, window, cx| {
+            input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+            window.input(text, cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+    };
+    // The child's side of the declarative toolbar: every address it is asked to open, opened.
+    let panel = cx.read(|cx| {
+        let right = app.read(cx).right_panel_for_test().read(cx);
+        right.declarative_browser_for_test()
+    });
+    assert_eq!(panel.is_some(), declarative);
+    let (tx, mut told): (_, Submits) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(panel) = &panel {
+        cx.update(|cx| panel.update(cx, |panel, _| panel.set_inbound_observer_for_test(tx)));
+    }
+    let tab = cx
+        .read(|cx| app.read(cx).right_panel_tabs().browser_ids().last())
+        .expect("the tab is open");
+    let mut settle = |cx: &mut TestAppContext| {
+        let mut submitted = Vec::new();
+        while let Ok(message) = told.try_recv() {
+            if let conn_panel_proto::PanelInbound::UiEvent {
+                kind: conn_panel_proto::UiEventKind::Submit { value },
+                ..
+            } = message
+            {
+                submitted.push(value);
+            }
+        }
+        for value in submitted {
+            let panel = panel.as_ref().expect("the declarative toolbar submits");
+            cx.update(|cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.navigate_tab(tab, "thread:thread-selected", value, None, cx);
+                })
+            });
+        }
+        render_frames(cx, window);
+    };
+    let row = |n: usize| visited[n - 1].clone();
+    let newest_six: Vec<String> = (2..=7).rev().map(row).collect();
+    let before = asked(cx);
+
+    // The newest six of seven, the failed page not among them though it is a recent.
+    assert_eq!(urls(key)[0], FAILED);
+    typed(cx, "DOCS.test/G");
+    assert_eq!(offered(cx), newest_six);
+    assert_eq!(
+        field(cx),
+        ("DOCS.test/Guide/7".to_owned(), "uide/7".to_owned())
+    );
+    for unmatched in ["docs.test/g", "test", "Guide", "http://docs"] {
+        typed(cx, unmatched);
+        assert_eq!(offered(cx), Vec::<String>::new(), "{unmatched}");
+        assert_eq!(field(cx).0, unmatched);
+    }
+
+    // Deleting the preview, then a letter, brings nothing back.
+    typed(cx, "docs");
+    press(cx, window, "backspace");
+    assert_eq!(field(cx).0, "docs");
+    press(cx, window, "backspace");
+    assert_eq!(field(cx).0, "doc");
+    assert_eq!(offered(cx), newest_six);
+
+    // Escape: the typed text, and no list until the next key.
+    typed(cx, "docs");
+    press(cx, window, "down");
+    press(cx, window, "down");
+    assert_eq!(field(cx).0, "docs.test/Guide/5");
+    press(cx, window, "escape");
+    assert_eq!(field(cx), ("docs".to_owned(), String::new()));
+    assert_eq!(offered(cx), Vec::<String>::new());
+
+    settle(cx);
+    assert_eq!(asked(cx), before, "typing opened nothing");
+    assert_eq!(target(cx, &page), "about:blank");
+
+    // Up goes around to the last row; Enter opens it, once.
+    typed(cx, "docs");
+    press(cx, window, "up");
+    press(cx, window, "enter");
+    settle(cx);
+    assert_eq!(asked(cx), before + 1);
+    assert_eq!(target(cx, &page), row(2));
+    assert_eq!(field(cx).0, row(2));
+    assert_eq!(offered(cx), Vec::<String>::new());
+
+    // Enter on the completed text opens the address it stands for.
+    typed(cx, "docs.test/Guide/7");
+    press(cx, window, "enter");
+    settle(cx);
+    assert_eq!(asked(cx), before + 2);
+    assert_eq!(target(cx, &page), row(7));
+
+    // A click opens its row, once.
+    typed(cx, "docs");
+    let clicked = offered(cx)[2].clone();
+    cx.update_window(window, |_, window, cx| {
+        window.click("browser-completion-2", cx);
+        window.render_frame(cx);
+    })
+    .expect("the window is open");
+    settle(cx);
+    assert_eq!(asked(cx), before + 3);
+    assert_eq!(target(cx, &page), clicked);
+    assert_eq!(offered(cx), Vec::<String>::new());
+
+    // A blur leaves what was typed, and nothing is offered while another field has the keyboard.
+    typed(cx, "docs");
+    cx.update_window(window, |_, window, cx| {
+        with_focus_on_page(&page, window, cx);
+        window.render_frame(cx);
+    })
+    .expect("the window is open");
+    render_frames(cx, window);
+    assert_eq!(field(cx).0, "docs");
+    assert_eq!(offered(cx), Vec::<String>::new());
+
+    // Text that matches nothing resolves as before.
+    if !declarative {
+        typed(cx, "other.test/path");
+        press(cx, window, "enter");
+        assert_eq!(target(cx, &page), "https://other.test/path");
+        assert_eq!(asked(cx), before + 4);
+    }
+}
+
+fn with_focus_on_page(page: &Page, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    page.upgrade()
+        .expect("the page is alive")
+        .update(cx, |panel, cx| panel.focus_for_test(window, cx));
 }

@@ -1662,6 +1662,36 @@ impl RightPanel {
         self.active_browser.and_then(|id| self.browser(id))
     }
 
+    /// Whether the shown Browser tab's page or address field has the keyboard.
+    pub(crate) fn browser_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        if self.shown_browser().is_none() {
+            return false;
+        }
+        if declarative_browser::is_enabled() {
+            return self
+                .declarative_browser
+                .as_ref()
+                .is_some_and(|panel| panel.read(cx).has_keyboard(window, cx));
+        }
+        self.active_browser_entity()
+            .is_some_and(|browser| browser.read(cx).has_keyboard(window, cx))
+    }
+
+    /// Gives the shown Browser tab's address field the keyboard.
+    pub(crate) fn focus_browser_address(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if declarative_browser::is_enabled() {
+            let panel = self.ensure_declarative_browser(window, cx);
+            panel.update(cx, |panel, cx| panel.focus_address(window, cx));
+        } else if let Some(id) = self.shown_browser() {
+            let browser = self.ensure_browser(id, window, cx);
+            browser.update(cx, |browser, cx| browser.focus_address(window, cx));
+        }
+    }
+
     /// Browser tab `id`'s title for the tab strip (`surfaceTitle`).
     pub fn browser_tab_title(&self, id: BrowserTabId, cx: &App) -> String {
         if declarative_browser::is_enabled() {
