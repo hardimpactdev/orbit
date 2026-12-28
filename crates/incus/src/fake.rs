@@ -4,7 +4,8 @@
 //! create records `project` from the query, as Incus does. `PUT` and `PATCH` replace the keys they carry, under the
 //! `ETag` of the last read, and `PATCH` merges a `config` object (an empty value removes that key). A network `PATCH`
 //! that omits `description` clears it, as Incus does when `networkPatch` delegates to `networkPut`. `DELETE` removes
-//! the document. A write whose `If-Match` is not the current `ETag` answers 412 and changes nothing.
+//! the document. A write whose `If-Match` is not the current `ETag` answers 412 and changes nothing. As in Incus, a
+//! project's `PUT` is stored some time after that check, over whatever another write stored in between.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read as _, Write as _};
@@ -18,6 +19,9 @@ use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
 
 use crate::read::encode;
+
+/// How long after its `ETag` check a project's `PUT` is stored.
+const PROJECT_WRITE_GAP: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// One request the fake answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -607,7 +611,19 @@ fn serve(mut stream: UnixStream, state_ref: &Mutex<State>) {
         .lines()
         .find_map(|line| line.strip_prefix("If-Match: "))
         .map(str::to_owned);
-    let reply = answer(&mut state, &method, &target, &body, if_match.as_deref());
+    let mut checked = if_match.clone();
+    if method == "PUT" && target.starts_with("/1.0/projects/") {
+        let key = canonical_target(&target);
+        let current = |state: &State| state.docs.get(&key).map(|doc| tag(doc.version));
+        if if_match.is_some() && if_match == current(&state) && !state.overtakes.contains_key(&key)
+        {
+            drop(state);
+            std::thread::sleep(PROJECT_WRITE_GAP);
+            state = state_ref.lock().expect("state");
+            checked = current(&state);
+        }
+    }
+    let reply = answer(&mut state, &method, &target, &body, checked.as_deref());
     state.calls.push(Call {
         method,
         target,

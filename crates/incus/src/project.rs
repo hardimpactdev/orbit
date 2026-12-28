@@ -1,11 +1,12 @@
 //! Converge the configuration of one Incus project.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{Answer, API_FAILED};
+use crate::api::{Answer, API_FAILED, TIMEOUT};
 use crate::exec::encoded;
 use crate::instance::count;
 use crate::read::string_map;
@@ -59,6 +60,7 @@ pub fn project_ensure(input: &EnsureInput) -> Result<u32, Failure> {
     }
     let client = connect(input.socket.as_deref(), input.timeout_ms, &[&input.name])?;
     let path = format!("/1.0/projects/{}", input.name);
+    let _held = Held::take(&client, &input.name)?;
     let found = client.get(&path)?;
     match input.state {
         crate::State::Absent => remove(&client, &path, input, found),
@@ -171,6 +173,7 @@ pub(crate) fn allow_migration_server(
         return Ok(());
     }
     let path = format!("/1.0/projects/{}", encoded(project));
+    let _held = Held::take(client, project)?;
     let found = client.get(&path)?.ok_or_else(|| missing(&path))?;
     rewrite(client, &path, project, found, |config| {
         let servers = config.entry(MIGRATION_SERVERS_KEY.to_owned()).or_default();
@@ -191,11 +194,54 @@ pub(crate) fn split_servers(servers: &str) -> impl Iterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
-/// Stores what `edit` makes of a project's complete configuration, and answers whether that changed anything.
+/// The projects this process changes now.
+static HELD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static FREED: Condvar = Condvar::new();
+
+/// The hold on one project from the read of its configuration to the end of the write; dropping it lets the next change
+/// of that project start.
+///
+/// The `ETag` alone does not keep two writers apart: Incus checks it in one transaction and stores the new configuration
+/// in another, so two writes of one version can both succeed and the later one drops the keys of the first.
+#[must_use = "the project is free again as soon as the hold drops"]
+struct Held<'a>(&'a str);
+
+impl<'a> Held<'a> {
+    /// Waits for the project until the client's deadline.
+    fn take(client: &crate::NodeSystem, project: &'a str) -> Result<Self, Failure> {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.contains(project) {
+            let left = client.remaining().ok_or_else(|| {
+                Failure::new(
+                    TIMEOUT,
+                    format!("another change of project {project} still runs"),
+                )
+            })?;
+            held = FREED
+                .wait_timeout(held, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        held.insert(project.to_owned());
+        Ok(Self(project))
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.0);
+        FREED.notify_all();
+    }
+}
+
+/// Stores what `edit` makes of a project's complete configuration, and answers whether that changed anything. The caller
+/// holds the project ([`Held`]) since before it read `found`.
 ///
 /// Incus persists the map of a `PUT` as it is, so a key left out is deleted: `edit` gets every stored key. The write
-/// carries the `ETag` of its read. When another writer came first (412), `edit` runs again on what that writer stored,
-/// until the client's deadline; each round means that some writer succeeded.
+/// carries the `ETag` of its read. When a writer outside this process came first (412), `edit` runs again on what that
+/// writer stored, until the client's deadline; each round means that some writer succeeded.
 fn rewrite(
     client: &crate::NodeSystem,
     path: &str,
@@ -539,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_grants_all_stay() {
+    fn concurrent_grants_and_ensures_of_one_project_all_stay() {
         let fake = Fake::new();
         fake.insert(
             "/1.0",
@@ -555,8 +601,19 @@ mod tests {
             for server in &servers {
                 scope.spawn(|| allow_migration_server(&client, "inst", server).expect("granted"));
             }
+            for key in ["restricted.snapshots", "restricted.backups"] {
+                let body = order(
+                    &fake.socket(),
+                    "present",
+                    &json!({ key: "allow" }),
+                    &json!([]),
+                );
+                scope.spawn(move || incus_fixture!(project_ensure, &body).expect("ensured"));
+            }
         });
         let stored = fake.doc("/1.0/projects/inst").expect("stored");
+        assert_eq!(stored["config"]["restricted.snapshots"], "allow");
+        assert_eq!(stored["config"]["restricted.backups"], "allow");
         let mut listed: Vec<_> = split_servers(
             stored["config"][MIGRATION_SERVERS_KEY]
                 .as_str()
@@ -565,6 +622,25 @@ mod tests {
         .collect();
         listed.sort_unstable();
         assert_eq!(listed, servers);
+    }
+
+    #[test]
+    fn a_change_waits_for_a_held_project_until_its_deadline() {
+        let fake = Fake::new();
+        let within = |ms| {
+            crate::NodeSystem::new(
+                fake.socket(),
+                std::time::Instant::now() + std::time::Duration::from_millis(ms),
+            )
+        };
+        let held = Held::take(&within(5000), "held").expect("free");
+        assert_eq!(
+            Held::take(&within(20), "held").err().expect("held").code,
+            TIMEOUT
+        );
+        drop(Held::take(&within(5000), "other").expect("another project is free"));
+        drop(held);
+        drop(Held::take(&within(5000), "held").expect("free again"));
     }
 
     #[test]
