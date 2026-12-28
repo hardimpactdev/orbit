@@ -49,7 +49,7 @@ use zeroize::Zeroizing;
 use serde_json::Value;
 
 use super::cli::VmpalCommand;
-use super::lifecycle::{CmdOutput, Host, describe, sync_home_files};
+use super::lifecycle::{CmdOutput, Host, describe, ended, run_failure, sync_home_files};
 use super::names::clone_name;
 use super::parse::parse_list;
 use super::ports::Ports;
@@ -290,27 +290,19 @@ fn session_output(
         signal,
         stdout,
         stderr,
-    } = host.run_until(command, deadline).map_err(|error| {
-        let reason = match error.as_str() {
-            "timed out" => "timed out",
-            "cancelled" => "cancelled",
-            _ if error.starts_with("cannot start:") => "spawn failed",
-            _ if error.starts_with("cannot wait:") => "wait failed",
-            _ => "execution failed",
-        };
-        format!("{step}: {reason}")
-    })?;
+    } = host
+        .run_until(command, deadline)
+        .map_err(|error| format!("{step}: {}", run_failure(&error)))?;
     let stdout = Zeroizing::new(stdout);
     let _stderr = Zeroizing::new(stderr);
     if success {
         return Ok(stdout);
     }
-    Err(match (code, signal) {
-        (Some(124), _) => format!("{step}: exit 124 (timed out)"),
-        (Some(125), _) => format!("{step}: exit 125 (could not run)"),
-        (Some(code), _) => format!("{step}: exit {code}"),
-        (_, Some(signal)) => format!("{step}: signal {signal}"),
-        _ => format!("{step}: no exit status"),
+    let ended = ended(code, signal);
+    Err(match code {
+        Some(124) => format!("{step}: {ended} (timed out)"),
+        Some(125) => format!("{step}: {ended} (could not run)"),
+        _ => format!("{step}: {ended}"),
     })
 }
 

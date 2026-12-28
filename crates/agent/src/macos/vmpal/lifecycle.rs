@@ -437,6 +437,27 @@ pub(super) fn describe(output: &CmdOutput) -> String {
     }
 }
 
+/// How a failed run ended, for an error message.
+pub(super) fn ended(code: Option<i32>, signal: Option<i32>) -> String {
+    match (code, signal) {
+        (Some(code), _) => format!("exit {code}"),
+        (_, Some(signal)) => format!("signal {signal}"),
+        _ => "no exit status".into(),
+    }
+}
+
+/// Why a run has no exit status, as fixed text: the error itself may hold anything.
+pub(super) fn run_failure(error: &str) -> &'static str {
+    match error {
+        "timed out" => "timed out",
+        "cancelled" => "cancelled",
+        _ if error.starts_with("cannot start:") => "spawn failed",
+        _ if error.starts_with("cannot wait:") => "wait failed",
+        _ if error.starts_with("cannot stage ") => "staging failed",
+        _ => "execution failed",
+    }
+}
+
 /// `instance.create`: the phases the module note lists, from the template clone to a ready Conn Server.
 ///
 /// A clone left by an earlier attempt of this Instance is removed first, so a redelivery after an interrupted run
@@ -942,10 +963,11 @@ impl Transfer {
         self.payload.extend_from_slice(content.as_bytes());
     }
 
-    /// Copies the payload into the clone of `instance` and installs it. A failed transfer is reported as `phase`.
+    /// Copies the payload into the clone of `instance` and installs it. A failed transfer is reported as `phase`. VMPal
+    /// gets only paths, so what it says of a failed copy holds none of the contents.
     fn install(self, host: &dyn Host, instance: u64, phase: &str) -> Result<(), ActionError> {
         let name = clone_name(instance);
-        let delivery_failed = |message| {
+        let delivery_failed = |message: &str| {
             // A partial copy or failed spawn may never reach the trap.
             let _ = host.run(&guest_command(
                 &name,
@@ -954,11 +976,19 @@ impl Transfer {
             ));
             failed(phase, message)
         };
-        if !host
-            .copy_in(&name, self.file.name(), &self.payload)
-            .is_ok_and(|out| out.success)
-        {
-            return Err(delivery_failed("cannot copy guest files"));
+        let reason = match host.copy_in(&name, self.file.name(), &self.payload) {
+            Ok(out) if out.success => None,
+            Ok(out) => Some(format!(
+                "{}: {}",
+                ended(out.code, out.signal),
+                describe(&out)
+            )),
+            Err(error) => Some(run_failure(&error).to_owned()),
+        };
+        if let Some(reason) = reason {
+            return Err(delivery_failed(&format!(
+                "cannot copy guest files: vmpal cp failed: {reason}"
+            )));
         }
         drop(self.payload);
         match GuestVm::new(host, instance).exec_in_home(self.command, DELIVERY_TIMEOUT) {
@@ -2720,6 +2750,50 @@ mod tests {
             assert_eq!(error.phase(), Some("model"));
             assert!(!error.message().contains("placeholder-7"));
             assert_clean(&host);
+            assert!(!host.has_vm("orbit-task-7"));
+        }
+    }
+
+    #[test]
+    fn a_failed_guest_copy_names_its_status_and_output() {
+        let ended = |code, signal, stdout: &str, stderr: &str| {
+            Ok(CmdOutput {
+                success: false,
+                code,
+                signal,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            })
+        };
+        for (result, reason) in [
+            (
+                ended(Some(1), None, "ignored", " the VM is not running\n"),
+                "exit 1: the VM is not running",
+            ),
+            (
+                ended(Some(74), None, "disk full\n", "\n"),
+                "exit 74: disk full",
+            ),
+            (ended(None, Some(9), "", ""), "signal 9: no output"),
+            // The run itself failed. Only fixed text names that, because the error may hold anything.
+            (Err("timed out".into()), "timed out"),
+            (Err("cannot start: placeholder-7".into()), "spawn failed"),
+            (
+                Err("cannot stage the file to copy: placeholder-7".into()),
+                "staging failed",
+            ),
+            (Err("placeholder-7".into()), "execution failed"),
+        ] {
+            let host = FakeHost::with_template("mac-base");
+            host.answer("cp", result);
+            let error = run(&host, &order(json!({}))).unwrap_err();
+            assert_eq!(
+                error,
+                failed(
+                    "model",
+                    format!("cannot copy guest files: vmpal cp failed: {reason}")
+                )
+            );
             assert!(!host.has_vm("orbit-task-7"));
         }
     }
