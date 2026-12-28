@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Conn
 
@@ -57,5 +58,113 @@ final class MarkdownCacheTests: XCTestCase {
             }
             XCTAssertNotEqual(parseBlocks(text(first)).map(\.block), parseBlocks(text(second)).map(\.block))
         }
+    }
+
+    // MARK: Web links
+
+    /// Each linked piece of `text` and its target.
+    private func links(_ text: AttributedString?) throws -> [String] {
+        let text = try XCTUnwrap(text)
+        return text.runs.compactMap { run in
+            run.link.map { "\(String(text[run.range].characters)) -> \($0.absoluteString)" }
+        }
+    }
+
+    func testBareWebAddressesInMarkdownLink() throws {
+        for (source, address) in [
+            ("https://menbasic.test", "https://menbasic.test"),
+            ("Open http://localhost:3000/app.", "http://localhost:3000/app"),
+            ("(https://example.com)", "https://example.com"),
+            ("[see https://example.com/a]; then", "https://example.com/a"),
+            ("(https://example.com/x_(y)).", "https://example.com/x_(y)"),
+            ("https://example.com/(m)]", "https://example.com/(m)"),
+            ("**https://example.com/b**, ok", "https://example.com/b"),
+            ("“https://example.com/q”!", "https://example.com/q"),
+            (#"{"url":"https://example.com/j"}"#, "https://example.com/j"),
+            ("see https://example.com/src/__init__.py?a=1&b=2#top: here", "https://example.com/src/__init__.py?a=1&b=2#top"),
+            ("http://[::1]:3000/x", "http://[::1]:3000/x"),
+        ] {
+            XCTAssertEqual(try links(WebLink.markdown(source)), ["\(address) -> \(address)"], source)
+        }
+        for end in [".", ",", ";", ":", "!", "?", ")", "]", "?!", ").", "]:"] {
+            XCTAssertEqual(try links(WebLink.markdown("Go to https://menbasic.test/a\(end) Then")),
+                           ["https://menbasic.test/a -> https://menbasic.test/a"], end)
+        }
+        XCTAssertEqual(try links(WebLink.markdown("https://a.test and\nhttp://b.test")),
+                       ["https://a.test -> https://a.test", "http://b.test -> http://b.test"])
+    }
+
+    func testInlineCodeLinksOnlyWhenItIsOneWebAddress() throws {
+        let text = try XCTUnwrap(WebLink.markdown("Open `https://menbasic.test` now"))
+        XCTAssertEqual(try links(text), ["https://menbasic.test -> https://menbasic.test"])
+        let run = try XCTUnwrap(text.runs.first { $0.link != nil })
+        XCTAssertTrue(run.inlinePresentationIntent?.contains(.code) == true, "still a code chip")
+        for code in ["curl https://menbasic.test", "src/app.swift", "javascript:alert(1)", "menbasic.test", "https://",
+                     "https://a.test https://b.test", "conn://thread/env/one"] {
+            XCTAssertEqual(try links(WebLink.markdown("Run `\(code)` now")), [], code)
+        }
+    }
+
+    func testOtherSchemesAndBareHostsStayText() throws {
+        for source in ["javascript:alert(1)", "data:text/html,hi", "file:///etc/hosts", "ftp://a.test/x", "git+https://a.test/x",
+                       "menbasic.test", "www.menbasic.test", "someone@menbasic.test", "conn://thread/env/one", "http://", "https://."] {
+            XCTAssertEqual(try links(WebLink.markdown("See \(source) here")), [], source)
+            XCTAssertEqual(try links(WebLink.verbatim("See \(source) here")), [], source)
+        }
+    }
+
+    func testWrittenMarkdownLinksKeepTheirTargets() throws {
+        for (source, link) in [
+            ("[label](https://a.test)", "label -> https://a.test"),
+            ("[https://a.test](https://b.test)", "https://a.test -> https://b.test"),
+            ("[https://a.test/Inc.](https://a.test/Inc.)", "https://a.test/Inc. -> https://a.test/Inc."),
+            ("<https://a.test/x.>", "https://a.test/x. -> https://a.test/x."),
+            ("[www.a.test](http://www.a.test)", "www.a.test -> http://www.a.test"),
+            ("[mail](mailto:a@b.test)", "mail -> mailto:a@b.test"),
+            ("<a@b.test>", "a@b.test -> mailto:a@b.test"),
+            ("[One](conn://thread/env/one)", "One -> conn://thread/env/one"),
+            ("[One](orbit://thread/env/one?taskId=4)", "One -> orbit://thread/env/one?taskId=4"),
+        ] {
+            XCTAssertEqual(try links(WebLink.markdown(source)), [link], source)
+        }
+    }
+
+    func testUserTextLinksAddressesAndKeepsItsCharacters() throws {
+        let source = "**See** `https://menbasic.test`, [x](http://localhost:3000)\n_not_ *Markdown*  "
+        let text = WebLink.verbatim(source)
+        XCTAssertEqual(String(text.characters), source)
+        XCTAssertEqual(try links(text), ["https://menbasic.test -> https://menbasic.test",
+                                         "http://localhost:3000 -> http://localhost:3000"])
+        XCTAssertTrue(text.runs.allSatisfy { $0.inlinePresentationIntent == nil })
+        let plain = "Just **text**, no address"
+        XCTAssertEqual(WebLink.verbatim(plain), AttributedString(plain))
+    }
+
+    @MainActor
+    private func image(_ view: some View) throws -> UIImage {
+        try XCTUnwrap(ImageRenderer(content: view.frame(width: 350, alignment: .leading)).uiImage)
+    }
+
+    /// Linking moves nothing: a linked chip and a linked user message are the size of plain ones.
+    @MainActor
+    func testLinksKeepTheMessageGeometry() throws {
+        func message(_ text: String, _ style: MarkdownView.MessageStyle) throws -> UIImage {
+            try image(MarkdownView(source: text, messageStyle: style).fixedSize())
+        }
+        let linked = try message("Open `https://menbasic.test` now", .assistant)
+        let chip = try message("Open `xttps://menbasic.test` now", .assistant)
+        XCTAssertEqual(linked.size, chip.size)
+        XCTAssertNotEqual(linked.pngData(), chip.pngData())
+
+        func plain(_ text: String) throws -> UIImage {
+            let theme = EnvironmentValues().connTheme
+            return try image(Text(verbatim: text).font(.system(size: ThreadText.size)).foregroundStyle(theme.messageForeground)
+                .lineHeight(.exact(points: ThreadText.size * 1.6)).frame(maxWidth: .infinity, alignment: .leading).fixedSize())
+        }
+        let address = "Look at https://menbasic.test\nand http://localhost:3000"
+        XCTAssertEqual(try message(address, .user).size, try plain(address).size)
+        XCTAssertNotEqual(try message(address, .user).pngData(), try plain(address).pngData(), "underlined")
+        let text = "Look **here**\nand `there`"
+        XCTAssertEqual(try message(text, .user).pngData(), try plain(text).pngData())
     }
 }

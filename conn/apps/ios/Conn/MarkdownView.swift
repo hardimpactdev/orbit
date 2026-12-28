@@ -78,9 +78,11 @@ struct MarkdownView: View, Equatable {
             blockView(piece, first: pieceIsFirst)
         } else if messageStyle == .user {
             let _ = BodyCount.tick("Markdown")
-            Text(verbatim: source)
+            inlineText(source).text
                 .font(bodyFont)
                 .foregroundStyle(textColor)
+                // Links keep the bubble's text colour.
+                .tint(textColor)
                 .lineHeight(bodyLineHeight)
                 .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
                 .modifier(MessageTextSelection(on: messageStyle == nil))
@@ -292,15 +294,13 @@ struct MarkdownView: View, Equatable {
     }
 
     private func buildInlineText(_ raw: String) -> InlineText {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
         let codeSize = bodySize * 0.85
         // `padding: 0.1em 0.35em` of the code size plus the 1 pt transparent border.
         let padX = 0.35 * codeSize + 1
         let padY = 0.1 * codeSize + 1
         BodyCount.tick("md.inline")
-        guard let parsed = try? AttributedString(markdown: raw, options: options) else {
+        if messageStyle == .user { return (userText(raw), false, padX, padY) }
+        guard let parsed = WebLink.markdown(raw) else {
             return (Text(raw), false, padX, padY)
         }
         let chips = messageStyle != nil
@@ -360,6 +360,13 @@ struct MarkdownView: View, Equatable {
             out = out + (segment.chip ? part.customAttribute(InlineCodeChip()) : part)
         }
         return (out, segments.contains { $0.chip }, padX, padY)
+    }
+
+    /// The user's text as typed, its links underlined like an agent's.
+    private func userText(_ raw: String) -> Text {
+        var text = WebLink.verbatim(raw)
+        for range in text.runs.filter({ $0.link != nil }).map(\.range) { text[range].underlineStyle = .single }
+        return Text(text)
     }
 }
 
