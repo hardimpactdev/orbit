@@ -32,7 +32,7 @@ use orbit_firewall::policy::{
 };
 use orbit_firewall::rules::{self, FirewallRule};
 use orbit_firewall::store::{Admission, Firewall};
-use orbit_firewall::ufw_shim::{ClusterLanSync, Stale};
+use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
 use orbit_proto::ActionError;
 use orbit_proto::firewall::{
     Applied, Apply, BUS_PORT, ClusterLanAllow, Digest, EmergencyOpen, FirewallState, Report,
@@ -345,7 +345,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 
 /// Syncs Orbit's own Cluster LAN rules in `ufw` ([`orbit_firewall::ufw_shim::sync_cluster_lan`]).
 type SyncUfw =
-    fn(&str, &[ClusterLanAllow], Stale, Option<Instant>) -> Result<ClusterLanSync, String>;
+    fn(&str, &[ClusterLanAllow], ClusterLanStep, Option<Instant>) -> Result<ClusterLanSync, String>;
 
 /// Joins the node's persisted configuration with its rules and netlink table.
 struct HostFirewall<'a, N> {
@@ -3478,7 +3478,7 @@ pub(crate) mod tests {
         fn record_ufw(
             prefix: &str,
             allows: &[ClusterLanAllow],
-            _: Stale,
+            _: ClusterLanStep,
             _: Option<Instant>,
         ) -> Result<ClusterLanSync, String> {
             UFW_CALLS
@@ -3487,7 +3487,7 @@ pub(crate) mod tests {
                 .push((prefix.to_owned(), allows.to_vec()));
             Ok(ClusterLanSync {
                 changed: !allows.is_empty(),
-                diagnostics: Vec::new(),
+                ..ClusterLanSync::default()
             })
         }
 
@@ -3813,12 +3813,13 @@ pub(crate) mod tests {
             assert_eq!(table_of_an_earlier_agent(&host), current, "{mode:?}");
 
             // A snapshot that is not applied leaves that agent the former table too.
-            host.sync_ufw_cluster_lan = |_, allows, stale, _| {
-                if stale == Stale::Keep || allows.len() == 1 {
-                    Ok(Default::default())
-                } else {
-                    Err("ufw refused".into())
-                }
+            host.sync_ufw_cluster_lan = |_, _, step, _| match step {
+                ClusterLanStep::Add => Ok(ClusterLanSync {
+                    stale: vec![lan(41, ClusterLanProtocol::Udp, 51820)],
+                    ..Default::default()
+                }),
+                ClusterLanStep::Delete => Err("ufw refused".into()),
+                _ => Ok(Default::default()),
             };
             if mode == PolicyMode::Coexist {
                 host.apply_snapshot(&only(snapshot(2, Vec::new(), Vec::new())))

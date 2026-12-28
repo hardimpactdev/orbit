@@ -9,7 +9,8 @@
 //! by the same process or by the next one that starts. The time for all of it starts before the kernel changes, so work
 //! on `ufw` leaves less of it for the Hub. `ufw` gets the candidate's rules beside Orbit's confirmed ones, which go once
 //! the Hub answered and before the change is saved: without an answer there is none to bring back, and an address that
-//! the change takes away has lost its access when it counts as applied.
+//! the change takes away has lost its access when it counts as applied. `ufw` deletes them only as long as it could give
+//! them back afterwards, and the kernel's table never waits for a `ufw` that does not end.
 //!
 //! Two kinds of change need no confirmation: temporary grants and database listeners, which are kept in files of their
 //! own, and what a step that moves the node's own transport needs ([`HostFirewall::moving`]), since the path to the Hub
@@ -20,7 +21,10 @@
 //!
 //! Every writer takes its turn through one lock file, the console's emergency commands included. Reading takes no lock.
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use orbit_firewall::ufw_shim::CHANGE_LIMIT;
 
 use super::facts::{Moved, Part};
 use super::*;
@@ -62,8 +66,12 @@ impl Candidates {
 }
 
 /// How long after its time a candidate may stay in `ufw`. The kernel's table goes first and at once, and what `ufw` has
-/// not given back by then is on record for the next repair.
-const GIVE_BACK: Duration = Duration::from_secs(8);
+/// not given back by then is on record for the next repair. Confirmed rules come first, and are back by then at any pace
+/// that got their deletion started ([`CHANGE_LIMIT`]).
+const GIVE_BACK: Duration = CHANGE_LIMIT.saturating_mul(2);
+
+/// How long a killed `ufw` has to end before the change goes on without it.
+const KILLED: Duration = Duration::from_millis(500);
 
 /// The error of a table that was not kept.
 pub(super) fn unconfirmed(why: impl std::fmt::Display) -> String {
@@ -196,7 +204,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if let Some(waiting) = self.candidates()?.waiting {
             if waiting.table != held.table() {
                 tracing::warn!("a firewall change was cut off before the Hub confirmed it");
-                self.put_back(&held, waiting.mode, None)?;
+                self.put_back(&held, waiting.mode, &[], None)?;
             }
             self.record(|candidates| {
                 candidates.waiting = None;
@@ -220,47 +228,77 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         stored: &Stored,
         until: Option<Instant>,
     ) -> Result<Loaded, String> {
-        self.load_table(stored, Stale::Delete, until)
+        let loaded = self.load_table(stored, ClusterLanStep::Replace, until)?;
+        Ok((loaded.changed, loaded.diagnostics))
     }
 
-    /// Makes `stored` the kernel's table and, on a shared host, adds its Cluster LAN rules to `ufw`, which has until
-    /// `until` for it. Orbit's other rules there are `stale`. Answers whether anything changed, and what `ufw` had to
-    /// say.
+    /// Makes `stored` the kernel's table and, on a shared host, takes the `step` with its Cluster LAN rules in `ufw`,
+    /// which has until `until` for it.
     fn load_table(
         &self,
         stored: &Stored,
-        stale: Stale,
+        step: ClusterLanStep,
         until: Option<Instant>,
-    ) -> Result<Loaded, String> {
-        let mut changed = self
-            .confirmed_firewall(stored)
-            .sync()
-            .map_err(|error| error.to_string())?;
-        let mut diagnostics = Vec::new();
-        if stored.mode == Some(PolicyMode::Coexist) {
-            let ufw =
-                (self.sync_ufw_cluster_lan)(&self.roles.prefix, &stored.cluster_lan, stale, until)?;
-            for diagnostic in &ufw.diagnostics {
-                tracing::warn!("{diagnostic}");
-            }
-            changed |= ufw.changed;
-            diagnostics = ufw.diagnostics;
+    ) -> Result<ClusterLanSync, String> {
+        let changed = self.load_kernel(stored)?;
+        if stored.mode != Some(PolicyMode::Coexist) {
+            return Ok(ClusterLanSync {
+                changed,
+                ..ClusterLanSync::default()
+            });
         }
-        Ok((changed, diagnostics))
+        let mut loaded = self.ufw(&stored.cluster_lan, step, until)?;
+        for diagnostic in &loaded.diagnostics {
+            tracing::warn!("{diagnostic}");
+        }
+        loaded.changed |= changed;
+        Ok(loaded)
+    }
+
+    fn load_kernel(&self, stored: &Stored) -> Result<bool, String> {
+        self.confirmed_firewall(stored)
+            .sync()
+            .map_err(|error| error.to_string())
+    }
+
+    /// Takes a `step` in `ufw`, on a thread of its own when it has to end by `until`: a killed program can be stuck in the
+    /// kernel, and the table must not stay with it. That thread starts no further command.
+    fn ufw(
+        &self,
+        allows: &[ClusterLanAllow],
+        step: ClusterLanStep,
+        until: Option<Instant>,
+    ) -> Result<ClusterLanSync, String> {
+        let sync = self.sync_ufw_cluster_lan;
+        let Some(until) = until else {
+            return sync(&self.roles.prefix, allows, step, None);
+        };
+        let (prefix, allows) = (self.roles.prefix.clone(), allows.to_vec());
+        let (answer, answers) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("firewall-ufw".into())
+            .spawn(move || answer.send(sync(&prefix, &allows, step, Some(until))))
+            .map_err(|error| format!("cannot start a thread for ufw: {error}"))?;
+        answers
+            .recv_timeout(until.saturating_duration_since(Instant::now()) + KILLED)
+            .map_err(|_| "ufw did not end in time")?
     }
 
     /// Brings the `confirmed` table and files back after a candidate of `mode`: the kernel's table first, since `ufw` can
-    /// take its time.
+    /// take its time, and then the confirmed rules that `ufw` may have `deleted`.
     fn put_back(
         &self,
         confirmed: &Stored,
         mode: PolicyMode,
+        deleted: &[ClusterLanAllow],
         until: Option<Instant>,
     ) -> Result<(), String> {
-        self.load_confirmed(confirmed, until)?;
-        if mode == PolicyMode::Coexist && confirmed.mode != Some(PolicyMode::Coexist) {
-            let allows = &confirmed.cluster_lan;
-            (self.sync_ufw_cluster_lan)(&self.roles.prefix, allows, Stale::Delete, until)?;
+        self.load_kernel(confirmed)?;
+        if !deleted.is_empty() {
+            self.ufw(deleted, ClusterLanStep::GiveBack, until)?;
+        }
+        if mode == PolicyMode::Coexist || confirmed.mode == Some(PolicyMode::Coexist) {
+            self.ufw(&confirmed.cluster_lan, ClusterLanStep::Replace, until)?;
         }
         self.keep(confirmed)
     }
@@ -338,7 +376,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if next.table() == confirmed.table() {
             let loaded = self
                 .hold(next)
-                .map_err(|error| self.failed(confirmed, next, error, None).0)?;
+                .map_err(|error| self.failed(confirmed, next, error, &[], None).0)?;
             self.record(|candidates| candidates.reverted = Some(tried))?;
             return Ok(loaded);
         }
@@ -355,7 +393,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             });
         })?;
         let until = Instant::now() + self.limit;
-        let in_time = |done: Result<Loaded, String>| {
+        let in_time = |done: Result<ClusterLanSync, String>| {
             if Instant::now() < until {
                 return done;
             }
@@ -363,22 +401,31 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
                 done.err().unwrap_or_else(|| "the time is up".into()),
             ))
         };
-        let loaded = in_time(self.load_table(next, Stale::Keep, Some(until)));
-        let kept = loaded.and_then(|(changed, diagnostics)| {
+        let mut deleted = Vec::new();
+        let loaded = in_time(self.load_table(next, ClusterLanStep::Add, Some(until)));
+        let kept = loaded.and_then(|loaded| {
             (self.confirm)(applied, until).map_err(unconfirmed)?;
             if Instant::now() >= until {
                 return Err(unconfirmed("the Hub's answer came too late"));
             }
             // What the change takes away loses its access before the change counts.
-            let (trimmed, _) = in_time(self.load_confirmed(next, Some(until)))?;
+            if !loaded.stale.is_empty() {
+                let held = |rule: &&ClusterLanAllow| confirmed.cluster_lan.contains(rule);
+                deleted.extend(loaded.stale.iter().filter(held).copied());
+                let by = until.min(Instant::now() + CHANGE_LIMIT);
+                in_time(self.ufw(&loaded.stale, ClusterLanStep::Delete, Some(by)))?;
+            }
             self.keep(next)?;
-            Ok((changed || trimmed, diagnostics))
+            Ok((
+                loaded.changed || !loaded.stale.is_empty(),
+                loaded.diagnostics,
+            ))
         });
         let (kept, settled) = match kept {
             Ok(loaded) => (Ok(loaded), true),
             Err(error) => {
-                let (error, restored) =
-                    self.failed(confirmed, next, error, Some(until + GIVE_BACK));
+                let over = Some(until + GIVE_BACK);
+                let (error, restored) = self.failed(confirmed, next, error, &deleted, over);
                 (Err(error), restored)
             }
         };
@@ -401,9 +448,10 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         confirmed: &Stored,
         next: &Stored,
         error: String,
+        deleted: &[ClusterLanAllow],
         until: Option<Instant>,
     ) -> (String, bool) {
-        match self.put_back(confirmed, next.mode.unwrap_or_default(), until) {
+        match self.put_back(confirmed, next.mode.unwrap_or_default(), deleted, until) {
             Ok(()) => (error, true),
             Err(restore) => (format!("{error}; restore: {restore}"), false),
         }
@@ -494,7 +542,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             self.record(|candidates| candidates.reverted = Some(tried))?;
             Ok(done)
         })
-        .map_err(|error| self.failed(&confirmed, &next, error, None).0)
+        .map_err(|error| self.failed(&confirmed, &next, error, &[], None).0)
     }
 }
 

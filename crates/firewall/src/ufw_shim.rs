@@ -21,6 +21,11 @@ use crate::policy;
 const UFW: &str = "ufw";
 /// One `ufw` call's bound. It edits a few rules; a call that takes longer is stuck, and its process group is killed.
 const UFW_LIMIT: Duration = Duration::from_secs(60);
+/// The bound of one `ufw` call that makes a change someone can still take back ([`ClusterLanStep::Add`],
+/// [`ClusterLanStep::Delete`]). A slower `ufw` fails while it adds, before anything is deleted. When all deletions together
+/// also get no longer than this, twice as long is enough to give them back at the same pace, the one that was cut off
+/// included.
+pub const CHANGE_LIMIT: Duration = Duration::from_secs(4);
 /// The most output kept from one `ufw` call; `show added` lists a host's rules.
 const UFW_OUTPUT: usize = 1024 * 1024;
 
@@ -116,20 +121,26 @@ pub struct ClusterLanSync {
     pub changed: bool,
     /// Diagnostics for desired rules skipped because an existing unowned UFW deny/reject rule matches.
     pub diagnostics: Vec<String>,
+    /// Orbit's own rules that were not asked for and stay after [`ClusterLanStep::Add`].
+    pub stale: Vec<ClusterLanAllow>,
 }
 
-/// What becomes of Orbit's own Cluster LAN rules that are no longer wanted.
+/// What a sync does with the rules it is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Stale {
-    /// They stay beside the new ones, so that going back to them takes no work.
-    Keep,
-    /// They go, once the new ones are there.
+pub enum ClusterLanStep {
+    /// Adds those that are missing, and then deletes Orbit's other ones.
+    Replace,
+    /// Adds those that are missing, beside Orbit's other ones, which it names.
+    Add,
+    /// Deletes them. They are Orbit's own, as [`Self::Add`] named them: it reads nothing.
     Delete,
+    /// Adds them again after [`Self::Delete`], however far that got: it reads nothing either.
+    GiveBack,
 }
 
-/// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, adding missing rules and then, as `stale` says,
-/// deleting only stale rules tagged for `prefix`. Never touches or takes over rules Orbit did not create: an existing
+/// Syncs Orbit's Cluster LAN allow rules in UFW when UFW is active, as `step` says. It deletes only rules tagged for
+/// `prefix`. Never touches or takes over rules Orbit did not create: an existing
 /// unowned matching allow is left as-is, and an existing unowned matching deny/reject is left as-is and reported in
 /// `diagnostics`.
 ///
@@ -140,10 +151,10 @@ pub enum Stale {
 pub fn sync_cluster_lan(
     prefix: &str,
     allows: &[ClusterLanAllow],
-    stale: Stale,
+    step: ClusterLanStep,
     until: Option<Instant>,
 ) -> Result<ClusterLanSync, String> {
-    sync_cluster_lan_with(UFW, prefix, allows, stale, until).map_err(|err| err.to_string())
+    sync_cluster_lan_with(UFW, prefix, allows, step, until).map_err(|err| err.to_string())
 }
 
 fn cluster_lan_comment(prefix: &str, allow: ClusterLanAllow) -> String {
@@ -303,12 +314,16 @@ pub fn sync_cluster_lan_with(
     ufw: &str,
     prefix: &str,
     allows: &[ClusterLanAllow],
-    stale: Stale,
+    step: ClusterLanStep,
     until: Option<Instant>,
 ) -> io::Result<ClusterLanSync> {
+    let limit = match step {
+        ClusterLanStep::Add | ClusterLanStep::Delete => CHANGE_LIMIT,
+        ClusterLanStep::Replace | ClusterLanStep::GiveBack => UFW_LIMIT,
+    };
     let run = |args: &[&str]| {
-        let left = until.map_or(UFW_LIMIT, |until| {
-            UFW_LIMIT.min(until.saturating_duration_since(Instant::now()))
+        let left = until.map_or(limit, |until| {
+            limit.min(until.saturating_duration_since(Instant::now()))
         });
         if left.is_zero() {
             return Err(io::Error::new(
@@ -326,8 +341,18 @@ pub fn sync_cluster_lan_with(
         .copied()
         .filter(|allow| allow.source.is_private())
         .collect();
-    if desired.is_empty() && stale == Stale::Keep {
-        return Ok(ClusterLanSync::default());
+    let add = |rule: ClusterLanAllow| edit(&run, prefix, rule, &["allow"]);
+    let delete = |rule: ClusterLanAllow| edit(&run, prefix, rule, &["--force", "delete", "allow"]);
+    let known = match step {
+        ClusterLanStep::Delete => Some(desired.iter().try_for_each(|rule| delete(*rule))),
+        ClusterLanStep::GiveBack => Some(desired.iter().try_for_each(|rule| add(*rule))),
+        ClusterLanStep::Replace | ClusterLanStep::Add => None,
+    };
+    if let Some(done) = known {
+        return done.map(|()| ClusterLanSync {
+            changed: !desired.is_empty(),
+            ..ClusterLanSync::default()
+        });
     }
     if !desired.is_empty() && !run(&["status"])?.map_or(Ok(false), |text| active(&text))? {
         return Ok(ClusterLanSync::default());
@@ -369,53 +394,45 @@ pub fn sync_cluster_lan_with(
         {
             continue;
         }
-        let source = rule.source.to_string();
-        let port = rule.port.to_string();
-        let comment = cluster_lan_comment(prefix, *rule);
-        let args = [
-            "allow",
-            "in",
-            "proto",
-            rule.protocol.as_str(),
-            "from",
-            &source,
-            "to",
-            "any",
-            "port",
-            &port,
-            "comment",
-            &comment,
-        ];
-        run(&args)?.ok_or(io::ErrorKind::NotFound)?;
+        add(*rule)?;
         out.changed = true;
     }
-    if stale == Stale::Keep {
+    let stale = owned.difference(&desired).copied();
+    if step == ClusterLanStep::Add {
+        out.stale = stale.collect();
         return Ok(out);
     }
-    for rule in owned.difference(&desired) {
-        let source = rule.source.to_string();
-        let port = rule.port.to_string();
-        let comment = cluster_lan_comment(prefix, *rule);
-        let args = [
-            "--force",
-            "delete",
-            "allow",
-            "in",
-            "proto",
-            rule.protocol.as_str(),
-            "from",
-            &source,
-            "to",
-            "any",
-            "port",
-            &port,
-            "comment",
-            &comment,
-        ];
-        run(&args)?.ok_or(io::ErrorKind::NotFound)?;
+    for rule in stale {
+        delete(rule)?;
         out.changed = true;
     }
     Ok(out)
+}
+
+/// Runs `verb` for Orbit's own `rule`.
+fn edit(
+    run: &dyn Fn(&[&str]) -> io::Result<Option<String>>,
+    prefix: &str,
+    rule: ClusterLanAllow,
+    verb: &[&str],
+) -> io::Result<()> {
+    let (source, port) = (rule.source.to_string(), rule.port.to_string());
+    let comment = cluster_lan_comment(prefix, rule);
+    let rule = [
+        "in",
+        "proto",
+        rule.protocol.as_str(),
+        "from",
+        &source,
+        "to",
+        "any",
+        "port",
+        &port,
+        "comment",
+        &comment,
+    ];
+    run(&[verb, &rule].concat())?.ok_or(io::ErrorKind::NotFound)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

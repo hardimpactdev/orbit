@@ -267,11 +267,11 @@ sequenceDiagram
         alt confirmed within 20 seconds
           Note over N: Save the rendered policy<br/>rules · revision · digest
           %%> What it does:
-          %%> - on a shared host, first deletes the former Cluster LAN rules from `ufw`. When `ufw` refuses or does not finish in time, nothing is saved, the confirmed policy and its `ufw` rules come back as below, and the converge fails
+          %%> - on a shared host, first deletes the former Cluster LAN rules from `ufw`. It has 4 seconds for that, half of what it gets to add them again. When `ufw` refuses or does not finish in time, nothing is saved, the confirmed policy and its `ufw` rules come back as below, and the converge fails
         else no answer
           Note over N: Load the confirmed table again<br/>firewall.unconfirmed
           %%> Failure:
-          %%> - the converge fails, and the node keeps the confirmed policy, also after a reboot; on a shared host the candidate's Cluster LAN rules leave `ufw`, and the confirmed ones are all there
+          %%> - the converge fails, and the node keeps the confirmed policy, also after a reboot; on a shared host the confirmed Cluster LAN rules are back in `ufw` within 8 seconds after the kernel's table, and the candidate's leave it then or with the next repair
           %%> - the node reports the drift `firewall.unconfirmed` while its own roles or ports still ask for another table. It does not try them again by itself; the next converge an operator starts does
         end
       end

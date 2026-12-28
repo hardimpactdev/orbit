@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use orbit_firewall::nft::Ruleset;
-use orbit_firewall::ufw_shim::{ClusterLanSync, Stale};
+use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
 use orbit_proto::firewall::ClusterLanProtocol;
 
 use super::super::tests::{TestKernel, lan, only, rule, settings, snapshot, test_ports};
@@ -198,28 +198,34 @@ static UFW: Mutex<BTreeMap<String, Vec<ClusterLanAllow>>> = Mutex::new(BTreeMap:
 fn in_memory(
     prefix: &str,
     allows: &[ClusterLanAllow],
-    stale: Stale,
+    step: ClusterLanStep,
     _: Option<std::time::Instant>,
 ) -> Result<ClusterLanSync, String> {
     let mut ufw = UFW.lock().unwrap();
     let held = ufw.entry(prefix.to_owned()).or_default();
     let before = held.clone();
-    if stale == Stale::Delete {
-        held.retain(|rule| allows.contains(rule));
+    let mut sync = ClusterLanSync::default();
+    let (asked, other): (Vec<_>, Vec<_>) = before.iter().partition(|rule| allows.contains(rule));
+    match step {
+        ClusterLanStep::Replace => *held = asked,
+        ClusterLanStep::Delete => *held = other,
+        ClusterLanStep::Add => sync.stale = other,
+        _ => {}
     }
-    for allow in allows {
-        if !held.contains(allow) {
-            held.push(*allow);
+    if step != ClusterLanStep::Delete {
+        for allow in allows {
+            if !held.contains(allow) {
+                held.push(*allow);
+            }
         }
     }
-    Ok(ClusterLanSync {
-        changed: *held != before,
-        diagnostics: Vec::new(),
-    })
+    sync.changed = *held != before;
+    Ok(sync)
 }
 
 /// A program in place of `ufw`, which keeps its rules in a file. A file `slow` makes it hang at once, `hang` once after it
-/// took a rule, and `refuse` fails the deletion of each rule with that text.
+/// took a rule, and `refuse` fails the deletion of each rule with that text. `before` and `after` hold the seconds each
+/// command takes before it does anything, or once it has.
 struct Program(tempfile::TempDir);
 
 impl Program {
@@ -234,15 +240,18 @@ impl Program {
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 [ ! -e slow ] || exec sleep 60
+[ ! -e before ] || sleep "$(cat before)"
 case "$1" in
 status) echo "Status: active" ;;
 show) cat rules ;;
-allow) echo "ufw $*" | sed "s/comment \(.*\)/comment '\1'/" >> rules
+allow) rule=$(echo "ufw $*" | sed "s/comment \(.*\)/comment '\1'/")
+    grep -qxF -e "$rule" rules || echo "$rule" >> rules
     [ ! -e hang ] || { rm hang; exec sleep 60; } ;;
 --force) comment=$(echo "$*" | sed 's/.*comment //')
     [ ! -e refuse ] || ! echo "$comment" | grep -q -e "$(cat refuse)" || exit 1
     grep -v "$comment" rules > next; mv next rules ;;
 esac
+[ ! -e after ] || exec sleep "$(cat after)"
 "#,
         )
         .unwrap();
@@ -269,11 +278,11 @@ esac
     fn sync(
         prefix: &str,
         allows: &[ClusterLanAllow],
-        stale: Stale,
+        step: ClusterLanStep,
         until: Option<std::time::Instant>,
     ) -> Result<ClusterLanSync, String> {
         let ufw = PROGRAMS.lock().unwrap()[prefix].clone();
-        orbit_firewall::ufw_shim::sync_cluster_lan_with(&ufw, prefix, allows, stale, until)
+        orbit_firewall::ufw_shim::sync_cluster_lan_with(&ufw, prefix, allows, step, until)
             .map_err(|error| error.to_string())
     }
 }
@@ -701,14 +710,14 @@ fn a_new_listener_does_not_bring_in_the_roles_of_a_failed_order() {
 #[test]
 fn slow_ufw_work_leaves_less_time_for_the_hub_and_never_more_for_the_candidate() {
     static UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let in_time: SyncUfw = |_, _, stale, until| {
-        if stale == Stale::Keep {
+    let in_time: SyncUfw = |_, _, step, until| {
+        if step == ClusterLanStep::Add {
             *UNTIL.lock().unwrap() = Some(until.expect("a candidate has a deadline"));
         }
         Ok(ClusterLanSync::default())
     };
-    let too_slow: SyncUfw = |_, _, stale, _| {
-        if stale == Stale::Keep {
+    let too_slow: SyncUfw = |_, _, step, _| {
+        if step == ClusterLanStep::Add {
             return Err("ufw did not finish in time".into());
         }
         Ok(ClusterLanSync::default())
@@ -1164,12 +1173,11 @@ fn a_restore_that_fails_is_tried_again_until_it_works() {
 /// Every `ufw` step can outlast the window, with an answer that comes late or with none.
 #[test]
 fn a_ufw_step_that_outlasts_the_window_never_keeps_the_candidate() {
-    static SLOW: Mutex<Option<(Stale, bool)>> = Mutex::new(None);
-    let slow: SyncUfw = |prefix, allows, stale, until| {
-        let done = in_memory(prefix, allows, stale, until);
-        let step = *SLOW.lock().unwrap();
-        // Only the candidate's steps are slow, not the way back.
-        match step.filter(|(step, _)| *step == stale && allows == [router(21, 443)]) {
+    static SLOW: Mutex<Option<(ClusterLanStep, bool)>> = Mutex::new(None);
+    let slow: SyncUfw = |prefix, allows, step, until| {
+        let done = in_memory(prefix, allows, step, until);
+        let slow = *SLOW.lock().unwrap();
+        match slow.filter(|(slow, _)| *slow == step) {
             None => done,
             Some((_, answers)) => {
                 let until = until.expect("a candidate has a deadline");
@@ -1183,10 +1191,10 @@ fn a_ufw_step_that_outlasts_the_window_never_keeps_the_candidate() {
         }
     };
     for (step, answers) in [
-        (Stale::Keep, true),
-        (Stale::Keep, false),
-        (Stale::Delete, true),
-        (Stale::Delete, false),
+        (ClusterLanStep::Add, true),
+        (ClusterLanStep::Add, false),
+        (ClusterLanStep::Delete, true),
+        (ClusterLanStep::Delete, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut roles = settings(&dir);
@@ -1211,12 +1219,110 @@ fn a_ufw_step_that_outlasts_the_window_never_keeps_the_candidate() {
         let next = only(snapshot(2, Vec::new(), vec![router(21, 443)]));
         let error = host.apply_snapshot(&next).unwrap_err();
         assert_eq!(error.code(), "firewall.unconfirmed", "{step:?}: {error}");
-        let questions = 1 + usize::from(step == Stale::Delete);
+        let questions = 1 + usize::from(step == ClusterLanStep::Delete);
         assert_eq!(asked.load(Ordering::SeqCst), questions, "{step:?}");
         let after = || (kernel.ruleset(), in_ufw(), host.held().unwrap());
         assert_eq!(after(), before, "{step:?}, answers: {answers}");
         host.restore(|| panic!("the mode is known")).unwrap();
         assert_eq!(after(), before, "{step:?}, answers: {answers}, restarted");
+    }
+}
+
+/// A killed `ufw` can be stuck in the kernel. The confirmed table comes back without it.
+#[test]
+fn a_ufw_that_does_not_end_never_holds_the_candidate() {
+    /// The step that is stuck, and those that wait in it.
+    static STUCK: Mutex<Option<ClusterLanStep>> = Mutex::new(None);
+    static FREED: std::sync::Condvar = std::sync::Condvar::new();
+    for stuck in [ClusterLanStep::Add, ClusterLanStep::Delete] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = settings(&dir);
+        roles.prefix = "stuck".into();
+        let kernel = TestKernel::confirmed_by(|_| Ok(()));
+        let mut host = kernel.host(&roles);
+        host.sync_ufw_cluster_lan = |prefix, allows, step, until| {
+            let done = in_memory(prefix, allows, step, until);
+            let held = STUCK.lock().unwrap();
+            drop(
+                FREED
+                    .wait_while(held, |stuck| *stuck == Some(step))
+                    .unwrap(),
+            );
+            done
+        };
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        host.apply_snapshot(&only(snapshot(1, Vec::new(), vec![router(20, 443)])))
+            .unwrap();
+        let state = || {
+            let ufw = UFW.lock().unwrap()[&roles.prefix].clone();
+            (kernel.ruleset(), ufw, host.held().unwrap())
+        };
+        let before = state();
+        *STUCK.lock().unwrap() = Some(stuck);
+        let mut slow = kernel.host(&roles);
+        slow.sync_ufw_cluster_lan = host.sync_ufw_cluster_lan;
+        slow.limit = Duration::from_secs(1);
+        let next = only(snapshot(2, Vec::new(), vec![router(21, 443)]));
+        let error = slow.apply_snapshot(&next).unwrap_err();
+        assert_eq!(error.code(), "firewall.unconfirmed", "{stuck:?}: {error}");
+        assert_eq!(state(), before, "{stuck:?} is still stuck");
+        *STUCK.lock().unwrap() = None;
+        FREED.notify_all();
+    }
+}
+
+/// The whole time as it is on a node, with a `ufw` that is slow at every single command: whenever the change fails, the
+/// confirmed rules are all there when it ends, and it ends in time.
+#[test]
+#[ignore = "waits in real time for a slow program"]
+fn a_ufw_at_any_pace_has_the_confirmed_rules_back_in_time() {
+    let paces = ["0.3", "1.5", "2.5", "3", "3.3", "3.7", "4.5", "9"];
+    let (ended, ends) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for (when, pace) in ["before", "after"]
+            .into_iter()
+            .flat_map(|when| paces.map(|pace| (when, pace)))
+        {
+            let ended = ended.clone();
+            scope.spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut roles = settings(&dir);
+                roles.prefix = format!("pace-{when}-{}", pace.replace('.', "-"));
+                let ufw = Program::new(&roles.prefix);
+                let kernel = TestKernel::confirmed_by(|_| Ok(()));
+                let mut host = kernel.host(&roles);
+                host.sync_ufw_cluster_lan = Program::sync;
+                host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+                let at = |last| vec![router(last, 80), router(last, 443)];
+                host.apply_snapshot(&only(snapshot(1, Vec::new(), at(20))))
+                    .unwrap();
+                let (table, rules) = (kernel.ruleset(), ufw.rules());
+                fs::write(ufw.path(when), pace).unwrap();
+                let started = std::time::Instant::now();
+                let next = only(snapshot(2, Vec::new(), at(21)));
+                let applied = host.apply_snapshot(&next).is_ok();
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(29), "{when} {pace}: {took:?}");
+                let now = ufw.rules();
+                if applied {
+                    assert!(took < super::LIMIT, "{when} {pace}: {took:?}");
+                    assert!(!now.iter().any(|rule| rule.contains("192.168.6.20")));
+                } else {
+                    assert_eq!(kernel.ruleset(), table, "{when} {pace}");
+                    assert!(now.is_superset(&rules), "{when} {pace}: {now:?}");
+                    fs::remove_file(ufw.path(when)).unwrap();
+                    host.repair(|| Some(PolicyMode::Coexist)).unwrap();
+                    assert_eq!(ufw.rules(), rules, "{when} {pace}");
+                }
+                ended.send((when, pace, applied, took)).unwrap();
+            });
+        }
+    });
+    drop(ended);
+    let ends: Vec<_> = ends.iter().collect();
+    println!("{ends:?}");
+    for applied in [true, false] {
+        assert!(ends.iter().any(|end| end.2 == applied), "{ends:?}");
     }
 }
 
