@@ -35,8 +35,8 @@ pub struct Needs {
     pub hub: bool,
     pub agent: bool,
     pub dns: bool,
-    /// A runtime the Hub does not deploy, or one CI could not name. The Hub has no evidence that it ever shipped, so a
-    /// merge that needs one is never deployed as far as the Hub can tell.
+    /// A runtime the Hub does not deploy, or one CI could not name. When a commit needs only this (and no Hub,
+    /// Agent or `orbit-dns` runtime), a Hub release records it `untracked` instead of verifying or blaming it.
     pub other: bool,
 }
 
@@ -59,8 +59,7 @@ enum Lookup {
 /// What was read so far.
 pub(super) type Cache = Arc<Mutex<Memory>>;
 
-/// How many plans stay in memory. Merges that need another runtime stay undeployed and are asked about again and again,
-/// so this spans far more than one deployment.
+/// How many plans stay in memory.
 const CACHED: usize = 10_000;
 /// How long a commit without a plan is not looked up again, once enough later pushes finished to have named it.
 const UNKNOWN_FOR: Duration = Duration::from_secs(60 * 60);

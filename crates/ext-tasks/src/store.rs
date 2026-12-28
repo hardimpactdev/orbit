@@ -137,7 +137,7 @@ pub(crate) struct Deploy {
     pub commit: Option<String>,
     /// `hub_release:<id>` or `deployment:<id>`.
     pub release_id: Option<String>,
-    /// `verified`, `failed` or `rolled_back`.
+    /// `verified`, `failed`, `rolled_back` or `untracked`.
     pub outcome: Option<String>,
 }
 
