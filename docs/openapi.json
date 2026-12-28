@@ -28678,7 +28678,8 @@
                         "agent",
                         "online",
                         "nats_url",
-                        "subject_prefix"
+                        "subject_prefix",
+                        "hub_public_key"
                       ],
                       "properties": {
                         "node": {
@@ -28701,6 +28702,10 @@
                         },
                         "subject_prefix": {
                           "type": "string"
+                        },
+                        "hub_public_key": {
+                          "type": "string",
+                          "description": "The Hub's ed25519 public key, unpadded base64url. The agent pins it as `ORBIT_HUB_PUBLIC_KEY` to check what the Hub signs."
                         }
                       }
                     }
@@ -28761,7 +28766,8 @@
                         "platform",
                         "agent",
                         "nats_url",
-                        "subject_prefix"
+                        "subject_prefix",
+                        "hub_public_key"
                       ],
                       "properties": {
                         "node": {
@@ -28781,6 +28787,10 @@
                         },
                         "subject_prefix": {
                           "type": "string"
+                        },
+                        "hub_public_key": {
+                          "type": "string",
+                          "description": "The Hub's ed25519 public key, unpadded base64url. The agent pins it as `ORBIT_HUB_PUBLIC_KEY` to check what the Hub signs."
                         }
                       }
                     },
@@ -33105,6 +33115,20 @@
               "null"
             ],
             "description": "Public X25519 seal key (base64) the node's first heartbeat reported, or null before it. Every order's params are sealed to this key."
+          },
+          "hub_public_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Hub's ed25519 public key (unpadded base64url) the node's agent last reported it pinned. Null when it has pinned none yet, or when its `capabilities` lack `hub_key.pin` and it cannot."
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the node's agent last said it can do beyond its roles, such as `hub_key.pin`. Empty before its first state report."
           },
           "platform": {
             "type": "string",

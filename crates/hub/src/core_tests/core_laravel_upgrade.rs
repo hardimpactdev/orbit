@@ -294,6 +294,9 @@ fn encrypted_columns_round_trip() {
     }));
 
     for path in [&populated, &fresh] {
+        // A Hub migrates before it rotates: the rotation also covers tables that 0.4.0 did not have.
+        let app = hub(path, KEY);
+        laravel::testing::__run(app.scope(async || crate::app::migrate().await.unwrap()));
         let before = stored(path);
         assert!(before.1.iter().all(|value| !value.contains("synthetic")));
 

@@ -114,6 +114,9 @@ pub struct Config {
     pub agent_unit: String,
     pub roles: executor::roles::Settings,
     pub hibernation: wake::idle::Settings,
+    /// `ORBIT_HUB_PUBLIC_KEY`: the Hub's ed25519 public key this node pinned. A node from before it has none until its
+    /// next converge.
+    pub hub_public_key: Option<[u8; 32]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -137,6 +140,13 @@ impl Config {
             subject_prefix: var("ORBIT_SUBJECT_PREFIX", DEFAULT_SUBJECT_PREFIX),
             agent_unit: var("ORBIT_AGENT_UNIT", DEFAULT_AGENT_UNIT),
             hibernation: wake::idle::Settings::from_env(&get)?,
+            hub_public_key: get(orbit_proto::bulk::HUB_KEY_VAR)
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| {
+                    orbit_proto::bulk::parse_hub_key(&text)
+                        .context("ORBIT_HUB_PUBLIC_KEY must be the Hub's base64url public key")
+                })
+                .transpose()?,
         })
     }
 
@@ -492,7 +502,14 @@ async fn serve() -> anyhow::Result<()> {
     .context("settle an interrupted agent install")?;
     // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
     let js = async_nats::jetstream::new(client.clone());
-    let facts = observer::Facts::read(&config.node, started_at, &config.roles, seal.public());
+    let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
+    let facts = observer::Facts::read(
+        &config.node,
+        started_at,
+        &config.roles,
+        seal.public(),
+        hub_key.clone(),
+    );
     tokio::spawn(observer::run(
         js.clone(),
         orbit_proto::kv::presence_subject(&config.subject_prefix, &config.node),
@@ -603,6 +620,7 @@ async fn serve() -> anyhow::Result<()> {
         recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
         deferred_conn_servers,
         lan_peers_trigger,
+        hub_key,
     };
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;
@@ -870,6 +888,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_node_starts_without_a_pinned_hub_key_but_not_with_a_malformed_one() {
+        let config = |key: Option<&'static str>| {
+            Config::from_env_with(move |name| match name {
+                "ORBIT_NODE" => Some("n1".into()),
+                "ORBIT_NATS_CREDENTIALS" => Some("/etc/orbit/nats.nkey".into()),
+                "ORBIT_HUB_PUBLIC_KEY" => key.map(str::to_owned),
+                _ => None,
+            })
+            .map(|config| config.hub_public_key)
+        };
+        for unpinned in [None, Some(""), Some(" ")] {
+            assert_eq!(config(unpinned).unwrap(), None);
+        }
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(config(Some(key)).unwrap(), Some([0; 32]));
+        let error = config(Some("short")).unwrap_err().to_string();
+        assert!(error.starts_with("ORBIT_HUB_PUBLIC_KEY must be"), "{error}");
+    }
+
     #[tokio::test]
     async fn a_failed_firewall_restore_prevents_nats_connection() {
         let roles = executor::roles::tests::settings("orbit");
@@ -898,6 +936,7 @@ mod tests {
 
         let config = Config {
             hibernation: wake::idle::Settings::default(),
+            hub_public_key: None,
             nats_url: format!("nats://127.0.0.1:{closed_port}"),
             nats_credentials: nkey_path,
             node: "n1".into(),

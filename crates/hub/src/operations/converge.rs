@@ -672,6 +672,7 @@ async fn prepare(
             .await
             .map_err(db_err)?,
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
+        hub_key: Some(db::hub_key::public_key().await.map_err(db_err)?),
         agent_roles: state.node_states.known_roles(&target.node),
     };
     let agent = state.presence.online_agent(&target.node);

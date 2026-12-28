@@ -258,13 +258,14 @@ pub fn seed_role_settings_if_missing(
 }
 
 /// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}, "nats"?: {...},
-/// "mail_target"?: {"address", "port"}}`.
+/// "mail_target"?: {"address", "port"}, "hub_public_key"?: base64url}`.
 /// Installs and starts what the role needs. The PKI replaces the node's as the settings do: a node the Hub sends
 /// none serves no sites and keeps none. The runtime set replaces the node's when sent.
 ///
 /// `dns` goes through its orbit-dns install ([`roles::dns::apply`]), never the step runner: with no `"dns"` pin (the
 /// Hub's enrollment sends none) it starts nothing and the role is recorded; the Orbit Agent never serves port 53.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    super::bulk::pin_hub_key(ctx, params)?;
     add_with(ctx, params, super::firewall::sync)
 }
 

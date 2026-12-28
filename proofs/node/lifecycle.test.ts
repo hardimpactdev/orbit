@@ -33,7 +33,7 @@ test(
           expect(data.map((n: any) => n.name).sort()).toEqual(["gateway", "node-a", "node-b"]);
           expect(meta).toHaveProperty("next_cursor");
           for (const row of data)
-            for (const key of ["name", "host", "roles", "online", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "platform", "kernel", "reboot_required"])
+            for (const key of ["name", "host", "roles", "online", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "hub_public_key", "capabilities", "platform", "kernel", "reboot_required"])
               expect(row).toHaveProperty(key);
           expect(ok("GET", "/nodes").data.map((n: any) => n.name)).toEqual(data.map((n: any) => n.name));
 
