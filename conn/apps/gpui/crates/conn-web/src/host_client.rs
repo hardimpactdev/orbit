@@ -37,7 +37,8 @@
 //!   repeats or goes back stalls out. `READY <socket>` is accepted only for exactly this
 //!   session's socket; any other line, or the deadline, fails the launch. A host whose stdout
 //!   ends before `READY` gets a moment to exit on its own before it is killed, so its own exit
-//!   status ([`LaunchError::already_running`]) is not masked. Then the host is authenticated,
+//!   status ([`LaunchError::already_running`]) is not masked; the error adds the sanitized
+//!   reason its stderr ends with ([`crate::diagnostics`]). Then the host is authenticated,
 //!   must be the very child spawned (`peer.pid == child.id()`), and its `HELLO` must match
 //!   exactly within a bounded, cancellable handshake. Its stderr is kept as a bounded tail.
 //! - **Failure, shutdown and detach.** Every failure after the spawn reaps the child. A host
@@ -51,6 +52,7 @@
 //!   handed to a reaper thread ([`SpawnedChild::reap_eventually`]). The host keeps its pages for
 //!   its disconnect grace, for the next Conn.
 
+use crate::diagnostics::failure_reason;
 use crate::host_staging::{self, StageCheck, StagedHost};
 use crate::ipc::{self, PeerRequirement, PeerRole};
 use crate::official::{CefHostPins, MacCodesignVerifier, ZipBounds, verify_official_cef_host_pins};
@@ -89,6 +91,11 @@ pub const STDERR_TAIL_BYTES: usize = 16 * 1024;
 pub const STAGING_LOCK_FD_ARG: &str = "--staging-lock-fd";
 /// The longest stdout line a host may print.
 const MAX_STDOUT_LINE: usize = 4096;
+/// What the host puts before each of its own stderr lines.
+const HOST_STDERR_PREFIX: &str = "conn-cef-host: ";
+/// How long the launcher waits for the rest of an exited host's stderr. A process that inherited
+/// the pipe can hold it open longer.
+const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(250);
 /// How long a host whose stdout ended before `READY` may take to exit on its own before it is
 /// killed, so its exit status is read rather than masked by `SIGKILL`.
 pub const NATURAL_EXIT_WAIT: Duration = Duration::from_secs(3);
@@ -589,10 +596,32 @@ impl Tail {
     }
 }
 
-fn keep_tail(mut stderr: File, tail: Arc<Mutex<Tail>>) {
+/// Why a host that exited says it did: its own last line in `tail`, the end of its stderr, else
+/// the last line there is, sanitized. `None` when it said nothing.
+fn stderr_reason(tail: &str) -> Option<String> {
+    // The first line of a full tail may have lost its start, and with it what marks a secret.
+    let tail = if tail.len() < STDERR_TAIL_BYTES {
+        tail
+    } else {
+        tail.split_once('\n').map_or("", |(_, rest)| rest)
+    };
+    let line = tail
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(HOST_STDERR_PREFIX))
+        .or_else(|| tail.lines().rev().find(|line| !line.trim().is_empty()))?;
+    let reason = failure_reason(line);
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// Keeps the end of `stderr` in `tail` from a thread of its own. The returned channel disconnects
+/// once the stream ended.
+fn keep_tail(mut stderr: File, tail: Arc<Mutex<Tail>>) -> mpsc::Receiver<()> {
+    let (open, ended) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("conn-cef-host-stderr".into())
         .spawn(move || {
+            let _open = open;
             let mut chunk = [0u8; 4096];
             while let Ok(n) = stderr.read(&mut chunk) {
                 if n == 0 {
@@ -601,6 +630,7 @@ fn keep_tail(mut stderr: File, tail: Arc<Mutex<Tail>>) {
                 lock(&tail).push(&chunk[..n]);
             }
         });
+    ended
 }
 
 /// One line of the host's stdout.
@@ -889,7 +919,7 @@ impl HostSession {
         let mut child = spawned.child;
         let pid = child.id();
         let stderr = Arc::new(Mutex::new(Tail::default()));
-        keep_tail(spawned.stderr, Arc::clone(&stderr));
+        let stderr_ended = keep_tail(spawned.stderr, Arc::clone(&stderr));
         let fail = |child: &mut SpawnedChild, error: WebError| {
             let exit = reap(child);
             LaunchError {
@@ -925,13 +955,17 @@ impl HostSession {
                     // A host that gives up closes its stdout as it exits: let it, so its own
                     // status (`EXIT_ALREADY_RUNNING` above all) is what is reported.
                     let status = reap_after(&mut child, NATURAL_EXIT_WAIT);
+                    let _ = stderr_ended.recv_timeout(STDERR_DRAIN_WAIT);
+                    let stderr = lock(&stderr).text();
+                    let reason = stderr_reason(&stderr)
+                        .map_or_else(String::new, |reason| format!(": {reason}"));
                     return Err(LaunchError {
                         error: WebError::Runtime(format!(
-                            "the CEF host exited before READY ({})",
+                            "the CEF host exited before READY ({}){reason}",
                             status.map_or_else(|| "unknown status".into(), |s| s.to_string())
                         )),
                         pid: Some(pid),
-                        stderr: lock(&stderr).text(),
+                        stderr,
                         exit: status,
                         lost_race: false,
                     });
@@ -1195,7 +1229,7 @@ impl Drop for HostSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt as _;
@@ -1334,6 +1368,61 @@ mod tests {
         let text = tail.text();
         assert_eq!(text.len(), STDERR_TAIL_BYTES);
         assert!(text.ends_with("aend"));
+    }
+
+    #[test]
+    fn the_stderr_reason_is_the_hosts_last_line_sanitized() {
+        for (tail, reason) in [
+            ("", None),
+            (" \n\n", None),
+            ("dyld: no library\n", Some("dyld: no library")),
+            (
+                "conn-cef-host: --log-file refused: x\nchromium noise\n\
+                 conn-cef-host: start CEF: Info.plist was modified\nmore detail\n",
+                Some("start CEF: Info.plist was modified"),
+            ),
+            (
+                "conn-cef-host: get https://example.test/?sig=hunter2 token=hunter2\n",
+                Some("get [url] [redacted]"),
+            ),
+        ] {
+            assert_eq!(stderr_reason(tail).as_deref(), reason, "{tail:?}");
+        }
+        // A full tail starts mid-line: what is left of that line is never shown.
+        let cut = format!("{}hunter2", "x ".repeat(STDERR_TAIL_BYTES / 2));
+        assert_eq!(stderr_reason(&cut), None);
+    }
+
+    /// A launch of a host that runs `script` in place of serving.
+    pub(crate) fn failed_launch(script: &str) -> LaunchError {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = tmp.path().join(OFFICIAL_HOST_BIN_NAME);
+        executable(&host);
+        std::fs::write(&host, format!("#!/bin/sh\n{script}\n")).expect("script");
+        let options = HostOptions::new(tmp.path().join("ns"), tmp.path().join("profile"));
+        HostSession::start(&HostCommand::development(host), &options).expect_err("no READY")
+    }
+
+    #[test]
+    fn an_exit_before_ready_names_the_status_and_the_reason() {
+        let err = failed_launch(
+            "echo 'conn-cef-host: start CEF: token=hunter2' >&2; echo detail >&2; exit 2",
+        );
+        let want = "the CEF host exited before READY (exit status: 2): start CEF: [redacted]";
+        assert!(err.to_string().ends_with(want), "{err}");
+        assert!(!err.already_running());
+        assert!(err.into_error().to_string().ends_with(want));
+
+        let err = failed_launch("exit 2");
+        assert!(
+            err.to_string()
+                .ends_with("the CEF host exited before READY (exit status: 2)"),
+            "nothing is added without a reason: {err}"
+        );
+
+        let err = failed_launch("echo 'conn-cef-host: another CEF host' >&2; exit 75");
+        assert!(err.already_running(), "{err}");
+        assert_eq!(err.exit_status().and_then(|status| status.code()), Some(75));
     }
 
     fn executable(path: &Path) {

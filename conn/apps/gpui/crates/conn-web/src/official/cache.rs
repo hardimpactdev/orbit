@@ -1799,7 +1799,8 @@ pub(crate) fn install_official_from_zip_locked(
 /// Fast non-network presence check for `WebRuntime::is_installed()` in official mode.
 ///
 /// Checks private directory ownership, valid `manifest.json` matching `config`,
-/// presence of all 4 native binaries, `_CodeSignature/CodeResources`, and all 3 notices.
+/// presence of all 4 native binaries, `_CodeSignature/CodeResources`, and all 3 notices, and
+/// that `Conn Web.bundle/Contents/Info.plist` is the one this build generates.
 /// Full signature and integrity verification always runs before any framework load.
 pub(crate) fn is_official_slot_present(
     layout: &OfficialCacheLayout,
@@ -1823,7 +1824,36 @@ pub(crate) fn is_official_slot_present(
         fs::symlink_metadata(slot_dir.join(n.rel_path))
             .is_ok_and(|m| m.file_type().is_file() && m.len() == n.expected_bytes)
     });
-    natives_ok && code_res_ok && notices_ok && !manifest.files.is_empty()
+    natives_ok && code_res_ok && notices_ok && is_web_bundle_plist_current(&slot_dir, &manifest)
+}
+
+/// Whether the slot's `Conn Web.bundle/Contents/Info.plist` is a regular, singly linked file
+/// with exactly the content this build generates, recorded as such in `manifest`. The slot path
+/// names only the archive, so another build's generated plist can sit in it.
+fn is_web_bundle_plist_current(slot_dir: &Path, manifest: &OfficialCacheManifest) -> bool {
+    let rel_path = format!("{RUNTIME_BUNDLE_NAME}/Contents/Info.plist");
+    let path = slot_dir.join(&rel_path);
+    let expected = official_runtime_bundle_plist(OFFICIAL_WEB_BUNDLE_ID);
+    let Some(entry) = manifest.files.get(&rel_path) else {
+        return false;
+    };
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    // The length first: a file of another size is never read.
+    if !meta.file_type().is_file() || meta.len() != expected.len() as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 || entry.mode != meta.mode() & 0o7777 {
+            return false;
+        }
+    }
+    entry.bytes == meta.len()
+        && entry.sha256 == hex(&Sha256::digest(expected.as_bytes()))
+        && fs::read(&path).is_ok_and(|actual| actual == expected.as_bytes())
 }
 
 /// Verifies an installed official cache slot before loading or reusing it.
@@ -2697,7 +2727,7 @@ mod tests {
 
     #[test]
     #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
-    fn a_slot_conn_mac_app_installed_is_reused_and_a_foreign_bundle_id_is_not()
+    fn a_slot_this_build_would_not_generate_is_refused_and_replaced_in_place()
     -> Result<(), WebError> {
         let tmp = tempfile::tempdir()?;
         let notices = test_notice_specs();
@@ -2728,6 +2758,7 @@ mod tests {
 
         // The slot as an install under another identifier wrote it, manifest included.
         let web_plist = layout.conn_web_bundle(&config).join("Contents/Info.plist");
+        let plist_rel = format!("{RUNTIME_BUNDLE_NAME}/Contents/Info.plist");
         let manifest_path = layout.slot_dir(&config).join(MANIFEST_FILE_NAME);
         let written_by = |bundle_id: &str| -> Result<(), WebError> {
             let text = official_runtime_bundle_plist(bundle_id);
@@ -2736,7 +2767,7 @@ mod tests {
                 serde_json::from_slice(&fs::read(&manifest_path)?).expect("manifest");
             let entry = manifest
                 .files
-                .get_mut(&format!("{RUNTIME_BUNDLE_NAME}/Contents/Info.plist"))
+                .get_mut(&plist_rel)
                 .expect("the runtime bundle's Info.plist");
             entry.bytes = text.len() as u64;
             entry.sha256 = hex(&Sha256::digest(text.as_bytes()));
@@ -2758,9 +2789,82 @@ mod tests {
         assert!(
             fs::read_to_string(&web_plist)?.contains("<string>dev.hardimpact.conn.web</string>")
         );
-        verify()?;
-        written_by("com.example.web")?;
-        assert!(verify().is_err(), "a foreign identifier is refused");
+        // The presence check and the check before boot always agree.
+        let usable = |why: &str| {
+            let present = is_official_slot_present(&layout, &config, policy);
+            assert_eq!(present, verify().is_ok(), "{why}");
+            present
+        };
+        assert!(usable("as installed"));
+        // Another slot beside it, which nothing below may touch.
+        let sibling = layout.official_root().join("legacy/slot");
+        fs::create_dir_all(&sibling)?;
+        fs::write(sibling.join("keep"), b"keep")?;
+
+        let reinstall = || -> Result<(), WebError> {
+            let lock = CrossProcessInstallLock::acquire(&layout, &config)?;
+            install_official_from_zip_locked(&lock, &zip_path, &config, &layout, policy, &verifier)
+        };
+        let current = fs::read_to_string(&web_plist)?;
+        let elsewhere = tmp.path().join("Info.plist");
+        fs::write(&elsewhere, &current)?;
+
+        // The second identifier is as long as the current one: only the content differs.
+        for id in ["com.example.old.web", "com.example.old.web.app"] {
+            written_by(id)?;
+            assert!(!usable(id), "{id} is refused");
+            reinstall()?;
+            assert!(usable(id), "{id} is replaced");
+            assert_eq!(fs::read_to_string(&web_plist)?, current);
+        }
+
+        // The right content behind a symlink or a second link.
+        fs::remove_file(&web_plist)?;
+        std::os::unix::fs::symlink(&elsewhere, &web_plist)?;
+        assert!(!usable("symlink"));
+        reinstall()?;
+        fs::hard_link(&web_plist, tmp.path().join("second-link"))?;
+        assert!(!usable("hard link"));
+        reinstall()?;
+
+        // The right content, recorded otherwise or not at all in the manifest.
+        for edit in [
+            |files: &mut BTreeMap<String, ManifestFileEntry>, rel: &str| {
+                files.get_mut(rel).expect("entry").sha256 = "0".repeat(64);
+            },
+            |files: &mut BTreeMap<String, ManifestFileEntry>, rel: &str| {
+                files.get_mut(rel).expect("entry").mode = 0o600;
+            },
+            |files: &mut BTreeMap<String, ManifestFileEntry>, rel: &str| {
+                files.remove(rel);
+            },
+        ] {
+            let mut manifest: OfficialCacheManifest =
+                serde_json::from_slice(&fs::read(&manifest_path)?).expect("manifest");
+            edit(&mut manifest.files, &plist_rel);
+            fs::write(
+                &manifest_path,
+                serde_json::to_vec(&manifest).expect("manifest"),
+            )?;
+            assert!(!usable("manifest entry"));
+            reinstall()?;
+            assert!(usable("reinstalled"));
+        }
+
+        // Corruption only the full check sees is replaced the same way.
+        fs::write(
+            layout
+                .framework_dir(&config)
+                .join("_CodeSignature/CodeResources"),
+            b"tampered",
+        )?;
+        assert!(verify().is_err());
+        reinstall()?;
+        assert!(usable("after corruption"));
+        assert_eq!(fs::read(sibling.join("keep"))?, b"keep");
+        let slots = layout.slot_dir(&config);
+        let left = fs::read_dir(slots.parent().expect("version directory"))?.count();
+        assert_eq!(left, 1, "nothing of the replaced slots is left");
         Ok(())
     }
 

@@ -158,6 +158,29 @@ fn ensure_official_slot_verified(
     Ok(())
 }
 
+/// Checks the installed runtime as [`prepare_targets`] and [`preload_framework`] do (see
+/// [`crate::WebRuntime::verify_installed`]).
+pub(crate) fn verify_installed() -> Result<(), WebError> {
+    match official::resolve_current_runtime_mode()? {
+        RuntimeMode::Official(config) => ensure_official_slot_verified(
+            &OfficialCacheLayout::default_system()?,
+            &config,
+            &MacCodesignVerifier,
+        ),
+        RuntimeMode::Dev => {
+            let archive = archive::current_archive().ok_or(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))?;
+            let layout = Layout::new(Layout::default_root()?);
+            if archive::is_installed(&layout, &archive.pin()) {
+                Ok(())
+            } else {
+                Err(WebError::NotInstalled)
+            }
+        }
+    }
+}
+
 fn ensure_official_helpers_verified(
     config: &OfficialRuntimeConfig,
     verifier: &MacCodesignVerifier,

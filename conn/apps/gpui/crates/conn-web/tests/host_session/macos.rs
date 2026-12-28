@@ -695,12 +695,11 @@ fn an_exit_before_ready_fails_with_the_stderr_tail() {
     let fx = fixture();
     let err = fx.fail("exit-early", &[]);
     assert!(runtime_message(&err).contains("before READY"), "{err}");
+    assert!(
+        runtime_message(&err).ends_with(": fake host: no runtime for you"),
+        "{err}"
+    );
     assert_reaped(&err);
-    // The stderr reader may lag the exit by a moment.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !err.stderr_tail().contains("no runtime for you") && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
         err.stderr_tail().contains("no runtime for you"),
         "{:?}",

@@ -87,6 +87,7 @@ fn a_missing_runtime_fails_closed_without_the_flag() {
     // An empty CEF root: nothing is installed there, and nothing is downloaded.
     let empty = tempfile::tempdir().expect("tempdir");
     let profile = tempfile::tempdir().expect("tempdir");
+    let log = profile.path().join("cef-host.log");
     let output = host(
         &[
             "--backend",
@@ -97,10 +98,20 @@ fn a_missing_runtime_fails_closed_without_the_flag() {
             "dev",
             "--profile-dir",
             profile.path().to_str().expect("utf8"),
+            "--log-file",
+            log.to_str().expect("utf8"),
         ],
         empty.path(),
     );
     refused(&output, "missing runtime");
+    let log = std::fs::read_to_string(log).expect("log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(lines[0].contains("Z starting pid="), "{log}");
+    assert!(
+        lines[1].contains("Z startup_failed reason=the pinned CEF runtime is not usable: "),
+        "{log}"
+    );
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("--install-if-missing"),
         "says how to install"
