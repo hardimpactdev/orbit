@@ -110,6 +110,6 @@ Mailpit has no per-node settings. The fleet runs one, on the node with the [`mai
 | `409` | `cluster.router_busy` | Another change to the Cluster's routing or membership is running. |
 | `422` | `validation.failed` | An empty or unknown field, a value of the wrong type, a name that is invalid or taken, an unknown platform, a key that is not canonical base64 of 32 bytes, or an invalid `settings` key or value (including equal Caddy ports, `instance_project: "default"`, invalid ZFS dataset name, `zfs_arc_max` below 64 MiB, `task_slots` outside `1` to `64`, or non-null `task_instances`/`task_slots` on a non-Linux node). |
 | `500` | `internal` | Internal database error. |
-| `502` | `node_access.revoke_failed` | The node's identity could not be revoked; the name, key or WireGuard address change was not saved. Send the same request again. |
+| `502` | `node_access.revoke_failed` | The node's identity could not be revoked; the name, key or WireGuard address change was not saved. Send the same request again. A failure of kind `bus` means that the Hub does not reach a message bus that may still let the node in. |
 | `502` | `route.probe_failed` | The active Cluster Router could not reach the member's private Routes at its new `lan_ip`. Nothing was saved. |
 | `502` | `cluster.member_refresh_failed` | The LAN or WireGuard address is saved, but the VPN hub or the Cluster did not converge on it. A Router that could not reach the new upstream keeps the previous one. Send the same request again to retry. |

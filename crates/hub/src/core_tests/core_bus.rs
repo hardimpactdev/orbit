@@ -50,6 +50,22 @@ async fn grant(app: &Application, s: &AppState, peer: [u8; 4], node: &str) -> Op
     })
 }
 
+/// Removes the grant of `node` to the Hub. Answers where that is not finished: always at NATS, as no server of it runs in
+/// these tests.
+async fn remove(app: &Application, node: &str) -> Vec<String> {
+    let path = format!("/api/v1/nodes/{SERVING_NODE}/access/{node}");
+    let removed = app.delete(&path).with_ip(SERVING_IP).await;
+    assert_eq!(removed.status(), StatusCode::BAD_GATEWAY);
+    let body: Value = removed.json();
+    assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+    let failures = body["error"]["details"]["failures"].as_array().unwrap();
+    let kinds = failures.iter().map(|failure| {
+        assert_eq!(failure["code"], "unreachable");
+        failure["kind"].as_str().unwrap().to_owned()
+    });
+    kinds.collect()
+}
+
 fn keys(value: &Value) -> Vec<&String> {
     let mut keys: Vec<_> = value.as_object().unwrap().keys().collect();
     keys.sort();
@@ -180,28 +196,91 @@ async fn a_grant_without_a_ticket_still_counts_for_nats(app: Application) {
         .unwrap();
     assert_eq!(grant(&app, &s, LAPTOP, "laptop").await, None);
     bus_link::sync(&s).await.unwrap();
-    let ticket = grant(&app, &s, LAPTOP, "laptop").await.unwrap();
+    assert!(grant(&app, &s, LAPTOP, "laptop").await.is_some());
 
     // The Hub's key cannot be read.
     settings("ALTER TABLE hub_signing_key RENAME TO away").await;
     assert_eq!(grant(&app, &s, LAPTOP, "laptop").await, None);
     settings("ALTER TABLE away RENAME TO hub_signing_key").await;
 
+    // The fleet's root is replaced. The bus runs under the former one until its node converges.
+    crate::pki::generate(true).await.unwrap();
+    assert_eq!(show(&app).await.get("bus"), Some(&Value::Null));
+    assert_eq!(grant(&app, &s, LAPTOP, "laptop").await, None);
+    bus.converge().await;
+    until(&s, true).await;
+    let root = db::pki::root_certificate().await.unwrap();
+    assert_eq!(show(&app).await["bus"]["root"], json!(root));
+    let ticket = grant(&app, &s, LAPTOP, "laptop").await.unwrap();
+
     // The grant's end cuts the app off, and its ticket counts no more.
     let client = bus.dial(Credentials::Ticket(ticket.clone()));
     tokio::time::timeout(LIMIT, client.connected())
         .await
         .unwrap();
-    let removed = app.delete(&path).with_ip(SERVING_IP).await;
-    // No NATS server runs in this test, so that one cannot end the node's connections. The bus did.
-    let failures = removed.json()["error"]["details"]["failures"].clone();
-    let failed: Vec<_> = failures.as_array().unwrap().iter().collect();
-    assert_eq!(failed.len(), 1, "{failures}");
-    assert_eq!(failed[0]["kind"], "nats");
+    assert_eq!(remove(&app, "laptop").await, ["nats"], "the bus did");
     let mut status = client.status();
     let cut = status.wait_for(|now| now.connected.is_none());
     tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
     let again = bus.dial(Credentials::Ticket(ticket));
     let let_in = tokio::time::timeout(Duration::from_millis(500), again.connected()).await;
     assert!(let_in.is_err());
+}
+
+/// The Hub loses the network to a bus that runs on, with an app on it. The bus lets the app stay and its ticket in, so the
+/// removal of its grant is not finished before the Hub is back.
+#[laravel::test(app = with_access_hook)]
+async fn a_grant_removed_away_from_a_running_bus_is_not_done_until_the_bus_knows(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let phone = [10, 44, 0, 14];
+    for (node, address) in [("laptop", "10.44.0.13"), ("phone", "10.44.0.14")] {
+        db::access::insert_operator_node(node, address, "macos", Utc::now())
+            .await
+            .unwrap();
+        db::access::add_grant(node, SERVING_NODE, Utc::now())
+            .await
+            .unwrap();
+    }
+    let mut bus = LiveBus::down(&s, BUS).await;
+    holder().await;
+    bus.start().await;
+    laravel::task::spawn(bus_link::follow(s.clone()));
+    until(&s, true).await;
+    let ticket = grant(&app, &s, LAPTOP, "laptop").await.unwrap();
+    let client = bus.dial(Credentials::Ticket(ticket.clone()));
+    tokio::time::timeout(LIMIT, client.connected())
+        .await
+        .unwrap();
+
+    // The Hub has not noticed yet when the first removal begins, and has at the second.
+    bus.reachable(false);
+    assert_eq!(remove(&app, "laptop").await, ["nats", "bus"]);
+    until(&s, false).await;
+    assert_eq!(remove(&app, "laptop").await, ["nats", "bus"]);
+    assert!(client.status().borrow().connected.is_some());
+    let again = bus.dial(Credentials::Ticket(ticket.clone()));
+    tokio::time::timeout(LIMIT, again.connected())
+        .await
+        .unwrap();
+    // NATS serves the fleet meanwhile, and whoever never got a ticket has nothing to lose on the bus.
+    let health = app.get("/health").with_ip(SERVING_IP).await;
+    assert_eq!(health.status(), StatusCode::OK, "{}", health.text());
+    assert_eq!(show(&app).await.get("bus"), Some(&Value::Null));
+    assert_eq!(grant(&app, &s, phone, "phone").await, None);
+    assert_eq!(remove(&app, "phone").await, ["nats"]);
+
+    bus.reachable(true);
+    until(&s, true).await;
+    for client in [client, again, bus.dial(Credentials::Ticket(ticket))] {
+        let mut status = client.status();
+        let cut = status.wait_for(|now| now.connected.is_none());
+        tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
+        let back = tokio::time::timeout(Duration::from_millis(500), client.connected()).await;
+        assert!(back.is_err());
+    }
+    assert_eq!(remove(&app, "laptop").await, ["nats"]);
+    // The bus confirmed that, and keeps it while the Hub is away again.
+    bus.reachable(false);
+    until(&s, false).await;
+    assert_eq!(remove(&app, "laptop").await, ["nats"]);
 }

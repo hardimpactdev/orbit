@@ -60,6 +60,8 @@
       "    %%> - no change of the node's identity or grants runs, and the machine that asked still has the node's WireGuard key and address",
       "    %%> - the VPN hub confirmed the newest peers, or the Hub manages no VPN",
       "    %%> - the bus confirmed the list that lets this machine in",
+      "    %%> What it does:",
+      "    %%> - notes until when the ticket counts (`nodes.bus_ticket_until`), for a revocation the bus cannot confirm",
       "    %%> When one does not hold, or signing fails:",
       "    %%> - the grant has no `ticket`. It is `200` with a NATS token all the same",
       "  end",

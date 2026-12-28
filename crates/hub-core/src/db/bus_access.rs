@@ -98,6 +98,45 @@ pub async fn certified(
     Ok(noted > 0)
 }
 
+/// Notes that the app of `node` gets a ticket that counts until `until`, in Unix seconds.
+pub async fn ticketed(node: &str, until: i64) -> Result<bool> {
+    let noted = sql(
+        "UPDATE nodes SET bus_ticket_until = max(coalesce(bus_ticket_until, 0), ?2) WHERE name = ?1",
+    )?
+    .bind(node)
+    .bind(until)
+    .update()
+    .await?;
+    Ok(noted > 0)
+}
+
+/// What a node got to connect to the bus with.
+#[derive(Debug, Default)]
+pub struct Given {
+    /// Its agent got a certificate. The bus keeps a connection made with one until the Hub revokes it, however old.
+    pub certified: bool,
+    /// When the newest ticket of its person's app ends, in Unix seconds. The bus ends the app's connection then.
+    pub ticket_until: Option<i64>,
+}
+
+/// What `node` got so far: nothing, when it is unknown.
+pub async fn given(node: &str) -> Result<Given> {
+    let row =
+        sql("SELECT bus_certified_at IS NOT NULL, bus_ticket_until FROM nodes WHERE name = ?1")?
+            .bind(node)
+            .select_one()
+            .await?;
+    row.map_or_else(
+        || Ok(Given::default()),
+        |row| {
+            Ok(Given {
+                certified: row.try_get(0)?,
+                ticket_until: row.try_get(1)?,
+            })
+        },
+    )
+}
+
 /// When `node` last got a certificate.
 pub async fn certified_at(node: &str) -> Result<Option<String>> {
     Ok(sql("SELECT bus_certified_at FROM nodes WHERE name = ?1")?
@@ -114,7 +153,7 @@ mod tests {
 
     /// The column joins a database that has everything of NATS, and changes nothing of it.
     #[laravel::test(app = crate::testing::testing)]
-    async fn the_migration_only_adds_when_a_node_was_certified(_app: laravel::Application) {
+    async fn the_migration_only_adds_what_a_node_got_for_the_bus(_app: laravel::Application) {
         const MIGRATION: &str = "2026_12_28_970000_node_bus_certificates";
         let run = async |statement: &'static str| {
             db::sql(statement).unwrap().statement().await.unwrap();
@@ -128,6 +167,7 @@ mod tests {
         };
         let upgraded = schema().await;
         run("ALTER TABLE nodes DROP COLUMN bus_certified_at").await;
+        run("ALTER TABLE nodes DROP COLUMN bus_ticket_until").await;
         run("DELETE FROM migrations WHERE migration = '2026_12_28_970000_node_bus_certificates'")
             .await;
         db::insert_node("mini", "10.0.0.5", &[], Utc::now())
@@ -139,6 +179,7 @@ mod tests {
         let node = db::get_node("mini").await.unwrap().unwrap();
         assert_eq!(node.nats_key.as_deref(), Some("its key"));
         assert_eq!(certified_at("mini").await.unwrap(), None);
+        assert_eq!(given("mini").await.unwrap().ticket_until, None);
 
         // It comes after every migration a running Hub may have.
         let later = db::sql("SELECT count(*) FROM migrations WHERE migration > ?1")

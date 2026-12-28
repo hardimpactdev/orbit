@@ -22,7 +22,7 @@ use serde_json::json;
 use super::{ApiError, ApiResult, data, optional_json};
 use crate::AppState;
 use crate::access::Caller;
-use crate::{extensions, pki, realtime};
+use crate::{extensions, realtime};
 use realtime::replay;
 
 const AUTH_PATH: &str = "/realtime/auth";
@@ -66,18 +66,12 @@ async fn show(state: Inject<AppState>, request: Request) -> ApiResult {
 
 /// Where the message bus is and what to hear on it, or null while it cannot be used.
 async fn bus(state: &AppState) -> Option<serde_json::Value> {
-    let endpoint = bus_link::usable(state).await?;
-    match pki::root().await {
-        Ok(root) => Some(json!({
-            "endpoints": [endpoint.to_string()],
-            "root": root.certificate,
-            "subject": fleet::CONN_EVENTS,
-        })),
-        Err(error) => {
-            tracing::warn!(%error, "cannot read the Fleet Root CA for the message bus");
-            None
-        }
-    }
+    let bus = bus_link::usable(state).await?;
+    Some(json!({
+        "endpoints": [bus.endpoint.to_string()],
+        "root": bus.root,
+        "subject": fleet::CONN_EVENTS,
+    }))
 }
 
 #[derive(Default, Deserialize)]
@@ -195,6 +189,14 @@ async fn ticket(
         .await
         .map_err(|error| error.message().to_owned())?;
     if !peers || !access.admits(&caller.node, &generation).await {
+        return Ok(None);
+    }
+    // First the note, then a last look: a revocation that began meanwhile either finds the note, or is seen here.
+    let read = |error: laravel::Error| error.to_string();
+    let noted = crate::db::bus_access::ticketed(&caller.node, expires_at)
+        .await
+        .map_err(read)?;
+    if !noted || access.user(&caller.node).await.map_err(read)? != Some(generation) {
         return Ok(None);
     }
     let claims = Claims {

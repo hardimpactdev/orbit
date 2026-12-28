@@ -167,6 +167,20 @@ impl Access {
         own.is_some_and(|own| own.generation == *generation)
     }
 
+    /// Whether the bus confirmed exactly what the records say now. It keeps that while the Hub is away from it, so nobody the
+    /// records revoked gets in there.
+    ///
+    /// # Errors
+    /// The records cannot be read.
+    pub async fn confirmed(&self) -> Result<bool, SyncError> {
+        let held = self.held.lock().await;
+        let Some(current) = &held.directory else {
+            return Ok(false);
+        };
+        let wanted = directory(self.serving.as_deref(), current.version).await?;
+        Ok(changes(current, &wanted).is_none())
+    }
+
     /// Whether the bus holds what the records say over `connection`, but for a change that is on its way.
     pub fn holds(&self, connection: Id) -> bool {
         *self
