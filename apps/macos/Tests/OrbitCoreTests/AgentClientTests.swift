@@ -20,16 +20,32 @@ import Testing
     #expect(!AgentClient.trustsPeer(uid: 502, at: development, currentUID: 501))
 }
 
-/// Runs `work`, which blocks, on a thread of its own. Swift has only a few threads for all its tasks, about one per core: a
-/// few tests that block one each would leave none for the other side of their sockets, until the client gives up.
+/// Runs blocking `work` on its own thread. Swift has only about one concurrency thread per core, so a few tests that wait
+/// on a socket there stop every other test, and the peer they wait for.
 private func blocking<Value: Sendable>(_ work: @escaping @Sendable () throws -> Value) async throws -> Value {
-    try await withCheckedThrowingContinuation { done in
-        Thread.detachNewThread { done.resume(with: Result(catching: work)) }
+    try await withCheckedThrowingContinuation { continuation in
+        Thread.detachNewThread {
+            continuation.resume(with: Result { try work() })
+        }
+    }
+}
+
+/// A failed step of `serveOne`. That runs outside the test's task, where `#require` can't name the test it fails, so it
+/// throws this for the test to report.
+private struct SocketServeError: Error, CustomStringConvertible {
+    let description: String
+
+    init(_ step: String, reason: String) {
+        description = "\(step): \(reason)"
+    }
+
+    init(_ step: String, errno code: Int32) {
+        self.init(step, reason: "\(String(cString: strerror(code))) (errno \(code))")
     }
 }
 
 /// Runs `call` against a development socket that answers its one request with `answer`, and returns that request and what
-/// `call` returned. A client call that blocks goes through ``blocking(_:)``.
+/// `call` returned. `call` must wrap a synchronous client method in `blocking`.
 private func exchange<Value: Sendable>(
     answer: String, call: @escaping @Sendable (AgentClient) async throws -> Value
 ) async throws -> (request: [String: Any], value: Value) {
@@ -55,8 +71,10 @@ private func exchange<Value: Sendable>(
     try #require(bound == 0)
     try #require(Darwin.listen(listener, 1) == 0)
 
+    async let served = blocking { try serveOne(listener: listener, answer: answer) }
+    // Unstructured, so a failed server ends this function at once and closes the listener, which ends the client's wait.
     let call = Task.detached { try await call(AgentClient(socketPath: path)) }
-    let request = try await blocking { try serveOne(listener: listener, answer: answer) }
+    let request = try await served
     let value = try await call.value
     return (try #require(try JSONSerialization.jsonObject(with: request) as? [String: Any]), value)
 }
@@ -64,18 +82,23 @@ private func exchange<Value: Sendable>(
 /// Accepts one connection on `listener`, reads its request line and writes `answer`.
 private func serveOne(listener: Int32, answer: String) throws -> Data {
     var waiting = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-    try #require(Darwin.poll(&waiting, 1, 5000) > 0)
+    let ready = Darwin.poll(&waiting, 1, 5000)
+    guard ready >= 0 else { throw SocketServeError("poll", errno: errno) }
+    guard ready > 0 else { throw SocketServeError("poll", reason: "no client connected within 5 seconds") }
     let peer = Darwin.accept(listener, nil, nil)
-    try #require(peer >= 0)
+    guard peer >= 0 else { throw SocketServeError("accept", errno: errno) }
     let stream = FileHandle(fileDescriptor: peer, closeOnDealloc: true)
     var timeout = timeval(tv_sec: 5, tv_usec: 0)
-    try #require(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0)
+    guard setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+        throw SocketServeError("setsockopt(SO_RCVTIMEO)", errno: errno)
+    }
     var request = Data()
     var buffer = [UInt8](repeating: 0, count: 512)
     while request.last != 0x0A {
         let count = Darwin.read(peer, &buffer, buffer.count)
         if count < 0 && errno == EINTR { continue }
-        try #require(count > 0)
+        guard count >= 0 else { throw SocketServeError("read", errno: errno) }
+        guard count > 0 else { throw SocketServeError("read", reason: "the client closed before its request ended") }
         request.append(contentsOf: buffer.prefix(count))
     }
     try stream.write(contentsOf: Data((answer + "\n").utf8))
