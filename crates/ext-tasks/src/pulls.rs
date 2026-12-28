@@ -13,8 +13,8 @@ use futures::future::BoxFuture;
 use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
     task_merge::{
-        LivePullRequest, MergeEvent, MergedPullRequest, PullRequestState, TaskMergePolicy,
-        TaskMergeQueue, TaskReviews,
+        EvictedCheck, Eviction, LivePullRequest, MergeEvent, MergedPullRequest, PullRequestState,
+        TaskMergePolicy, TaskMergeQueue, TaskReviews,
     },
 };
 use orbit_proto::instance_check::Commit;
@@ -792,6 +792,58 @@ impl Ci {
             required |= status.context == REQUIRED_CHECKS;
         }
         (!required || aggregate) && self.failure().is_some()
+    }
+
+    /// The attempts that were red on this destroyed merge `group`. When none finished red, as in a timeout, those that
+    /// had not finished. `None` when nothing could later prove them repaired.
+    fn eviction(&self, group: &Commit) -> Option<Eviction> {
+        let attempts = |red: fn(&CheckRun) -> bool| {
+            self.runs.iter().filter(move |run| red(run)).map(|run| {
+                Some(EvictedCheck {
+                    name: run.name.clone(),
+                    app: run.app.as_ref().map(|app| app.id),
+                    id: Some(run.id?),
+                })
+            })
+        };
+        let statuses = self
+            .statuses
+            .iter()
+            .filter(|status| matches!(status.state.as_str(), "failure" | "error"))
+            .map(|status| {
+                Some(EvictedCheck {
+                    name: status.context.clone(),
+                    app: None,
+                    id: None,
+                })
+            });
+        let mut checks: Vec<_> = attempts(CheckRun::failed)
+            .chain(statuses)
+            .collect::<Option<_>>()?;
+        if checks.is_empty() {
+            checks = attempts(|run| run.status != "completed").collect::<Option<_>>()?;
+        }
+        (!checks.is_empty()).then(|| Eviction {
+            group: group.clone(),
+            checks,
+        })
+    }
+
+    /// Whether this read of `eviction`'s merge group is green because a newer attempt of each red check succeeded.
+    fn repairs(&self, eviction: &Eviction) -> bool {
+        self.green
+            && eviction.checks.iter().all(|red| match red.id {
+                Some(id) => self.runs.iter().any(|run| {
+                    run.name == red.name
+                        && run.app.as_ref().map(|app| app.id) == red.app
+                        && run.id.is_some_and(|newer| newer > id)
+                        && run.conclusion.as_deref() == Some("success")
+                }),
+                None => self
+                    .statuses
+                    .iter()
+                    .any(|status| status.context == red.name),
+            })
     }
 
     fn action_checks(&self) -> HostResult<Vec<orbit_extension::ActionCheck>> {

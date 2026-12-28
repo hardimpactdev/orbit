@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use chrono::Utc;
 use orbit_extension::{
     HostResult,
-    task_merge::{FeedbackSource, GitHubFeedback},
+    task_merge::{Eviction, FeedbackSource, GitHubFeedback},
 };
 use orbit_proto::instance_check::Commit;
 
@@ -26,7 +26,7 @@ pub(crate) enum CiCharge {
     /// The checks of a managed draft. Green CI on a later published head repairs them.
     Draft,
     /// A Ready pull request, whose head was green before, as after a merge queue failure. Another green head proves
-    /// nothing about it, only a green rerun of the same head does.
+    /// nothing about it, only a green rerun of what failed does.
     Ready,
 }
 
@@ -34,7 +34,7 @@ pub(crate) enum CiCharge {
 /// never sent is not one ([`charge`]).
 pub(crate) async fn red_rounds(task: i64) -> HostResult<u32> {
     let count = store::sql(
-        "SELECT COUNT(*) FROM task_feedback_fixups WHERE task_id = ?1 AND source LIKE ?2 AND ci_charge <> 'none'",
+        "SELECT COUNT(*) FROM task_feedback_fixups WHERE task_id = ?1 AND source LIKE ?2 AND ci_charge IN ('draft', 'ready')",
     )?
     .bind(task)
     .bind(format!("{}%", FeedbackSource::CHECKS))
@@ -63,15 +63,74 @@ pub(crate) async fn charge(task: i64, source: &str, charge: CiCharge) -> HostRes
     Ok(())
 }
 
-/// Ends the count of the repairs that verified green CI on the published `head` proves done. The rows stay, so no head
-/// gets a second repair.
+/// Ends the count of the repairs that green checks GitHub reported on the published `head` prove done. A head without any
+/// check proves nothing. The rows stay, so no head gets a second repair and none counts twice.
 pub(crate) async fn recovered(task: i64, head: &Commit) -> HostResult<()> {
     store::sql(
-        "UPDATE task_feedback_fixups SET ci_charge = 'none'
-         WHERE task_id = ?1 AND (ci_charge = 'draft' OR source = ?2)",
+        "UPDATE task_feedback_fixups SET ci_charge = 'recovered'
+         WHERE task_id = ?1 AND (ci_charge = 'draft' OR (ci_charge = 'ready' AND source = ?2))",
     )?
     .bind(task)
     .bind(FeedbackSource::Checks(head.clone()).key())
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+/// Keeps the red merge group checks the repair recorded as `source` is for.
+pub(crate) async fn record_eviction(
+    task: i64,
+    source: &str,
+    eviction: &Eviction,
+) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_feedback_fixups SET ci_eviction = ?3 WHERE task_id = ?1 AND source = ?2",
+    )?
+    .bind(task)
+    .bind(source)
+    .bind(
+        serde_json::to_string(eviction)
+            .map_err(laravel::Error::from)
+            .map_err(database_error)?,
+    )
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+/// The counted repairs of merge queue evictions, by source.
+pub(crate) async fn counted_evictions(task: i64) -> HostResult<Vec<(String, Eviction)>> {
+    store::sql(
+        "SELECT source, ci_eviction FROM task_feedback_fixups
+         WHERE task_id = ?1 AND ci_charge = 'ready' AND ci_eviction IS NOT NULL ORDER BY rowid",
+    )?
+    .bind(task)
+    .select()
+    .await
+    .map_err(database_error)?
+    .iter()
+    .map(|row| {
+        let eviction: String = row.try_get(1).map_err(database_error)?;
+        Ok((
+            row.try_get(0).map_err(database_error)?,
+            serde_json::from_str(&eviction)
+                .map_err(laravel::Error::from)
+                .map_err(database_error)?,
+        ))
+    })
+    .collect()
+}
+
+/// Ends the count of the eviction repair `source`. The pull request's own hold is not part of it and stays.
+pub(crate) async fn eviction_recovered(task: i64, source: &str) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_feedback_fixups SET ci_charge = 'recovered'
+         WHERE task_id = ?1 AND source = ?2 AND ci_charge = 'ready'",
+    )?
+    .bind(task)
+    .bind(source)
     .statement()
     .await
     .map_err(database_error)?;
@@ -259,11 +318,9 @@ mod tests {
         }
 
         // The rows recorded before the charge was kept go on counting.
-        database
-            .query(crate::feedback_ci_charge_migration::STATEMENT)
-            .statement()
-            .await
-            .unwrap();
+        for statement in crate::feedback_ci_charge_migration::STATEMENTS {
+            database.query(statement).statement().await.unwrap();
+        }
         let after: String = store::sql(dump).unwrap().scalar().await.unwrap().unwrap();
         assert_eq!(after, before);
         for _ in 0..2 {

@@ -43,7 +43,7 @@ sequenceDiagram
   else CI already red or turns red after approval
     G->>I: Send one repair with CI failures and any findings · at most two automated CI repairs in a row
     %%> - The two CI repairs and the review loop have separate budgets. Either one stops the repair with review_limit, keeping the draft and findings. The message names the budget that ran out.
-    %%> - Recording a repair only keeps its head from getting a second one. It counts once Conn accepted its turn, so a repair that is held or gives way to a conflict round costs nothing. Verified green CI on the draft ends the count. A failure of the Ready pull request, as in the merge queue, counts until that same head reruns green.
+    %%> - Recording a repair only keeps its head from getting a second one. It counts once Conn accepted its turn, so a repair that is held or gives way to a conflict round costs nothing. Green checks that GitHub reported on the draft end the count, also when its review requests changes. A promotion without any check does not. A failure of the Ready pull request counts until that same head reruns green. A merge queue eviction counts until a newer attempt of each check that failed on the merge group is green, and one that names no failed check goes on counting. The evicted head stays out of the queue either way.
   else approved and checks passed
     %%> - Approval waits for settled CI on the same draft head.
     G->>D: Record approval of this commit

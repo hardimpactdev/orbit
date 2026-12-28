@@ -689,6 +689,9 @@ async fn candidate(
         number: pull.number,
     };
     let live_ci = Ci::read(repository, &pull.base.name, head.clone()).await;
+    let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
+    // Whether GitHub's own checks are green on a rejected head. The findings go back whatever this says.
+    let mut rejected_green = false;
     let (ci, early_red) = if draft.rejected() {
         // Findings go back whatever CI says, also when it cannot be read. Only a failure that is still there goes along.
         match live_ci {
@@ -697,12 +700,19 @@ async fn candidate(
             {
                 (Some(ci), Early::default())
             }
-            Ok(ci) if !ci.green => {
+            Ok(ci) if ci.green => {
+                rejected_green = !hosted
+                    || super::verify_hosted(task, repository, repository_id, &ci)
+                        .await
+                        .is_ok();
+                (None, Early::default())
+            }
+            Ok(ci) => {
                 let red = draft_red(repository, task, pull, head, &ci);
                 let early = Box::pin(proven_early(&**host, reviews, red, rerun, draft)).await?;
                 (None, early)
             }
-            _ => (None, Early::default()),
+            Err(_) => (None, Early::default()),
         }
     } else {
         let ci = live_ci?;
@@ -722,7 +732,6 @@ async fn candidate(
     // Red CI must clear the infrastructure and shared-base holds before red_ci::checks verifies it.
     let mut evidence = None;
     if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green) {
-        let repository_id = pull.base.repo.as_ref().map(|repo| repo.id);
         match super::verify_hosted(task, repository, repository_id, ci).await {
             Ok(verified) => evidence = Some(verified),
             Err(refusal) if RECORDED.contains(&refusal.code) => {
@@ -768,6 +777,11 @@ async fn candidate(
     // may consume this head once GitHub has confirmed a conflict.
     if live.mergeable == Some(false) {
         return Ok(Some(live));
+    }
+    // Green checks end the count of the CI repairs before them, also beside findings. A draft promoted without any check
+    // proves nothing.
+    if rejected_green || ci.as_ref().is_some_and(|ci| ci.green) {
+        crate::feedback::recovered(task, head).await?;
     }
     // The early read ran without the lock: a hold or green CI recorded since leaves its failures to the settled read.
     let Early { first, brief } = early_red;
@@ -923,6 +937,26 @@ async fn carry_approval(
     Ok(())
 }
 
+/// Ends the count of each merge queue repair whose red checks have a newer green attempt on the same merge group. The
+/// head's hold from the eviction stays: queuing it again still needs a new commit. A repair whose group cannot be read
+/// counts on, and the next pass reads it again.
+async fn evictions_recovered(repository: &Repository, task: i64, base: &str) -> HostResult<()> {
+    for (source, eviction) in crate::feedback::counted_evictions(task).await? {
+        match Ci::read(repository, base, eviction.group.clone()).await {
+            Ok(ci) if ci.repairs(&eviction) => {
+                crate::feedback::eviction_recovered(task, &source).await?;
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                task,
+                code = error.code,
+                "Could not read the checks of an evicted merge group"
+            ),
+        }
+    }
+    Ok(())
+}
+
 async fn reconcile_task(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -972,6 +1006,8 @@ async fn reconcile_task(
     {
         state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
     }
+
+    evictions_recovered(repository, task, &pull.base.name).await?;
 
     // GitHub shows another head than the published one. An approval that a clean update of its own pull request leaves
     // standing moves with it; for anything else the checks below keep the head out.

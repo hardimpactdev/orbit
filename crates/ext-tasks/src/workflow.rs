@@ -2348,6 +2348,9 @@ pub(crate) async fn record_feedback(
             );
             tasks::transaction(async move {
                 feedback::append(group.id, &source, &brief).await?;
+                if let Some(eviction) = &input.eviction {
+                    feedback::record_eviction(group.id, &source, eviction).await?;
+                }
                 queue_fixup(
                     &group,
                     commit,
@@ -2378,7 +2381,14 @@ pub(crate) async fn record_feedback(
     }
     let source = input.source.key();
     let brief = feedback::brief(&input);
-    tasks::transaction(queue_feedback(&group, current, &source, &brief)).await?;
+    Box::pin(tasks::transaction(async {
+        queue_feedback(&group, current, &source, &brief).await?;
+        if let Some(eviction) = &input.eviction {
+            feedback::record_eviction(task, &source, eviction).await?;
+        }
+        Ok(())
+    }))
+    .await?;
     Ok(FeedbackAdmission::Recorded)
 }
 
@@ -4237,9 +4247,6 @@ pub(crate) async fn observe_ci(
         }
     }
     draft.ci = Some(outcome);
-    if outcome == CiOutcome::Green {
-        feedback::recovered(task, head).await?;
-    }
     store::save(task, &workflow).await
 }
 

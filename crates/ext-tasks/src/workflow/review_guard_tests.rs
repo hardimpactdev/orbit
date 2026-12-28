@@ -855,6 +855,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     observe_ci(task, &head, CiOutcome::Green, None)
         .await
         .unwrap();
+    feedback::recovered(task, &head).await.unwrap();
     assert_eq!(
         feedback::red_rounds(task).await.unwrap(),
         0,
@@ -1073,6 +1074,8 @@ async fn green_ci_ends_the_count_of_the_repairs_it_proves(_app: Application) {
     observe_ci(task, &head, CiOutcome::Green, None)
         .await
         .unwrap();
+    assert_eq!(rounds().await, 2, "no check may stand behind that green");
+    feedback::recovered(task, &head).await.unwrap();
     assert_eq!(rounds().await, 1, "the merge queue failure still counts");
     // The same head turns red after all: its repair is the second in a row and still goes out.
     observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
@@ -1531,6 +1534,7 @@ async fn a_green_rerun_of_an_earlier_approval_leaves_a_held_loop_alone(_app: App
         body: "lint".into(),
         location: None,
         commit: Some(approved.clone()),
+        eviction: None,
     };
     assert_eq!(
         record_feedback(task, red).await.unwrap(),
@@ -1585,6 +1589,7 @@ async fn task_review_boundary_fixup_starts_a_fresh_reviewer_for_each_commit(_app
         body: "Rename the helper.".into(),
         location: None,
         commit: Some(sha(3)),
+        eviction: None,
     };
     let reviewer = store::agent_for(group.id, Role::Reviewer).await.unwrap();
     let previous = store::agent(reviewer)
@@ -2250,6 +2255,7 @@ async fn post_publish_red_ci_limit_holds_a_repair_turn_that_task_start_resumes(_
         body: body.into(),
         location: None,
         commit: Some(head.clone()),
+        eviction: None,
     };
     // Two automated post-publish red CI rounds run normally.
     assert_eq!(
@@ -2477,6 +2483,7 @@ async fn green_rerun_recovers_ready_pr_at_limit_and_respects_human_redraft(_app:
                 body: "flake".into(),
                 location: None,
                 commit: Some(head3.clone()),
+                eviction: None,
             },
         )
         .await
@@ -2642,6 +2649,7 @@ async fn a_correction_after_approval_keeps_its_scope_and_a_ci_fixup_does_not(_ap
         body: body.into(),
         location: None,
         commit: None,
+        eviction: None,
     };
     let approve = async |n: u8| {
         let head = sha(n);
@@ -2859,6 +2867,7 @@ async fn repaired(obstacle: Obstacle) -> (i64, Arc<super::wake_tests::Fake>) {
             body: "lint (failure)".into(),
             location: None,
             commit: Some(approved.clone()),
+            eviction: None,
         },
     )
     .await
@@ -3008,6 +3017,7 @@ async fn clean_update_carries_once(_app: Application) {
         body: "lint (failure)".into(),
         location: None,
         commit: Some(update.clone()),
+        eviction: None,
     };
     assert_eq!(
         record_feedback(task, red).await.unwrap(),

@@ -204,6 +204,10 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         body: summary(&red, &failing),
         location: None,
         commit: Some(red.head.clone()),
+        eviction: match red.checked {
+            Checked::Group(group) => red.ci.eviction(group),
+            Checked::Head | Checked::Evicted(_) => None,
+        },
     };
     // Shared repairs and job logs cost GitHub reads: only red CI on the task's own publication that the task would act
     // on pays for them.

@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use orbit_proto::instance_check::Commit;
@@ -212,6 +213,28 @@ pub struct GitHubFeedback {
     pub location: Option<(String, Option<u64>)>,
     /// Commit the review or diff comment targets, when GitHub supplies one.
     pub commit: Option<Commit>,
+    /// The red checks of the merge group GitHub evicted a green head with.
+    pub eviction: Option<Eviction>,
+}
+
+/// The checks that were red on a merge group GitHub destroyed. Only a newer green attempt of each proves the failure over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Eviction {
+    /// The head of the merge group.
+    pub group: Commit,
+    /// At least one red check.
+    pub checks: Vec<EvictedCheck>,
+}
+
+/// One attempt of a red check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvictedCheck {
+    /// The check run's name, or the commit status context.
+    pub name: String,
+    /// The App that reported the check run.
+    pub app: Option<u64>,
+    /// The check run ID, which a newer attempt exceeds. `None` for a commit status, which keeps only its last result.
+    pub id: Option<u64>,
 }
 
 /// Result of admitting one feedback source on a task.
