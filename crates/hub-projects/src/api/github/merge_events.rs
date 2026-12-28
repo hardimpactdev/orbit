@@ -185,6 +185,7 @@ impl FeedbackRecord {
                 body: body.to_owned(),
                 location: self.path.map(|path| (path, self.line)),
                 commit: self.commit_id,
+                eviction: None,
             },
         })
     }

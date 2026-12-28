@@ -60,6 +60,15 @@ mod dependencies;
 mod evidence;
 mod failover;
 mod feedback;
+/// The migration that separates a recorded CI repair from a counted one, for the test that rebuilds the table.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_28_950000_add_task_feedback_fixups_ci_charge.rs"]
+mod feedback_ci_charge_migration;
 /// The migration that makes a fix-up's subtask nullable, for the test that it keeps every fix-up.
 #[cfg(test)]
 #[expect(dead_code, reason = "the test runs only its statements again")]

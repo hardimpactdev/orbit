@@ -326,6 +326,10 @@ struct ReviewRounds {
     /// If CI reruns green on this exact head before any new work lands, Orbit restores its approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     red_ci_approved: Option<Commit>,
+    /// The draft whose red CI the queued implementer turn repairs. It counts as a CI repair once that turn is sent, so
+    /// one that is held or gives way to a conflict round costs nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ci_repair: Option<Commit>,
     /// A held implementer turn after `review_limit`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     held: bool,
@@ -2344,6 +2348,9 @@ pub(crate) async fn record_feedback(
             );
             tasks::transaction(async move {
                 feedback::append(group.id, &source, &brief).await?;
+                if let Some(eviction) = &input.eviction {
+                    feedback::record_eviction(group.id, &source, eviction).await?;
+                }
                 queue_fixup(
                     &group,
                     commit,
@@ -2374,7 +2381,14 @@ pub(crate) async fn record_feedback(
     }
     let source = input.source.key();
     let brief = feedback::brief(&input);
-    tasks::transaction(queue_feedback(&group, current, &source, &brief)).await?;
+    Box::pin(tasks::transaction(async {
+        queue_feedback(&group, current, &source, &brief).await?;
+        if let Some(eviction) = &input.eviction {
+            feedback::record_eviction(task, &source, eviction).await?;
+        }
+        Ok(())
+    }))
+    .await?;
     Ok(FeedbackAdmission::Recorded)
 }
 
@@ -2422,6 +2436,20 @@ pub(crate) async fn dispatch_feedback(host: &dyn Host, task: i64) -> HostResult<
         && tasks::find(task).await?.attention.is_none()
     {
         dispatch(host, task).await?;
+    }
+    Ok(())
+}
+
+/// Counts the red CI repair the implementer turn Conn just accepted carries. A resent turn counts nothing again.
+async fn charge_ci_repair(task: i64, workflow: &mut Workflow) -> HostResult<()> {
+    if let Some(head) = workflow.review.ci_repair.take() {
+        let source = FeedbackSource::Checks(head).key();
+        feedback::charge(task, &source, feedback::CiCharge::Draft).await?;
+    }
+    if let Some(source) = &workflow.feedback_source
+        && source.starts_with(FeedbackSource::CHECKS)
+    {
+        feedback::charge(task, source, feedback::CiCharge::Ready).await?;
     }
     Ok(())
 }
@@ -2807,6 +2835,9 @@ fn dispatch_inner<'a>(
                             }
                             if active.candidate.is_some() && workflow.feedback_base.is_some() {
                                 workflow.review.reviewer_started = true;
+                            }
+                            if active.candidate.is_none() {
+                                charge_ci_repair(task, &mut workflow).await?;
                             }
                             let buffered = match &mut workflow.step {
                                 Step::Agent(active) => match &mut active.turn {
@@ -3708,16 +3739,37 @@ fn findings_list(findings: &[Finding]) -> String {
         if let Some(condition) = &finding.resolution_condition {
             let _ = writeln!(list, "  Resolved when: {condition}");
         }
+        if let Some(evidence) = &finding.regression_evidence {
+            let _ = writeln!(
+                list,
+                "  Changed: {}\n  Cause: {}\n  Failure: {}",
+                evidence.changed_location, evidence.cause, evidence.failure
+            );
+        }
     }
     list
 }
 
+/// The implementer's request to repair `findings`. A new reviewer decides each of them on its own evidence.
 fn findings_prompt(commit: &Commit, findings: &[Finding]) -> String {
-    format!(
+    let mut prompt = format!(
         "Address the reviewer agent's blocking findings for {}:\n{}",
         commit.as_str(),
         findings_list(findings)
-    )
+    );
+    let ids: Vec<_> = findings
+        .iter()
+        .filter_map(|finding| finding.id)
+        .map(|id| id.to_string())
+        .collect();
+    if !ids.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "Resolve every one of them in this turn: {}. Before you deliver, check each \"Resolved when\" condition on your new commit and look for regressions in what the repair changed. In verification_summary, name each ID with what you changed and the evidence that its condition holds. A new reviewer checks every ID independently.",
+            ids.join(", ")
+        );
+    }
+    prompt
 }
 
 /// Brings `history` in line with the verdict on a reviewed draft, stored under `handoff`. Only an approval ends the loop.
@@ -4198,6 +4250,7 @@ pub(crate) async fn observe_ci(
     store::save(task, &workflow).await
 }
 
+/// Red CI repairs sent to the implementer in a row, without the failure being repaired, before the next one is held.
 const POST_PUBLISH_LIMIT: u32 = 2;
 
 /// Settle exactly once under the task lock and in the caller's transaction. The
@@ -4259,15 +4312,15 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
                 workflow.review.history.open(&verdict),
             )));
         }
-        // Each budget stops the repair on its own: neither spends or extends the other.
+        // Each budget stops the repair on its own: neither spends or extends the other. The recorded source only keeps this
+        // head from a second repair. The repair counts once its turn is sent ([`charge_ci_repair`]).
         let stop = workflow.review.history.stop();
         let exhausted = feedback::red_rounds(task).await? >= POST_PUBLISH_LIMIT;
-        if !exhausted {
-            feedback::append(task, &source.key(), &brief).await?;
-            // This turn carries the combined brief directly, preserving any
-            // correction or conflict already in progress.
-            feedback::complete(task, &source.key()).await?;
-        }
+        feedback::append(task, &source.key(), &brief).await?;
+        // This turn carries the combined brief directly, preserving any
+        // correction or conflict already in progress.
+        feedback::complete(task, &source.key()).await?;
+        workflow.review.ci_repair = Some(head.clone());
         if exhausted || stop.is_some() {
             workflow.review.rejected = Some(head.clone());
             workflow.review.red_ci_approved = verdict.findings().is_empty().then(|| head.clone());
@@ -4282,7 +4335,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
             if exhausted {
                 let _ = write!(
                     message,
-                    "{}Two hosted CI repair rounds exhausted on {}. Use task:start to send this failure to the implementer for one more round.\n{brief}",
+                    "{}CI repair limit reached: {POST_PUBLISH_LIMIT} hosted CI repairs in a row and CI is still red on {}. Use task:start to send this failure to the implementer for one more round.\n{brief}",
                     if stop.is_some() { "\n" } else { "" },
                     head.as_str()
                 );
@@ -4464,6 +4517,7 @@ pub(crate) async fn recover_green_rerun(
     }
     let checks_key = FeedbackSource::Checks(head.clone()).key();
     feedback::complete(task, &checks_key).await?;
+    feedback::recovered(task, head).await?;
     if workflow.feedback_source.as_deref() == Some(checks_key.as_str()) {
         workflow.feedback_source = None;
         workflow.feedback_base = None;
@@ -4614,6 +4668,7 @@ async fn assign_ci(
     if let Some(draft) = workflow.review.draft.take_if(|draft| !draft.ready) {
         // As in [`join`], this turn carries the brief itself.
         feedback::complete(group.id, &source).await?;
+        workflow.review.ci_repair = Some(head.clone());
         let mut brief = brief;
         if draft.reviewed {
             let (handoff, verdict) = store::verdict_at(group.id, &head, draft.rejection).await?;

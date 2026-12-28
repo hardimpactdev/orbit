@@ -427,6 +427,7 @@ fn red_ci(head: &str) -> GitHubFeedback {
         body: "test failed".into(),
         location: None,
         commit: Some(commit(head)),
+        eviction: None,
     }
 }
 

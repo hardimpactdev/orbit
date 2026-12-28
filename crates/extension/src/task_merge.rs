@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use orbit_proto::instance_check::Commit;
@@ -212,6 +213,33 @@ pub struct GitHubFeedback {
     pub location: Option<(String, Option<u64>)>,
     /// Commit the review or diff comment targets, when GitHub supplies one.
     pub commit: Option<Commit>,
+    /// Set when GitHub evicted the green head from its merge queue for red CI.
+    pub eviction: Option<Eviction>,
+}
+
+/// GitHub's eviction of a green head for red CI. Only a newer green attempt of each red check on the merge group proves the
+/// failure over. The head was green all along, so its own checks prove nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Eviction {
+    /// The head of the merge group that shows the red checks. `None` when none can be told apart from a newer attempt, so
+    /// nothing proves the failure over.
+    pub group: Option<Commit>,
+    /// The red checks. Empty without a `group`.
+    pub checks: Vec<EvictedCheck>,
+}
+
+/// One attempt of a red check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvictedCheck {
+    /// The check run's name, or the commit status context.
+    pub name: String,
+    /// The App that reported the check run.
+    pub app: Option<u64>,
+    /// The GitHub Actions workflow run of the job. A rerun keeps it, and another workflow with a job of the same name has
+    /// its own.
+    pub run: Option<u64>,
+    /// The check run ID, which a newer attempt exceeds. `None` for a commit status, which keeps only its last result.
+    pub id: Option<u64>,
 }
 
 /// Result of admitting one feedback source on a task.

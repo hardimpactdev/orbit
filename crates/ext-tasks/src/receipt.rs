@@ -392,6 +392,11 @@ impl Review {
             if finding.resolution_condition.is_none() {
                 return Err(format!("{id} needs a resolution_condition"));
             }
+            if finding.repair_regression.is_some() != finding.regression_evidence.is_some() {
+                return Err(format!(
+                    "{id} needs repair_regression and regression_evidence together: the changed_location, its cause and the failure"
+                ));
+            }
             new.insert(id);
         }
         if self.outcomes().is_empty() && new.first().is_some_and(|id| id.0 != 1) {
@@ -594,6 +599,13 @@ pub(crate) struct Finding {
         skip_serializing_if = "Option::is_none"
     )]
     pub repair_regression: Option<RepairRegression>,
+    /// Why the repair is to blame, required beside `repair_regression`. Records from before it have none.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub regression_evidence: Option<RegressionEvidence>,
 }
 
 impl Finding {
@@ -605,6 +617,8 @@ impl Finding {
                 || self.resolution_condition == original.resolution_condition)
             && (self.repair_regression.is_none()
                 || self.repair_regression == original.repair_regression)
+            && (self.regression_evidence.is_none()
+                || self.regression_evidence == original.regression_evidence)
     }
 }
 
@@ -613,6 +627,21 @@ impl Finding {
 pub(crate) enum RepairRegression {
     Introduced,
     Exposed,
+}
+
+/// How a repair caused a new blocker. Orbit checks that each part is there. The next reviewer checks that it is true.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RegressionEvidence {
+    /// What the repair changed, such as a file with its line or symbol.
+    #[serde(deserialize_with = "nonblank")]
+    pub changed_location: String,
+    /// How that change introduced or exposed the defect.
+    #[serde(deserialize_with = "nonblank")]
+    pub cause: String,
+    /// The material failure someone can observe.
+    #[serde(deserialize_with = "nonblank")]
+    pub failure: String,
 }
 
 /// The reviewer's decision on one finding of an earlier review.
@@ -784,6 +813,16 @@ mod tests {
 
     fn numbered(id: &str) -> Value {
         json!({"id": id, "category": "race", "description": "Racy.", "resolution_condition": "One writer."})
+    }
+
+    /// A new finding of a repair review.
+    fn regressed(id: &str, origin: &str) -> Value {
+        let evidence = json!({"changed_location": "src/lock.rs", "cause": "The lock is dropped early.", "failure": "A write is lost."});
+        with(
+            with(numbered(id), "repair_regression", json!(origin)),
+            "regression_evidence",
+            evidence,
+        )
     }
 
     fn outcome(id: &str, outcome: &str) -> Value {
@@ -977,6 +1016,59 @@ mod tests {
                 false,
             ),
             (
+                "a proven regression",
+                repair(
+                    changes(),
+                    &[("F1", "resolved")],
+                    json!([regressed("F2", "exposed")]),
+                ),
+                true,
+            ),
+            (
+                "a regression without evidence",
+                repair(
+                    changes(),
+                    &[("F1", "resolved")],
+                    json!([without(regressed("F2", "exposed"), "regression_evidence")]),
+                ),
+                false,
+            ),
+            (
+                "evidence without an origin",
+                repair(
+                    changes(),
+                    &[("F1", "resolved")],
+                    json!([without(regressed("F2", "exposed"), "repair_regression")]),
+                ),
+                false,
+            ),
+            (
+                "a regression without its location",
+                repair(
+                    changes(),
+                    &[("F1", "resolved")],
+                    json!([with(
+                        regressed("F2", "exposed"),
+                        "regression_evidence",
+                        json!({"cause": "The lock is dropped early.", "failure": "A write is lost."})
+                    )]),
+                ),
+                false,
+            ),
+            (
+                "a regression with a blank failure",
+                repair(
+                    changes(),
+                    &[("F1", "resolved")],
+                    json!([with(
+                        regressed("F2", "exposed"),
+                        "regression_evidence",
+                        json!({"changed_location": "src/lock.rs", "cause": "The lock is dropped early.", "failure": " "})
+                    )]),
+                ),
+                false,
+            ),
+            (
                 "resolved and approved",
                 repair(approved(), &[("F1", "resolved")], json!([])),
                 true,
@@ -1079,8 +1171,7 @@ mod tests {
         )
         .unwrap();
         // The second review resolves F2, keeps the others without repeating their text and raises F4.
-        let mut regression = numbered("F4");
-        regression["repair_regression"] = json!("exposed");
+        let regression = regressed("F4", "exposed");
         let outcomes = [
             ("F1", "still_blocking"),
             ("F2", "resolved"),
@@ -1100,7 +1191,7 @@ mod tests {
 
         let mut reworded = numbered("F1");
         reworded["resolution_condition"] = json!("Two writers.");
-        let mut recycled = regression.clone();
+        let mut recycled = regression;
         recycled["id"] = json!("F2");
         let all = [
             ("F1", "still_blocking"),
@@ -1154,15 +1245,7 @@ mod tests {
             ),
             (
                 "a skipped ID",
-                repair(
-                    changes(),
-                    &all,
-                    json!([with(
-                        numbered("F6"),
-                        "repair_regression",
-                        json!("introduced")
-                    )]),
-                ),
+                repair(changes(), &all, json!([regressed("F6", "introduced")])),
                 "from F5",
             ),
         ] {
