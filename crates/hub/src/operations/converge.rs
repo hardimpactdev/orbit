@@ -211,7 +211,27 @@ pub struct DeferredAgentPin {
 /// past the post-converge hooks.
 #[cfg(test)]
 pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult {
-    run_with_pin(state, targets, full, None, false).await
+    run_with_pin(state, targets, full, None, Origin::default()).await
+}
+
+/// Who started a converge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// Fleet release automation, which leaves host Conn Servers to their own worker.
+    pub agent_fleet: bool,
+    /// An operator, through the API. Only their converge replaces a firewall this Hub never sent
+    /// ([`orbit_hub_core::firewall::snapshot::overrule`]).
+    pub operator: bool,
+}
+
+impl Origin {
+    /// Reads the origin from the Operation's input, where admission put it.
+    pub fn of(input: &Value) -> Self {
+        Self {
+            agent_fleet: input["agent_fleet"] == true,
+            operator: input["operator"] == true,
+        }
+    }
 }
 
 /// Converges `targets`, applying any deferred fleet agent rollout pin only after exclusive Hub
@@ -221,7 +241,7 @@ pub async fn run_with_pin(
     targets: Vec<Target>,
     full: bool,
     deferred_agent_pin: Option<DeferredAgentPin>,
-    agent_fleet: bool,
+    origin: Origin,
 ) -> JobResult {
     let started = Instant::now();
     if let Some(pin) = deferred_agent_pin {
@@ -238,7 +258,7 @@ pub async fn run_with_pin(
             node_mailpit: format!("node-mailpit-node-{i}"),
         })
         .collect();
-    let mut prepared = plans(&state, &targets, full, agent_fleet).await?;
+    let mut prepared = plans(&state, &targets, full, origin.agent_fleet).await?;
     let mut seen_singletons: HashMap<String, String> = HashMap::new();
     for (target, entry) in targets.iter().zip(&mut prepared) {
         if entry.is_err() {
@@ -273,7 +293,12 @@ pub async fn run_with_pin(
         let target = &targets[i];
         let state = &state;
         let orders = orders[i].clone();
-        async move { (i, apply(state, target, p, full, orders).await) }
+        async move {
+            (
+                i,
+                apply(state, target, p, full, origin.operator, orders).await,
+            )
+        }
     };
     let serving = state.serving_node.as_deref();
     let prior_failure = results.iter().enumerate().find_map(|(i, res)| {
@@ -659,6 +684,10 @@ async fn prepare(
         tools: desired_tools(&tools),
         role_settings: node.settings.digest(),
         transport_ports: Some(state.firewall_ports.transport()),
+        firewall: node.firewall.wanted,
+        firewall_stale: node.firewall.stale
+            || !orbit_hub_core::firewall::snapshot::current(state, &node).await?,
+        firewall_conflict: node.firewall.conflict,
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),
@@ -697,6 +726,7 @@ async fn apply(
     target: &Target,
     p: Prepared,
     full: bool,
+    operator: bool,
     orders: Orders,
 ) -> Result<Value, crate::operations::JobError> {
     let Prepared {
@@ -821,6 +851,9 @@ async fn apply(
             "node.converge phase"
         );
     };
+    if work.firewall && operator {
+        orbit_hub_core::firewall::snapshot::overrule(state, &target.node).await?;
+    }
     if work.has_node_work() {
         let mut params = role_params(
             target,
@@ -1386,7 +1419,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
                 serde_json::from_value(op.input["roles"].clone()).ok()?,
             )
         };
-    let agent_fleet = op.input["agent_fleet"] == true;
+    let origin = Origin::of(&op.input);
     let deferred_pin: Option<DeferredAgentPin> = op
         .input
         .get("deferred_agent_pin")
@@ -1408,7 +1441,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
                 },
             });
         }
-        run_with_pin(state, targets, full, deferred_pin, agent_fleet).await
+        run_with_pin(state, targets, full, deferred_pin, origin).await
     });
     Some(Resumed::from(job))
 }

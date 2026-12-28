@@ -44,6 +44,7 @@ pub async fn set_lan_ip(node: &str, address: Option<std::net::Ipv4Addr>) -> Resu
         .bind(address.map(|ip| ip.to_string()))
         .statement()
         .await?;
+    super::firewall::lan_changed(super::firewall::Lan::Around(node)).await?;
     realtime::updated(Record::Node(node)).await
 }
 
@@ -96,6 +97,14 @@ pub async fn nodes_resolving_at(address: std::net::Ipv4Addr) -> Result<Vec<Strin
 pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> Result<()> {
     let raw = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
+    // Its Cluster's Router reaches it on these ports.
+    let caddy = |s: &orbit_proto::RoleSettings| (s.caddy_http_port, s.caddy_https_port);
+    let moved = super::get_node(node)
+        .await?
+        .is_some_and(|record| caddy(&record.settings) != caddy(settings));
+    if moved {
+        super::firewall::lan_changed(super::firewall::Lan::Node(node)).await?;
+    }
     sql("UPDATE nodes SET settings = ?2 WHERE name = ?1")?
         .bind(node)
         .bind(&raw)

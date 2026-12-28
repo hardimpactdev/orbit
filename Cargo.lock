@@ -3964,13 +3964,11 @@ name = "orbit-firewall"
 version = "0.1.0"
 dependencies = [
  "libc",
- "orbit-atomic-file",
  "orbit-command",
  "orbit-proto",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "zeroize",
 ]
 

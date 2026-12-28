@@ -146,20 +146,20 @@ pub(crate) struct Admitted {
 
 impl Admitted {
     pub fn start(self, state: &AppState) {
-        let agent_fleet = self.operation.input["agent_fleet"] == true;
+        let origin = operations::converge::Origin::of(&self.operation.input);
         operations::run(state, self.operation, move |s| {
             operations::converge::run_with_pin(
                 s,
                 self.targets,
                 self.full,
                 self.deferred_agent_pin,
-                agent_fleet,
+                origin,
             )
         });
     }
 }
 
-/// Admits an interactive batch. The caller owns the transaction.
+/// Admits a batch an operator starts. The caller owns the transaction.
 pub(crate) async fn admit_many(
     state: &AppState,
     names: &[String],
@@ -168,7 +168,7 @@ pub(crate) async fn admit_many(
     admit_operation(
         state,
         MANY,
-        json!({"nodes": names, "full": full}),
+        json!({"nodes": names, "full": full, "operator": true}),
         names,
         None,
         full,
@@ -506,7 +506,7 @@ async fn node_converge(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
     validate_scope(&n, b.roles.as_deref(), true)?;
-    let input = json!({"roles": b.roles, "full": b.full});
+    let input = json!({"roles": b.roles, "full": b.full, "operator": true});
     let admitted = super::transaction(async || {
         admit_operation(
             &state,
@@ -676,6 +676,7 @@ mod tests {
                     transport_ports: Some(state.firewall_ports.transport()),
                     in_sync: Some(true),
                     wireguard_listen_port: None,
+                    applied: None,
                 }),
                 reserved: BTreeMap::new(),
             },
@@ -1256,6 +1257,57 @@ mod tests {
             runs[0].params["transport_ports"],
             json!(state.firewall_ports.transport())
         );
+    }
+
+    /// The node applied more than this Hub, restored from a backup, ever sent. Only an operator's converge replaces it.
+    #[laravel::test(app = with_converge_agent)]
+    async fn only_a_converge_an_operator_starts_replaces_a_conflicting_firewall(app: Application) {
+        use orbit_hub_core::firewall::fake;
+        let state = state(&app).await;
+        node("n1", &[]).await;
+        let agent = state.bus.agent().unwrap();
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("n1", Utc::now())
+            .await
+            .unwrap();
+        let ports = state.firewall_ports.transport();
+        let ahead = orbit_proto::firewall::Snapshot::new(9, Vec::new(), ports, Vec::new());
+        let held = fake::Node {
+            held: Some(ahead.clone()),
+            ..Default::default()
+        };
+        agent.keep_firewall("n1", held);
+        fake::announce(&state, "n1");
+        state
+            .node_states
+            .record(fake::report(&state, "n1"), Utc::now());
+        let applied = || agent.firewall("n1", |firewall| firewall.applied().unwrap());
+
+        let automatic =
+            crate::api::transaction(async || super::admit_node(&state, "n1", None, false).await)
+                .await
+                .unwrap();
+        let id = automatic.operation.id.to_string();
+        automatic.start(&state);
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let converges = || {
+            let mut runs = agent.runs();
+            runs.retain(|run| run.kind == orbit_proto::action::NODE_CONVERGE);
+            runs
+        };
+        assert!(converges()[0].params.get("firewall_snapshot").is_none());
+        assert_eq!(applied(), ahead.applied());
+
+        let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(converges()[1].params["firewall_snapshot"]["revision"], 10);
+        assert_eq!(applied().revision, 10);
+        let record = db::get_node("n1").await.unwrap().unwrap();
+        assert_eq!(record.firewall.wanted, Some(applied()));
     }
 
     #[laravel::test(app = with_converge_agent)]
@@ -2518,7 +2570,10 @@ mod tests {
             Some(json!({"full": true})),
         )
         .await;
-        assert_eq!(body["data"]["input"], json!({"roles": null, "full": true}));
+        assert_eq!(
+            body["data"]["input"],
+            json!({"roles": null, "full": true, "operator": true})
+        );
         let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
         assert!(
             done["error"]

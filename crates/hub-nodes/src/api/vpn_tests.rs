@@ -191,7 +191,7 @@ async fn applies_stored_private_dns_and_a_peer_rekey(app: Application) {
     let runs = agent.runs();
     let wg_runs: Vec<_> = runs
         .iter()
-        .filter(|r| r.kind != action::FIREWALL_CLUSTER_LAN)
+        .filter(|r| r.kind != action::FIREWALL_APPLY)
         .collect();
     assert_eq!(
         wg_runs.len(),

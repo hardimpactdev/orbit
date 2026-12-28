@@ -11,9 +11,7 @@
 
 use std::net::IpAddr;
 
-pub use orbit_proto::firewall::{
-    FirewallRule, Identity, IdentityInput, RuleInput, Transport, Verdict,
-};
+pub use orbit_proto::firewall::{FirewallRule, Identity, Transport, Verdict};
 
 use crate::policy::{self, Action, Original, Protocol, Rule};
 
@@ -30,15 +28,6 @@ fn action(verdict: Verdict) -> Action {
     }
 }
 
-fn transport(text: &str) -> Option<Transport> {
-    match text {
-        "tcp" => Some(Transport::Tcp),
-        "udp" => Some(Transport::Udp),
-        "any" => Some(Transport::Any),
-        _ => None,
-    }
-}
-
 /// The protocols the rule renders as.
 pub(crate) fn protocols(transport: Transport) -> &'static [Protocol] {
     match transport {
@@ -48,48 +37,22 @@ pub(crate) fn protocols(transport: Transport) -> &'static [Protocol] {
     }
 }
 
-/// Checks one rule's fields: `firewall.port_invalid`, `firewall.protocol_invalid`, `firewall.source_invalid`.
-fn checked(port: String, protocol: &str, source: String) -> Result<Identity, &'static str> {
-    if policy::port_range(&port).is_none() {
-        return Err("firewall.port_invalid");
-    }
-    let protocol = transport(protocol).ok_or("firewall.protocol_invalid")?;
-    if !canonical_source(&source) {
-        return Err("firewall.source_invalid");
-    }
-    Ok(Identity {
-        port,
-        protocol,
-        source,
-    })
-}
-
-/// Parses `firewall.allow` or `firewall.deny` params into a rule.
+/// Checks one rule's fields.
 ///
 /// # Errors
 ///
-/// `firewall.input_invalid` for a missing or unknown field or an id of 0; else the field's own code.
-pub fn rule_input(action: Verdict, input: RuleInput) -> Result<FirewallRule, &'static str> {
-    if input.id == 0 {
+/// `firewall.input_invalid` for an id of 0, `firewall.port_invalid`, `firewall.source_invalid`.
+pub fn check(rule: &FirewallRule) -> Result<(), &'static str> {
+    if rule.id == 0 {
         return Err("firewall.input_invalid");
     }
-    let identity = checked(input.port, &input.protocol, input.source)?;
-    Ok(FirewallRule {
-        id: input.id,
-        action,
-        port: identity.port,
-        protocol: identity.protocol,
-        source: identity.source,
-    })
-}
-
-/// Parses `firewall.remove` params into an identity.
-///
-/// # Errors
-///
-/// As [`rule_input`].
-pub fn identity_input(input: IdentityInput) -> Result<Identity, &'static str> {
-    checked(input.port, &input.protocol, input.source)
+    if policy::port_range(&rule.port).is_none() {
+        return Err("firewall.port_invalid");
+    }
+    if !canonical_source(&rule.source) {
+        return Err("firewall.source_invalid");
+    }
+    Ok(())
 }
 
 /// `any`, or an address or CIDR exactly as `FirewallSource::normalize` writes it: the address in its canonical text,
@@ -111,51 +74,36 @@ pub fn canonical_source(source: &str) -> bool {
     written == source
 }
 
-/// Adds or updates one rule in the node's set.
-///
-/// The same identity and action keeps its place: a repeat changes nothing, a new id replaces the old one. A node holds
-/// one rule per identity and per id.
+/// Checks that `rules` can stand together on one node: each one's fields ([`check`]), and one rule per identity and id.
 ///
 /// # Errors
 ///
-/// - `firewall.rule_conflict`: a rule with the same identity and the other action.
+/// - `firewall.rule_id_taken`: two rules have one id.
+/// - `firewall.rule_conflict`: two rules have one identity.
 /// - `firewall.rule_overlap`: a rule for both protocols beside a `tcp` or `udp` rule on the same port and source.
-/// - `firewall.rule_id_taken`: another identity already has this id.
-/// - `firewall.rule_limit`: the node holds [`MAX_RULES`] rules.
-pub fn admit(
-    rules: &[FirewallRule],
-    rule: FirewallRule,
-) -> Result<Vec<FirewallRule>, &'static str> {
-    let identity = rule.identity();
-    let mut out = Vec::with_capacity(rules.len() + 1);
-    let mut placed = false;
-    for other in rules {
-        if other.identity() == identity {
-            if other.action != rule.action {
+/// - `firewall.rule_limit`: more than [`MAX_RULES`] rules.
+pub fn admit(rules: &[FirewallRule]) -> Result<(), &'static str> {
+    if rules.len() > MAX_RULES {
+        return Err("firewall.rule_limit");
+    }
+    for (at, rule) in rules.iter().enumerate() {
+        check(rule)?;
+        for other in &rules[..at] {
+            if other.id == rule.id {
+                return Err("firewall.rule_id_taken");
+            }
+            if other.identity() == rule.identity() {
                 return Err("firewall.rule_conflict");
             }
-            out.push(rule.clone());
-            placed = true;
-            continue;
+            if other.port == rule.port
+                && other.source == rule.source
+                && (other.protocol == Transport::Any) != (rule.protocol == Transport::Any)
+            {
+                return Err("firewall.rule_overlap");
+            }
         }
-        if other.id == rule.id {
-            return Err("firewall.rule_id_taken");
-        }
-        let one_protocol_beside_both = other.port == rule.port
-            && other.source == rule.source
-            && (other.protocol == Transport::Any) != (rule.protocol == Transport::Any);
-        if one_protocol_beside_both {
-            return Err("firewall.rule_overlap");
-        }
-        out.push(other.clone());
     }
-    if !placed {
-        if out.len() >= MAX_RULES {
-            return Err("firewall.rule_limit");
-        }
-        out.push(rule);
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn bounds(port: &str) -> (u32, u32) {

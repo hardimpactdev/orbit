@@ -1762,6 +1762,7 @@ pub(super) mod tests {
                     transport_ports: Some(state.firewall_ports.transport()),
                     in_sync: Some(true),
                     wireguard_listen_port: None,
+                    applied: None,
                 }),
                 reserved: BTreeMap::new(),
             },

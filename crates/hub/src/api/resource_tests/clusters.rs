@@ -378,7 +378,7 @@ impl Refuses {
                 what == node
                     || params["config"].is_null() && what.strip_prefix("clear ") == Some(node)
             }
-            action::FIREWALL_CLUSTER_LAN => what.strip_prefix("lan ") == Some(node),
+            action::FIREWALL_APPLY => what.strip_prefix("lan ") == Some(node),
             _ => false,
         }
     }
@@ -389,7 +389,7 @@ type LanDoor = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// The sources of a Cluster LAN firewall order that reach the node's HTTPS port.
 fn https_sources(params: &Value) -> Vec<String> {
-    let allows = params["allows"].as_array().unwrap();
+    let allows = params["snapshot"]["cluster_lan"].as_array().unwrap();
     allows
         .iter()
         .filter(|allow| allow["protocol"] == "tcp" && allow["port"] == 443)
@@ -623,7 +623,7 @@ fn router_agent() -> Application {
                 "test.refused",
                 "test refused the order",
             )),
-            action::FIREWALL_CLUSTER_LAN if node == "mmail" => {
+            action::FIREWALL_APPLY if node == "mmail" => {
                 *door.lock().unwrap() = https_sources(params);
                 Ok(json!({"changed": true}))
             }
@@ -1488,7 +1488,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         .filter(|run| {
             !matches!(
                 run.kind.as_str(),
-                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_CLUSTER_LAN
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_APPLY
             )
         })
         .collect();
@@ -1829,7 +1829,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
         .filter(|run| {
             !matches!(
                 run.kind.as_str(),
-                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_CLUSTER_LAN
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE | action::FIREWALL_APPLY
             )
         })
         .collect();
@@ -2166,6 +2166,7 @@ async fn mail_member(s: &TestState, cluster: Option<i64>) {
     crate::presence::test_seen("mmail", "0.1.0", now)
         .await
         .unwrap();
+    orbit_hub_core::firewall::fake::announce(s, "mmail");
     db::set_role("mmail", "mail-dev", "active", now)
         .await
         .unwrap();
@@ -2567,8 +2568,16 @@ async fn the_fleet_mailpit_answers_on_both_paths_while_dns_moves(app: Applicatio
         assert!(configs[1].1.is_null(), "{kind}: {configs:?}");
         if kind == "cluster.node_remove" {
             let doors = lan_doors(&runs);
-            assert!(doors[0].0 > configs[1].0, "closed after grace: {doors:?}");
-            assert!(doors.last().unwrap().1.is_empty(), "{doors:?}");
+            // The Router's way in stays open through the grace, whoever sends the firewall meanwhile.
+            for (at, sources) in &doors {
+                let open: &[&str] = if *at < configs[1].0 {
+                    &["192.168.6.10"]
+                } else {
+                    &[]
+                };
+                assert_eq!(sources, open, "{doors:?}");
+            }
+            assert!(doors.last().unwrap().0 > configs[1].0, "{doors:?}");
             assert!(clusters::departing_nodes().await.unwrap().is_empty());
         }
     }
@@ -2578,9 +2587,7 @@ async fn the_fleet_mailpit_answers_on_both_paths_while_dns_moves(app: Applicatio
 fn lan_doors(runs: &Runs) -> Vec<(usize, Vec<String>)> {
     runs.iter()
         .enumerate()
-        .filter(|(_, run)| {
-            run.node == "mmail" && run.kind == orbit_proto::action::FIREWALL_CLUSTER_LAN
-        })
+        .filter(|(_, run)| run.node == "mmail" && run.kind == orbit_proto::action::FIREWALL_APPLY)
         .map(|(at, run)| (at, https_sources(&run.params)))
         .collect()
 }
@@ -2920,6 +2927,9 @@ async fn a_holder_converge_retries_private_dns_the_hub_refused(app: Application)
     }))
     .unwrap();
     state.pki = crate::pki::reported("mmail").await;
+    // It holds the firewall snapshot the Hub wants.
+    let held = db::get_node("mmail").await.unwrap().unwrap().firewall;
+    state.firewall.as_mut().unwrap().applied = held.wanted;
     state.wireguard_peer = Some(report::WireGuardPeerState {
         input_digest: report::wireguard_peer_input_digest(&peer.params).unwrap(),
         public_key: MAIL_KEY.into(),
@@ -2933,7 +2943,7 @@ async fn a_holder_converge_retries_private_dns_the_hub_refused(app: Application)
         let runs = agent.runs().split_off(before);
         let sent: Vec<_> = runs
             .into_iter()
-            .filter(|run| run.kind != action::FIREWALL_CLUSTER_LAN)
+            .filter(|run| run.kind != action::FIREWALL_APPLY)
             .collect();
         (op, sent)
     };

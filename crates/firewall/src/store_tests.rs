@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use serde_json::json;
 
 use crate::nft::Expr;
-use crate::rules::{IdentityInput, RuleInput};
+use crate::rules::Transport;
 
 use super::*;
 
@@ -50,52 +50,31 @@ impl Netfilter for &Kernel {
     }
 }
 
-fn dir() -> PathBuf {
-    tempfile::Builder::new()
-        .prefix("orbit-firewall-test-")
-        .tempdir()
-        .expect("create a unique firewall test directory")
-        .keep()
-}
-
 fn firewall(kernel: &Kernel) -> Firewall<&Kernel> {
-    Firewall {
-        netfilter: kernel,
-        table: "orbit_firewall".into(),
-        dir: dir().join("firewall"),
-        policy: policy::HostPolicy::coexist(),
-    }
+    enforce_firewall(kernel, policy::HostPolicy::coexist())
 }
 
 fn enforce_firewall(kernel: &Kernel, policy: policy::HostPolicy) -> Firewall<&Kernel> {
     Firewall {
         netfilter: kernel,
         table: "orbit_firewall".into(),
-        dir: dir().join("firewall"),
+        rules: Vec::new(),
         policy,
     }
 }
 
 fn rule(action: Verdict, id: u64, port: &str, protocol: &str, source: &str) -> FirewallRule {
-    rules::rule_input(
+    FirewallRule {
+        id,
         action,
-        RuleInput {
-            id,
-            port: port.into(),
-            protocol: protocol.into(),
-            source: source.into(),
-        },
-    )
-    .unwrap()
-}
-
-fn identity(port: &str, protocol: &str, source: &str) -> Identity {
-    rules::identity_input(IdentityInput {
         port: port.into(),
-        protocol: protocol.into(),
+        protocol: match protocol {
+            "tcp" => Transport::Tcp,
+            "udp" => Transport::Udp,
+            _ => Transport::Any,
+        },
         source: source.into(),
-    })
-    .unwrap()
+    }
 }
 
 fn smtp(action: Verdict, id: u64) -> FirewallRule {
@@ -112,40 +91,37 @@ fn comments(kernel: &Kernel, chain: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_shared_host_refuses_allows_without_changing_the_table_or_file() {
+fn a_shared_host_refuses_a_new_allow_and_keeps_the_ones_it_has() {
     let kernel = Kernel::default();
-    let fw = firewall(&kernel);
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    let before = fs::read(fw.dir.join(RULES_FILE)).unwrap();
-
-    let error = fw
-        .ensure(rule(Verdict::Allow, 2, "2525", "tcp", "any"))
-        .unwrap_err();
-
-    assert_eq!(error.code, "firewall.allow_unavailable");
-    assert_eq!(fs::read(fw.dir.join(RULES_FILE)).unwrap(), before);
-    assert_eq!(kernel.replaces.get(), 1);
-    let removed = fw.remove(&identity("25", "tcp", "any")).unwrap();
-    assert_eq!(removed["removed"], true);
-    assert!(kernel.tables.borrow().is_empty());
-    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
+    let mut fw = firewall(&kernel);
+    let allow = rule(Verdict::Allow, 2, "2525", "tcp", "any");
+    assert_eq!(
+        fw.admission(&allow).unwrap_err().code,
+        "firewall.allow_unavailable"
+    );
+    assert_eq!(
+        fw.admission(&smtp(Verdict::Deny, 1)).unwrap(),
+        Admission::Rule
+    );
+    // A node that turned into a shared host still renders the allows it held.
+    fw.rules = vec![allow];
+    assert!(fw.sync().unwrap());
+    assert_eq!(comments(&kernel, "input").last().unwrap(), "orbit:rule-2");
+    fw.rules.clear();
+    assert!(fw.sync().unwrap());
+    assert!(kernel.tables.borrow().is_empty(), "no rules, no table");
+    assert_eq!(kernel.removes.get(), 1);
 }
 
 #[test]
 fn allow_and_deny_load_in_orbits_order_on_a_default_drop_node() {
     let kernel = Kernel::default();
-    let fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
-    let out = fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    assert_eq!(
-        out,
-        json!({"table": "orbit_firewall", "changed": true, "rules": 1})
-    );
-    let out = fw
-        .ensure(rule(Verdict::Allow, 2, "25", "tcp", "203.0.113.9"))
-        .unwrap();
-    assert_eq!(out["changed"], true);
-    let err = fw.ensure(smtp(Verdict::Allow, 3)).unwrap_err();
-    assert_eq!(err.code, "firewall.rule_conflict");
+    let mut fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
+    fw.rules = vec![
+        smtp(Verdict::Deny, 1),
+        rule(Verdict::Allow, 2, "25", "tcp", "203.0.113.9"),
+    ];
+    assert!(fw.sync().unwrap());
     // The narrower allow sits above the broader deny, though it came later.
     let tables = kernel.tables.borrow();
     for chain in &tables[0].chains {
@@ -173,23 +149,8 @@ fn allow_and_deny_load_in_orbits_order_on_a_default_drop_node() {
         );
     }
     drop(tables);
-    assert_eq!(kernel.replaces.get(), 2);
-    let out = fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    assert_eq!(out["changed"], false, "a repeat loads nothing");
-    assert_eq!(kernel.replaces.get(), 2);
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
-}
-
-#[test]
-fn a_repeat_repairs_a_table_that_was_lost() {
-    let kernel = Kernel::default();
-    let fw = firewall(&kernel);
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    kernel.tables.borrow_mut().clear();
-    let out = fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    assert_eq!(out["changed"], true);
-    assert_eq!(comments(&kernel, "input").last().unwrap(), "orbit:rule-1");
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
+    assert!(!fw.sync().unwrap(), "a repeat loads nothing");
+    assert_eq!(kernel.replaces.get(), 1);
 }
 
 #[test]
@@ -240,7 +201,7 @@ fn sync_repairs_chain_policy_and_rule_drift_without_a_comment_change() {
     assert!(fw.sync().unwrap());
 
     kernel.tables.borrow_mut()[0].chains[1].base = Some((crate::nft::Hook::FORWARD, -1, false));
-    assert!(!fw.list().unwrap().in_sync);
+    assert!(!fw.list(None).unwrap().in_sync);
     assert!(fw.sync().unwrap());
     assert!(!fw.sync().unwrap());
 
@@ -249,82 +210,55 @@ fn sync_repairs_chain_policy_and_rule_drift_without_a_comment_change() {
         let verdict = tables[0].rules[0].exprs.last_mut().unwrap();
         *verdict = Expr::Verdict(crate::nft::Verdict::Drop);
     }
-    assert!(!fw.list().unwrap().in_sync);
+    assert!(!fw.list(None).unwrap().in_sync);
     assert!(fw.sync().unwrap());
     assert!(!fw.sync().unwrap());
     assert_eq!(kernel.replaces.get(), 3);
-    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
 }
 
 #[test]
-fn a_refused_rule_changes_neither_the_table_nor_the_file() {
+fn a_refused_batch_leaves_the_table() {
     let kernel = Kernel::default();
-    let fw = firewall(&kernel);
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    let before = fs::read(fw.dir.join(RULES_FILE)).unwrap();
+    let mut fw = firewall(&kernel);
+    fw.rules = vec![smtp(Verdict::Deny, 1)];
+    fw.sync().unwrap();
+    let before = comments(&kernel, "input");
     kernel.refuse.set(true);
-    let err = fw
-        .ensure(rule(Verdict::Deny, 3, "26", "tcp", "any"))
-        .unwrap_err();
-    assert_eq!(err.code, "firewall.apply_failed");
-    assert_eq!(fs::read(fw.dir.join(RULES_FILE)).unwrap(), before);
-    assert_eq!(kernel.replaces.get(), 1);
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
+    fw.rules.push(rule(Verdict::Deny, 3, "26", "tcp", "any"));
+    assert_eq!(fw.sync().unwrap_err().code, "firewall.apply_failed");
+    assert_eq!(comments(&kernel, "input"), before);
 }
 
 #[test]
-fn remove_takes_one_rule_and_the_last_takes_the_table() {
+fn sync_restores_a_lost_table_and_touches_nothing_without_rules() {
     let kernel = Kernel::default();
-    let fw = firewall(&kernel);
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    fw.ensure(rule(Verdict::Deny, 2, "443", "any", "10.0.0.0/8"))
-        .unwrap();
-    let smtp_identity = identity("25", "tcp", "any");
-    let out = fw.remove(&smtp_identity).unwrap();
-    assert_eq!(
-        out,
-        json!({"table": "orbit_firewall", "removed": true, "changed": true, "rules": 1})
-    );
-    let out = fw.remove(&smtp_identity).unwrap();
-    assert_eq!(
-        (out["removed"].clone(), out["changed"].clone()),
-        (json!(false), json!(false)),
-        "already gone"
-    );
-    fw.remove(&identity("443", "any", "10.0.0.0/8")).unwrap();
-    assert!(kernel.tables.borrow().is_empty(), "no rules, no table");
-    assert_eq!(kernel.removes.get(), 1);
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
-}
-
-#[test]
-fn restore_loads_the_file_and_touches_nothing_without_one() {
-    let kernel = Kernel::default();
-    let fw = firewall(&kernel);
+    let mut fw = firewall(&kernel);
     assert!(!fw.sync().unwrap());
     assert_eq!((kernel.replaces.get(), kernel.removes.get()), (0, 0));
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    // A reboot: the kernel forgets the table, the file stays.
+    fw.rules = vec![smtp(Verdict::Deny, 1)];
+    fw.sync().unwrap();
+    // A reboot: the kernel forgets the table.
     kernel.tables.borrow_mut().clear();
     assert!(fw.sync().unwrap());
     assert!(!fw.sync().unwrap());
     assert_eq!(comments(&kernel, "input").last().unwrap(), "orbit:rule-1");
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
 }
 
 #[test]
 fn list_shows_the_rules_in_order_and_whether_the_table_matches() {
     let kernel = Kernel::default();
-    let fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
-    let out = fw.list().unwrap();
+    let mut fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
+    let out = fw.list(None).unwrap();
     assert_eq!(
         json!(out),
         json!({"table": "orbit_firewall", "present": false, "in_sync": false, "rules": [], "live": []})
     );
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    fw.ensure(rule(Verdict::Allow, 2, "25", "tcp", "203.0.113.9"))
-        .unwrap();
-    let out = fw.list().unwrap();
+    fw.rules = vec![
+        smtp(Verdict::Deny, 1),
+        rule(Verdict::Allow, 2, "25", "tcp", "203.0.113.9"),
+    ];
+    fw.sync().unwrap();
+    let out = fw.list(None).unwrap();
     assert!(out.in_sync);
     let ids: Vec<_> = out.rules.iter().map(|r| r.id).collect();
     assert_eq!(ids, [2, 1]);
@@ -332,8 +266,7 @@ fn list_shows_the_rules_in_order_and_whether_the_table_matches() {
     assert_eq!(out.live[1].action, "deny");
     assert_eq!(out.live.len(), 2, "no floor, no forward twins");
     kernel.tables.borrow_mut()[0].rules.pop();
-    assert!(!fw.list().unwrap().in_sync);
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
+    assert!(!fw.list(None).unwrap().in_sync);
 }
 
 #[test]
@@ -344,25 +277,14 @@ fn the_agent_touches_only_its_own_table() {
         comment: "theirs".into(),
         ..Ruleset::default()
     });
-    let fw = firewall(&kernel);
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    fw.remove(&identity("25", "tcp", "any")).unwrap();
+    let mut fw = firewall(&kernel);
+    fw.rules = vec![smtp(Verdict::Deny, 1)];
+    fw.sync().unwrap();
+    fw.rules.clear();
+    fw.sync().unwrap();
     let tables = kernel.tables.borrow();
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].comment, "theirs");
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
-}
-
-#[test]
-fn the_rules_file_is_root_only() {
-    use std::os::unix::fs::PermissionsExt;
-    let kernel = Kernel::default();
-    let fw = firewall(&kernel);
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&fw.dir), 0o700);
-    assert_eq!(mode(&fw.dir.join(RULES_FILE)), 0o600);
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
 }
 
 #[test]
@@ -374,7 +296,7 @@ fn enforce_mode_keeps_default_drop_table_without_rules_and_syncs_policy_changes(
     pol.bridge_input_ports = vec![3128, 1025, 8443];
     let mut fw = enforce_firewall(&kernel, pol.clone());
 
-    // Even with no rules.json on disk, restore loads the default-drop table.
+    // Even without operator rules, a sync loads the default-drop table.
     assert!(fw.sync().unwrap());
     assert!(!fw.sync().unwrap());
     assert_eq!(kernel.tables.borrow().len(), 1);
@@ -388,18 +310,17 @@ fn enforce_mode_keeps_default_drop_table_without_rules_and_syncs_policy_changes(
     );
 
     // list reports present + in_sync with zero operator rules and empty live view.
-    let listed = fw.list().unwrap();
+    let listed = fw.list(None).unwrap();
     assert_eq!(
         json!(listed),
         json!({"table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []})
     );
 
     // Adding then removing the only operator rule keeps the default-drop table present.
-    fw.ensure(rule(Verdict::Allow, 1, "5432", "tcp", "198.51.100.4"))
-        .unwrap();
-    let out = fw.remove(&identity("5432", "tcp", "198.51.100.4")).unwrap();
-    assert_eq!(out["removed"], true);
-    assert_eq!(out["rules"], 0);
+    fw.rules = vec![rule(Verdict::Allow, 1, "5432", "tcp", "198.51.100.4")];
+    fw.sync().unwrap();
+    fw.rules.clear();
+    fw.sync().unwrap();
     assert_eq!(
         kernel.tables.borrow().len(),
         1,
@@ -418,8 +339,6 @@ fn enforce_mode_keeps_default_drop_table_without_rules_and_syncs_policy_changes(
     assert!(!fw.sync().unwrap());
     assert!(comments(&kernel, "input").contains(&"floor:role-https".into()));
     assert!(comments(&kernel, "forward").contains(&"floor:role-dnat-https".into()));
-
-    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
 }
 
 #[test]
@@ -449,8 +368,8 @@ fn allows_repeat_only_ports_and_transports_open_to_any_source() {
     .into_iter()
     .enumerate()
     {
-        let out = fw
-            .ensure(rule(
+        let added = fw
+            .admission(&rule(
                 Verdict::Allow,
                 u64::try_from(index).expect("rule index") + 1,
                 port,
@@ -458,42 +377,29 @@ fn allows_repeat_only_ports_and_transports_open_to_any_source() {
                 "203.0.113.10",
             ))
             .unwrap();
-        assert_eq!(out["protected"] == true, repeats, "{protocol}/{port}");
+        assert_eq!(added == Admission::Protected, repeats, "{protocol}/{port}");
     }
-    assert_eq!(fw.list().unwrap().rules.len(), 4);
-    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
+    // A deny on the port, or the rule itself among the node's, makes the allow a rule of its own.
+    for held in [
+        rule(Verdict::Deny, 9, "8480", "tcp", "203.0.113.0/24"),
+        rule(Verdict::Allow, 1, "8480", "tcp", "203.0.113.10"),
+    ] {
+        let mut fw = fw.clone();
+        fw.rules = vec![held];
+        assert_eq!(
+            fw.admission(&rule(Verdict::Allow, 1, "8480", "tcp", "203.0.113.10"))
+                .unwrap(),
+            Admission::Rule
+        );
+    }
 }
 
 #[test]
-fn existing_rules_with_embedded_ports_are_kept_without_the_ports() {
-    let kernel = Kernel::default();
-    let fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
-    let saved = smtp(Verdict::Deny, 1);
-    fs::create_dir_all(&fw.dir).unwrap();
-    let path = fw.dir.join(RULES_FILE);
-    fs::write(
-        &path,
-        json!({"rules": [saved], "ports": {"nats": 4252, "agent_nats": 4253}}).to_string(),
-    )
-    .unwrap();
-
-    fw.sync().unwrap();
-    assert_eq!(fw.list().unwrap().rules, std::slice::from_ref(&saved));
-    fw.ensure(saved).unwrap();
-    let recorded: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert!(recorded.get("ports").is_none());
-    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
-}
-
-#[test]
-fn deny_overlapping_wireguard_floor_is_refused_without_changing_table_or_file() {
+fn deny_overlapping_wireguard_floor_is_refused() {
     let kernel = Kernel::default();
     let mut pol = policy::HostPolicy::enforce();
     pol.wireguard_ports = vec![51820, 34106];
     let fw = enforce_firewall(&kernel, pol);
-    fw.sync().unwrap();
-    let replaces = kernel.replaces.get();
-
     for (id, port, proto, source) in [
         (1, "34106", "udp", "any"),
         (2, "34106", "any", "10.0.0.1"),
@@ -502,18 +408,16 @@ fn deny_overlapping_wireguard_floor_is_refused_without_changing_table_or_file() 
         (5, "51820", "udp", "any"),
     ] {
         let err = fw
-            .ensure(rule(Verdict::Deny, id, port, proto, source))
+            .admission(&rule(Verdict::Deny, id, port, proto, source))
             .unwrap_err();
         assert_eq!(err.code, "firewall.protected_port", "{port}/{proto}");
     }
-    assert_eq!(kernel.replaces.get(), replaces);
-    assert!(!fw.dir.join(RULES_FILE).exists());
-
     // A nearby non-overlapping port is still accepted.
-    fw.ensure(rule(Verdict::Deny, 6, "34107", "udp", "any"))
-        .unwrap();
-    assert_eq!(fw.list().unwrap().rules.len(), 1);
-    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
+    assert_eq!(
+        fw.admission(&rule(Verdict::Deny, 6, "34107", "udp", "any"))
+            .unwrap(),
+        Admission::Rule
+    );
 }
 
 #[test]
@@ -538,7 +442,7 @@ fn coexist_mode_installs_cluster_lan_allows_and_keeps_operator_allows_refused() 
 
     assert!(fw.sync().unwrap());
     assert!(!fw.sync().unwrap(), "repeat sync is a no-op");
-    let listed = fw.list().unwrap();
+    let listed = fw.list(None).unwrap();
     assert!(listed.present);
     assert!(listed.in_sync);
     assert!(
@@ -555,7 +459,7 @@ fn coexist_mode_installs_cluster_lan_allows_and_keeps_operator_allows_refused() 
 
     // Operator allow rules remain refused in coexist mode.
     let err = fw
-        .ensure(rule(Verdict::Allow, 1, "8080", "tcp", "any"))
+        .admission(&rule(Verdict::Allow, 1, "8080", "tcp", "any"))
         .unwrap_err();
     assert_eq!(err.code, "firewall.allow_unavailable");
 
@@ -563,5 +467,4 @@ fn coexist_mode_installs_cluster_lan_allows_and_keeps_operator_allows_refused() 
     fw.policy.cluster_lan_allows.clear();
     assert!(fw.sync().unwrap());
     assert!(kernel.tables.borrow().is_empty());
-    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
 }

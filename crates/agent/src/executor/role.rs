@@ -272,14 +272,11 @@ pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
 fn add_with(
     ctx: &Context,
     params: &Value,
-    sync_firewall: impl FnOnce(
-        &Settings,
-        Option<orbit_proto::firewall::TransportPorts>,
-    ) -> Result<(), String>,
+    sync_firewall: impl FnOnce(&Settings, &super::firewall::Sent) -> Result<(), String>,
 ) -> Result<Value, ActionError> {
     let role = role_param(params)?;
     let requested = parse_settings(params)?;
-    let ports = super::firewall::parse_ports(params)?;
+    let firewall = super::firewall::Sent::of(params)?;
     let pki = parse_pki(params)?;
     let runtimes = parse_runtimes(params)?;
     let conn_server = parse_conn_server(params)?;
@@ -338,7 +335,7 @@ fn add_with(
         ),
         _ => None,
     };
-    sync_firewall(&s, ports)?;
+    sync_firewall(&s, &firewall)?;
     if matches!(role, "app-dev" | "app-prod") {
         super::providers::Host::live(&s).reclaim_parts(&plan_settings, &s.reload_conn_server());
     }
@@ -442,7 +439,7 @@ fn write_mark(mark: &str, digest: &str) -> Result<(), String> {
 /// leaves the node the other name, and the Hub never sends this order for a rename.
 pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
-    let ports = super::firewall::parse_ports(params)?;
+    let firewall = super::firewall::Sent::of(params).map_err(|error| error.to_string())?;
     let purge = match &params["purge"] {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -489,7 +486,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     } else {
         None
     };
-    super::firewall::sync(s, ports)?;
+    super::firewall::sync(s, &firewall)?;
     let mut out = report(role, "removed", steps);
     if let Some(vpn) = vpn {
         out["vpn"] = vpn;

@@ -238,6 +238,10 @@ pub const HUB_KEY_PIN_CAPABILITY: &str = "hub_key.pin";
 /// ([`HUB_KEY_PIN_CAPABILITY`]): the capability alone does not make a node ready.
 pub const BULK_LANE_CAPABILITY: &str = "bulk.lane";
 
+/// The agent keeps its firewall from the Hub's numbered snapshots ([`action::FIREWALL_APPLY`]) and reports the one it
+/// applied ([`firewall::FirewallState::applied`]). It refuses the orders that changed one rule at a time.
+pub const FIREWALL_SNAPSHOT_CAPABILITY: &str = "firewall.snapshot";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
 pub const CAPABILITIES: &[&str] = &[
@@ -245,6 +249,7 @@ pub const CAPABILITIES: &[&str] = &[
     PRESENT_NAMES_CAPABILITY,
     HUB_KEY_PIN_CAPABILITY,
     BULK_LANE_CAPABILITY,
+    FIREWALL_SNAPSHOT_CAPABILITY,
 ];
 
 /// The role of the Hub's own node.
@@ -756,16 +761,11 @@ pub mod action {
     /// [`crate::state::NodeState::device_settings`]. The Hub sends it only to an agent that reports
     /// [`super::DEVICES_CONVERGE_CAPABILITY`].
     pub const DEVICES_CONVERGE: &str = "devices.converge";
-    /// Adds an allow or confirms that the node's floor already provides it.
-    /// Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
-    pub const FIREWALL_ALLOW: &str = "firewall.allow";
-    /// Adds a deny. Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
-    pub const FIREWALL_DENY: &str = "firewall.deny";
-    /// Removes a rule. Uses [`crate::firewall::Mutation<crate::firewall::IdentityInput>`].
-    pub const FIREWALL_REMOVE: &str = "firewall.remove";
-    /// Sets the node's Cluster LAN allow rules (WireGuard UDP from cluster peers, Caddy TCP from cluster Router).
-    /// Applies in every firewall mode, including `coexist`. Uses [`crate::firewall::ClusterLanRules`].
-    pub const FIREWALL_CLUSTER_LAN: &str = "firewall.cluster_lan";
+    /// Applies the complete, numbered firewall snapshot of a node. Uses [`crate::firewall::Apply`]. The Hub sends it, and
+    /// [`crate::firewall::SNAPSHOT_PARAM`] beside other orders, only to an agent that reports
+    /// [`super::FIREWALL_SNAPSHOT_CAPABILITY`]. A repeat of the applied snapshot succeeds and touches nothing; a lower
+    /// revision, or the same one with other content, is refused.
+    pub const FIREWALL_APPLY: &str = "firewall.apply";
     /// Params `{"manager", "package", "desired_version", "package_owned", "repository", "repository_packages"}`.
     /// Installs a Tool's package; refuses a present package Orbit does not own.
     pub const TOOL_INSTALL: &str = "tool.install";
@@ -985,10 +985,7 @@ pub mod action {
         CONN_SESSION_REVOKE,
         REMOTE_CONTROL_DROP_PEER,
         DEVICES_CONVERGE,
-        FIREWALL_ALLOW,
-        FIREWALL_DENY,
-        FIREWALL_REMOVE,
-        FIREWALL_CLUSTER_LAN,
+        FIREWALL_APPLY,
         TOOL_INSTALL,
         TOOL_UPDATE,
         TOOL_REMOVE,

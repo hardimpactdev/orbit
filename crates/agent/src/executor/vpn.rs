@@ -22,15 +22,15 @@ fn has_vpn_role(ctx: &Context) -> bool {
 /// that has not seen this agent report `dns.converge`) still sends it here.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input = HubInput::parse(params)?;
+    let sent = firewall::Sent::of(params).map_err(|error| error.to_string())?;
     let _role_lock = role::lock(&ctx.roles)?;
     input.validate_dns()?;
     if !has_vpn_role(ctx) {
         return Err("vpn.role_missing: add the vpn role first".into());
     }
     let host = host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)?;
-    let wireguard = converge_hub(&host, &input, |ports| {
-        firewall::sync(&ctx.roles, Some(ports))
-    })?;
+    // The ports are part of what the order sent: `sent` holds them, or the snapshot that replaces them.
+    let wireguard = converge_hub(&host, &input, |_| firewall::sync(&ctx.roles, &sent))?;
     let mut out = json!({"wireguard": wireguard});
     if let Some(dns) = input.publish_dns(&orbit_agent_vpn::dns::ZoneFile::new(&ctx.roles.state))? {
         out["dns"] = dns;
@@ -192,7 +192,31 @@ mod tests {
             wireguard
         };
         assert_ne!(run(51821), run(51822));
-        assert!(!dir.path().join("firewall/rules.json").exists());
+    }
+
+    /// The order of a Hub that sends snapshots keeps `transport_ports`, which every agent's [`HubInput`] requires.
+    #[test]
+    fn vpn_converge_takes_the_snapshot_beside_the_required_ports() {
+        let fixture = fixture::Fixture::new("orbit");
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = super::super::roles::tests::settings("orbit");
+        roles.state = dir.path().to_str().unwrap().into();
+        TestKernel::install_vpn(&roles);
+        let kernel = TestKernel::with_wireguard_config(fixture.host.config());
+        kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
+        let ports = orbit_proto::firewall::TransportPorts::bootstrap(
+            std::num::NonZeroU16::new(4223).unwrap(),
+        );
+        let snapshot = orbit_proto::firewall::Snapshot::new(3, Vec::new(), ports, Vec::new());
+        let params = json!({
+            "address": "10.6.0.1/24", "listen_port": 51821, "peers": [], "dns": {},
+            "transport_ports": {"nats": 4999, "agent_nats": 4999, "wireguard": 51820},
+            orbit_proto::firewall::SNAPSHOT_PARAM: snapshot,
+        });
+        let input = HubInput::parse(&params).unwrap();
+        let sent = firewall::Sent::of(&params).unwrap();
+        converge_hub(&fixture.host, &input, |_| kernel.send(&roles, &sent)).unwrap();
+        assert_eq!(kernel.applied(&roles), Some(snapshot.applied()));
     }
 
     #[test]
@@ -236,7 +260,7 @@ mod tests {
             }),
             || Ok(()),
             |_, _| unreachable!(),
-            |roles, ports| kernel.configure(roles, ports),
+            |roles, sent| kernel.send(roles, sent),
         )
         .unwrap();
         assert!(listener_open(), "plain converge kept the hub's port open");

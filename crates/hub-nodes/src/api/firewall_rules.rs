@@ -6,7 +6,7 @@
 //! - `GET /firewall-rules` lists the rules with their stored drift, by node; `managed` and `live` need `node`.
 //!
 //! The Hub normalises the input, owns the protected ports, the one-change-per-node lock, `not_found` and the label
-//! (stored only here); the agent applies whole rules (`crate::operations::firewall`). Ported from Orbit's
+//! (stored only here); the agent applies the node's whole snapshot (`crate::operations::firewall`). Ported from Orbit's
 //! `StoreFirewallRuleRequest`, `StoreFirewallRuleAction`, `RemoveFirewallRuleAction` and `ListFirewallRulesRequest`,
 //! and the old Rust Hub's `firewall.rs`, `firewall_deny.rs` and `firewall_remove.rs`.
 
@@ -179,6 +179,20 @@ fn linux(n: &db::Node) -> ApiResult<()> {
     super::require_linux(n, "firewall_rule.platform_unsupported", "firewall rules")
 }
 
+/// Only an agent that takes the node's whole snapshot carries out a rule change.
+fn takes_changes(state: &AppState, n: &db::Node) -> ApiResult<()> {
+    if firewall::snapshot::refuses(state, n) {
+        return Err(ApiError::conflict(
+            "firewall_rule.snapshot_unsupported",
+            format!(
+                "the agent of node {} takes no firewall snapshots; update it, then change the rule",
+                n.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// 409 `operation.target_busy` while another firewall change runs on the node.
 async fn not_busy(node: &str) -> ApiResult<()> {
     if fdb::change_running(node).await? {
@@ -236,6 +250,7 @@ async fn create(
                 ));
             }
         }
+        takes_changes(&state, &n)?;
         let now = Utc::now();
         let id = match reuse {
             Some(id) => {
@@ -262,9 +277,8 @@ async fn create(
         operations::record(&node, kind, input).await.map_err(ApiError::from)
     })
     .await?;
-    let id = op.input["rule_id"].as_i64().unwrap_or_default();
-    let kind = kind.to_owned();
-    operations::run(&state, op.clone(), move |s| jobs::job(s, kind, node, id));
+    let change = op.clone();
+    operations::run(&state, op.clone(), move |s| jobs::job(s, change));
     Ok(accepted(op))
 }
 
@@ -285,16 +299,15 @@ async fn destroy(
     let op = super::transaction(async || {
         let r = fdb::get(&node, id).await?.ok_or_else(missing)?;
         not_busy(&node).await?;
+        takes_changes(&state, &n)?;
         fdb::set_status(r.id, status::REMOVING, None, Utc::now()).await?;
         let input = json!({"rule_id": r.id, "action": r.action, "port": r.port, "protocol": r.protocol,
                            "source": r.source, "label": r.label});
         Ok(operations::record(&node, jobs::REMOVE, input).await?)
     })
     .await?;
-    let node2 = node.clone();
-    operations::run(&state, op.clone(), move |s| {
-        jobs::job(s, jobs::REMOVE.into(), node2, id)
-    });
+    let change = op.clone();
+    operations::run(&state, op.clone(), move |s| jobs::job(s, change));
     Ok(accepted(op))
 }
 
