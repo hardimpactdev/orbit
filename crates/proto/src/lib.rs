@@ -558,7 +558,8 @@ pub mod action {
     /// container (the cold write boundary for every engine) and writes the archive of the stopped data volume
     /// `<prefix>-<slug>-data` into this node's out-bucket `bucket` as object `transfer`, or, with `"carrier": "bulk"` in
     /// place of `bucket`, stages it for [`BULK_OFFER`]. The container and the volume stay. Answers
-    /// `{transfer, sha256, bytes}`, and `"carrier": "bulk"` for a staged one.
+    /// `{transfer, sha256, bytes}`, and `"carrier": "bulk"` for a staged one. With `"peer_path": false` a new export is
+    /// refused (`bulk.no_path`) before the server stops ([`super::bulk::PEER_PATH`]).
     pub const DATABASE_SERVER_TRANSFER_EXPORT: &str = "database_server.transfer_export";
     /// Params: [`DATABASE_SERVER_CREATE`]'s and `{"transfer", "sha256", "bytes"}`. Refuses when the node already holds
     /// the server's container or volume (`database.server_transfer_destination_exists`), reads object `transfer`
@@ -675,7 +676,8 @@ pub mod action {
     pub const INSTANCE_LOGS: &str = "instance.logs";
     /// Params `{"instance_id", "transfer"}`. Wakes a sleeping container through the power path, stops it and sends its
     /// export to this node's out-bucket `bucket` as object `transfer`, or, with `"carrier": "bulk"` in place of `bucket`,
-    /// stages it for [`BULK_OFFER`] and answers that `carrier` too. The container stays, stopped, until `instance.destroy` or `instance.transfer_restore`.
+    /// stages it for [`BULK_OFFER`] and answers that `carrier` too. With `"peer_path": false` a new export is refused
+    /// (`bulk.no_path`) before anything stops ([`super::bulk::PEER_PATH`]). The container stays, stopped, until `instance.destroy` or `instance.transfer_restore`.
     /// With `"flavor": "production"` it drains and stops the single-node live release (its Processes, Schedule timers
     /// and upstream) and exports the live release, `instance-<id>-shared` and the release state as one object of at
     /// most 16 GiB; every source container and the volume stay.

@@ -284,8 +284,16 @@ async fn server_params(plan: &Plan, node: &str, address: &str) -> Result<Value, 
 /// The export, its verified copy and the import, then the switch.
 async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
     let receipt = load_step(STEP_EXPORT).await?;
-    let asked =
-        crate::bulk::peer_carrier(state, &plan.source, &plan.destination, receipt.as_ref()).await?;
+    // Every release records this step before it sends the export.
+    let under_way = load_step(STEP_EXPORT_STARTED).await?.is_some();
+    let asked = crate::bulk::peer_carrier(
+        state,
+        &plan.source,
+        &plan.destination,
+        receipt.as_ref(),
+        under_way,
+    )
+    .await?;
     let exported = match receipt {
         Some(done) => done,
         None => {
@@ -293,7 +301,7 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
             operations::require_online(state, &plan.destination).await?;
             let mut params = plan.named();
             params["transfer"] = json!(plan.transfer);
-            match asked {
+            match asked.carrier {
                 Carrier::Nats => {
                     crate::objects::ensure_out_bucket(state, &plan.source).await?;
                     params["bucket"] = json!(orbit_proto::object::out_bucket(
@@ -301,7 +309,7 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
                         &plan.source
                     ));
                 }
-                Carrier::Bulk => params[Carrier::PARAM] = json!(asked),
+                Carrier::Bulk => asked.name_lane(&mut params),
             }
             record_step(STEP_EXPORT_STARTED, &json!({})).await?;
             let out = send_step(

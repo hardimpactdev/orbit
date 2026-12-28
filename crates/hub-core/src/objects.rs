@@ -34,6 +34,7 @@ use orbit_proto::{github_credentials, object, subject};
 
 use crate::AppState;
 use crate::bulk::{Carrier, Kind};
+use crate::operations::JobError;
 
 /// An object nobody took leaves its bucket after a day (an abandoned transfer, a Hub that stopped mid-import).
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -80,37 +81,41 @@ pub async fn ensure_out_bucket(state: &AppState, node: &str) -> Result<(), Strin
         .map(drop)
 }
 
-/// Lets node `node` alone read the seed archive `name`, and answers what carries it there. `ready` is what the node is
-/// ready for ([`crate::bulk::hub_carrier`]). The upload stays for another create until [`discard_seed`].
+/// Lets node `node` alone read the seed archive `name`, and answers what carries it there: what the node is ready for
+/// ([`crate::bulk::hub_carrier`]), or NATS for an archive that an earlier Hub release took and only the seed bucket holds.
+/// The upload stays for another create until [`discard_seed`].
 ///
 /// # Errors
-/// There is no such archive, or it could not be handed over.
-pub async fn hand_over_seed(
-    state: &AppState,
-    ready: Carrier,
-    node: &str,
-    name: &str,
-) -> Result<Carrier, String> {
-    let kept = state.artifacts.open(Place::SeedArchives, name);
-    match (kept, ready) {
-        (Ok(_), Carrier::Bulk) => {
-            state
-                .artifacts
-                .link_seed(node, name)
-                .map_err(|e| e.to_string())?;
-            Ok(Carrier::Bulk)
+/// As [`crate::bulk::hub_carrier`], though reading the seed bucket needs no address of the Hub's lane;
+/// `instance.seed_archive_missing` when there is no such archive or it could not be handed over. A node that pinned
+/// another Hub's key gets neither kind.
+pub async fn hand_over_seed(state: &AppState, node: &str, name: &str) -> Result<Carrier, JobError> {
+    let failed = |error: String| JobError::coded("instance.seed_archive_missing", error);
+    let file = match state.artifacts.open(Place::SeedArchives, name) {
+        Ok((file, _)) => file,
+        Err(error) if error.code() == Some(orbit_bulk::code::MISSING) => {
+            crate::bulk::carrier(state, &[node]).await?;
+            hand_over(state, Source::SeedArchives, node, name)
+                .await
+                .map_err(failed)?;
+            return Ok(Carrier::Nats);
         }
-        (Ok((file, _)), Carrier::Nats) => {
-            put_for_node(state, node, name, &mut tokio::fs::File::from_std(file)).await?;
-            Ok(Carrier::Nats)
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    let carrier = crate::bulk::hub_carrier(state, node).await?;
+    match carrier {
+        Carrier::Bulk => state
+            .artifacts
+            .link_seed(node, name)
+            .map_err(|e| failed(e.to_string()))?,
+        Carrier::Nats => {
+            let mut file = tokio::fs::File::from_std(file);
+            put_for_node(state, node, name, &mut file)
+                .await
+                .map_err(failed)?;
         }
-        // An earlier Hub release took it. Every node still reads its in-bucket.
-        (Err(error), _) if error.code() == Some(orbit_bulk::code::MISSING) => {
-            hand_over(state, Source::SeedArchives, node, name).await?;
-            Ok(Carrier::Nats)
-        }
-        (Err(error), _) => Err(error.to_string()),
     }
+    Ok(carrier)
 }
 
 /// Removes the seed archive `name` once node `node` imported it. `carried` is what [`hand_over_seed`] answered; none when

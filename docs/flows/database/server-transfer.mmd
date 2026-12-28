@@ -36,6 +36,7 @@ sequenceDiagram
     %%> - NATS when no node reports another key, and one does not announce `bulk.lane` or has pinned no key yet
     %%> - a node that reports another key fails the transfer before the server stops (`bulk.hub_key_mismatch`), and NATS carries nothing instead; so does a source without a private address for the destination (`bulk.no_path`)
     %%> - the source's receipt says what carries the archive (`carrier: bulk` when it staged it for the lane): after a Hub restart, one that an earlier Hub release asked for over NATS goes on over NATS, also when its receipt comes only then
+    %%> - a restarted Hub refuses a missing path before the server stops too: itself while it recorded no sent export, else through the source, which refuses an order it never began (`peer_path: false`) and still answers one that is under way over NATS
     GW->>S: database_server.transfer_export order<br/>orbit.agent.{source}.orders · <op>.database-server.transfer-export.0
     %%> What it does:
     %%> - drops the slug from the node's active servers file, so a reboot does not start the server again

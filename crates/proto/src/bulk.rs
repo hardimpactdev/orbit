@@ -123,6 +123,11 @@ impl Carrier {
     }
 }
 
+/// The member of a transfer export's params over [`Carrier::Bulk`] that is `false` when the destination has no address to
+/// read from the source at. The source then starts no export (`bulk.no_path`), but one that is under way under the
+/// order's id, which may go over NATS, still gets its answer. Only the source can tell the two apart.
+pub const PEER_PATH: &str = "peer_path";
+
 /// The params of [`crate::action::BULK_OFFER`]: what a source node needs to let the ticket's destination read a staged
 /// artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

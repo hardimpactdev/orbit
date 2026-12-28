@@ -549,14 +549,8 @@ async fn seed_archive_on_node(
     node: &str,
     archive: &Value,
 ) -> Result<Carrier, JobError> {
-    let name = archive["name"]
-        .as_str()
-        .ok_or("seed_archive: no name")?
-        .to_owned();
-    let ready = crate::bulk::hub_carrier(state, node).await?;
-    crate::objects::hand_over_seed(state, ready, node, &name)
-        .await
-        .map_err(|e| JobError::coded("instance.seed_archive_missing", format_args!("{e}")))
+    let name = archive["name"].as_str().ok_or("seed_archive: no name")?;
+    crate::objects::hand_over_seed(state, node, name).await
 }
 
 async fn create_phases(

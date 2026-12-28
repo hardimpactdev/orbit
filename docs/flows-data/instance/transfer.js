@@ -48,6 +48,7 @@
       "    %%> - NATS when no node reports another key, and one does not announce `bulk.lane` or has pinned no key yet",
       "    %%> - a node that reports another key fails the transfer before anything stops (`bulk.hub_key_mismatch`), and NATS carries nothing instead; so does a source without a private address for the destination (`bulk.no_path`)",
       "    %%> - the source's receipt says what carries the export (`carrier: bulk` when it staged it for the lane): after a Hub restart, one that an earlier Hub release asked for over NATS goes on over NATS, also when its receipt comes only then",
+      "    %%> - a restarted Hub refuses a missing path before anything stops too: itself while no export can have been sent (the transfer waited in the queue, a resumed relocation starts it only now, or a split worker is not quiesced yet), else through the source, which refuses an order it never began (`peer_path: false`) and still answers one that is under way over NATS",
       "    alt development Instance",
       "      GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0",
       "      %%> What it does:",

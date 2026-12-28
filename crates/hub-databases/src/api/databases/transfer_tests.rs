@@ -678,3 +678,38 @@ async fn a_transfer_begun_over_nats_ends_over_nats(app: Application) {
         );
     }
 }
+
+/// A restarted Hub refuses a transfer whose destination could not read from the source before the server stops: no export
+/// step is recorded, so no release sent one.
+#[laravel::test(app = moving_app)]
+async fn a_resumed_transfer_without_a_path_stops_no_server(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    crate::bulk::test_ready(&s, &["db", "db2"]).await;
+    db::sql("UPDATE nodes SET host = '203.0.113.7', wireguard_ip = NULL, lan_ip = NULL WHERE name = 'db'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let plan = super::transfer::Plan {
+        server_id: server().await.id,
+        slug: "pg".into(),
+        driver: "pgsql".into(),
+        source: "db".into(),
+        destination: "db2".into(),
+        address: "10.0.0.6".into(),
+        transfer: "pathless-0".into(),
+        previous: "active".into(),
+        instance_ids: Vec::new(),
+    };
+    let op = operations::record("db", super::kind::SERVER_TRANSFER, plan.input())
+        .await
+        .unwrap();
+    operations::resume(&s, |s, op| super::transfer::resume(s, op).map(Into::into))
+        .await
+        .unwrap();
+    let done = finished(&s, &op.id.to_string()).await;
+    assert_eq!(done["error_code"], crate::bulk::NO_PATH, "{done}");
+    assert!(moves(&s).is_empty(), "{:?}", moves(&s));
+    assert_eq!(server().await.status, "active");
+}

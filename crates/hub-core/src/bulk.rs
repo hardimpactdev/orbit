@@ -26,7 +26,8 @@ use orbit_bulk::{Error, HUB_PORT, code, lane};
 use orbit_proto::action;
 pub use orbit_proto::bulk::Carrier;
 use orbit_proto::bulk::{
-    Direction, Fetch, HUB_KEY_PARAM, Offer, Release, Reply, Request, SignedTicket, UNAVAILABLE,
+    Direction, Fetch, HUB_KEY_PARAM, Offer, PEER_PATH, Release, Reply, Request, SignedTicket,
+    UNAVAILABLE,
 };
 use orbit_proto::firewall::BULK_PEER_PORT;
 use serde_json::{Value, json};
@@ -104,6 +105,9 @@ pub const PIN_MISMATCH: &str = "bulk.hub_key_mismatch";
 /// The refusal of a transfer with the Hub's own store while no address of the Hub is configured for the lane.
 pub const NO_ENDPOINT: &str = "bulk.hub_endpoint_missing";
 
+/// The refusal of a transfer whose source has no private address for the destination.
+pub const NO_PATH: &str = "bulk.no_path";
+
 /// The code that `text` starts with, `<code>` or `<code>: `, when it says that an end refused the Hub's ticket.
 #[must_use]
 pub fn ticket_refusal(text: &str) -> Option<&'static str> {
@@ -167,33 +171,60 @@ const STEP_RELEASED: &str = "rollback.release";
 /// The name of the lane's own orders in their ids. One Operation, or step scope, moves one artifact.
 const ORDER: &str = "bulk";
 
-/// What the source `source` is asked to send its export to `dest` with, in the current Operation. `receipt` is the
-/// source's recorded answer, when it gave one.
+/// How the source of a transfer is asked for its export ([`peer_carrier`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ask {
+    pub carrier: Carrier,
+    /// The destination has an address to read from the source at. Only asked without one when the export may be under way.
+    path: bool,
+}
+
+impl Ask {
+    /// Names the bulk lane in the export's `params`. An export over NATS names its bucket instead.
+    pub fn name_lane(self, params: &mut Value) {
+        params[Carrier::PARAM] = json!(self.carrier);
+        if !self.path {
+            params[PEER_PATH] = json!(false);
+        }
+    }
+}
+
+/// How the source `source` is asked for its export to `dest`, in the current Operation. `receipt` is the source's
+/// recorded answer, when it gave one. `under_way` says that a Hub that stopped may have sent the order already: only the
+/// caller's own steps can rule that out.
 ///
 /// This is what the Hub asks for. What carries the transfer is what the source answers ([`exported_over`]): an order keeps
 /// its id over a Hub restart, so the answer may be to one that an earlier Hub release sent, for NATS.
 ///
 /// # Errors
-/// [`PIN_MISMATCH`], also when the export is there, or `bulk.no_path` when the source has no private address for the
-/// destination: both before anything stops for the transfer.
+/// [`PIN_MISMATCH`], also when the export is there, or [`NO_PATH`] when the source has no private address for the
+/// destination: both before anything stops for the transfer. An export that may be under way over NATS needs no such
+/// address, so the source itself refuses that one if it never began ([`PEER_PATH`]).
 pub async fn peer_carrier(
     state: &AppState,
     source: &str,
     dest: &str,
     receipt: Option<&Value>,
-) -> Result<Carrier, JobError> {
-    let ready = carrier(state, &[source, dest]).await?;
+    under_way: bool,
+) -> Result<Ask, JobError> {
+    let carrier = carrier(state, &[source, dest]).await?;
+    let ask = |carrier| Ask {
+        carrier,
+        path: true,
+    };
     if let Some(receipt) = receipt {
-        return Ok(exported_over(receipt));
+        return Ok(ask(exported_over(receipt)));
     }
-    if ready == Carrier::Bulk {
-        // An export that is under way needs no path if it goes over NATS. One that does not is refused by `deliver`.
-        if !operations::resumed() {
-            reachable(source, dest).await?;
-        }
-        record_step(STEP_EXPORT_ASKED, &json!({})).await?;
+    if carrier == Carrier::Nats {
+        return Ok(ask(carrier));
     }
-    Ok(ready)
+    let path = match reachable(source, dest).await {
+        Ok(_) => true,
+        Err(error) if under_way && error.code() == NO_PATH => false,
+        Err(error) => return Err(error),
+    };
+    record_step(STEP_EXPORT_ASKED, &json!({})).await?;
+    Ok(Ask { carrier, path })
 }
 
 /// What carries the export that `receipt` answers: the lane only when the source says that it staged it there.
@@ -298,7 +329,7 @@ async fn reachable(source: &str, dest: &str) -> Result<Vec<Ipv4Addr>, JobError> 
     let found = addresses(dest, source).await?;
     if found.is_empty() {
         return Err(JobError::coded(
-            "bulk.no_path",
+            NO_PATH,
             format_args!("node {source} has no private address for node {dest}"),
         ));
     }

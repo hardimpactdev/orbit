@@ -188,9 +188,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_DESTROY => {
             database::server_destroy(ctx, &req.params).map_err(ActionError::from)
         }
-        action::DATABASE_SERVER_TRANSFER_EXPORT => {
+        action::DATABASE_SERVER_TRANSFER_EXPORT => bulk::require_path(&req.params).and_then(|()| {
             database::server_transfer_export(ctx, &req.params).map_err(ActionError::from)
-        }
+        }),
         action::DATABASE_SERVER_TRANSFER_IMPORT => {
             database::server_transfer_import(ctx, &req.params)
                 .map_err(database::transfer_import_error)
@@ -228,7 +228,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_DEV_ENV => instance::dev_env(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params).map_err(ActionError::from),
-        action::INSTANCE_TRANSFER_EXPORT => instance::transfer_export(ctx, &req.params),
+        action::INSTANCE_TRANSFER_EXPORT => bulk::require_path(&req.params)
+            .and_then(|()| instance::transfer_export(ctx, &req.params)),
         action::INSTANCE_TRANSFER_IMPORT => instance::transfer_import(ctx, &req.params),
         action::INSTANCE_TRANSFER_PUBLISH_CONN => {
             instance::transfer_publish_conn(ctx, &req.params).map_err(ActionError::from)

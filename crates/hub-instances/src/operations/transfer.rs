@@ -396,8 +396,17 @@ async fn before_cutover<'a>(
     plan: &'a Plan,
 ) -> Result<super::cluster_routes::RouteChanges<'a>, JobError> {
     let receipt = load_step(STEP_EXPORT).await?;
-    let asked =
-        crate::bulk::peer_carrier(state, &plan.source, &plan.destination, receipt.as_ref()).await?;
+    // Only a job that ran before can have sent the export, and a split one only after the worker's quiesce.
+    let under_way = super::resumed()
+        && (plan.worker_node().is_none() || load_step(STEP_WORKER_QUIESCE).await?.is_some());
+    let asked = crate::bulk::peer_carrier(
+        state,
+        &plan.source,
+        &plan.destination,
+        receipt.as_ref(),
+        under_way,
+    )
+    .await?;
     let (i, p) = instances::load(plan.instance_id).await?;
     let id = json!(plan.instance_id);
     if let Some(port) = plan.conn_to {
@@ -431,7 +440,7 @@ async fn before_cutover<'a>(
             require_online(state, &plan.source).await?;
             require_online(state, &plan.destination).await?;
             let mut export = json!({"instance_id": id, "transfer": plan.transfer});
-            match asked {
+            match asked.carrier {
                 Carrier::Nats => {
                     crate::objects::ensure_out_bucket(state, &plan.source).await?;
                     export["bucket"] = json!(orbit_proto::object::out_bucket(
@@ -439,7 +448,7 @@ async fn before_cutover<'a>(
                         &plan.source
                     ));
                 }
-                Carrier::Bulk => export[Carrier::PARAM] = json!(asked),
+                Carrier::Bulk => asked.name_lane(&mut export),
             }
             let out = send_step(
                 state,

@@ -999,7 +999,8 @@ async fn a_seed_archive_reaches_its_node_the_way_the_node_can_read_it(app: Appli
         }
     };
     store("seed-bulk-0001").await;
-    let carried = hand_over_seed(&s, Carrier::Bulk, "dev", "seed-bulk-0001").await;
+    crate::bulk::test_ready(&s, &["dev"]).await;
+    let carried = hand_over_seed(&s, "dev", "seed-bulk-0001").await;
     assert_eq!(carried, Ok(Carrier::Bulk));
     assert!(s.artifacts.open(Place::In("dev"), "seed-bulk-0001").is_ok());
     discard_seed(&s, Some(Carrier::Bulk), "dev", "seed-bulk-0001").await;
@@ -1009,7 +1010,8 @@ async fn a_seed_archive_reaches_its_node_the_way_the_node_can_read_it(app: Appli
     assert!(agent.object_moves().is_empty());
 
     store("seed-nats-0001").await;
-    let carried = hand_over_seed(&s, Carrier::Nats, "dev", "seed-nats-0001").await;
+    crate::bulk::test_report(&s, "dev", true, None);
+    let carried = hand_over_seed(&s, "dev", "seed-nats-0001").await;
     assert_eq!(carried, Ok(Carrier::Nats));
     let in_bucket = format!("{p}-in-dev");
     assert_eq!(
@@ -1020,7 +1022,8 @@ async fn a_seed_archive_reaches_its_node_the_way_the_node_can_read_it(app: Appli
     assert_eq!(agent.stored_object_count(), 0);
 
     let before = agent.object_moves().len();
-    let carried = hand_over_seed(&s, Carrier::Bulk, "dev", "seed-former-01").await;
+    crate::bulk::test_ready(&s, &["dev"]).await;
+    let carried = hand_over_seed(&s, "dev", "seed-former-01").await;
     assert_eq!(carried, Ok(Carrier::Nats));
     discard_seed(&s, Some(Carrier::Nats), "dev", "seed-former-01").await;
     assert_eq!(
@@ -1031,6 +1034,95 @@ async fn a_seed_archive_reaches_its_node_the_way_the_node_can_read_it(app: Appli
             format!("{p}-seed-archives -> deleted: seed-former-01"),
         ]
     );
+}
+
+/// [`answering_agent`] on a Hub whose bulk lane has no address.
+fn unreachable_hub() -> Application {
+    crate::app::testing_with(|s| {
+        s.bulk.endpoint = None;
+        let agent = crate::bus::fake::Agent::new(|kind, _| {
+            Ok(if kind == orbit_proto::action::INSTANCE_CREATE {
+                json!({"container": "instance-1", "address": "10.253.0.30", "branch": "main",
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
+                    "seed": {"snapshot": "seed-0123456789abcdef0123456789abcdef01234567"},
+                    "conn": {"environment_id": "env-1", "version": "0.7.2"},
+                    "phases": {}, "started": []})
+            } else {
+                json!({"steps": []})
+            })
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A seed archive that an earlier release put into the NATS seed bucket is read from there, also by a ready node on a Hub
+/// whose lane has no address: nothing of it needs the lane. A node with another Hub's key still gets none, and an archive
+/// in the Hub's own store needs the address.
+#[laravel::test(app = unreachable_hub)]
+async fn a_create_reads_a_former_seed_without_a_bulk_address(app: Application) {
+    use crate::bulk::Kind;
+    use crate::objects::Place;
+
+    let s = state(&app).await;
+    online_dev(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let kept = json!({"name": "seed-kept-000001", "sha256": "ab".repeat(32), "bytes": 4});
+    let (place, kind) = (Place::SeedArchives, Kind::SeedArchive);
+    let data = &mut &b"seed"[..];
+    s.artifacts
+        .put(place, "seed-kept-000001", kind, data, 9)
+        .await
+        .unwrap();
+    let other = "A".repeat(43);
+    for (slug, seed, pinned, refused) in [
+        ("shop", archive(), None, None),
+        (
+            "blog",
+            archive(),
+            Some(&*other),
+            Some(crate::bulk::PIN_MISMATCH),
+        ),
+        ("docs", kept, None, Some(crate::bulk::NO_ENDPOINT)),
+    ] {
+        project(&s, slug, "laravel-app").await;
+        match pinned {
+            Some(pinned) => crate::bulk::test_report(&s, "dev", true, Some(pinned)),
+            None => crate::bulk::test_ready(&s, &["dev"]).await,
+        }
+        let before = agent.object_moves().len();
+        let (st, body) = create(
+            &s,
+            json!({"project": slug, "node": "dev", "name": "default", "seed_archive": seed}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        let moves = agent.object_moves().split_off(before);
+        let creates = agent.runs();
+        let mut creates = creates
+            .iter()
+            .filter(|r| r.kind == orbit_proto::action::INSTANCE_CREATE);
+        if let Some(code) = refused {
+            assert_eq!(op["error_code"], code, "{op}");
+            assert!(moves.is_empty(), "{moves:?}");
+            assert_eq!(creates.count(), 1);
+            continue;
+        }
+        assert_eq!(op["status"], "succeeded", "{op}");
+        let made = creates.next_back().unwrap();
+        assert!(made.params["seed_archive"].get("carrier").is_none());
+        let (name, p) = (seed["name"].as_str().unwrap(), &s.subject_prefix);
+        assert_eq!(
+            moves,
+            [
+                format!("{p}-seed-archives -> {p}-in-dev: {name}"),
+                format!("{p}-in-dev -> deleted: {name}"),
+                format!("{p}-seed-archives -> deleted: {name}"),
+            ]
+        );
+    }
 }
 
 /// An adopted seed: the default's container comes from the archive, and its `.env` keeps its own key, so the default

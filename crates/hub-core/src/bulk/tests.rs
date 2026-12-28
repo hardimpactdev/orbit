@@ -437,20 +437,31 @@ async fn every_end_decides_what_carries_an_artifact(app: laravel::Application) {
     }
 }
 
-/// A source without a private address for the destination is refused before its export. After a Hub restart that export
-/// may be under way over NATS already, so only its answer tells.
+/// A source without a private address for the destination is refused before its export. One that may be under way is
+/// asked all the same, and told that there is no path; its answer says what carried it.
 #[laravel::test(app = crate::testing::testing)]
-async fn an_export_under_way_needs_no_path(app: laravel::Application) {
+async fn only_an_export_that_may_be_under_way_needs_no_path(app: laravel::Application) {
     let state = (*crate::testing::state(&app).await).clone();
     for (name, host) in [("public", "203.0.113.7"), ("a", "10.0.0.7")] {
         db::insert_node(name, host, &[], Utc::now()).await.unwrap();
     }
     test_ready(&state, &["public", "a"]).await;
-    let ask =
-        async |receipt: Option<Value>| peer_carrier(&state, "public", "a", receipt.as_ref()).await;
-    assert_eq!(ask(None).await.unwrap_err().code(), "bulk.no_path");
-    let resumed = operations::RESUMED.scope((), ask(None)).await;
-    assert_eq!(resumed.unwrap(), Carrier::Bulk);
+    let ask = async |source: &str, dest: &str, receipt: Option<Value>, under_way| {
+        peer_carrier(&state, source, dest, receipt.as_ref(), under_way).await
+    };
+    let refused = ask("public", "a", None, false).await.unwrap_err();
+    assert_eq!(refused.code(), NO_PATH);
+    let named = |ask: Ask| {
+        let mut params = json!({});
+        ask.name_lane(&mut params);
+        params
+    };
+    let asked = ask("public", "a", None, true).await.unwrap();
+    assert_eq!(named(asked), json!({"carrier": "bulk", "peer_path": false}));
+    for under_way in [false, true] {
+        let asked = ask("a", "public", None, under_way).await.unwrap();
+        assert_eq!(named(asked), json!({"carrier": "bulk"}));
+    }
     for (receipt, carried) in [
         (json!({"sha256": SHA, "bytes": 9}), Carrier::Nats),
         (
@@ -458,7 +469,8 @@ async fn an_export_under_way_needs_no_path(app: laravel::Application) {
             Carrier::Bulk,
         ),
     ] {
-        assert_eq!(ask(Some(receipt)).await.unwrap(), carried);
+        let asked = ask("public", "a", Some(receipt), true).await.unwrap();
+        assert_eq!(asked.carrier, carried);
     }
 }
 

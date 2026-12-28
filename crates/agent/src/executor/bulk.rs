@@ -17,7 +17,9 @@ use orbit_bulk::Error;
 use orbit_bulk::staging::Stored;
 use orbit_firewall::policy::LanPeerPort;
 use orbit_proto::ActionError;
-use orbit_proto::bulk::{Fetch, HUB_KEY_PARAM, HUB_KEY_VAR, Offer, Release, parse_hub_key};
+use orbit_proto::bulk::{
+    Fetch, HUB_KEY_PARAM, HUB_KEY_VAR, Offer, PEER_PATH, Release, parse_hub_key,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -45,6 +47,21 @@ pub(super) fn error(error: &Error) -> ActionError {
         Error::Local(_) => "bulk.local_file",
     };
     ActionError::from_parts(error.to_string(), Some(code.to_owned()), None)
+}
+
+/// Refuses to start an export for the lane that its destination could not read ([`PEER_PATH`]). An export that runs or
+/// ended under the order's id never gets here: that order or the journal answers.
+///
+/// # Errors
+/// `bulk.no_path`, before anything stops.
+pub(super) fn require_path(params: &Value) -> Result<(), ActionError> {
+    if params[PEER_PATH] == json!(false) {
+        return Err(ActionError::coded(
+            "bulk.no_path",
+            "the destination has no private address of this node to read the export from",
+        ));
+    }
+    Ok(())
 }
 
 /// Reads the params of a bulk order. They hold a ticket, so the refusal quotes nothing of them.
@@ -304,6 +321,33 @@ mod tests {
             assert!(!result.ok, "{kind}");
             assert_ne!(result.error_code.as_deref(), Some("action.unknown"));
             assert!(!format!("{result:?}").contains(ticket), "{result:?}");
+        }
+    }
+
+    /// An export its destination could not read is refused before its params are even read, so nothing stopped.
+    #[test]
+    fn an_export_without_a_path_never_starts() {
+        use orbit_proto::action;
+
+        let ctx = crate::executor::tests::ctx();
+        for kind in [
+            action::INSTANCE_TRANSFER_EXPORT,
+            action::DATABASE_SERVER_TRANSFER_EXPORT,
+        ] {
+            for (params, no_path) in [
+                (json!({"carrier": "bulk", "peer_path": false}), true),
+                (json!({"carrier": "bulk"}), false),
+            ] {
+                let request = orbit_proto::ActionRequest {
+                    id: uuid::Uuid::new_v4(),
+                    kind: kind.into(),
+                    params,
+                };
+                let result = crate::executor::dispatch(&ctx, &request);
+                assert!(!result.ok, "{kind}");
+                let code = result.error_code.as_deref();
+                assert_eq!(code == Some("bulk.no_path"), no_path, "{kind}: {result:?}");
+            }
         }
     }
 
