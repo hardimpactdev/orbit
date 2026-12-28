@@ -193,7 +193,8 @@ impl ConnMacApp {
             .unwrap_or_default();
         let project_id = shell_thread
             .map(|t| t.project_id.clone())
-            .or_else(|| self.draft.as_ref().map(|d| d.project_id.clone()));
+            .or_else(|| self.draft.as_ref().map(|d| d.project_id.clone()))
+            .filter(|project_id| !project_id.is_empty());
         let thread_id = selected.map(str::to_owned);
         let open_tabs = self.right_panel_tabs.clone();
         let surface = self.right_panel_surface();
@@ -373,10 +374,15 @@ impl ConnMacApp {
             chat.set_subagent_children(subagent_children, cx);
             chat.set_branch_context(branch_context, cx);
             chat.set_thread_context(branch, worktree_active, runtime_mode, interaction_mode, cx);
-            if let Some(model) = model {
-                chat.set_model_selection(model_instance, model, model_options, cx);
+            match model {
+                Some(model) => chat.set_model_selection(model_instance, model, model_options, cx),
+                // A draft without a choice shows its own server's default, never what the
+                // composer showed for the server before.
+                None if self.draft.is_some() => chat.reset_model_selection(cx),
+                None => {}
             }
         });
+        self.sync_machine_picker(cx);
         self.restore_history(cx);
         self.sync_pending_sends(cx);
         self.sync_annotations_state(project_id.as_deref(), cx);
@@ -475,6 +481,9 @@ impl ConnMacApp {
             }
         }
         self.settle_shell(cx);
+        if status_changed || shell_changed {
+            self.advance_draft_machine(cx);
+        }
         if shell_changed {
             self.schedule_kept(cx);
         }

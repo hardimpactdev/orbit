@@ -414,11 +414,12 @@ impl ConnMacApp {
     /// counts: a thread with the same id elsewhere never gets it.
     fn pin_target(&self, owner: &PanelOwner) -> Result<PinTarget, String> {
         if let Some(draft) = self.draft_session(&owner.thread) {
-            if self.panel_owner_of_draft(&draft.draft_id, &draft.project_id) != *owner {
+            if self.panel_owner_of_draft(draft) != *owner {
                 return Err(NOT_CONNECTED.to_owned());
             }
             let connection = self
-                .connection_for_project(&draft.project_id)
+                .connection_for_draft(draft)
+                .filter(|_| !draft.project_id.is_empty())
                 .ok_or_else(|| NOT_CONNECTED.to_owned())?;
             return Ok(PinTarget {
                 connection,

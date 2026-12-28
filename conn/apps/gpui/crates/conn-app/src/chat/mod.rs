@@ -126,7 +126,11 @@ use gpui_kit::{
 
 use self::cache::RowCache;
 pub(crate) use self::cache::{ThreadOutline, TocEntry};
-pub(crate) use self::composer::{BranchAction, BranchContext, SendDispatch};
+#[cfg(test)]
+pub(crate) use self::composer::Composer as ComposerForTest;
+pub(crate) use self::composer::{
+    BranchAction, BranchContext, MachineChoice, MachinePicker, MachineState, SendDispatch,
+};
 use self::composer::{Composer, ComposerEvent};
 use self::viewport::TimelineViewport;
 
@@ -320,6 +324,8 @@ pub(crate) enum ChatEvent {
         model: String,
         options: Option<serde_json::Map<String, serde_json::Value>>,
     },
+    /// Put the unsent draft on the fleet machine with this Orbit server id.
+    MachineSelected(String),
     /// Open the Diff panel for one turn (`onOpenTurnDiff(runId, filePath)`), scoped to the
     /// run's checkpoint ordinal and, when given, focused on `file_path`.
     OpenTurnDiff {
@@ -795,6 +801,9 @@ impl ChatView {
                         options: options.clone(),
                     });
                 }
+                ComposerEvent::MachineSelected(server_id) => {
+                    cx.emit(ChatEvent::MachineSelected(server_id.clone()));
+                }
                 ComposerEvent::RuntimeModeSelected(mode) => {
                     cx.emit(ChatEvent::RuntimeModeSelected(mode.clone()));
                 }
@@ -1172,33 +1181,38 @@ impl ChatView {
         }
     }
 
-    /// Puts a message whose send failed back in `thread_id`'s draft, with its attachments.
+    /// Puts a message whose send failed back in `thread_id`'s draft, with its attachments, whose
+    /// ids `server` (environment key) issued.
     pub(crate) fn return_unsent(
         &mut self,
         thread_id: &str,
         text: String,
         attachments: Vec<conn_contract::ChatAttachment>,
+        server: Option<String>,
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
         let key = composer_state::thread_draft_key(thread_id);
         self.composer.update(cx, |composer, cx| {
-            composer.return_unsent(&key, text, attachments, window, cx);
+            composer.return_unsent(&key, text, attachments, server, window, cx);
         });
     }
 
-    /// Puts a launch's text back in new-thread draft `draft_id`: in the composer when that draft
-    /// shows, else parked under its own key until it does, so it never lands in another draft.
+    /// Puts a launch's text and attachments (issued by `server`) back in new-thread draft
+    /// `draft_id`: in the composer when that draft shows, else parked under its own key until it
+    /// does, so they never land in another draft.
     pub(crate) fn return_unsent_to_draft(
         &mut self,
         draft_id: &str,
         text: String,
+        attachments: Vec<conn_contract::ChatAttachment>,
+        server: Option<String>,
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
         let key = composer_state::new_thread_draft_key(draft_id);
         self.composer.update(cx, |composer, cx| {
-            composer.return_unsent(&key, text, Vec::new(), window, cx);
+            composer.return_unsent(&key, text, attachments, server, window, cx);
         });
     }
 
@@ -1208,6 +1222,29 @@ impl ChatView {
             self.error_banner = error;
             cx.notify();
         }
+    }
+
+    /// Clears the error banner while it still shows `error`.
+    pub(crate) fn clear_error(&mut self, error: &str, cx: &mut Context<'_, Self>) {
+        if self.error_banner.as_deref() == Some(error) {
+            self.set_error(None, cx);
+        }
+    }
+
+    /// The machines the open draft can start on (`None`: no choice to offer).
+    pub(crate) fn set_machine_picker(
+        &mut self,
+        picker: Option<MachinePicker>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.composer
+            .update(cx, |composer, cx| composer.set_machine_picker(picker, cx));
+    }
+
+    /// The composer shows its server's default model: the open draft has chosen none.
+    pub(crate) fn reset_model_selection(&mut self, cx: &mut Context<'_, Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.reset_model_selection(cx));
     }
 
     /// Shows that a request carrying `prompt` did not start: a banner of its own gives `error`

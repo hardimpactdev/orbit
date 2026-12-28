@@ -590,6 +590,9 @@ pub(crate) struct OrbitSyncState {
     pub(crate) fleet: OrbitFleet,
     /// How many times [`Self::fleet`] was read, for a view that must not apply one read twice.
     pub(crate) fleet_reads: u64,
+    /// Orbit has neither listed the fleet nor failed to since the launch, so nobody knows yet
+    /// whether it has an agent. `false` with Orbit off.
+    pub(crate) fleet_pending: bool,
     /// Shared by event-driven fleet refreshes and per-viewer token requests.
     pub(crate) fleet_client: Option<OrbitFleetClient>,
     pub(crate) fleet_generation: u64,
@@ -662,6 +665,7 @@ impl Default for OrbitSyncState {
             profiles: Vec::new(),
             fleet: OrbitFleet::default(),
             fleet_reads: 0,
+            fleet_pending: orbit_sync_enabled_by_env(),
             fleet_client: None,
             fleet_generation: 0,
             sessions,
@@ -863,6 +867,7 @@ impl OrbitSyncState {
             fleet.include_saved_node(&session.server_id, &session.label, &session.url);
         }
         self.fleet = fleet;
+        self.fleet_pending = false;
         self.fleet_reads += 1;
     }
 

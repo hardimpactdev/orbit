@@ -18,6 +18,7 @@ fn saved_content(text: &str, attachments: &[PendingAttachment]) -> DraftContent 
                     name: attachment.name.clone(),
                     size_bytes: attachment.size_bytes,
                     attachment: descriptor.clone(),
+                    server: attachment.server.clone(),
                 }),
                 AttachmentUploadStatus::Uploading(_) | AttachmentUploadStatus::Error(_) => None,
             })
@@ -120,24 +121,24 @@ impl Composer {
                     size_bytes: saved.size_bytes,
                     status: AttachmentUploadStatus::Ready(saved.attachment),
                     source: None,
-                    server: None,
+                    server: saved.server,
                 }
             })
             .collect()
     }
 
     /// Puts a message whose send failed back under `key`: in the composer when `key` shows,
-    /// else parked for that thread. What the user typed or attached since stays, after the
+    /// else parked for that thread. `server` issued the attachments' ids. What the user typed or attached since stays, after the
     /// message, so a send that comes back never overwrites a draft.
     pub(crate) fn return_unsent(
         &mut self,
         key: &str,
         text: String,
         attachments: Vec<conn_contract::ChatAttachment>,
+        server: Option<String>,
         window: Option<&mut gpui_kit::Window>,
         cx: &mut gpui_kit::Context<'_, Self>,
     ) {
-        let server = self.server.clone();
         let mut returned: Vec<PendingAttachment> = attachments
             .into_iter()
             .map(|attachment| {

@@ -569,6 +569,9 @@ impl ConnMacApp {
                     self.withdraw_project_identity(cx);
                 }
                 self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Offline(err.to_string());
+                // Without an answer General stays on the primary connection.
+                self.orbit.fleet_pending = false;
+                self.advance_draft_machine(cx);
             }
         }
         // Another profile, Hub or account hides the brief submissions made under the old one.

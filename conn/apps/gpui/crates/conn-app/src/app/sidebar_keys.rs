@@ -517,7 +517,7 @@ impl ConnMacApp {
         }
         for entry in expired {
             if let UndoEntry::Draft(DiscardedDraft::New { session, .. }) = entry {
-                let owner = self.panel_owner_of_draft(&session.draft_id, &session.project_id);
+                let owner = self.panel_owner_of_draft(&session);
                 self.forget_thread_panel(&owner, cx);
             }
         }

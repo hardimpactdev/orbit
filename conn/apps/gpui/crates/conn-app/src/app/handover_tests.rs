@@ -1174,6 +1174,7 @@ mod prewarm {
             draft_id: id.to_owned(),
             environment_id: "env".to_owned(),
             project_id: project.to_owned(),
+            machine: None,
             created_at_ms: 1,
             model_instance_id: None,
             model_slug: None,
@@ -1184,6 +1185,9 @@ mod prewarm {
             branch: None,
             worktree_path: None,
             start_from_origin: false,
+            machine_pick: 0,
+            scratch_requested: false,
+            awaits_fleet: false,
             launching: false,
             launching_timeline: None,
         }

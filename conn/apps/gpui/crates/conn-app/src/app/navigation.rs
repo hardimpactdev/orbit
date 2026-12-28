@@ -348,7 +348,7 @@ impl ConnMacApp {
     }
 
     /// `planForwardNavigation`: the next active thread after `thread_id` in sidebar order
-    /// (wrapping) that is not in `parked`, else a new thread in its project.
+    /// (wrapping) that is not in `parked`, else a new thread in its project, or General.
     pub(super) fn plan_forward_navigation(
         &self,
         thread_id: &str,
@@ -357,9 +357,18 @@ impl ConnMacApp {
         let ordered = crate::sidebar::thread_list::ordered_active_thread_ids(&self.shell);
         match conn_state::next_after_settle(&ordered, thread_id, |id| parked.contains(id)) {
             Some(next) => ForwardNavigation::Thread(next.to_owned()),
+            // General has no project to stay in: its next draft starts on the fleet's agent,
+            // whichever machine this thread is on.
             None => ForwardNavigation::NewThread(
                 self.shell
                     .find_thread(thread_id)
+                    .filter(|t| {
+                        !self.is_scratch_project_in_environment(
+                            self.linked_environment_of_thread(thread_id),
+                            &t.project_id,
+                            None,
+                        )
+                    })
                     .map(|t| t.project_id.clone()),
             ),
         }

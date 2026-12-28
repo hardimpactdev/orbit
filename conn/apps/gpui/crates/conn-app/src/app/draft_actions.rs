@@ -6,6 +6,7 @@ use gpui_kit::{App, Context, Window};
 
 use crate::drafts::{DraftContent, DraftThreadState, new_draft_id, now_ms};
 
+use super::draft_machine::LaunchTarget;
 use super::{ConnMacApp, DiscardedDraft, draft_workspace_strategy};
 
 impl ConnMacApp {
@@ -23,29 +24,35 @@ impl ConnMacApp {
         }
     }
 
-    /// Opens General on the fleet's primary agent Node when it is connected as a linked
-    /// environment, else on the primary server, whatever thread is selected.
+    /// Opens General on the fleet's primary agent Node, whatever thread is selected and whether
+    /// that Node is connected or not: the draft says what is wrong with it and offers the other
+    /// machines, and nothing starts anywhere else. Only with Orbit off, or without a primary
+    /// agent, General opens on the primary connection. The task ends with the draft's id once
+    /// its General project is known or can't be asked for now.
     pub(crate) fn start_general_draft(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) -> gpui_kit::Task<Option<String>> {
-        let (environment, connection) = match self.general_environment() {
-            Some((environment, connection)) => (Some(environment), Some(connection)),
-            None => (None, self.connection.clone()),
-        };
-        if let Some(project) = self.shell.projects.iter().find(|p| {
-            p.archived_at.is_none()
-                && self.linked_environment_of_project(&p.id) == environment.as_deref()
-                && self.is_scratch_project(&p.id, Some(&p.workspace_root))
-        }) {
-            return gpui_kit::Task::ready(Some(self.open_project_draft(
-                project.id.clone(),
-                window,
-                cx,
-            )));
+        if let Some(agent) = self.agent_machine() {
+            let id = self.open_general_draft_on(agent, window, cx);
+            if !self.draft.as_ref().is_some_and(|d| d.scratch_requested) {
+                return gpui_kit::Task::ready(Some(id));
+            }
+            let (asked, answered) = futures::channel::oneshot::channel::<()>();
+            self.scratch_waiters.push((id.clone(), asked));
+            return cx.spawn(async move |_, _| {
+                // The lookup drops its end when it finished, found or not.
+                let _ = answered.await;
+                Some(id)
+            });
         }
-        let Some(connection) = connection else {
+        if let Some(project_id) = self.general_project_on(None) {
+            let id = self.open_project_draft(project_id, window, cx);
+            self.await_fleet_agent(cx);
+            return gpui_kit::Task::ready(Some(id));
+        }
+        let Some(connection) = self.connection.clone() else {
             self.chat.update(cx, |chat, cx| {
                 chat.set_error(
                     Some("Connect to the agent node to start a thread.".to_owned()),
@@ -59,13 +66,7 @@ impl ConnMacApp {
         let previous_draft = self.draft.as_ref().map(|d| d.draft_id.clone());
         let window = window.map(|w| w.window_handle());
         cx.spawn(async move |this, cx| {
-            use conn_contract::rpc::projects::ensure_scratch;
-            let result = connection
-                .call::<ensure_scratch::Payload, ensure_scratch::Success>(
-                    "projects.ensureScratch",
-                    &conn_contract::ServerProbePayload {},
-                )
-                .await;
+            let result = super::draft_machine::ensure_scratch(&connection).await;
             this.update(cx, |app, cx| {
                 if app.connection_gen != generation
                     || app.layout.selected_thread_id != previous_thread
@@ -74,14 +75,10 @@ impl ConnMacApp {
                     return None;
                 }
                 match result {
-                    Ok(project) => {
-                        match environment {
-                            Some(environment) => {
-                                app.record_linked_scratch(project.project_id.clone(), environment);
-                            }
-                            None => app.scratch_project_id = Some(project.project_id.clone()),
-                        }
-                        let id = app.open_project_draft(project.project_id, None, cx);
+                    Ok(project_id) => {
+                        app.record_scratch(project_id.clone(), None);
+                        let id = app.open_project_draft(project_id, None, cx);
+                        app.await_fleet_agent(cx);
                         if let Some(window) = window {
                             let chat = app.chat.clone();
                             let _ = window.update(cx, |_, window, cx| {
@@ -106,6 +103,26 @@ impl ConnMacApp {
         })
     }
 
+    /// New thread from an open thread's header, which names Conn project `project_id`: a draft
+    /// there, or for a General thread a fresh General draft on the fleet's agent, whichever
+    /// machine the thread is on.
+    pub(crate) fn start_draft_beside_thread(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let environment = match self.layout.selected_thread_id.as_deref() {
+            Some(thread_id) => self.linked_environment_of_thread(thread_id),
+            None => self.linked_environment_of_project(&project_id),
+        };
+        if self.is_scratch_project_in_environment(environment, &project_id, None) {
+            self.start_general_draft(Some(window), cx).detach();
+        } else {
+            self.open_project_draft(project_id, Some(window), cx);
+        }
+    }
+
     pub(crate) fn open_project_draft(
         &mut self,
         project_id: String,
@@ -117,7 +134,10 @@ impl ConnMacApp {
         // Each project opens its own draft: coming back restores its model, modes and workspace
         // choice (the composer's draft store restores the text).
         let project_key = self.project_draft_key(&project_id);
-        let fresh = self.new_draft_session(project_id, cx);
+        let environment = self
+            .linked_environment_of_project(&project_id)
+            .map(str::to_owned);
+        let fresh = self.new_draft_session(project_id, environment, cx);
         self.park_active_draft();
         let session = self
             .drafts
@@ -131,43 +151,40 @@ impl ConnMacApp {
         id
     }
 
-    /// A new draft in `project_id` with the project's model and modes (its default model, else
-    /// its latest thread's, else the composer's), unmapped and not yet shown.
-    pub(super) fn new_draft_session(&self, project_id: String, cx: &App) -> DraftThreadState {
-        let template = self.shell.threads_for_project(&project_id).next();
-        let project_model = self
+    /// A new draft in `project_id` on `environment` (`None`: the primary one) with the project's
+    /// model and modes (its default model, else its latest thread's, else the composer's when it
+    /// shows that same environment), unmapped and not yet shown.
+    pub(super) fn new_draft_session(
+        &self,
+        project_id: String,
+        environment: Option<String>,
+        cx: &App,
+    ) -> DraftThreadState {
+        let environment = environment.as_deref();
+        let template = self
             .shell
-            .project(&project_id)
-            .and_then(|p| p.default_model_selection.as_ref())
-            .or_else(|| template.map(|t| &t.model_selection));
-        let (model_instance_id, model_slug, model_options) = if let Some(sel) = project_model {
-            let val = conn_contract::to_json(sel);
-            let instance = val
-                .get("instanceId")
-                .or_else(|| val.get("provider"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| template.map(|t| t.provider_instance_id.clone()));
-            let slug = val
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            let opts = val
-                .get("options")
-                .and_then(conn_state::providers::model_options_from_json);
-            (instance, slug, opts)
-        } else if let Some((inst, slug, opts)) = self.chat.read(cx).current_model_selection(cx) {
-            (Some(inst), Some(slug), opts)
-        } else {
-            (None, None, None)
+            .threads_for_project(&project_id)
+            .find(|t| self.linked_environment_of_thread(&t.id) == environment);
+        // Another server's model is no choice here: its instances have the same names.
+        let shown = || {
+            (self.context_environment().as_deref() == environment
+                && self.chat_shows_environment(environment))
+            .then(|| self.chat.read(cx).current_model_selection(cx))
+            .flatten()
+            .map(|(instance, slug, options)| (Some(instance), Some(slug), options))
         };
+        let (model_instance_id, model_slug, model_options) = self
+            .project_model(&project_id, environment)
+            .or_else(shown)
+            .unwrap_or_default();
         let runtime_mode = template
             .map(|t| conn_contract::to_json(&t.runtime_mode))
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "full-access".to_owned());
         let interaction_mode = template
             .filter(|_| {
-                !self.is_scratch_project(
+                !self.is_scratch_project_in_environment(
+                    environment,
                     &project_id,
                     self.shell
                         .project(&project_id)
@@ -181,6 +198,7 @@ impl ConnMacApp {
             draft_id: new_draft_id(),
             environment_id: self.environment_id(),
             project_id,
+            machine: None,
             created_at_ms: now_ms(),
             model_instance_id,
             model_slug,
@@ -191,6 +209,9 @@ impl ConnMacApp {
             branch: None,
             worktree_path: None,
             start_from_origin: false,
+            machine_pick: 0,
+            scratch_requested: false,
+            awaits_fleet: false,
             launching: false,
             launching_timeline: None,
         }
@@ -204,14 +225,21 @@ impl ConnMacApp {
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.layout.selected_project_id = Some(session.project_id.clone());
+        self.layout.selected_project_id =
+            Some(session.project_id.clone()).filter(|id| !id.is_empty());
         self.leave_unlisted_thread(None);
         self.layout.selected_thread_id = None;
         let frozen = self.sidebar_row_of_opening_draft(&session, cx);
         self.drafts.set_frozen_active(frozen);
+        let machine = session.machine.as_ref().map(|m| m.server_id.clone());
         self.draft = Some(session);
+        self.machine_problem = None;
         self.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+        if let Some(machine) = machine {
+            self.connect_for_draft(&machine, cx);
+        }
         self.sync_chat(cx);
+        self.advance_draft_machine(cx);
         if let Some(window) = window {
             self.chat
                 .update(cx, |chat, cx| chat.focus_composer(window, cx));
@@ -424,8 +452,16 @@ impl ConnMacApp {
                 attachment_count: count,
             }));
         });
+        // A General draft shows before its machine lists (or named) the General project.
+        let general: HashSet<&str> = self
+            .drafts
+            .iter()
+            .chain(self.draft.as_ref())
+            .filter(|draft| draft.machine.is_some())
+            .map(|draft| draft.project_id.as_str())
+            .collect();
         conn_state::sidebar_draft_rows(rows, |project_id| {
-            self.shell.project(project_id).is_some()
+            (self.shell.project(project_id).is_some() || general.contains(project_id))
                 && crate::sidebar::thread_list::project_in_scope(
                     &self.shell,
                     &self.orbit.workspaces,
@@ -694,7 +730,69 @@ impl ConnMacApp {
         }
     }
 
-    /// Launches the draft thread with `text` and `attachments` as its first message.
+    /// Gives a refused launch back to its draft, text and files, and says why.
+    fn refuse_launch(
+        &mut self,
+        draft: &DraftThreadState,
+        message: String,
+        text: String,
+        attachments: Vec<conn_contract::ChatAttachment>,
+        window: Option<&mut Window>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let server = self
+            .context_server_url(self.linked_environment_of_draft(draft).as_deref())
+            .map(str::to_owned);
+        self.chat.update(cx, |chat, cx| {
+            chat.set_error(Some(message), cx);
+            chat.return_unsent_to_draft(&draft.draft_id, text, attachments, server, window, cx);
+        });
+        self.sync_machine_picker(cx);
+    }
+
+    /// The model `draft` launches with: its own choice, else what the composer shows from the
+    /// same environment, else the project's. Never a model of another server.
+    fn launch_model(
+        &self,
+        draft: &DraftThreadState,
+        environment: Option<&str>,
+        cx: &App,
+    ) -> Option<serde_json::Value> {
+        let shown = || {
+            self.chat_shows_environment(environment)
+                .then(|| self.chat.read(cx).current_model_selection(cx))
+                .flatten()
+        };
+        let chosen = draft
+            .model_instance_id
+            .clone()
+            .zip(draft.model_slug.clone())
+            .map(|(instance, slug)| (instance, slug, draft.model_options.clone()));
+        let project = || {
+            let (instance, slug, options) = self.project_model(&draft.project_id, environment)?;
+            Some((instance?, slug?, options))
+        };
+        if let Some((instance, slug, options)) = chosen.or_else(shown).or_else(project) {
+            let mut model = serde_json::Map::new();
+            model.insert("instanceId".to_owned(), serde_json::json!(instance));
+            model.insert("model".to_owned(), serde_json::json!(slug));
+            if let Some(options) = options.filter(|options| !options.is_empty()) {
+                model.insert(
+                    "options".to_owned(),
+                    conn_state::providers::model_options_to_json(&options),
+                );
+            }
+            return Some(serde_json::Value::Object(model));
+        }
+        self.shell
+            .threads
+            .iter()
+            .find(|thread| self.linked_environment_of_thread(&thread.id) == environment)
+            .map(|thread| conn_contract::to_json(&thread.model_selection))
+    }
+
+    /// Launches the draft thread with `text` and `attachments` as its first message, on the
+    /// machine the draft is on or not at all ([`Self::draft_launch_target`]).
     pub(super) fn launch_draft(
         &mut self,
         text: String,
@@ -708,82 +806,41 @@ impl ConnMacApp {
         if draft.launching {
             return;
         }
-        let Some(connection) = self.context_connection() else {
-            self.chat.update(cx, |chat, cx| {
-                chat.set_error(
-                    Some(
-                        "Not connected to a conn-server. Open Settings → Connections to connect."
-                            .to_owned(),
-                    ),
-                    cx,
-                );
-                chat.return_unsent_to_draft(&draft.draft_id, text, window, cx);
-            });
+        let LaunchTarget {
+            environment,
+            connection,
+        } = match self.draft_launch_target(&draft) {
+            Ok(target) => target,
+            Err(message) => {
+                self.refuse_launch(&draft, message.clone(), text, attachments, window, cx);
+                if let Some(machine) = &draft.machine {
+                    // Goes once the machine is there again; a machine that was only not
+                    // connected yet is asked now.
+                    self.machine_problem = Some(message);
+                    self.connect_for_draft(&machine.server_id, cx);
+                    self.sync_machine_picker(cx);
+                }
+                return;
+            }
+        };
+        let Some(model_json) = self.launch_model(&draft, environment.as_deref(), cx) else {
+            let message = match &draft.machine {
+                Some(machine) => format!(
+                    "Pick a model for {} before creating a thread. Its models may still be loading.",
+                    machine.label
+                ),
+                None => "Pick a model in the composer before creating a thread.".to_owned(),
+            };
+            self.refuse_launch(&draft, message, text, attachments, window, cx);
             return;
         };
         let project_id = draft.project_id.clone();
         let draft_id = draft.draft_id.clone();
-
-        // Resolve model selection: explicit draft selection -> live composer catalog -> project
-        // default -> latest thread in project -> any thread on server.
-        let model_json = if let (Some(inst), Some(slug)) = (
-            draft.model_instance_id.as_deref(),
-            draft.model_slug.as_deref(),
-        ) {
-            let mut obj = serde_json::Map::new();
-            obj.insert("instanceId".to_owned(), serde_json::json!(inst));
-            obj.insert("model".to_owned(), serde_json::json!(slug));
-            if let Some(opts) = &draft.model_options
-                && !opts.is_empty()
-            {
-                obj.insert(
-                    "options".to_owned(),
-                    conn_state::providers::model_options_to_json(opts),
-                );
-            }
-            Some(serde_json::Value::Object(obj))
-        } else if let Some((inst, slug, opts)) = self.chat.read(cx).current_model_selection(cx) {
-            let mut obj = serde_json::Map::new();
-            obj.insert("instanceId".to_owned(), serde_json::json!(inst));
-            obj.insert("model".to_owned(), serde_json::json!(slug));
-            if let Some(opts) = opts
-                && !opts.is_empty()
-            {
-                obj.insert(
-                    "options".to_owned(),
-                    conn_state::providers::model_options_to_json(&opts),
-                );
-            }
-            Some(serde_json::Value::Object(obj))
-        } else {
-            self.shell
-                .project(&project_id)
-                .and_then(|p| p.default_model_selection.clone())
-                .or_else(|| {
-                    self.shell
-                        .threads_for_project(&project_id)
-                        .next()
-                        .map(|t| t.model_selection.clone())
-                })
-                .or_else(|| {
-                    self.shell
-                        .threads
-                        .first()
-                        .map(|t| t.model_selection.clone())
-                })
-                .map(|m| conn_contract::to_json(&m))
-        };
-
-        let Some(model_json) = model_json else {
-            self.chat.update(cx, |chat, cx| {
-                chat.set_error(
-                    Some("Pick a model in the composer before creating a thread.".to_owned()),
-                    cx,
-                );
-                chat.return_unsent_to_draft(&draft_id, text, window, cx);
-            });
-            return;
-        };
+        let draft_owner = self.panel_owner_of_draft(&draft);
+        let server = self
+            .context_server_url(environment.as_deref())
+            .map(str::to_owned);
+        let machine = draft.machine.clone();
 
         let strategy = if draft.use_worktree {
             crate::commands::WorkspaceStrategyChoice::Worktree
@@ -859,11 +916,37 @@ impl ConnMacApp {
 
         let generation = self.connection_gen;
         let fallback_text = text;
+        let fallback_attachments = attachments;
         let launch_window = window.map(|w| w.window_handle());
         cx.spawn(async move |this, cx| {
-            let result = connection
-                .call_json("orchestration.launchThread", payload)
-                .await;
+            let mut project_id = project_id;
+            let general = if project_id.is_empty() {
+                // Sent before the machine named its General project: ask it now, on the same
+                // connection.
+                super::draft_machine::ensure_scratch(&connection)
+                    .await
+                    .map(Some)
+            } else {
+                Ok(None)
+            };
+            let result = match general {
+                Ok(found) => {
+                    if let Some(found) = found {
+                        payload["projectId"] = serde_json::Value::String(found.clone());
+                        project_id = found;
+                        let _ = this.update(cx, |app, _| {
+                            if app.connection_gen == generation {
+                                app.record_scratch(project_id.clone(), environment.clone());
+                                app.name_launching_general(&draft_id, &project_id);
+                            }
+                        });
+                    }
+                    connection
+                        .call_json("orchestration.launchThread", payload)
+                        .await
+                }
+                Err(err) => Err(err),
+            };
             let _ = this.update(cx, |app, cx| {
                 if app.connection_gen != generation {
                     return;
@@ -883,7 +966,7 @@ impl ConnMacApp {
                         };
                         let was_open = app.draft.as_ref().is_some_and(|d| d.draft_id == draft_id);
                         if was_open {
-                            app.record_launched_thread(&final_thread_id, &project_id);
+                            app.record_launched_thread(&final_thread_id, environment.as_deref());
                         }
                         if let Ok(res) = parsed {
                             app.remember_launch(
@@ -902,7 +985,6 @@ impl ConnMacApp {
                             app.drafts.set_frozen_active(None);
                         }
                         app.drafts.forget(&draft_id);
-                        let draft_owner = app.panel_owner_of_draft(&draft_id, &project_id);
                         app.thread_panels
                             .rename(&draft_owner, final_thread_id.clone());
                         app.save_thread_panels(cx);
@@ -917,8 +999,16 @@ impl ConnMacApp {
                         cx.notify();
                     }
                     Err(err) => {
-                        let msg = crate::commands::format_client_error(&err);
+                        let msg = super::draft_machine::redact_credentials(
+                            &crate::commands::format_client_error(&err),
+                        );
                         eprintln!("new thread: launchThread failed: {msg}");
+                        let message = match &machine {
+                            Some(machine) => {
+                                format!("Could not create thread on {}: {msg}", machine.label)
+                            }
+                            None => format!("Could not create thread: {msg}"),
+                        };
                         let was_open = app.draft.as_ref().is_some_and(|d| d.draft_id == draft_id);
                         if let Some(active_draft) = app.draft.as_mut().filter(|_| was_open) {
                             active_draft.launching = false;
@@ -929,11 +1019,12 @@ impl ConnMacApp {
                             parked.launching_timeline = None;
                         }
                         app.chat.update(cx, |chat, cx| {
-                            chat.set_error(Some(format!("Could not create thread: {msg}")), cx);
+                            chat.set_error(Some(message), cx);
                         });
-                        // The text goes back to the draft it was sent from, shown or not.
+                        // The message goes back to the draft it was sent from, shown or not.
                         let chat = app.chat.clone();
                         let restore = fallback_text.clone();
+                        let files = fallback_attachments.clone();
                         match launch_window.filter(|_| was_open) {
                             Some(win) => {
                                 let _ = win.update(cx, |_, window, cx| {
@@ -941,6 +1032,8 @@ impl ConnMacApp {
                                         c.return_unsent_to_draft(
                                             &draft_id,
                                             restore,
+                                            files,
+                                            server,
                                             Some(window),
                                             cx,
                                         );
@@ -948,7 +1041,9 @@ impl ConnMacApp {
                                 });
                             }
                             None => chat.update(cx, |c, cx| {
-                                c.return_unsent_to_draft(&draft_id, restore, None, cx);
+                                c.return_unsent_to_draft(
+                                    &draft_id, restore, files, server, None, cx,
+                                );
                             }),
                         }
                         app.sync_chat(cx);
@@ -959,5 +1054,25 @@ impl ConnMacApp {
             });
         })
         .detach();
+    }
+
+    /// A launching draft learned its machine's General project.
+    fn name_launching_general(&mut self, draft_id: &str, project_id: &str) {
+        let draft = match self.draft.as_mut().filter(|d| d.draft_id == draft_id) {
+            Some(open) => Some(open),
+            None => self.drafts.get_mut(draft_id),
+        };
+        if let Some(draft) = draft {
+            draft.project_id = project_id.to_owned();
+        }
+    }
+
+    /// The General draft just opened on the primary connection follows the fleet's agent once
+    /// Orbit names it: at once when it did meanwhile, not at all when it named none.
+    fn await_fleet_agent(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(draft) = self.draft.as_mut().filter(|d| d.machine.is_none()) {
+            draft.awaits_fleet = true;
+        }
+        self.advance_draft_machine(cx);
     }
 }

@@ -14,13 +14,26 @@ use conn_state::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The fleet machine an unsent General draft launches on, by its Orbit server id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DraftMachine {
+    pub(crate) server_id: String,
+    /// The machine's name when it was picked, to name it after it left the fleet.
+    pub(crate) label: String,
+}
+
 /// State of a brand-new thread draft being composed before `orchestration.launchThread`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DraftThreadState {
     pub(crate) draft_id: String,
     /// The connected environment the draft was made in.
     pub(crate) environment_id: String,
+    /// Empty while `machine` has not named its General project yet.
     pub(crate) project_id: String,
+    /// The machine a General draft launches on, and nowhere else. `None` for a project draft,
+    /// which launches where its project lives, and for General without a fleet agent.
+    #[serde(default)]
+    pub(crate) machine: Option<DraftMachine>,
     pub(crate) created_at_ms: u64,
     pub(crate) model_instance_id: Option<String>,
     pub(crate) model_slug: Option<String>,
@@ -34,6 +47,15 @@ pub(crate) struct DraftThreadState {
     pub(crate) worktree_path: Option<String>,
     /// `Start from remote` for a new worktree's base.
     pub(crate) start_from_origin: bool,
+    /// Counts this draft's machine picks, so an answer meant for an earlier pick is dropped.
+    #[serde(skip)]
+    pub(crate) machine_pick: u64,
+    /// `projects.ensureScratch` is out for the current pick.
+    #[serde(skip)]
+    pub(crate) scratch_requested: bool,
+    /// General was opened before Orbit said which machine is the fleet's agent.
+    #[serde(skip)]
+    pub(crate) awaits_fleet: bool,
     #[serde(skip)]
     pub(crate) launching: bool,
     /// Optimistic in-memory timeline rendered at 0 ms while `orchestration.launchThread` is in
@@ -101,14 +123,21 @@ impl DraftBook {
         self.slots.assign(project_key, draft_id)
     }
 
+    /// No project opens `draft_id` any more; the draft itself stays.
+    pub(crate) fn unmap(&mut self, draft_id: &str) {
+        self.slots.release(draft_id);
+    }
+
     #[cfg(test)]
     pub(crate) fn is_mapped(&self, draft_id: &str) -> bool {
         self.slots.is_mapped(draft_id)
     }
 
-    /// A new connection ends every launch in flight: its result is ignored from now on.
+    /// A new connection ends every launch and General lookup in flight: their results are
+    /// ignored from now on.
     pub(crate) fn clear_launching(&mut self) {
         for draft in self.parked.values_mut() {
+            draft.scratch_requested = false;
             draft.launching = false;
             draft.launching_timeline = None;
         }
@@ -117,6 +146,10 @@ impl DraftBook {
     /// Every parked draft's id.
     pub(crate) fn parked_ids(&self) -> Vec<String> {
         self.parked.keys().cloned().collect()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &DraftThreadState> {
+        self.parked.values()
     }
 
     pub(crate) fn get(&self, draft_id: &str) -> Option<&DraftThreadState> {
@@ -226,6 +259,10 @@ pub(crate) struct DraftAttachment {
     pub(crate) name: String,
     pub(crate) size_bytes: usize,
     pub(crate) attachment: ChatAttachment,
+    /// The server (environment key) that issued the attachment's id. Files saved before this was
+    /// kept have none; their draft never changed machine.
+    #[serde(default)]
+    pub(crate) server: Option<String>,
 }
 
 /// Unsent text and uploaded attachments of one draft.
@@ -305,6 +342,7 @@ mod tests {
             draft_id: id.to_owned(),
             environment_id: "env".to_owned(),
             project_id: project.to_owned(),
+            machine: None,
             created_at_ms: 1,
             model_instance_id: None,
             model_slug: None,
@@ -315,6 +353,9 @@ mod tests {
             branch: None,
             worktree_path: None,
             start_from_origin: false,
+            machine_pick: 0,
+            scratch_requested: false,
+            awaits_fleet: false,
             launching: false,
             launching_timeline: None,
         }

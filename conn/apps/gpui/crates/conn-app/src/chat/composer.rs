@@ -17,6 +17,7 @@ mod context_meter;
 mod dictation;
 mod drafts;
 mod footer;
+mod machine_picker;
 mod menus;
 mod model_picker;
 #[cfg(test)]
@@ -34,6 +35,7 @@ mod uploads;
 pub(crate) use self::actions::{FollowUpBehavior, SendDispatch};
 pub(crate) use self::branch_picker::{BranchAction, BranchContext};
 pub(crate) use self::context_meter::ContextWindowSnapshot;
+pub(crate) use self::machine_picker::{MachineChoice, MachinePicker, MachineState};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -117,6 +119,17 @@ struct UploadQueue {
     connection: Connection,
     uploads: Uploads,
     _events: gpui_kit::Task<()>,
+}
+
+impl PendingAttachment {
+    /// Uploaded to another server than `server`, which does not know its id: it can't be sent
+    /// there, only removed and attached again (or stashed until its own server shows). A file
+    /// saved before its server was kept has none, and its draft never left it.
+    fn is_foreign_to(&self, server: Option<&str>) -> bool {
+        matches!(self.status, AttachmentUploadStatus::Ready(_))
+            && self.server.is_some()
+            && self.server.as_deref() != server
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +219,8 @@ pub(crate) enum ComposerEvent {
         model: String,
         options: Option<serde_json::Map<String, serde_json::Value>>,
     },
+    /// The machine picker's choice, by Orbit server id.
+    MachineSelected(String),
     RuntimeModeSelected(String),
     InteractionModeSelected(String),
     /// Workspace or branch change from the context strip.
@@ -276,6 +291,11 @@ pub(crate) struct Composer {
     /// Hover and pin state of the meter popover, and its pending open or close timer.
     meter: context_meter::MeterHover,
     meter_timer: Option<gpui_kit::Task<()>>,
+    /// The machines the open draft can start on; `None` leaves the picker out.
+    machine_picker: Option<MachinePicker>,
+    machine_menu_open: bool,
+    /// The pointer is on the machine chip, so an outside press must not close its menu first.
+    machine_trigger_hovered: bool,
     footer_permissions_open: bool,
     strip_permissions_open: bool,
     permission_preview: Option<&'static str>,
@@ -520,6 +540,9 @@ impl Composer {
             context_meter_open: false,
             meter: context_meter::MeterHover::default(),
             meter_timer: None,
+            machine_picker: None,
+            machine_menu_open: false,
+            machine_trigger_hovered: false,
             footer_permissions_open: false,
             strip_permissions_open: false,
             permission_preview: None,
