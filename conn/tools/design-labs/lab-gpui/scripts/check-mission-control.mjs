@@ -557,6 +557,7 @@ function audit(view, tones) {
     facts.checks = values.Checks?.querySelector("[data-tip]")?.dataset.tip.match(/^(\d+) of (\d+)/)?.slice(1).join("/") ?? "";
     facts.files = values.Changes?.textContent.match(/(\d+) files?/)?.[1] ?? "";
     facts.summary = content.innerText.split("\n")[0];
+    facts.rows = content.querySelectorAll(".mc-row").length;
     facts.overflow = tabs.scrollWidth - tabs.clientWidth;
     facts.scrolls = getComputedStyle(tabs).overflowX;
     // The words of two tabs stand 24px apart, or closer by the same amount when the row is short.
@@ -1111,8 +1112,14 @@ try {
       source.prs.map(([item, main]) => [item, (page) => visitItem(page, { view: "pull-requests", item, main, tabs: ["description", "checks", "timeline", "code"] })]),
     ),
   };
-  const jobs = Object.entries(all)
-    .filter(([name]) => !only.length || only.some((word) => name.includes(word)))
+  // A word that matches nothing would check nothing, and say OK.
+  const lost = only.filter((word) => !Object.keys(all).some((name) => name.includes(word)));
+  if (lost.length) {
+    console.error(`FAILED: nothing is called ${lost.map((word) => `"${word}"`).join(" or ")}, so nothing was checked.\nThere is: ${Object.keys(all).join(", ")}.`);
+    stop(1);
+    await new Promise(() => {});
+  }
+  const jobs = Object.entries(all).filter(([name]) => !only.length || only.some((word) => name.includes(word)));
   const work = async (page) => {
     for (let job = jobs.shift(); job; job = jobs.shift())
       // A visit that cannot go on is a problem of the page, and the others still run.
@@ -1122,6 +1129,12 @@ try {
 } catch (error) {
   console.error(error);
   stop(2);
+  await new Promise(() => {});
+}
+
+if (!results.length) {
+  console.error("FAILED: no view was visited, so nothing was checked.");
+  stop(1);
   await new Promise(() => {});
 }
 
@@ -1140,11 +1153,14 @@ const spoken = results.flatMap((view) => (view.said ?? []).map(([word, tone, whe
 for (const { word, tone, where, view } of spoken) if (tone !== TONES[word]) complain("state colour", `"${word}" is ${tone}, not ${TONES[word]}`, where, view);
 const countStyle = common(tabbed.flatMap((view) => view.facts.tabs.map((tab) => tab.style).filter(Boolean)));
 for (const view of tabbed) {
-  const { tabs, checks, files, summary, overflow, scrolls } = view.facts;
+  const { tabs, checks, files, summary, rows, overflow, scrolls } = view.facts;
   for (const tab of tabs) if (tab.style && tab.style !== countStyle) complain("tabs", `counter: ${tab.style}; elsewhere: ${countStyle}`, tab.label, view);
   const count = (label) => tabs.find((tab) => tab.label === label)?.count;
   if (overflow > 0) complain("tabs", `the tabs are ${overflow}px too wide`, "tabs", view);
   if (scrolls !== "auto") complain("tabs", "the tabs do not scroll sideways when they must", "tabs", view);
+  // A counter is the number of rows its tab shows; Objectives counts up to it.
+  const counted = { objectives: "Objectives", agents: "Agents", evidence: "Evidence" }[view.tab];
+  if (counted && (count(counted).split("/").at(-1) || "0") !== String(rows)) complain("tabs", `counter "${count(counted)}", but ${rows} rows`, counted, view);
   if (view.page !== "pull-requests") continue;
   if (count("Checks") !== checks) complain("tabs", `counter "${count("Checks")}", property "${checks}"`, "Checks", view);
   if (count("Code") !== files) complain("tabs", `counter "${count("Code")}", property "${files}"`, "Code", view);

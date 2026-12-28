@@ -19,6 +19,17 @@ const findings = {
 
 const newestFirst = <T,>(entries: readonly T[]) => [...entries].reverse();
 
+/** Everything the tab shows, a row each. The tab's counter counts these, so the two are always equal. */
+const rowsOf = (record: TaskRecord) => ({
+  checks: newestFirst(record.checks),
+  reviews: newestFirst(record.reviews),
+  findings: newestFirst(record.findings),
+  deliveries: newestFirst(record.deliveries),
+  conversations: record.agents.filter((agent) => agent.history),
+});
+export const evidenceCount = (record: TaskRecord) =>
+  Object.values(rowsOf(record)).reduce((sum, rows) => sum + rows.length, 0);
+
 function Section({ title, children }: { title: string; children: ReactNode[] }) {
   if (!children.length) return null;
   return (
@@ -30,10 +41,11 @@ function Section({ title, children }: { title: string; children: ReactNode[] }) 
 }
 
 export function EvidenceList({ record }: { record: TaskRecord }) {
+  const rows = rowsOf(record);
   return (
     <>
       <Section title="Checks">
-        {newestFirst(record.checks).map((check) => (
+        {rows.checks.map((check) => (
           <Row
             key={check.commit}
             icon={<StateIcon state={checks[check.status]} />}
@@ -50,7 +62,7 @@ export function EvidenceList({ record }: { record: TaskRecord }) {
         ))}
       </Section>
       <Section title="Reviews">
-        {newestFirst(record.reviews).map((review) => (
+        {rows.reviews.map((review) => (
           <Row
             key={review.commit}
             icon={<StateIcon state={verdicts[review.verdict]} />}
@@ -62,7 +74,7 @@ export function EvidenceList({ record }: { record: TaskRecord }) {
         ))}
       </Section>
       <Section title="Findings">
-        {newestFirst(record.findings).map((finding) => (
+        {rows.findings.map((finding) => (
           <Row
             key={finding.description}
             icon={<StateIcon state={findings[finding.state].state} />}
@@ -74,7 +86,7 @@ export function EvidenceList({ record }: { record: TaskRecord }) {
         ))}
       </Section>
       <Section title="Deliveries">
-        {newestFirst(record.deliveries).map((delivery) => (
+        {rows.deliveries.map((delivery) => (
           <Row
             key={delivery.commit}
             icon={<Glyph name="commit" />}
@@ -92,16 +104,14 @@ export function EvidenceList({ record }: { record: TaskRecord }) {
         ))}
       </Section>
       <Section title="Conversations">
-        {record.agents
-          .filter((agent) => agent.history)
-          .map((agent) => (
-            <Row
-              key={agent.role}
-              icon={<Glyph name="thread" />}
-              title={agent.role}
-              detail={agent.history === "Complete" ? "Kept in full" : "Not available"}
-            />
-          ))}
+        {rows.conversations.map((agent) => (
+          <Row
+            key={agent.role}
+            icon={<Glyph name="thread" />}
+            title={agent.role}
+            detail={agent.history === "Complete" ? "Kept in full" : "Not available"}
+          />
+        ))}
       </Section>
     </>
   );

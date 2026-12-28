@@ -4,7 +4,7 @@ import { Button } from "./Button";
 import { Icon } from "./Icon";
 import { Menu, type MenuEntry } from "./Menu";
 import { Delivery, type StageName } from "./MissionControlDelivery";
-import { EvidenceList } from "./MissionControlEvidence";
+import { evidenceCount, EvidenceList } from "./MissionControlEvidence";
 import { DetailNotice, DetailPage, MissingPage, usePrompt, type Prompt } from "./MissionControlPage";
 import { LineDiff, More, Property, PropertyLink, PropertyList } from "./MissionControlProperties";
 import { Prose } from "./MissionControlProse";
@@ -313,8 +313,7 @@ export function MissionControlTaskPage({
     Review: () => onSection("evidence"),
     ...(pr && { Checks: () => onPr(pr.id, "checks"), PR: () => onPr(pr.id) }),
   };
-  const evidence =
-    record.checks.length + record.reviews.length + record.findings.length + record.deliveries.length;
+  const evidence = evidenceCount(record);
   return (
     <DetailPage
       {...place}
