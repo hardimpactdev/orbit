@@ -5302,17 +5302,149 @@ async fn a_refresh_hides_no_progress_from_the_watchdog(_app: Application) {
     turn_status(&fake, sample_usage(&thread, 1, 0, 10), None);
     let look = Utc::now() + TimeDelta::minutes(20);
     assert!(!reconcile_active_turn(&host, group.id, look).await.unwrap());
-    let workflow = store::workflow(group.id).await.unwrap().unwrap();
-    let Step::Agent(ActiveAgent {
-        turn: Turn::Accepted {
-            last_progress_at, ..
-        },
-        ..
-    }) = &workflow.step
+    assert_eq!(last_progress(group.id).await, look);
+}
+
+/// The saved time of the turn's last progress.
+async fn last_progress(task: i64) -> DateTime<Utc> {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = workflow.step else {
+        panic!("expected an agent turn");
+    };
+    let Turn::Accepted {
+        last_progress_at, ..
+    } = active.turn
     else {
         panic!("expected an accepted turn");
     };
-    assert_eq!(*last_progress_at, Some(look));
+    last_progress_at.unwrap()
+}
+
+/// Whether the card's refresh reads Conn between the end of a run and the watchdog's look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Card {
+    Untouched,
+    Refreshed,
+}
+
+/// What Conn answers a checkpoint.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Output tokens and added lines.
+    Both(u64, u64),
+    Silent,
+}
+
+/// Plays a turn in a fresh app: its first run ends at a checkpoint that reads `checkpoints[0]`, each further one ends a
+/// continuation run, then `live` is what Conn knows. On a [`Card::Refreshed`] the card's refresh reads it first. Returns, for the
+/// watchdog's usage and diff probes 5, 14, 16, 19 and 21 minutes later until one stalls the turn, the minute the saved
+/// `last_progress_at` stands at (0 is the end of the last run) and whether it stalled.
+fn continuation(checkpoints: &[Answer], live: (u64, u64), card: Card) -> Vec<(i64, bool)> {
+    laravel::testing::__run(app().scope(async || {
+        let fake = fake("awake").await;
+        let host = fake.host();
+        let (group, _, thread, run) = running_turn(&host, &fake).await;
+        let answers = |answer| {
+            *fake.metrics_reply.lock().unwrap() = match answer {
+                Answer::Both(out, lines) => Some(metrics_answer(&thread, out, lines)),
+                Answer::Silent => None,
+            };
+        };
+        for (index, checkpoint) in checkpoints.iter().enumerate() {
+            answers(*checkpoint);
+            let run = if index == 0 {
+                run.clone()
+            } else {
+                format!("run:continuation-{index}")
+            };
+            observe(Arc::clone(&host), &finished(&thread, &run))
+                .await
+                .unwrap();
+            if card == Card::Refreshed {
+                // Between the runs too: the newest live reading is never what a later look compares with.
+                answers(Answer::Both(live.0, live.1));
+                refresh_active_turns(&*host).await.unwrap();
+            }
+        }
+        let end = last_progress(group.id).await;
+        let mut looks = Vec::new();
+        for minutes in [5, 14, 16, 19, 21] {
+            let probe = metrics_answer(&thread, live.0, live.1);
+            *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+                usage: probe.usage.ok(),
+                line_diff: probe.line_diff.ok(),
+                activity: None,
+            });
+            let now = end + TimeDelta::minutes(minutes);
+            let stalled = reconcile_active_turn(&host, group.id, now).await.unwrap();
+            looks.push(((last_progress(group.id).await - end).num_minutes(), stalled));
+            if stalled {
+                break;
+            }
+        }
+        looks
+    }))
+}
+
+/// A run can end before the watchdog's first look and leave work that goes on. That look measures against what the
+/// checkpoint read, so the card's refresh in between changes neither the saved progress nor when the turn stalls.
+#[test]
+fn a_refresh_changes_no_stall_decision_after_a_run_ended() {
+    use Answer::{Both, Silent};
+    // The continuation went on until the look at 5 minutes: the settle bound of 15 counts from there.
+    let went_on = vec![(5, false), (5, false), (5, false), (5, false), (5, true)];
+    // Nothing happened after the checkpoint: it counts from the run's end, and no look buys more time.
+    let unchanged = vec![(0, false), (0, false), (0, true)];
+    for (case, checkpoints, live, expected) in [
+        ("tokens", &[Both(50, 3)][..], (60, 3), &went_on),
+        ("lines", &[Both(50, 3)], (50, 4), &went_on),
+        ("nothing", &[Both(50, 3)], (50, 3), &unchanged),
+        // A continuation run ended as well: its own checkpoint is the measure.
+        ("next run", &[Both(50, 3), Both(60, 4)], (60, 4), &unchanged),
+        ("after it", &[Both(50, 3), Both(60, 4)], (70, 4), &went_on),
+        // Conn did not answer the checkpoint, so nothing says that the usage is older.
+        ("silent", &[Silent], (60, 3), &went_on),
+    ] {
+        for card in [Card::Untouched, Card::Refreshed] {
+            let looks = continuation(checkpoints, live, card);
+            assert_eq!(&looks, expected, "{case}, {card:?}");
+        }
+    }
+}
+
+/// A run that ended before Conn's acceptance was saved takes its checkpoint at the dispatch: that is the measure as well.
+#[laravel::test(app = app)]
+async fn a_replayed_end_keeps_its_checkpoint_apart_from_the_refresh(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, _, thread, first) = running_turn(&host, &fake).await;
+    // The fake counts its runs, so the next turn's is known before it is sent.
+    let run = first.replace('1', "2");
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected an agent turn");
+    };
+    active.turn = Turn::Pending {
+        request_id: Uuid::now_v7(),
+        prompt: Some("Go on.".into()),
+        event_id: None,
+        buffered: vec![BufferedObservation::from_observation(&finished(
+            &thread, &run,
+        ))],
+    };
+    store::save(group.id, &workflow).await.unwrap();
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 50, 3));
+    dispatch_with_host(&host, group.id).await.unwrap();
+    let coords = read_active_turn_coords(group.id).await.unwrap().unwrap();
+    assert_eq!(coords.run_id, run);
+
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 60, 3));
+    refresh_active_turns(&*host).await.unwrap();
+    turn_status(&fake, sample_usage(&thread, 1, 0, 60), None);
+    let end = last_progress(group.id).await;
+    let look = end + TimeDelta::minutes(5);
+    assert!(!reconcile_active_turn(&host, group.id, look).await.unwrap());
+    assert_eq!(last_progress(group.id).await, look);
 }
 
 /// Compared with the task's base, the first lines a turn reports can all be from before it: a turn that does nothing

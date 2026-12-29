@@ -26,6 +26,8 @@ pub(crate) const CONCURRENT_READS: usize = 8;
 /// What Conn answered about one conversation. A part it did not answer is `None` and keeps what is stored.
 pub(crate) struct Reading {
     pub asked_at: DateTime<Utc>,
+    /// The commit the line diff compares the checkout with, when one was named.
+    pub base: Option<String>,
     pub usage: Option<Usage>,
     pub line_diff: Option<LineDiff>,
 }
@@ -45,11 +47,29 @@ pub(crate) async fn refresh(
         for agent in batch {
             pending.push(pull(host, task, instance, base.as_deref(), agent));
         }
-        while let Some(shown) = pending.try_next().await? {
-            changed |= shown;
+        while let Some(pulled) = pending.try_next().await? {
+            changed |= pulled.is_some_and(|pulled| pulled.changed);
         }
     }
     Ok(changed)
+}
+
+/// [`refresh`] of the one agent whose run ended, with what Conn answered: the watchdog measures the rest of the turn
+/// against it. `None` when Conn answered nothing.
+pub(crate) async fn checkpoint(
+    host: &dyn Host,
+    task: i64,
+    instance: u64,
+    agent: &Agent,
+) -> HostResult<Option<Pulled>> {
+    let (base, _) = tasks_store::actual_base(task).await?;
+    pull(host, task, instance, base.as_deref(), agent).await
+}
+
+/// A stored reading, and whether the task's card shows other tokens or lines since.
+pub(crate) struct Pulled {
+    pub reading: Reading,
+    pub changed: bool,
 }
 
 async fn pull(
@@ -58,19 +78,20 @@ async fn pull(
     instance: u64,
     base: Option<&str>,
     agent: &Agent,
-) -> HostResult<bool> {
+) -> HostResult<Option<Pulled>> {
     let Some((environment, thread)) = agent
         .environment_id
         .as_deref()
         .zip(agent.conversation_id.as_deref())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let conversation = (environment, thread);
     let Some(reading) = read(host, instance, conversation, base).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    tasks::transaction(save(task, agent.id, conversation, &reading)).await
+    let changed = tasks::transaction(save(task, agent.id, conversation, &reading)).await?;
+    Ok(Some(Pulled { reading, changed }))
 }
 
 /// Asks Conn about one conversation, given as its environment and thread, comparing its checkout with `base`. `None`
@@ -114,6 +135,7 @@ pub(crate) async fn read(
     }
     Ok((usage.is_some() || line_diff.is_some()).then_some(Reading {
         asked_at,
+        base: base.map(str::to_owned),
         usage,
         line_diff,
     }))

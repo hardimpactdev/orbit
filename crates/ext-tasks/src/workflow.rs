@@ -680,20 +680,25 @@ impl ActivityProgress {
 }
 
 impl TurnProgress {
-    fn from_metrics(usage: Option<&Usage>, line_diff: Option<&LineDiff>) -> Option<Self> {
-        Self::from_probe(usage, line_diff, None, None, None)
+    /// The metrics stored for `agent`'s conversation.
+    fn stored(agent: &Agent) -> Option<Self> {
+        let reading = metrics::Reading {
+            asked_at: Utc::now(),
+            base: None,
+            usage: agent.usage.clone(),
+            line_diff: agent.line_diff.clone(),
+        };
+        Self::from_probe(&reading, None, None)
     }
 
     /// A probe's snapshot. A source the probe could not read keeps its `previous` values instead
-    /// of reading as zero, so a failed read is neither progress nor a settled thread. `base` is the commit the
-    /// probe compared the checkout with.
+    /// of reading as zero, so a failed read is neither progress nor a settled thread.
     fn from_probe(
-        usage: Option<&Usage>,
-        line_diff: Option<&LineDiff>,
-        base: Option<&str>,
+        reading: &metrics::Reading,
         activity: Option<&ThreadActivity>,
         previous: Option<&Self>,
     ) -> Option<Self> {
+        let (usage, line_diff) = (reading.usage.as_ref(), reading.line_diff.as_ref());
         if usage.is_none() && line_diff.is_none() && activity.is_none() {
             return None;
         }
@@ -708,7 +713,8 @@ impl TurnProgress {
             line_diff_files: line_diff.map_or(prev.line_diff_files, |d| d.files),
             line_diff_additions: line_diff.map_or(prev.line_diff_additions, |d| d.additions),
             line_diff_deletions: line_diff.map_or(prev.line_diff_deletions, |d| d.deletions),
-            line_diff_from_base: line_diff.map_or(prev.line_diff_from_base, |_| base.is_some()),
+            line_diff_from_base: line_diff
+                .map_or(prev.line_diff_from_base, |_| reading.base.is_some()),
             activity: activity
                 .map(|a| ActivityProgress::from_activity(a, prev.activity.as_ref()))
                 .or(prev.activity),
@@ -791,10 +797,30 @@ enum Turn {
         /// Latest Conn metrics snapshot observed during this turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         progress: Option<Box<TurnProgress>>,
+        /// What Conn answered at the checkpoints of the runs that ended in this turn. Until the watchdog has a snapshot
+        /// of its own, later progress counts against it, never against the agent's stored metrics: those also hold what
+        /// the card's refresh read since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<Box<TurnProgress>>,
         /// When `TurnFinished` was observed (`ended = true`), to bound waiting on `WorkSettled`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<DateTime<Utc>>,
     },
+}
+
+impl Turn {
+    /// Keeps `reading` of the checkpoint a run's end took. A part Conn did not answer keeps what an earlier one said.
+    fn checkpointed(&mut self, reading: &metrics::Reading) {
+        if let Self::Accepted {
+            checkpoint,
+            ended: true,
+            ..
+        } = self
+        {
+            *checkpoint =
+                TurnProgress::from_probe(reading, None, checkpoint.as_deref()).map(Box::new);
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2819,10 +2845,9 @@ fn dispatch_inner<'a>(
                         first_accepted = Some(accepted.clone());
                     }
                     let accepted_now = Utc::now();
-                    let baseline =
-                        TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref())
-                            .filter(|_| agent.unrestricted_review().is_none())
-                            .map(Box::new);
+                    let baseline = TurnProgress::stored(&agent)
+                        .filter(|_| agent.unrestricted_review().is_none())
+                        .map(Box::new);
                     // A settle that arrived while the turn was pending is replayed in the transaction below. Its evidence
                     // is read now, outside it, for the handoff IDs the accepted turn has. A node that does not answer
                     // fails the dispatch as a lost reply does: the turn stays pending and goes out again.
@@ -2893,6 +2918,7 @@ fn dispatch_inner<'a>(
                                             last_progress_at: Some(accepted_now),
                                             baseline_progress: baseline.clone(),
                                             progress: baseline.clone(),
+                                            checkpoint: None,
                                             ended_at: None,
                                         };
                                         remember(&mut active.handoffs, &handoff_id.to_string());
@@ -2957,10 +2983,23 @@ fn dispatch_inner<'a>(
 
                     if let Some(instance_id) = replayed_finish {
                         let agent = store::agent(agent_id).await?;
-                        if metrics::refresh(host, task, instance_id, std::slice::from_ref(&agent))
-                            .await?
+                        if let Some(pulled) =
+                            metrics::checkpoint(host, task, instance_id, &agent).await?
                         {
-                            changed(task).await?;
+                            tasks::transaction(async {
+                                if let Some(mut workflow) = store::workflow(task).await?
+                                    && let Step::Agent(active) = &mut workflow.step
+                                    && active.id == agent_id
+                                {
+                                    active.turn.checkpointed(&pulled.reading);
+                                    store::save(task, &workflow).await?;
+                                }
+                                if pulled.changed {
+                                    changed(task).await?;
+                                }
+                                Ok(())
+                            })
+                            .await?;
                         }
                     }
 
@@ -3152,38 +3191,36 @@ async fn observe_with(
     if buffer_pending_observation(task, observation).await? {
         return Ok(false);
     }
-    let (advanced, park_attention) =
-        if let Some(turn) = prepare(task, observation, SettleSource::of(&host, missed)).await? {
-            // The accepted run ended, or the work after it settled: refresh what the agent used. The step below
-            // publishes the task either way.
-            if matches!(
-                observation.event,
-                Event::TurnFinished { .. } | Event::WorkSettled { .. }
-            ) {
-                metrics::refresh(
-                    &*host,
-                    task,
-                    observation.instance_id,
-                    std::slice::from_ref(&turn.agent),
-                )
-                .await?;
-            }
-            // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
-            // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
-            let park_attention = !matches!(turn.transition, Transition::Ended);
-            let reviewed = matches!(turn.transition, Transition::Review(..));
-            Box::pin(tasks::transaction(async {
-                advance(task, observation, turn).await?;
-                changed(task).await
-            }))
-            .await?;
-            if reviewed {
-                crate::defects::file_beside(Utc::now()).await;
-            }
-            (true, park_attention)
-        } else {
-            (false, false)
-        };
+    let (advanced, park_attention) = if let Some(mut turn) =
+        prepare(task, observation, SettleSource::of(&host, missed)).await?
+    {
+        // The accepted run ended, or the work after it settled: refresh what the agent used. The step below
+        // publishes the task either way.
+        if matches!(
+            observation.event,
+            Event::TurnFinished { .. } | Event::WorkSettled { .. }
+        ) && let Some(pulled) =
+            metrics::checkpoint(&*host, task, observation.instance_id, &turn.agent).await?
+            && let Step::Agent(active) = &mut turn.workflow.step
+        {
+            active.turn.checkpointed(&pulled.reading);
+        }
+        // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
+        // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
+        let park_attention = !matches!(turn.transition, Transition::Ended);
+        let reviewed = matches!(turn.transition, Transition::Review(..));
+        Box::pin(tasks::transaction(async {
+            advance(task, observation, turn).await?;
+            changed(task).await
+        }))
+        .await?;
+        if reviewed {
+            crate::defects::file_beside(Utc::now()).await;
+        }
+        (true, park_attention)
+    } else {
+        (false, false)
+    };
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(advanced);
     };
@@ -5863,6 +5900,7 @@ pub(crate) async fn reconcile_active_turn(
         last_progress_at,
         baseline_progress,
         progress,
+        checkpoint,
         ended_at,
         ..
     } = &active.turn
@@ -5888,6 +5926,7 @@ pub(crate) async fn reconcile_active_turn(
     let last_progress_at = *last_progress_at;
     let baseline_progress = baseline_progress.as_deref().cloned();
     let stored_progress = progress.as_deref().cloned();
+    let checkpoint = checkpoint.as_deref().cloned();
     let ended_at = *ended_at;
 
     // Conn does not confirm the failure, or the node cannot read a receipt: ask again soon, for a bounded time.
@@ -5997,13 +6036,17 @@ pub(crate) async fn reconcile_active_turn(
             activity,
         } => {
             let agent = store::agent(agent_id).await?;
-            // A running turn without a snapshot started in a conversation without metrics, so the agent's can only come
-            // from its live refresh: they are progress of this turn, never what it is measured against.
-            let agent_metrics_before =
-                TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref())
-                    .filter(|_| ended || (accepted_at.is_none() && last_progress_at.is_none()));
+            // A turn the watchdog has no snapshot of is measured against its last checkpoint. The agent's stored metrics
+            // never are: the card's refresh writes them too, and what it read is progress of this turn. They only seed
+            // a turn from before the timestamps.
+            let metrics_before = if accepted_at.is_none() && last_progress_at.is_none() {
+                TurnProgress::stored(&agent)
+            } else {
+                checkpoint
+            };
             let reading = metrics::Reading {
                 asked_at,
+                base: coords.base_commit.clone(),
                 usage,
                 line_diff,
             };
@@ -6020,11 +6063,9 @@ pub(crate) async fn reconcile_active_turn(
                 .await?;
             }
             let fresh = TurnProgress::from_probe(
-                reading.usage.as_ref(),
-                reading.line_diff.as_ref(),
-                coords.base_commit.as_deref(),
+                &reading,
                 activity.as_deref(),
-                stored_progress.as_ref().or(agent_metrics_before.as_ref()),
+                stored_progress.as_ref().or(metrics_before.as_ref()),
             );
             evaluate_turn_progress(
                 &TurnStallContext {
@@ -6037,7 +6078,7 @@ pub(crate) async fn reconcile_active_turn(
                     ended_at,
                     baseline_progress: baseline_progress.as_ref(),
                     stored_progress: stored_progress.as_ref(),
-                    agent_metrics_before: agent_metrics_before.as_ref(),
+                    metrics_before: metrics_before.as_ref(),
                     now,
                     recovery: if cut_off {
                         StallRecovery::None
@@ -6062,7 +6103,7 @@ struct TurnStallContext<'a> {
     ended_at: Option<DateTime<Utc>>,
     baseline_progress: Option<&'a TurnProgress>,
     stored_progress: Option<&'a TurnProgress>,
-    agent_metrics_before: Option<&'a TurnProgress>,
+    metrics_before: Option<&'a TurnProgress>,
     now: DateTime<Utc>,
     /// A run Conn already cut off is never sent again, however long its thread's other work stalls.
     recovery: StallRecovery,
@@ -6076,7 +6117,7 @@ async fn evaluate_turn_progress(
     // `last_progress_at = now` and the current metrics baseline on the first tick instead of
     // falling back to `group.updated_at` (which is stale on healthy multi-round tasks).
     if ctx.accepted_at.is_none() && ctx.last_progress_at.is_none() {
-        let seed_metrics = fresh.or_else(|| ctx.agent_metrics_before.cloned());
+        let seed_metrics = fresh.or_else(|| ctx.metrics_before.cloned());
         tasks::transaction(async {
             if let Some(mut workflow) = store::workflow(ctx.task).await?
                 && let Step::Agent(active) = &mut workflow.step
@@ -6109,7 +6150,7 @@ async fn evaluate_turn_progress(
 
     // Progress first: continuation runs after `TurnFinished`, a long single run that adds
     // items, or any other observable change keeps the turn alive, ended or not.
-    let previous = ctx.stored_progress.or(ctx.agent_metrics_before);
+    let previous = ctx.stored_progress.or(ctx.metrics_before);
     let progressed = match (&fresh, previous) {
         (Some(current), Some(prev)) => current.advanced_since(prev),
         (Some(current), None) => current.has_progress(),
