@@ -1,13 +1,174 @@
-// The AI router page. Still a placeholder.
-import { EmptyState, Page } from "../shared";
+// The AI router page: the providers whose accounts Orbit pools, and what is left of their quotas.
+import { useEffect, useState } from "react";
+import {
+  EmptyState,
+  Failed,
+  Icon,
+  Loading,
+  Missing,
+  Page,
+  PanelBarButton,
+  StateIcon,
+  Table,
+  useLabChoice,
+  type PageProps,
+} from "../shared";
+import { COLLECTED_AT, PROVIDERS, type Provider } from "./fixture";
+import { ProviderDetail } from "./ProviderDetail";
+import { PACE_LEGEND, pooled, QuotaBars, QuotaResets } from "./quota";
 import "./ai-router.css";
 
-export default function AiRouterPage() {
+const STATES = ["ready", "loading", "error", "empty", "extension loading", "extension off", "not set up", "switch fails"];
+
+const accounts = (count: number) => `${count} ${count === 1 ? "account" : "accounts"}`;
+
+export default function AiRouterPage({ item, open }: PageProps) {
+  const state = useLabChoice("Mission Control", "aiRouterState", "AI router", STATES);
+  const [search, setSearch] = useState("");
+  const [retried, setRetried] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshed, setRefreshed] = useState(false);
+  /** The accounts that were switched, by whether they are off now. */
+  const [switched, setSwitched] = useState<Readonly<Record<string, boolean>>>({});
+  // Reading every account takes a moment
+  useEffect(() => {
+    if (!refreshing) return;
+    const timer = setTimeout(() => {
+      setRefreshing(false);
+      setRefreshed(true);
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [refreshing]);
+
+  if (state === "extension loading") {
+    return (
+      <Page label="AI router">
+        <Loading label="Loading Hub extension state…" />
+      </Page>
+    );
+  }
+  if (state === "extension off" || state === "not set up") {
+    return (
+      <Page label="AI router">
+        {state === "extension off" ? (
+          <EmptyState icon="ai" title="AI router is off">
+            The ai-router extension is disabled. Enable it with{" "}
+            <code className="mcx-ai-router-code">orbit extension:enable ai-router</code>.
+          </EmptyState>
+        ) : (
+          <EmptyState icon="ai" title="AI router is not set up">
+            The CLIProxyAPI collector is not configured. Run{" "}
+            <code className="mcx-ai-router-code">orbit ai-router:setup</code> to configure it.
+          </EmptyState>
+        )}
+      </Page>
+    );
+  }
+
+  const providers: readonly Provider[] = PROVIDERS.map((provider) => ({
+    ...provider,
+    accounts: provider.accounts.map((account) => ({ ...account, disabled: switched[account.id] ?? account.disabled })),
+  }));
+  const updated = refreshed ? "just now" : COLLECTED_AT;
+  const refresh = (
+    <PanelBarButton
+      icon={refreshing ? "spinner" : "refresh"}
+      label={refreshing ? "Refreshing…" : "Refresh"}
+      aria-busy={refreshing || undefined}
+      disabled={refreshing}
+      onClick={() => setRefreshing(true)}
+    />
+  );
+  if (item) {
+    const provider = providers.find((entry) => entry.id === item);
+    return provider && state !== "loading" ? (
+      <ProviderDetail
+        key={provider.id}
+        provider={provider}
+        updated={updated}
+        refresh={refresh}
+        fails={state === "switch fails"}
+        onSwitch={(id, disabled) => setSwitched((before) => ({ ...before, [id]: disabled }))}
+        onBack={() => open({})}
+      />
+    ) : (
+      <Missing list="AI router" current={provider?.name ?? item} onBack={() => open({})}>
+        {provider ? "Loading…" : "The snapshot has no such provider."}
+      </Missing>
+    );
+  }
+
+  const words = search.trim().toLowerCase();
+  const shown = providers.filter(
+    (provider) =>
+      !words ||
+      [provider.name, provider.id, ...provider.accounts.flatMap((account) => [account.id, account.label])].some((value) =>
+        value.toLowerCase().includes(words),
+      ),
+  );
   return (
-    <Page label="AI router">
-      <EmptyState icon="ai" title="AI router">
-        This page is not built yet.
-      </EmptyState>
+    <Page label="AI router" search={search} onSearch={setSearch} searchLabel="Search providers and accounts" actions={refresh}>
+      {state === "loading" ? (
+        <Loading />
+      ) : state === "error" && !retried ? (
+        <Failed title="Quotas not loaded" message="Hub did not answer in time." retry={() => setRetried(true)} />
+      ) : state === "empty" ? (
+        <EmptyState icon="ai" title="No providers">
+          There are no provider pools in the snapshot.
+        </EmptyState>
+      ) : (
+        <>
+          <Table
+            label="AI router"
+            rows={shown}
+            rowId={(provider) => provider.id}
+            onOpen={(provider) => open({ item: provider.id })}
+            detail={(provider) => accounts(provider.accounts.length)}
+            empty="No providers match the search."
+            columns={[
+              {
+                key: "provider",
+                label: "Provider",
+                width: "168px",
+                cell: ({ icon, name, accounts: all }) => (
+                  <span className="mcx-ai-router-provider">
+                    <Icon name={icon} />
+                    {name}
+                    {all.some((account) => !account.disabled && account.error) && (
+                      <StateIcon state="attention" label="An account could not be read" />
+                    )}
+                  </span>
+                ),
+              },
+              {
+                key: "quota",
+                label: "Quota remaining",
+                flex: true,
+                cell: (provider) => <QuotaBars windows={pooled(provider.accounts)} />,
+              },
+              {
+                key: "accounts",
+                label: "Accounts",
+                align: "end",
+                cell: (provider) => provider.accounts.length,
+                sort: (provider) => provider.accounts.length,
+                muted: true,
+                from: 560,
+              },
+              {
+                key: "resets",
+                label: "Resets in",
+                cell: (provider) => <QuotaResets windows={pooled(provider.accounts)} />,
+                muted: true,
+              },
+            ]}
+          />
+          <p className="mcx-ai-router-foot">
+            <span>Cache updated {updated}</span>
+            <span>{PACE_LEGEND}</span>
+          </p>
+        </>
+      )}
     </Page>
   );
 }
