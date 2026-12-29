@@ -187,23 +187,22 @@
 .inspector-dot[data-state="failed"] {
   background: var(--native-error);
 }
-/* `pill_switch`: 34×20 track, 16px thumb, 2px inset; on is the primary 70% toward the foreground. Its
-   corners go on from a 24px control's: 2px less for every 2px further in. */
+/* `pill_switch`: 34×20 track, 16px thumb, 2px inset; on is the primary 70% toward the foreground.
+   A toggle is fully round everywhere, also among controls with smaller corners. */
 .inspector-switch {
-  --track-corner: calc(var(--control-inner-corner) - 2px);
   display: flex;
   flex: none;
   width: 34px;
   height: 20px;
   padding: 2px;
-  border-radius: var(--track-corner);
+  border-radius: 9999px;
   background: var(--native-input);
 }
 .inspector-switch::after {
   content: "";
   width: 16px;
   height: 16px;
-  border-radius: calc(var(--track-corner) - 2px);
+  border-radius: 50%;
   background: var(--native-canvas);
 }
 .inspector-switch[aria-checked="true"] {
