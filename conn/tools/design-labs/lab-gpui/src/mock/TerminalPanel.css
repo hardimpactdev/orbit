@@ -12,14 +12,16 @@
 .desktop[data-panels="separate"] .lab-terminal {
   background: var(--side);
 }
-/* The floating buttons are in the panel's own corner, as the containers of a bar are. The first row starts
-   beside them, the second is clear under them, and only whole rows show. */
+/* The machine is what the bar is about, as an address is. */
+.lab-terminal .panel-bar-text {
+  color: var(--ink);
+}
+/* The first row starts as far under the bar as a page does, and only whole rows show. */
 .terminal-view {
-  --float-inset: var(--control-inset);
   box-sizing: border-box;
   flex: 1;
   min-height: 0;
-  padding: 15px 0 12px;
+  padding: calc(var(--list-space) - var(--control-inset)) 0 12px;
 }
 .terminal-screen {
   box-sizing: border-box;

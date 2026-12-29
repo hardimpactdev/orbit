@@ -1,8 +1,11 @@
-// The Terminal panel (`?panel=terminal`), from GPUI `conn-panel-terminal/src/lib.rs`. As in Conn it has
-// no bar: a remote machine's name, Clear and Restart float over the first row. The output is invented (`terminalFixture.ts`) and nothing can be typed.
-import { Fragment, useEffect, useRef, useState } from "react";
+// The Terminal panel (`?panel=terminal`), from GPUI `conn-panel-terminal/src/lib.rs`. What floats over the
+// first row there, the machine's name, Clear and Restart, stands in the shared bar. Conn names only a remote
+// machine; the local one goes by "This Mac", as in Conn's Devices. The output is invented
+// (`terminalFixture.ts`) and nothing can be typed.
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { observeResize } from "../../../lab-shared/observeResize";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
-import { PanelBarButton, PanelBarFloat, PanelBarText, panelBarView } from "./PanelBar";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarText } from "./PanelBar";
 import { FOLDER, MACHINE, output, prompt, type Line } from "./terminalFixture";
 import "./TerminalPanel.css";
 
@@ -66,32 +69,39 @@ export function TerminalPanel() {
   const blank = screen === "starting" || ["connecting", "checking folder", "failed", "not running"].includes(session);
   const ended = session === "exited";
   const shell = remote ? MACHINE : "mac";
-  // A terminal shows its last row
-  useEffect(() => {
-    if (view.current) view.current.scrollTop = view.current.scrollHeight;
+  // A terminal shows its last row, also after its size or its font changed
+  useLayoutEffect(() => {
+    const element = view.current!;
+    const toEnd = () => {
+      element.scrollTop = element.scrollHeight;
+    };
+    toEnd();
+    void document.fonts.ready.then(toEnd);
+    return observeResize(element, toEnd);
   }, [session, screen, remote]);
   const text = note(session, remote);
-  const tools = [
-    <PanelBarButton key="clear" icon="clean" label="Clear terminal" onClick={() => setScreen("prompt")} />,
-    <PanelBarButton
-      key="restart"
-      icon="refresh"
-      label="Restart terminal"
-      onClick={() => {
-        writeChoice(choice, "running");
-        setScreen("starting");
-        clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => setScreen("prompt"), 350);
-      }}
-    />,
-  ];
+  const machine = remote ? MACHINE : "This Mac";
   return (
     <div className="lab-terminal">
-      <div {...panelBarView(tools, "terminal-view")}>
-      <PanelBarFloat label="Terminal toolbar">
-        {remote && <PanelBarText aria-label={`Terminal on ${MACHINE}`}>{MACHINE}</PanelBarText>}
-        {tools}
-      </PanelBarFloat>
+      <PanelBar label="Terminal toolbar">
+        <PanelBarGroup wide role="group" aria-label={`Terminal on ${machine}`}>
+          <PanelBarText>{machine}</PanelBarText>
+        </PanelBarGroup>
+        <PanelBarGroup>
+          <PanelBarButton icon="clean" label="Clear terminal" onClick={() => setScreen("prompt")} />
+          <PanelBarButton
+            icon="refresh"
+            label="Restart terminal"
+            onClick={() => {
+              writeChoice(choice, "running");
+              setScreen("starting");
+              clearTimeout(timer.current);
+              timer.current = window.setTimeout(() => setScreen("prompt"), 350);
+            }}
+          />
+        </PanelBarGroup>
+      </PanelBar>
+      <div className="terminal-view">
       <div ref={view} className="terminal-screen" role="group" aria-label="Terminal" tabIndex={0}>
         {!blank && screen === "output" && output(shell).map((line, index) => (
           <div key={index}>
