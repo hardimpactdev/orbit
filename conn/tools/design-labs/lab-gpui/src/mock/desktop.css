@@ -1897,10 +1897,14 @@ dt {
   max-width: none;
   max-height: none;
   padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 18px;
+  /* A window over the window: the same shell, corners and cards. Its line stands outside of it, so that the cards
+     are as far from its edge as there. */
+  border: 0;
+  border-radius: var(--shell-overlay-radius);
   background: var(--chrome);
-  box-shadow: 0 16px 48px #0005;
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 16px 48px #0005;
   overflow: hidden;
 }
 .settings-modal[open] {
@@ -1910,8 +1914,9 @@ dt {
 .settings-modal::backdrop {
   background: rgb(10 12 15 / 0.5);
 }
+/* Its title and its button are as far from the cards' ends as those of a thread. */
 .settings-modal header {
-  padding: 0 12px 0 20px;
+  padding: 0 calc(var(--shell-inset) + var(--panel-tools-end)) 0 calc(var(--shell-inset) + 20px);
   font-size: 14px;
   font-weight: 500;
 }
@@ -1923,41 +1928,45 @@ dt {
 .settings-body {
   display: flex;
   flex: 1;
+  gap: var(--panel-gap);
   min-height: 0;
-  padding: 0 4px 4px;
+  padding: 0 var(--shell-inset) var(--shell-inset);
 }
 .settings-body nav,
 .settings-content {
+  overflow: hidden;
+  border-radius: var(--shell-radius);
   background: var(--side);
-  border: 1px solid var(--line);
 }
 .settings-body nav {
+  display: flex;
   flex: none;
+  flex-direction: column;
   width: min(208px, 34%);
-  padding: 8px;
+}
+/* The pages are a panel's side list, with the thread list's columns: the icon under the search's, the word under its
+   text. The search stays while they scroll. */
+.settings-pages {
+  flex: 1;
+  min-height: 0;
+  padding: calc(var(--side-list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
   overflow: auto;
-  border-radius: 14px 0 0 14px;
 }
-/* The window's own 8px around the list are the bar's space too. */
-.settings-body nav .panel-bar {
-  margin-bottom: var(--side-list-space);
-  padding: 0;
-}
-.settings-body nav button {
+.settings-pages button {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 10px;
-  height: 32px;
+  gap: var(--row-gap);
+  padding: 0 var(--field-pad) 0 var(--row-pad);
+  height: var(--bar-control);
   border-radius: var(--control-corner);
   text-align: left;
 }
-.settings-body nav button[aria-pressed="true"],
+.settings-pages button[aria-pressed="true"],
 .theme-row[aria-pressed="true"] {
   background: var(--selected);
 }
-.settings-body nav button:hover,
+.settings-pages button:hover,
 .theme-row:hover {
   background: var(--hover);
 }
@@ -1965,9 +1974,8 @@ dt {
   min-width: 0;
   flex: 1;
   overflow: auto;
-  border-left: none;
-  border-radius: 0 14px 14px 0;
-  background: var(--bg);
+  /* The corners cut its scrollbar too. */
+  clip-path: border-box;
 }
 .settings-content > div {
   max-width: 720px;
