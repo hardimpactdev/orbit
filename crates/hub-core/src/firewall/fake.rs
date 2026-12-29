@@ -198,6 +198,7 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
         emergency_open: None,
         unsettled: Default::default(),
         revoking: false,
+        boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
         wireguard_listen_port: None,
         applied,
     });

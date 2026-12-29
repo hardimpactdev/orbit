@@ -272,6 +272,44 @@ pub struct FirewallState {
     /// its next change or start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoking: bool,
+    /// The unit that loads the confirmed table before the node's network starts. None on a shared host, which has none.
+    /// An enforcing node whose agent reports none counts as without it: that agent is from before the unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootUnit>,
+}
+
+/// The systemd unit that loads the confirmed table before the node's network starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootUnit {
+    /// Whether the next boot runs it.
+    pub state: BootUnitState,
+    /// Why it failed when this boot ran it. The agent loaded the table instead when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+impl From<BootUnitState> for BootUnit {
+    fn from(state: BootUnitState) -> Self {
+        Self {
+            state,
+            failure: None,
+        }
+    }
+}
+
+/// Whether the next boot of a node runs its [`BootUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootUnitState {
+    /// It is installed as this agent writes it, and enabled.
+    Enabled,
+    /// It is installed, and systemd does not run it at boot.
+    Disabled,
+    /// It is not installed as this agent writes it.
+    Missing,
+    /// The agent could not find out.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A table that the node's facts or orders ask for and the Hub has not confirmed.
@@ -342,6 +380,46 @@ mod tests {
             serde_json::from_value::<FirewallState>(encoded).unwrap(),
             with_port
         );
+    }
+
+    #[test]
+    fn a_report_without_the_boot_unit_still_reads_and_the_unit_asks_for_no_converge() {
+        let earlier = serde_json::json!({
+            "mode": "enforce", "detected_mode": "enforce", "transport_ports": null, "in_sync": true
+        });
+        let state: FirewallState = serde_json::from_value(earlier).unwrap();
+        assert_eq!(state.boot, None);
+        assert!(serde_json::to_value(&state).unwrap().get("boot").is_none());
+
+        for (unit, encoded) in [
+            (
+                BootUnitState::Enabled.into(),
+                serde_json::json!({"state": "enabled"}),
+            ),
+            (
+                BootUnit {
+                    state: BootUnitState::Disabled,
+                    failure: Some("firewall.store_failed: synthetic".into()),
+                },
+                serde_json::json!({"state": "disabled", "failure": "firewall.store_failed: synthetic"}),
+            ),
+        ] {
+            let reported = FirewallState {
+                boot: Some(unit),
+                ..state.clone()
+            };
+            let value = serde_json::to_value(&reported).unwrap();
+            assert_eq!(value["boot"], encoded);
+            assert_eq!(
+                serde_json::from_value::<FirewallState>(value).unwrap(),
+                reported
+            );
+            assert!(!reported.needs_reconcile() && !reported.repairs_itself());
+        }
+        // A state that a newer agent names says nothing to this reader, and keeps the rest of the report.
+        let newer: BootUnit =
+            serde_json::from_value(serde_json::json!({"state": "later"})).unwrap();
+        assert_eq!(newer.state, BootUnitState::Unknown);
     }
 
     #[test]

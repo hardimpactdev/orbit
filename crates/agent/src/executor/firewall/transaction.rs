@@ -326,7 +326,8 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         })
     }
 
-    fn load_kernel(&self, stored: &Stored) -> Result<bool, String> {
+    /// Makes the confirmed policy `stored` the kernel's table, and touches nothing else.
+    pub(super) fn load_kernel(&self, stored: &Stored) -> Result<bool, String> {
         self.confirmed_firewall(stored)
             .sync()
             .map_err(|error| error.to_string())

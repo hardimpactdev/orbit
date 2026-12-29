@@ -1699,6 +1699,15 @@ fn a_host_that_is_shared_no_more_leaves_none_of_its_rules_in_ufw() {
     let look = || host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
     assert_eq!(look().mode, PolicyMode::Enforce);
     assert!(look().repairs_itself());
+    // Before the network starts the table comes back alone: `ufw` can take its time, and the network would wait for it.
+    let confirmed = kernel.ruleset();
+    kernel.reboot();
+    let early = HostFirewall {
+        sync_ufw_cluster_lan: |_, _, _, _| panic!("ufw is not asked"),
+        ..kernel.host(&roles)
+    };
+    assert_eq!(early.restore_saved(), Ok(true));
+    assert_eq!(kernel.ruleset(), confirmed);
     kernel.reboot();
     assert_eq!(start(&host, &roles), "the connection");
     assert!(look().repairs_itself());

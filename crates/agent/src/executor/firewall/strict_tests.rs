@@ -19,7 +19,7 @@ use super::*;
 const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 6, 10);
 
 /// A node with one network card.
-fn one_card(lan: Option<Ipv4Addr>) -> Result<Zones, Failure> {
+pub(super) fn one_card(lan: Option<Ipv4Addr>) -> Result<Zones, Failure> {
     assert_eq!(lan, Some(LAN));
     Ok(Zones {
         cluster_lan: Some("eth0".into()),
@@ -51,7 +51,7 @@ fn web() -> Exposure {
     }
 }
 
-fn with_access(revision: u64, access: Access) -> Snapshot {
+pub(super) fn with_access(revision: u64, access: Access) -> Snapshot {
     let admin: IpAddr = [10, 44, 0, 2].into();
     Snapshot {
         access: Some(access),
@@ -71,7 +71,7 @@ fn enforce() -> io::Result<PolicyMode> {
 }
 
 /// A default-drop node with `roles` that has yet to receive a snapshot.
-fn node<'a>(
+pub(super) fn node<'a>(
     kernel: &'a TestKernel,
     settings: &'a roles::Settings,
     roles: &[&str],
