@@ -428,6 +428,16 @@ pub struct ProcessFacts {
     pub runtime_status: Option<String>,
 }
 
+/// What becomes of the unit of a native exporter that is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExporterUnit {
+    /// It stops.
+    Stop,
+    /// One that ran before Orbit took it over runs again as it was. Any other one stops.
+    GiveBack,
+}
+
 /// A TCP port a Docker Process publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DockerPort {
@@ -1207,6 +1217,21 @@ pub trait Host: Transactions {
         &'a self,
         process: &'a ProcessFacts,
     ) -> BoxFuture<'a, HostResult<Option<String>>>;
+    /// Whether Docker answers on a Linux node, asked before an exporter order changes it.
+    fn docker_available<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<bool>>;
+    /// Opens node ports for the running Operation before it uses them, and waits until each strict node they are on lets
+    /// their consumers through. They stay open until the Operation ends, and longer when
+    /// [`crate::Extension::node_exposures`] names them by then. Fails with `firewall.path_not_open`.
+    fn open_node_exposures(
+        &self,
+        exposures: Vec<crate::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Keeps node ports that are in use open until the running Operation ends, whatever the records say by then. Waits for no
+    /// node.
+    fn keep_node_exposures(
+        &self,
+        exposures: Vec<crate::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Applies the node's native host exporter and optional Caddy listener.
     fn metrics_exporter_converge<'a>(
         &'a self,
@@ -1214,7 +1239,11 @@ pub trait Host: Transactions {
         input: ExporterConverge,
     ) -> BoxFuture<'a, HostResult<ExporterConverged>>;
     /// Removes the node's native exporter configuration and Caddy listener.
-    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
+    fn metrics_exporter_remove<'a>(
+        &'a self,
+        node: &'a str,
+        unit: ExporterUnit,
+    ) -> BoxFuture<'a, HostResult<()>>;
     /// Updates the Caddy listener for a different scraper or removes it.
     fn metrics_caddy_configure<'a>(
         &'a self,

@@ -185,7 +185,7 @@ pub(crate) async fn handle(
         }
         "tools/list" => format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{rpc_id},\"result\":{}}}",
-            list_tools(service, &caller, headers, forge)
+            list_tools(service, &caller, headers, forge).await
         ),
         "tools/call" => {
             let params = message
@@ -218,11 +218,16 @@ pub(crate) async fn handle(
 
 /// The Codex direct registration only narrows discovery. Its credential and the ordinary
 /// registration's have the same scope, and calls still go through `offered_to`.
-fn list_tools(service: &McpService, caller: &Caller, headers: &HeaderMap, forge: bool) -> String {
+async fn list_tools(
+    service: &McpService,
+    caller: &Caller,
+    headers: &HeaderMap,
+    forge: bool,
+) -> String {
     let links = service.links_enabled();
     if let Caller::Thread(thread) = caller {
         if conn_provider::task_review(&thread.thread_id) {
-            return tools::review::catalog().to_string();
+            return tools::review::list().await.to_string();
         }
         let direct = header(headers, "conn-direct-tools").map(str::trim) == Some("1");
         let deferred = header(headers, "conn-tool-exposure") == Some("deferred");

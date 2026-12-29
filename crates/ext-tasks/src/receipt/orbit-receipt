@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 USAGE = "Usage: orbit-receipt <handoff-id> <<'EOF' (the receipt JSON, then a line EOF)"
 # One file name component, as Orbit reads it: Orbit's handoff IDs and Conn's run IDs.
@@ -37,6 +38,17 @@ CATEGORIES = (
 REGRESSIONS = ("introduced", "exposed")
 REGRESSION_EVIDENCE = ("changed_location", "cause", "failure")
 OUTCOMES = ("resolved", "still_blocking")
+MAX_UNRELATED_DEFECTS = 5
+# Each field with its longest text in characters, and whether it is a single line.
+UNRELATED_DEFECT = (
+    ("id", 64, True),
+    ("title", 120, True),
+    ("path", 300, True),
+    ("symbol", 120, True),
+    ("failure", 1000, False),
+    ("reproduction", 2000, False),
+    ("impact", 500, False),
+)
 
 
 class Invalid(Exception):
@@ -217,6 +229,45 @@ def validate_findings(errors, receipt, verdict):
         errors.append("blocking_findings: changes_requested needs at least one blocking finding")
 
 
+def validate_unrelated_defects(errors, receipt):
+    """Defects outside the task, beside the verdict. They never count as findings."""
+    if "unrelated_defects" not in receipt:
+        return
+    items = list_of_objects(errors, receipt, "unrelated_defects")
+    if isinstance(receipt["unrelated_defects"], list) and len(receipt["unrelated_defects"]) > MAX_UNRELATED_DEFECTS:
+        errors.append("unrelated_defects: must hold at most {} reports".format(MAX_UNRELATED_DEFECTS))
+        return
+    seen = set()
+    for index, item in items:
+        where = "unrelated_defects[{}].".format(index)
+        unknown(errors, item, tuple(field for field, _, _ in UNRELATED_DEFECT), where)
+        before = len(errors)
+        for field, longest, line in UNRELATED_DEFECT:
+            nonblank(errors, item, field, where)
+            value = item.get(field)
+            if not isinstance(value, str):
+                continue
+            if len(value) > longest:
+                errors.append("{}{}: must be at most {} characters".format(where, field, longest))
+            if line and any(unicodedata.category(c) == "Cc" for c in value):
+                errors.append(where + field + ": must be one line")
+        if len(errors) > before:
+            continue
+        if any(part in ("", ".", "..") for part in item["path"].split("/")):
+            errors.append(where + "path: must be a repository-relative file, such as src/cart.rs")
+        symbol = item["symbol"].strip()
+        while symbol.endswith("()"):
+            symbol = symbol[:-2].rstrip()
+        if not symbol:
+            errors.append(where + "symbol: must name something in the file")
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", item["id"]):
+            errors.append(where + "id: must be a lowercase slug that names the failure, such as empty-input-panic")
+        key = (item["path"], symbol, item["id"])
+        if key in seen:
+            errors.append(where + "id: repeats an id at this path and symbol; give another failure its own id")
+        seen.add(key)
+
+
 def validate(receipt):
     """Checks the receipt as Orbit reads it. Returns its commit field and the errors found."""
     if not isinstance(receipt, dict):
@@ -262,7 +313,7 @@ def validate(receipt):
             allowed = ("verdict", "commit", "blocking_findings", "finding_outcomes", "title", "body")
         else:
             allowed = ("verdict", "commit", "blocking_findings", "finding_outcomes")
-        allowed += ("objective_evidence",)
+        allowed += ("objective_evidence", "unrelated_defects")
         for field in receipt:
             if field in allowed:
                 continue
@@ -271,6 +322,7 @@ def validate(receipt):
             else:
                 errors.append(field + ": unknown field; allowed: " + ", ".join(allowed))
         validate_findings(errors, receipt, verdict)
+        validate_unrelated_defects(errors, receipt)
         if verdict == "approved":
             nonblank(errors, receipt, "title")
             nonblank(errors, receipt, "body")

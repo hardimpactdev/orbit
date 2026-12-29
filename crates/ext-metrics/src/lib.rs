@@ -10,9 +10,11 @@ mod workload;
 
 use std::{future::Future, pin::Pin};
 
-use laravel::db::Migrations;
+use futures::future::BoxFuture;
+use laravel::{container::Inject, db::Migrations};
 use orbit_extension::{
-    Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, Refusal, Registry,
+    Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, NodeExposure, NodeFacts,
+    Refusal, Registry,
 };
 
 const SLUG: &str = "metrics";
@@ -23,6 +25,16 @@ const AUTHORIZE_PATH: &str = "/metrics/grafana/authorize";
 laravel::db::migrations!(fn metrics_migrations = "database/migrations");
 
 struct Metrics;
+
+async fn host() -> HostResult<Inject<dyn Host>> {
+    laravel::resolve::<dyn Host>().await.map_err(|_| {
+        Refusal::new(
+            500,
+            "metrics.host_unavailable",
+            "The Metrics host is unavailable.",
+        )
+    })
+}
 
 impl Extension for Metrics {
     fn slug(&self) -> &'static str {
@@ -75,15 +87,16 @@ impl Extension for Metrics {
         &'a self,
         node: &'a str,
     ) -> Pin<Box<dyn Future<Output = HostResult<()>> + Send + 'a>> {
-        Box::pin(async move {
-            let host = laravel::resolve::<dyn Host>().await.map_err(|_| {
-                Refusal::new(
-                    500,
-                    "metrics.host_unavailable",
-                    "The Metrics host is unavailable.",
-                )
-            })?;
-            exporters::auto_enroll(&*host, node).await
+        Box::pin(async move { exporters::auto_enroll(&*host().await?, node).await })
+    }
+
+    fn node_exposures<'a>(
+        &'a self,
+        nodes: &'a [NodeFacts],
+    ) -> BoxFuture<'a, HostResult<Vec<NodeExposure>>> {
+        Box::pin(async {
+            let host = host().await?;
+            exporters::exposures(&*host, &host.database()?, nodes).await
         })
     }
 

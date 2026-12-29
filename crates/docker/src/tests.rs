@@ -416,6 +416,26 @@ fn serve(dir: &std::path::Path, daemon: std::sync::Arc<std::sync::Mutex<Daemon>>
     .expect("client")
 }
 
+/// The daemon does not answer the first inspection.
+#[tokio::test]
+async fn a_container_that_cannot_be_inspected_is_unchanged() {
+    let dir = tempfile::tempdir().expect("socket directory");
+    let socket = dir.path().join("absent.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    let path = socket.to_str().expect("socket path");
+    let client = Client::new(path, Duration::from_millis(50)).expect("client");
+    let owner = BTreeMap::new();
+    let failed = reconcile::converge(
+        &client,
+        "web",
+        Spec::default(),
+        reconcile::State::Running,
+        &owner,
+    );
+    let error = failed.await.expect_err("nobody answers");
+    assert_eq!(error.previous, Previous::Unchanged);
+}
+
 #[tokio::test]
 async fn a_command_survives_a_restart_and_a_replacement_that_does_not_start() {
     let dir = tempfile::tempdir().expect("socket directory");

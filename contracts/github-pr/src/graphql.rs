@@ -61,6 +61,8 @@ pub mod installation {
         changedFiles
         mergeable
         reviewDecision
+        isInMergeQueue
+        mergeQueueEntry { position }
         comments { totalCount }
         author {
           __typename
@@ -138,6 +140,8 @@ pub mod installation {
       changedFiles
       mergeable
       reviewDecision
+      isInMergeQueue
+      mergeQueueEntry { position }
       comments { totalCount }
       author {
         __typename
@@ -221,6 +225,8 @@ pub mod installation {
       mergeable
       mergeStateStatus
       reviewDecision
+      isInMergeQueue
+      mergeQueueEntry { position }
       isCrossRepository
       maintainerCanModify
       headRepository { nameWithOwner }
@@ -913,6 +919,8 @@ mod tests {
                 ("mergeable", "MergeableState!"),
                 ("mergeStateStatus", "MergeStateStatus!"),
                 ("reviewDecision", "PullRequestReviewDecision"),
+                ("isInMergeQueue", "Boolean!"),
+                ("mergeQueueEntry", "MergeQueueEntry"),
                 ("isCrossRepository", "Boolean!"),
                 ("maintainerCanModify", "Boolean!"),
                 ("headRepository", "Repository"),
@@ -1041,6 +1049,7 @@ mod tests {
             "AutoMergeRequest",
             TypeKind::Object(&[("mergeMethod", "PullRequestMergeMethod!")]),
         );
+        s.insert("MergeQueueEntry", TypeKind::Object(&[("position", "Int!")]));
         s.insert(
             "PullRequestReviewConnection",
             TypeKind::Object(&[("pageInfo", "PageInfo!"), ("nodes", "[PullRequestReview]")]),

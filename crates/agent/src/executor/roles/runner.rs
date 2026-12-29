@@ -1257,7 +1257,7 @@ fn succeeds(argv: &[&str]) -> bool {
     command.run().is_ok_and(|out| out.success())
 }
 
-pub(super) fn command(argv: &[&str]) -> Result<String, String> {
+pub(in crate::executor) fn command(argv: &[&str]) -> Result<String, String> {
     command_env(argv, &[])
 }
 

@@ -53,10 +53,9 @@ pub(super) async fn enable(
     placement: Stack,
     hub: SocketAddr,
 ) -> HostResult<()> {
-    if store::stack(db).await?.is_none() {
+    let first = store::stack(db).await?.is_none();
+    if first {
         store::place(db, &placement).await?;
-    } else if placement.readiness == Readiness::Ready {
-        store::set_readiness(db, Readiness::Initializing).await?;
     }
     let published = route(host, &placement)
         .await?
@@ -65,6 +64,23 @@ pub(super) async fn enable(
         host.refresh_routes(&placement.node).await?;
     }
     for workload in Workload::ALL {
+        // An exporter is recorded either before Prometheus asks for its way, or after its Process is on record: no one that
+        // Prometheus finds keeps it out.
+        let publishing = if matches!(workload, Workload::Prometheus) {
+            let publishing = exporters::publishing(host).await?;
+            if let Err(error) = exporters::open_to_scraper(host, db, &placement.node).await {
+                if first {
+                    store::remove_stack(db).await?;
+                }
+                return Err(error);
+            }
+            if !first && placement.readiness == Readiness::Ready {
+                store::set_readiness(db, Readiness::Initializing).await?;
+            }
+            Some(publishing)
+        } else {
+            None
+        };
         if let Some(process) = host
             .process(&placement.node, &workload.name(&placement))
             .await?
@@ -77,7 +93,9 @@ pub(super) async fn enable(
             settled(host, host.process_destroy(process.id).await?).await?;
         }
         let process = workload.spec(&placement, hub, host.name_prefix());
-        settled(host, host.process_create(process).await?).await?;
+        let started = host.process_create(process).await?;
+        drop(publishing);
+        settled(host, started).await?;
         if matches!(workload, Workload::Grafana) && placement.readiness == Readiness::ReplaceGrafana
         {
             store::set_readiness(db, Readiness::Initializing).await?;

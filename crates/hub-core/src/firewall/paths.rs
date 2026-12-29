@@ -242,6 +242,39 @@ fn proxy(records: &Records, node: &str, routes: &[Route]) -> Result<Ways, JobErr
     Ok(ways)
 }
 
+/// Opens the ports that an extension is about to use. Those on record stay open until the running Operation ended as well: it can
+/// replace what the record stands for, such as the container of an exporter.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn open_extension(
+    state: &AppState,
+    exposures: &[orbit_extension::NodeExposure],
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let openings = exposures.iter().flat_map(|e| records.extension_openings(e));
+    let openings: Vec<Opening> = openings.collect();
+    let operation = operation_for(&records, &openings)?;
+    let recorded = openings.iter().filter(|o| records.opens(o)).cloned();
+    hold(&records, operation, &recorded.collect::<Vec<_>>()).await?;
+    open_by(state, records, openings, Vec::new()).await
+}
+
+/// [`keep`] for ports that an extension uses.
+///
+/// # Errors
+///
+/// As [`keep`].
+pub async fn keep_extension(
+    state: &AppState,
+    exposures: &[orbit_extension::NodeExposure],
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let openings = exposures.iter().flat_map(|e| records.extension_openings(e));
+    keep(state, openings.collect()).await
+}
+
 /// Opens the fleet's Mailpit at `mail` for `sender`, before its containers send their mail there.
 ///
 /// # Errors

@@ -23,13 +23,17 @@ pub enum Permission {
     Actions,
     /// Runs one attributed failed job again. Only [`super::actions::failures::rerun`] asks for it.
     ActionsRerun,
-    /// Pull request summaries with their checks. The check rollup hangs under a commit, and in a private repository
-    /// GitHub resolves a commit only with `contents: read`; `checks` and `statuses` then cover its entries.
+    /// Pull request summaries with their checks and their place in the merge queue. The check rollup hangs under a commit,
+    /// and in a private repository GitHub resolves a commit only with `contents: read`; `checks` and `statuses` then cover
+    /// its entries.
     PullRequests,
     /// [`Self::PullRequests`] with `actions: read`, which the workflow name of each check run needs.
     PullRequestDetail,
-    /// A pull request and its changed files. Also the summaries without their checks, where the installation grants
-    /// less than [`Self::PullRequests`].
+    /// [`Self::PullRequests`] without the checks, where the installation does not grant them.
+    PullRequestsQueued,
+    /// [`Self::PullRequests`] without the merge queue, where the installation does not grant it.
+    PullRequestsUnqueued,
+    /// A pull request and its changed files. Also the summaries with neither checks nor merge queue.
     PullRequestsMinimal,
     /// A pull request with its commits or file contents: activity, one commit's diff and file expansion.
     PullRequestContents,
@@ -38,13 +42,26 @@ pub enum Permission {
 }
 
 impl Permission {
+    /// Whether the token may read merge queues.
+    pub(super) fn reads_merge_queue(self) -> bool {
+        self.grant().contains_key("merge_queues")
+    }
+
     pub(super) fn grant(self) -> BTreeMap<String, String> {
         match self {
             Self::Contents => BTreeMap::from([("contents".to_owned(), "read".to_owned())]),
             Self::Checks => BTreeMap::from([("checks".to_owned(), "read".to_owned())]),
             Self::Actions => BTreeMap::from([("actions".to_owned(), "read".to_owned())]),
             Self::ActionsRerun => BTreeMap::from([("actions".to_owned(), "write".to_owned())]),
-            Self::PullRequests => ["pull_requests", "contents", "checks", "statuses"]
+            Self::PullRequests => {
+                let mut grant = Self::PullRequestsUnqueued.grant();
+                grant.insert("merge_queues".to_owned(), "read".to_owned());
+                grant
+            }
+            Self::PullRequestsQueued => ["pull_requests", "merge_queues"]
+                .map(|name| (name.to_owned(), "read".to_owned()))
+                .into(),
+            Self::PullRequestsUnqueued => ["pull_requests", "contents", "checks", "statuses"]
                 .map(|name| (name.to_owned(), "read".to_owned()))
                 .into(),
             Self::PullRequestDetail => {
