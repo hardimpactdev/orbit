@@ -1164,6 +1164,7 @@ async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, Job
     let access = attach::current_access_with_services(i, &state.domain_suffix, &services)
         .await
         .map_err(db_err)?;
+    orbit_hub_core::firewall::paths::open_access(state, &i.node, &access).await?;
     Ok(json!({"environment": environment, "access": access}))
 }
 

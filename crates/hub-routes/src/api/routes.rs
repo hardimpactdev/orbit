@@ -1193,6 +1193,14 @@ impl Change {
 
     /// Sends the in-flight candidate while SQLite still holds the previous Route and Instance values.
     async fn publish(self, state: &AppState, route: Route) -> Result<PublishedRoute, JobError> {
+        let public = route.publication == "public";
+        let upstream = route.upstream.as_deref();
+        let opened =
+            orbit_hub_core::firewall::paths::open_route(state, &route.node, public, upstream).await;
+        if let Err(error) = opened {
+            self.fail_create(&route).await?;
+            return Err(error);
+        }
         let creating = matches!(self, Self::Create);
         let publishing = [route.id];
         let publishing = if creating { publishing.as_slice() } else { &[] };

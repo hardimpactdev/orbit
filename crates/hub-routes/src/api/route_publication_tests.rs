@@ -1841,3 +1841,99 @@ fn purge_token(agent: &Agent, id: i64) -> String {
         .unwrap()
         .to_owned()
 }
+
+/// A Route that proxies to a Process on a node with strict access: that node opens the port to the Route's own node before
+/// Caddy gets the Route, for a new one and for a new upstream of an existing one.
+#[test]
+fn a_route_to_a_process_on_a_strict_node_waits_for_its_firewall() {
+    use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        for (name, last) in [("edge", 11), ("services", 10)] {
+            let address = format!("10.44.0.{last}");
+            let settings = orbit_proto::RoleSettings::default();
+            db::insert_node_with_settings(name, &address, &[], &settings, Some(&address), now)
+                .await
+                .unwrap();
+            db::set_nats_key(name, &format!("synthetic-{name}"))
+                .await
+                .unwrap();
+            let seal = agent.seal_key(name);
+            db::record_seal_key(name, &seal).await.unwrap();
+            crate::presence::test_seen(name, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        db::set_role("edge", "app-prod", "active", now)
+            .await
+            .unwrap();
+        for (name, port) in [("panel", 3000), ("search", 7700)] {
+            let spec =
+                json!({"image": "example.test/a:1", "ports": [format!("10.44.0.10:{port}:80")]});
+            let process = db::processes::NewProcess {
+                node: "services".into(),
+                instance_id: None,
+                project_process_id: None,
+                name: name.into(),
+                runtime: "docker".into(),
+                spec: spec.as_object().unwrap().clone(),
+                desired_state: "running".into(),
+            };
+            db::processes::insert_process(&process, now).await.unwrap();
+        }
+        agent.keep_firewall("services", fake::Node::default());
+        fake::announce_strict(&s, "services").await;
+        let fails = |code| agent.firewall("services", |f| f.fails = code);
+        let open = || {
+            let held = agent.firewall("services", |f| f.held.clone()).unwrap();
+            let names = held.exposures.into_iter().map(|e| e.name);
+            names.collect::<Vec<_>>()
+        };
+        let sent = || {
+            let runs = agent.runs();
+            let to_edge = runs.iter().filter(|r| r.node == "edge");
+            to_edge.filter(|r| r.kind.starts_with("route.")).count()
+        };
+        let change = async |method: Method, uri: String, body: Value| {
+            let (status, res) = call(&s, method, &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            finished(&s, res["data"]["id"].as_str().unwrap()).await
+        };
+        let create = |domain: &str| {
+            let body =
+                json!({"domain": domain, "node": "edge", "upstream": "http://10.44.0.10:3000"});
+            change(Method::POST, "/api/v1/routes".into(), body)
+        };
+
+        fails(Some("firewall.apply_failed"));
+        let done = create("one.orbit").await;
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert_eq!(sent(), 0);
+        fails(None);
+        let done = create("two.orbit").await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(open(), ["process-3000-tcp-wireguard-docker"]);
+
+        let route = rdb::by_domain("two.orbit").await.unwrap().unwrap();
+        let uri = format!("/api/v1/routes/{}", route.id);
+        let moved = json!({"upstream": "http://10.44.0.10:7700"});
+        let before = sent();
+        fails(Some("firewall.apply_failed"));
+        let done = change(Method::PATCH, uri.clone(), moved.clone()).await;
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert_eq!(sent(), before);
+        fails(None);
+        let done = change(Method::PATCH, uri, moved).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        // The former port closes once nobody uses it.
+        refresh(&s, None).await;
+        assert_eq!(open(), ["process-7700-tcp-wireguard-docker"]);
+    }));
+}

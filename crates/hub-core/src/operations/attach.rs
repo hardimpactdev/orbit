@@ -12,6 +12,11 @@
 //! A server on the Instance's own node is reached at the Instance bridge's address, one on another node at that node's
 //! private address (Orbit reaches its servers over WireGuard).
 //!
+//! A server or listener on a node with strict access admits a consumer only once its firewall says so. Every job that
+//! hands a container its access opens the way first (`firewall::paths`), from the same document. An environment that a
+//! failed change may have written stays on record with its values (`db::held_paths`): its paths stay open, and the next
+//! change of the same keys finds the lines to take out.
+//!
 //! A production Instance's change lands in its live release container; with no release yet the node defers it, and the
 //! first release takes the stored keys and the same access from its plan ([`current_access`]).
 
@@ -30,10 +35,12 @@ use crate::{
     AppState,
     db::{
         databases::{self as ddb, Database, Server},
+        held_paths,
         instances::{self as idb, Instance},
         node_services as nsdb,
         websockets::{self as wdb, App},
     },
+    firewall::{exposures::Records, paths},
     split_services,
 };
 
@@ -466,14 +473,12 @@ pub struct Change {
 }
 
 impl Change {
-    /// The node's params. Values to remove travel as fingerprints only.
-    fn params(&self, stored: &Map<String, Value>) -> Value {
-        self.params_for(stored, &self.access, None)
-    }
-
+    /// The node's params. Values to remove travel as fingerprints only: those stored, and those that an unfinished change
+    /// may have `left` in the file.
     fn params_for(
         &self,
         stored: &Map<String, Value>,
+        left: &[Map<String, Value>],
         access: &Value,
         role: Option<ReleaseRole>,
     ) -> Value {
@@ -482,12 +487,17 @@ impl Change {
             .iter()
             .map(|(k, v)| json!({"key": k, "value": super::instances::render_value(v)}))
             .collect();
-        let remove: Vec<Value> = self
+        let mut remove: Vec<Value> = self
             .forget
             .iter()
-            .filter_map(|k| stored.get(k).map(|v| (k, v)))
+            .flat_map(|k| {
+                let values = std::iter::once(stored).chain(left);
+                values.filter_map(move |env| env.get(k).map(|v| (k, v)))
+            })
             .map(|(k, v)| json!({"key": k, "fingerprint": fingerprint(k, &super::instances::render_value(v))}))
             .collect();
+        // The values of one key come one after the other.
+        remove.dedup();
         let mut params = json!({
             "instance_id": self.instance_id,
             "application": self.application,
@@ -505,6 +515,61 @@ impl Change {
         }
         params
     }
+
+    /// Whether the keys this change writes name `endpoint`: a database's host and port, or Reverb's listener.
+    fn writes(&self, stored: &Map<String, Value>, endpoint: &Value) -> bool {
+        let value = |key: &str| self.set.get(key).or_else(|| stored.get(key));
+        let port = endpoint["port"].as_u64().map(|port| port.to_string());
+        let named = |key: &str, field: &str| {
+            let port = value(&format!("{field}_PORT")).and_then(Value::as_str) == port.as_deref();
+            port && (key == "REVERB_HOST" || value(key) == Some(&endpoint["address"]))
+        };
+        self.set
+            .keys()
+            .filter_map(|key| {
+                key.strip_suffix("_HOST")
+                    .or_else(|| key.strip_suffix("_PORT"))
+            })
+            .any(|field| named(&format!("{field}_HOST"), field))
+    }
+
+    /// Opens the way from `consumer` to every endpoint of its `access` that is not open for it yet, or that this change
+    /// writes into the environment. The latter stay open when the change fails after it wrote them.
+    async fn open_paths(
+        &self,
+        state: &AppState,
+        stored: &Map<String, Value>,
+        accesses: &[(&str, &Value)],
+    ) -> Result<(), super::JobError> {
+        let records = Records::load(state, None).await?;
+        let (mut openings, mut recorded) = (Vec::new(), Vec::new());
+        for (consumer, access) in accesses {
+            let endpoints = access["endpoints"].as_array().into_iter().flatten();
+            for endpoint in endpoints {
+                let written = self.writes(stored, endpoint);
+                let access = json!({"endpoints": [endpoint]});
+                for opening in records.endpoints(consumer, &access) {
+                    if written || !records.opens(&opening) {
+                        openings.push(opening);
+                    } else {
+                        recorded.push(opening);
+                    }
+                }
+            }
+        }
+        paths::open_beside(state, openings, &recorded).await
+    }
+}
+
+/// Whether a node that answered `error` to `instance.connection_environment` left the environment as it was: it had not
+/// started, or refused before it wrote. Any other failure can come after the file changed.
+fn wrote_nothing(error: &super::JobError) -> bool {
+    [
+        orbit_proto::rpc::CANCELLED,
+        "process.target_inactive",
+        "env.configuration_invalid",
+    ]
+    .contains(&error.code())
 }
 
 /// Adapts a web-side `Access` document to `worker_node`: preserves all database and node-service
@@ -662,6 +727,11 @@ pub async fn rebind_websocket(
             &state.domain_suffix,
             &services,
         );
+        let accesses = [
+            (i.node.as_str(), &change.access),
+            (worker_node, &worker_access),
+        ];
+        change.open_paths(state, &i.environment, &accesses).await?;
         let web_step = format!("{step}-web");
         let worker_step = format!("{step}-worker");
         let web_out = send_step(
@@ -669,7 +739,7 @@ pub async fn rebind_websocket(
             &i.node,
             action::INSTANCE_CONNECTION_ENVIRONMENT,
             &web_step,
-            change.params_for(&i.environment, &web_access, Some(ReleaseRole::Web)),
+            change.params_for(&i.environment, &[], &web_access, Some(ReleaseRole::Web)),
         )
         .await?;
         send_step(
@@ -677,17 +747,25 @@ pub async fn rebind_websocket(
             worker_node,
             action::INSTANCE_CONNECTION_ENVIRONMENT,
             &worker_step,
-            change.params_for(&i.environment, &worker_access, Some(ReleaseRole::Worker)),
+            change.params_for(
+                &i.environment,
+                &[],
+                &worker_access,
+                Some(ReleaseRole::Worker),
+            ),
         )
         .await?;
         return Ok(web_out);
     }
+    change
+        .open_paths(state, &i.environment, &[(&i.node, &change.access)])
+        .await?;
     send_step(
         state,
         &i.node,
         action::INSTANCE_CONNECTION_ENVIRONMENT,
         step,
-        change.params(&i.environment),
+        change.params_for(&i.environment, &[], &change.access, None),
     )
     .await
 }
@@ -757,7 +835,13 @@ where
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", change.instance_id))?;
-    let (out, worker_out) = if let Some(worker_node) = current.worker_node.as_deref() {
+    let stored = &current.environment;
+    let left = held_paths::unfinished(change.instance_id)
+        .await
+        .map_err(db_err)?;
+    // What each side gets, and the order that takes it there. The web side comes first.
+    let mut sides = Vec::new();
+    if let Some(worker_node) = current.worker_node.as_deref() {
         require_online(&state, worker_node).await?;
         let read_step = format!("{step}-worker-read");
         let web_access = web_access_with_split_services(
@@ -770,40 +854,54 @@ where
         .await?;
         let worker_access =
             worker_access_from(worker_node, &change.access, &state.domain_suffix).await?;
-        let web_step = format!("{step}-web");
-        let worker_step = format!("{step}-worker");
-        let web_out = send_step(
-            &state,
-            &change.node,
-            action::INSTANCE_CONNECTION_ENVIRONMENT,
-            &web_step,
-            change.params_for(&current.environment, &web_access, Some(ReleaseRole::Web)),
-        )
-        .await?;
-        let worker_out = send_step(
-            &state,
-            worker_node,
-            action::INSTANCE_CONNECTION_ENVIRONMENT,
-            &worker_step,
-            change.params_for(
-                &current.environment,
-                &worker_access,
-                Some(ReleaseRole::Worker),
-            ),
-        )
-        .await?;
-        (web_out, Some(worker_out))
+        // The worker's own services open with its release, not here.
+        let accesses = [
+            (change.node.as_str(), &change.access),
+            (worker_node, &worker_access),
+        ];
+        change.open_paths(&state, stored, &accesses).await?;
+        let (web, worker) = (Some(ReleaseRole::Web), Some(ReleaseRole::Worker));
+        sides.push((change.node.clone(), format!("{step}-web"), web_access, web));
+        sides.push((
+            worker_node.to_owned(),
+            format!("{step}-worker"),
+            worker_access,
+            worker,
+        ));
     } else {
-        let out = send_step(
-            &state,
-            &change.node,
-            action::INSTANCE_CONNECTION_ENVIRONMENT,
-            step,
-            change.params(&current.environment),
-        )
-        .await?;
-        (out, None)
+        change
+            .open_paths(&state, stored, &[(&change.node, &change.access)])
+            .await?;
+        let access = change.access.clone();
+        sides.push((change.node.clone(), step.to_owned(), access, None));
+    }
+    let writes = match super::current_operation().filter(|_| !change.set.is_empty()) {
+        Some(operation) => Some(
+            held_paths::begin(operation, change.instance_id, &change.set)
+                .await
+                .map_err(db_err)?,
+        ),
+        None => None,
     };
+    let mut answers = Vec::new();
+    for (node, step, access, role) in &sides {
+        let params = change.params_for(stored, &left, access, *role);
+        let kind = action::INSTANCE_CONNECTION_ENVIRONMENT;
+        match send_step(&state, node, kind, step, params).await {
+            Ok(answer) => answers.push(answer),
+            Err(error) => {
+                if let Some(unfinished) = writes
+                    && answers.is_empty()
+                    && wrote_nothing(&error)
+                {
+                    held_paths::abandon(unfinished).await.map_err(db_err)?;
+                }
+                return Err(error);
+            }
+        }
+    }
+    let mut answers = answers.into_iter();
+    let (out, worker_out) = (answers.next().unwrap_or_default(), answers.next());
     let env = crate::db::transaction(async |_| {
         let mut env = idb::get(change.instance_id)
             .await?
@@ -814,6 +912,13 @@ where
         for key in &change.forget {
             env.remove(key);
         }
+        let keys: Vec<&str> = change
+            .set
+            .keys()
+            .chain(&change.forget)
+            .map(String::as_str)
+            .collect();
+        held_paths::settle(change.instance_id, &keys).await?;
         env.extend(change.set);
         record().await?;
         idb::set_environment(change.instance_id, &env, Utc::now()).await?;
@@ -1045,12 +1150,15 @@ mod tests {
             access: json!({"endpoints": []}),
             restore_autostart: false,
         };
-        let p = change.params(&stored);
+        let p = change.params_for(&stored, &[], &change.access, None);
         assert_eq!(p["access"], json!({"endpoints": []}));
         // A development container is the node's default target; a production Instance names its flavor.
         assert!(p.get("flavor").is_none());
         change.production = true;
-        assert_eq!(change.params(&stored)["flavor"], "production");
+        assert_eq!(
+            change.params_for(&stored, &[], &change.access, None)["flavor"],
+            "production"
+        );
         assert_eq!(
             p["environment"]["set"],
             json!([{"key": "REVERB_HOST", "value": "reverb.orbit"}])

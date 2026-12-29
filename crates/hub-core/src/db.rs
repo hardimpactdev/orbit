@@ -13,6 +13,7 @@ use crate::realtime::{self, Record};
 pub mod access;
 pub mod actions;
 pub mod activities;
+pub mod address_waits;
 pub mod annotation_assets;
 pub mod annotations;
 pub mod broker;
@@ -28,6 +29,7 @@ pub mod extensions;
 pub mod firewall;
 pub mod github;
 pub mod github_auth;
+pub mod held_paths;
 pub mod hub_key;
 pub mod hub_names;
 pub mod hub_rename;
@@ -290,6 +292,7 @@ pub async fn reenroll_node_with_settings(
     let settings_json = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     crate::db::transaction(async |_| {
+        address_waits::moves(name, wireguard_ip).await?;
         sql("UPDATE nodes SET host = ?2, nats_key = NULL, offline_since = NULL, settings = ?3, wireguard_ip = ?4 WHERE name = ?1")?
             .bind(name)
             .bind(host)
@@ -406,6 +409,12 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
             .map(|addresses| serde_json::from_str(&addresses))
             .transpose()
             .map_err(|e| invalid(&e))?,
+        access: firewall::access(&r.try_get::<String>(21)?)?,
+        exposures: r
+            .try_get::<Option<String>>(22)?
+            .map(|digest| digest.parse())
+            .transpose()
+            .map_err(|e: &str| invalid(&e))?,
     })
 }
 
@@ -432,7 +441,7 @@ fn node_row(r: &Row) -> Result<Node> {
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, firewall_access, firewall_exposures FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -449,7 +458,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, firewall_access, firewall_exposures FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -1247,6 +1256,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         return Ok(());
     }
     schedules::finish_operation_run(op).await?;
+    crate::firewall::exposures::refresh_after_commit(held_paths::end(op.id).await?).await?;
     // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
     if let Some(settled) = op.status.settled_phase() {
         sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?

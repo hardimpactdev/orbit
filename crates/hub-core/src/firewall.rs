@@ -11,8 +11,11 @@
 //! `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts` and `FirewallRuleOrder`, all on
 //! the Rust migration branch (`e3644ad`) of hardimpactdev/orbit.
 
+pub mod exposures;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fake;
+pub mod paths;
+pub mod preview;
 pub mod snapshot;
 
 use std::net::IpAddr;

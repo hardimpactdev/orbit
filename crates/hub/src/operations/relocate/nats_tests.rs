@@ -282,6 +282,8 @@ struct Restart {
     key: String,
     agent: Arc<Agent>,
     host: Arc<FakeHost>,
+    /// The nodes with strict access.
+    strict: &'static [&'static str],
 }
 
 impl Restart {
@@ -296,6 +298,14 @@ impl Restart {
             key: Encrypter::generate_key(Cipher::Aes256Cbc),
             agent,
             host,
+            strict: &[],
+        }
+    }
+
+    /// The strict nodes' agents say what they can render, as their first reports do.
+    async fn announce(&self, s: &TestState) {
+        for node in self.strict {
+            orbit_hub_core::firewall::fake::announce_strict(s, node).await;
         }
     }
 
@@ -307,6 +317,10 @@ impl Restart {
             let s = state(&app).await;
             set_test_host(&s, self.host.clone());
             fleet(&self.agent, local).await;
+            for node in self.strict {
+                self.agent.keep_firewall(node, Default::default());
+            }
+            self.announce(&s).await;
             let (status, reply) = relocate(&s, if local { SERVING } else { "src" }).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
             assert_eq!(reply["data"]["kind"], "node.role_relocate", "{reply}");
@@ -363,6 +377,7 @@ impl Restart {
                     .await
                     .unwrap();
             }
+            self.announce(&s).await;
             crate::operations::resume(&s).await.unwrap();
             work(&s).await
         }))
@@ -476,6 +491,88 @@ fn nats_relocate_resumes_cleanly_after_the_hub_restart_from_a_managed_source() {
         assert_eq!(run.host.restarts.load(Ordering::SeqCst), 1);
         assert_key_never_recorded(&run.agent).await;
     });
+}
+
+/// Between a source and a destination with strict access, the store's port is open to the destination alone and only while
+/// the store moves, and the destination admits the fleet before it takes over.
+#[test]
+fn nats_relocate_opens_the_handoff_and_the_new_broker_before_it_uses_them() {
+    let mut run = Restart::new(agent(OK), |_| FakeHost::managed());
+    run.strict = &["src", "dst"];
+    let id = run.first(false);
+    let handoff = "broker-handoff-4290-tcp-wireguard";
+    let broker = "broker-4222-tcp-wireguard";
+    let runs = run.agent.runs();
+    let at = |node: &str, kind: &str| {
+        let found = runs.iter().position(|r| r.node == node && r.kind == kind);
+        found.unwrap_or_else(|| panic!("{node}: {kind}"))
+    };
+    // Where `node` first got a snapshot with this exposure, and who may use it.
+    let opens = |node: &str, name: &str| {
+        let sent = runs.iter().enumerate().filter(|(_, r)| r.node == node);
+        let mut sent = sent.filter(|(_, r)| r.kind == action::FIREWALL_APPLY);
+        let (at, run) = sent
+            .find(|(_, r)| r.params["snapshot"]["exposures"].to_string().contains(name))
+            .unwrap_or_else(|| panic!("{node}: {name}"));
+        (at, run.params["snapshot"]["source_sets"][name].clone())
+    };
+    let (opened, consumers) = opens("src", handoff);
+    assert_eq!(consumers, json!([DESTINATION]));
+    assert!(opened < at("src", action::BROKER_HANDOFF_STAGE));
+    let (opened, consumers) = opens("dst", broker);
+    assert_eq!(
+        consumers,
+        Value::Null,
+        "everyone on WireGuard dials the broker"
+    );
+    assert!(opened < at("dst", action::HUB_SWITCH_EXECUTE));
+    assert!(opened < at("src", action::BROKER_SOURCE_FENCE));
+    let names = |node: &str| -> Vec<String> {
+        let held = run.agent.firewall(node, |f| f.held.clone()).unwrap();
+        held.exposures.into_iter().map(|e| e.name).collect()
+    };
+    assert!(!names("dst").contains(&handoff.to_owned()));
+    // The former broker keeps its port until the relocation ends.
+    assert!(names("src").contains(&broker.to_owned()));
+
+    run.again(async |s| {
+        let done = finished(s, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        orbit_hub_core::firewall::exposures::refresh(s, None).await;
+        assert_eq!(names("src"), Vec::<String>::new());
+        assert_eq!(names("dst"), [broker]);
+    });
+}
+
+/// A strict source that does not open the store's port stops the relocation before anything is staged.
+#[test]
+fn nats_relocate_fails_when_the_source_does_not_open_the_handoff() {
+    let agent = agent(OK);
+    let dir = std::env::temp_dir().join(format!("orbit-nats-strict-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let app = crate::app::testing_on(&dir.join("hub.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        set_test_host(&s, FakeHost::managed());
+        fleet(&agent, false).await;
+        agent.keep_firewall("src", Default::default());
+        agent.firewall("src", |f| f.fails = Some("firewall.apply_failed"));
+        orbit_hub_core::firewall::fake::announce_strict(&s, "src").await;
+        let (status, reply) = relocate(&s, "src").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+        assert_eq!(count(&agent, action::BROKER_HANDOFF_STAGE), 0);
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+        assert_eq!(
+            nats_holders().await,
+            [("src".to_owned(), "active".to_owned())]
+        );
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The local agentless serving Hub is the source: its side runs in-process on the real handoff primitives (masked,

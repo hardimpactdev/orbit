@@ -803,6 +803,17 @@ pub(super) async fn check_address_available(node: &str, address: &str) -> ApiRes
             "The WireGuard address conflicts with a staged VPN peer or hub.",
         ));
     }
+    let waiting = db::address_waits::waiting(address, node).await?;
+    if !waiting.is_empty() {
+        return Err(ApiError::conflict(
+            "node.wireguard_ip_held",
+            format!(
+                "WireGuard address {address} was another node's, and the firewall of {} may still admit it as that one. Wait until each confirms its new firewall, or choose another address.",
+                waiting.join(", ")
+            ),
+        )
+        .with_details(json!({"address": address, "waiting_nodes": waiting})));
+    }
     Ok(())
 }
 

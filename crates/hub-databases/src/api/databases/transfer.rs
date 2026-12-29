@@ -283,6 +283,14 @@ async fn server_params(plan: &Plan, node: &str, address: &str) -> Result<Value, 
 
 /// The export, its verified copy and the import, then the switch.
 async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
+    // Before anything stops on the source: a strict destination has to admit the Instances it will serve.
+    orbit_hub_core::firewall::paths::open_moving_server(
+        state,
+        plan.server_id,
+        &plan.destination,
+        &plan.address,
+    )
+    .await?;
     let receipt = load_step(STEP_EXPORT).await?;
     // Every release records this step before it sends the export.
     let under_way = load_step(STEP_EXPORT_STARTED).await?.is_some();

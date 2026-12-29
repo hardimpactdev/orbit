@@ -41,6 +41,8 @@ test(
       const flow = (flows: any, port: number) =>
         flows.items.filter((f: any) => f.source === w.ips[peer] && f.destination === w.ips[node] && f.port === port);
 
+      const preview = (name = node) => quiet(() => ok("GET", `/nodes/${name}/firewall-access`)).data;
+
       async function observes() {
         const before = { policy: policy(node), grants: grants(), reached: [host, published].map(reach) };
         expect(before.reached).toEqual([true, true]);
@@ -76,6 +78,12 @@ test(
           protocol: "tcp",
         });
         expect(JSON.stringify(first)).not.toContain("synthetic-secret");
+        // No record names either port, so strict access would close both. The preview says so and closes nothing.
+        const { access, closed_flows } = preview();
+        expect(access.current).toBe("legacy");
+        expect(closed_flows).toMatchObject({ status: "ok", error_code: null });
+        for (const port of [host, published])
+          expect(flow(closed_flows, port).map((f: any) => f.source_node)).toEqual([peer]);
         // Reading it changed neither the table, nor who may read the Node, nor what a peer reaches.
         expect({ policy: policy(node), grants: grants(), reached: [host, published].map(reach) }).toEqual(before);
         outcomes.push({ id: "observed", lane: "N", status: "ok", code: "flows" });
@@ -117,6 +125,11 @@ test(
         const { data } = call("GET", path("app-b"));
         expect(data.audit.flows).toMatchObject({ status: "error", error_code: "firewall_audit.observation_missing", items: null });
         expect(data.audit.rules.status).toBe("ok");
+        expect(preview("app-b").closed_flows).toMatchObject({
+          status: "unknown",
+          error_code: "firewall_audit.observation_missing",
+          items: null,
+        });
         outcomes.push({ id: "unread", lane: "N", status: "error", code: "firewall_audit.observation_missing" });
       }
 

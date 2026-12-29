@@ -1,0 +1,96 @@
+---
+title: "node:firewall-access:show"
+sidebarTitle: "node:firewall-access:show"
+openapi: "/openapi.json GET /api/v1/nodes/{node}/firewall-access"
+description: "See what strict access would open on a node, and which traffic it would close."
+---
+
+Check a Linux node before it gets [strict access](/architecture#legacy-and-strict-access). The Hub derives every port the node has to offer from its own records, compares them with your firewall rules, and names the WireGuard traffic seen on the node that nothing would admit any more. The request changes nothing.
+
+```bash
+curl -s "$HUB/api/v1/nodes/node-a/firewall-access"
+```
+
+```json
+{
+  "data": {
+    "node": "node-a",
+    "agent": { "state": "online", "since": null },
+    "access": {
+      "current": "legacy", "mode": "enforce", "wanted_revision": 14, "applied_revision": 14, "in_sync": true
+    },
+    "admin": [{ "node": "hub", "address": "10.44.0.1" }],
+    "exposures": [{
+      "name": "database-5432-tcp-wireguard-docker", "zone": "wireguard", "port": 5432, "protocol": "tcp",
+      "path": "docker", "destination": "10.44.0.5",
+      "consumers": [{ "node": "node-b", "address": "10.44.0.6" }],
+      "reasons": [{ "kind": "record", "name": "database server main" }],
+      "unfinished": false
+    }],
+    "rules": [{
+      "id": 12, "action": "allow", "port": "5432", "protocol": "tcp", "source": "any", "label": null,
+      "effects": [{ "exposure": "database-5432-tcp-wireguard-docker", "effect": "widens" }]
+    }],
+    "unfinished_rules": [],
+    "closed_flows": {
+      "status": "ok", "error_code": null, "complete": true, "observed_since": "2026-12-01T08:00:00Z",
+      "items": [{
+        "source": "10.44.0.9", "source_node": "node-c", "destination": "10.44.0.5", "port": 9000,
+        "protocol": "tcp", "interface": "orbit", "path": "host", "new_state_packets": 3,
+        "last_seen": "2026-12-28T10:00:00Z"
+      }]
+    }
+  }
+}
+```
+
+Each entry of `closed_flows.items` needs an explanation or a [firewall rule](/api/firewall-rule/create) before the node becomes strict. Orbit has no record that says why this traffic exists.
+
+## Who gets in
+
+`admin` lists the nodes that could reach SSH, over WireGuard only: the Hub's serving node and every node with a grant to it. No rule opens SSH to another node.
+
+`exposures` lists every other port. `consumers` names the nodes that may use it, or is null for everyone in the `zone`.
+
+| Port | Open to |
+| --- | --- |
+| Web ports of a node with a web role | WireGuard and the Instance bridge. On the LAN, the Router of its Cluster and ingress nodes. The internet only on an ingress node, or one that serves a public Route itself. |
+| Private DNS, the broker and the message bus | WireGuard, on the node with the role. |
+| Database servers | The nodes whose Instances attach one, worker nodes included, on the attached network. |
+| Published ports of Node Processes | The nodes whose Instances attach one, and those whose Routes proxy to one. |
+| Mailpit and Reverb | Development nodes, and the nodes whose Instances use that listener. |
+| Conn Server, `3773` TCP and UDP | The nodes in the node's `accessible_by`. |
+| Metrics exporters | The node that runs Prometheus, and the Hub. |
+| AI router | The nodes that send it model requests, and the Hub. |
+
+A rule names nodes, not Instances: all Instances on a node share its address. An Instance's own network access and the login of each service still apply.
+
+### Ports without a finished record
+
+`reasons` says what each port is for. A running Operation holds the path it is about to use (`operation`) and gives it back when it ends. `unfinished` is true when an attachment failed after it may have written the Instance's environment. The running app may use that path, so it stays open until you attach again with success or detach.
+
+## Your firewall rules
+
+`rules` holds the rules the node has, in the order it checks them. A rule `widens` an exposure when it lets others reach the port too, and `blocks` it when it keeps consumers out. A deny comes before every exposure, so a `blocks` is worth a look before the node becomes strict. A rule that changes no exposure has no effects; an allow for another port still opens that one.
+
+`unfinished_rules` holds the rules that failed or are still being changed. `on_node` says whether the node holds them now.
+
+## Traffic that would close
+
+`closed_flows` judges the flows of [`firewall:audit`](/api/firewall/audit#observed-flows). It covers WireGuard over IPv4 only, so check traffic from the LAN or the internet yourself. `complete` is false when flows can be missing. A path that nobody used since `observed_since` is not there either.
+
+When the node's flows cannot be read, `status` is `unknown`, `error_code` says why and `items` is null. That is not the same as an empty list, which says that every recorded flow stays open. The rest of the answer comes from the Hub and does not need the node.
+
+## Flow
+
+<div className="flow-at" data-chart="node/firewall-access-show"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No node has this name. |
+| `422` | `firewall_rule.platform_unsupported` | The node does not run Linux. |
+| `422` | `node.agent_required` | The node runs no agent, so Orbit keeps no firewall there. |
+| `500` | `internal` | The Hub could not read its records. |

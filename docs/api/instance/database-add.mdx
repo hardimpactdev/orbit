@@ -24,6 +24,12 @@ description: "Attach a database connection to an Instance and write its environm
 
 The `.env` edit updates existing keys in place, appends missing keys at the end, preserves values containing `${...}` references, and keeps every other byte, owner, and file mode intact.
 
+## A node with strict access
+
+The database server's node may have [strict access](/architecture#legacy-and-strict-access). Orbit then opens its firewall to the Instance's nodes before it writes the environment. When the node does not confirm that, the Operation fails with `firewall.path_not_open` and changes nothing.
+
+An attach that fails after it may have written `.env` keeps its path open, because the running app may already use it. [`node:firewall-access:show`](/api/node/firewall-access-show) shows the path as `unfinished` until you attach again with success or detach.
+
 ## Flow
 
 <div className="flow-at" data-chart="instance/database-add"></div>

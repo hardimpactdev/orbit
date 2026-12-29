@@ -229,6 +229,22 @@ pub struct OfflineCommand {
     pub run: fn(Connection, Vec<OsString>) -> BoxFuture<'static, laravel::Result<String>>,
 }
 
+/// A TCP port of a node that an extension's services answer on over `WireGuard`, and who uses it. A strict node opens it to
+/// them alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeExposure {
+    /// The node that answers.
+    pub node: String,
+    /// What answers there, such as `node-exporter`: 1 to 30 lowercase letters, digits and inner hyphens.
+    pub service: &'static str,
+    /// The port the consumers dial. For a container it is the published one.
+    pub port: u16,
+    /// The nodes that use it.
+    pub consumers: Vec<String>,
+    /// Whether the Hub itself uses it.
+    pub hub: bool,
+}
+
 /// A Hub-local job scheduled by an extension.
 #[derive(Debug)]
 pub struct ScheduledWork {
@@ -351,6 +367,17 @@ pub trait Extension: Send + Sync + 'static {
     /// for the hook in a background task, so it may wait for the extension's own locks.
     fn copy_admission_may_have_reopened(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// The node ports this extension's services use now, from its own records. `nodes` are all nodes. The Hub asks only
+    /// while the switch is on, and again every few seconds: an answer leaves out what is no longer used. After an error
+    /// the nodes keep what they have. An extension opens a port it has yet to record with
+    /// [`Host::open_node_exposures`].
+    fn node_exposures<'a>(
+        &'a self,
+        _nodes: &'a [NodeFacts],
+    ) -> BoxFuture<'a, HostResult<Vec<NodeExposure>>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// The VM templates new VMs of this extension are cloned from. The Hub keeps them on the approved provider

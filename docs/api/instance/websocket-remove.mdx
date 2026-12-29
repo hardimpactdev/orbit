@@ -36,7 +36,7 @@ description: "Detach a WebSocket app from an Instance and remove its Reverb keys
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
-| `404` | `websocket.attachment_missing` | This WebSocket app is not attached to the Instance. |
+| `404` | `websocket.attachment_missing` | This WebSocket app is not attached to the Instance. An attach that failed after it may have written `.env` can be detached too. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running. |
 | `409` | `process.target_inactive` | The development Instance is asleep. The change does not wake it: run [`instance:wake`](/api/instance/wake) first. |

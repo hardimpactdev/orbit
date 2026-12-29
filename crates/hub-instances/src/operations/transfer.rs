@@ -491,6 +491,7 @@ async fn before_cutover<'a>(
     let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
         .await
         .map_err(attach::NodeRenderError::into_op_error)?;
+    orbit_hub_core::firewall::paths::open_access(state, &plan.destination, &dest_access).await?;
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {

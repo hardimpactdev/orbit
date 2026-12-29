@@ -57,6 +57,7 @@ pub async fn insert_operator_node(
 
 /// Sets the identity of a node. An operator node is reached at its WireGuard address.
 pub async fn set_address(node: &str, address: Option<&str>) -> Result<()> {
+    super::address_waits::moves(node, address).await?;
     sql("UPDATE nodes SET wireguard_ip = ?2, host = CASE WHEN agent = 0 THEN COALESCE(?2, host) ELSE host END
          WHERE name = ?1")?
         .bind(node)

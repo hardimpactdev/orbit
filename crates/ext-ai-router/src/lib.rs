@@ -30,7 +30,7 @@ use laravel::{
 };
 use orbit_extension::{
     Api, ApprovedModel, ApprovedModels, EncryptedColumn, EncryptedTable, Extension, Host,
-    HostResult, NewModel, Registry, ScheduledWork,
+    HostResult, NewModel, NodeExposure, NodeFacts, Registry, ScheduledWork,
 };
 
 const SLUG: &str = "ai-router";
@@ -128,6 +128,19 @@ impl Extension for AiRouter {
     fn node_converged<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             node_access::converged(&*node_access().await?, &*host().await?, node).await
+        })
+    }
+
+    fn node_exposures<'a>(
+        &'a self,
+        nodes: &'a [NodeFacts],
+    ) -> BoxFuture<'a, HostResult<Vec<NodeExposure>>> {
+        Box::pin(async {
+            Ok(runtime::load_config(&*host().await?)
+                .await?
+                .map_or_else(Vec::new, |config| {
+                    node_access::exposures(&config.url, nodes)
+                }))
         })
     }
 

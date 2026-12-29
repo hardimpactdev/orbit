@@ -39,6 +39,10 @@ sequenceDiagram
     %%> - records `instance.database_add` as `running`; does not save the attachment or keys yet
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    Note over G: Open the way to the database server<br/>firewall exposure held by the Operation
+    %%> What it does:
+    %%> - for each node of the Instance, its worker node included, that does not run the database server itself: records the path in the database server node's firewall exposures for as long as the Operation runs
+    %%> - on a database server node with strict access, waits until the node reports the firewall revision that opens it; without that the Operation fails with `firewall.path_not_open`, before the environment changes
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders · <op>.instance.connection-environment.instance-<id>
     %%> What it does:
     %%> - publishes the container ACL endpoints (bridge address on the same node, else the server node's private address) and the six `<PREFIX>_*` keys (`_CONNECTION` as `pgsql`, `mysql`, or `redis`, `_HOST`, `_PORT`, `_DATABASE`, `_USERNAME`, `_PASSWORD`) as a sealed NATS JetStream order, adding `flavor: "production"` for production Instances (5 min timeout)
@@ -74,6 +78,8 @@ sequenceDiagram
       G->>D: Mark Operation failed<br/>nothing recorded
       %%> Result:
       %%> - records no attachment or keys, so the caller can run the same call again
+      %%> - the path that the Operation opened closes with it, also when a Hub restart ends it
+      %%> - except once the node may have written `.env`: the path then stays open and unfinished, because the running app may use it, until a repeat succeeds or a detach takes the values out again
     end
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}

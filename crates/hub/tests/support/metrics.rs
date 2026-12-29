@@ -707,6 +707,68 @@ async fn metrics_discovers_an_offline_agentless_exporter_and_checks_its_endpoint
         .assert_json_path("data.exporters.0.node_exporter", "missing");
 }
 
+/// The names of the exposures `EXPORTER` holds for Metrics, with who may use each one.
+fn metrics_exposures(agent: &Agent) -> Vec<(String, Vec<String>)> {
+    let held = agent.firewall(EXPORTER, |f| f.held.clone()).unwrap();
+    let ours = held.exposures.iter().filter(|e| {
+        ["node-exporter", "cadvisor", "caddy-metrics"]
+            .iter()
+            .any(|service| e.name.starts_with(service))
+    });
+    ours.map(|e| {
+        let set = held.source_sets[&e.name].iter();
+        (e.name.clone(), set.map(ToString::to_string).collect())
+    })
+    .collect()
+}
+
+/// A strict node admits Prometheus and the Hub to its exporter before the Hub probes it, and only while Metrics is on.
+#[laravel::test(app = testing_exporters)]
+async fn metrics_exporter_enrolls_and_answers_on_a_strict_node(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.keep_firewall(EXPORTER, fake::Node::default());
+    fake::announce_strict(&state, EXPORTER).await;
+    refresh(&state, None).await;
+    assert_eq!(metrics_exposures(agent), []);
+
+    let (port, server) = start_exporter("text/plain; version=0.0.4; charset=utf-8").await;
+    let input = json!({"mode": "external", "port": port});
+    let put = || app.request(Method::PUT, EXPORTERS).json(input.clone());
+    agent.firewall(EXPORTER, |f| f.fails = Some("firewall.apply_failed"));
+    let refused = accepted(&put().await);
+    let failed = outcome(&app, &refused, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = refused["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+
+    agent.firewall(EXPORTER, |f| f.fails = None);
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    let admitted = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let open = vec![(format!("node-exporter-{port}-tcp-wireguard"), admitted)];
+    assert_eq!(metrics_exposures(agent), open);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+    // The exporter's own record keeps it open once the Operation ended.
+    refresh(&state, None).await;
+    assert_eq!(metrics_exposures(agent), open);
+
+    db::extensions::set("metrics", false).await.unwrap();
+    refresh(&state, None).await;
+    assert_eq!(metrics_exposures(agent), []);
+    server.abort();
+}
+
 #[laravel::test(app = testing_exporters)]
 async fn metrics_switches_between_docker_and_external_exporters(app: Application) {
     let _grafana = Grafana::start(&app, false).await;

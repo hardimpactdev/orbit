@@ -123,7 +123,7 @@ A second table, `inet orbit_firewall_observe`, records which peer reached which 
 
 #### Legacy and strict access
 
-A snapshot's `access` says what the node's own policy opens beside the operator rules. The Hub sends `legacy`, and a missing `access` means the same. A legacy table ignores source sets and exposures.
+A snapshot's `access` says what the node's own policy opens beside the operator rules. Every node starts with `legacy`, and a missing `access` means the same. A legacy table ignores source sets and exposures. The Hub sends them anyway, so [`node:firewall-access:show`](/api/node/firewall-access-show) can tell what a node would open and close before its access changes.
 
 A `strict` table closes everything but what is declared:
 
@@ -142,6 +142,15 @@ Both keep loopback, established connections, ICMP, DHCP, WireGuard UDP on the hu
 - **Zones.** A zone is an interface: `wireguard`, `incus` (the Instance bridge), `cluster_lan` (the one that holds the node's recorded `lan_address`) or `wan` (the one of the default route, looked up apart for IPv4 and IPv6). On a node with one network card, `cluster_lan` and `wan` are the same interface, so name a source or a destination to keep a LAN exposure off the internet. Any other interface is in no zone, and strict opens no exposure there.
 - **When zones are looked up.** The agent resolves them when it applies a snapshot, and when an operator converges the node. It saves them with the confirmed policy, so a reboot or a lost route does not change the table.
 - **What is refused.** A strict snapshot with an empty `admin` set, an unknown set name or a zone without an interface is refused before the kernel changes. On a shared host with an active `ufw`, access has no effect: `ufw` decides there.
+
+##### What the Hub declares
+
+The Hub derives source sets and exposures from its own records: grants, roles, Clusters, Routes, attachments and enabled extensions. [Who gets in](/api/node/firewall-access-show#who-gets-in) lists them.
+
+- **Kept current.** Every five seconds the Hub derives all nodes again and compares each with what it numbered last. Only a node whose content changed gets a new revision. A node that is away gets it with its next report.
+- **Opened before use.** An Operation that is about to use a new path records it first, and it ends with the Operation. On a strict node the Operation waits until the node reports the revision that opens the path, and otherwise fails with `firewall.path_not_open`. Attachments, deploys, transfers, Routes, exporter setup and broker relocation all do this.
+- **An unfinished attachment.** An attachment that fails after it may have written an Instance's environment keeps its path until a repeat succeeds or a detach takes the values out.
+- **Freed addresses.** A node that is removed or gets another WireGuard address leaves every set. No other node can take the address until every strict node has confirmed a revision without it (`node.wireguard_ip_held`).
 
 #### Temporary grants
 

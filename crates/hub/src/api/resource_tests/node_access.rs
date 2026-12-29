@@ -1555,6 +1555,26 @@ async fn rotating_a_wireguard_key_revokes_the_node_identity(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn a_firewall_preview_needs_a_grant_to_its_node(app: Application) {
+    let now = Utc::now();
+    for (node, address) in [("sabre", "10.0.0.7"), ("shark", "10.0.0.8")] {
+        db::insert_node(node, address, &[], now).await.unwrap();
+    }
+    operator(&app, "nick", &MAC.to_string(), "macos").await;
+    grant(&app, "sabre", "nick").await;
+    let read = async |node: &str| {
+        let path = format!("/api/v1/nodes/{node}/firewall-access");
+        from(&app, MAC, Method::GET, &path).await
+    };
+    let (status, body) = read("shark").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "node_access.required");
+    let (status, body) = read("sabre").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["closed_flows"]["error_code"], "node.offline");
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn a_firewall_audit_needs_a_grant_to_its_node(app: Application) {
     let now = Utc::now();
     for (node, address) in [("sabre", "10.0.0.7"), ("shark", "10.0.0.8")] {

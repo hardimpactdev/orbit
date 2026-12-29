@@ -244,7 +244,22 @@ mod tests {
             .await
             .unwrap();
         db::set_nats_key("mini", "its key").await.unwrap();
-        // A later column of the same table, so that both come back in their order.
+        // The later columns of the same table, so that all come back in their order.
+        for column in ["firewall_sources", "firewall_exposures", "firewall_access"] {
+            run(Box::leak(
+                format!("ALTER TABLE nodes DROP COLUMN {column}").into_boxed_str(),
+            ))
+            .await;
+        }
+        for table in [
+            "wireguard_address_waits",
+            "firewall_held_paths",
+            "instance_unfinished_environments",
+        ] {
+            run(Box::leak(format!("DROP TABLE {table}").into_boxed_str())).await;
+        }
+        run("DELETE FROM migrations WHERE migration = '2026_12_29_100000_firewall_exposures'")
+            .await;
         run("ALTER TABLE nodes DROP COLUMN firewall_peer_addresses").await;
         run("DELETE FROM migrations WHERE migration = '2026_12_28_990000_firewall_peer_addresses'")
             .await;

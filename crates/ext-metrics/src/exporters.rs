@@ -11,7 +11,7 @@ use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
     CADDY_METRICS_PORT, CaddyMetricsListener, DockerProcess, DockerRestart, DockerStartup,
     DockerVolume, ExporterConverge, HOST_ROOT, Host, HostInspection, HostResult,
-    NODE_EXPORTER_PORT, NodeFacts, Refusal, StartProcess,
+    NODE_EXPORTER_PORT, NodeExposure, NodeFacts, Refusal, StartProcess,
 };
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -261,6 +261,46 @@ pub(super) async fn disable(
     .await
 }
 
+/// The ports of `placement` that Prometheus on `scraper` reads and the Hub probes. Caddy's own metrics are for Prometheus
+/// alone.
+fn exposed(placement: &Exporters, scraper: Option<&str>) -> Vec<NodeExposure> {
+    let expose = |service, port, hub| NodeExposure {
+        node: placement.node.clone(),
+        service,
+        port,
+        consumers: scraper.map(str::to_owned).into_iter().collect(),
+        hub,
+    };
+    let mut out = vec![expose("node-exporter", placement.port, true)];
+    if placement.docker_available || placement.mode == ExporterMode::Docker {
+        out.push(expose("cadvisor", CADVISOR_PORT, true));
+    }
+    out.extend(
+        placement
+            .caddy_metrics_port
+            .map(|port| expose("caddy-metrics", port, false)),
+    );
+    out
+}
+
+/// The ports of every enabled exporter.
+pub(super) async fn exposures(db: &Connection) -> HostResult<Vec<NodeExposure>> {
+    let scraper = store::stack(db).await?.map(|stack| stack.node);
+    Ok(store::exporters(db)
+        .await?
+        .iter()
+        .filter(|placement| placement.enabled)
+        .flat_map(|placement| exposed(placement, scraper.as_deref()))
+        .collect())
+}
+
+/// Opens the ports of an exporter that is about to be probed or read, before it is recorded.
+async fn open(host: &dyn Host, db: &Connection, placement: &Exporters) -> HostResult<()> {
+    let scraper = store::stack(db).await?.map(|stack| stack.node);
+    host.open_node_exposures(exposed(placement, scraper.as_deref()))
+        .await
+}
+
 fn not_found(node: &str) -> Refusal {
     Refusal::new(404, "not_found", format!("Node {node} not found."))
 }
@@ -301,6 +341,8 @@ async fn select_external(
         // cleanup before probing to avoid mistaking that managed exporter for an external one.
         uninstall(host, old).await?;
     }
+    let mut selected = placement(node, address, ExporterMode::External, port);
+    open(host, db, &selected).await?;
     let unavailable = || {
         Refusal::conflict(
             "metrics.exporter_not_running",
@@ -312,7 +354,6 @@ async fn select_external(
     if !matches!(probe(&client, endpoint).await, Runtime::Running) {
         return Err(unavailable());
     }
-    let mut selected = placement(node, address, ExporterMode::External, port);
     if let Some(old) = &existing {
         if same_managed_endpoint.is_none() {
             uninstall(host, old).await?;
@@ -339,6 +380,7 @@ async fn install_docker(
         }
         selected.deployment = old.deployment;
     }
+    open(host, db, &selected).await?;
     store::select_exporters(db, &selected).await?;
     for exporter in Exporter::ALL {
         let running = match exporter {
@@ -405,11 +447,12 @@ async fn converge_host(
             },
         )
         .await?;
-    verify_native_exporter(node, SocketAddrV4::new(address, port)).await?;
     selected.docker_available = result.docker_available;
     selected.caddy_metrics_port = caddy_metrics
         .filter(|_| result.caddy_metrics_configured)
         .map(|listener| listener.port);
+    open(host, db, &selected).await?;
+    verify_native_exporter(node, SocketAddrV4::new(address, port)).await?;
     if result.docker_available
         && existing.as_ref().is_some_and(|old| {
             old.address != address || (old.mode == ExporterMode::Host && !old.docker_available)
@@ -445,6 +488,11 @@ async fn configure_listener(
     selected: &mut Exporters,
     listener: Option<CaddyMetricsListener>,
 ) -> HostResult<()> {
+    if let Some(listener) = listener {
+        let mut wanted = selected.clone();
+        wanted.caddy_metrics_port = Some(listener.port);
+        open(host, db, &wanted).await?;
+    }
     let configured = host
         .metrics_caddy_configure(&selected.node, listener)
         .await?;

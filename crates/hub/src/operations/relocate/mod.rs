@@ -36,6 +36,7 @@ use crate::{
     db::{self, Operation},
     locks::Claim,
 };
+use orbit_hub_core::firewall::paths;
 
 pub use orbit_hub_core::operations::kinds::ROLE_RELOCATE as KIND;
 
@@ -384,6 +385,10 @@ impl Movement {
             require_online(state, to).await?;
         }
         record_step(PREPARING, &json!({})).await?;
+        if self.playbook.moves_row() {
+            // The role is on record at one end only. Until the relocation ends its ports are open at both.
+            paths::open_moving_role(state, role, from, to).await?;
+        }
         let target = if self.playbook.installs_role() {
             self.playbook.install(self).await?
         } else {

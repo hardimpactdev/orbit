@@ -760,8 +760,10 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                     change: None,
                     stale: n.firewall_stale != 0,
                     conflict: n.firewall_conflict != 0,
-                    // What clients see of a node says nothing about them.
+                    // What clients see of a node says nothing about these.
                     peer_addresses: Default::default(),
+                    access: Default::default(),
+                    exposures: None,
                 },
             };
             let newest = state.node_states.newest(&n.name);

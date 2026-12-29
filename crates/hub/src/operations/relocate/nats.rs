@@ -54,12 +54,13 @@ use crate::{
     db::{self, broker as bdb},
     operations::{JobError, JobResult, db_err, load_step, record_step, send_step},
 };
+use orbit_hub_core::firewall::paths;
 
 /// The `nats` relocation playbook.
 pub(crate) struct Nats;
 
-/// The source's HTTPS listener for the staged pull, on its WireGuard address. The WireGuard interface accepts every
-/// peer, and the listener answers only the destination.
+/// The source's HTTPS listener for the staged pull, on its WireGuard address. The listener answers only the
+/// destination, and a source with strict access opens the port to it alone while the store moves.
 pub const HANDOFF_PORT: u16 = 4290;
 
 /// How long the fleet's staged switch, and the staged transfer, stay authorized: the store must move and the restarted
@@ -316,6 +317,7 @@ async fn transfer(m: &Movement) -> JobResult {
         deadline,
         side,
     };
+    paths::open_handoff(&m.state, &m.from, &m.to, HANDOFF_PORT).await?;
     let source = once(SOURCE_STAGED, async {
         let stage = stage(BrokerHandoffSide::Source {
             listen: plan.listen(),
@@ -494,6 +496,8 @@ async fn retire(m: &Movement) -> JobResult {
         Ok(json!({"agents": plan.agents}))
     })
     .await?;
+    // The destination pulled the store, and every agent answers over its broker now.
+    paths::close(&m.state, paths::HANDOFF).await?;
     once(FIREWALL, hub_firewall(m)).await?;
     once(RETIRED, async {
         let retired = if m.local_source {

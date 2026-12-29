@@ -508,6 +508,7 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
             .await
             .map_err(|e| format!("role {role}: {e}"))?
     {
+        orbit_hub_core::firewall::paths::open_mail(state, node).await?;
         params["mail_target"] = json!(target);
     }
     // The role being added counts: its Caddy needs the PKI from its first install.

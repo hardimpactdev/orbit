@@ -249,6 +249,10 @@ async fn plan(
             "required": s.required, "inputs": s.inputs})
     };
     let before = release_before_steps(&root, relative, before.into_iter().map(step).collect());
+    let access = super::attach::current_access(i, &state.domain_suffix)
+        .await
+        .map_err(db_err)?;
+    orbit_hub_core::firewall::paths::open_access(state, &i.node, &access).await?;
     Ok(json!({
         "flavor": "production",
         "instance_id": i.id,
@@ -268,7 +272,7 @@ async fn plan(
         "after_steps": after.into_iter().map(step).collect::<Vec<_>>(),
         "processes": jobs::instance_params(&prepared.records),
         "schedules": schedules::release_definitions(i, p).await?,
-        "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
+        "access": access,
         "runtime": super::instances::runtime_selection(i).await?,
     }))
 }
@@ -993,15 +997,18 @@ async fn release_split(
             super::attach::current_access_for_node(i, &i.node, &state.domain_suffix)
                 .await
                 .map_err(db_err)?;
-        let web_access = split_services::merge_web_access(
-            web_base_access,
+        let web_env = split_services::web_environment(
+            &i.environment,
             i.id,
             &state.domain_suffix,
             peers.worker_peer_v4,
             &exposed_services,
         );
-        let web_env = split_services::web_environment(
-            &i.environment,
+        for (node, access) in [(worker_node, &worker_access), (&*i.node, &web_base_access)] {
+            orbit_hub_core::firewall::paths::open_access(state, node, access).await?;
+        }
+        let web_access = split_services::merge_web_access(
+            web_base_access,
             i.id,
             &state.domain_suffix,
             peers.worker_peer_v4,

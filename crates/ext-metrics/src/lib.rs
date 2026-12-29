@@ -10,9 +10,11 @@ mod workload;
 
 use std::{future::Future, pin::Pin};
 
+use futures::future::BoxFuture;
 use laravel::db::Migrations;
 use orbit_extension::{
-    Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, Refusal, Registry,
+    Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, NodeExposure, NodeFacts,
+    Refusal, Registry,
 };
 
 const SLUG: &str = "metrics";
@@ -84,6 +86,22 @@ impl Extension for Metrics {
                 )
             })?;
             exporters::auto_enroll(&*host, node).await
+        })
+    }
+
+    fn node_exposures<'a>(
+        &'a self,
+        _nodes: &'a [NodeFacts],
+    ) -> BoxFuture<'a, HostResult<Vec<NodeExposure>>> {
+        Box::pin(async {
+            let host = laravel::resolve::<dyn Host>().await.map_err(|_| {
+                Refusal::new(
+                    500,
+                    "metrics.host_unavailable",
+                    "The Metrics host is unavailable.",
+                )
+            })?;
+            exporters::exposures(&host.database()?).await
         })
     }
 

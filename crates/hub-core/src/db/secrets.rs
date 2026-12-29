@@ -22,6 +22,7 @@ const CORE_TABLES: &[EncryptedTable] = &[
     EncryptedTable::new("database_users", &[Text("password")]),
     EncryptedTable::new("websocket_apps", &[Text("secret")]),
     EncryptedTable::new("instance_environment", &[Text("value")]),
+    EncryptedTable::new("instance_unfinished_environments", &[Text("written")]),
     EncryptedTable::new("project_setup_steps", &[Text("command")]),
     EncryptedTable::new("instance_deploy_steps", &[Text("command")]),
     EncryptedTable::new("schedules", &[Text("command")]),

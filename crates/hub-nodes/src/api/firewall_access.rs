@@ -1,0 +1,85 @@
+//! `node:firewall-access:show`: what strict access would open and close on one node.
+//!
+//! `GET /nodes/{node}/firewall-access` derives the node's source sets and exposures from the Hub's records, as its next
+//! snapshot carries them, and reads its audit (`firewall.audit`) for the flows that strict access would end. It changes
+//! nothing. Without the audit the rest still answers, and the flows are `unknown`.
+
+use std::collections::BTreeSet;
+
+use axum::{Json, extract::Path, http::StatusCode};
+use laravel::container::Inject;
+use serde_json::{Value, json};
+
+use super::{ApiError, ApiResult, data, nodes::find_node};
+use crate::firewall::exposures::Records;
+use crate::firewall::{NodePorts, preview};
+use crate::{AppState, db, operations::firewall as jobs};
+
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get(
+        "node:firewall-access:show",
+        "/nodes/{node}/firewall-access",
+        show,
+    );
+}
+
+async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Json<Value>> {
+    let n = find_node(&node).await?;
+    super::require_linux(&n, "firewall_rule.platform_unsupported", "firewall access")?;
+    if !n.agent {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "node.agent_required",
+            format!(
+                "Node {} runs no agent, so Orbit keeps no firewall there.",
+                n.name
+            ),
+        ));
+    }
+    let internal =
+        |error: String| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error);
+    let records = Records::load(&state, None)
+        .await
+        .map_err(|e| internal(e.to_string()))?;
+    let audit = jobs::audit(&state, &n.name).await.map_err(internal)?;
+    let reported = state
+        .node_states
+        .newest(&n.name)
+        .and_then(|(report, _)| report.firewall.clone());
+    let ports = NodePorts::for_node(&db::firewall::node_add_input(&n.name).await?, &n.settings);
+    let listeners = [
+        state.firewall_ports.transport().wireguard,
+        reported.as_ref().and_then(|f| f.wireguard_listen_port),
+    ];
+    let floor = preview::Floor {
+        ssh: BTreeSet::from([22, ports.ssh]),
+        wireguard: listeners.into_iter().flatten().map(|p| p.get()).collect(),
+    };
+    let mut out = preview::of(
+        &n,
+        &records.derive(&n),
+        db::firewall::list(Some(&n.name)).await?,
+        &floor,
+        audit
+            .as_ref()
+            .map(|audit| &audit.flows)
+            .map_err(String::as_str),
+        &records.names(),
+    );
+    let numbered = &n.firewall;
+    let applied = reported.as_ref().and_then(|f| f.applied);
+    out["node"] = json!(n.name);
+    out["agent"] = state.presence.of(&n).agent_json();
+    out["access"] = json!({
+        "current": numbered.access,
+        "mode": reported.as_ref().map(|f| f.mode),
+        "wanted_revision": numbered.wanted.map(|wanted| wanted.revision),
+        "applied_revision": applied.map(|applied| applied.revision),
+        "in_sync": numbered.wanted.is_some() && applied == numbered.wanted,
+    });
+    Ok(data(out))
+}
+
+#[cfg(test)]
+#[path = "firewall_access_tests.rs"]
+mod tests;

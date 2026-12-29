@@ -459,6 +459,9 @@ pub fn serve(
                     let state = (*state).clone();
                     async move { crate::vpn::refresh_peers(&state).await }
                 });
+                laravel::task::spawn(orbit_hub_core::firewall::exposures::supervise(
+                    (*state).clone(),
+                ));
                 // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
                 laravel::task::spawn(operations::clusters::resume_router_lan_changes(
                     (*state).clone(),

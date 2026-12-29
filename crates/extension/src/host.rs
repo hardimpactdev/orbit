@@ -1201,6 +1201,12 @@ pub trait Host: Transactions {
         &'a self,
         process: &'a ProcessFacts,
     ) -> BoxFuture<'a, HostResult<Option<String>>>;
+    /// Opens node ports for the running Operation before it uses them, and waits until each strict node they are on said
+    /// that it did. They close with the Operation, unless [`crate::Extension::node_exposures`] names them by then.
+    fn open_node_exposures(
+        &self,
+        exposures: Vec<crate::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Applies the node's native host exporter and optional Caddy listener.
     fn metrics_exporter_converge<'a>(
         &'a self,

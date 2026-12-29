@@ -17,7 +17,7 @@ use orbit_ai_forwarder::{
     AccessChange, AccessState, AccessUpdate, AccessVersion, HeldCredential, SealedRouter,
     access_changed, access_subject, access_updates,
 };
-use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
+use orbit_extension::{Host, HostResult, NodeExposure, NodeFacts, Refusal};
 use orbit_hub_core::AppState;
 use orbit_hub_core::asks::Failure;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
@@ -461,6 +461,33 @@ pub(crate) fn holds_key(node: &NodeFacts) -> bool {
     linux_app_dev(node) || node.platform == "macos"
 }
 
+/// The router's port on the node whose `WireGuard` address its URL names, for the nodes that forward model requests and for
+/// the Hub, which collects from it. A router behind a name is a Route's, whose node has the web ports open.
+pub(crate) fn exposures(url: &str, nodes: &[NodeFacts]) -> Vec<NodeExposure> {
+    let endpoint = reqwest::Url::parse(url).ok().and_then(|url| {
+        let address: std::net::Ipv4Addr = url.host_str()?.parse().ok()?;
+        Some((address, url.port_or_known_default()?))
+    });
+    let Some((address, port)) = endpoint else {
+        return Vec::new();
+    };
+    nodes
+        .iter()
+        .filter(|node| node.wireguard_address == Some(address))
+        .map(|node| NodeExposure {
+            node: node.name.clone(),
+            service: crate::SLUG,
+            port,
+            consumers: nodes
+                .iter()
+                .filter(|sender| crate::forwarding::forwards_models(sender))
+                .map(|sender| sender.name.clone())
+                .collect(),
+            hub: true,
+        })
+        .collect()
+}
+
 fn unavailable() -> Refusal {
     Refusal::new(
         503,
@@ -491,6 +518,31 @@ mod tests {
             max_concurrent_vms: 2,
             task_instances: None,
             task_slots: None,
+        }
+    }
+
+    #[test]
+    fn the_router_port_opens_to_the_nodes_that_forward_models_and_the_hub() {
+        let mut router = node("linux", &["app-prod"]);
+        router.name = "router".into();
+        router.wireguard_address = Some([10, 44, 0, 9].into());
+        let mut dev = node("linux", &["app-dev"]);
+        dev.name = "dev".into();
+        let nodes = [router, dev];
+        let open = exposures("http://10.44.0.9:8317", &nodes);
+        assert_eq!(
+            open,
+            [NodeExposure {
+                node: "router".into(),
+                service: "ai-router",
+                port: 8317,
+                consumers: vec!["dev".into()],
+                hub: true,
+            }]
+        );
+        // A router behind a name, or at an address no node has, is no node's port.
+        for url in ["https://ai.example.test", "http://192.0.2.9:8317"] {
+            assert_eq!(exposures(url, &nodes), [], "{url}");
         }
     }
 
