@@ -1453,7 +1453,8 @@ export function DevicesPanel() {
   }
 
   // 2b. Orbit first-run & enabling (`no-devices`, `enabling`): Screen + Simulators per Mac.
-  if (view === "no-devices" || view === "enabling") {
+  const allOff = view === "list" && orbitNodes.every((node) => !node.screen && !node.simulators);
+  if (view === "no-devices" || view === "enabling" || allOff) {
     const isEnabling = view === "enabling";
     const progressLabel =
       enablingStage === "starting" ? "Starting device tools…" : "Installing device tools…";
@@ -1500,7 +1501,9 @@ export function DevicesPanel() {
                           checked={screenOn}
                           label={`Screen on ${node.name}`}
                           onToggle={() =>
-                            setOnboardScreen((prev) => ({ ...prev, [node.id]: !prev[node.id] }))
+                            allOff
+                              ? toggleOrbitNodeSwitch(node.id, "screen")
+                              : setOnboardScreen((prev) => ({ ...prev, [node.id]: !prev[node.id] }))
                           }
                         />
                         <LabeledSwitch
@@ -2145,7 +2148,6 @@ export function DevicesPanel() {
       return node;
     });
     const activeNodes = displayNodes.filter((n) => n.screen || n.simulators);
-    const offNodes = displayNodes.filter((n) => !n.screen && !n.simulators);
 
     const devicesOn = (hostId: string) =>
       orbitDevices
@@ -2167,7 +2169,7 @@ export function DevicesPanel() {
       />
     );
 
-    // What the search leaves: each Mac's rows, the Macs that are off and the virtual machines.
+    // What the search leaves: each Mac's rows and the virtual machines.
     const shownNodes = activeNodes
       .map((node) => ({
         node,
@@ -2190,7 +2192,6 @@ export function DevicesPanel() {
             : [],
       }))
       .filter((shown) => shown.away || shown.xcode || shown.screen || shown.devices.length || found(shown.node.name));
-    const shownOff = offNodes.filter((node) => found(node.name, "Mac", "Off", "Online"));
     const shownVms = vms.filter((vm) =>
       found(vm.label, "Mac desktop virtual machine screen", "Ready", vm.host, vm.current ? "this thread" : ""),
     );
@@ -2263,7 +2264,7 @@ export function DevicesPanel() {
 
         <div className="dev-scroll" data-list aria-label="Device list">
           <div className="dev-stack">
-            {!shownNodes.length && !shownOff.length && !shownVms.length && <NoMatch query={search} />}
+            {!shownNodes.length && !shownVms.length && <NoMatch query={search} />}
             {shownNodes.map(({ node, away, xcode, screen, devices }) => {
               const status = nodeStatus(node);
               const on = [node.screen && "Screen", node.simulators && "simulators"].filter(Boolean);
@@ -2343,32 +2344,6 @@ export function DevicesPanel() {
                 </section>
               );
             })}
-
-            {/* Macs with both switches off stay below the others. */}
-            {shownOff.length > 0 && (
-              <div className="dev-card" data-variant="dashed">
-                {shownOff.map((node) => (
-                  <div key={node.id} className="dev-row">
-                    <span className="dev-tile" data-kind="mac">
-                      <Icon name="apple" />
-                    </span>
-                    <div className="dev-row-copy">
-                      <div className="dev-row-title">Turn on {node.name}</div>
-                      <div className="dev-row-sub">
-                        <StatusLabel tone="success" label="Online" />
-                      </div>
-                    </div>
-                    <div className="dev-row-actions">
-                      <PanelBarGroup>
-                        <PanelBarButton label={`Enable ${node.name}`} onClick={() => navigateDevicesState("manage")}>
-                          Enable
-                        </PanelBarButton>
-                      </PanelBarGroup>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
 
             {/* Mac VMs have no switches: a running one shares its screen. */}
             {shownVms.length > 0 && (

@@ -884,11 +884,6 @@
   text-align: left;
 }
 
-.dev-card[data-variant="dashed"] {
-  border-style: dashed;
-  background: transparent;
-}
-
 .dev-row,
 .dev-row-block {
   position: relative;
