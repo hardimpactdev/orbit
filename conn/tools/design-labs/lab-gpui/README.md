@@ -211,8 +211,6 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Unlike the app:** the app has the separate cards and their gaps. Still different: its cards have 24px corners at the top and a half-pixel line around them, and the thread and the panel are darker than the list, whose fill (`thread_list_fill`) all three get. There are no dividers in its top bar. Its buttons and tabs there have 8px corners, "add" is 24px, and the buttons over the thread stand 4px apart.
 
-**Open:** the terminal that opens under the thread (⌘J, [as the lab has it](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)) is not designed yet. It keeps its look, inside the thread's new corners.
-
 ### Thread list
 
 [The list](http://127.0.0.1:5800/?thread=storage) with one thread open.
@@ -499,6 +497,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 - **Cursor:** an outline of one character, filled while the terminal has the focus.
 - **Message:** under the output, 13/20 muted, 16px from the sides and 8px above and below, with a line over it. None while the shell simply runs.
 - **The machine** is not named; a screen reader hears "Terminal on node-2".
+- **[Under the thread](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)** (⌘J) it is the same panel, inside the thread's card: 280px high, a 1px line over it, and the card's own corners at the bottom. The composer keeps its 4px, now from that line. The line is dragged for the height, from 180px to three quarters of the card, a double click sets it back; only the pointer's shape says so, 3px on either side. It has no tabs and no close button: ⌘J or its button in the top bar closes it.
 
 | State | |
 | --- | --- |
@@ -511,7 +510,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 **Keyboard:** as in the app; every key goes to the shell while the terminal has the focus.
 
-**Unlike the app:** its actions are a 32px round group 8px from the edges, with the machine's name in it, and its first row is centred on those 32px.
+**Unlike the app:** its actions are a 32px round group 8px from the edges, with the machine's name in it, and its first row is centred on those 32px. Under the thread it is the same there too.
 
 ### Diff
 

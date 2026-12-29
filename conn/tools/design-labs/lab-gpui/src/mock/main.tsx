@@ -63,6 +63,7 @@ import { BackgroundWorkFeed } from "./BackgroundWork";
 import "./desktop.css";
 
 const ThreadCardFeed = lazy(() => import("./ThreadCardFeed"));
+const TerminalPanel = lazy(async () => ({ default: (await import("./TerminalPanel")).TerminalPanel }));
 const DesktopRequestDock = lazy(async () => ({
   default: (await import("./ThreadCardFeed")).DesktopRequestDock,
 }));
@@ -1017,7 +1018,7 @@ function DesktopLab() {
               )}
             </div>
           </div>
-          {terminal && <TerminalDrawer project={thread.project} onDraggingChange={setResizing} />}
+          {terminal && <TerminalDrawer onDraggingChange={setResizing} />}
         </article>
         <ShellDivider />
       </main>
@@ -1085,15 +1086,9 @@ function DesktopLab() {
     </div>
   );
 }
-function TerminalDrawer({
-  project,
-  onDraggingChange,
-}: {
-  project: string;
-  onDraggingChange?: (dragging: boolean) => void;
-}) {
+/** The Terminal panel under the thread, in the thread's own card, as in Conn: only its height is its own. */
+function TerminalDrawer({ onDraggingChange }: { onDraggingChange?: (dragging: boolean) => void }) {
   const [height, setHeight] = useState(280);
-  const [clear, setClear] = useState(false);
   const drag = useRef<{ y: number; height: number } | null>(null);
   return (
     <section className="terminal" aria-label="Terminal" style={{ height }}>
@@ -1104,18 +1099,18 @@ function TerminalDrawer({
         aria-orientation="horizontal"
         onDoubleClick={() => setHeight(280)}
         onPointerDown={(e) => {
-          drag.current = { y: e.clientY, height };
+          drag.current = { y: e.clientY, height: e.currentTarget.parentElement!.offsetHeight };
           e.currentTarget.setPointerCapture(e.pointerId);
           onDraggingChange?.(true);
         }}
         onPointerMove={(e) => {
-          if (drag.current)
-            setHeight(
-              Math.min(
-                innerHeight * 0.75,
-                Math.max(180, drag.current.height + drag.current.y - e.clientY),
-              ),
-            );
+          if (!drag.current) return;
+          // At most three quarters of the card (`max-height`), so that turning back responds at once.
+          const most = e.currentTarget.closest(".chat-card")!.clientHeight * 0.75;
+          const wanted = drag.current.height + drag.current.y - e.clientY;
+          const next = Math.min(most, Math.max(180, wanted));
+          if (next !== wanted) drag.current = { y: e.clientY, height: next };
+          setHeight(next);
         }}
         onPointerUp={() => {
           if (drag.current) {
@@ -1130,18 +1125,9 @@ function TerminalDrawer({
           }
         }}
       />
-      <div className="terminal-actions">
-        <Tool label="Clear terminal" icon="clean" onClick={() => setClear(true)} />
-        <Tool label="Restart terminal" icon="refresh" onClick={() => setClear(false)} />
-      </div>
-      <pre>
-        {!clear && (
-          <>
-            dev@node-4 <span>~/apps/{project === "No project" ? "" : project}</span> %{" "}
-          </>
-        )}
-        <i />
-      </pre>
+      <Suspense fallback={null}>
+        <TerminalPanel />
+      </Suspense>
     </section>
   );
 }

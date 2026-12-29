@@ -1121,8 +1121,7 @@ dt {
 .panel p {
   padding: 0 12px;
 }
-.code,
-.terminal pre {
+.code {
   font:
     12px/1.6 "JetBrains Mono",
     ui-monospace,
@@ -1144,16 +1143,6 @@ dt {
   border: 1px solid var(--line);
   padding: 6px;
   text-align: left;
-}
-.terminal {
-  height: 140px;
-  overflow: auto;
-}
-.terminal header {
-  border-bottom: 1px solid var(--line);
-}
-.terminal pre span {
-  color: var(--muted);
 }
 @media (max-width: 759px) {
   .desktop,
@@ -1739,38 +1728,29 @@ dt {
 .thread-details .icon {
   color: var(--muted);
 }
+/* The terminal under the thread (`TerminalPanel.css`): a part of the thread's card, with a line over it. It reaches
+   over the card's own edge, so that all in it stands as in the panel. */
 .terminal {
   position: relative;
   flex: none;
-  overflow: visible;
-  border-top: 1px solid var(--line);
-  background: var(--native-terminalBackground);
-  color: var(--native-terminalForeground);
   max-height: 75%;
+  margin: 0 calc(-1 * var(--card-edge)) calc(-1 * var(--card-edge));
+  border-top: 1px solid var(--list-line);
 }
-.terminal pre {
-  margin: 0;
-  padding: 16px;
-  font:
-    14px/1.4 "JetBrains Mono",
-    monospace;
+/* The composer is as far from that line as from the card's edges. */
+.chat-card:has(> .terminal) .composer-wrap {
+  padding-bottom: var(--control-inset);
 }
-.terminal pre i {
-  display: inline-block;
-  width: 8px;
-  height: 1em;
-  vertical-align: middle;
-  background: var(--native-terminalCursor);
-}
+/* Over the panel under it and the composer above it. */
 .terminal-resize {
   position: absolute;
+  z-index: 2;
   top: -3px;
   width: 100%;
   height: 6px;
   cursor: ns-resize;
   touch-action: none;
 }
-.terminal-actions,
 .panel-tools {
   display: flex;
   align-items: center;
@@ -1781,12 +1761,6 @@ dt {
   background: var(--raised);
   border: 1px solid var(--line);
 }
-.terminal-actions {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-}
-.terminal-actions .tool,
 .panel-tools .tool {
   width: 24px;
   height: 24px;
