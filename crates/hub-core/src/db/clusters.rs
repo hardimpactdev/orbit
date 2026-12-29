@@ -483,6 +483,21 @@ pub async fn router_busy(id: i64) -> Result<bool> {
         .bind(id).scalar::<i64>().await?.is_some())
 }
 
+/// The domain and status of every private Route whose site `node` may serve: also one that is being removed, until its node
+/// confirmed that.
+pub async fn served_private_routes(node: &str) -> Result<Vec<(String, String)>> {
+    sql(
+        "SELECT domain, status FROM routes WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND publication = 'private'
+         AND status IN ('pending', 'activating', 'active', 'removing') ORDER BY domain",
+    )?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
 /// Whether `node` owns a private Route that is being published or is published.
 pub async fn owns_private_routes(node: &str) -> Result<bool> {
     Ok(sql(

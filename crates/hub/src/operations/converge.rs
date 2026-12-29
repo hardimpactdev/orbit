@@ -798,7 +798,13 @@ async fn apply(
         WebsocketActivation::Immediate
     };
     if state.presence.is_online(&target.node) {
-        super::clusters::clear_abandoned(state, &target.node).await?;
+        match super::clusters::clear_abandoned(state, &target.node).await {
+            // The sites it serves need what it holds, so the next try decides again.
+            Err(error) if orbit_hub_core::firewall::paths::withdrawal_waits(&error) => {
+                tracing::warn!(node = %target.node, %error, "the node keeps its former Cluster configuration");
+            }
+            cleared => cleared?,
+        }
     }
     let rebind = Rebind::of(state, target).await?;
     let holder = target

@@ -910,6 +910,9 @@ async fn destroy_job(state: AppState, route: Route, previous: String, contact: b
             .await
             .map_err(db_err)?,
     }
+    if contact && res.is_ok() {
+        paths::retry_withdrawal(&state, node).await;
+    }
     res.map(|caddy| json!({"route_id": id, "caddy": caddy}))
 }
 
@@ -1867,8 +1870,14 @@ async fn converge_locked(
     step: Option<&str>,
 ) -> JobResult {
     // A rule left from a Cluster the node is no member of any more would refuse the visitors of a new site.
-    if let Some(clear) = state.hooks.clear_departed_clusters {
-        clear(state, node).await?;
+    if let Some(clear) = state.hooks.clear_departed_clusters
+        && let Err(error) = clear(state, node).await
+    {
+        // Sites it serves already need that rule. A new one that must not meet it was refused before ([`paths::open_route`]).
+        if !paths::withdrawal_waits(&error) {
+            return Err(error);
+        }
+        tracing::warn!(%node, %error, "the node keeps its former Cluster configuration");
     }
     let current = operations::current_operation();
     let (sites, keep) = {

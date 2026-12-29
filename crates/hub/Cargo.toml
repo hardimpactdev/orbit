@@ -86,6 +86,8 @@ orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] 
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
 # The Orbit Agent library the scale set, Conn relay, interactive task and dependency tests drive.
 orbit-agent = { path = "../agent" }
+# What a node's Caddy makes of the orders the Hub sends.
+orbit-caddy = { path = "../caddy" }
 tokio = { workspace = true, features = ["test-util"] }
 orbit-hub-nodes = { path = "../hub-nodes", features = ["test-fixtures"] }
 orbit-hub-websockets = { path = "../hub-websockets", features = ["test-fixtures"] }

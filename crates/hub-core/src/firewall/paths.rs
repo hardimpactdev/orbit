@@ -13,7 +13,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::admission::{self, Table};
-use super::exposures::{EndpointNode, Opening, Records};
+use super::exposures::{EndpointNode, Opening, Records, production};
 use super::snapshot;
 use crate::AppState;
 use crate::db::routes::Route;
@@ -129,13 +129,8 @@ pub async fn open_access(
 /// As [`open`]. An upstream port that no Process publishes is not opened, so a strict node has to admit the Route's node there
 /// already.
 pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError> {
-    drop_former_clusters(state, &route.node).await?;
-    let records = Records::load(state, None).await?;
-    let (mut openings, unopened) = proxy(&records, &route.node, [route])?;
-    if route.publication == "public" {
-        openings.extend(records.public_web(&route.node));
-    }
-    open_by(state, records, openings, unopened).await
+    let public = route.publication == "public";
+    open_proxy(state, &route.node, std::slice::from_ref(route), public).await
 }
 
 /// [`open_route`] on `to` for the public `routes` that move there from `from`, all at once. The web ports of `to` count without a
@@ -151,31 +146,87 @@ pub async fn open_moving_routes(
     to: &str,
     routes: &[Route],
 ) -> Result<(), JobError> {
-    drop_former_clusters(state, to).await?;
     let records = Records::load(state, None).await?;
     let upstreams = routes.iter().filter_map(|route| route.upstream.as_deref());
     let used = upstreams.filter_map(|upstream| records.upstream(from, upstream));
     keep(state, used.collect()).await?;
-    let (mut openings, unopened) = proxy(&records, to, routes)?;
-    openings.extend(records.public_web(to));
-    open_by(state, records, openings, unopened).await
+    open_proxy(state, to, routes, true).await
 }
 
-/// Has `node` drop the Cluster configuration that it kept when it was last asked, before anyone judges where its Caddy dials. When it
-/// does not answer now either, the records still say so, and a strict member behind it refuses.
+/// Opens the ways of the Caddy on `node` to the upstreams of `routes` and, when it is `public`, its web ports.
+///
+/// A node that still holds the configuration of a former Cluster is judged as it is without it, before anything there changes. Only
+/// then it is asked to drop that ([`drop_former_cluster`]).
+async fn open_proxy(
+    state: &AppState,
+    node: &str,
+    routes: &[Route],
+    public: bool,
+) -> Result<(), JobError> {
+    let mut records = Records::load(state, None).await?;
+    let holds_former = records.without_former_cluster(node);
+    let (mut openings, unopened) = proxy(&records, node, routes)?;
+    if public {
+        openings.extend(records.public_web(node));
+    }
+    open_by(state, records, openings, unopened).await?;
+    if holds_former {
+        drop_former_cluster(state, node, routes).await?;
+    }
+    Ok(())
+}
+
+/// Has `node` drop the configuration of its former Cluster before its Caddy gets `routes`, whose ways without it are open. The hook
+/// admits what that changes for the sites it serves already ([`admit_withdrawal`]).
+///
+/// A Route that depends on the configuration waits for that: a private site gets its visitors by it, and a private production name
+/// is dialled by it. Any other one is the same with and without it, so the node may keep it for a later try.
 ///
 /// # Errors
 ///
-/// A cancellation, or when the records do not read.
-async fn drop_former_clusters(state: &AppState, node: &str) -> Result<(), JobError> {
+/// Why the node kept it, when one of `routes` depends on it.
+async fn drop_former_cluster(
+    state: &AppState,
+    node: &str,
+    routes: &[Route],
+) -> Result<(), JobError> {
+    let private = routes.iter().any(|route| route.publication == "private");
+    let depends = private || routes.iter().any(|route| production_name(route).is_some());
+    if let Err(error) = clear(state, node).await {
+        if error.code() == rpc::CANCELLED || private || withdrawal_waits(&error) && depends {
+            return Err(error);
+        }
+        tracing::warn!(%node, code = error.code(), %error, "the node kept its former Cluster configuration");
+    }
+    if !depends {
+        return Ok(());
+    }
+    let mut records = Records::load(state, None).await?;
+    // A strict member that the retained configuration may dial refuses.
+    proxy(&records, node, routes)?;
+    if private && records.without_former_cluster(node) {
+        return Err(JobError::coded(
+            NOT_OPEN,
+            format_args!("node {node} did not drop its former Cluster configuration yet"),
+        ));
+    }
+    Ok(())
+}
+
+/// Tries again to have `node` drop the configuration of its former Cluster, now that it serves one site less. A failure stays on
+/// record for the next try.
+pub async fn retry_withdrawal(state: &AppState, node: &str) {
+    if let Err(error) = operations::cancel::settling(clear(state, node)).await {
+        tracing::warn!(%node, code = error.code(), %error, "the node kept its former Cluster configuration");
+    }
+}
+
+async fn clear(state: &AppState, node: &str) -> Result<(), JobError> {
     let Some(clear) = state.hooks.clear_departed_clusters else {
         return Ok(());
     };
-    if db::clusters::departures(node)
-        .await
-        .map_err(db_err)?
-        .is_empty()
-    {
+    let departures = db::clusters::departures(node).await.map_err(db_err)?;
+    if departures.is_empty() {
         return Ok(());
     }
     // As a send of the node's sites does: a membership change waits for this before it starts.
@@ -189,14 +240,51 @@ async fn drop_former_clusters(state: &AppState, node: &str) -> Result<(), JobErr
                 format_args!("{} stayed held", busy.name()),
             )
         })?;
-    match clear(state, node).await {
-        Err(error) if error.code() == rpc::CANCELLED => Err(error),
-        Err(error) => {
-            tracing::warn!(%node, code = error.code(), %error, "the node kept its former Cluster configuration");
-            Ok(())
+    clear(state, node).await
+}
+
+/// Admits what the sites that `node` serves now dial once it dropped the configuration of its former Clusters, before anyone sends it
+/// that: Caddy changes the dial of every one of them at once. Reads and asks alone, and changes nothing on `node`.
+///
+/// # Errors
+///
+/// As [`open`], and [`NOT_OPEN`] when a site would lose its upstream because the private DNS does not answer its name.
+pub async fn admit_withdrawal(state: &AppState, node: &str) -> Result<(), JobError> {
+    let mut records = Records::load(state, None).await?;
+    records.without_former_cluster(node);
+    let mut served = db::routes::on_node(node).await.map_err(db_err)?;
+    // One that is being removed answers until its node confirmed that, and stays when it does not.
+    served.retain(|route| {
+        !["pending", "failed"].contains(&route.status.as_str()) && production_name(route).is_some()
+    });
+    for route in &served {
+        if let Some(upstream) = production_name(route)
+            && records.is_unanswered(node, upstream)
+        {
+            return Err(JobError::coded(
+                NOT_OPEN,
+                format_args!(
+                    "the private DNS does not answer {upstream}, which {} on node {node} proxies to by its former Cluster configuration",
+                    route.domain
+                ),
+            ));
         }
-        Ok(()) => Ok(()),
     }
+    let (openings, unopened) = proxy(&records, node, &served)?;
+    open_by(state, records, openings, unopened).await
+}
+
+/// Whether `error` says that a node keeps its former configuration because the sites it serves need it: that waits for another try.
+#[must_use]
+pub fn withdrawal_waits(error: &JobError) -> bool {
+    [NOT_OPEN, NO_OPERATION].contains(&error.code())
+}
+
+/// The upstream of `route` when it is a private production name whose dial can depend on a Cluster configuration. A restricted proxy
+/// has a TLS name of its own and dials its upstream as it is.
+fn production_name(route: &Route) -> Option<&str> {
+    let upstream = route.upstream.as_deref()?;
+    (route.restricted_proxy.is_none() && production(upstream).is_some()).then_some(upstream)
 }
 
 /// What a failed order that carries the firewall of `node` beside its own work means for an Operation that opens it: a strict
@@ -230,12 +318,8 @@ fn proxy<'a>(
         let Some(upstream) = route.upstream.as_deref() else {
             continue;
         };
-        // A restricted proxy has a TLS name of its own and dials its upstream as it is.
-        let member = match route.restricted_proxy {
-            None => records.member_behind(node, upstream),
-            Some(_) => None,
-        };
-        if let Some((member, way)) = member {
+        let name = production_name(route);
+        if let Some((member, way)) = name.and_then(|name| records.member_behind(node, name)) {
             match way {
                 Ok(way) => unopened.push(way),
                 Err(why) if member.firewall.access == Access::Strict => {

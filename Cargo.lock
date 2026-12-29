@@ -4098,6 +4098,7 @@ dependencies = [
  "orbit-bus",
  "orbit-bus-client",
  "orbit-bus-proto",
+ "orbit-caddy",
  "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-ext-analytics",

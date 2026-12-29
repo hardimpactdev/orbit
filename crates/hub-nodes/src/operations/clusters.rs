@@ -549,6 +549,7 @@ async fn withdraw_router(
     })
 }
 
+use orbit_hub_core::firewall::paths;
 pub use orbit_hub_core::operations::cluster_routes::{RouteChanges, member_upstream};
 
 pub async fn refresh_routes(
@@ -580,7 +581,7 @@ pub async fn refresh_routes(
                     member_sources: plan.member_sources(router),
                     ..Config::default()
                 });
-                configure(state, id, member, filter).await?;
+                configure_member(state, id, member, filter).await?;
             }
             configure(state, id, name, Some(config)).await?;
             vpn::cluster_dns_switch(state, &plan.dns(router)?).await?;
@@ -604,7 +605,7 @@ async fn retire_proofs(state: &AppState, plan: &Plan, members: &[&str]) -> Resul
     let clients = [WireGuardNetwork::configured().cidr()];
     for member in members {
         let config = member_config(plan, member, None, Some(&clients))?;
-        configure(state, id, member, config).await?;
+        configure_member(state, id, member, config).await?;
     }
     Ok(())
 }
@@ -1357,8 +1358,8 @@ async fn settle_site_sends(state: &AppState, member: &str) {
 }
 
 /// Has `node` drop the configuration of every Cluster it is no member or Router of any more, then its firewall the Routers there.
-/// The node's own membership change does this first. A failure leaves the departure recorded for the node's next converge
-/// or Route change, and for a Hub restart.
+/// The node's own membership change does this first. A failure, or a site it serves that needs what it holds, leaves the departure
+/// recorded for the node's next converge or Route change, and for a Hub restart.
 ///
 /// The caller keeps the node's Cluster membership as it is.
 async fn clear_departed(state: &AppState, node: &str) -> Result<(), JobError> {
@@ -1370,30 +1371,87 @@ async fn clear_departed(state: &AppState, node: &str) -> Result<(), JobError> {
             let routers = [&cluster.router, &cluster.retiring_router];
             routers.into_iter().flatten().any(|router| router == node)
         });
-        if !routes {
-            let owner = current.is_some()
-                && clusters::owns_private_routes(node)
-                    .await
-                    .map_err(db_error)?;
-            // An owner of private Routes keeps what its Cluster gives one, in place of what it had as a Router.
-            let config = if owner {
-                let plan = Plan::load_live(id).await?;
-                if plan.cluster.mode == Mode::Router && plan.cluster.active_router().is_none() {
-                    // Between two Routers nothing says whom it admits. The departure waits for the Cluster.
-                    continue;
-                }
-                owner_config(&plan, node)?
-            } else {
-                None
-            };
-            configure(state, id, node, config).await?;
+        if routes {
+            clusters::finish_departure(id, node)
+                .await
+                .map_err(db_error)?;
+            vpn::sync_cluster_lan_firewall_for(state, node).await;
+            continue;
         }
-        clusters::finish_departure(id, node)
+        let served = clusters::served_private_routes(node)
             .await
             .map_err(db_error)?;
-        vpn::sync_cluster_lan_firewall_for(state, node).await;
+        let removing = served.iter().filter(|(_, status)| status == "removing");
+        let config = if current.is_none() {
+            // A site that is being removed keeps the rule it has to the end.
+            if removing.count() > 0 {
+                continue;
+            }
+            // Private production sites stay as closed as a Router's are, on a node that may listen to the internet.
+            let production = served.iter().any(|(domain, _)| domain.ends_with(".prod"));
+            production.then(|| Config {
+                router_sources: vec![WireGuardNetwork::configured().cidr()],
+                ..Config::default()
+            })
+        } else if served.is_empty() {
+            None
+        } else {
+            // An owner of private Routes gets what its Cluster gives one, in place of what it had as a Router. A site that is being
+            // removed is still there.
+            let mut plan = Plan::load_live(id).await?;
+            if plan.cluster.mode == Mode::Router && plan.cluster.active_router().is_none() {
+                // Between two Routers nothing says whom it admits. The departure waits for the Cluster.
+                continue;
+            }
+            let removing = removing.map(|(domain, _)| (domain.clone(), node.to_owned()));
+            plan.routes.extend(removing);
+            owner_config(&plan, node)?
+        };
+        finish_withdrawal(state, id, node, config).await?;
     }
     Ok(())
+}
+
+/// Gives `node` the `config` that takes the place of the one it kept from Cluster `id`, and ends its departure. That changes the
+/// dial and the visitors of the sites it serves at once, so nothing is sent before their new ways are open.
+///
+/// # Errors
+///
+/// Why it keeps what it has. Its departure stays on record.
+async fn finish_withdrawal(
+    state: &AppState,
+    id: i64,
+    node: &str,
+    config: Option<Config>,
+) -> Result<(), JobError> {
+    paths::admit_withdrawal(state, node).await?;
+    configure(state, id, node, config).await?;
+    clusters::finish_departure(id, node)
+        .await
+        .map_err(db_error)?;
+    vpn::sync_cluster_lan_firewall_for(state, node).await;
+    Ok(())
+}
+
+/// Gives `member` its `config` of Cluster `id` after a Route change. One that still holds what it had as a Router gets it as the end
+/// of that ([`finish_withdrawal`]), or keeps what the sites it serves need.
+async fn configure_member(
+    state: &AppState,
+    id: i64,
+    member: &str,
+    config: Option<Config>,
+) -> Result<(), JobError> {
+    let departures = clusters::departures(member).await.map_err(db_error)?;
+    if !departures.contains(&id) {
+        return configure(state, id, member, config).await.map(|_| ());
+    }
+    match finish_withdrawal(state, id, member, config).await {
+        Err(error) if paths::withdrawal_waits(&error) => {
+            tracing::warn!(cluster = id, node = member, %error, "the former Router keeps its configuration");
+            Ok(())
+        }
+        finished => finished,
+    }
 }
 
 /// What the settled Cluster of `plan` gives `node`, which owns private Routes and is not its Router: whom they admit.

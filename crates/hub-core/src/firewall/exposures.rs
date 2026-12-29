@@ -767,11 +767,7 @@ impl Records {
         route_node: &str,
         upstream: &str,
     ) -> Option<(&Node, Result<Opening, String>)> {
-        let url: url::Url = upstream.parse().ok()?;
-        let host = url.host_str()?;
-        if !is_production_host(url.scheme() == "https", host) {
-            return None;
-        }
+        let (host, _) = production(upstream)?;
         // As the Router's own configuration, a wildcard does not count.
         let mut named = self.routes.iter().filter(|route| !route.public);
         let owner = &named.find(|route| route.domain == host)?.node;
@@ -816,6 +812,24 @@ impl Records {
         };
         let way = way().ok_or_else(|| "it has no address the Router could dial".to_owned());
         Some((member, way))
+    }
+
+    /// Takes the records as they are once `node` dropped the configuration of its former Clusters. Answers whether it may still hold
+    /// one now.
+    pub(super) fn without_former_cluster(&mut self, node: &str) -> bool {
+        self.holds_former_cluster.remove(node)
+    }
+
+    /// Whether `upstream` is a private production name that another node serves and the private DNS does not answer `route_node`. Only
+    /// a Router's own configuration leads there.
+    pub(super) fn is_unanswered(&self, route_node: &str, upstream: &str) -> bool {
+        let Some((host, _)) = production(upstream) else {
+            return false;
+        };
+        let mut routes = self.routes.iter();
+        routes.any(|route| !route.public && route.domain == host && route.node != route_node)
+            && self.member_behind(route_node, upstream).is_none()
+            && self.resolve(route_node, &host).is_none()
     }
 
     /// The way from the node of a Route to its `upstream` that the record of the Route gives: to the port of a Process.
@@ -1058,6 +1072,13 @@ fn listens(spec: &str) -> Option<(Ipv4Addr, u16)> {
 fn dialled(upstream: &str) -> Option<(String, u16)> {
     let url: url::Url = upstream.parse().ok()?;
     Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
+}
+
+/// The host and port of an `upstream` that is a private production name: how a Caddy reaches it can depend on its Cluster
+/// configuration.
+pub(super) fn production(upstream: &str) -> Option<(String, u16)> {
+    let tls = upstream.starts_with("https://");
+    dialled(upstream).filter(|(host, _)| is_production_host(tls, host))
 }
 
 /// The address of `node` in `zone`.
