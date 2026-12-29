@@ -23,43 +23,68 @@ const GIB: u64 = 1 << 30;
 
 /// Every node answers as far as the Hub reads it. A create gets no container, so it fails after its order.
 fn app() -> Application {
+    crate::app::testing_with(|s| answer(s, |_| json!({})))
+}
+
+/// Here a create gets its container.
+fn creating_app() -> Application {
     crate::app::testing_with(|s| {
-        let live = std::sync::Mutex::new((Value::Null, Value::Null));
-        let agent = Agent::new(move |kind, params| {
-            Ok(match kind {
-                action::INSTANCE_CAPACITY_READ => json!({
-                    "mem_available": 16 * GIB,
-                    "pool": {"total": 100 * GIB, "used": 20 * GIB},
-                    "preparation": null, "live": null, "live_build_bytes": null,
-                }),
-                action::INCUS_PEER_CLIENT_IDENTITY => json!({
-                    "certificate_pem": "-----BEGIN CERTIFICATE-----\nWORKER\n-----END CERTIFICATE-----\n",
-                    "fingerprint": "a".repeat(64),
-                }),
-                action::INCUS_PEER_TRUST_ENSURE => json!({
-                    "https_address": params["bind_address"],
-                    "server_cert_pem": "-----BEGIN CERTIFICATE-----\nWEB\n-----END CERTIFICATE-----\n",
-                    "server_cert_fingerprint": "b".repeat(64),
-                }),
-                action::INSTANCE_DEPLOY | action::INSTANCE_SPLIT_WEB_DEPLOY => {
-                    let mut live = live.lock().unwrap();
-                    if live.0 != params["commit"] {
-                        *live = (params["commit"].clone(), live.0.take());
-                    }
-                    json!({
-                        "deployed": true, "commit": params["commit"], "seed": {"snapshot": "seed-1"},
-                        "started": [], "steps": [], "phases": {},
-                    })
-                }
-                action::INSTANCE_RELEASE_READ => {
-                    let (live, old) = live.lock().unwrap().clone();
-                    json!({"live": live, "old": old, "address": "10.253.0.9", "artifact": "sha256:0"})
-                }
-                _ => json!({}),
+        answer(s, |params| {
+            json!({
+                "container": format!("instance-{}", params["instance_id"]), "address": "10.253.0.30",
+                "branch": "main", "commit": COMMIT, "container_from": "image",
+                "seed": {"snapshot": format!("seed-{COMMIT}")}, "steps": [], "units": [], "started": [],
+                "conn": {"environment_id": "env-1"}, "mail": {}, "phases": {},
             })
-        });
-        s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        })
     })
+}
+
+fn answer(s: &mut crate::AppState, create: fn(&Value) -> Value) {
+    let live = std::sync::Mutex::new((Value::Null, Value::Null));
+    let agent = Agent::new(move |kind, params| {
+        Ok(match kind {
+            action::INSTANCE_CAPACITY_READ => json!({
+                "mem_available": 16 * GIB,
+                "pool": {"total": 100 * GIB, "used": 20 * GIB},
+                "preparation": null, "live": null, "live_build_bytes": null,
+            }),
+            action::INCUS_PEER_CLIENT_IDENTITY => json!({
+                "certificate_pem": "-----BEGIN CERTIFICATE-----\nWORKER\n-----END CERTIFICATE-----\n",
+                "fingerprint": "a".repeat(64),
+            }),
+            action::INCUS_PEER_TRUST_ENSURE => json!({
+                "https_address": params["bind_address"],
+                "server_cert_pem": "-----BEGIN CERTIFICATE-----\nWEB\n-----END CERTIFICATE-----\n",
+                "server_cert_fingerprint": "b".repeat(64),
+            }),
+            action::INSTANCE_DEPLOY | action::INSTANCE_SPLIT_WEB_DEPLOY => {
+                let mut live = live.lock().unwrap();
+                if live.0 != params["commit"] {
+                    *live = (params["commit"].clone(), live.0.take());
+                }
+                json!({
+                    "deployed": true, "commit": params["commit"], "seed": {"snapshot": "seed-1"},
+                    "started": [], "steps": [], "phases": {},
+                })
+            }
+            action::INSTANCE_RELEASE_READ => {
+                let (live, old) = live.lock().unwrap().clone();
+                json!({"live": live, "old": old, "address": "10.253.0.9", "artifact": "sha256:0"})
+            }
+            action::INSTANCE_CREATE => create(params),
+            action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
+                if params["schedules"].to_string().contains("not-a-calendar") =>
+            {
+                return Err(orbit_proto::ActionError::coded(
+                    "schedule.calendar_invalid",
+                    "refused by the test",
+                ));
+            }
+            _ => json!({}),
+        })
+    });
+    s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
 }
 
 /// The node `data`, strict or legacy, whose firewall the test keeps, and three more, all online.
@@ -128,10 +153,14 @@ async fn database(slug: &str, node: &str, port: i64, address: &str, lan: Option<
 
 /// Puts a Node Process on `data` that publishes `port` at `address` on record as a service of the Instance.
 async fn attach_service(instance_id: i64, address: &str, port: u16) {
+    attach_service_on("data", instance_id, address, port).await;
+}
+
+async fn attach_service_on(node: &str, instance_id: i64, address: &str, port: u16) {
     let ports = format!("{address}:{port}:80");
     let spec = json!({"image": format!("service@sha256:{}", "a".repeat(64)), "ports": [ports]});
     let process = db::processes::NewProcess {
-        node: "data".into(),
+        node: node.into(),
         instance_id: None,
         project_process_id: None,
         name: format!("service-{instance_id}"),
@@ -146,11 +175,11 @@ async fn attach_service(instance_id: i64, address: &str, port: u16) {
         id: 0,
         instance_id,
         process_id: process.id,
-        node: "data".into(),
+        node: node.into(),
         address: address.parse().unwrap(),
         port,
-        host_env_key: "SERVICE_HOST".into(),
-        port_env_key: "SERVICE_PORT".into(),
+        host_env_key: format!("{}_HOST", node.to_uppercase()),
+        port_env_key: format!("{}_PORT", node.to_uppercase()),
     };
     nsdb::insert(&target).await.unwrap();
 }
@@ -178,8 +207,12 @@ async fn production(slug: &str, worker: Option<&str>) -> i64 {
 
 /// An operator's deny on `data`, which takes it and stays settled on what the Hub wants.
 async fn deny(s: &TestState, port: &str, source: &str) -> i64 {
+    deny_on(s, "data", port, source).await
+}
+
+async fn deny_on(s: &TestState, node: &str, port: &str, source: &str) -> i64 {
     let rule = db::firewall::NewRule {
-        node: "data",
+        node,
         action: "deny",
         port,
         protocol: "tcp",
@@ -190,7 +223,7 @@ async fn deny(s: &TestState, port: &str, source: &str) -> i64 {
     let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
     let query = db::sql(hold).unwrap().bind(deny);
     query.statement().await.unwrap();
-    snapshot::deliver(s, "data").await.unwrap();
+    snapshot::deliver(s, node).await.unwrap();
     deny
 }
 
@@ -224,10 +257,10 @@ fn positions(s: &TestState, kind: &str) -> Vec<usize> {
     found.map(|(at, _)| at).collect()
 }
 
-/// Where the orders to any node but `data` stand.
+/// Where the orders to any node but `data` stand, without those about its firewall.
 fn to_consumers(s: &TestState) -> Vec<usize> {
     let runs = runs(s).into_iter().enumerate();
-    let found = runs.filter(|(_, run)| run.node != "data");
+    let found = runs.filter(|(_, run)| run.node != "data" && !run.kind.starts_with("firewall."));
     found.map(|(at, _)| at).collect()
 }
 
@@ -326,6 +359,83 @@ async fn a_create_stops_at_a_deny_in_front_of_a_path_on_record(app: Application)
     // The path of the other Instance stays.
     refresh(&s).await;
     assert_eq!(admitted(&s), ["10.44.0.11"]);
+}
+
+/// The setup steps ran and the Instance's Schedules do not install. The create attached nothing by then, so its path ends with it.
+/// A retry that succeeds hands the path over to the attachment without another revision.
+#[laravel::test(app = creating_app)]
+async fn a_create_that_fails_late_leaves_no_way_to_its_databases(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    let shop = database("shop", "data", 5432, "10.44.0.10", None).await;
+    let user = instance_on("web", "shop", "laravel-app", "active").await;
+    ddb::set_target(user, "DB", shop, Utc::now()).await.unwrap();
+    takes_instances(&s, "other").await;
+    refresh(&s).await;
+    assert_eq!(admitted(&s), ["10.44.0.11"]);
+    let schedule = json!({
+        "name": "broken", "environments": ["development"],
+        "spec": {"command": "true", "calendar": "not-a-calendar", "timeout_seconds": 60},
+    });
+    let schedules = "/api/v1/projects/blog/schedules";
+    let (status, res) = call(&s, Method::POST, schedules, Some(schedule.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+
+    let body =
+        json!({"project": "blog", "node": "other", "name": "default", "databases": ["shop"]});
+    let done = operate(&s, "/api/v1/instances", body.clone()).await;
+    assert_eq!(done["error_code"], "schedule.calendar_invalid", "{done}");
+    assert_eq!(positions(&s, action::INSTANCE_CREATE).len(), 1);
+    assert_eq!(admitted(&s), ["10.44.0.11", "10.44.0.13"]);
+    let id = done["input"]["instance_id"].as_i64().unwrap();
+    let failed = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(!failed.environment.contains_key("DB_PASSWORD"));
+    assert_eq!(ddb::targets(id).await.unwrap(), []);
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    assert_eq!(admitted(&s), ["10.44.0.11"]);
+
+    let mut retired = schedule;
+    retired["enabled"] = json!(false);
+    let path = format!("{schedules}/broken");
+    let (status, res) = call(&s, Method::PUT, &path, Some(retired)).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let done = operate(&s, "/api/v1/instances", body).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["input"]["instance_id"], id);
+    let during = held(&s);
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    assert_eq!(ddb::targets(id).await.unwrap().len(), 1);
+    let stored = idb::get(id).await.unwrap().unwrap().environment;
+    assert_eq!(stored["DB_HOST"], "10.44.0.10");
+    refresh(&s).await;
+    assert_eq!(held(&s), during);
+    assert_eq!(admitted(&s), ["10.44.0.11", "10.44.0.13"]);
+}
+
+/// The Hub restarts after the node made the container. The create that goes on still attaches what it was asked to.
+#[laravel::test(app = creating_app)]
+async fn a_create_that_goes_on_after_its_container_attaches_its_databases(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    database("shop", "data", 5432, "10.44.0.10", None).await;
+    let id = instance_on("web", "shop", "laravel-app", "creating").await;
+    let input = json!({"instance_id": id, "databases": [{"slug": "shop", "prefix": "DB"}]});
+    let op = operations::record("web", "instance.create", input)
+        .await
+        .unwrap();
+    let made = json!({"container": "instance-1", "databases": [], "phases": {}});
+    db::put_operation_step(op.id, "create.container", &made, Utc::now())
+        .await
+        .unwrap();
+    operations::resume(&s, |s, op| operations::resumable(s, op).map(Into::into))
+        .await
+        .unwrap();
+    let done = finished(&s, &op.id.to_string()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(positions(&s, action::INSTANCE_CREATE).is_empty());
+    assert_eq!(ddb::targets(id).await.unwrap()[0].prefix, "DB");
 }
 
 /// The Node Process is on record from before the deploy, which proves nothing. A sleeping default is not even woken.
@@ -468,12 +578,9 @@ async fn a_release_opens_the_way_to_a_websocket_listener_that_its_record_then_ke
     assert_eq!(admitted(&s), ["10.44.0.11", "10.44.0.12"]);
 }
 
-/// Another Cluster has a server at the same LAN address and port, on a node without strict access, and the Instance even
-/// attaches that server, over WireGuard. The service is the Process in the Instance's own Cluster, whose node denies it.
-#[laravel::test(app = app)]
-async fn a_deploy_judges_a_service_at_a_shared_lan_address_on_its_own_node(app: Application) {
-    let s = state(&app).await;
-    fleet(&s, true).await;
+/// Two Clusters with the same LAN: `web` and `data` in one, `worker` and `other` in the other. `data` and `other` have the same
+/// address.
+async fn same_lan_twice() {
     let now = Utc::now();
     for (cluster, members) in [
         ("home", [("web", 30), ("data", 40)]),
@@ -492,6 +599,139 @@ async fn a_deploy_judges_a_service_at_a_shared_lan_address_on_its_own_node(app: 
             db::clusters::add_member(cluster, name, now).await.unwrap();
         }
     }
+}
+
+/// The Instance has two services on record at one LAN address and port, on nodes of different Clusters. They are one endpoint of
+/// its access, and each of their nodes has to let it through, whichever was attached first.
+#[laravel::test(app = app)]
+async fn a_deploy_judges_every_service_on_record_at_one_address(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    same_lan_twice().await;
+    for (slug, nodes) in [("shop", ["other", "data"]), ("blog", ["data", "other"])] {
+        let id = instance_on("web", slug, "laravel-app", "active").await;
+        for node in nodes {
+            attach_service_on(node, id, "192.168.6.40", 6379).await;
+        }
+        let on_record = nsdb::list(id).await.unwrap().into_iter().map(|t| t.node);
+        assert_eq!(on_record.collect::<Vec<_>>(), nodes);
+        refresh(&s).await;
+        let before = to_consumers(&s).len();
+        let rule = deny(&s, "6379", "192.168.6.30").await;
+        let done = deploy(&s, id, COMMIT).await;
+        refused(&s, &done, before).await;
+        allow(&s, rule).await;
+        let done = deploy(&s, id, COMMIT).await;
+        assert_eq!(done["status"], "succeeded", "{slug}: {done}");
+    }
+}
+
+/// The web node runs a database server itself, and so does the worker node. Each side reaches its own over the Instance bridge
+/// and the other one at the private address, in its `.env` and its access alike, whichever order carries them.
+#[laravel::test(app = app)]
+async fn each_side_of_a_split_release_gets_the_database_host_that_it_reaches(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    let agent = s.bus.agent().unwrap();
+    agent.keep_firewall("web", fake::Node::default());
+    fake::announce_strict(&s, "web").await;
+    let id = production("shop", Some("worker")).await;
+    let bridge = Some("10.253.0.1");
+    for (slug, node, port, address, prefix) in [
+        ("shop", "web", 5432, "10.44.0.11", "DB"),
+        ("reports", "worker", 5433, "10.44.0.12", "REPORTS"),
+    ] {
+        database(slug, node, port, address, None).await;
+        let server = ddb::get_server(slug).await.unwrap().unwrap().id;
+        ddb::set_server_active(server, address, bridge, Utc::now())
+            .await
+            .unwrap();
+        let path = format!("/api/v1/instances/{id}/database-connections/{slug}");
+        let (status, res) = call(&s, Method::PUT, &path, Some(json!({"prefix": prefix}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    let sent = |kind: &str, node: &str| {
+        let mut runs = runs(&s).into_iter();
+        let run = runs.rfind(|run| run.kind == kind && run.node == node);
+        run.unwrap().params
+    };
+    let web_access = json!([
+        {"address": "10.253.0.1", "port": 5432}, {"address": "10.44.0.12", "port": 5433},
+    ]);
+    let worker_access = json!([
+        {"address": "10.253.0.1", "port": 5433}, {"address": "10.44.0.11", "port": 5432},
+    ]);
+    let attached = action::INSTANCE_CONNECTION_ENVIRONMENT;
+    for (node, access, host) in [
+        ("web", &web_access, "10.44.0.12"),
+        ("worker", &worker_access, "10.253.0.1"),
+    ] {
+        let params = sent(attached, node);
+        assert_eq!(params["access"]["endpoints"], *access, "{node}");
+        let set = params["environment"]["set"].as_array().unwrap();
+        assert!(set.contains(&json!({"key": "REPORTS_HOST", "value": host})));
+    }
+
+    refresh(&s).await;
+    let before = to_consumers(&s).len();
+    let rule = deny_on(&s, "web", "5432", "10.44.0.12").await;
+    let done = deploy(&s, id, COMMIT).await;
+    refused(&s, &done, before).await;
+    db::firewall::delete(rule).await.unwrap();
+    let done = deploy(&s, id, COMMIT).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    let hosts = |params: &Value| {
+        let env = params["environment"].as_str().unwrap().lines();
+        let hosts = env.filter(|line| line.starts_with("DB_HOST") || line.starts_with("REPORTS_H"));
+        hosts.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let on_web = ["DB_HOST=10.253.0.1", "REPORTS_HOST=10.44.0.12"];
+    let on_worker = ["DB_HOST=10.44.0.11", "REPORTS_HOST=10.253.0.1"];
+    let web = sent(action::INSTANCE_SPLIT_WEB_DEPLOY, "web");
+    let worker = sent(action::INSTANCE_SPLIT_WORKER_PREPARE, "worker");
+    assert_eq!(web["access"]["endpoints"], web_access);
+    assert_eq!(worker["access"]["endpoints"], worker_access);
+    assert_eq!(
+        (hosts(&web), hosts(&worker)),
+        (
+            on_web.map(str::to_owned).into(),
+            on_worker.map(str::to_owned).into()
+        )
+    );
+
+    // A later sync and a detach find each side with what it has.
+    let op = operations::record("web", "proof.sync", json!({})).await;
+    let ran = operations::run_and_wait(&s, op.unwrap(), move |state| {
+        operations::production::sync_environment(state, id)
+    });
+    assert_eq!(ran.await.unwrap().status, db::Status::Succeeded);
+    let synced = action::INSTANCE_RELEASE_ENVIRONMENT;
+    assert_eq!(hosts(&sent(synced, "web")), on_web);
+    assert_eq!(hosts(&sent(synced, "worker")), on_worker);
+    let path = format!("/api/v1/instances/{id}/database-connections/shop");
+    let (status, res) = call(&s, Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    for (node, host) in [("web", "10.253.0.1"), ("worker", "10.44.0.11")] {
+        let removed = sent(attached, node)["environment"]["remove"].take();
+        let line = operations::attach::fingerprint("DB_HOST", host);
+        let gone = json!({"key": "DB_HOST", "fingerprint": line});
+        assert!(removed.as_array().unwrap().contains(&gone), "{node}");
+    }
+}
+
+/// Another Cluster has a server at the same LAN address and port, on a node without strict access, and the Instance even
+/// attaches that server, over WireGuard. The service is the Process in the Instance's own Cluster, whose node denies it.
+#[laravel::test(app = app)]
+async fn a_deploy_judges_a_service_at_a_shared_lan_address_on_its_own_node(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    let now = Utc::now();
+    same_lan_twice().await;
     let there = Some("192.168.6.40");
     let away = database("away", "other", 6379, "10.44.0.13", there).await;
     for slug in ["shop", "live"] {

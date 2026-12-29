@@ -44,6 +44,7 @@
       "      %%> What it does:",
       "      %%> - before any order goes out, for the Instance's node and, on a split Instance, for its worker node too, so a refusal for one of them stops both",
       "      %%> - each one on another node with strict access has to admit them by then, also when its path is on record already, as before a first deploy. Otherwise the deploy fails with `firewall.path_not_open`",
+      "      %%> - each side gets the database host that its own node reaches, in its `.env` and its network access: the bridge address of a server on the same node, else the server node's private address",
       "    end",
       "    G->>N: Read node capacity figures<br/>instance.capacity_read · orbit.agent.{node}.orders",
       "    N->>A: Read memory, pool, and container cgroups",

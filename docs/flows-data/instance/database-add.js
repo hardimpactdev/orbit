@@ -41,7 +41,7 @@
       "    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds",
       "    G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders · <op>.instance.connection-environment.instance-<id>",
       "    %%> What it does:",
-      "    %%> - publishes the container ACL endpoints (bridge address on the same node, else the server node's private address) and the six `<PREFIX>_*` keys (`_CONNECTION` as `pgsql`, `mysql`, or `redis`, `_HOST`, `_PORT`, `_DATABASE`, `_USERNAME`, `_PASSWORD`) as a sealed NATS JetStream order, adding `flavor: \"production\"` for production Instances (5 min timeout)",
+      "    %%> - publishes the container ACL endpoints (bridge address on the same node, else the server node's private address; the worker of a split Instance gets the ones its own node reaches) and the six `<PREFIX>_*` keys (`_CONNECTION` as `pgsql`, `mysql`, or `redis`, `_HOST`, `_PORT`, `_DATABASE`, `_USERNAME`, `_PASSWORD`) as a sealed NATS JetStream order, adding `flavor: \"production\"` for production Instances (5 min timeout)",
       "    N->>A: Deliver order<br/>journal check first",
       "    alt development Instance",
       "      Note over A: Update container ACL and edit .env<br/>Incus ACL · dotenv edit · reload units",

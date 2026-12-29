@@ -1010,11 +1010,14 @@ async fn release_split(
             peers.worker_peer_v4,
             &exposed_services,
         );
-        Ok((spec, exposed_services, web_env))
+        let worker_env = super::attach::environment_on(i, worker_node)
+            .await
+            .map_err(db_err)?;
+        Ok((spec, exposed_services, web_env, worker_env))
     }
     .await;
 
-    let (spec, exposed_services, web_env) = match built_plan {
+    let (spec, exposed_services, web_env, worker_env) = match built_plan {
         Ok(v) => v,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
@@ -1042,7 +1045,7 @@ async fn release_split(
         "branch": i.deployment_branch(),
         "application": spec.app,
         "shared_paths": spec.shared_paths,
-        "environment": render_env(&i.environment),
+        "environment": render_env(&worker_env),
         "steps": spec.before_steps,
         "processes": jobs::instance_params(&prepared.records),
         "schedules": spec.schedules,

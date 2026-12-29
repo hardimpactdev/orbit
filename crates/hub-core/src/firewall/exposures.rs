@@ -735,8 +735,9 @@ impl Records {
 
     /// The openings that a container on `consumer` needs for its whole `access` (`operations::attach::access`). An endpoint is an
     /// address and a port, which two Clusters can both use, so `known` names the nodes of those that a record or the change
-    /// itself leads to. Any other one is the nearest node there. What answers on the consumer's own node is reached over its
-    /// Instance bridge and needs none, and an address that no node has leads out of the fleet.
+    /// itself leads to, each of which has to let it through. Any other one is the nearest node there. What answers on the
+    /// consumer's own node is reached over its Instance bridge and needs none, and an address that no node has leads out of the
+    /// fleet.
     #[must_use]
     pub fn endpoints(
         &self,
@@ -752,10 +753,12 @@ impl Records {
             let (Some(at), Some(port)) = (endpoint["address"].as_str(), port) else {
                 continue;
             };
-            let known = known.iter().find(|k| k.address == at && k.port == port);
-            let nodes = match known {
-                Some(known) => self.node(&known.node).into_iter().collect(),
-                None => self.nearest(consumer, at, port),
+            let known = known.iter().filter(|k| k.address == at && k.port == port);
+            let known: BTreeSet<&str> = known.map(|k| k.node.as_str()).collect();
+            let nodes = if known.is_empty() {
+                self.nearest(consumer, at, port)
+            } else {
+                known.into_iter().filter_map(|k| self.node(k)).collect()
             };
             let others = nodes.into_iter().filter(|node| node.name != consumer);
             out.extend(others.map(|node| {

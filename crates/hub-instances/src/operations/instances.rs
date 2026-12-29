@@ -571,10 +571,10 @@ async fn create_phases(
         return create_vm(state, &i, template, files, work).await;
     }
     let mut seed_carrier = None;
-    let container_step = match load_step(STEP_CREATE_CONTAINER).await? {
+    let (container_step, attachments) = match load_step(STEP_CREATE_CONTAINER).await? {
         Some(saved) => {
             work.resume(&saved);
-            saved
+            (saved, plan_attachments(state, &i, databases).await?)
         }
         None => {
             let mut seed_source = None;
@@ -724,7 +724,6 @@ async fn create_phases(
                     .await
                     .map_err(db_err)?;
             }
-            attachments.record(id).await?;
             let mut phases = made["phases"].clone();
             add_phase(&mut phases, "prep", &prep);
             let saved = json!({
@@ -746,7 +745,7 @@ async fn create_phases(
             });
             let saved = with_fleet(saved, &made["fleet"]);
             record_step(STEP_CREATE_CONTAINER, &saved).await?;
-            saved
+            (saved, attachments)
         }
     };
 
@@ -808,6 +807,8 @@ async fn create_phases(
         "seconds": work.seconds(&phases),
     });
     let out = with_fleet(out, &container_step["fleet"]);
+    // The Instance is complete. A create that failed before this attaches nothing, so the paths it opened end with it.
+    attachments.record(id).await?;
     // Keep the upload available for retries until the container result and remaining create phases have succeeded.
     if let Some(name) = seed_archive.as_ref().and_then(|a| a["name"].as_str()) {
         crate::objects::discard_seed(state, seed_carrier, &i.node, name).await;
@@ -1023,7 +1024,7 @@ struct Attachments {
     /// The order's `attachments`: every key to write in `.env` and the container's whole access; null for none.
     /// Secrets.
     order: Value,
-    /// What the Hub stores once the node made the container: each attachment and the `.env` values.
+    /// What the Hub stores once every phase of the create succeeded: each attachment and the `.env` values.
     targets: Vec<(String, i64)>,
     values: Map<String, Value>,
     /// The nodes of the database servers.
