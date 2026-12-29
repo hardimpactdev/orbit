@@ -229,10 +229,8 @@ pub(super) async fn import(
     let mut dump = json!({"name": object, "size": size, "sha256": sha256});
     match carrier {
         Carrier::Nats => {
-            dump["bucket"] = json!(orbit_proto::object::in_bucket(
-                &state.subject_prefix,
-                &server.node
-            ));
+            let bucket = orbit_hub_core::node_wire::in_bucket(&state, &server.node).await;
+            dump["bucket"] = json!(bucket.map_err(|e| store_unavailable(e.to_string()))?);
         }
         Carrier::Bulk => dump[Carrier::PARAM] = json!(carrier),
     }
@@ -275,10 +273,10 @@ async fn store(
     match carrier {
         Carrier::Nats => crate::objects::put_for_node(state, node, object, upload).await,
         Carrier::Bulk => {
-            let place = crate::objects::Place::In(node);
+            let place = crate::objects::Place::In(node).on_wire().await?;
             state
                 .artifacts
-                .put(place, object, Kind::DatabaseDump, upload, DUMP_MAX)
+                .put(place.borrow(), object, Kind::DatabaseDump, upload, DUMP_MAX)
                 .await
                 .map(drop)
                 .map_err(|e| e.to_string())
@@ -395,6 +393,7 @@ mod tests {
         db::databases as ddb,
     };
     use chrono::Utc;
+    use orbit_hub_core::testing::wire;
     use orbit_hub_test_support::databases::reachable_database;
 
     fn hex(bytes: &[u8]) -> String {
@@ -487,7 +486,7 @@ mod tests {
         let s = state(&app).await;
         reachable_database(&s).await;
         let agent = s.bus.agent().unwrap().clone();
-        let bucket = orbit_proto::object::in_bucket(&s.subject_prefix, "db");
+        let bucket = orbit_proto::object::in_bucket(&s.subject_prefix, &wire("db").await);
         for (n, (dump, suffix)) in [
             (&b"CREATE TABLE orders (id bigint);\n"[..], ".sql"),
             (&b"\x1f\x8b\x08synthetic gzip bytes"[..], ".sql.gz"),
@@ -556,7 +555,8 @@ mod tests {
             order,
             &json!({"carrier": "bulk", "name": name, "size": dump.len(), "sha256": hex(dump)})
         );
-        let (_, stored) = s.artifacts.open(Place::In("db"), name).unwrap();
+        let node = wire("db").await;
+        let (_, stored) = s.artifacts.open(Place::In(&node), name).unwrap();
         assert_eq!(
             (stored.bytes, stored.sha256),
             (dump.len() as u64, hex(dump))
@@ -564,7 +564,7 @@ mod tests {
         s.bus.release_held();
         let done = finished(&s, op["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
-        assert!(s.artifacts.open(Place::In("db"), name).is_err());
+        assert!(s.artifacts.open(Place::In(&node), name).is_err());
         assert!(agent.object_moves().is_empty());
 
         crate::bulk::test_report(&s, "db", true, Some(&"A".repeat(43)));
@@ -672,7 +672,8 @@ mod tests {
             assert_eq!((&done["error_code"], &done["error"]), (&json!(code), &json!(error)));
             assert_eq!(agent.runs().len(), n + 1);
             let name = agent.runs()[n].params["dump"]["name"].clone();
-            let place = crate::objects::Place::In("db");
+            let node = wire("db").await;
+            let place = crate::objects::Place::In(&node);
             assert!(s.artifacts.open(place, name.as_str().unwrap()).is_err());
         }
         assert!(agent.object_moves().is_empty());
@@ -743,6 +744,7 @@ mod tests {
     #[laravel::test(app = loading_agent)]
     async fn an_oversized_or_broken_upload_stores_nothing(app: Application) {
         let s = state(&app).await;
+        reachable_database(&s).await;
         let mut oversized = Upload::new(chunks(&[b"SELECT 1;"]));
         oversized.size = DUMP_MAX;
         let cut = [
@@ -761,7 +763,8 @@ mod tests {
                     .unwrap_err();
                 assert_eq!((upload.too_large, upload.failed), flags, "{carrier:?}");
             }
-            let place = crate::objects::Place::In("db");
+            let node = wire("db").await;
+            let place = crate::objects::Place::In(&node);
             assert!(s.artifacts.open(place, "dump.sql").is_err());
         }
         let agent = s.bus.agent().unwrap();

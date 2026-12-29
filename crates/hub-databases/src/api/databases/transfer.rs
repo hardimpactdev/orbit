@@ -304,10 +304,8 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
             match asked.carrier {
                 Carrier::Nats => {
                     crate::objects::ensure_out_bucket(state, &plan.source).await?;
-                    params["bucket"] = json!(orbit_proto::object::out_bucket(
-                        &state.subject_prefix,
-                        &plan.source
-                    ));
+                    params["bucket"] =
+                        json!(orbit_hub_core::node_wire::out_bucket(state, &plan.source).await?);
                 }
                 Carrier::Bulk => asked.name_lane(&mut params),
             }

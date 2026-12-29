@@ -443,10 +443,8 @@ async fn before_cutover<'a>(
             match asked.carrier {
                 Carrier::Nats => {
                     crate::objects::ensure_out_bucket(state, &plan.source).await?;
-                    export["bucket"] = json!(orbit_proto::object::out_bucket(
-                        &state.subject_prefix,
-                        &plan.source
-                    ));
+                    export["bucket"] =
+                        json!(orbit_hub_core::node_wire::out_bucket(state, &plan.source).await?);
                 }
                 Carrier::Bulk => asked.name_lane(&mut export),
             }

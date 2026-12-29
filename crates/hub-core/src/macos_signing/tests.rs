@@ -65,10 +65,40 @@ async fn register_mini(agent: &Agent, platform: &str, managed_agent: bool, onlin
     .statement()
     .await
     .expect("insert mini node");
+    // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+    db::node_wire::test_legacy(SIGNING_HOST, None).await;
     if online {
         crate::presence::test_heartbeat(SIGNING_HOST, Utc::now())
             .await
             .expect("heartbeat mini");
+    }
+}
+
+/// A signed artifact is verified again long after its Mac moved to the node's identity. Its receipt still names the bucket the
+/// Mac had then, and no other one.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_stored_receipt_counts_after_its_mac_moved_to_its_identity(app: Application) {
+    let (state, agent) = state_with_agent(&app, Agent::new(|_, _| Ok(json!({})))).await;
+    register_mini(&agent, "macos", true, true).await;
+    let prefix = &state.subject_prefix;
+    let id = db::node_ids::require(SIGNING_HOST).await.unwrap();
+    let (former, present) = (
+        object::out_bucket(prefix, SIGNING_HOST),
+        object::out_bucket(prefix, &id.to_string()),
+    );
+    let mut op = operations::record(SIGNING_HOST, action::MACOS_APP_SIGN, json!({}))
+        .await
+        .unwrap();
+    db::node_wire::begin_cutover(id).await.unwrap();
+    let moved = db::node_wire::finish_cutover(id, SIGNING_HOST);
+    assert!(moved.await.unwrap());
+    for (named, expected) in [
+        (&*former, &former),
+        (&*present, &present),
+        ("orbit-out-other", &present),
+    ] {
+        op.result = Some(json!({"receipt": {"output": {"bucket": named}}}));
+        assert_eq!(answered_bucket(&state, &op).await.unwrap(), *expected);
     }
 }
 
@@ -5270,6 +5300,7 @@ async fn resolves_generic_signing_node_by_advertised_target_and_selector_and_sig
             .statement()
             .await
             .expect("insert node");
+        db::node_wire::test_legacy(name, None).await;
         let tag_vec: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
         db::node_settings::set_tags(name, &tag_vec)
             .await

@@ -1,8 +1,8 @@
 //! A Hub that a release has just started on a database the previous Hub still knows, before it is certain to stay.
 //!
-//! `2026_12_28_990000_node_ids` changes how what an earlier release reads is recorded, as
-//! `2026_12_27_130000_scaleset_macos_agent_slot` did before, and that release's own helper switches back to it when this
-//! Hub does not become healthy. So this Hub leaves the database alone while the helper
+//! `2026_12_29_000000_node_wire_names` lets the nodes move to identities that an earlier release refuses, as
+//! `2026_12_28_990000_node_ids` and `2026_12_27_130000_scaleset_macos_agent_slot` changed how what one reads is recorded, and
+//! that release's own helper switches back to it when this Hub does not become healthy. So this Hub leaves the database alone while the helper
 //! decides: it rehearses the upgrade on a copy, reaches the broker and answers `/health`.
 //!
 //! That verdict is provisional. This Hub then upgrades the database and starts in full, and only a start that ends and
@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use axum::{Json, Router, http::StatusCode, routing::get};
 use orbit_hub_core::{
     app::agent_slot_migration::RENAMES,
-    db::{hub_names, node_ids},
+    db::{hub_names, node_ids, node_wire},
 };
 use uuid::Uuid;
 
@@ -248,9 +248,13 @@ async fn undo_migrations(tx: &mut laravel::db::Transaction<'_>) -> laravel::Resu
     let Some(upgrade) = batch(tx, hub_names::MIGRATION).await? else {
         return Ok(());
     };
-    // A previous Hub that ran the earlier migration itself reads the names that one gave.
+    node_wire::undo(tx).await?;
+    // A previous Hub that ran an earlier migration itself reads what that one made.
+    let identified = batch(tx, node_ids::upgrade::MIGRATION).await? == Some(upgrade);
     let renamed = batch(tx, hub_names::AGENT_SLOT).await? == Some(upgrade);
-    node_ids::upgrade::undo(tx).await?;
+    if identified {
+        node_ids::upgrade::undo(tx).await?;
+    }
     if renamed {
         for (_, undo) in RENAMES.iter().rev() {
             tx.query(*undo).statement().await?;
@@ -258,6 +262,7 @@ async fn undo_migrations(tx: &mut laravel::db::Transaction<'_>) -> laravel::Resu
     }
     let undone = [
         Some(hub_names::MIGRATION),
+        identified.then_some(node_ids::upgrade::MIGRATION),
         renamed.then_some(hub_names::AGENT_SLOT),
     ];
     for migration in undone.into_iter().flatten() {

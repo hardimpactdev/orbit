@@ -336,7 +336,7 @@ impl Store {
         clear_deleted(&dir)
     }
 
-    /// Removes what was kept for or taken from a node that no longer has its name.
+    /// Removes what was kept for or taken from a node that no longer is `node` on the wire.
     pub fn forget_node(&self, node: &str) {
         for side in ["in", "out"] {
             let dir = self.root.join(side).join(node);

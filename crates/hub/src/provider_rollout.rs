@@ -16,6 +16,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_extension::{ApprovedModel, ApprovedModels, Extension};
+use orbit_hub_core::node_wire;
 use orbit_proto::{
     Progress, action,
     conn::{MESSAGE_UNAVAILABLE, Message},
@@ -1593,12 +1594,16 @@ impl Rollout {
                 continue;
             }
             settled = false;
-            match operations::call(&self.state, &node.name, &rpc::NodeDoctor {}).await {
-                Ok(report) if report.node == node.name => {
+            let answer = async {
+                let report = operations::call(&self.state, &node.name, &rpc::NodeDoctor {}).await?;
+                node_wire::own_report(&node.name, report).await
+            };
+            match answer.await {
+                Ok(Some(report)) => {
                     self.state.node_states.record_receipt(report, Utc::now());
                     confirmed.insert(node.name);
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(node = node.name, %error, "a machine did not confirm its restored CLIs yet");
                 }

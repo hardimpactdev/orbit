@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use orbit_hub_core::development_mail;
+use orbit_hub_core::{development_mail, node_wire};
 use orbit_proto::{
     action,
     firewall::PolicyMode,
@@ -148,7 +148,7 @@ pub fn converge_runtimes<'a>(
         // A rollout that goes back waits for this order: until its answer the last report proves nothing.
         db::provider_approval::sent(node).await?;
         let res = super::send_action(state, node, action::NODE_CONVERGE, params).await?;
-        record_converge_receipt(state, node, &res);
+        record_converge_receipt(state, node, &res).await?;
         db::provider_approval::settled(node).await?;
         for role in &roles {
             let outcome = &res["roles"][role];
@@ -717,12 +717,17 @@ async fn prepare(
     })
 }
 
-fn record_converge_receipt(state: &AppState, node: &str, res: &Value) {
+async fn record_converge_receipt(
+    state: &AppState,
+    node: &str,
+    res: &Value,
+) -> Result<(), crate::operations::JobError> {
     if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
-        && fresh.node == node
+        && let Some(fresh) = node_wire::own_report(node, fresh).await?
     {
         state.node_states.record_receipt(fresh, Utc::now());
     }
+    Ok(())
 }
 
 async fn apply(
@@ -914,7 +919,7 @@ async fn apply(
         .await;
         log_phase(action::NODE_CONVERGE, start, &res);
         let res = res?;
-        record_converge_receipt(state, &target.node, &res);
+        record_converge_receipt(state, &target.node, &res).await?;
         record_node_outcome(target, &res, &mut out, ws_activation).await?;
         // The roles may have made or removed the bridge: compare with the state the agent answered.
         rebind = Rebind::of(state, target).await?;
@@ -1015,7 +1020,7 @@ async fn converge_mac_host(
         params["provider_clis"] = json!(approved);
     }
     let res = send_order(state, &node.name, action::NODE_CONVERGE, params, order).await?;
-    record_converge_receipt(state, &node.name, &res);
+    record_converge_receipt(state, &node.name, &res).await?;
     Ok(true)
 }
 
@@ -1039,7 +1044,7 @@ async fn converge_devices(
     if pending {
         let params = json!(wanted);
         let res = send_order(state, &node.name, action::DEVICES_CONVERGE, params, order).await?;
-        record_converge_receipt(state, &node.name, &res);
+        record_converge_receipt(state, &node.name, &res).await?;
     }
     let Some(tools_order) = tools_order else {
         return Ok((pending, None));

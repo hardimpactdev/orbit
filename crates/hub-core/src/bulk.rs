@@ -397,13 +397,15 @@ pub async fn peer_offer(
         .map(|ip| SocketAddr::new(ip.into(), port.get()))
         .collect();
     let from = addresses(artifact.source, artifact.dest).await?;
+    let source = crate::node_wire::token(artifact.source).await?;
+    let dest = crate::node_wire::token(artifact.dest).await?;
     let ticket = sign(Grant {
         artifact: artifact.name,
         kind: artifact.kind,
         mode: Mode::PeerPull,
         write_once: false,
-        source: Principal::Node(artifact.source.to_owned()),
-        dest: Principal::Node(artifact.dest.to_owned()),
+        source: Principal::Node(source),
+        dest: Principal::Node(dest),
         sha256: Some(artifact.sha256.to_owned()),
         max_bytes: artifact.bytes,
         peer_endpoints,
@@ -546,7 +548,7 @@ pub(crate) fn malformed() -> Reply {
     }
 }
 
-/// Answers node `node`, whose name NATS proved. A relay without the Hub's state answers that the lane is unavailable.
+/// Answers the node that proved to be `node`, its token on NATS or its identity on the message bus. A relay without the Hub's state answers that the lane is unavailable.
 pub(crate) async fn answer(state: Option<&AppState>, node: &str, request: Request) -> Reply {
     let Some(state) = state else {
         return unavailable();

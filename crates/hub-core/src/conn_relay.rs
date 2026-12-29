@@ -636,14 +636,54 @@ pub async fn serve_observations(
     state: AppState,
     observations: ObservationMessages,
 ) -> anyhow::Result<()> {
-    relay_observations(observations, |node, observation| {
+    relay_observations(observations, |token, observation| {
         let chats = std::sync::Arc::clone(&state.chats);
         async move {
+            let node = crate::db::node_wire::named(&token).await;
+            let Some(node) = node.map_err(|error| anyhow::anyhow!("{error}"))? else {
+                tracing::warn!(node = %token, "a Conn observation of nobody the Hub knows by this token dropped");
+                return Ok(true);
+            };
+            let node = node.name;
             let deliver = deliver(&node, &observation);
             chats.once(&node, &observation, deliver).await
         }
     })
     .await
+}
+
+/// Whether the relay is done with everything the agent that is `token` on NATS observed. What waits here is only worth
+/// something as long as the token is the node's.
+///
+/// # Errors
+/// NATS did not say.
+pub(crate) async fn drained(state: &AppState, token: &str) -> anyhow::Result<bool> {
+    use async_nats::jetstream::{context::GetStreamErrorKind, stream::LastRawMessageErrorKind};
+
+    let stream = async_nats::jetstream::new(state.nats.clone())
+        .get_stream(stream::conn_observations(&state.subject_prefix))
+        .await;
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(error.kind(), GetStreamErrorKind::JetStream(e)
+                if e.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND) =>
+        {
+            return Ok(true);
+        }
+        Err(error) => anyhow::bail!("Conn observations stream: {error}"),
+    };
+    let subject = conn::observation_subject(&state.subject_prefix, token);
+    let last = match stream.get_last_raw_message_by_subject(&subject).await {
+        Ok(last) => last.sequence,
+        Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => return Ok(true),
+        Err(error) => anyhow::bail!("the last Conn observation of {token}: {error}"),
+    };
+    let relay = stream
+        .consumer_info(stream::HUB_CONN)
+        .await
+        .map_err(|error| anyhow::anyhow!("Conn observations consumer: {error}"))?;
+    Ok(relay.ack_floor.stream_sequence >= last)
 }
 
 async fn relay_observations<D, F>(messages: ObservationMessages, deliver: D) -> anyhow::Result<()>
@@ -696,7 +736,7 @@ struct Held {
     until: tokio::time::Instant,
 }
 
-/// Whose observations a [`Lane`] holds: the node that published them, from the subject NATS lets only that node publish
+/// Whose observations a [`Lane`] holds: the node that published them, by its token in the subject NATS lets only that node publish
 /// on, and the Instance they name. A node may name any Instance, so another node's observations never hold up, or stand
 /// in for, those of the node the Instance is on.
 type LaneKey = (String, u64);

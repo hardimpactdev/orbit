@@ -71,7 +71,10 @@ async fn a_peer_ticket_names_the_lan_before_wireguard(app: laravel::Application)
     assert_eq!(offer.from.len(), 2);
     assert_eq!(
         (&ticket.source, &ticket.dest),
-        (&Principal::Node("a".into()), &Principal::Node("b".into()))
+        (
+            &Principal::Node(crate::testing::wire("a").await),
+            &Principal::Node(crate::testing::wire("b").await)
+        )
     );
     assert_eq!((ticket.sha256.as_deref(), ticket.max_bytes), (Some(SHA), 9));
 

@@ -39,6 +39,7 @@ use tokio::time::Instant;
 use crate::access::{self, RevokeFailureCode, WireGuardNetwork};
 use crate::bus_access::SyncError;
 use crate::bus_orders::{self, Calls};
+use crate::node_id::NodeId;
 use crate::{AppState, bus_role, db, pki, presence};
 
 /// How long the Hub's certificate lasts. Each client gets a new one, and makes way for the next after half of that.
@@ -284,8 +285,22 @@ impl Link {
     }
 
     /// Tells `node` over the bus that something changed, after that was committed. Never waits.
-    pub fn notify(&self, node: &str, notice: Notice) {
-        self.publish(notice.subject(node), Bytes::new());
+    pub fn notify(&self, node: NodeId, notice: Notice) {
+        self.publish(notice.subject(&node.to_string()), Bytes::new());
+    }
+
+    /// [`Self::notify`] for the node called `node`.
+    pub async fn notify_node(&self, node: &str, notice: Notice) {
+        if !self.connected() {
+            return;
+        }
+        match db::node_ids::find(node).await {
+            Ok(Some(id)) => self.notify(id, notice),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, %node, notice = notice.name(), "cannot read whom to tell over the message bus");
+            }
+        }
     }
 
     /// [`Self::notify`] for every node that may be on the bus. The Hub may learn a moment late that one came, so it does not
@@ -295,7 +310,7 @@ impl Link {
             return;
         }
         match db::bus_access::nodes().await {
-            Ok(nodes) => nodes.keys().for_each(|node| self.notify(node, notice)),
+            Ok(nodes) => nodes.keys().for_each(|node| self.notify(*node, notice)),
             Err(error) => {
                 tracing::warn!(%error, notice = notice.name(), "cannot read whom to tell over the message bus");
             }
@@ -622,11 +637,13 @@ async fn give_lists(state: &AppState, dialed: &Dialed) {
 /// Lets the nodes in again whose change or removal is over, however it ended: nothing holds the node's access claim or the
 /// claim of its removal. So before every list the Hub gives, as a node of the same name may be another one by then.
 async fn unbar(state: &AppState) {
-    for (node, number) in state.bus_access.barred() {
-        let key = crate::locks::Locks::node_access_key(&node);
-        let leaves = db::node_removal::claimed(&node).await.unwrap_or(true);
+    for (node, barred) in state.bus_access.barred() {
+        let key = crate::locks::Locks::node_access_key(&barred.name);
+        let leaves = db::node_removal::claimed(&barred.name)
+            .await
+            .unwrap_or(true);
         if !leaves && !state.locks.held(&key) {
-            state.bus_access.unbar_since(&node, number);
+            state.bus_access.unbar_since(node, &barred);
         }
     }
 }
@@ -766,8 +783,14 @@ pub async fn certify(
     peer: IpAddr,
     now: DateTime<Utc>,
 ) -> Result<Certified, CertifyError> {
-    // A node whose access was revoked has no key, and a removed one no record.
-    let node = db::get_node(&request.node).await?;
+    // The node names its identity. A node whose access was revoked has no key, and a removed one no record.
+    let Ok(id) = request.node.parse::<NodeId>() else {
+        return Err(CertifyError::Refused);
+    };
+    let node = match db::node_ids::name(id).await? {
+        Some(name) => db::get_node(&name).await?,
+        None => None,
+    };
     let Some((node, nats_key)) = node.and_then(|node| {
         let key = node.nats_key.clone()?;
         Some((node, key))
@@ -782,7 +805,7 @@ pub async fn certify(
     let endpoint = endpoint(state).await?.ok_or(CertifyError::NoBus)?;
     let failed = |error: &dyn std::fmt::Display| CertifyError::Failed(error.to_string());
     let root = pki::root().await.map_err(|error| failed(&error))?;
-    let principal = Principal::Node(node.name.clone());
+    let principal = Principal::Node(node.id.to_string());
     let generation = generation_name(&db::bus_access::node_generation(&nats_key));
     let certificate = pki::issue_bus(
         &root,
@@ -992,14 +1015,21 @@ impl access::AccessRemovalHook for AccessRemoval {
                 access::Revocation::Grant { .. }
                 | access::Revocation::Removal { offline: false } => false,
             };
-            if ends {
-                state.bus_access.bar(node);
+            let id = match db::node_ids::find(node).await {
+                Ok(id) => id,
+                Err(error) => {
+                    tracing::warn!(%node, %error, "cannot read who a node is on the message bus");
+                    let (kind, code) = (access::RevokeTargetKind::Bus, RevokeFailureCode::Internal);
+                    return Err(vec![access::RevokeFailure::new(kind, serving, None, code)]);
+                }
+            };
+            let barred = || id.is_none_or(|id| state.bus_access.barred().contains_key(&id));
+            if let Some(id) = id.filter(|_| ends) {
+                state.bus_access.bar(id, node);
             }
             let (confirmed, code) = match sync(state).await {
                 // A list that had the node again says nothing, as when the caller's claim ended too early.
-                Ok(Told::Confirmed(_)) if ends && !state.bus_access.barred().contains_key(node) => {
-                    (None, RevokeFailureCode::Internal)
-                }
+                Ok(Told::Confirmed(_)) if ends && !barred() => (None, RevokeFailureCode::Internal),
                 Ok(Told::Confirmed(at)) => (Some(at), RevokeFailureCode::Unreachable),
                 Ok(Told::Away) => (None, RevokeFailureCode::Unreachable),
                 Err(code) => (None, code),
@@ -1027,7 +1057,7 @@ mod tests {
     use orbit_proto::node_key::NodeKey;
 
     use super::*;
-    use crate::live_bus::LiveBus;
+    use crate::live_bus::{LiveBus, identity};
 
     const LIMIT: Duration = Duration::from_secs(15);
 
@@ -1058,7 +1088,8 @@ mod tests {
     async fn agent(bus: &LiveBus, state: &AppState, node: &str, key: &NodeKey) -> Client {
         let own = rcgen::KeyPair::generate().unwrap();
         let now = Utc::now();
-        let request = Certify::sign(key, node, &own.public_key_pem(), now.timestamp());
+        let id = identity(node).await;
+        let request = Certify::sign(key, &id, &own.public_key_pem(), now.timestamp());
         let record = db::get_node(node).await.unwrap().unwrap();
         let peer = record.wireguard_ip.unwrap().parse().unwrap();
         let certified = certify(state, &request, peer, now).await.unwrap();
@@ -1227,7 +1258,8 @@ mod tests {
                 let answered = async {
                     loop {
                         // The Hub's service opens a moment after the node was let in again.
-                        match client.call(&to_hub("count", name), "".into(), LIMIT).await {
+                        let subject = to_hub("count", &identity(name).await);
+                        match client.call(&subject, "".into(), LIMIT).await {
                             Ok(answer) => return answer,
                             Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                         }
@@ -1237,7 +1269,7 @@ mod tests {
                 assert_eq!(answer, format!("\"{name}\""));
                 assert_eq!(asked.load(Ordering::SeqCst), 1, "{ending}");
             }
-            let foreign = to_hub("count", "both");
+            let foreign = to_hub("count", &identity("both").await);
             let foreign = moved.call(&foreign, "".into(), LIMIT).await;
             assert_eq!(foreign.unwrap_err().code(), Some(code::FORBIDDEN));
             assert_eq!(asked.load(Ordering::SeqCst), 1);
@@ -1721,7 +1753,8 @@ mod tests {
         let at = bus_at("10.44.0.21");
         let admitted = async |name: &str| {
             let user = state.bus_access.user(name).await.unwrap().unwrap();
-            state.bus_access.admits(&at, name, &user.tickets(&at)).await
+            let id = db::node_ids::require(name).await.unwrap();
+            state.bus_access.admits(&at, id, &user.tickets(&at)).await
         };
         add("b").await;
         let removal = access::Revocation::Removal { offline: true };
@@ -1826,7 +1859,7 @@ mod tests {
         let own = rcgen::KeyPair::generate().unwrap().public_key_pem();
         let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
         let ask = async || {
-            let request = Certify::sign(&key, "a", &own, now.timestamp());
+            let request = Certify::sign(&key, &identity("a").await, &own, now.timestamp());
             let peer = "10.44.0.21".parse().unwrap();
             let certified = certify(&state, &request, peer, now).await.unwrap();
             let end = pki::ends_at(&certified.certificate).unwrap().timestamp();

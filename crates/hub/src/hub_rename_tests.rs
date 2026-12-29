@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+/// The name the Hub had.
+const FORMER: &str = "gateway";
 const ADDRESS: &str = "10.44.0.1";
 const UNIT: &str = "orbit-hub.service";
 const AGENT_KEY: &str = "UAGENT";
@@ -76,9 +78,9 @@ impl Host for Fake {
         self.agent_as = env_value(&self.agent_env, AGENT_NODE)?.unwrap();
         Ok(())
     }
-    async fn agent_connected(&mut self, node: &str, nats_key: &str) -> Result<bool> {
+    async fn agent_connected(&mut self, tokens: &[String], nats_key: &str) -> Result<bool> {
         assert_eq!(nats_key, AGENT_KEY);
-        Ok(self.agent_as == node)
+        Ok(tokens.contains(&self.agent_as))
     }
     async fn converge_broker(&mut self, restart: bool) -> Result<bool> {
         self.call("broker", if restart { "restart" } else { "" })?;
@@ -111,8 +113,9 @@ impl Host for Fake {
     async fn forget_node(&mut self, node: &str) -> Result<()> {
         self.call("forget", node)
     }
-    async fn await_agent(&mut self, node: &str, nats_key: &str) -> Result<()> {
+    async fn await_agent(&mut self, tokens: &[String], nats_key: &str) -> Result<()> {
         assert_eq!(nats_key, AGENT_KEY);
+        let node = &tokens[0];
         self.admitted.push(
             rusqlite::Connection::open(&self.database)?
                 .execute(
@@ -146,9 +149,9 @@ fn template() -> &'static [u8] {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(&format!(
             "PRAGMA foreign_keys = ON;
-             INSERT INTO nodes (id, name, host, platform, agent, wireguard_ip, nats_key, seal_key, created_at) VALUES
-               ('00000000-0000-4000-8000-000000000001', 'gateway', 'h', 'linux', 1, '{ADDRESS}', '{AGENT_KEY}', 'seal', '2026-12-18 00:00:00+00:00'),
-               ('00000000-0000-4000-8000-000000000002', 'edge', 'e', 'linux', 1, '10.44.0.2', 'UEDGE', 'seal-2', '2026-12-18 00:00:00+00:00');
+             INSERT INTO nodes (id, name, legacy_wire_name, host, platform, agent, wireguard_ip, nats_key, seal_key, created_at) VALUES
+               ('00000000-0000-4000-8000-000000000001', 'gateway', 'gateway', 'h', 'linux', 1, '{ADDRESS}', '{AGENT_KEY}', 'seal', '2026-12-18 00:00:00+00:00'),
+               ('00000000-0000-4000-8000-000000000002', 'edge', 'edge', 'e', 'linux', 1, '10.44.0.2', 'UEDGE', 'seal-2', '2026-12-18 00:00:00+00:00');
              INSERT INTO node_roles (node, role, status, created_at) VALUES
                ((SELECT id FROM nodes WHERE name = 'gateway'), 'gateway', 'active', '2026-12-18 00:00:00+00:00'), ((SELECT id FROM nodes WHERE name = 'edge'), 'vpn', 'active', '2026-12-18 00:00:00+00:00');
              INSERT INTO node_access (consumer, serving, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'edge'), (SELECT id FROM nodes WHERE name = 'gateway'), '2026-12-18 00:00:00+00:00');
@@ -326,6 +329,8 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     );
     assert_eq!(f.phase(), Phase::Active);
     assert_eq!(f.names(), ("hub".into(), "hub".into()));
+    let wire = "SELECT legacy_wire_name FROM nodes WHERE name = 'hub'";
+    assert_eq!(f.one(wire), "hub", "its Agent has yet to move");
     let env = fs::read_to_string(&f.rename.host.hub_env).unwrap();
     assert_eq!(
         env,
@@ -400,6 +405,42 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     f.exec(NODE_HUB);
 }
 
+/// An Agent that moved to the node's identity stays that, both ways: the rename asks for it by that alone, touches none of its
+/// orders, restarts it never, and gives the node no name back on NATS.
+#[test]
+fn a_moved_agent_goes_on_as_the_nodes_identity() {
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    let mut f = Fixture::prepared();
+    f.exec("UPDATE nodes SET legacy_wire_name = NULL WHERE name = 'gateway'");
+    f.rename.host.agent_as = ID.into();
+    let wire = |f: &Fixture, node: &str| {
+        let query = "SELECT coalesce(legacy_wire_name, 'none') FROM nodes WHERE name = ?1";
+        rusqlite::Connection::open(&f.rename.database)
+            .unwrap()
+            .query_row(query, [node], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    f.rename.host.taken = 1;
+    refused(run(f.rename.start()), "hub_rename.orders_open");
+    f.rename.host.taken = 0;
+    f.rename.host.calls.clear();
+    run(f.rename.start()).unwrap();
+    assert_eq!(f.rename.host.calls, ["stop", "serve hub"]);
+    assert_eq!(f.names(), ("hub".into(), "hub".into()));
+    assert_eq!(wire(&f, "hub"), "none");
+
+    f.rename.host.calls.clear();
+    run(f.rename.rollback()).unwrap();
+    assert!(!f.rename.host.calls.contains(&"agent".to_owned()));
+    assert_eq!(f.names(), (FORMER.into(), FORMER.into()));
+    assert_eq!(wire(&f, FORMER), "none");
+
+    run(f.rename.start()).unwrap();
+    f.rename.host.calls.clear();
+    run(f.rename.confirm()).unwrap();
+    assert_eq!(f.rename.host.calls[0], format!("connected {ID}"));
+}
+
 /// Whichever step fails, the Hub serves as `gateway` again, with every record as it was and both users admitted.
 #[test]
 fn a_failure_at_any_step_puts_everything_back() {
@@ -410,7 +451,7 @@ fn a_failure_at_any_step_puts_everything_back() {
         refused(run(f.rename.start()), "hub_rename.rolled_back");
         assert_eq!(f.records(), before, "{step}");
         assert_eq!(f.phase(), Phase::Admitted, "{step}");
-        assert_eq!(f.names(), ("gateway".into(), "gateway".into()), "{step}");
+        assert_eq!(f.names(), (FORMER.into(), FORMER.into()), "{step}");
         // An Agent that never left its name may be at work, so only one that did is restarted.
         let end: &[&str] = if step == "connected" {
             &["serve gateway", "agent", "connected gateway", "forget hub"]
@@ -467,7 +508,7 @@ fn a_rollback_restores_a_started_or_cut_off_move() {
     set_env_value(&f.rename.agent_env, AGENT_NODE, "gateway").unwrap();
     run(f.rename.rollback()).unwrap();
     assert_eq!(f.records(), before);
-    assert_eq!(f.names(), ("gateway".into(), "gateway".into()));
+    assert_eq!(f.names(), (FORMER.into(), FORMER.into()));
 }
 
 #[test]
@@ -682,7 +723,7 @@ fn a_retried_cleanup_interrupts_no_work() {
     run(f.rename.start()).unwrap();
     f.rename.host.fail = Some("forget");
     refused(run(f.rename.rollback()), "forget failed");
-    assert_eq!(f.names(), ("gateway".into(), "gateway".into()));
+    assert_eq!(f.names(), (FORMER.into(), FORMER.into()));
     refused(run(f.rename.start()), "hub_rename.interrupted");
     refused(run(f.rename.confirm()), "hub_rename.interrupted");
 

@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::bus::{Bus, fake::Agent};
-use crate::live_bus::LiveBus;
+use crate::live_bus::{LiveBus, identity};
 use crate::presence::{self, ConnId, Presence};
 use crate::{bus_link, db};
 
@@ -185,8 +185,9 @@ struct OnBus {
 /// `node` moves to the bus: its agent gets a certificate and serves its orders there.
 async fn join(bus: &LiveBus, state: &AppState, node: &str) -> OnBus {
     let client = bus.enroll(state, node).await;
+    let id = identity(node).await;
     let orders = Arc::new(Orders {
-        node: node.to_owned(),
+        node: id.clone(),
         hub: db::hub_key::signing_key().await.unwrap().verifying_key(),
         came: Mutex::default(),
         ran: Mutex::default(),
@@ -204,7 +205,7 @@ async fn join(bus: &LiveBus, state: &AppState, node: &str) -> OnBus {
     let serving = [
         within(
             "serving",
-            client.serve_calls(&fleet::to_node(node, fleet::ORDER), move |request| {
+            client.serve_calls(&fleet::to_node(&id, fleet::ORDER), move |request| {
                 let orders = Arc::clone(&takes);
                 async move { orders.order(&request.payload).await }
             }),
@@ -213,7 +214,7 @@ async fn join(bus: &LiveBus, state: &AppState, node: &str) -> OnBus {
         .unwrap(),
         within(
             "serving",
-            client.serve_calls(&fleet::to_node(node, fleet::RPC), move |request| {
+            client.serve_calls(&fleet::to_node(&id, fleet::RPC), move |request| {
                 let orders = Arc::clone(&answers);
                 async move {
                     if orders.deaf.load(Ordering::SeqCst) {
@@ -295,11 +296,12 @@ async fn a_node_gets_its_orders_signed_on_the_bus_or_else_sealed_on_nats(app: Ap
     let sent = within("the order", sent).await;
     assert_eq!(sent.unwrap(), json!({"over": "bus"}));
     assert_eq!(moved.orders.ran(), [long]);
+    let id_of_moved = identity("moved").await;
     {
         let came = moved.orders.came.lock().unwrap();
         assert_eq!(
             (came[0].kind.as_str(), came[0].node.as_str()),
-            (kind, "moved")
+            (kind, &*id_of_moved)
         );
         assert!((0..60).contains(&(came[0].expires_at - began - 2 * 60 * 60)));
         let read: Value = serde_json::from_slice(&came[0].params).unwrap();

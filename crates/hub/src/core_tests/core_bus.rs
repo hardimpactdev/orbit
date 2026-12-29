@@ -20,7 +20,7 @@ use orbit_hub_core::logs::{MAX_FOLLOWS, MAX_NODE_FOLLOWS, RENEW, follow};
 use serde_json::{Value, json};
 
 use crate::api::tests::{SERVING_IP, SERVING_NODE, state};
-use crate::live_bus::{LiveBus, eventually};
+use crate::live_bus::{LiveBus, eventually, identity};
 use crate::{AppState, bus_link, db, operations};
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -67,7 +67,8 @@ async fn grant(app: &Application, s: &AppState, peer: [u8; 4], node: &str) -> Op
     let (token, expires_at) = (&grant["token"], grant["expires_at"].as_i64().unwrap());
     let token = token.as_str().unwrap();
     let peer = std::net::Ipv4Addr::from(peer).into();
-    assert!(crate::nats_auth::test_realtime_grant(s, token, peer, node, expires_at).await);
+    let id = crate::db::node_ids::require(node).await.unwrap();
+    assert!(crate::nats_auth::test_realtime_grant(s, token, peer, id, expires_at).await);
     let ticket = grant.get("ticket");
     assert_eq!(grant.len(), 2 + usize::from(ticket.is_some()));
     ticket.map(|ticket| {
@@ -342,7 +343,12 @@ async fn a_lost_holder_is_removed_and_replaced(app: Application) {
     let key = NodeKey::generate().unwrap();
     db::set_nats_key("holder", &key.public()).await.unwrap();
     let own = rcgen::KeyPair::generate().unwrap().public_key_pem();
-    let request = Certify::sign(&key, "holder", &own, Utc::now().timestamp());
+    let request = Certify::sign(
+        &key,
+        &identity("holder").await,
+        &own,
+        Utc::now().timestamp(),
+    );
     let certified = app
         .post("/api/v1/nodes/bus-certificate")
         .with_ip([10, 44, 0, 21])
@@ -422,10 +428,10 @@ async fn a_lost_holder_is_removed_and_replaced(app: Application) {
     tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
 }
 
-/// A device gets another name, and then another machine has its place. Whoever was on the bus as the former one is off once
-/// the request answers, also when the Hub loses the bus right then.
+/// A device gets another name, and then another one. What was open on the bus under the former name is cut once the request
+/// answers, and nothing is renamed while the Hub cannot reach the bus.
 #[laravel::test(app = with_bus_hook)]
-async fn a_changed_identity_leaves_nobody_on_the_bus(app: Application) {
+async fn a_renamed_device_leaves_the_bus_and_comes_back_as_itself(app: Application) {
     let s: AppState = (*state(&app).await).clone();
     db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
         .await
@@ -442,12 +448,11 @@ async fn a_changed_identity_leaves_nobody_on_the_bus(app: Application) {
         let path = format!("/api/v1/nodes/{node}");
         app.patch(&path).with_ip(SERVING_IP).json(body).await
     };
-    let out = async |client: &orbit_bus_client::Client| {
+    // The connection it had is gone. The device is still itself, so its ticket lets it in again.
+    let back = async |client: &orbit_bus_client::Client| {
         let mut status = client.status();
-        let cut = status.wait_for(|now| now.connected.is_none());
-        tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
-        let back = tokio::time::timeout(Duration::from_millis(500), client.connected()).await;
-        assert!(back.is_err());
+        let again = status.wait_for(|now| now.connected.is_some() && now.reconnect_count > 0);
+        tokio::time::timeout(LIMIT, again).await.unwrap().unwrap();
     };
     let on = async |node: &str| {
         let ticket = grant(&app, &s, LAPTOP, node).await.unwrap();
@@ -460,9 +465,9 @@ async fn a_changed_identity_leaves_nobody_on_the_bus(app: Application) {
     let first = on("laptop").await;
     let renamed = settings("laptop", json!({"name": "desk"})).await;
     assert_eq!(renamed.status(), StatusCode::OK, "{}", renamed.text());
-    out(&first).await;
+    back(&first).await;
 
-    // The new one is let in at once, not only when the Hub looks again.
+    // A ticket to its new name counts at once, not only when the Hub looks again.
     let second = on("desk").await;
     bus.reachable(false);
     let refused = settings("desk", json!({"name": "tower"})).await;
@@ -474,7 +479,7 @@ async fn a_changed_identity_leaves_nobody_on_the_bus(app: Application) {
     until(&s, true).await;
     let renamed = settings("desk", json!({"name": "tower"})).await;
     assert_eq!(renamed.status(), StatusCode::OK, "{}", renamed.text());
-    out(&second).await;
+    back(&second).await;
 }
 
 /// A device is replaced by another one of the same name before the fleet has a bus. The Hub connects to the first holder at
@@ -600,7 +605,7 @@ async fn quiet_logs(
     running: &Arc<AtomicUsize>,
 ) -> Serving {
     let (running, first) = (Arc::clone(running), first.to_owned());
-    let subject = fleet::to_node(node, fleet::LOG);
+    let subject = fleet::to_node(&identity(node).await, fleet::LOG);
     let serving = agent.serve_logs(&subject, move |_, log| {
         let (alive, first) = (Alive::new(&running), first.clone());
         async move {
@@ -652,27 +657,31 @@ async fn a_followed_log_streams_from_its_node_on_the_bus(app: Application) {
     let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
     let requests = Arc::clone(&asked);
     let _serving = agent
-        .serve_logs(&fleet::to_node("beast", fleet::LOG), move |request, log| {
-            let request: Value = serde_json::from_slice(&request.payload).unwrap();
-            let mut requests = requests.lock().unwrap();
-            let first = requests.is_empty();
-            requests.push(request);
-            async move {
-                if !first {
-                    let said = "https://u:pw@host failed";
-                    return Err(Refusal::new("log.source_failed", said));
+        .serve_logs(
+            &fleet::to_node(&identity("beast").await, fleet::LOG),
+            move |request, log| {
+                let request: Value = serde_json::from_slice(&request.payload).unwrap();
+                let mut requests = requests.lock().unwrap();
+                let first = requests.is_empty();
+                requests.push(request);
+                async move {
+                    if !first {
+                        let said = "https://u:pw@host failed";
+                        return Err(Refusal::new("log.source_failed", said));
+                    }
+                    let line = "TOKEN=synthetic-private-value";
+                    for frame in [
+                        String::new(),
+                        json!({"event": "log.lines", "data": {"lines": [line]}}).to_string(),
+                        json!({"event": "log.ended", "data": {"reason": "source_ended"}})
+                            .to_string(),
+                    ] {
+                        log.send(frame.into()).await.unwrap();
+                    }
+                    Ok(())
                 }
-                let line = "TOKEN=synthetic-private-value";
-                for frame in [
-                    String::new(),
-                    json!({"event": "log.lines", "data": {"lines": [line]}}).to_string(),
-                    json!({"event": "log.ended", "data": {"reason": "source_ended"}}).to_string(),
-                ] {
-                    log.send(frame.into()).await.unwrap();
-                }
-                Ok(())
-            }
-        })
+            },
+        )
         .await
         .unwrap();
     let path = format!("/api/v1/processes/{process}/logs?follow=true&lines=5");
@@ -809,7 +818,7 @@ async fn full_logs(
     sent: &Sent,
 ) -> [Serving; 2] {
     let (running, sent) = (Arc::clone(running), Arc::clone(sent));
-    let subject = fleet::to_node(node, fleet::LOG);
+    let subject = fleet::to_node(&identity(node).await, fleet::LOG);
     let logs = agent.serve_logs(&subject, move |request, log| {
         let (alive, sent) = (Alive::new(&running), Arc::clone(&sent));
         async move {
@@ -834,7 +843,7 @@ async fn full_logs(
         }
     });
     let logs = logs.await.unwrap();
-    let subject = fleet::to_node(node, fleet::RPC);
+    let subject = fleet::to_node(&identity(node).await, fleet::RPC);
     let calls = agent.serve_calls(&subject, async |_| {
         Ok(json!({"ok": {"managers": []}}).to_string().into())
     });
@@ -985,7 +994,8 @@ async fn live_nats_a_log_on_nats_ends_when_its_node_moves_to_the_bus(app: Applic
     let agent = nats.connect().await;
     let publish = async |node: &str, stream: &Value, lines: usize| {
         let stream = stream["id"].as_str().unwrap();
-        let subject = orbit_proto::subject::log_stream(&s.subject_prefix, node, stream);
+        let node = identity(node).await;
+        let subject = orbit_proto::subject::log_stream(&s.subject_prefix, &node, stream);
         let frame = json!({"event": "log.lines", "data": {"stream": stream, "lines": ["one"]}});
         for _ in 0..lines {
             let frame = frame.to_string().into();
@@ -1021,10 +1031,13 @@ async fn live_nats_a_log_on_nats_ends_when_its_node_moves_to_the_bus(app: Applic
     let orders = Arc::new(AtomicUsize::new(0));
     let ordered = Arc::clone(&orders);
     let _orders = moved
-        .serve_calls(&fleet::to_node("moves", fleet::ORDER), move |_| {
-            ordered.fetch_add(1, Ordering::SeqCst);
-            async { Err(Refusal::new("order.invalid", "no order is expected")) }
-        })
+        .serve_calls(
+            &fleet::to_node(&identity("moves").await, fleet::ORDER),
+            move |_| {
+                ordered.fetch_add(1, Ordering::SeqCst);
+                async { Err(Refusal::new("order.invalid", "no order is expected")) }
+            },
+        )
         .await
         .unwrap();
     let ended = frame(&mut read).await.unwrap();
@@ -1133,13 +1146,16 @@ async fn a_log_that_never_opens_is_given_up(app: Application) {
     let running = Arc::new(AtomicUsize::new(0));
     let started = Arc::clone(&running);
     let _logs = agent
-        .serve_logs(&fleet::to_node("beast", fleet::LOG), move |_, _log| {
-            let alive = Alive::new(&started);
-            async move {
-                let _alive = alive;
-                std::future::pending().await
-            }
-        })
+        .serve_logs(
+            &fleet::to_node(&identity("beast").await, fleet::LOG),
+            move |_, _log| {
+                let alive = Alive::new(&started);
+                async move {
+                    let _alive = alive;
+                    std::future::pending().await
+                }
+            },
+        )
         .await
         .unwrap();
     let tries = (0..MAX_NODE_FOLLOWS).map(|_| {
@@ -1153,7 +1169,7 @@ async fn a_log_that_never_opens_is_given_up(app: Application) {
 
 /// Waits for the notice `name` on `feed`.
 async fn noticed(feed: &mut Feed<Delivery>, node: &str, name: &str) {
-    let wanted = format!("node.{node}.notice.{name}");
+    let wanted = format!("node.{}.notice.{name}", identity(node).await);
     let heard = async {
         loop {
             if let Event::Item(Delivery::Message { subject, .. }) = feed.next().await.unwrap()
@@ -1181,7 +1197,10 @@ async fn a_new_model_credential_is_told_on_the_bus(app: Application) {
         .await
         .unwrap();
     db::instances::restrict_guest(id).await.unwrap();
-    let mut notices = agent.subscribe("node.mac.notice.*").await.unwrap();
+    let mut notices = agent
+        .subscribe(&format!("node.{}.notice.*", identity("mac").await))
+        .await
+        .unwrap();
     let host = app.resolve::<dyn orbit_extension::Host>().await;
     let fixture = app
         .resolve::<orbit_hub_core::testing::CredentialFixture>()
@@ -1210,7 +1229,10 @@ async fn live_nats_changed_websocket_apps_are_told_on_the_bus(app: Application) 
         .await
         .unwrap();
     let _requests = websocket_apps::start(&s).await.unwrap();
-    let mut notices = agent.subscribe("node.reverb.notice.*").await.unwrap();
+    let mut notices = agent
+        .subscribe(&format!("node.{}.notice.*", identity("reverb").await))
+        .await
+        .unwrap();
     let version = db::websockets::version().await.unwrap();
     let entry = orbit_proto::websocket_apps::App {
         app_id: "chat".into(),

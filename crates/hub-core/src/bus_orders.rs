@@ -27,6 +27,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::bus::jittered_backoff;
 use crate::bus_link::Link;
+use crate::node_id::NodeId;
 use crate::operations::{JobError, db_err};
 use crate::presence::Transport;
 use crate::{AppState, db};
@@ -95,12 +96,18 @@ impl std::fmt::Debug for Signed {
     }
 }
 
+/// The subject of `what` for the node called `node`, which is its identity on the bus.
+async fn subject(node: &str, what: &str) -> db::Result<String> {
+    let id = db::node_ids::require(node).await?;
+    Ok(fleet::to_node(&id.to_string(), what))
+}
+
 /// Signs the order `id` for `node`.
 ///
 /// # Errors
 /// `order.invalid` for an id no node takes, `order.too_large`, or the signing key cannot be read.
 pub async fn sign(
-    node: &str,
+    node: NodeId,
     id: String,
     kind: &str,
     params: &Value,
@@ -119,7 +126,7 @@ pub async fn sign(
     let mut order = order::Order {
         order_id: id,
         kind: kind.to_owned(),
-        node: node.to_owned(),
+        node: node.to_string(),
         expires_at: expires_at.timestamp(),
         params,
     };
@@ -257,7 +264,7 @@ async fn deliver(
     wait: Duration,
     resend: &Mutex<()>,
 ) -> Result<ActionResult, ActionError> {
-    let subject = fleet::to_node(node, fleet::ORDER);
+    let subject = subject(node, fleet::ORDER).await.map_err(db_err)?;
     let deadline = Instant::now() + wait;
     let mut pause = Pause::new();
     let mut why = AWAY.to_owned();
@@ -324,7 +331,7 @@ pub async fn call<C: rpc::Call>(
     let malformed = |what: &str| format!("the {what} {} is malformed", C::KIND);
     let payload = rpc::Request::new(call).and_then(|request| request.encode());
     let payload = Bytes::from_owner(payload.map_err(|_| malformed("call"))?);
-    let subject = fleet::to_node(node, fleet::RPC);
+    let subject = subject(node, fleet::RPC).await.map_err(db_err)?;
     let give_up = Instant::now() + retry;
     let mut pause = Pause::new();
     loop {
@@ -577,8 +584,10 @@ mod tests {
     ) {
         let (now, params) = (Utc::now(), json!({"password": SECRET}));
         let expires_at = now + TimeDelta::hours(2);
+        let (id, other) = (NodeId::new(), NodeId::new().to_string());
+        let studio = &*id.to_string();
         let signed = sign(
-            "studio",
+            id,
             "op.database-write.0".into(),
             "database.write",
             &params,
@@ -586,10 +595,10 @@ mod tests {
         );
         let signed = signed.await.unwrap();
         let key = pinned().await;
-        let read = order::Order::verify(&signed.bytes, &key, "studio", now.timestamp()).unwrap();
+        let read = order::Order::verify(&signed.bytes, &key, studio, now.timestamp()).unwrap();
         assert_eq!(
             (&*read.order_id, &*read.kind, &*read.node),
-            ("op.database-write.0", "database.write", "studio")
+            ("op.database-write.0", "database.write", studio)
         );
         assert_eq!(read.expires_at, expires_at.timestamp());
         assert_eq!(
@@ -603,20 +612,18 @@ mod tests {
             refusal.code
         };
         let just_before = expires_at - TimeDelta::seconds(1);
-        assert!(
-            order::Order::verify(&signed.bytes, &key, "studio", just_before.timestamp()).is_ok()
-        );
+        assert!(order::Order::verify(&signed.bytes, &key, studio, just_before.timestamp()).is_ok());
         assert_eq!(
-            refused(&signed.bytes, &key, "studio", expires_at),
+            refused(&signed.bytes, &key, studio, expires_at),
             code::ORDER_EXPIRED
         );
         assert_eq!(
-            refused(&signed.bytes, &key, "beast", now),
+            refused(&signed.bytes, &key, &other, now),
             code::ORDER_WRONG_NODE
         );
         let stranger = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
         assert_eq!(
-            refused(&signed.bytes, &stranger, "studio", now),
+            refused(&signed.bytes, &stranger, studio, now),
             code::ORDER_INVALID
         );
         let mut altered = signed.bytes.to_vec();
@@ -625,7 +632,7 @@ mod tests {
             .position(|part| part == SECRET.as_bytes())
             .unwrap();
         altered[at] ^= 1;
-        assert_eq!(refused(&altered, &key, "studio", now), code::ORDER_INVALID);
+        assert_eq!(refused(&altered, &key, studio, now), code::ORDER_INVALID);
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -634,12 +641,26 @@ mod tests {
     ) {
         let expires_at = Utc::now() + TimeDelta::minutes(5);
         let params = json!({"password": SECRET});
-        let shown = sign("studio", "op.ping.0".into(), "ping", &params, expires_at).await;
+        let shown = sign(
+            NodeId::new(),
+            "op.ping.0".into(),
+            "ping",
+            &params,
+            expires_at,
+        )
+        .await;
         assert!(!format!("{:?}", shown.unwrap()).contains(SECRET));
-        let bad = sign("studio", "../x".into(), "ping", &params, expires_at).await;
+        let bad = sign(NodeId::new(), "../x".into(), "ping", &params, expires_at).await;
         assert_eq!(bad.unwrap_err().code(), "order.invalid");
         let large = json!({"password": SECRET.repeat(MAX_PAYLOAD / SECRET.len())});
-        let error = sign("studio", "op.ping.1".into(), "ping", &large, expires_at).await;
+        let error = sign(
+            NodeId::new(),
+            "op.ping.1".into(),
+            "ping",
+            &large,
+            expires_at,
+        )
+        .await;
         let error = error.unwrap_err();
         assert_eq!(error.code(), "order.too_large");
         assert!(!error.message().contains(SECRET));

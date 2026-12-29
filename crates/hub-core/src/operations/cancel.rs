@@ -186,10 +186,11 @@ pub enum OrderReceiptOutcome {
 /// An order ready for the transport it is pinned to. Nothing sends it, or its cancellation, over the other one.
 #[derive(Debug)]
 pub(super) enum Dispatch {
-    /// Sealed to `recipient`, the node's public seal key.
+    /// Sealed to `recipient`, the node's public seal key, for the token that `open` holds until it ended.
     Nats {
         recipient: String,
         order: Order,
+        open: crate::node_wire::OpenOrder,
     },
     Bus(bus_orders::Signed),
 }
@@ -214,7 +215,9 @@ impl Dispatch {
         resend: &AsyncMutex<()>,
     ) -> Result<ActionResult, JobError> {
         match self {
-            Self::Nats { order, .. } => state.bus.send(node, order, timeout).await,
+            Self::Nats { order, open, .. } => {
+                state.bus.send(node, &open.token, order, timeout).await
+            }
             Self::Bus(order) => {
                 bus_orders::send(&state.bus_link, node, order, timeout, resend).await
             }
@@ -248,8 +251,9 @@ pub(super) async fn send_outcome(
         () = requested(run.requested.subscribe()) => {
             let call = order.cancellation();
             let reply = match order {
-                Dispatch::Nats { recipient, .. } => {
-                    state.bus.call_retrying(node, recipient, &call, CANCEL_CALL, cancel_retry_budget).await
+                Dispatch::Nats { recipient, open, .. } => {
+                    let calls = state.bus.call_retrying(node, &open.token, recipient, &call, CANCEL_CALL, cancel_retry_budget);
+                    calls.await
                 }
                 // The Hub itself sends the order again when it lost the answer, so it may not give the cancellation up first:
                 // the node would start what was cancelled. An answer to the call that is still open counts meanwhile.

@@ -1634,17 +1634,31 @@ pub async fn send_order_receipt_outcome(
         .configure_order(kind, &mut params.0, snapshot)?;
     crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
-    let expires_at = Utc::now() + timeout;
     let order = match route(state, node, &id, bus_work(kind, &params.0)).await? {
         // The params are sealed to the node's key: no secret is ever plain text on NATS.
-        Route::Nats { recipient } => cancel::Dispatch::Nats {
-            order: Order::sealed(id, kind.into(), node, &params.0, expires_at, &recipient)
-                .map_err(|err| format!("seal the order for node {node}: {err}"))?,
-            recipient,
-        },
+        Route::Nats { recipient } => {
+            let open = crate::node_wire::open_order(state, node).await?;
+            // The time it may take begins when it can go out.
+            let expires_at = Utc::now() + timeout;
+            let sealed = Order::sealed(
+                id,
+                kind.into(),
+                &open.token,
+                &params.0,
+                expires_at,
+                &recipient,
+            );
+            cancel::Dispatch::Nats {
+                order: sealed.map_err(|err| format!("seal the order for node {node}: {err}"))?,
+                open,
+                recipient,
+            }
+        }
         Route::Bus => {
             bus_orders::fits(timeout)?;
-            let signed = bus_orders::sign(node, id, kind, &params.0, expires_at).await?;
+            let expires_at = Utc::now() + timeout;
+            let to = db::node_ids::require(node).await.map_err(db_err)?;
+            let signed = bus_orders::sign(to, id, kind, &params.0, expires_at).await?;
             cancel::Dispatch::Bus(signed)
         }
     };
@@ -1800,9 +1814,11 @@ pub async fn cancel_order(
     let route = route(state, node, &order.id, BusWork::None).await;
     match route.map_err(|error| error.to_string())? {
         Route::Nats { recipient } => {
+            let wire = crate::node_wire::token(node).await;
+            let wire = wire.map_err(|error| error.to_string())?;
             let sent = state
                 .bus
-                .call_retrying(node, &recipient, order, wait, retry);
+                .call_retrying(node, &wire, &recipient, order, wait, retry);
             sent.await
         }
         Route::Bus => bus_orders::cancel(&state.bus_link, node, order, wait, retry).await,
@@ -1826,7 +1842,13 @@ pub async fn wait_order_receipt(
     let chosen = choose(state, node, BusWork::None).await?;
     let pinned = db::order_transports::pin(order_id, node, chosen).await;
     match pinned.map_err(db_err)? {
-        Transport::Nats => state.bus.wait_receipt(node, order_id, timeout).await,
+        Transport::Nats => {
+            let open = crate::node_wire::open_order(state, node).await?;
+            state
+                .bus
+                .wait_receipt(node, &open.token, order_id, timeout)
+                .await
+        }
         Transport::Bus => bus_orders::wait_receipt(&state.bus_link, node, order_id, timeout).await,
     }
 }
@@ -1867,16 +1889,17 @@ pub async fn recall_order_journal(
         }
     };
     let expired_at = Utc::now() - chrono::Duration::seconds(60);
+    let open = crate::node_wire::open_order(state, node).await?;
     let probe = Order::sealed(
         order_id.to_owned(),
         kind.to_owned(),
-        node,
+        &open.token,
         &serde_json::json!({}),
         expired_at,
         &recipient,
     )
     .map_err(|err| format!("seal journal recall probe for node {node}: {err}"))?;
-    state.bus.send(node, &probe, timeout).await
+    state.bus.send(node, &open.token, &probe, timeout).await
 }
 
 #[cfg(test)]

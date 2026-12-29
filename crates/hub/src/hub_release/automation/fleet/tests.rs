@@ -2844,22 +2844,23 @@ async fn live_nats_active_orders_retry_waits_for_the_taken_check(app: Applicatio
     let state = scripted(&base, &script(&[("prod1", &[busy, Swap::Install])]));
     three_outdated_agents(&state).await;
     let prefix = &state.subject_prefix;
+    let wire = &*orbit_hub_core::testing::wire("prod1").await;
     state.bus.setup().await.unwrap();
-    state.bus.ensure_node("prod1").await.unwrap();
+    state.bus.ensure_node(wire).await.unwrap();
     let js = async_nats::jetstream::new(server.hub.clone());
     let consumer: async_nats::jetstream::consumer::PullConsumer = js
-        .get_consumer_from_stream(stream::node_consumer("prod1"), stream::orders(prefix))
+        .get_consumer_from_stream(stream::node_consumer(wire), stream::orders(prefix))
         .await
         .unwrap();
     let check = operations::first_order_id(Uuid::new_v4(), action::INSTANCE_CHECK);
-    js.publish(subject::orders(prefix, "prod1"), check.into())
+    js.publish(subject::orders(prefix, wire), check.into())
         .await
         .unwrap()
         .await
         .unwrap();
     let mut deliveries = consumer.fetch().max_messages(1).messages().await.unwrap();
     let taken = deliveries.next().await.unwrap().unwrap();
-    assert_eq!(state.bus.unfinished_orders("prod1").await.unwrap(), (0, 1));
+    assert_eq!(state.bus.unfinished_orders(wire).await.unwrap(), (0, 1));
 
     defer_first(&state).await;
     assert_eq!(agent_swaps(&state, "db"), 1);

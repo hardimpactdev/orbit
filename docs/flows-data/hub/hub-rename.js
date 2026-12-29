@@ -55,6 +55,7 @@
       "  H->>B: Connect as orbit-nats-user:hub",
       "  C->>A: Restart",
       "  A->>B: Connect as hub<br/>orbit.agent.hub.*",
+      "  %%> - an Agent that moved to the node's identity connects as that before and after: the rename changes no subject of it, and `ORBIT_NODE` is only for people",
       "  alt the Agent is connected as hub",
       "    C->>D: Admit Operations again",
       "    C-->>C: Started, both identities verified",

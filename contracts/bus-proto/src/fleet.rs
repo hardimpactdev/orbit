@@ -1,7 +1,7 @@
 //! The subjects of an Orbit fleet, and who may use them. A fleet has a bus of its own, so no subject names the fleet.
 //!
 //! - `node.<node>.<what>`: the Hub asks or tells one node.
-//! - `hub.<what>.<node>`: a node asks or tells the Hub. The node's name is in the subject, and the directory lets a node use
+//! - `hub.<what>.<node>`: a node asks or tells the Hub. The node's identity is in the subject, and the directory lets a node use
 //!   only its own, so the Hub reads from the subject who asks.
 //! - [`CONN_EVENTS`]: the Hub tells people's apps that something changed. They read what over HTTP.
 

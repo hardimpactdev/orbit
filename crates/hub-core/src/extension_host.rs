@@ -583,7 +583,7 @@ impl<S: Resources> Host for HubHost<S> {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             match node {
-                Some(node) => self.state.bus_link.notify(node, notice),
+                Some(node) => self.state.bus_link.notify_node(node, notice).await,
                 None => self.state.bus_link.notify_all(notice).await,
             }
         })

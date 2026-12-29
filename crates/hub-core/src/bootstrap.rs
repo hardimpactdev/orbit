@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use crate::node_id::NodeId;
 use crate::ssh::{self, Endpoint, Identity, Payload};
 
 /// The login user node:add creates by default, or reuses on a node shared with another Orbit.
@@ -192,10 +193,14 @@ impl SshBootstrap {
         let hub_public_key = crate::db::hub_key::public_key()
             .await
             .map_err(|error| format!("read the Hub's signing key: {error}"))?;
+        let node_id = crate::db::node_ids::require(&target.name)
+            .await
+            .map_err(|error| format!("read the node's identity: {error}"))?;
         let host_key = ssh::scan(&endpoint, &target.ssh_host_fingerprint, deadline).await?;
         let script = script(&Script {
             settings: &self.settings,
             target,
+            node_id,
             login_key: self.former.public_key(),
             agent,
             seed_len: nats_seed.len(),
@@ -366,6 +371,8 @@ pub fn command(ssh_user: &str, script: &str) -> String {
 pub struct Script<'a> {
     pub settings: &'a Settings,
     pub target: &'a Target,
+    /// The node's identity, which it connects to NATS as.
+    pub node_id: NodeId,
     pub login_key: &'a str,
     pub agent: &'a Agent,
     /// The length of the NATS seed the session sends on stdin.
@@ -531,10 +538,12 @@ pub fn script(s: &Script) -> String {
     let firewall_ports =
         serde_json::to_string(&s.settings.firewall_ports).expect("transport ports serialize");
     let mut env = format!(
-        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\n{key_var}={hub_key}",
+        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\n{id_var}={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\n{key_var}={hub_key}",
         s.settings.agent_nats_url,
         s.target.name,
+        s.node_id,
         s.settings.subject_prefix,
+        id_var = orbit_proto::identity::NODE_ID_VAR,
         key_var = orbit_proto::bulk::HUB_KEY_VAR,
         hub_key = s.hub_public_key,
     );
@@ -676,6 +685,10 @@ opt_real_dir "/var/lib/$p/agent"
 install -d -m 0755 "/var/lib/$p/agent"
 if put "/var/lib/$p/agent/role-settings.json" 0600 {role_settings}; then changed=1; fi
 if put "/etc/$p/agent.env" 0600 {env}; then changed=1; fi
+# This enrollment says who the node is. The agent refuses another identity that it stored for an earlier one.
+own="/var/lib/$p/agent/{id_file}"
+opt_real_file "$own"
+if [ -f "$own" ] && [ "$(dd if="$own" iflag=nofollow status=none)" != {node_id} ]; then rm -f -- "$own"; changed=1; fi
 if put "/etc/systemd/system/$p-agent.service" 0644 {unit}; then changed=1; systemctl daemon-reload; fi
 systemctl enable -q "$p-agent.service"
 if [ "$changed" = 1 ]; then systemctl restart "$p-agent.service"; else systemctl start "$p-agent.service"; fi
@@ -695,6 +708,8 @@ echo {done}
         env = quote(&env),
         unit = quote(&unit),
         done = DONE,
+        id_file = orbit_proto::identity::NODE_ID_FILE,
+        node_id = quote(&s.node_id.to_string()),
         hub_epoch = s.hub_epoch,
         max_skew = MAX_BOOTSTRAP_SKEW_SECS,
     )
@@ -787,6 +802,12 @@ mod tests {
         }
     }
 
+    const NODE_ID: &str = "7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11";
+
+    fn node_id() -> NodeId {
+        NODE_ID.parse().unwrap()
+    }
+
     fn target() -> Target {
         Target {
             name: "app-dev".into(),
@@ -817,6 +838,7 @@ mod tests {
         script(&Script {
             settings: &settings(),
             target,
+            node_id: node_id(),
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,
@@ -862,6 +884,7 @@ mod tests {
         let s = script(&Script {
             settings: &settings,
             target: &target(),
+            node_id: node_id(),
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,
@@ -909,7 +932,7 @@ mod tests {
         assert!(!s.contains("-runtime"));
         assert!(s.contains("EnvironmentFile=/etc/orbit-alt/agent.env"));
         assert!(s.contains(
-            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY'"
+            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_NODE_ID=7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY'"
         ));
         assert!(s.contains(
             r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"realtime":null,"wireguard":51820,"bulk":4460,"bus":4470}'\''"#
@@ -1237,6 +1260,7 @@ mod tests {
         let out = script(&Script {
             settings: &s,
             target: &target(),
+            node_id: node_id(),
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,

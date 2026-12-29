@@ -11,6 +11,7 @@ use super::{action, ddb};
 use crate::api::tests::{TestState, assert_operations_hold_none_of, call, finished, state};
 use crate::db::{self, instances as idb};
 use crate::operations;
+use orbit_hub_core::testing::wire;
 use orbit_hub_test_support::databases::active_agent_pg_server;
 
 const SHA256: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
@@ -225,7 +226,7 @@ async fn a_transfer_moves_the_server_and_rebinds_its_instances(app: Application)
     assert_eq!(runs[0].params["transfer"], transfer);
     assert_eq!(
         runs[0].params["bucket"],
-        orbit_proto::object::out_bucket(&s.subject_prefix, "db")
+        orbit_proto::object::out_bucket(&s.subject_prefix, &wire("db").await)
     );
     let import = &runs[1].params;
     assert_eq!(import["slug"], "pg");
@@ -618,7 +619,8 @@ async fn a_transfer_begun_over_nats_ends_over_nats(app: Application) {
         match begun {
             "outstanding" => {
                 agent.hold_kind(export);
-                let bucket = orbit_proto::object::out_bucket(&s.subject_prefix, ends[0]);
+                let bucket =
+                    orbit_proto::object::out_bucket(&s.subject_prefix, &wire(ends[0]).await);
                 let params = json!({"driver": "pgsql", "slug": "pg", "transfer": plan.transfer,
                     "bucket": bucket});
                 let (state, node) = ((*s).clone(), plan.source.clone());
@@ -663,8 +665,8 @@ async fn a_transfer_begun_over_nats_ends_over_nats(app: Application) {
         assert!(import.get("ticket").is_none() && import.get("carrier").is_none());
         let p = &s.subject_prefix;
         let (source, dest) = (
-            format!("{p}-out-{}", ends[0]),
-            format!("{p}-in-{}", ends[1]),
+            format!("{p}-out-{}", wire(ends[0]).await),
+            format!("{p}-in-{}", wire(ends[1]).await),
         );
         let name = &plan.transfer;
         assert_eq!(

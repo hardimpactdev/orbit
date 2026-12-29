@@ -3682,7 +3682,7 @@ pub async fn lookup_retained_darwin_agent_with_timeout(
             });
         }
 
-        let expected_bucket = object::out_bucket(&state.subject_prefix, &op.node);
+        let expected_bucket = answered_bucket(state, &op).await?;
         let (receipt, stored_source_commit) = validate_retained_operation_and_result(
             &artifact,
             &op,
@@ -3827,7 +3827,7 @@ pub async fn lookup_retained_darwin_agent_with_timeout(
         });
     }
 
-    let expected_bucket = object::out_bucket(&state.subject_prefix, &op.node);
+    let expected_bucket = answered_bucket(state, &op).await?;
     let (receipt, stored_source_commit) = validate_retained_operation_and_result(
         &artifact,
         &op,
@@ -3975,7 +3975,7 @@ pub async fn verify_retained_conn_server_signing(
         .helper_layout(&helpers)
         .map_err(|_| bad("stored Conn Server helpers are not approved"))?;
     let artifact = ApprovedArtifact::App(release);
-    let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
+    let expected_bucket = answered_bucket(state, operation).await?;
     let (receipt, _) = validate_retained_operation_and_result(
         &artifact,
         operation,
@@ -5323,7 +5323,7 @@ async fn handle_existing_key<R: AsyncRead + Unpin>(
                 return Err(artifact_not_retained_error(&request.artifact, operation));
             }
 
-            let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
+            let expected_bucket = answered_bucket(state, &operation).await?;
             let (receipt, stored_source_commit) = validate_retained_operation_and_result(
                 &request.artifact,
                 &operation,
@@ -5446,7 +5446,7 @@ async fn recover_interrupted_retained(
     SignError,
 > {
     let format = request.artifact.archive_format();
-    let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
+    let expected_bucket = answered_bucket(state, &operation).await?;
     let (receipt, stored_source_commit) = validate_retained_operation_and_result(
         &request.artifact,
         &operation,
@@ -5826,6 +5826,20 @@ fn validate_operation_input(
     ))
 }
 
+/// The bucket that the stored receipt of `operation` must name: the one of its node's identity, or of the name by which the
+/// node's agent knew itself when it answered.
+async fn answered_bucket(state: &AppState, operation: &Operation) -> Result<String, SignError> {
+    let named = object::out_bucket(&state.subject_prefix, &operation.node);
+    let receipt = operation.result.as_ref().map(|result| &result["receipt"]);
+    if receipt.is_some_and(|receipt| receipt["output"]["bucket"] == named.as_str()) {
+        return Ok(named);
+    }
+    let id = db::node_ids::require(&operation.node)
+        .await
+        .map_err(|error| SignError::Internal(error.to_string()))?;
+    Ok(object::out_bucket(&state.subject_prefix, &id.to_string()))
+}
+
 fn validate_retained_operation_and_result(
     artifact: &ApprovedArtifact,
     operation: &Operation,
@@ -6106,7 +6120,7 @@ async fn execute_signing_job(
     let raw_receipt =
         operations::send_action(state, signing_node, action::MACOS_APP_SIGN, order_json).await?;
 
-    let expected_bucket = object::out_bucket(&state.subject_prefix, signing_node);
+    let expected_bucket = crate::node_wire::out_bucket(state, signing_node).await?;
     let receipt = validate_receipt(
         &request.artifact,
         order,

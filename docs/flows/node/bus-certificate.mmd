@@ -16,7 +16,7 @@ sequenceDiagram
   N->>G: node:bus-certificate<br/>POST /api/v1/nodes/bus-certificate
   %%> Request:
   %%> - HTTP only, over WireGuard; not an MCP tool
-  %%> - `node`, `public_key` (PEM), `issued_at` (Unix seconds) and `signature` (Ed25519 over all three, hexadecimal); unknown fields are refused
+  %%> - `node` (the node's identity, `nodes.id`), `public_key` (PEM), `issued_at` (Unix seconds) and `signature` (Ed25519 over all three, hexadecimal); unknown fields are refused
   Note over G: Check peer, address and signature
   %%> Requirements:
   %%> - a registered WireGuard peer (`403` `peer.identity_unknown`, `peer.origin_forbidden`); a grant is not required (`Scope::Peer`)
@@ -50,7 +50,7 @@ sequenceDiagram
     %%> - the node counts as online while the bus or NATS has it. While both do, the bus is the way to it
     %%> - when its last connection to the bus ends, or the Hub loses the bus, NATS alone decides at once. A node that NATS does not have either is offline then: only NATS waits 10 s for one to come back
     N->>B: Reports and requests<br/>hub.{what}.{node}
-    B->>G: The same, with the node's name and the generation of its key
+    B->>G: The same, with the node's identity and the generation of its key
     %%> Requirements:
     %%> - a request counts only from the node it names, with the key the records have now (`hub.node_unknown`)
     %%> - the Hub answers with the bytes it answers over NATS. Where it leaves a NATS request without an answer, it refuses with a code

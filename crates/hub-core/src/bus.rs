@@ -13,6 +13,9 @@
 //! for that order. A receipt nobody waits for yet, because the Hub restarted and the job of
 //! its running Operation has not asked again, goes back to the stream and comes again shortly. That consumer is
 //! [`stream::HUB_RECEIPTS`].
+//!
+//! Subjects, consumers and seals name a node by its token on NATS ([`crate::db::node_wire`]), which the caller looks up once
+//! for each order. Here `node` is the node's name, for people, and `wire` its token.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -30,6 +33,7 @@ use tokio::sync::oneshot;
 
 use crate::bus_link::Link;
 use crate::bus_orders::reason;
+use crate::node_id::NodeId;
 use crate::presence::Transport;
 use crate::{AppState, db};
 
@@ -106,7 +110,10 @@ fn transient_retry(delivered: i64) -> Duration {
 }
 
 struct Waiter {
+    #[cfg(any(test, feature = "test-fixtures"))]
     node: String,
+    /// Whose receipt it takes.
+    wire: String,
     tx: oneshot::Sender<ActionResult>,
 }
 
@@ -159,7 +166,7 @@ impl Bus {
         if let Some(agent) = &self.agent {
             agent.hold(false);
             for (node, receipt) in agent.drain_pending() {
-                self.deliver(&node, receipt);
+                self.deliver_named(&node, receipt);
             }
         }
     }
@@ -171,7 +178,7 @@ impl Bus {
         if let Some(agent) = &self.agent
             && let Some((node, receipt)) = agent.take_pending(order_id)
         {
-            self.deliver(&node, receipt);
+            self.deliver_named(&node, receipt);
             return true;
         }
         false
@@ -194,7 +201,21 @@ impl Bus {
     /// Delivers a synthetic receipt directly to an active receipt waiter (e.g. `wait_receipt`).
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn deliver_receipt(&self, node: &str, receipt: Receipt) -> bool {
-        matches!(self.deliver(node, receipt), Delivery::Taken)
+        matches!(self.deliver_named(node, receipt), Delivery::Taken)
+    }
+
+    /// Tests: [`Self::deliver`] from the node called `node`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    fn deliver_named(&self, node: &str, receipt: Receipt) -> Delivery {
+        let wire = {
+            let waiters = self.waiters.lock().expect("waiters");
+            match waiters.get(&receipt.order) {
+                Some(waiter) if waiter.node == node => waiter.wire.clone(),
+                Some(_) => return Delivery::WrongNode,
+                None => return Delivery::Unclaimed,
+            }
+        };
+        self.deliver(&wire, receipt)
     }
 
     /// Tests: the agent [`Bus::with_agent`] set.
@@ -276,7 +297,7 @@ impl Bus {
             .map_err(|e| anyhow::anyhow!("receipts consumer: {e}"))
     }
 
-    /// Makes the durable consumer the node's agent pulls its orders from, once per node.
+    /// Makes the durable consumer from which the agent that is `node` on NATS pulls its orders, once per node.
     pub async fn ensure_node(&self, node: &str) -> Result<(), String> {
         if self.consumers.lock().expect("consumers").contains(node) {
             return Ok(());
@@ -338,9 +359,9 @@ impl Bus {
         Ok(())
     }
 
-    /// Deletes what the broker keeps under the name of a node that no longer has it: its orders and their consumer, its
-    /// two object buckets and its reported state. What is not there is skipped; any other failure is reported, so that
-    /// a repeat finishes the rest.
+    /// Deletes what the broker keeps under a token that is no node's any more: its orders and their consumer, its two object
+    /// buckets and its reported state. Whoever still waits for a receipt from it gives up. What is not there is skipped; any
+    /// other failure is reported, so that a repeat finishes the rest.
     pub async fn forget_node(&self, client: &async_nats::Client, node: &str) -> Result<(), String> {
         let name = stream::node_consumer(node);
         let orders = self
@@ -375,26 +396,32 @@ impl Bus {
             }
         }
         self.drop_orders(node).await?;
+        self.consumers.lock().expect("consumers").remove(node);
+        self.waiters
+            .lock()
+            .expect("waiters")
+            .retain(|_, waiter| waiter.wire != node);
         crate::presence::purge_node_state_on(client, &self.prefix, node)
             .await
             .map_err(|e| format!("{e:#}"))
     }
 
-    /// Publishes `order` to `node` and waits up to `wait` for its receipt.
+    /// Publishes `order`, sealed for `wire`, to `node` and waits up to `wait` for its receipt.
     pub async fn send(
         &self,
         node: &str,
+        wire: &str,
         order: &Order,
         wait: Duration,
     ) -> Result<ActionResult, orbit_proto::ActionError> {
         let deadline = tokio::time::Instant::now() + wait;
-        let rx = self.wait_for(node, &order.id);
+        let rx = self.wait_for(node, wire, &order.id);
         let _forget = Forget(self, &order.id);
         let msg_id = send_msg_id(&order.id);
         // While the Hub cannot reach NATS the order is not stored yet; it keeps trying until
         // the action's deadline, as a request waited for its answer.
         loop {
-            match self.store(node, order, &msg_id).await {
+            match self.store(node, wire, order, &msg_id).await {
                 Ok(()) => break,
                 Err(err) if tokio::time::Instant::now() + STORE_RETRY < deadline => {
                     tracing::debug!(%err, %node, order = %order.id, "order not stored yet");
@@ -418,10 +445,11 @@ impl Bus {
     pub async fn wait_receipt(
         &self,
         node: &str,
+        wire: &str,
         order_id: &str,
         wait: Duration,
     ) -> Result<ActionResult, orbit_proto::ActionError> {
-        let rx = self.wait_for(node, order_id);
+        let rx = self.wait_for(node, wire, order_id);
         let _forget = Forget(self, order_id);
         match tokio::time::timeout(wait, rx).await {
             Ok(Ok(result)) => Ok(result),
@@ -441,16 +469,17 @@ impl Bus {
     pub async fn call_retrying<C: rpc::Call>(
         &self,
         node: &str,
+        wire: &str,
         recipient: &str,
         call: &C,
         wait: Duration,
         retry_budget: Duration,
     ) -> Result<C::Reply, String> {
-        let request = sealed(node, recipient, call, wait);
+        let request = sealed(wire, recipient, call, wait);
         let answer = match &request {
             Ok(request) => {
                 retry_no_responders(wait, retry_budget, jittered_backoff, |remaining| {
-                    self.request::<C>(node, request, remaining)
+                    self.request::<C>(node, wire, request, remaining)
                 })
                 .await
             }
@@ -462,7 +491,8 @@ impl Bus {
     /// Sends a sealed call once and waits up to `wait` for its answer.
     async fn request<C: rpc::Call>(
         &self,
-        node: &str,
+        #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(unused_variables))] node: &str,
+        wire: &str,
         request: &Order,
         wait: Duration,
     ) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
@@ -484,22 +514,28 @@ impl Bus {
                     let _clock = ResumeClock;
                     tokio::time::sleep(self.call_delay).await;
                 }
-                rpc::Answer::from(agent.call::<C>(node, request))
+                rpc::Answer::from(agent.call::<C>(node, wire, request))
             })
             .await
             .map_err(|_| rpc::CallError::TimedOut);
         }
-        rpc::send::<C>(&self.client, &self.prefix, node, request, wait).await
+        rpc::send::<C>(&self.client, &self.prefix, wire, request, wait).await
     }
 
     /// Stores the order on the orders stream under `msg_id`, so a retry of this store whose first
     /// try JetStream did take is dropped as a duplicate.
-    async fn store(&self, node: &str, order: &Order, msg_id: &str) -> Result<(), String> {
+    async fn store(
+        &self,
+        #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(unused_variables))] node: &str,
+        wire: &str,
+        order: &Order,
+        msg_id: &str,
+    ) -> Result<(), String> {
         #[cfg(any(test, feature = "test-fixtures"))]
         if let Some(agent) = &self.agent {
-            if let Some(result) = agent.take(node, order) {
+            if let Some(result) = agent.take(node, wire, order) {
                 self.deliver(
-                    node,
+                    wire,
                     Receipt {
                         order: order.id.clone(),
                         result,
@@ -508,7 +544,7 @@ impl Bus {
             }
             return Ok(());
         }
-        self.ensure_node(node).await?;
+        self.ensure_node(wire).await?;
         let body = serde_json::to_vec(order).map_err(|e| format!("encode order: {e}"))?;
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Msg-Id", msg_id);
@@ -516,7 +552,7 @@ impl Bus {
             tracing::info!(order = %order.id, "create dispatch");
         }
         self.js
-            .publish_with_headers(subject::orders(&self.prefix, node), headers, body.into())
+            .publish_with_headers(subject::orders(&self.prefix, wire), headers, body.into())
             .await
             .map_err(|e| format!("publish order: {e}"))?
             .await
@@ -524,24 +560,31 @@ impl Bus {
         Ok(())
     }
 
-    fn wait_for(&self, node: &str, order: &str) -> oneshot::Receiver<ActionResult> {
+    fn wait_for(
+        &self,
+        #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(unused_variables))] node: &str,
+        wire: &str,
+        order: &str,
+    ) -> oneshot::Receiver<ActionResult> {
         let (tx, rx) = oneshot::channel();
         self.waiters.lock().expect("waiters").insert(
             order.to_owned(),
             Waiter {
+                #[cfg(any(test, feature = "test-fixtures"))]
                 node: node.to_owned(),
+                wire: wire.to_owned(),
                 tx,
             },
         );
         rx
     }
 
-    /// Hands one receipt to its waiter. Answers whether a waiter took it.
-    fn deliver(&self, node: &str, receipt: Receipt) -> Delivery {
+    /// Hands one receipt of `wire` to its waiter. Answers whether a waiter took it.
+    fn deliver(&self, wire: &str, receipt: Receipt) -> Delivery {
         let mut waiters = self.waiters.lock().expect("waiters");
         match waiters.get(&receipt.order) {
             // The subject names the node; a receipt for another node's order is refused.
-            Some(w) if w.node != node => Delivery::WrongNode,
+            Some(w) if w.wire != wire => Delivery::WrongNode,
             Some(_) => {
                 let w = waiters.remove(&receipt.order).expect("present");
                 let _ = w.tx.send(receipt.result);
@@ -584,6 +627,7 @@ impl Bus {
     {
         while let Some(message) = messages.next().await {
             let message = message.map_err(|e| anyhow::anyhow!("receipts: {e}"))?;
+            // The token its waiter sent the order to, whatever the node has become since.
             let Some(node) =
                 subject::receipt_node(&self.prefix, message.subject()).map(str::to_owned)
             else {
@@ -614,17 +658,17 @@ impl Bus {
     }
 }
 
-/// `call` sealed to `recipient` for its way over NATS, void after `wait`.
+/// `call` sealed to `recipient` for its way over NATS to `wire`, void after `wait`.
 fn sealed<C: rpc::Call>(
-    node: &str,
+    wire: &str,
     recipient: &str,
     call: &C,
     wait: Duration,
 ) -> Result<Order, rpc::CallError> {
     let expires_at = chrono::Utc::now()
         + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::days(1));
-    rpc::request(call, node, recipient, expires_at)
-        .map_err(|err| rpc::CallError::Failed(format!("seal the call for node {node}: {err}")))
+    rpc::request(call, wire, recipient, expires_at)
+        .map_err(|err| rpc::CallError::Failed(format!("seal the call: {err}")))
 }
 
 /// What a caller gets that does not tell a failed call from the agent's own error.
@@ -712,13 +756,23 @@ impl Callee {
             jittered_backoff,
             |remaining| async move {
                 if state.presence.transport(node) == Some(Transport::Bus) {
-                    return call_over_bus(&state.bus_link, node, call, remaining).await;
+                    let id = db::node_ids::require(node).await;
+                    let id = id.map_err(|error| rpc::CallError::Failed(error.to_string()))?;
+                    return call_over_bus(&state.bus_link, id, call, remaining).await;
                 }
                 // The node left the bus, and NATS never had a key for it.
                 let recipient = self.seal_key.as_deref();
                 let recipient = recipient.ok_or(rpc::CallError::NoResponders)?;
-                let request = sealed(node, recipient, call, remaining)?;
-                state.bus.request::<C>(node, &request, remaining).await
+                // Anew for each try: an agent that restarts may come back as the node's identity. While it moves it takes no
+                // call.
+                let wire = db::node_wire::token(node).await;
+                let wire = wire.map_err(|error| rpc::CallError::Failed(error.to_string()))?;
+                let wire = wire.ok_or(rpc::CallError::NoResponders)?;
+                let request = sealed(&wire, recipient, call, remaining)?;
+                state
+                    .bus
+                    .request::<C>(node, &wire, &request, remaining)
+                    .await
             },
         )
         .await
@@ -729,7 +783,7 @@ impl Callee {
 /// that the other end said.
 async fn call_over_bus<C: rpc::Call>(
     link: &Link,
-    node: &str,
+    node: NodeId,
     call: &C,
     wait: Duration,
 ) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
@@ -741,7 +795,7 @@ async fn call_over_bus<C: rpc::Call>(
     let payload = rpc::Request::new(call).and_then(|request| request.encode());
     // Its bytes are wiped when the last copy is dropped.
     let payload = Bytes::from_owner(payload.map_err(|_| malformed("call"))?);
-    let subject = fleet::to_node(node, fleet::RPC);
+    let subject = fleet::to_node(&node.to_string(), fleet::RPC);
     match link.call(&subject, payload, wait).await {
         Ok(answer) => serde_json::from_slice(&answer).map_err(|_| malformed("answer")),
         Err(error) => Err(match error.code() {
@@ -1277,13 +1331,14 @@ pub mod fake {
         pub(super) fn call<C: orbit_proto::rpc::Call>(
             &self,
             node: &str,
+            wire: &str,
             request: &Order,
         ) -> Result<C::Reply, String> {
             let params = {
                 let keys = self.keys.lock().expect("fake agent lock poisoned");
                 let key = keys.get(node).expect("the node has a seal key");
                 request
-                    .open(node, key)
+                    .open(wire, key)
                     .expect("the call opens with the node's key")
             };
             self.wire
@@ -1311,7 +1366,7 @@ pub mod fake {
         }
 
         /// Takes one order; answers its result unless the agent holds receipts.
-        pub(super) fn take(&self, node: &str, order: &Order) -> Option<ActionResult> {
+        pub(super) fn take(&self, node: &str, wire: &str, order: &Order) -> Option<ActionResult> {
             self.wire
                 .lock()
                 .expect("fake agent lock poisoned")
@@ -1345,7 +1400,7 @@ pub mod fake {
                     let keys = self.keys.lock().expect("fake agent lock poisoned");
                     let key = keys.get(node).expect("the node has a seal key");
                     order
-                        .open(node, key)
+                        .open(wire, key)
                         .expect("the order opens with the node's key")
                 };
                 let done = self.answer(node, &order.kind, &params);
@@ -1600,7 +1655,7 @@ mod tests {
             .await
             .unwrap();
         let bus = Bus::new(client, "orbit");
-        let rx = bus.wait_for("a", "op.0");
+        let rx = bus.wait_for("a", "a", "op.0");
         let receipt = |order: &str| Receipt {
             order: order.into(),
             result: ActionResult::success(uuid::Uuid::nil(), json!({"ok": 1})),
@@ -1703,7 +1758,7 @@ mod tests {
             std::sync::Arc::clone(&resent),
         ));
         let done = first
-            .send(node, &order, Duration::from_secs(10))
+            .send(node, node, &order, Duration::from_secs(10))
             .await
             .unwrap();
         assert_eq!(done.output, json!({"ran": "op-1.0"}));
@@ -1714,7 +1769,7 @@ mod tests {
         drop(first);
         let (second, _routing) = hub(&nats, prefix).await;
         let again = second
-            .send(node, &order, Duration::from_secs(10))
+            .send(node, node, &order, Duration::from_secs(10))
             .await
             .expect("the resent order reaches the agent");
         assert_eq!(again.output, json!({"ran": "op-1.0"}));
@@ -1754,7 +1809,7 @@ mod tests {
         let js = jetstream::new(nats.connect().await);
         let bus = std::sync::Arc::new(Bus::new(nats.connect().await, "orbit"));
         let consumer = bus.setup().await.unwrap();
-        let mut result = bus.wait_for("beast", "op.0");
+        let mut result = bus.wait_for("beast", "beast", "op.0");
 
         let forged = Receipt {
             order: "op.0".into(),
@@ -1867,7 +1922,8 @@ mod tests {
         delivered.next().await.unwrap().unwrap();
 
         let bus = std::sync::Arc::new(Bus::new(nats.connect().await, "orbit"));
-        let waiting = ["op.in-flight", "op.waiting"].map(|order| bus.wait_for("beast", order));
+        let waiting =
+            ["op.in-flight", "op.waiting"].map(|order| bus.wait_for("beast", "beast", order));
         let consumer = bus.setup().await.unwrap();
         let unclaimed = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (router, log) = (
@@ -1973,8 +2029,8 @@ mod tests {
             .await
             .unwrap();
         let bus = Bus::new(client, "orbit");
-        let waiter = bus.wait_for("a", "op.taken");
-        let _wrong_waiter = bus.wait_for("a", "op.wrong");
+        let waiter = bus.wait_for("a", "a", "op.taken");
+        let _wrong_waiter = bus.wait_for("a", "a", "op.wrong");
 
         let make = |subject: &str, payload: Vec<u8>| {
             let acks = Recorder::default();
@@ -2274,6 +2330,7 @@ mod tests {
 
         let reply = bus
             .call_retrying(
+                "n1",
                 "n1",
                 &recipient,
                 &rpc::ProcessLogs {

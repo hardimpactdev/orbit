@@ -3,6 +3,10 @@
 //! every other connection to the Hub's auth callout. A node signs the server's nonce with
 //! its nkey and receives a user JWT scoped to that node's subjects for about an hour.
 //!
+//! The key says which node a client is, and the client says as whom of the node it comes: as its identity, or as the name an
+//! agent from before the identities has ([`crate::db::node_wire`]). [`admit`] lets in only the one that counts now, and the
+//! JWT is for that alone. The first client that comes as the identity ends what the name had, before it gets anything.
+//!
 //! WebSocket clients present a peer-bound grant from `POST /api/v1/realtime/auth` and may only
 //! subscribe to fleet events and, for a profile grant, their profile's events. Replay grants also
 //! permit pulls through a Hub subject and replies in the grant's private inbox.
@@ -23,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{AppState, access, db, db::nats_user::Phase};
+use crate::db::node_wire::{Phase as WirePhase, Wire};
+use crate::node_id::NodeId;
+use crate::{AppState, access, db, db::nats_user::Phase, node_wire};
 
 /// The account the Hub and every node user join: the one that holds the streams.
 pub const ACCOUNT: &str = orbit_proto::nats::ACCOUNT;
@@ -148,6 +154,7 @@ fn mac(key: &[u8], message: &[u8]) -> Hmac<Sha256> {
 
 #[derive(Serialize, Deserialize)]
 struct RealtimeGrant {
+    /// The node's identity.
     node: String,
     peer: IpAddr,
     prefix: String,
@@ -162,7 +169,7 @@ impl Keys {
     /// Mints an events grant for the caller's peer and optional profile, with a Unix expiry in seconds.
     pub fn mint_realtime_grant(
         &self,
-        node: &str,
+        node: NodeId,
         peer: IpAddr,
         prefix: &str,
         now: i64,
@@ -171,7 +178,7 @@ impl Keys {
     ) -> (String, i64) {
         let expires_at = now + REALTIME_GRANT_SECS;
         let grant = RealtimeGrant {
-            node: node.to_owned(),
+            node: node.to_string(),
             peer: peer.to_canonical(),
             prefix: prefix.to_owned(),
             expires_at,
@@ -216,7 +223,7 @@ pub fn issue_node_key() -> (String, String) {
     )
 }
 
-/// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
+/// What the agent that is `node` on NATS may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Hub's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Hub's object relay for its own in-bucket's objects
 /// ([`orbit_proto::object`]). A node can ask the Hub to confirm its firewall ([`orbit_proto::firewall::confirm`]) and request its Instances' AI Router credentials and its own AI router access, and receive committed access updates.
@@ -279,13 +286,23 @@ const NODE_RESPONSES: (u32, i64) = (
 /// Who a connection proved to be.
 #[derive(Debug, PartialEq)]
 enum Admitted {
-    Node(String, bool),
+    Node(Agent),
     Realtime {
         node: String,
         expires_at: i64,
         profile: Option<i64>,
         replay: Option<uuid::Uuid>,
     },
+}
+
+/// An agent as the callout lets it in.
+#[derive(Debug, Clone, PartialEq)]
+struct Agent {
+    /// Who it is on NATS. Its JWT is for nobody else.
+    token: String,
+    /// The token is its node's name, for which it may get the node's identity.
+    named: bool,
+    websocket: bool,
 }
 
 /// The parts of an authorization request the callout reads.
@@ -305,6 +322,8 @@ struct Request {
     peer: Option<IpAddr>,
     /// The grant a WebSocket client sends.
     token: Option<String>,
+    /// What the client calls itself. An agent says there as whom it comes.
+    name: Option<String>,
 }
 
 /// The claims of a JWT, unverified: only `nats-server` publishes on the request subject.
@@ -333,6 +352,7 @@ fn request(jwt: &[u8]) -> Option<Request> {
             .as_str()
             .and_then(crate::access::canonical_address),
         token: text(&opts["auth_token"]),
+        name: text(&opts["name"]),
     })
 }
 
@@ -390,12 +410,19 @@ impl Keys {
         node_lifetime: i64,
     ) -> String {
         let (name, (publish, subscribe), responses, expires_at) = match who {
-            Admitted::Node(node, websocket) => (
-                format!("node-{node}"),
-                node_permissions(prefix, node, *websocket),
-                Some(NODE_RESPONSES),
-                now + node_lifetime,
-            ),
+            Admitted::Node(agent) => {
+                let (mut publish, subscribe) =
+                    node_permissions(prefix, &agent.token, agent.websocket);
+                if agent.named {
+                    publish.push(orbit_proto::identity::subject(prefix, &agent.token));
+                }
+                (
+                    node_user(&agent.token),
+                    (publish, subscribe),
+                    Some(NODE_RESPONSES),
+                    now + node_lifetime,
+                )
+            }
             Admitted::Realtime {
                 node,
                 expires_at,
@@ -468,12 +495,14 @@ impl Keys {
             &request(req.as_bytes()).expect("readable auth request"),
             chrono::Utc::now().timestamp(),
             node_lifetime(),
-            async |key: String| {
-                db::node_by_nats_key(&key)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|node| (node, false))
+            async |key, _| {
+                let wire = db::node_wire::of_key(&key).await.ok().flatten();
+                let token = wire.as_ref().and_then(|wire| wire.token());
+                Ok(Agent {
+                    token: token.ok_or(UNKNOWN)?,
+                    named: wire.is_some_and(|wire| wire.legacy.is_some()),
+                    websocket: false,
+                })
             },
             async |_| false,
         )
@@ -501,19 +530,23 @@ impl Keys {
     }
 }
 
-/// Proves the realtime grant for a WebSocket or the node's nkey for a standard NATS connection.
-async fn identify<F, Fut>(
+/// The refusal of a key the Hub issued to no node.
+const UNKNOWN: &str = "nats.node_unknown";
+/// The refusal of a client that comes as somebody its node is not now.
+const IDENTITY_REFUSED: &str = "nats.identity_refused";
+/// The refusal of an agent that comes as its node's identity while something of the name it had may be left. It tries again.
+const IDENTITY_PENDING: &str = "nats.identity_pending";
+
+/// Proves the realtime grant for a WebSocket or the node's nkey for a standard NATS connection. `agent_for` answers whom of
+/// the node with that key the client with that name is.
+async fn identify(
     req: &Request,
     keys: &Keys,
     prefix: &str,
     now: i64,
-    node_for: F,
+    agent_for: impl AsyncFnOnce(String, &str) -> Result<Agent, &'static str>,
     realtime_allowed: impl AsyncFnOnce(&RealtimeGrant) -> bool,
-) -> Result<Admitted, &'static str>
-where
-    F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Option<(String, bool)>>,
-{
+) -> Result<Admitted, &'static str> {
     if req.websocket_client {
         let token = req.token.as_deref().ok_or("nats.grant_required")?;
         let grant = keys
@@ -538,28 +571,99 @@ where
     if !signed(nkey, sig, nonce) {
         return Err("nats.signature_invalid");
     }
-    node_for(nkey.clone())
+    let name = req.name.as_deref().unwrap_or_default();
+    agent_for(nkey.clone(), name).await.map(Admitted::Node)
+}
+
+/// Whether the client called `name` is a connection of the agent that is `token`, and if so whether it is the main one.
+fn comes_as(token: &str, name: &str) -> Option<bool> {
+    use orbit_proto::identity::{PURPOSES, side_client};
+
+    if crate::presence::is_main_agent_connection(token, name) {
+        return Some(true);
+    }
+    PURPOSES
+        .iter()
+        .any(|purpose| side_client(token, purpose) == name)
+        .then_some(false)
+}
+
+/// Lets the client called `name` in, which holds the key `nats_key`, as whom of its node it comes: only as the token the node
+/// has now, or as its identity in place of its name, once nothing is left of that ([`node_wire::cut_over`]). Answers with the
+/// node's admission. The caller keeps it until the broker got the answer: whoever ends sessions of the node after that finds
+/// this one.
+async fn admit(
+    state: &AppState,
+    nats_key: &str,
+    name: &str,
+) -> Result<(Agent, tokio::sync::OwnedMutexGuard<()>), &'static str> {
+    let of_key = async || match db::node_wire::of_key(nats_key).await {
+        Ok(found) => found.ok_or(UNKNOWN),
+        Err(err) => {
+            tracing::error!(%err, "look up a NATS key");
+            Err(UNKNOWN)
+        }
+    };
+    let admission = state.wires.admission(of_key().await?.id).await;
+    // Once more, as nobody else moves the node or gives it another key now.
+    let wire = of_key().await?;
+    let id = wire.id.to_string();
+    let token = if comes_as(&id, name).is_some() {
+        if let Some(legacy) = &wire.legacy {
+            node_wire::cut_over(state, &wire, legacy)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(node = %wire.name, error = %format!("{error:#}"), "the node's former name is not cleared yet");
+                    IDENTITY_PENDING
+                })?;
+        }
+        id
+    } else {
+        let legacy = wire.legacy.as_ref().ok_or(IDENTITY_REFUSED)?;
+        let unnamed = orbit_proto::identity::UNNAMED_CLIENTS.contains(&name);
+        let main = comes_as(legacy, name).or(unnamed.then_some(false));
+        let main = main.ok_or(IDENTITY_REFUSED)?;
+        match wire.phase {
+            Some(WirePhase::CuttingOver) => return Err(IDENTITY_REFUSED),
+            // The agent starts again without its identity. Its other connections say nothing about that.
+            Some(WirePhase::Migrating) if main => {
+                db::node_wire::abandon_migration(wire.id)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(%err, "take back a node's move to its identity");
+                        IDENTITY_PENDING
+                    })?;
+            }
+            _ => {}
+        }
+        legacy.clone()
+    };
+    let websocket = crate::db::websockets::authorized(&wire.name)
         .await
-        .map(|(node, websocket)| Admitted::Node(node, websocket))
-        .ok_or("nats.node_unknown")
+        .unwrap_or_else(|err| {
+            tracing::error!(%err, "look up a websocket role");
+            false
+        });
+    let agent = Agent {
+        named: wire.legacy.as_ref() == Some(&token),
+        token,
+        websocket,
+    };
+    Ok((agent, admission))
 }
 
 /// The callout's signed answer to a parsed authorization request. An admitted node's user JWT lasts `node_lifetime`
 /// seconds from `now`.
-async fn authorize<F, Fut>(
+async fn authorize(
     keys: &Keys,
     prefix: &str,
     req: &Request,
     now: i64,
     node_lifetime: i64,
-    node_for: F,
+    agent_for: impl AsyncFnOnce(String, &str) -> Result<Agent, &'static str>,
     realtime_allowed: impl AsyncFnOnce(&RealtimeGrant) -> bool,
-) -> String
-where
-    F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Option<(String, bool)>>,
-{
-    let answer = match identify(req, keys, prefix, now, node_for, realtime_allowed).await {
+) -> String {
+    let answer = match identify(req, keys, prefix, now, agent_for, realtime_allowed).await {
         Ok(who) => {
             tracing::debug!(?who, "NATS connection admitted");
             Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now, node_lifetime))
@@ -573,14 +677,21 @@ where
 }
 
 async fn realtime_allowed(state: &AppState, grant: &RealtimeGrant) -> crate::api::ApiResult<bool> {
-    let node = grant.node.as_str();
+    // A grant from before the identities names none.
+    let Ok(id) = grant.node.parse::<NodeId>() else {
+        return Ok(false);
+    };
+    let Some(node) = db::node_ids::name(id).await? else {
+        return Ok(false);
+    };
+    let node = node.as_str();
     if state
         .locks
         .held(&crate::locks::Locks::node_access_key(node))
         || db::node_removal::claimed(node).await?
         || !access::caller(grant.peer)
             .await?
-            .is_some_and(|caller| caller.node == node)
+            .is_some_and(|caller| caller.node_id == id)
         // realtime:auth uses the same Hub authority rule through Scope::Gateway.
         || !access::has_hub_authority(state, node).await?
     {
@@ -597,7 +708,7 @@ pub async fn test_realtime_grant(
     state: &AppState,
     token: &str,
     peer: IpAddr,
-    node: &str,
+    node: NodeId,
     expires_at: i64,
 ) -> bool {
     let request = Request {
@@ -610,13 +721,14 @@ pub async fn test_realtime_grant(
         websocket_client: true,
         peer: Some(peer),
         token: Some(token.to_owned()),
+        name: None,
     };
     identify(
         &request,
         &state.nats_keys,
         &state.subject_prefix,
         chrono::Utc::now().timestamp(),
-        async |_| None,
+        async |_, _| Err(UNKNOWN),
         async |grant| {
             realtime_allowed(state, grant)
                 .await
@@ -625,7 +737,7 @@ pub async fn test_realtime_grant(
     )
     .await
         == Ok(Admitted::Realtime {
-            node: node.into(),
+            node: node.to_string(),
             expires_at,
             profile: None,
             replay: None,
@@ -696,33 +808,42 @@ async fn claim_realtime_admission(state: &AppState) -> crate::locks::Claim {
 
 /// The NATS users a revocation disconnects: always the node's realtime (Conn) connections, and for an identity change
 /// or removal also its agent connections, whose JWTs would otherwise live out their lifetime.
-fn revoked_users(node: &str, change: access::Revocation<'_>) -> Vec<String> {
-    let mut users = vec![realtime_user(node)];
-    if !matches!(change, access::Revocation::Grant { .. }) {
-        users.push(node_user(node));
+fn revoked_users(wire: &Wire, change: access::Revocation<'_>) -> Vec<String> {
+    if matches!(change, access::Revocation::Grant { .. }) {
+        return vec![realtime_user(&wire.id.to_string())];
     }
-    users
+    users(wire)
+}
+
+/// Every NATS user of the node.
+fn users(wire: &Wire) -> Vec<String> {
+    let agents = wire.ever();
+    let agents = agents.iter().map(|token| node_user(token));
+    std::iter::once(realtime_user(&wire.id.to_string()))
+        .chain(agents)
+        .collect()
 }
 
 fn node_user(node: &str) -> String {
     format!("node-{node}")
 }
 
-/// Ends every NATS connection of `node`, its agent's and its realtime ones, after its NATS key was rotated. The
-/// auth callout already refuses the old key, so a kicked connection cannot come back with it.
-pub async fn disconnect_node(state: &AppState, node: &str) -> anyhow::Result<()> {
+/// Ends every NATS connection of the node that is or was `wire`, its agent's and its realtime ones, after its NATS key was
+/// rotated or it was removed. The auth callout already refuses the old key, so a kicked connection cannot come back with it.
+pub async fn disconnect_node(state: &AppState, wire: &Wire) -> anyhow::Result<()> {
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        disconnect(state, &[realtime_user(node), node_user(node)]),
+        disconnect(state, wire.id, &users(wire)),
     )
     .await
     .map_err(|_| anyhow::anyhow!("NATS disconnect timed out"))?
 }
 
-async fn disconnect(state: &AppState, users: &[String]) -> anyhow::Result<()> {
+async fn disconnect(state: &AppState, node: NodeId, users: &[String]) -> anyhow::Result<()> {
     // Let in-flight auth replies reach the server before asking for its connections. New
     // replies for this node are denied by the node access claim held by the caller.
     drop(claim_realtime_admission(state).await);
+    drop(state.wires.admission(node).await);
     let mut errors = Vec::new();
     for user in users {
         if let Err(error) = disconnect_user(state, user, KICK_PAGE).await {
@@ -731,6 +852,51 @@ async fn disconnect(state: &AppState, users: &[String]) -> anyhow::Result<()> {
     }
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())
+}
+
+/// Ends every connection of the agent that is `token`, and waits until the broker has none. The caller holds the node's
+/// admission, so no other comes.
+///
+/// # Errors
+/// The broker did not say that none is left.
+pub(crate) async fn end_sessions(state: &AppState, token: &str) -> anyhow::Result<()> {
+    let user = node_user(token);
+    disconnect_user(state, &user, KICK_PAGE).await?;
+    // A kicked connection may take a moment to go.
+    for _ in 0..ENDED_LOOKS {
+        if connections_of(state, &user, 1).await?.is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(ENDED_LOOK).await;
+    }
+    anyhow::bail!("the broker still has a connection of {user}")
+}
+
+/// How often, and how far apart, [`end_sessions`] looks whether the broker has a connection left.
+const ENDED_LOOKS: u32 = 50;
+const ENDED_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The IDs of up to `limit` connections of `username`, in whichever account.
+async fn connections_of(
+    state: &AppState,
+    username: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<u64>> {
+    let server = state.nats.server_info().server_id;
+    anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
+    let query = ConnectionQuery {
+        auth: true,
+        user: username,
+        limit,
+    };
+    let subject = format!("{SERVER_REQUEST}.{server}.CONNZ");
+    let response = system_request::<Connections>(&state.nats, subject, &query).await?;
+    let data = response.data.context("NATS CONNZ failed")?;
+    Ok(data
+        .connections
+        .into_iter()
+        .map(|connection| connection.cid)
+        .collect())
 }
 
 /// How many connections one `CONNZ` request of a revocation lists.
@@ -743,23 +909,7 @@ async fn disconnect_user(state: &AppState, username: &str, page: usize) -> anyho
     let server_subject = format!("{SERVER_REQUEST}.{server}");
     kick_connections(
         page,
-        |limit| {
-            let subject = format!("{server_subject}.CONNZ");
-            async move {
-                let query = ConnectionQuery {
-                    auth: true,
-                    user: username,
-                    limit,
-                };
-                let response = system_request::<Connections>(&state.nats, subject, &query).await?;
-                let data = response.data.context("NATS CONNZ failed")?;
-                Ok(data
-                    .connections
-                    .into_iter()
-                    .map(|connection| connection.cid)
-                    .collect())
-            }
-        },
+        |limit| connections_of(state, username, limit),
         |cid| {
             let subject = format!("{server_subject}.KICK");
             async move {
@@ -840,12 +990,15 @@ impl access::AccessRemovalHook for AccessRemoval {
                 access::Revocation::Grant { serving } => serving,
                 access::Revocation::Identity | access::Revocation::Removal { .. } => node,
             };
-            let code = match tokio::time::timeout(
-                std::time::Duration::from_secs(60),
-                disconnect(state, &revoked_users(node, change)),
-            )
-            .await
-            {
+            let disconnected = async {
+                let wire = db::node_wire::of(node).await;
+                let Some(wire) = wire.map_err(|error| anyhow::anyhow!("{error}"))? else {
+                    return Ok(());
+                };
+                disconnect(state, wire.id, &revoked_users(&wire, change)).await
+            };
+            let limit = std::time::Duration::from_secs(60);
+            let code = match tokio::time::timeout(limit, disconnected).await {
                 Ok(Ok(())) => return Ok(()),
                 Ok(Err(error)) => {
                     tracing::warn!(%node, %error, "NATS revocation failed");
@@ -876,56 +1029,52 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
     serve(state, requests).await
 }
 
-pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) -> anyhow::Result<()> {
-    while let Some(msg) = requests.next().await {
-        let Some(reply) = msg.reply else { continue };
-        let Some(req) = request(&msg.payload) else {
-            continue;
-        };
-        // Both replies and revocation requests use state.nats. NATS applies an auth reply
-        // before processing the CONNZ request that follows it on the same connection.
-        let _admission = if req.websocket_client {
-            Some(claim_realtime_admission(&state).await)
-        } else {
-            None
-        };
-        let now = chrono::Utc::now().timestamp();
-        let node_for = async |key: String| match db::node_by_nats_key(&key).await {
-            Ok(Some(node)) => {
-                let websocket = crate::db::websockets::authorized(&node)
-                    .await
-                    .unwrap_or_else(|err| {
-                        tracing::error!(%err, "look up a websocket role");
-                        false
-                    });
-                Some((node, websocket))
-            }
-            Ok(None) => None,
-            Err(err) => {
-                tracing::error!(%err, "look up a NATS key");
-                None
-            }
-        };
-        let answer = authorize(
-            &state.nats_keys,
-            &state.subject_prefix,
-            &req,
-            now,
-            node_lifetime(),
-            node_for,
-            async |grant| {
-                realtime_allowed(&state, grant).await.unwrap_or_else(|err| {
-                    tracing::error!(error = %err.text(), "look up realtime Hub access");
-                    false
-                })
-            },
-        )
+/// How many clients the callout answers at once. A node that moves to its identity takes a while, and holds up no other.
+const ADMISSIONS: usize = 64;
+
+pub async fn serve(state: AppState, requests: async_nats::Subscriber) -> anyhow::Result<()> {
+    requests
+        .for_each_concurrent(ADMISSIONS, |msg| answer(&state, msg))
         .await;
-        if let Err(err) = state.nats.publish(reply, answer.into()).await {
-            tracing::warn!(%err, "answer an authorization request");
-        }
-    }
     anyhow::bail!("authorization subscription ended")
+}
+
+async fn answer(state: &AppState, msg: async_nats::Message) {
+    let Some(reply) = msg.reply else { return };
+    let Some(req) = request(&msg.payload) else {
+        return;
+    };
+    // Both replies and revocation requests use state.nats. NATS applies an auth reply
+    // before processing the CONNZ request that follows it on the same connection.
+    let _realtime = if req.websocket_client {
+        Some(claim_realtime_admission(state).await)
+    } else {
+        None
+    };
+    let mut admission = None;
+    let answer = authorize(
+        &state.nats_keys,
+        &state.subject_prefix,
+        &req,
+        chrono::Utc::now().timestamp(),
+        node_lifetime(),
+        async |key: String, name: &str| {
+            let (agent, held) = admit(state, &key, name).await?;
+            admission = Some(held);
+            Ok(agent)
+        },
+        async |grant| {
+            realtime_allowed(state, grant).await.unwrap_or_else(|err| {
+                tracing::error!(error = %err.text(), "look up realtime Hub access");
+                false
+            })
+        },
+    )
+    .await;
+    if let Err(err) = state.nats.publish(reply, answer.into()).await {
+        tracing::warn!(%err, "answer an authorization request");
+    }
+    drop(admission);
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -934,20 +1083,30 @@ pub mod tests {
 
     #[test]
     fn identity_changes_and_removals_disconnect_the_agent_too() {
-        assert_eq!(
-            revoked_users("a", access::Revocation::Grant { serving: "b" }),
-            ["realtime-a"]
-        );
-        for change in [
-            access::Revocation::Identity,
-            access::Revocation::Removal { offline: false },
-            access::Revocation::Removal { offline: true },
-        ] {
+        let mut wire = Wire {
+            id: NodeId::new(),
+            name: "a".into(),
+            legacy: None,
+            phase: None,
+        };
+        let id = wire.id;
+        for legacy in [None, Some("former")] {
+            wire.legacy = legacy.map(str::to_owned);
             assert_eq!(
-                revoked_users("a", change),
-                ["realtime-a", "node-a"],
-                "{change:?}"
+                revoked_users(&wire, access::Revocation::Grant { serving: "b" }),
+                [format!("realtime-{id}")]
             );
+            // Whoever it is on NATS now, and whoever it may have become meanwhile.
+            let mut all = vec![format!("realtime-{id}")];
+            all.extend(legacy.map(|legacy| format!("node-{legacy}")));
+            all.push(format!("node-{id}"));
+            for change in [
+                access::Revocation::Identity,
+                access::Revocation::Removal { offline: false },
+                access::Revocation::Removal { offline: true },
+            ] {
+                assert_eq!(revoked_users(&wire, change), all, "{change:?}");
+            }
         }
     }
     pub const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -978,6 +1137,16 @@ pub mod tests {
         node: String,
         websocket: bool,
         account: String,
+    }
+
+    impl Known {
+        fn agent(self) -> Agent {
+            Agent {
+                token: self.node,
+                named: false,
+                websocket: self.websocket,
+            }
+        }
     }
 
     /// The callout's signed `answer`, with the admitted user in `account`.
@@ -1112,7 +1281,7 @@ pub mod tests {
                         &req,
                         now,
                         node_lifetime(),
-                        async |_| found.map(|known| (known.node, known.websocket)),
+                        async |_, _| found.map(Known::agent).ok_or(UNKNOWN),
                         async |_| true,
                     )
                     .await;
@@ -1271,7 +1440,7 @@ pub mod tests {
         /// A realtime subscriber with the same permissions as the HUD and Conn.
         pub async fn realtime(&self) -> async_nats::Client {
             let (token, _) = keys().mint_realtime_grant(
-                "hub-host",
+                NodeId::new(),
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 "alt",
                 chrono::Utc::now().timestamp(),
@@ -1428,7 +1597,13 @@ mod unit_tests {
 
         live.forget(&b);
         live.forget(&b_own);
-        disconnect_node(&state, "b").await.unwrap();
+        let b = Wire {
+            id: NodeId::new(),
+            name: "b".into(),
+            legacy: Some("b".into()),
+            phase: None,
+        };
+        disconnect_node(&state, &b).await.unwrap();
         let (_, left) = users().await;
         assert_eq!(left, kept[..1], "only the Hub's connection stays");
         assert!(!left[0].1.starts_with("node-"));
@@ -1459,13 +1634,17 @@ mod unit_tests {
     /// Through a real `nats-server` with the callout and the object relay: node A writes an export into its out-bucket,
     /// the Hub checks it and hands it to node B's in-bucket, and B reads it back through the relay, several chunks
     /// long, without one permission violation. A database dump the Hub stores for B reads the same way.
-    #[tokio::test]
+    #[laravel::test(app = crate::testing::testing)]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_an_export_goes_from_one_node_to_another_through_their_own_buckets() {
         use orbit_proto::object;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
         let live = Live::start(&[("a", &a), ("b", &b)]).await;
-        tokio::spawn(crate::objects::serve(live.hub.clone(), "alt".into()));
+        for node in ["a", "b"] {
+            crate::testing::ensure_node(node).await;
+            db::node_wire::test_legacy(node, None).await;
+        }
+        laravel::task::spawn(crate::objects::serve(live.hub.clone(), "alt".into()));
         let out_a = hub_bucket(&live, object::out_bucket("alt", "a")).await;
         let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
         let export: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
@@ -1488,11 +1667,10 @@ mod unit_tests {
         );
         crate::objects::copy_to_node(
             &live.hub,
-            "alt",
             &out_a,
             true,
             &object::out_bucket("alt", "a"),
-            "b",
+            object::in_bucket("alt", "b"),
             "transfer-0001",
         )
         .await
@@ -1503,8 +1681,7 @@ mod unit_tests {
         );
         crate::objects::put_in(
             &live.hub,
-            "alt",
-            "b",
+            object::in_bucket("alt", "b"),
             "dump-0001.sql",
             &mut &b"SELECT 1;"[..],
         )
@@ -1537,27 +1714,31 @@ mod unit_tests {
     /// Through a real `nats-server` with the callout and the object relay: a node has no JetStream read API on any
     /// bucket, not even its own, makes, changes or purges no bucket, cannot have stored bytes or a relay answer sent to
     /// another node's subjects, and cannot make the Hub follow metadata that names another bucket.
-    #[tokio::test]
+    #[laravel::test(app = crate::testing::testing)]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_node_cannot_read_a_bucket_or_choose_where_stored_bytes_go() {
         use orbit_proto::object;
         use std::time::Duration;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
         let live = Live::start(&[("a", &a), ("b", &b)]).await;
-        tokio::spawn(crate::objects::serve(live.hub.clone(), "alt".into()));
+        for node in ["a", "b"] {
+            crate::testing::ensure_node(node).await;
+            db::node_wire::test_legacy(node, None).await;
+        }
+        laravel::task::spawn(crate::objects::serve(live.hub.clone(), "alt".into()));
         let (out_a, in_a) = (
             object::out_bucket("alt", "a"),
             object::in_bucket("alt", "a"),
         );
         let out_store = hub_bucket(&live, out_a.clone()).await;
         hub_bucket(&live, in_a.clone()).await;
-        crate::objects::put_in(&live.hub, "alt", "b", "dump-0001.sql", &mut &b"secret"[..])
+        let in_b = object::in_bucket("alt", "b");
+        crate::objects::put_in(&live.hub, in_b, "dump-0001.sql", &mut &b"secret"[..])
             .await
             .unwrap();
         crate::objects::put_in(
             &live.hub,
-            "alt",
-            "a",
+            in_a.clone(),
             "mine-0001",
             &mut &b"FORGED-ORDER"[..],
         )
@@ -1661,11 +1842,10 @@ mod unit_tests {
         .unwrap();
         let copied = crate::objects::copy_to_node(
             &live.hub,
-            "alt",
             &out_store,
             true,
             &out_a,
-            "c",
+            object::in_bucket("alt", "c"),
             "forge-0001",
         )
         .await;
@@ -1954,7 +2134,14 @@ mod unit_tests {
             &request(payload).expect("a readable request"),
             1000,
             node_lifetime(),
-            async |key: String| (key == public).then(|| ("a".to_owned(), false)),
+            async |key: String, _: &str| {
+                let agent = Agent {
+                    token: "a".into(),
+                    named: false,
+                    websocket: false,
+                };
+                (key == public).then_some(agent).ok_or(UNKNOWN)
+            },
             async |_| true,
         )
         .await;
@@ -2104,7 +2291,7 @@ mod unit_tests {
 
         let peer = "10.0.0.2".parse().unwrap();
         let (token, expires_at) =
-            keys().mint_realtime_grant("laptop", peer, "alt", 900, None, None);
+            keys().mint_realtime_grant(NodeId::new(), peer, "alt", 900, None, None);
         let realtime = realtime_request(json!({"auth_token": token}), "10.0.0.2");
         for _ in 0..20 {
             assert_eq!(user(&realtime).await["exp"], expires_at);
@@ -2205,12 +2392,13 @@ mod unit_tests {
     #[tokio::test]
     async fn a_realtime_grant_only_receives_record_events_until_its_original_expiry() {
         let keys = keys();
+        let laptop = NodeId::new();
         for (profile, subjects) in [
             (None, json!(["alt.events.>"])),
             (Some(7), json!(["alt.events.>", "alt.profiles.7.>"])),
         ] {
             let (token, expires_at) = keys.mint_realtime_grant(
-                "laptop",
+                laptop,
                 "10.0.0.2".parse().unwrap(),
                 "alt",
                 900,
@@ -2220,7 +2408,7 @@ mod unit_tests {
             let request = realtime_request(json!({"auth_token": token}), "::ffff:10.0.0.2");
             let response = answer(&request, &KeyPair::new_user()).await;
             let user = verified(&keys.issuer, response["nats"]["jwt"].as_str().unwrap());
-            assert_eq!(user["name"], "realtime-laptop");
+            assert_eq!(user["name"], format!("realtime-{laptop}"));
             assert_eq!(user["exp"], expires_at);
             assert_eq!(expires_at, 900 + REALTIME_GRANT_SECS);
             assert_eq!(user["nats"]["pub"], json!({"deny": [">"]}));
@@ -2234,7 +2422,7 @@ mod unit_tests {
         let keys = keys();
         let id = uuid::Uuid::new_v4();
         let (token, _) = keys.mint_realtime_grant(
-            "laptop",
+            NodeId::new(),
             "10.0.0.2".parse().unwrap(),
             "alt",
             900,
@@ -2264,10 +2452,10 @@ mod unit_tests {
         let keys = keys();
         let node = KeyPair::new_user();
         let peer = "10.0.0.2".parse().unwrap();
-        let (valid, _) = keys.mint_realtime_grant("laptop", peer, "alt", 900, None, None);
-        let (expired, _) = keys.mint_realtime_grant("laptop", peer, "alt", 100, None, None);
-        let (other_prefix, _) =
-            keys.mint_realtime_grant("laptop", peer, "another", 900, None, None);
+        let laptop = NodeId::new();
+        let (valid, _) = keys.mint_realtime_grant(laptop, peer, "alt", 900, None, None);
+        let (expired, _) = keys.mint_realtime_grant(laptop, peer, "alt", 100, None, None);
+        let (other_prefix, _) = keys.mint_realtime_grant(laptop, peer, "another", 900, None, None);
         let (body, signature) = valid.split_once('.').unwrap();
         let mut forged = URL_SAFE_NO_PAD.decode(signature).unwrap();
         forged[0] ^= 1;
@@ -2345,7 +2533,14 @@ mod unit_tests {
                     &req,
                     now,
                     lifetime,
-                    async |k| (k == known).then(|| (node.clone(), false)),
+                    async |k, _| {
+                        let agent = Agent {
+                            token: node.clone(),
+                            named: false,
+                            websocket: false,
+                        };
+                        (k == known).then_some(agent).ok_or(UNKNOWN)
+                    },
                     async |_| true,
                 )
                 .await;
@@ -2486,7 +2681,7 @@ mod unit_tests {
 
         // 3 and 4. A fresh valid credential and an expired realtime grant are both refused.
         let (expired, _) = keys().mint_realtime_grant(
-            "a",
+            NodeId::new(),
             std::net::Ipv4Addr::LOCALHOST.into(),
             "alt",
             chrono::Utc::now().timestamp() - REALTIME_GRANT_SECS - 60,

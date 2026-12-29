@@ -227,12 +227,19 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
             Carrier::Nats => {
                 objects::take_node_object(state, &target.node, &name, MAX_BUNDLE_BYTES).await
             }
-            Carrier::Bulk => state
-                .artifacts
-                .take(&target.node, &name, MAX_BUNDLE_BYTES)
-                .await
-                .map(|(bytes, _)| bytes)
-                .map_err(|error| error.to_string()),
+            Carrier::Bulk => {
+                let token = orbit_hub_core::node_wire::token(&target.node).await;
+                state
+                    .artifacts
+                    .take(
+                        &token.map_err(|error| error.to_string())?,
+                        &name,
+                        MAX_BUNDLE_BYTES,
+                    )
+                    .await
+                    .map(|(bytes, _)| bytes)
+                    .map_err(|error| error.to_string())
+            }
         }
     };
     if let Ok(Ok(bytes)) = tokio::time::timeout(UPLOAD_TIMEOUT, taken).await {

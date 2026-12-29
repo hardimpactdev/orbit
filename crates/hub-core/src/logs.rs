@@ -225,7 +225,12 @@ pub async fn follow(
         return over_bus(state, node, &source, lines, values, failed).await;
     }
     let id = stream_id();
-    let subject = orbit_proto::subject::log_stream(&state.subject_prefix, node, &id);
+    let token = crate::node_wire::token(node).await;
+    let token = token.map_err(|error| {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        ApiError::new(unavailable, "node.unavailable", error.to_string())
+    })?;
+    let subject = orbit_proto::subject::log_stream(&state.subject_prefix, &token, &id);
     // Subscribed and flushed before the agent hears of the stream, so its first lines are not missed.
     let mut frames = state.nats.subscribe(subject).await.map_err(|e| {
         ApiError::new(
@@ -397,7 +402,10 @@ async fn over_bus(
 ) -> Result<Response, ApiError> {
     let slot = state.log_streams.slot(node)?;
     let request = json!({"lines": lines, "source": source}).to_string();
-    let subject = fleet::to_node(node, fleet::LOG);
+    let subject = fleet::to_node(
+        &crate::db::node_ids::require(node).await?.to_string(),
+        fleet::LOG,
+    );
     // The node answers a stream it opened with an empty frame first, so a refusal is this request's answer.
     let open = async {
         let mut log = state.bus_link.open_log(&subject, request.into()).await?;

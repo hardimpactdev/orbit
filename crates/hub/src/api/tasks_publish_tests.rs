@@ -602,6 +602,8 @@ async fn seeded(app: &Application, s: &TestState, project: i64, git: &Git) {
     db::record_seal_key(NODE, &s.bus.agent().unwrap().seal_key(NODE))
         .await
         .unwrap();
+    // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+    db::node_wire::test_legacy(NODE, None).await;
     orbit_hub_test_support::github::store_app(orbit_hub_test_support::github::TEST_KEY).await;
     let (status, body) = call(
         s,

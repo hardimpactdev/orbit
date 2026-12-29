@@ -353,6 +353,15 @@ pub fn serve(
                     laravel::Error::msg(format!("managed inventory: {error:#}"))
                 })?;
                 ready.listen("managed inventory", crate::managed::serve(managed_requests));
+                let movers = orbit_hub_core::node_wire::start(&state)
+                    .await
+                    .map_err(|error| {
+                        laravel::Error::msg(format!("NATS node identity subscription: {error}"))
+                    })?;
+                ready.listen(
+                    "node identities",
+                    orbit_hub_core::node_wire::serve((*state).clone(), movers),
+                );
                 // The relay serves node object reads and GitHub credentials.
                 let node_requests =
                     crate::objects::node_requests(&state.nats, &state.subject_prefix)
@@ -843,7 +852,11 @@ pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<(
     .migrate(|_| {})
     .await?;
     let identities = orbit_hub_core::db::node_ids::upgrade::MIGRATION;
-    let left_out = [identities, "2026_12_28_990000_order_transports"];
+    let left_out = [
+        identities,
+        "2026_12_28_990000_order_transports",
+        orbit_hub_core::db::node_wire::MIGRATION,
+    ];
     let names: std::collections::BTreeSet<_> = names.iter().copied().chain(left_out).collect();
     for name in names {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?

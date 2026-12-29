@@ -19,7 +19,10 @@ use uuid::Uuid;
 use crate::api::tests::{TestState, call, finished, instance_on, state};
 use crate::db::instances as idb;
 use crate::presence::Transport;
-use crate::{bus_link, db, live_bus::LiveBus};
+use crate::{
+    bus_link, db,
+    live_bus::{LiveBus, identity},
+};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -139,8 +142,8 @@ async fn on_bus(
     .unwrap();
     let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
     let client = bus.enroll(s, node).await;
-    let name = node.to_owned();
-    let subject = fleet::to_node(node, fleet::ORDER);
+    let name = identity(node).await;
+    let subject = fleet::to_node(&name, fleet::ORDER);
     let serving = client.serve_calls(&subject, move |request| {
         let now = Utc::now().timestamp();
         let order = Order::verify(&request.payload, hub.as_bytes(), &name, now);

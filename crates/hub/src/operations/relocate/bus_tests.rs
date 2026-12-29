@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::api::tests::{SERVING_NODE, TestState, call, finished, state};
 use crate::bus::fake::Agent;
-use crate::live_bus::LiveBus;
+use crate::live_bus::{LiveBus, identity};
 use crate::presence::Transport;
 use crate::{AppState, bus_link, db, operations};
 
@@ -390,10 +390,11 @@ async fn serves(
     let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
     let client = bus.enroll(s, node).await;
     let came = came.clone();
-    let subject = fleet::to_node(node, fleet::ORDER);
+    let id = identity(node).await;
+    let subject = fleet::to_node(&id, fleet::ORDER);
     let serving = client.serve_calls(&subject, move |request| {
         let now = Utc::now().timestamp();
-        let order = Order::verify(&request.payload, hub.as_bytes(), node, now);
+        let order = Order::verify(&request.payload, hub.as_bytes(), &id, now);
         let came = came.clone();
         async move {
             let order = order?;

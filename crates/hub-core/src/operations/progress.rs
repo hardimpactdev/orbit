@@ -39,7 +39,13 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
             tracing::warn!(subject = %msg.subject, "bad progress report");
             continue;
         };
-        if let Err(err) = record(node, &p).await {
+        let recorded = async {
+            match db::node_wire::named(node).await? {
+                Some(node) => record(&node.name, &p).await.map(drop),
+                None => Ok(()),
+            }
+        };
+        if let Err(err) = recorded.await {
             tracing::error!(%err, order = %p.order, "store progress");
         }
     }
@@ -345,8 +351,9 @@ mod tests {
             [
                 "2026_12_28_990000_conn_pending_instance_revocations",
                 "2026_12_28_990000_firewall_peer_addresses",
-                db::hub_names::MIGRATION,
-                "2026_12_28_990000_order_transports"
+                db::node_ids::upgrade::MIGRATION,
+                "2026_12_28_990000_order_transports",
+                db::node_wire::MIGRATION,
             ]
         );
 

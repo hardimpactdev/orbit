@@ -4796,12 +4796,13 @@ async fn live_nats_node_remove_purges_state_key_and_readd_does_not_reseed_old_se
         .unwrap();
     db::set_nats_key("reused", &old_nats_key).await.unwrap();
 
+    let wire = &*orbit_hub_core::testing::wire("reused").await;
     let store = crate::presence::bucket(&live.nats, &live.subject_prefix)
         .await
         .unwrap();
     let old_seal_key = orbit_proto::seal::SealKey::generate().public();
     let old_state_bytes = serde_json::to_vec(&json!({
-        "node": "reused",
+        "node": wire,
         "observed_at": Utc::now(),
         "roles": {},
         "tools": {},
@@ -4818,12 +4819,12 @@ async fn live_nats_node_remove_purges_state_key_and_readd_does_not_reseed_old_se
     let js = async_nats::jetstream::new(live.nats.clone());
     orbit_proto::kv::put(
         &js,
-        orbit_proto::kv::node_state_subject(&live.subject_prefix, "reused"),
+        orbit_proto::kv::node_state_subject(&live.subject_prefix, wire),
         old_state_bytes,
     )
     .await
     .unwrap();
-    assert!(store.get("reused").await.unwrap().is_some());
+    assert!(store.get(wire).await.unwrap().is_some());
 
     // First seed confirms the KV entry carries the old seal key into SQLite.
     crate::presence::start(&live).await.unwrap();
@@ -4835,7 +4836,7 @@ async fn live_nats_node_remove_purges_state_key_and_readd_does_not_reseed_old_se
         .await
         .unwrap();
     assert!(
-        store.get("reused").await.unwrap().is_none(),
+        store.get(wire).await.unwrap().is_none(),
         "node:remove must purge the node's KV_<prefix>_node_state key"
     );
 
@@ -4878,11 +4879,12 @@ async fn live_nats_unjoined_node_add_revoke_purges_state_key(app: Application) {
         .unwrap();
     db::set_nats_key("unjoined", &nats_key).await.unwrap();
 
+    let wire = &*orbit_hub_core::testing::wire("unjoined").await;
     let store = crate::presence::bucket(&live.nats, &live.subject_prefix)
         .await
         .unwrap();
     let stale_state_bytes = serde_json::to_vec(&json!({
-        "node": "unjoined",
+        "node": wire,
         "observed_at": Utc::now(),
         "roles": {},
         "tools": {},
@@ -4894,12 +4896,12 @@ async fn live_nats_unjoined_node_add_revoke_purges_state_key(app: Application) {
     let js = async_nats::jetstream::new(live.nats.clone());
     orbit_proto::kv::put(
         &js,
-        orbit_proto::kv::node_state_subject(&live.subject_prefix, "unjoined"),
+        orbit_proto::kv::node_state_subject(&live.subject_prefix, wire),
         stale_state_bytes,
     )
     .await
     .unwrap();
-    assert!(store.get("unjoined").await.unwrap().is_some());
+    assert!(store.get(wire).await.unwrap().is_some());
 
     let target = crate::bootstrap::Target {
         name: "unjoined".into(),
@@ -4925,7 +4927,7 @@ async fn live_nats_unjoined_node_add_revoke_purges_state_key(app: Application) {
     .await;
     assert!(res.is_err(), "node_add without operation context must fail");
     assert!(
-        store.get("unjoined").await.unwrap().is_none(),
+        store.get(wire).await.unwrap().is_none(),
         "unjoined revoke must purge the node's KV_<prefix>_node_state key"
     );
 }

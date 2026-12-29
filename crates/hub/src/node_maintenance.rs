@@ -3,6 +3,7 @@
 use axum::{extract::Path, response::Response};
 use chrono::{DateTime, Days, NaiveTime, Utc};
 use laravel::container::Inject;
+use orbit_hub_core::node_wire;
 use orbit_hub_tools::operations::tools::{waits_for_login, write_held};
 use orbit_proto::{action, maintenance::AptUpgrade, rpc, state::KernelObservation};
 use serde::Serialize;
@@ -300,9 +301,9 @@ async fn update(state: &AppState, tool: &Tool, claim: &crate::locks::Claim) -> I
 
 async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> JobResult {
     let report = operations::call(state, &node.name, &rpc::NodeDoctor {}).await?;
-    if report.node != node.name {
-        return Err("agent returned another node's report".into());
-    }
+    let report = node_wire::own_report(&node.name, report)
+        .await?
+        .ok_or("agent returned another node's report")?;
     receipt.reboot_required = Some(report.reboot_required);
     receipt.kernel = converge::kernel_observation(node, &report).cloned();
     state.node_states.record_receipt(report, Utc::now());
@@ -427,6 +428,8 @@ mod tests {
         db::record_seal_key(name, &agent.seal_key(name))
             .await
             .unwrap();
+        // The fake agent reports under the node's name, as an agent from before the identities does.
+        db::node_wire::test_legacy(name, None).await;
         crate::presence::test_seen(name, "test", Utc::now())
             .await
             .unwrap();
@@ -886,6 +889,8 @@ mod tests {
             db::record_seal_key(serving, &agent.seal_key(serving))
                 .await
                 .unwrap();
+            // The fake agent reports under the node's name, as an agent from before the identities does.
+            db::node_wire::test_legacy(serving, None).await;
             crate::presence::test_seen(serving, "test", Utc::now())
                 .await
                 .unwrap();

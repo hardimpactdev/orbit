@@ -32,8 +32,13 @@ pub struct NativeScalesetConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedConfig {
+    /// What the node was called when the Mac enrolled.
     #[serde(default)]
     pub node: Option<String>,
+    /// The node's identity, which the agent is on NATS and to the other nodes ([`orbit_agent::identity`]). A Mac enrolled
+    /// before identities has none until its agent moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     #[serde(default)]
     pub nats_url: Option<String>,
     #[serde(default)]
@@ -54,6 +59,7 @@ impl Default for SavedConfig {
     fn default() -> Self {
         Self {
             node: None,
+            node_id: None,
             nats_url: None,
             subject_prefix: None,
             primary_user: None,
@@ -148,11 +154,30 @@ pub fn save_hub_key(state_dir: &str, key: &str) -> Result<(), ActionError> {
     save(state_dir, &cfg).map_err(failed)
 }
 
-/// Stores `cfg`, a setting the daemon changed or its enrollment, and answers it with the Hub key the file pins: a converge
-/// may have pinned that after the daemon read the file. `before` runs once nothing stands in the way.
+/// Stores the node's identity `id` in the config file for good, and leaves its other settings as they are.
 ///
 /// # Errors
-/// `cfg` names another key than the file, which stays as it is, or nothing could be written.
+/// The file holds another identity, which stays, or nothing could be written.
+pub fn save_node_id(state_dir: &str, id: &str) -> anyhow::Result<()> {
+    let _guard = writes();
+    let mut cfg = load(state_dir)?;
+    refuse_another_identity(&cfg, id).map_err(anyhow::Error::msg)?;
+    cfg.node_id = Some(id.to_owned());
+    save(state_dir, &cfg).map_err(anyhow::Error::msg)
+}
+
+fn refuse_another_identity(stored: &SavedConfig, id: &str) -> Result<(), String> {
+    match stored.node_id.as_deref() {
+        Some(held) if held != id => Err("config.json holds another node identity".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Stores `cfg`, a setting the daemon changed or its enrollment, and answers it with the Hub key and the node's identity that
+/// the file holds: the agent may have got them after the daemon read the file. `before` runs once nothing stands in the way.
+///
+/// # Errors
+/// `cfg` names another key or identity than the file, which stays as it is, or nothing could be written.
 pub fn save_settings(
     state_dir: &str,
     mut cfg: SavedConfig,
@@ -163,7 +188,12 @@ pub fn save_settings(
     if let Some(key) = &cfg.hub_public_key {
         refuse_another(&stored, key).map_err(|e| e.to_string())?;
     } else {
-        cfg.hub_public_key = stored.hub_public_key;
+        cfg.hub_public_key.clone_from(&stored.hub_public_key);
+    }
+    if let Some(id) = &cfg.node_id {
+        refuse_another_identity(&stored, id)?;
+    } else {
+        cfg.node_id = stored.node_id;
     }
     before()?;
     save(state_dir, &cfg)?;
@@ -279,6 +309,46 @@ mod tests {
             "hub_key.mismatch"
         );
         assert_eq!(load(state_dir).unwrap(), damaged);
+    }
+
+    /// A Mac from before identities keeps every setting when its agent stores the identity, and never takes another one. A
+    /// setting that Orbit.app changes later keeps it too.
+    #[test]
+    fn a_former_config_takes_its_identity_once_and_keeps_it() {
+        let (one, two) = (
+            "7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11",
+            "0a4c1b5e-93f0-4a07-8d43-5c4f7a1b2c3d",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        let former = br#"{"node":"mini","nats_url":"nats://10.6.0.1:4222","subject_prefix":"orbit","primary_user":"nick","auto_maintain":false}"#;
+        fs::write(config_path(state_dir), former).unwrap();
+        let before = load(state_dir).unwrap();
+        assert_eq!(before.node_id, None);
+        for _ in 0..2 {
+            save_node_id(state_dir, one).unwrap();
+        }
+        let moved = SavedConfig {
+            node_id: Some(one.into()),
+            ..before.clone()
+        };
+        assert_eq!(load(state_dir).unwrap(), moved);
+        assert!(save_node_id(state_dir, two).is_err());
+
+        // The daemon read its settings before.
+        let changed = SavedConfig {
+            auto_maintain: true,
+            ..before.clone()
+        };
+        let stored = save_settings(state_dir, changed, || Ok(())).unwrap();
+        assert_eq!(stored.node_id.as_deref(), Some(one));
+        let other = SavedConfig {
+            node_id: Some(two.into()),
+            ..before
+        };
+        let refused = save_settings(state_dir, other, || panic!("nothing is written"));
+        assert!(refused.is_err());
+        assert_eq!(load(state_dir).unwrap(), stored);
     }
 
     #[test]

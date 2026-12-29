@@ -563,6 +563,7 @@ mod tests {
         let lan_peers_trigger = wg.tunnel_up_notify();
         let ctx = MacContext {
             node: "mac".into(),
+            wire: "mac".into(),
             state_dir: String::new(),
             hub_key: Default::default(),
             primary_user: None,
