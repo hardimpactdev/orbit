@@ -1,5 +1,5 @@
-//! Each development Instance's Conn Server (`conn_environments`) and the held sessions callers read for it
-//! (`conn_held_sessions`).
+//! Each development Instance's Conn Server (`conn_environments`), the held sessions callers read for it
+//! (`conn_held_sessions`), and the sessions of removed nodes still to revoke there (`conn_pending_instance_revocations`).
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
@@ -471,6 +471,10 @@ pub async fn mark_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) ->
 pub struct Revocation {
     pub id: i64,
     pub subject: String,
+    /// The row is in `conn_pending_instance_revocations`, not `conn_held_sessions`. A transfer recorded before that
+    /// table existed names none.
+    #[serde(default)]
+    pub deferred: bool,
 }
 
 /// Open sessions to check against the receiving node's grants before a transfer publishes the server.
@@ -487,10 +491,16 @@ pub async fn open_consumers(instance_id: i64) -> Result<Vec<(i64, String)>> {
     .collect()
 }
 
-/// The subjects a transferred Conn Server carries that must be revoked before it is published.
+/// Every subject still to revoke on the Instance's server, also those of removed nodes: before the Instance is recorded
+/// awake, or before a transfer publishes the server.
 pub async fn transfer_revocations(instance_id: i64) -> Result<Vec<Revocation>> {
-    sql("SELECT id, subject FROM conn_held_sessions
-         WHERE instance_id = ?1 AND status = 'revoking' ORDER BY id")?
+    sql(
+        "SELECT id, subject, 0 AS deferred FROM conn_held_sessions
+         WHERE instance_id = ?1 AND status = 'revoking'
+         UNION ALL
+         SELECT id, subject, 1 AS deferred FROM conn_pending_instance_revocations WHERE instance_id = ?1
+         ORDER BY deferred, id",
+    )?
     .bind(instance_id)
     .select()
     .await?
@@ -499,8 +509,67 @@ pub async fn transfer_revocations(instance_id: i64) -> Result<Vec<Revocation>> {
         Ok(Revocation {
             id: r.try_get(0)?,
             subject: r.try_get(1)?,
+            deferred: r.try_get::<i64>(2)? != 0,
         })
     })
+    .collect()
+}
+
+/// Moves the `revoking` sessions `ids` of an asleep Instance to `conn_pending_instance_revocations`, so they outlive
+/// their consumer's node. The caller holds the Instance, so no wake can record it awake without them.
+pub async fn defer_instance_revocations(
+    instance_id: i64,
+    ids: &[i64],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = ts(now);
+    super::transaction(async |_| {
+        for id in ids {
+            sql(
+                "INSERT OR IGNORE INTO conn_pending_instance_revocations (instance_id, subject, created_at)
+                 SELECT instance_id, subject, ?3 FROM conn_held_sessions
+                 WHERE id = ?1 AND instance_id = ?2 AND status = 'revoking'",
+            )?
+            .bind(*id)
+            .bind(instance_id)
+            .bind(&now)
+            .insert()
+            .await?;
+            sql("DELETE FROM conn_held_sessions WHERE id = ?1 AND instance_id = ?2 AND status = 'revoking'")?
+                .bind(*id)
+                .bind(instance_id)
+                .delete()
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Forgets confirmed revocations, each in the table it came from.
+pub async fn delete_revocations(revocations: &[Revocation]) -> Result<()> {
+    for revocation in revocations {
+        let statement = if revocation.deferred {
+            "DELETE FROM conn_pending_instance_revocations WHERE id = ?1"
+        } else {
+            "DELETE FROM conn_held_sessions WHERE id = ?1"
+        };
+        sql(statement)?.bind(revocation.id).delete().await?;
+    }
+    Ok(())
+}
+
+/// The Instances with a subject still to revoke, deferred or not.
+pub async fn instances_with_pending_revocations() -> Result<Vec<i64>> {
+    sql(
+        "SELECT instance_id FROM conn_held_sessions WHERE status = 'revoking'
+         UNION
+         SELECT instance_id FROM conn_pending_instance_revocations ORDER BY 1",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
     .collect()
 }
 
@@ -974,6 +1043,53 @@ pub async fn take_observation(node: &str, instance_id: u64, event: &str) -> Resu
 mod tests {
     use super::*;
     use crate::db::{self, instances as idb};
+
+    /// Ids of the two tables overlap, so each revocation is forgotten in its own. One a transfer recorded before
+    /// deferral existed is a held session's.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_revocation_is_forgotten_in_the_table_it_came_from() {
+        let now = Utc::now();
+        db::insert_node("a", "10.9.0.5", &[], now).await.unwrap();
+        let id = crate::testing::instance_on("a", "shop", "laravel-app", idb::status::ACTIVE).await;
+        let mut held = Vec::new();
+        for subject in ["orbit-held-one", "orbit-held-two", "orbit-held-open"] {
+            held.push(insert_issuing(id, "a", subject, now).await.unwrap());
+            if subject != "orbit-held-open" {
+                mark_held_revoking(*held.last().unwrap(), now)
+                    .await
+                    .unwrap();
+            }
+        }
+        // The open session is not revoking, so it stays where it is.
+        defer_instance_revocations(id, &[held[0], held[2]], now)
+            .await
+            .unwrap();
+        assert!(get_held(held[2]).await.unwrap().is_some());
+        let left = async || {
+            transfer_revocations(id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.subject, r.deferred))
+                .collect::<Vec<_>>()
+        };
+        let two = (held[1], "orbit-held-two".to_owned(), false);
+        let one = (1, "orbit-held-one".to_owned(), true);
+        assert_eq!(left().await, [two.clone(), one.clone()]);
+        assert_eq!(instances_with_pending_revocations().await.unwrap(), [id]);
+
+        let recorded = |value| serde_json::from_value::<Vec<Revocation>>(value).unwrap();
+        // Row 1 of the held sessions is gone already; the deferred row 1 stays.
+        delete_revocations(&recorded(
+            serde_json::json!([{"id": 1, "subject": "orbit-held-one"}]),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(left().await, [two.clone(), one]);
+        let deferred = serde_json::json!(transfer_revocations(id).await.unwrap()[1..]);
+        delete_revocations(&recorded(deferred)).await.unwrap();
+        assert_eq!(left().await, [two]);
+    }
 
     #[laravel::test(app = crate::testing::testing)]
     async fn a_moved_server_takes_its_new_port_and_frees_the_old_one() {

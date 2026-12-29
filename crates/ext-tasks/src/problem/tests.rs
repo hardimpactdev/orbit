@@ -420,13 +420,19 @@ async fn a_merge_refusal_is_a_problem_at_once_after_an_hour_or_never(_app: Appli
             | "outside_task"
             | "direct_merge_refused"
             | "enqueue_refused"
+            | "orbit_project"
+            | "orbit_base"
+            | "orbit_default"
+            | "orbit_queue"
+            | "orbit_policy"
+            | "orbit_policy_unread"
             | "ci_repeated_failure" => (1, [true; 4]),
             _ => (2, [false, false, true, true]),
         };
         seen[group] += 1;
         assert_eq!(set, expected, "{code}");
     }
-    assert_eq!(seen, [4, 5, 10]);
+    assert_eq!(seen, [4, 11, 10]);
 }
 
 /// An old refusal says nothing while the task is worked on, after a new head, or once the pull request merged.
@@ -583,6 +589,31 @@ async fn a_new_live_head_starts_over(_app: Application) {
     assert_eq!(row.updated_at, updated);
     quiet(id, 60).await;
     assert_ne!(problem(&host, id).await, Value::Null);
+}
+
+/// Rules GitHub did not answer show at once beside the refusal the task waits with, never in place of a hold that says
+/// more, and go with their own decision.
+#[laravel::test(app = app)]
+async fn an_unread_policy_shows_beside_the_refusal_and_after_every_other_hold(_app: Application) {
+    let host = fake("awake").await;
+    let id = task("waiting_for_review").await;
+    let policy = async |hold| settle(id, Decision::Policy, hold).await.unwrap();
+    for code in [MAIN_RED, "tasks.pr_merge.ci_retry"] {
+        refuse(id, Some(code)).await;
+        policy(Some(HoldReason::PolicyUnread)).await;
+        let shown = problem(&host, id).await;
+        assert_eq!(shown["cause"], "Rules of main could not be read", "{code}");
+        assert_eq!(find(id).await.admission_refusal.as_deref(), Some(code));
+        policy(None).await;
+        assert_eq!(problem(&host, id).await, Value::Null, "{code}");
+    }
+    settle(id, Decision::Conflict, Some(HoldReason::ConflictMoved))
+        .await
+        .unwrap();
+    policy(Some(HoldReason::PolicyUnread)).await;
+    assert_eq!(problem(&host, id).await["cause"], "Merge conflict");
+    policy(None).await;
+    assert_eq!(problem(&host, id).await["cause"], "Merge conflict");
 }
 
 /// A person's re-draft outranks every hold and refusal; a draft someone else pushed to waits its hour.

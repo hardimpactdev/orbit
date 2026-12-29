@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::{Action, MetaKey, Protocol, R, l4, meta, valid_interface};
 use crate::Failure;
-use crate::nft::{Base, Element, Expr, Set, TYPE_IFNAME};
+use crate::nft::{Base, Element, Expr, Set, SetKind, TYPE_IFNAME};
 
 /// The TCP ports an opening admits from anywhere.
 const SSH: &str = "emergency_ssh";
@@ -61,6 +61,11 @@ impl Opening {
     }
 }
 
+/// Whether an element of `set` opens the table for an emergency.
+pub(crate) fn opens(set: &str) -> bool {
+    [SSH, WIREGUARD].contains(&set)
+}
+
 /// The sets of a default-drop table.
 pub(super) fn sets() -> Vec<Set> {
     [(SSH, PORT_TYPE, 2), (WIREGUARD, TYPE_IFNAME, 16)]
@@ -70,7 +75,7 @@ pub(super) fn sets() -> Vec<Set> {
             key_len,
             size: 0,
             timeout_ms: 0,
-            dynamic: false,
+            kind: SetKind::Timed,
         })
         .into()
 }

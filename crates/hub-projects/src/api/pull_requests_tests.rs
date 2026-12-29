@@ -604,10 +604,11 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
     .expect("comment posted");
     assert_eq!(comment_res["id"], 99);
 
+    // Orbit's own repository refuses every direct merge, so another one shows the stale head.
     let conflict = writes::run_pr_action(
         s.github_api.as_ref(),
         "ghp_valid_personal_token",
-        &repo,
+        &crate::github::Repository::parse("acme/shop").unwrap(),
         383,
         "merge",
         Some("squash"),

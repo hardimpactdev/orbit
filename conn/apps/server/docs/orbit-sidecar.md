@@ -4,8 +4,9 @@ Read routes for a process on the same host as a Conn Server: Orbit's agent (`orb
 a task instance. The agent follows the server's events, pulls usage, line diffs, unpushed
 work and the task history export, and relays them to the Hub over NATS. **The Conn
 Server never calls the Hub for these.** Code: `crates/conn-server/src/routes/orbit.rs`
-and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`line_diff`),
-`task_history.rs` and `store/task_history.rs`; `crates/conn-vcs/src/work.rs`.
+and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`line_diff`,
+`workspace_line_diff`), `task_history.rs` and `store/task_history.rs`;
+`crates/conn-vcs/src/work.rs` and `workspace_diff.rs`.
 
 ## Task review access
 
@@ -133,8 +134,12 @@ only when it failed. `404` with `"reason": "run_not_found"` for an unknown or de
 - Tokens are the sum of each provider turn's `turnTokenUsage`. `inputTokens` includes cached
   and cache-creation tokens, as the providers report it. `other*` is usage the provider
   counted apart from the main agent (subagents, background work).
+- A running turn counts with the tokens its provider has reported so far (`usageStatus:
+  "partial"`): Claude's API calls, each once; Codex's growth since the turn began; an ACP
+  prompt's counters once it answers, which for most turns is their end. The turn's final usage
+  replaces them. A context size alone is no token count.
 - `models` has one row per provider (`driver`) and model; `"unknown"` when a turn named none.
-- `turnsWithoutUsage`: turns still running, or whose provider reported no usage.
+- `turnsWithoutUsage`: turns whose provider has reported no tokens, or not yet.
 - `costUsd` is the sum of USD costs providers reported (ACP providers do); `costSource` is
   `provider_reported`. Claude and Codex report none, so `costUsd` is `null` and `costSource` is
   `unreported`: the Hub prices the tokens with its model prices.
@@ -151,6 +156,19 @@ from the thread's git checkpoints (the range `orchestration.getFullThreadDiff` s
 Committed and uncommitted changes both count; files a pull brought in do not. `turns` is the
 latest completed turn with a checkpoint; `0` (and zero counts) before the first one or in a
 folder that is not a git repository. `404` as above.
+
+With `?base=<commit>` the counts are the thread's checkout as it is now against that commit, also
+while its first turn runs. `turns` keeps its meaning.
+
+- It is a net diff: commits since `base`, staged and unstaged edits and untracked files are one
+  change per file, and edits that cancel out count nothing. What a pull or merge brought in counts.
+- Ignored untracked files and nested repositories are left out. A binary file counts in `files`,
+  with no lines.
+- The checkout's index and files are only read.
+- `base` is a full commit ID (40 or 64 hexadecimal digits). Anything else is `400` with
+  `"reason": "invalid_base"`. A commit the repository does not have is `404` with
+  `"reason": "base_not_found"`. A checkout Git cannot read is `500` with
+  `"reason": "orbit_line_diff_failed"`, never zero counts.
 
 ## 3. Unpushed work: `GET /api/orbit/work`
 

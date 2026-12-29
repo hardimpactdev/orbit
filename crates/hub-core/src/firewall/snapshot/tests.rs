@@ -1123,3 +1123,78 @@ async fn a_snapshot_leaves_out_the_bus_port(app: Application) {
         ["agent_nats", "bulk", "nats", "realtime", "wireguard"]
     );
 }
+
+/// An agent refuses a member it does not know, and one that an update brought back finds the snapshot of its successor.
+#[laravel::test(app = app)]
+async fn only_an_agent_that_renders_strict_access_gets_its_members(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "a", Node::default()).await;
+    crate::db::node_settings::set_lan_ip("a", Some([192, 168, 6, 10].into()))
+        .await
+        .unwrap();
+    let sent = |kind: &str, member: &str| {
+        let runs = state.bus.agent().unwrap().runs();
+        let run = runs.iter().rfind(|run| run.kind == kind).unwrap();
+        run.params[member].clone()
+    };
+    let members = |snapshot: &Value| -> Vec<String> {
+        let mut members: Vec<_> = snapshot.as_object().unwrap().keys().cloned().collect();
+        members.sort_unstable();
+        members
+    };
+    let common = ["cluster_lan", "revision", "rules", "transport_ports"];
+    let announces = |strict: bool| {
+        let mut capabilities = vec![FIREWALL_SNAPSHOT_CAPABILITY.to_owned()];
+        capabilities.extend(strict.then(|| FIREWALL_STRICT_CAPABILITY.to_owned()));
+        let known = orbit_proto::state::KnownRoles {
+            capabilities,
+            ..Default::default()
+        };
+        state.node_states.record_known_roles("a", known);
+    };
+    let converge = async || {
+        operations::send_action(state, "a", action::NODE_CONVERGE, json!({}))
+            .await
+            .unwrap();
+        sent(action::NODE_CONVERGE, "firewall_snapshot")
+    };
+    held(state, "a", "allow", "8080").await;
+    assert_eq!(members(&sent(action::FIREWALL_APPLY, "snapshot")), common);
+    assert_eq!(members(&converge().await), common);
+
+    announces(true);
+    let updated = converge().await;
+    assert_eq!(updated["access"], "legacy");
+    assert_eq!(updated["lan_address"], "192.168.6.10");
+    for none in ["source_sets", "exposures"] {
+        assert!(updated.get(none).is_none(), "{none}");
+    }
+    held(state, "a", "allow", "8081").await;
+    let changed = sent(action::FIREWALL_APPLY, "snapshot");
+    assert_eq!(changed["access"], "legacy");
+
+    // The update rolls back. The earlier agent names the digest it knows, and that is no conflict.
+    let numbered_before = numbered("a").await;
+    announces(false);
+    assert_eq!(members(&converge().await), common);
+    let forgot: Snapshot = serde_json::from_value(changed).unwrap();
+    let forgot = Snapshot::new(
+        forgot.revision,
+        forgot.rules,
+        forgot.transport_ports,
+        forgot.cluster_lan,
+    );
+    assert_eq!(numbered_before.wanted, Some(forgot.applied()));
+    state
+        .bus
+        .agent()
+        .unwrap()
+        .firewall("a", |firewall| firewall.held = Some(forgot));
+    reports(state, "a").await;
+    let after = numbered("a").await;
+    assert_eq!(
+        (after.wanted, after.conflict),
+        (numbered_before.wanted, false)
+    );
+    held(state, "a", "allow", "8082").await;
+}

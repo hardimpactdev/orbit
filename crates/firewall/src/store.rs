@@ -7,6 +7,8 @@
 //!
 //! The agent touches exactly one table, the one it is configured with, and no other.
 
+use std::collections::BTreeSet;
+
 use orbit_proto::firewall::Applied;
 pub use orbit_proto::firewall::Report;
 
@@ -23,10 +25,10 @@ pub struct Live {
     pub present: bool,
     /// The table's comment.
     pub comment: Option<String>,
-    /// Its sets whose elements expire.
+    /// Its sets.
     pub sets: Vec<Set>,
-    /// The elements of the sets that no rule fills.
-    pub elements: Vec<Element>,
+    /// The elements of the sets that no rule fills, each with the name of its set.
+    pub elements: Vec<(String, Element)>,
     /// Its chains, including the hook, priority and policy of each base chain.
     pub chains: Vec<Chain>,
     /// Its rules, chain by chain, in order.
@@ -148,7 +150,7 @@ impl<N> Firewall<N> {
         if self.policy.mode == policy::PolicyMode::Enforce
             && let Some(emergency) = &self.emergency
         {
-            ruleset.elements = emergency.elements()?;
+            ruleset.elements.extend(emergency.elements()?);
         }
         Ok(Some(ruleset))
     }
@@ -207,10 +209,9 @@ impl<N: Netfilter> Firewall<N> {
         let live = self.netfilter.read(&self.table)?;
         Ok(Observed {
             in_sync: self.is(&live)?,
-            emergency: live
-                .elements
-                .iter()
-                .any(|element| element.expires_ms != Some(0)),
+            emergency: live.elements.iter().any(|(set, element)| {
+                policy::emergency::opens(set) && element.expires_ms != Some(0)
+            }),
         })
     }
 
@@ -277,13 +278,22 @@ impl<N: Netfilter> Firewall<N> {
 
 /// Chain dump order is immaterial. Rule order within each chain affects packet verdicts.
 /// The decoder represents a counter by its presence, independent of packet and byte totals.
-/// An element that expires is an emergency opening and no part of the policy. One that would stay is a difference.
+/// An element that expires is an emergency opening and no part of the policy. Those that stay are the wanted ones, each
+/// in its own set.
 pub fn matches(live: &Live, ruleset: &Ruleset) -> bool {
+    // The kernel may dump an element twice.
+    fn fixed(elements: &[(String, Element)]) -> BTreeSet<(&str, &[u8])> {
+        elements
+            .iter()
+            .filter(|(_, element)| element.expires_ms.is_none())
+            .map(|(set, element)| (set.as_str(), element.key.as_slice()))
+            .collect()
+    }
     live.present
         && live.comment.as_deref() == Some(ruleset.comment.as_str())
         && live.sets.len() == ruleset.sets.len()
         && ruleset.sets.iter().all(|set| live.sets.contains(set))
-        && live.elements.iter().all(|e| e.expires_ms.is_some())
+        && fixed(&live.elements) == fixed(&ruleset.elements)
         && live.chains.len() == ruleset.chains.len()
         && live.rules.len() == ruleset.rules.len()
         && ruleset.chains.iter().all(|chain| {

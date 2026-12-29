@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod audit;
 pub mod confirm;
+pub mod exposure;
 mod snapshot;
 
 pub use snapshot::{Applied, Apply, Digest, PARAM as SNAPSHOT_PARAM, Snapshot};

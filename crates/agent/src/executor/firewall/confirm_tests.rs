@@ -28,7 +28,7 @@ fn enforced<'a>(
     let first = snapshot(1, vec![deny(1, "5432")], Vec::new());
     let (mode, held) = host.configured().unwrap();
     host.hold(&transaction::render(
-        held.with(&first).unwrap(),
+        held.with(&first, host.zones).unwrap(),
         host.facts(mode),
         None,
     ))

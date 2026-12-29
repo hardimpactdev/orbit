@@ -26,6 +26,7 @@ use std::time::Instant;
 use chrono::Utc;
 use orbit_firewall::kernel::NodeNetfilter;
 use orbit_firewall::nft::Ruleset;
+use orbit_firewall::policy::exposure::{Strict, Zones};
 use orbit_firewall::policy::observe::{self, Observer};
 use orbit_firewall::policy::{
     HostPolicy, LanDatabase, LanPeerPort, PolicyMode, Protocol, ServicePort,
@@ -34,6 +35,7 @@ use orbit_firewall::rules::{self, FirewallRule};
 use orbit_firewall::store::{Admission, Firewall};
 use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
 use orbit_proto::ActionError;
+use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::{
     Applied, Apply, BUS_PORT, ClusterLanAllow, Digest, EmergencyOpen, FirewallState, Report,
     SNAPSHOT_PARAM, Snapshot, TransportPorts, Unconfirmed,
@@ -49,6 +51,8 @@ pub(crate) mod emergency;
 mod facts;
 mod listeners;
 mod ssh;
+#[cfg(test)]
+mod strict_tests;
 mod transaction;
 
 use facts::{Facts, Moved, Part};
@@ -127,6 +131,10 @@ struct Stored {
     /// None on a node that never received any.
     transport_ports: Option<TransportPorts>,
     cluster_lan: Vec<ClusterLanAllow>,
+    /// The strict half of the snapshot with its zones as they were when it was applied. None for a legacy one, which uses
+    /// none of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strict: Option<Strict>,
     /// None before the first start with a build that confirms, and after an earlier agent changed the content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rendered: Option<Rendered>,
@@ -161,7 +169,21 @@ impl Stored {
 
     fn digest(&self) -> Option<Digest> {
         let (rules, lan) = (self.rules.clone(), self.cluster_lan.clone());
-        Some(Snapshot::new(self.revision, rules, self.transport_ports?, lan).digest())
+        let mut snapshot = Snapshot::new(self.revision, rules, self.transport_ports?, lan);
+        if let Some(strict) = self.strict.clone() {
+            snapshot.access = Some(Access::Strict);
+            snapshot.lan_address = strict.lan_address;
+            snapshot.source_sets = strict.source_sets;
+            snapshot.exposures = strict.exposures;
+        }
+        Some(snapshot.digest())
+    }
+
+    /// The policy this content gives on `facts` of the node, of which a step can have `moved` one already.
+    fn policy(&self, facts: &Facts, moved: Option<Moved>) -> HostPolicy {
+        let mut policy = facts.policy(self.transport_ports, self.strict.as_ref(), moved);
+        policy.cluster_lan_allows.clone_from(&self.cluster_lan);
+        policy
     }
 
     /// The identity of the table this renders as, without grants, listeners and the classifier.
@@ -207,8 +229,9 @@ impl Stored {
         }
     }
 
-    /// This node with the content of `snapshot`, once every rule and peer in it is one the table can hold.
-    fn with(&self, snapshot: &Snapshot) -> Result<Self, ActionError> {
+    /// This node with the content of `snapshot`, once every rule, peer and exposure in it is one the table can hold. A
+    /// strict one looks its zones up with `zones`.
+    fn with(&self, snapshot: &Snapshot, zones: ReadZones) -> Result<Self, ActionError> {
         rules::admit(&snapshot.rules).map_err(coded)?;
         if !snapshot
             .cluster_lan
@@ -222,21 +245,42 @@ impl Stored {
             rules,
             transport_ports,
             cluster_lan,
-        } = Snapshot::new(
-            snapshot.revision,
-            snapshot.rules.clone(),
-            snapshot.transport_ports,
-            snapshot.cluster_lan.clone(),
-        );
+            access,
+            lan_address,
+            source_sets,
+            exposures,
+        } = snapshot.clone().canonical();
+        let strict = match access.unwrap_or_default() {
+            Access::Legacy => None,
+            Access::Strict => {
+                let strict = Strict {
+                    lan_address,
+                    source_sets,
+                    exposures,
+                    zones: zones(lan_address).map_err(unresolved)?,
+                };
+                strict.check(&cluster_lan).map_err(failure)?;
+                Some(strict)
+            }
+        };
         Ok(Self {
             mode: self.mode,
             revision,
             rules,
             transport_ports: Some(transport_ports),
             cluster_lan,
+            strict,
             rendered: None,
         })
     }
+}
+
+/// Looks up the zones of a node with this recorded LAN address ([`orbit_firewall::netread::zones`]).
+type ReadZones = fn(Option<std::net::Ipv4Addr>) -> Result<Zones, orbit_firewall::Failure>;
+
+/// The refusal of a strict snapshot whose zones could not be looked up.
+fn unresolved(error: orbit_firewall::Failure) -> ActionError {
+    ActionError::coded("firewall.zone_unresolved", error)
 }
 
 /// What an order that configures the node says about its firewall.
@@ -356,6 +400,7 @@ struct HostFirewall<'a, N> {
     ssh_port_env: Option<u16>,
     process_ports_ready: fn(&roles::Settings) -> bool,
     sync_ufw_cluster_lan: SyncUfw,
+    zones: ReadZones,
     /// Answers once the Hub confirmed the snapshot of the loaded table over a new connection, or when its time is over.
     confirm: &'a (dyn Fn(Applied, Instant) -> Result<(), String> + Sync),
     /// How long a changed table may be loaded without that ([`orbit_proto::firewall::confirm::LIMIT`]).
@@ -374,6 +419,7 @@ impl<'a, N> HostFirewall<'a, N> {
                     && NodeNetfilter::process_ports_ready().unwrap_or(false)
             },
             sync_ufw_cluster_lan: orbit_firewall::ufw_shim::sync_cluster_lan,
+            zones: orbit_firewall::netread::zones,
             confirm: &confirm::ask,
             limit: orbit_proto::firewall::confirm::LIMIT,
             settle: transaction::SETTLE,
@@ -431,6 +477,33 @@ fn csv(items: impl IntoIterator<Item = String>) -> String {
     } else {
         list.join(", ")
     }
+}
+
+/// The lines of a preview about who reaches the node, beside its operator rules.
+fn write_access(out: &mut String, policy: &HostPolicy) {
+    let forwards = if policy.isolates_peers { "no" } else { "yes" };
+    let _ = writeln!(out, "# wireguard_forward: {forwards}");
+    let Some(strict) = &policy.strict else {
+        let _ = writeln!(out, "# access: legacy");
+        return;
+    };
+    let zones = &strict.zones;
+    let _ = writeln!(
+        out,
+        "# access: strict\n# zones: cluster_lan={}, wan_ipv4={}, wan_ipv6={}",
+        csv(zones.cluster_lan.clone()),
+        csv(zones.wan_ipv4.iter().cloned()),
+        csv(zones.wan_ipv6.iter().cloned()),
+    );
+    for (name, members) in &strict.source_sets {
+        let members = csv(members.iter().map(ToString::to_string));
+        let _ = writeln!(out, "# source_set {name}: {members}");
+    }
+    let names = strict
+        .exposures
+        .iter()
+        .map(|exposure| exposure.name.clone());
+    let _ = writeln!(out, "# exposures: {}", csv(names));
 }
 
 impl RenderReport {
@@ -533,6 +606,7 @@ impl RenderReport {
             if p.confined_process_ports {
                 let _ = writeln!(out, "# confined_process_ports: enabled");
             }
+            write_access(&mut out, p);
         } else {
             let _ = writeln!(
                 out,
@@ -668,6 +742,7 @@ impl<N: Copy> HostFirewall<'_, N> {
                 .or(self.roles.firewall_ports)
                 .or(ports.map(Into::into)),
             cluster_lan,
+            strict: None,
             rendered: None,
         })
     }
@@ -718,9 +793,7 @@ impl<N: Copy> HostFirewall<'_, N> {
     /// The table that `stored` and the node's facts give now.
     fn firewall(&self, mode: PolicyMode, stored: &Stored) -> Firewall<N> {
         let moved = stored.rendered.as_ref().and_then(|held| held.moved);
-        let mut policy = self.facts(mode).policy(stored.transport_ports, moved);
-        policy.cluster_lan_allows.clone_from(&stored.cluster_lan);
-        self.table_of(policy, stored)
+        self.table_of(stored.policy(&self.facts(mode), moved), stored)
     }
 
     /// The table of `policy` with everything that needs no confirmation: the grants, the database listeners, the
@@ -756,7 +829,12 @@ impl<N: Copy> HostFirewall<'_, N> {
         mode_override: Option<PolicyMode>,
         probe: impl FnOnce() -> io::Result<PolicyMode>,
     ) -> Result<(RenderReport, Option<Ruleset>), String> {
-        let stored = self.load()?;
+        let mut stored = self.load()?;
+        // The zones a converge would find now.
+        if let Some(strict) = &mut stored.strict {
+            strict.zones =
+                (self.zones)(strict.lan_address).map_err(|error| unresolved(error).to_string())?;
+        }
         let (mode, mode_reason) = match (mode_override, stored.mode) {
             (Some(mode), persisted) => {
                 let mut reason = format!("override via --mode {}", mode.as_str());
@@ -978,6 +1056,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             ssh_port_env: self.ssh_port_env,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: self.sync_ufw_cluster_lan,
+            zones: self.zones,
             confirm: self.confirm,
             limit: self.limit,
             settle: self.settle,
@@ -1034,6 +1113,37 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         repaired
     }
 
+    /// Whether the node's own policy opens what an operator adds with `rule` anyway, now and once the snapshot `sent` with
+    /// it is applied. Without the rule the Hub sends the rest of the snapshot again, so both have to.
+    ///
+    /// The whole snapshot is checked first, and each of these policies can refuse the rule: the node as it is now, the
+    /// table that is loaded, and the one this order would load.
+    fn makes_unnecessary(
+        &self,
+        mode: PolicyMode,
+        confirmed: &Stored,
+        sent: &Sent,
+        rule: &FirewallRule,
+    ) -> Result<bool, ActionError> {
+        let mut next = self.content(confirmed, sent)?;
+        next.rules.retain(|other| other.id != rule.id);
+        let facts = match &confirmed.rendered {
+            Some(held) => held.facts.clone(),
+            None => self.facts(mode),
+        };
+        let planned = self.confirmed_firewall(&transaction::render(next, facts, None));
+        planned.policy.check_strict().map_err(failure)?;
+        let mut unnecessary = true;
+        for firewall in [
+            self.firewall(mode, confirmed),
+            self.confirmed_firewall(confirmed),
+            planned,
+        ] {
+            unnecessary &= firewall.admission(rule).map_err(failure)? == Admission::Protected;
+        }
+        Ok(unnecessary)
+    }
+
     /// `firewall.apply`: applies a newer snapshot. A repeat of the applied one changes nothing.
     fn apply_snapshot(&self, input: &Apply) -> Result<Value, ActionError> {
         let _turn = self.turn(confirm::TURN).map_err(store_failure)?;
@@ -1054,6 +1164,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
             }
             return Ok(answer(&confirmed, false));
         }
+        let sent = Sent::Snapshot(Box::new(input.snapshot.clone()));
         if let Some(id) = input.adds {
             let rule = input
                 .snapshot
@@ -1062,26 +1173,13 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
                 .find(|rule| rule.id == id)
                 .ok_or_else(input_invalid)?;
             rules::check(rule).map_err(coded)?;
-            // The table this order would load decides whether the rule is refused. Only the one that is loaded can make
-            // the rule unnecessary.
-            let admission = self
-                .firewall(mode, &confirmed)
-                .admission(rule)
-                .map_err(failure)?;
-            if admission == Admission::Protected
-                && self
-                    .confirmed_firewall(&confirmed)
-                    .admission(rule)
-                    .map_err(failure)?
-                    == Admission::Protected
-            {
+            if self.makes_unnecessary(mode, &confirmed, &sent, rule)? {
                 let mut out = answer(&confirmed, false);
                 out["protected"] = true.into();
                 return Ok(out);
             }
         }
         // On the facts the Hub confirmed: what a failed order left of the node's roles is no part of this one.
-        let sent = Sent::Snapshot(Box::new(input.snapshot.clone()));
         let transaction::Changed {
             changed,
             diagnostics,
@@ -1777,7 +1875,7 @@ pub(crate) mod tests {
         ports: TransportPorts,
         local_wg: Option<NonZeroU16>,
     ) -> HostPolicy {
-        Facts::read(settings, mode, ssh_ports, local_wg).policy(Some(ports), None)
+        Facts::read(settings, mode, ssh_ports, local_wg).policy(Some(ports), None, None)
     }
 
     pub(crate) struct TestKernel {
@@ -1845,7 +1943,7 @@ pub(crate) mod tests {
                     present: true,
                     comment: Some(table.comment.clone()),
                     sets: table.sets.clone(),
-                    elements: table.elements.iter().map(|(_, e)| e.clone()).collect(),
+                    elements: table.elements.clone(),
                     chains: table.chains.clone(),
                     rules: table.rules.clone(),
                     packets: packets.take(table.rules.len()).map(Some).collect(),
@@ -1920,6 +2018,7 @@ pub(crate) mod tests {
                 netfilter: self,
                 process_ports_ready: |_| false,
                 sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+                zones: |_| panic!("only strict access needs zones"),
                 confirm: &*self.confirm,
                 limit: orbit_proto::firewall::confirm::LIMIT,
                 settle: transaction::SETTLE,
@@ -3104,6 +3203,7 @@ pub(crate) mod tests {
             ssh_port_env: Some(2223),
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            zones: |_| panic!("only strict access needs zones"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
             settle: transaction::SETTLE,
@@ -3167,6 +3267,7 @@ pub(crate) mod tests {
             ssh_port_env: None,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            zones: |_| panic!("only strict access needs zones"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
             settle: transaction::SETTLE,
@@ -3245,6 +3346,7 @@ pub(crate) mod tests {
             ssh_port_env,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            zones: |_| panic!("only strict access needs zones"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
             settle: transaction::SETTLE,
@@ -3333,6 +3435,7 @@ pub(crate) mod tests {
             ssh_port_env: None,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            zones: |_| panic!("only strict access needs zones"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
             settle: transaction::SETTLE,
@@ -3456,6 +3559,7 @@ pub(crate) mod tests {
             ssh_port_env,
             process_ports_ready: |_| false,
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
+            zones: |_| panic!("only strict access needs zones"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
             settle: transaction::SETTLE,

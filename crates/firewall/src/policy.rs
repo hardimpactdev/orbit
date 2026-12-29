@@ -9,6 +9,8 @@
 //!   `FirewallRuleOrder`, and host/role floor (`WireGuard` interface, Incus bridge host services and Docker/WireGuard
 //!   forwarding guarded by Incus NIC ACLs, WireGuard-to-Docker DNAT, public role ports including `ct status dnat`, and
 //!   Docker container outbound — keeping WAN locked out of managed database ports).
+//!   A node with strict access ([`HostPolicy::strict`]) opens neither SSH, nor the `WireGuard` interface, nor role ports or
+//!   managed databases to all of them, but only what is declared ([`exposure`]).
 //!   Two of its rules admit SSH and `WireGuard` ahead of everything an operator denies, but only during an emergency
 //!   opening ([`emergency`]).
 //! - On shared hosts with an external active `ufw` ([`PolicyMode::Coexist`]), both base chains keep `policy accept`
@@ -18,6 +20,7 @@
 //! [`describe`] reads each live operator rule back from its expressions (skipping `floor:*` rules).
 
 pub mod emergency;
+pub mod exposure;
 pub mod observe;
 pub mod process_egress;
 
@@ -277,6 +280,13 @@ pub struct HostPolicy {
     /// `WireGuard` UDP from other Cluster members' `lan_ip`, and inbound Caddy TCP from the Cluster Router's `lan_ip`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cluster_lan_allows: Vec<ClusterLanAllow>,
+    /// The node forwards nothing between `WireGuard` peers: it is not the fleet's hub, nor about to be. A policy saved
+    /// before this was told apart has no such member, and forwarded on every node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolates_peers: bool,
+    /// Strict access. None is legacy access: `WireGuard` whole, SSH, and the role ports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<exposure::Strict>,
 }
 
 impl HostPolicy {
@@ -304,6 +314,8 @@ impl HostPolicy {
             lan_peers: Vec::new(),
             lan_dns: Vec::new(),
             cluster_lan_allows: Vec::new(),
+            isolates_peers: false,
+            strict: None,
         }
     }
 
@@ -320,16 +332,22 @@ impl HostPolicy {
         let Ok(port) = port.parse::<u16>() else {
             return false;
         };
+        let legacy = self.strict.is_none();
         self.mode == PolicyMode::Enforce
             && protocols.iter().all(|protocol| match protocol {
-                Protocol::Tcp if self.incus_bridge.is_none() && self.ssh_ports.contains(&port) => {
+                Protocol::Tcp
+                    if legacy && self.incus_bridge.is_none() && self.ssh_ports.contains(&port) =>
+                {
                     true
                 }
                 Protocol::Udp if self.wireguard_ports.contains(&port) => true,
-                _ => self
-                    .role_ports
-                    .iter()
-                    .any(|service| service.protocol == *protocol && service.port == port),
+                _ => {
+                    legacy
+                        && self
+                            .role_ports
+                            .iter()
+                            .any(|service| service.protocol == *protocol && service.port == port)
+                }
             })
     }
 
@@ -349,7 +367,7 @@ impl HostPolicy {
     /// # Errors
     ///
     /// `firewall.input_invalid` for an invalid interface name, zero port, missing SSH port in enforce mode, or invalid
-    /// service label.
+    /// service label, and as [`Self::check_strict`].
     pub fn check(&self) -> Result<(), Refusal> {
         if self.mode == PolicyMode::Coexist {
             return Ok(());
@@ -378,7 +396,19 @@ impl HostPolicy {
                 return Err(INVALID);
             }
         }
-        Ok(())
+        self.check_strict().map_err(|failure| failure.code)
+    }
+
+    /// Checks strict access against the interfaces this policy names, and says what is wrong with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`exposure::Strict::check`], and `firewall.zone_unresolved` when the policy names no such interface.
+    pub fn check_strict(&self) -> Result<(), crate::Failure> {
+        match &self.strict {
+            Some(strict) if self.mode == PolicyMode::Enforce => exposure::check(self, strict),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -777,7 +807,10 @@ pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, A
     dhcp6.extend(port("546", 2));
     out.push(accept("dhcpv6", dhcp6));
     let ssh_ports: BTreeSet<u16> = host.ssh_ports.iter().copied().collect();
-    for p in ssh_ports {
+    if host.strict.is_some() {
+        out.extend(exposure::ssh(host, &ssh_ports));
+    }
+    for p in ssh_ports.into_iter().filter(|_| host.strict.is_none()) {
         let mut ssh = not_from_docker();
         if let Some(bridge) = &host.incus_bridge {
             ssh.extend(ifname(MetaKey::IIFNAME, bridge, CmpOp::NEQ));
@@ -804,8 +837,9 @@ pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, A
 
 /// Floor rules placed AFTER operator rules and BEFORE default `policy drop` in [`PolicyMode::Enforce`]: trusted
 /// `WireGuard` interface, Incus bridge host services and Docker/WireGuard forwarding, WireGuard-to-Docker DNAT, public
-/// role ports (including pre-DNAT `ct status dnat`), and Docker container outbound. In [`PolicyMode::Coexist`], renders
-/// only Orbit's Cluster LAN allow rules (`floor:cluster-lan`) on `input`.
+/// role ports (including pre-DNAT `ct status dnat`), and Docker container outbound. Strict access has its exposures in place
+/// of the whole `WireGuard` interface, its DNAT, the role ports and the managed databases. In [`PolicyMode::Coexist`],
+/// renders only Orbit's Cluster LAN allow rules (`floor:cluster-lan`) on `input`.
 #[must_use]
 pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
     if host.mode == PolicyMode::Coexist {
@@ -822,15 +856,20 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
     };
     let accept =
         |comment: String, exprs: Vec<Expr>| (format!("floor:{comment}"), exprs, Action::Accept);
+    let legacy = host.strict.is_none();
+    if let Some(strict) = &host.strict {
+        out.extend(exposure::rules(chain, host, strict));
+    }
     let mut seen_roles: BTreeSet<(Protocol, u16)> = BTreeSet::new();
     let unique_roles: Vec<&ServicePort> = host
         .role_ports
         .iter()
+        .filter(|_| legacy)
         .filter(|svc| seen_roles.insert((svc.protocol, svc.port)))
         .collect();
     match chain {
         "input" => {
-            if let Some(wg) = &host.wireguard_interface {
+            if let Some(wg) = host.wireguard_interface.as_ref().filter(|_| legacy) {
                 out.push(accept(
                     "wireguard-if".into(),
                     Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ)),
@@ -907,15 +946,20 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
             }
             // WireGuard peers -> Docker published ports (DNAT) and WireGuard hub peer-to-peer forwarding.
             if let Some(wg) = &host.wireguard_interface {
-                for docker_if in DOCKER_BRIDGES {
+                for docker_if in DOCKER_BRIDGES.into_iter().filter(|_| legacy) {
                     let mut e = Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ));
                     e.extend(ifname(MetaKey::OIFNAME, docker_if, CmpOp::EQ));
                     e.extend(ct_status_dnat());
                     out.push(accept("wireguard-docker-dnat".into(), e));
                 }
-                let mut hub = Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ));
-                hub.extend(ifname(MetaKey::OIFNAME, wg, CmpOp::EQ));
-                out.push(accept("wireguard-forward".into(), hub));
+                if !host.isolates_peers {
+                    let mut hub = Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ));
+                    hub.extend(ifname(MetaKey::OIFNAME, wg, CmpOp::EQ));
+                    out.push(accept("wireguard-forward".into(), hub));
+                }
+            }
+            if let Some(strict) = &host.strict {
+                out.extend(exposure::undeclared(host, strict));
             }
             for ingress in DOCKER_BRIDGES {
                 let mut docker_rule = |name: &str, matches: Vec<Expr>, action| {
@@ -959,7 +1003,7 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
             for database in host
                 .lan_databases
                 .iter()
-                .filter(|database| database.address.is_private())
+                .filter(|database| legacy && database.address.is_private())
             {
                 let [a, b, c, _] = database.address.octets();
                 for docker_if in DOCKER_BRIDGES {
@@ -969,14 +1013,7 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                         dport: database.port.to_string(),
                         saddr: Some(format!("{a}.{b}.{c}.0/24")),
                     }));
-                    e.extend([
-                        Expr::Ct {
-                            dreg: R,
-                            key: CtKey::DST_IP,
-                            direction: Some(0),
-                        },
-                        cmp(CmpOp::EQ, database.address.octets()),
-                    ]);
+                    e.extend(exposure::original_destination(database.address));
                     out.push(accept("lan-database".into(), e));
                 }
             }
@@ -1021,7 +1058,10 @@ pub fn hash_with_policy(input: &[Rule], forward: &[Rule], host: &HostPolicy) -> 
     hex(&Sha256::digest(bytes))
 }
 
+/// The Cluster peers a node admits: from any interface, or, with strict access, only to the LAN address on the interface
+/// that holds it.
 fn cluster_lan_rules(host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
+    let lan = host.strict.as_ref().and_then(exposure::Strict::lan);
     let rules: BTreeSet<ClusterLanAllow> = host
         .cluster_lan_allows
         .iter()
@@ -1035,7 +1075,15 @@ fn cluster_lan_rules(host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
                 ClusterLanProtocol::Tcp => Protocol::Tcp,
                 ClusterLanProtocol::Udp => Protocol::Udp,
             };
-            let mut e = address(&rule.source.to_string());
+            let source = rule.source.to_string();
+            let mut e = match lan {
+                Some((interface, own)) => {
+                    let mut e = Vec::from(ifname(MetaKey::IIFNAME, interface, CmpOp::EQ));
+                    e.extend(address_rule(&source, own));
+                    e
+                }
+                None => address(&source),
+            };
             e.extend(l4(proto.number()));
             e.extend(port(&rule.port.get().to_string(), 2));
             ("floor:cluster-lan".to_owned(), e, Action::Accept)
@@ -1064,7 +1112,7 @@ pub fn render(table: &str, input: &[Rule], forward: &[Rule]) -> Result<Ruleset, 
 /// # Errors
 ///
 /// `firewall.input_invalid` for a bad table name, invalid host policy, too many rules, or a rule outside its hook's
-/// shape.
+/// shape, and as [`HostPolicy::check_strict`].
 pub fn render_with_policy(
     table: &str,
     input: &[Rule],
@@ -1085,13 +1133,15 @@ pub fn render_with_policy(
     let mut out = Ruleset {
         table: table.to_owned(),
         comment: table_comment(&hash_with_policy(input, forward, host)),
-        sets: if default_drop {
-            emergency::sets()
-        } else {
-            Vec::new()
-        },
         ..Ruleset::default()
     };
+    if default_drop {
+        out.sets = emergency::sets();
+        if let Some(strict) = &host.strict {
+            out.sets.extend(exposure::sets(strict));
+            out.elements = exposure::elements(strict);
+        }
+    }
     for ((chain, hook, priority), rules) in CHAINS.into_iter().zip([input, forward]) {
         out.chains.push(Chain {
             name: chain.to_owned(),

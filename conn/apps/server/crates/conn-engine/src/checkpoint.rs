@@ -15,6 +15,7 @@
 //!   An interrupted or cancelled run is captured too, as the next message's rollback point.
 //!   A folder that is no git repository records `missing` checkpoints.
 //! - **Diffs.** `getTurnDiff` and `getFullThreadDiff` compare two checkpoints, at most 10 MB.
+//!   [`Inner::workspace_line_diff`] needs none: it compares the checkout as it is now with a commit.
 
 use std::{
     collections::BTreeSet,
@@ -24,13 +25,27 @@ use std::{
 };
 
 use conn_support::ids::join_id;
-use conn_vcs::checkpoint as git;
+use conn_vcs::{checkpoint as git, workspace_diff};
 use serde_json::{Value, json};
 
 use crate::EngineError;
 use crate::commands::{self, Effect};
+use crate::directory::ThreadDirectory;
 use crate::engine::Inner;
 use crate::store::{Draft, StoreResult, Tx};
+
+/// The answer to a live line diff against a commit ([`crate::Engine::thread_workspace_line_diff`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkspaceLineDiff {
+    /// `threadId`, `turns`, `files`, `additions` and `deletions`.
+    Diff(Value),
+    /// The thread is unknown or deleted.
+    ThreadNotFound,
+    /// The base is not a full commit ID. Git never saw it.
+    InvalidBase,
+    /// The thread's repository has no such commit.
+    BaseNotFound,
+}
 
 /// `BASELINE_CAPTURE_BUDGET`.
 const BASELINE_BUDGET: Duration = Duration::from_secs(5);
@@ -751,13 +766,65 @@ impl Inner {
         let files = numstat(&cwd, &from_ref, &to_ref)
             .await
             .map_err(|e| e.to_string())?;
-        let (additions, deletions) = files
-            .iter()
-            .fold((0u64, 0u64), |(a, d), f| (a + f.additions, d + f.deletions));
-        Ok(Some(
-            json!({"threadId": thread_id, "turns": turns, "files": files.len(),
-            "additions": additions, "deletions": deletions}),
-        ))
+        Ok(Some(line_totals(thread_id, turns, &files)))
+    }
+
+    /// The net lines of a thread's checkout, as it is now, against commit `base`
+    /// ([`workspace_diff`]): also while the first turn runs. `turns` stays the latest completed
+    /// turn with a checkpoint.
+    pub(crate) async fn workspace_line_diff(
+        &self,
+        thread_id: &str,
+        base: &str,
+    ) -> Result<WorkspaceLineDiff, String> {
+        if !workspace_diff::is_object_id(base) {
+            return Ok(WorkspaceLineDiff::InvalidBase);
+        }
+        let Some(context) = self
+            .diff_context(thread_id)
+            .await
+            .map_err(|c| c["message"].as_str().unwrap_or_default().to_owned())?
+        else {
+            return Ok(WorkspaceLineDiff::ThreadNotFound);
+        };
+        let Some(directory) = self.thread_directory(thread_id).await? else {
+            return Ok(WorkspaceLineDiff::ThreadNotFound);
+        };
+        if let Some(folder) = directory.folder() {
+            crate::directory::verify_folder_async(folder.to_owned()).await?;
+        }
+        let cwd = directory
+            .cwd()
+            .ok_or("The thread's project has no folder.")?;
+        let files = workspace_diff::changed_files(Path::new(cwd), base)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(match files {
+            Some(files) => {
+                WorkspaceLineDiff::Diff(line_totals(thread_id, latest_turn(&context), &files))
+            }
+            None => WorkspaceLineDiff::BaseNotFound,
+        })
+    }
+
+    /// Where a thread works, from its stored record; `None` for an unknown or deleted thread.
+    async fn thread_directory(&self, thread_id: &str) -> Result<Option<ThreadDirectory>, String> {
+        let tid = thread_id.to_owned();
+        self.read(
+            move |store| -> StoreResult<Option<Result<ThreadDirectory, String>>> {
+                let Some(thread) = store.thread_record(&tid)? else {
+                    return Ok(None);
+                };
+                crate::directory::resolve_with(&thread, |project| {
+                    Ok(store
+                        .project(project)?
+                        .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)))
+                })
+                .map(Some)
+            },
+        )
+        .await?
+        .transpose()
     }
 
     async fn diff_context(&self, thread_id: &str) -> Result<Option<DiffContext>, Value> {
@@ -784,6 +851,15 @@ impl Inner {
         .await
         .map_err(|e| cause("ProjectionRepositoryError", e))
     }
+}
+
+/// The line diff answer: `files` summed, with the completed `turns`.
+fn line_totals(thread_id: &str, turns: u64, files: &[git::FileSummary]) -> Value {
+    let (additions, deletions) = files
+        .iter()
+        .fold((0u64, 0u64), |(a, d), f| (a + f.additions, d + f.deletions));
+    json!({"threadId": thread_id, "turns": turns, "files": files.len(),
+        "additions": additions, "deletions": deletions})
 }
 
 fn thread_not_found(thread_id: &str) -> Value {

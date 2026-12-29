@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{JobResult, db_err, instances::instance_key, send_step};
+use super::{JobResult, db_err, instances::instance_key, order_id, send_step};
 use crate::{
     AppState,
     access::{
@@ -38,6 +38,9 @@ use crate::{
 
 pub const HOLD: &str = "conn.session_hold";
 pub const REVOKE: &str = "conn.pairing_revoke";
+
+/// The node's refusal of a session order for an Instance whose container does not run.
+const ENVIRONMENT_ASLEEP: &str = "conn.environment_asleep";
 
 const HOST_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -508,10 +511,11 @@ async fn lookup_host_session_ids(
     }
     let list: Vec<Value> = orbit_http::read_bounded_json(resp, HOST_BODY_LIMIT)
         .await
-        .map_err(|e| {
+        .map_err(|_| {
+            // The parser's error can quote the answer.
             TargetError::new(
                 Code::Rejected,
-                format!("invalid /api/auth/clients JSON at {url}: {e}"),
+                format!("/api/auth/clients at {url} answered no session list"),
             )
         })?;
     Ok(list
@@ -704,6 +708,7 @@ pub async fn hold(state: AppState, held: i64) -> JobResult {
                 &row.consumer,
                 "after-failure",
                 None,
+                false,
             )
             .await
             {
@@ -726,6 +731,7 @@ async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
         &row.consumer,
         "before-issue",
         Some(row.id),
+        false,
     )
     .await?;
     // The key the token is sealed to lives only in this task: a Hub restart fails the hold, and the caller holds again.
@@ -762,8 +768,14 @@ async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
 }
 
 /// Revokes, on the Instance's server, every session of `consumer` that is `revoking`, and forgets them.
-/// Each Instance has its own order step in the revoke Operation.
-async fn revoke_instance(state: &AppState, instance_id: i64, consumer: &str) -> JobResult {
+/// Each Instance has its own order step in the revoke Operation. With `defer_asleep`, an asleep Instance keeps them
+/// pending instead ([`cdb::defer_instance_revocations`]).
+async fn revoke_instance(
+    state: &AppState,
+    instance_id: i64,
+    consumer: &str,
+    defer_asleep: bool,
+) -> JobResult {
     let _claim = state
         .locks
         .claim([instance_key(instance_id)], None)
@@ -775,16 +787,19 @@ async fn revoke_instance(state: &AppState, instance_id: i64, consumer: &str) -> 
         consumer,
         &format!("instance-{instance_id}"),
         None,
+        defer_asleep,
     )
     .await
 }
 
+/// The caller holds the Instance ([`instance_key`]), so a deferral cannot race a change of its recorded power.
 async fn revoke_instance_step(
     state: &AppState,
     instance_id: i64,
     consumer: &str,
     step: &str,
     except: Option<i64>,
+    defer_asleep: bool,
 ) -> JobResult {
     let mut rows = cdb::revoking(instance_id, consumer)
         .await
@@ -800,14 +815,22 @@ async fn revoke_instance_step(
         return Ok(json!({"instance_id": instance_id, "revoked": [], "absent": []}));
     };
     let subjects: Vec<&str> = rows.iter().map(|r| r.subject.as_str()).collect();
-    let out = send_step(
-        state,
-        &instance.node,
-        action::CONN_SESSION_REVOKE,
-        step,
-        json!({"instance_id": instance_id, "subjects": subjects}),
-    )
-    .await?;
+    let defer = async || -> JobResult {
+        cdb::defer_instance_revocations(instance_id, &ids, Utc::now())
+            .await
+            .map_err(internal)?;
+        Ok(json!({"instance_id": instance_id, "revoked": [], "absent": [], "deferred": subjects}))
+    };
+    if defer_asleep && instance.power == idb::power::ASLEEP {
+        return defer().await;
+    }
+    let order = order_id(action::CONN_SESSION_REVOKE, Some(step));
+    let sent = send_revoke(state, &instance.node, order, instance_id, &subjects).await;
+    let out = match sent {
+        // It fell asleep before the Hub recorded so.
+        Err(error) if defer_asleep && error.code() == ENVIRONMENT_ASLEEP => return defer().await,
+        sent => sent?,
+    };
     cdb::delete_held(&ids).await.map_err(internal)?;
     Ok(json!({
         "instance_id": instance_id,
@@ -822,16 +845,16 @@ async fn pairing_revoke(
     state: &AppState,
     consumer: &str,
     instances: &[i64],
+    defer_asleep: bool,
 ) -> (Vec<Value>, Vec<(i64, super::JobError)>) {
     // A server that cannot be reached must not leave the consumer connected on other Instances.
     let mut results = Vec::new();
     let mut errors = Vec::new();
-    for (id, result) in join_all(
-        instances
-            .iter()
-            .map(|&id| async move { (id, revoke_instance(state, id, consumer).await) }),
-    )
-    .await
+    for (id, result) in
+        join_all(instances.iter().map(|&id| async move {
+            (id, revoke_instance(state, id, consumer, defer_asleep).await)
+        }))
+        .await
     {
         match result {
             Ok(result) => results.push(result),
@@ -839,6 +862,42 @@ async fn pairing_revoke(
         }
     }
     (results, errors)
+}
+
+/// Sends `conn.session_revoke` as order `order`: every revoke on an Instance goes through here. The node's refusal can
+/// quote the server it asked, so only its code goes on ([`refused`]); a failure of the Hub's own keeps its text.
+async fn send_revoke(
+    state: &AppState,
+    node: &str,
+    order: String,
+    instance_id: i64,
+    subjects: &[&str],
+) -> JobResult {
+    super::send_order_receipt(
+        state,
+        node,
+        action::CONN_SESSION_REVOKE,
+        json!({"instance_id": instance_id, "subjects": subjects}),
+        order,
+    )
+    .await?
+    .into_result()
+    .map_err(|error| refused(error.code(), node, instance_id))
+}
+
+/// A node's refusal to revoke, in the Hub's own words. A `code` that is not dotted lowercase words is text too.
+fn refused(code: &str, node: &str, instance_id: i64) -> JobError {
+    let word =
+        |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let code = if code.len() <= 64 && code.contains('.') && code.split('.').all(word) {
+        code
+    } else {
+        orbit_proto::ACTION_FAILED
+    };
+    JobError::coded(
+        code,
+        format_args!("{node} did not revoke the Conn sessions on Instance {instance_id}"),
+    )
 }
 
 /// A database failure in an Instance revocation step, coded so its target reports it as the Hub's own.
@@ -850,7 +909,7 @@ fn internal(err: laravel::Error) -> super::JobError {
 fn instance_failure_code(error: &super::JobError) -> Code {
     match error.code() {
         "operation.timed_out" => Code::Timeout,
-        "conn.environment_asleep" | "node.offline" | "node.not_found" => Code::Unreachable,
+        ENVIRONMENT_ASLEEP | "node.offline" | "node.not_found" => Code::Unreachable,
         "internal" => Code::Internal,
         _ => Code::Rejected,
     }
@@ -890,15 +949,12 @@ pub async fn revoke_transfer(
     revocations: &[cdb::Revocation],
 ) -> Result<(), crate::operations::JobError> {
     for (batch, rows) in revocations.chunks(256).enumerate() {
-        let subjects: Vec<_> = rows.iter().map(|r| &r.subject).collect();
-        send_step(
-            state,
-            node,
+        let subjects: Vec<_> = rows.iter().map(|r| r.subject.as_str()).collect();
+        let order = order_id(
             action::CONN_SESSION_REVOKE,
-            &format!("{step}-{batch}"),
-            json!({"instance_id": instance_id, "subjects": subjects}),
-        )
-        .await?;
+            Some(&format!("{step}-{batch}")),
+        );
+        send_revoke(state, node, order, instance_id, &subjects).await?;
     }
     Ok(())
 }
@@ -910,35 +966,22 @@ pub async fn revoke_pending(state: &AppState, instance: &idb::Instance) -> Resul
         .await
         .map_err(db_err)?;
     for batch in rows.chunks(256) {
-        let subjects: Vec<_> = batch.iter().map(|row| &row.subject).collect();
+        let subjects: Vec<_> = batch.iter().map(|row| row.subject.as_str()).collect();
         // A later wake or a resumed Operation can see a different batch of subjects.
         // Use a fresh order ID so an earlier receipt cannot acknowledge those subjects.
-        super::send_order(
-            state,
-            &instance.node,
-            action::CONN_SESSION_REVOKE,
-            json!({"instance_id": instance.id, "subjects": subjects}),
-            Uuid::new_v4().to_string(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        let ids: Vec<_> = batch.iter().map(|row| row.id).collect();
-        cdb::delete_held(&ids).await.map_err(db_err)?;
+        let order = Uuid::new_v4().to_string();
+        send_revoke(state, &instance.node, order, instance.id, &subjects)
+            .await
+            .map_err(|e| e.to_string())?;
+        cdb::delete_revocations(batch).await.map_err(db_err)?;
     }
     Ok(())
 }
 
 /// Recover pending revokes once after interrupted Operations have released their records.
-/// A stopped or frozen server leaves its subjects pending for its next wake.
+/// An Instance recorded asleep keeps its subjects pending for its next wake.
 pub async fn retry_revocations_after_restart(state: &AppState) -> db::Result<()> {
-    let rows =
-        db::sql("SELECT DISTINCT instance_id FROM conn_held_sessions WHERE status = 'revoking'")?
-            .select()
-            .await?;
-    let ids = rows
-        .iter()
-        .map(|row| row.try_get(0))
-        .collect::<Result<Vec<i64>, _>>()?;
+    let ids = cdb::instances_with_pending_revocations().await?;
     stream::iter(ids)
         .for_each_concurrent(8, |id| async move {
             let _claim = state
@@ -947,7 +990,9 @@ pub async fn retry_revocations_after_restart(state: &AppState) -> db::Result<()>
                 .await
                 .expect("an untimed Instance claim waits until free");
             let result = async {
-                if let Some(instance) = idb::get(id).await.map_err(db_err)? {
+                if let Some(instance) = idb::get(id).await.map_err(db_err)?
+                    && instance.power != idb::power::ASLEEP
+                {
                     revoke_pending(state, &instance).await?;
                 }
                 Ok::<(), String>(())
@@ -968,11 +1013,13 @@ pub async fn retry_revocations_after_restart(state: &AppState) -> db::Result<()>
 
 /// After the access removal: revokes the sessions [`access_removed`] marked, on both Instances and host Conn Servers,
 /// and waits for them. Nothing to revoke starts no Operation. Answers each target whose revocation failed; running it
-/// again revokes what is left.
+/// again revokes what is left. With `defer_asleep`, the sessions on an asleep Instance stay pending without the
+/// consumer's node and are no failure.
 pub async fn revoke_access(
     state: &AppState,
     consumer: &str,
     serving: &str,
+    defer_asleep: bool,
 ) -> Result<(), Vec<RevokeFailure>> {
     let mut failures = Vec::new();
     if let Err(err) = revoke_node_edge(state, consumer, serving).await {
@@ -1019,7 +1066,11 @@ pub async fn revoke_access(
         };
         let outcome = super::STEPS
             .scope(steps, async {
-                tokio::time::timeout(wait, pairing_revoke(state, consumer, &instances)).await
+                tokio::time::timeout(
+                    wait,
+                    pairing_revoke(state, consumer, &instances, defer_asleep),
+                )
+                .await
             })
             .await;
         let reported = failures.len();
@@ -1112,12 +1163,13 @@ impl AccessRemovalHook for AccessRemoval {
                     .collect(),
                 _ => edges,
             };
-            let results = join_all(
-                edges
-                    .iter()
-                    .map(|(consumer, serving)| revoke_access(state, consumer, serving)),
-            )
-            .await;
+            // The node's record goes, and its `revoking` rows with it: an asleep Instance's must outlive it.
+            let defer_asleep = matches!(change, Revocation::Removal { .. });
+            let results =
+                join_all(edges.iter().map(|(consumer, serving)| {
+                    revoke_access(state, consumer, serving, defer_asleep)
+                }))
+                .await;
             let failures: Vec<_> = results
                 .into_iter()
                 .filter_map(Result::err)
@@ -1135,6 +1187,25 @@ impl AccessRemovalHook for AccessRemoval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_revoke_keeps_only_a_code_of_the_nodes_answer() {
+        for (code, kept) in [
+            ("conn.revocation_failed", "conn.revocation_failed"),
+            (ENVIRONMENT_ASLEEP, ENVIRONMENT_ASLEEP),
+            ("Bearer tok-synthetic", "operation.failed"),
+            ("synthetic", "operation.failed"),
+            ("conn.", "operation.failed"),
+            ("", "operation.failed"),
+        ] {
+            let error = refused(code, "sabre", 7);
+            assert_eq!(error.code(), kept, "{code:?}");
+            assert_eq!(
+                error.message(),
+                format!("{kept}: sabre did not revoke the Conn sessions on Instance 7")
+            );
+        }
+    }
 
     #[test]
     fn earlier_registrations_count_under_the_configured_and_built_in_labels() {

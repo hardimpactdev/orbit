@@ -1,5 +1,6 @@
 //! Read-only kernel network state over netlink: `network.link.read` answers one link's kind, MTU, state, addresses and
-//! routes, and `wireguard.device.read` answers one `WireGuard` device's public state. No command runs.
+//! routes, `wireguard.device.read` answers one `WireGuard` device's public state, and [`zones`] tells which interfaces a
+//! strict firewall means by the LAN and the WAN. No command runs.
 //!
 //! The parsers are pure and take the kernel's message payloads; the Linux functions only send the dump requests.
 //! `wireguard.device.read` never copies a private or preshared key: the kernel sends the device's private key in the same
@@ -9,10 +10,11 @@
 //! Ported from the old Orbit agent's `crates/firewall/src/netread.rs` (the Rust migration branch), without its
 //! `nf_tables` ruleset digest and Docker DNAT read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::nl;
+use crate::policy::exposure::Zones;
 
 #[cfg(any(test, target_os = "linux"))]
 fn interface_name(name: &str) -> bool {
@@ -181,15 +183,12 @@ fn address(payload: &[u8]) -> Result<Option<(u32, Address)>, &'static str> {
     }))
 }
 
-/// One route of an `RTM_GETROUTE` dump, when its output interface is `index`. `rtmsg`: family, dst length, src length, tos,
-/// table, protocol, scope, type, flags (u32); then `RTA_DST` 1, `RTA_OIF` 4, `RTA_GATEWAY` 5, `RTA_PRIORITY` 6, `RTA_PREFSRC` 7,
-/// `RTA_TABLE` 15.
-fn route(payload: &[u8], index: u32) -> Result<Option<Route>, &'static str> {
+/// One route of an `RTM_GETROUTE` dump. `rtmsg`: family, dst length, src
+/// length, tos, table, protocol, scope, type, flags (u32); then `RTA_DST` 1, `RTA_OIF` 4, `RTA_GATEWAY` 5, `RTA_PRIORITY` 6,
+/// `RTA_PREFSRC` 7, `RTA_TABLE` 15.
+fn route(payload: &[u8]) -> Result<Option<Route>, &'static str> {
     let header = payload.get(..12).ok_or("short rtmsg")?;
     let attrs = nl::attrs(&payload[12..])?;
-    if nl::find(&attrs, 4).and_then(ne32) != Some(index) {
-        return Ok(None);
-    }
     let Some(family) = family_name(header[0]) else {
         return Ok(None);
     };
@@ -247,7 +246,12 @@ pub fn link_from<P: AsRef<[u8]>>(
     }
     let mut through = Vec::new();
     for payload in routes {
-        through.extend(route(payload.as_ref(), index)?);
+        let payload = payload.as_ref();
+        if let Some(route) = route(payload)?
+            && nl::find(&nl::attrs(&payload[12..])?, 4).and_then(ne32) == Some(index)
+        {
+            through.push(route);
+        }
     }
     if owned.len() > 256 || through.len() > 4096 {
         return Err("link listing too large");
@@ -260,6 +264,97 @@ pub fn link_from<P: AsRef<[u8]>>(
         up: flags & 1 == 1,
         addresses: owned,
         routes: through,
+    })
+}
+
+/// `RTNH_F_DEAD`: the interface is down.
+const DEAD: u32 = 1;
+
+/// The output interfaces of a route that can carry traffic: its own, or those of its next hops. `RTA_MULTIPATH` 9 is a list
+/// of `rtnexthop`: length (u16), flags (u8), hops (u8), index (i32), then attributes.
+fn outputs(payload: &[u8]) -> Result<BTreeSet<u32>, &'static str> {
+    let flags = payload.get(8..).and_then(ne32).ok_or("short rtmsg")?;
+    let attrs = nl::attrs(&payload[12..])?;
+    if let Some(index) = nl::find(&attrs, 4).and_then(ne32) {
+        return Ok((flags & DEAD == 0).then_some(index).into_iter().collect());
+    }
+    let mut out = BTreeSet::new();
+    let mut hops = nl::find(&attrs, 9).unwrap_or_default();
+    while let [a, b, flags, _, rest @ ..] = hops {
+        let len = usize::from(u16::from_ne_bytes([*a, *b]));
+        let index = ne32(rest).filter(|_| len >= 8).ok_or("short rtnexthop")?;
+        if u32::from(*flags) & DEAD == 0 {
+            out.insert(index);
+        }
+        hops = hops.get(len.next_multiple_of(4)..).unwrap_or_default();
+    }
+    Ok(out)
+}
+
+/// The interfaces of the default route of `family`, the one in the main table that the kernel prefers. More than one when
+/// it is spread over several, and none without a default route.
+fn default_interfaces<P: AsRef<[u8]>>(
+    family: &str,
+    routes: &[P],
+) -> Result<BTreeSet<u32>, &'static str> {
+    /// `RT_TABLE_MAIN`.
+    const MAIN: u32 = 254;
+    /// `RTN_UNICAST`.
+    const UNICAST: u8 = 1;
+    let mut found: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for payload in routes {
+        let payload = payload.as_ref();
+        let Some(route) = route(payload)? else {
+            continue;
+        };
+        if route.family == family
+            && route.destination.ends_with("/0")
+            && (route.table, route.kind) == (MAIN, UNICAST)
+        {
+            let interfaces = outputs(payload)?;
+            if !interfaces.is_empty() {
+                let metric = route.metric.unwrap_or(0);
+                found.entry(metric).or_default().extend(interfaces);
+            }
+        }
+    }
+    Ok(found.pop_first().map_or_default(|(_, best)| best))
+}
+
+/// The interfaces of the zones from three dumps' payloads (links, addresses, routes), for a node with this recorded `lan`
+/// address. An address that no interface holds, or more than one, names none.
+///
+/// # Errors
+///
+/// A malformed message.
+pub fn zones_from<P: AsRef<[u8]>>(
+    lan: Option<Ipv4Addr>,
+    links: &[P],
+    addresses: &[P],
+    routes: &[P],
+) -> Result<Zones, &'static str> {
+    let mut by_index = BTreeMap::new();
+    for payload in links {
+        let (index, name, ..) = link(payload.as_ref())?;
+        by_index.insert(index, name);
+    }
+    let mut holders = BTreeSet::new();
+    if let Some(lan) = lan.map(|lan| lan.to_string()) {
+        for payload in addresses {
+            holders.extend(
+                address(payload.as_ref())?
+                    .filter(|(_, held)| held.address == lan)
+                    .map(|(index, _)| index),
+            );
+        }
+    }
+    let holder = holders.pop_first().filter(|_| holders.is_empty());
+    let name = |index: u32| by_index.get(&index).cloned();
+    let all = |indexes: BTreeSet<u32>| indexes.into_iter().filter_map(name).collect();
+    Ok(Zones {
+        cluster_lan: holder.and_then(name),
+        wan_ipv4: all(default_interfaces("inet", routes)?),
+        wan_ipv6: all(default_interfaces("inet6", routes)?),
     })
 }
 
@@ -438,8 +533,12 @@ mod kernel {
 
     use zeroize::Zeroizing;
 
-    use super::{DeviceRead, LinkRead, address, device_from, interface_name, link, link_from};
+    use super::{
+        DeviceRead, LinkRead, Zones, address, device_from, interface_name, link, link_from,
+        zones_from,
+    };
     use crate::Failure;
+    use crate::nft::DUMP_ATTEMPTS;
     use crate::nl::{self, Socket, Writer};
 
     const NETLINK_ROUTE: i32 = 0;
@@ -489,7 +588,10 @@ mod kernel {
                 // Linux marks a dump interrupted when its records changed during iteration.
                 const DUMP_INTR: u16 = 0x10;
                 if message.flags & DUMP_INTR != 0 {
-                    break 'dump Err(std::io::Error::other("interrupted netlink dump"));
+                    break 'dump Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "interrupted netlink dump",
+                    ));
                 }
                 match message.kind {
                     nl::NLMSG_DONE => {
@@ -533,10 +635,23 @@ mod kernel {
     }
 
     fn route_dump(kind: u16, header: &[u8]) -> Result<Vec<Payload>, Failure> {
-        let mut w = Writer::new();
-        w.begin(kind, nl::F_REQUEST | nl::F_DUMP, seq(), header);
-        w.end();
-        Ok(dump(NETLINK_ROUTE, &w.finish())
+        let mut attempt = 1;
+        let read = loop {
+            let mut w = Writer::new();
+            w.begin(kind, nl::F_REQUEST | nl::F_DUMP, seq(), header);
+            w.end();
+            match dump(NETLINK_ROUTE, &w.finish()) {
+                // A link or route that comes or goes meanwhile interrupts a dump, and only another one is whole.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::Interrupted
+                        && attempt < DUMP_ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                read => break read,
+            }
+        };
+        Ok(read
             .map_err(|e| failed("network.read_failed", e))?
             .unwrap_or_default()
             .into_iter()
@@ -676,6 +791,18 @@ mod kernel {
         link_from(name, &links, &addresses, &routes).map_err(|e| failed("network.read_failed", e))
     }
 
+    /// The interfaces of the zones on this node, whose recorded LAN address is `lan`.
+    ///
+    /// # Errors
+    ///
+    /// `network.read_failed` for a failed or malformed dump.
+    pub fn zones(lan: Option<Ipv4Addr>) -> Result<Zones, Failure> {
+        let links = route_dump(RTM_GETLINK, &[0u8; 16])?;
+        let addresses = route_dump(RTM_GETADDR, &[0u8; 8])?;
+        let routes = route_dump(RTM_GETROUTE, &[0u8; 12])?;
+        zones_from(lan, &links, &addresses, &routes).map_err(|e| failed("network.read_failed", e))
+    }
+
     /// Finds a link other than `except` that owns this IPv4 address, regardless of prefix.
     ///
     /// # Errors
@@ -764,7 +891,7 @@ mod kernel {
 }
 
 #[cfg(target_os = "linux")]
-pub use kernel::{classify_peer, device_read, ipv4_address_owner, link_read, process_peer};
+pub use kernel::{classify_peer, device_read, ipv4_address_owner, link_read, process_peer, zones};
 
 #[cfg(test)]
 mod tests {
@@ -864,6 +991,132 @@ mod tests {
             link_from("wg9", &links, &[], &[]).unwrap(),
             LinkRead::Absent
         );
+    }
+
+    /// One address of an `RTM_GETADDR` dump.
+    fn held(index: u32, ip: [u8; 4]) -> Vec<u8> {
+        let mut out = vec![2u8, 24, 0, 0];
+        out.extend_from_slice(&index.to_ne_bytes());
+        out.extend(attrs(|w| w.bytes(2, &ip)));
+        out
+    }
+
+    /// A default route of `family` in `table`, with `flags`, `metric` and what names its interfaces.
+    fn default_route(
+        (family, table, flags, metric): (u8, u8, u8, u32),
+        via: impl FnOnce(&mut Writer),
+    ) -> Vec<u8> {
+        let mut out = vec![family, 0, 0, 0, table, 3, 0, 1, flags, 0, 0, 0];
+        out.extend(attrs(|w| {
+            w.bytes(6, &metric.to_ne_bytes());
+            via(w);
+        }));
+        out
+    }
+
+    fn through(index: u32) -> impl FnOnce(&mut Writer) {
+        move |w| w.bytes(4, &index.to_ne_bytes())
+    }
+
+    fn zones_of(lan: [u8; 4], addresses: &[Vec<u8>], routes: &[Vec<u8>]) -> Zones {
+        let links: Vec<_> = (2..=4)
+            .map(|index| ifinfo(index, 1, &format!("eth{}", index - 2), 1500, ""))
+            .collect();
+        zones_from(Some(lan.into()), &links, addresses, routes).unwrap()
+    }
+
+    fn zones_named(cluster_lan: Option<&str>, wan_ipv4: &[&str], wan_ipv6: &[&str]) -> Zones {
+        let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+        Zones {
+            cluster_lan: cluster_lan.map(str::to_owned),
+            wan_ipv4: names(wan_ipv4),
+            wan_ipv6: names(wan_ipv6),
+        }
+    }
+
+    #[test]
+    fn zones_follow_the_recorded_address_and_the_default_route_of_each_family() {
+        const LAN: [u8; 4] = [192, 168, 6, 10];
+        let main = |family, metric| (family, 254, 0, metric);
+        // One network card is both.
+        let single = [
+            default_route(main(2, 100), through(2)),
+            default_route(main(10, 1024), through(2)),
+        ];
+        assert_eq!(
+            zones_of(LAN, &[held(2, LAN)], &single),
+            zones_named(Some("eth0"), &["eth0"], &["eth0"])
+        );
+        // A public and a private one.
+        let addresses = [held(2, [192, 0, 2, 10]), held(3, LAN)];
+        assert_eq!(
+            zones_of(LAN, &addresses, &single),
+            zones_named(Some("eth1"), &["eth0"], &["eth0"])
+        );
+        // IPv6 leaves by another one, or not at all.
+        let apart = [
+            default_route(main(2, 100), through(2)),
+            default_route(main(10, 1024), through(4)),
+        ];
+        assert_eq!(
+            zones_of(LAN, &addresses, &apart),
+            zones_named(Some("eth1"), &["eth0"], &["eth2"])
+        );
+        assert_eq!(
+            zones_of(LAN, &addresses, &apart[..1]),
+            zones_named(Some("eth1"), &["eth0"], &[])
+        );
+        // Nothing holds the recorded address, or two do.
+        for addresses in [&addresses[..1], &[held(2, LAN), held(3, LAN)]] {
+            assert_eq!(zones_of(LAN, addresses, &single).cluster_lan, None);
+        }
+    }
+
+    #[test]
+    fn an_unrecorded_private_interface_is_never_wan() {
+        let addresses = [
+            held(2, [192, 0, 2, 10]),
+            held(3, [192, 168, 6, 10]),
+            held(4, [10, 20, 0, 10]),
+        ];
+        // Its own network is reached through it, and so is a default route that is no part of the main table, down, no
+        // unicast one, or not the preferred one.
+        let mut network = default_route((2, 254, 0, 0), through(4));
+        network[1] = 24;
+        let mut unreachable = default_route((2, 254, 0, 0), through(4));
+        unreachable[7] = 7;
+        let routes = [
+            network,
+            unreachable,
+            default_route((2, 100, 0, 0), through(4)),
+            default_route((2, 254, 1, 0), through(4)),
+            default_route((2, 254, 0, 600), through(4)),
+            default_route((2, 254, 0, 100), through(2)),
+        ];
+        assert_eq!(
+            zones_of([192, 168, 6, 10], &addresses, &routes),
+            zones_named(Some("eth1"), &["eth0"], &[])
+        );
+    }
+
+    #[test]
+    fn a_default_route_over_several_next_hops_names_each_live_interface_once() {
+        let hops = |hops: &[(u8, u32)]| {
+            let list: Vec<u8> = hops
+                .iter()
+                .flat_map(|(flags, index)| {
+                    let mut hop = vec![16, 0, *flags, 0];
+                    hop.extend(index.to_ne_bytes());
+                    hop.extend([8, 0, 5, 0, 192, 0, 2, 1]); // the next hop's address
+                    hop
+                })
+                .collect();
+            let route = default_route((2, 254, 0, 100), |w| w.bytes(9, &list));
+            zones_of([192, 168, 6, 10], &[], &[route]).wan_ipv4
+        };
+        let names = |zones: &[&str]| zones_named(None, zones, &[]).wan_ipv4;
+        assert_eq!(hops(&[(0, 2), (0, 2)]), names(&["eth0"]));
+        assert_eq!(hops(&[(0, 2), (1, 3), (0, 4)]), names(&["eth0", "eth2"]));
     }
 
     #[test]
