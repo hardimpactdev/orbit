@@ -155,6 +155,27 @@ that came only from the base branch. After the repair, the output compares each
 merge commit with Git's own merge of its parents, so a conflict resolution shows
 even where the base branch won. Check the paths its `conflicts` list names.
 
+### Unrelated defects
+
+Report `unrelated_defects` only when the Project policy in your prompt asks for them and the tool offers
+the field. Both verdicts take the list, with at most five reports. They never change the verdict, count
+as findings or serve as objective evidence. Orbit files each one as its own Backlog task.
+
+- Report only a defect outside the task that you confirmed, that anyone can reproduce and that was there
+  before the change. Meet such defects while you review. Do not search for them.
+- A regression the change introduced or exposed is a blocking finding, never an unrelated defect.
+- No speculation, style requests or missing tests. No credentials or other sensitive values.
+- Leave out what the prompt lists as already reported, and do not mention a report in `title` or `body`.
+
+Each report has exactly these fields. Name the function, type, key or heading in `symbol`, never a line
+number. `id` is a slug you choose for the failure. Independent failures are separate reports, also at one
+symbol: give each its own `id` and its own reproduction, and never combine them. If you do report a listed
+defect again, repeat its `path`, `symbol` and `id` exactly, so Orbit links it to the task it has.
+
+```json
+{"unrelated_defects":[{"id":"last-row-dropped","title":"Export drops the last row","path":"src/export.rs","symbol":"write_rows","failure":"The export ends one row early.","reproduction":"Export three rows: two arrive. The loop is the same on the base commit.","impact":"Every export is incomplete."}]}
+```
+
 Hosted CI for objectives with `requires_hosted_ci` runs alongside your review.
 Orbit checks those results on the reviewed commit itself before the pull
 request can become Ready. Decide without them, and never request changes only

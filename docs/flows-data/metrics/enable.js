@@ -22,6 +22,8 @@
       "    opt Route already published",
       "      G->>N: Refresh Routes",
       "    end",
+      "    Note over G: Open every enabled exporter<br/>to the Metrics node",
+      "    %%> Prometheus reads them as soon as it starts. An exporter node with strict access has to confirm the firewall revision that opens its ports to the Metrics node. When it holds that revision already, it can be away. Otherwise the Operation fails with `firewall.path_not_open` before any container starts, and a first placement is taken back. In the same step the Hub records the Process of Prometheus. An exporter that enrolls after it, also while the image is still on the way, has to let the Metrics node in before it is recorded. So Prometheus never finds an exporter that keeps it out. If Prometheus does not come, the ports close to its node again. An exporter on the Metrics node itself needs no opening.",
       "    loop Prometheus then Grafana",
       "      alt Running and no replacement needed",
       "        Note over G: Keep the running Process and its settings",

@@ -503,7 +503,7 @@ async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(a
     );
 
     assert_eq!(
-        idb::awake_task_copy_count("beast").await.unwrap(),
+        idb::awake_linux_task_slots("beast").await.unwrap(),
         1,
         "never overbooked past 1 slot"
     );
@@ -550,7 +550,7 @@ async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(a
     assert_eq!(created["status"], "succeeded", "{created}");
     assert_eq!(copy.source_instance_id, Some(default_id));
     assert_eq!(copy.node, "beast");
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
     assert_eq!(show(&s, &third).await["start_waiting"], Value::Null);
 }
 
@@ -572,7 +572,7 @@ async fn linux_task_slots_count_task_instances_never_feature_instances(app: Appl
         op.result.as_ref().unwrap()["waiting"]["code"],
         INSTANCE_TASK_CAPACITY_REACHED
     );
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
 
     // 2. Feature Instances created, put to sleep and woken never unblock the waiter or change the count.
     let mut features = Vec::new();
@@ -601,7 +601,7 @@ async fn linux_task_slots_count_task_instances_never_feature_instances(app: Appl
         show(&s, &waiter).await["start_waiting"]["code"],
         INSTANCE_TASK_CAPACITY_REACHED
     );
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
 
     // 3. Sleeping the task Instance frees its slot: the waiter admits onto `beast`, where three awake feature
     // Instances outnumber its one slot.
@@ -613,7 +613,7 @@ async fn linux_task_slots_count_task_instances_never_feature_instances(app: Appl
     assert_eq!(copy.node, "beast");
     let created = wait_create_for(&s, copy.id).await;
     assert_eq!(created["status"], "succeeded", "{created}");
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
 }
 
 /// Parking a waiting task (`task/park-and-wake`) puts its task instance to sleep through the Host's freeze-only sleep:
@@ -645,7 +645,7 @@ async fn linux_task_parked_task_instance_frees_its_slot_for_a_queued_start(app: 
     assert_eq!(copy.node, "beast");
     let created = wait_create_for(&s, copy.id).await;
     assert_eq!(created["status"], "succeeded", "{created}");
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
 }
 
 /// Whether the node agent of [`linux_updating_agent_app`] already runs the release with the freeze-only sleep.
@@ -1137,7 +1137,7 @@ async fn linux_task_failed_destroy_keeps_slot_while_destroying_and_wakes_on_fail
         idb::status::DESTROYING
     );
     assert_eq!(
-        idb::awake_task_copy_count("beast").await.unwrap(),
+        idb::awake_linux_task_slots("beast").await.unwrap(),
         1,
         "destroying copy stays counted until deletion commits or fails"
     );
@@ -1212,7 +1212,7 @@ async fn linux_task_retrying_failed_pinned_copy_enforces_task_slots_and_keeps_pi
     // Opt in `shark` with free capacity AND fill `beast`'s 1/1 slot with another copy.
     patch_task_settings(&s, "shark", json!(true), json!(2)).await;
     let holder = add_active_task_copy(project, default_id, "beast", "held-occupy-beast").await;
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
 
     // Retrying `t_pinned` MUST respect `beast`'s 1/1 ceiling (`429 instance.task_capacity_reached`),
     // stay pinned to `beast`, and NOT migrate onto `shark` or transition `pinned_copy` to `creating`.
@@ -1225,8 +1225,8 @@ async fn linux_task_retrying_failed_pinned_copy_enforces_task_slots_and_keeps_pi
     let still_pinned = idb::get(pinned_copy.id).await.unwrap().unwrap();
     assert_eq!(still_pinned.node, "beast");
     assert_eq!(still_pinned.status, idb::status::FAILED);
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
-    assert_eq!(idb::awake_task_copy_count("shark").await.unwrap(), 0);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("shark").await.unwrap(), 0);
 
     // Free `beast`'s slot -> `t_pinned` wakes, retries the exact pinned Instance on `beast`, and succeeds.
     idb::set_power(holder, idb::power::ASLEEP, Utc::now())
@@ -1239,8 +1239,8 @@ async fn linux_task_retrying_failed_pinned_copy_enforces_task_slots_and_keeps_pi
     let active = idb::get(pinned_copy.id).await.unwrap().unwrap();
     assert_eq!(active.node, "beast");
     assert_eq!(active.status, idb::status::ACTIVE);
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
-    assert_eq!(idb::awake_task_copy_count("shark").await.unwrap(), 0);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("shark").await.unwrap(), 0);
 }
 
 /// A retry of a failed pinned copy waits for its node's approved provider CLIs, not only for a slot: a create there
@@ -1877,8 +1877,8 @@ async fn incoming_task_transfer_blocks_placement_and_pinned_retry_until_failure_
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{transfer_res}");
     agent.wait_for_held_receipt().await;
-    assert_eq!(idb::awake_task_copy_count("shark").await.unwrap(), 0);
-    assert_eq!(idb::incoming_task_transfer_count("shark").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("shark").await.unwrap(), 0);
+    assert_eq!(idb::incoming_linux_task_slots("shark").await.unwrap(), 1);
     assert_eq!(idb::reserved_linux_task_slots("shark").await.unwrap(), 1);
 
     // 3. While the transfer is in flight, BOTH a fresh task start (`select_linux_task_placement`)
@@ -1910,7 +1910,7 @@ async fn incoming_task_transfer_blocks_placement_and_pinned_retry_until_failure_
     s.bus.release_held();
     let failed_transfer = finished(&s, transfer_res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(failed_transfer["status"], "failed", "{failed_transfer}");
-    assert_eq!(idb::incoming_task_transfer_count("shark").await.unwrap(), 0);
+    assert_eq!(idb::incoming_linux_task_slots("shark").await.unwrap(), 0);
 
     settle_linux_wakeups(&app).await;
     let woke = wait_task_copy(project, &t_fresh).await;
@@ -2147,7 +2147,7 @@ async fn a_resumed_start_whose_copy_holds_the_last_slot_replays_it_before_the_qu
         "{first:?}"
     );
     let copy = task_copy(project, &cut).await.expect("core made the copy");
-    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
     for statement in [
         "DELETE FROM task_workflows WHERE task_id = ?1",
         "UPDATE tasks SET status = 'todo', started_at = NULL WHERE id = ?1",
@@ -2263,6 +2263,327 @@ async fn queued_task_edit_capacity_wait_keeps_position_until_release(app: Applic
     assert_eq!(reserved(&ids[0]).await, None);
 }
 
+/// A nested-fleet Project's task Instance takes two `task_slots`, any other one: in placement, the queue, retries, wakes
+/// and transfers.
+mod nested_fleet_weight {
+    use super::*;
+
+    /// Gives `project` a nested fleet. Its default stays plain, so its copies need no nested node.
+    async fn nest(project: i64) {
+        let fleet = json!({"api": "http://10.0.0.1:8080", "nodes": ["n"]});
+        let fleet = serde_json::from_value(fleet).unwrap();
+        db::nested_fleets::set(project, Some(&fleet)).await.unwrap();
+    }
+
+    struct Fleet {
+        s: TestState,
+        /// The Project without a nested fleet, and its default.
+        plain: (i64, i64),
+        /// The Project with one, and its default.
+        nested: (i64, i64),
+    }
+
+    /// `beast` with `slots` task slots and the defaults of both Projects.
+    async fn beast(app: &Application, slots: u16) -> Fleet {
+        let (s, plain) = ready(app).await;
+        let nested = create_project(&s, "orbit").await;
+        nest(nested).await;
+        add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+        patch_task_settings(&s, "beast", json!(true), json!(slots)).await;
+        Fleet {
+            plain: (plain, add_default(plain, "beast").await),
+            nested: (nested, add_default(nested, "beast").await),
+            s,
+        }
+    }
+
+    async fn taken() -> usize {
+        orbit_hub_core::extensions::taken_linux_task_slots("beast", None)
+            .await
+            .unwrap()
+    }
+
+    /// Requests the start of a new task and answers it with whether its start waits for capacity.
+    async fn start(app: &Application, s: &TestState, project: i64) -> (Value, bool) {
+        let task = todo_task(s, project).await;
+        let op = begin_start(app, s, &task).await;
+        assert_eq!(op.status, db::Status::Succeeded, "{op:?}");
+        let waits = &op.result.as_ref().unwrap()["waiting"]["code"];
+        assert!(
+            waits.is_null() || waits == INSTANCE_TASK_CAPACITY_REACHED,
+            "{op:?}"
+        );
+        (task, !waits.is_null())
+    }
+
+    #[laravel::test(app = linux_app)]
+    async fn a_node_admits_each_mix_up_to_its_slots(app: Application) {
+        let Fleet {
+            s, plain, nested, ..
+        } = beast(&app, 4).await;
+        let (plain, nested) = (plain.0, nested.0);
+        for (slots, admitted) in [
+            (4, vec![nested, nested]),
+            (4, vec![plain, plain, plain, plain]),
+            (4, vec![nested, plain, plain]),
+            (2, vec![nested]),
+            (2, vec![plain, plain]),
+        ] {
+            patch_task_settings(&s, "beast", json!(true), json!(slots)).await;
+            settle_linux_wakeups(&app).await;
+            for &project in &admitted {
+                assert!(!start(&app, &s, project).await.1, "{slots}: {admitted:?}");
+            }
+            assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), slots);
+            let mut waiting = Vec::new();
+            for project in [nested, plain] {
+                let (task, waits) = start(&app, &s, project).await;
+                assert!(waits, "{slots}: {admitted:?} leave no slot");
+                waiting.push(task);
+            }
+            assert_eq!(taken().await, slots);
+            for task in &waiting {
+                let path = format!("{T}/{task}/cancel");
+                let (st, body) = call(&s, Method::POST, &path, None).await;
+                assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+                lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+            }
+            db::sql("UPDATE instances SET power = 'asleep' WHERE name != 'default'")
+                .unwrap()
+                .update()
+                .await
+                .unwrap();
+            assert_eq!(taken().await, 0, "sleeping task Instances take no slot");
+        }
+    }
+
+    /// On a one-slot node the older nested start waits without blocking a plain one, keeps its place, and starts once the
+    /// node has two free slots: after a raise, and after a plain copy freed its slot.
+    #[laravel::test(app = linux_app)]
+    async fn an_older_two_slot_waiter_keeps_its_place_until_two_slots_are_free(app: Application) {
+        let Fleet { s, plain, nested } = beast(&app, 1).await;
+        let (older, waits) = start(&app, &s, nested.0).await;
+        assert!(waits, "one slot never holds a nested copy");
+        let queued = queued_at_col(&older).await;
+        assert!(queued.is_some());
+
+        // The younger plain start queues behind it and takes the one slot in the same pass.
+        let (younger, _) = start(&app, &s, plain.0).await;
+        settle_linux_wakeups(&app).await;
+        let first = wait_task_copy(plain.0, &younger).await;
+        assert_eq!(wait_create_for(&s, first.id).await["status"], "succeeded");
+        let waiting = async |slots: u16| {
+            patch_task_settings(&s, "beast", json!(true), json!(slots)).await;
+            settle_linux_wakeups(&app).await;
+            assert!(task_copy(nested.0, &older).await.is_none(), "{slots}");
+            assert_eq!(show(&s, &older).await["start_waiting"]["position"], 1);
+            assert_eq!(queued_at_col(&older).await, queued);
+        };
+        waiting(2).await;
+        // Of three slots, one is taken: the raise admits it.
+        patch_task_settings(&s, "beast", json!(true), json!(3)).await;
+        settle_linux_wakeups(&app).await;
+        let copy = wait_task_copy(nested.0, &older).await;
+        assert_eq!(wait_create_for(&s, copy.id).await["status"], "succeeded");
+        assert_eq!(taken().await, 3);
+
+        // From 3 to 4 there is one free slot, which a nested start cannot take. Lowering the ceiling stops nothing.
+        let (second, waits) = start(&app, &s, nested.0).await;
+        assert!(waits);
+        patch_task_settings(&s, "beast", json!(true), json!(4)).await;
+        settle_linux_wakeups(&app).await;
+        assert!(task_copy(nested.0, &second).await.is_none());
+        idb::set_power(first.id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        settle_linux_wakeups(&app).await;
+        let copy = wait_task_copy(nested.0, &second).await;
+        assert_eq!(wait_create_for(&s, copy.id).await["status"], "succeeded");
+        assert_eq!(taken().await, 4);
+        patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+        assert_eq!(taken().await, 4);
+    }
+
+    /// Clearing a Project's `nested_fleet` halves what its waiting start needs, so that start is asked again.
+    #[laravel::test(app = linux_app)]
+    async fn clearing_the_nested_fleet_admits_a_waiting_start(app: Application) {
+        let Fleet { s, nested, .. } = beast(&app, 1).await;
+        let (task, waits) = start(&app, &s, nested.0).await;
+        assert!(waits);
+        let path = "/api/v1/projects/orbit";
+        let (st, body) = call(&s, Method::PATCH, path, Some(json!({"nested_fleet": null}))).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        settle_linux_wakeups(&app).await;
+        wait_task_copy(nested.0, &task).await;
+        assert_eq!(taken().await, 1);
+    }
+
+    /// Two nested starts that race for three slots: one wins two of them, the other waits.
+    #[laravel::test(app = linux_app)]
+    async fn concurrent_nested_starts_never_overbook(app: Application) {
+        let Fleet { s, nested, .. } = beast(&app, 3).await;
+        let tasks = [todo_task(&s, nested.0).await, todo_task(&s, nested.0).await];
+        let paths = tasks.each_ref().map(|task| format!("{T}/{task}/start"));
+        let ((st1, b1), (st2, b2)) = tokio::join!(
+            call(&s, Method::POST, &paths[0], None),
+            call(&s, Method::POST, &paths[1], None),
+        );
+        assert_eq!((st1, st2), (StatusCode::ACCEPTED, StatusCode::ACCEPTED));
+        for body in [b1, b2] {
+            lifecycle_done(&app, &body["data"], "tasks.provision").await;
+        }
+        settle_linux_wakeups(&app).await;
+        let mut copies = 0;
+        for task in &tasks {
+            copies += usize::from(task_copy(nested.0, task).await.is_some());
+        }
+        assert_eq!((copies, taken().await), (1, 2));
+    }
+
+    /// A failed create gives both slots back, and its pinned retry needs both again.
+    #[laravel::test(app = linux_failing_first_app)]
+    async fn a_failed_create_returns_two_slots_and_its_retry_needs_two(app: Application) {
+        let Fleet { s, plain, nested } = beast(&app, 2).await;
+        let task = todo_task(&s, nested.0).await;
+        let failed = begin_start(&app, &s, &task).await;
+        assert_eq!(failed.status, db::Status::Failed, "{failed:?}");
+        let copy = task_copy(nested.0, &task).await.unwrap();
+        assert_eq!(copy.status, idb::status::FAILED);
+        assert_eq!(taken().await, 0);
+
+        let holder = add_active_task_copy(plain.0, plain.1, "beast", "holder").await;
+        let retried = begin_start(&app, &s, &task).await;
+        assert_eq!(
+            retried.result.as_ref().unwrap()["waiting"]["code"],
+            INSTANCE_TASK_CAPACITY_REACHED,
+            "one free slot is too few"
+        );
+        idb::set_power(holder, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        settle_linux_wakeups(&app).await;
+        assert_eq!(wait_create_for(&s, copy.id).await["status"], "succeeded");
+        assert_eq!(taken().await, 2);
+    }
+
+    /// The wake of a nested copy holds two slots from its claim to its end, counted once at every step: while it waits
+    /// for its node, no start takes them, and once it is awake it is usage instead.
+    #[laravel::test(app = linux_app)]
+    async fn a_nested_wake_holds_two_slots_once(app: Application) {
+        let Fleet { s, plain, nested } = beast(&app, 3).await;
+        let copy = add_active_task_copy(nested.0, nested.1, "beast", "parked").await;
+        idb::set_power(copy, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let holders = [
+            add_active_task_copy(plain.0, plain.1, "beast", "holder-1").await,
+            add_active_task_copy(plain.0, plain.1, "beast", "holder-2").await,
+        ];
+        settle_linux_wakeups(&app).await;
+        let task = waiting_task(nested.0, copy).await;
+        let path = format!("{T}/{task}/wake");
+        let wake = async || {
+            let request = json!({"request_id": uuid::Uuid::new_v4(), "instance_id": copy});
+            call(&s, Method::POST, &path, Some(request)).await
+        };
+        let (st, body) = wake().await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], INSTANCE_TASK_CAPACITY_REACHED);
+        assert_eq!(taken().await, 2, "a refused wake holds nothing");
+
+        idb::set_power(holders[0], idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        settle_linux_wakeups(&app).await;
+        let agent = Arc::clone(s.bus.agent().unwrap());
+        agent.hold_kind(action::INSTANCE_WAKE);
+        let (st, body) = wake().await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        agent.wait_for_held_receipt().await;
+        // Claimed by the tasks extension and recorded by core as `instance.wake`.
+        assert_eq!(taken().await, 3);
+        assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 1);
+        let (waiter, waits) = start(&app, &s, plain.0).await;
+        assert!(waits, "the wake holds the free slots");
+
+        s.bus.release_held();
+        let host = app.resolve::<dyn orbit_extension::Host>().await;
+        let ended = host
+            .wait_operation(
+                body["data"]["id"].as_str().unwrap().parse().unwrap(),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ended.status, orbit_extension::OperationStatus::Succeeded);
+        assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "awake");
+        assert_eq!(taken().await, 3);
+        assert_eq!(idb::awake_linux_task_slots("beast").await.unwrap(), 3);
+        assert!(task_copy(plain.0, &waiter).await.is_none());
+    }
+
+    /// Wakes and starts that race for the same slots never overbook the node: each claims in a transaction of its own.
+    #[laravel::test(app = linux_app)]
+    async fn a_wake_and_a_start_racing_for_the_same_slots_admit_one(app: Application) {
+        let Fleet { s, nested, .. } = beast(&app, 2).await;
+        let copy = add_active_task_copy(nested.0, nested.1, "beast", "parked").await;
+        idb::set_power(copy, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        settle_linux_wakeups(&app).await;
+        let parked = waiting_task(nested.0, copy).await;
+        let agent = Arc::clone(s.bus.agent().unwrap());
+        agent.hold_kind(action::INSTANCE_WAKE);
+        let task = todo_task(&s, nested.0).await;
+        let (wake, start) = (format!("{T}/{parked}/wake"), format!("{T}/{task}/start"));
+        let request = json!({"request_id": uuid::Uuid::new_v4(), "instance_id": copy});
+        let ((wst, wbody), (sst, sbody)) = tokio::join!(
+            call(&s, Method::POST, &wake, Some(request)),
+            call(&s, Method::POST, &start, None),
+        );
+        assert_eq!(sst, StatusCode::ACCEPTED, "{sbody}");
+        lifecycle_done(&app, &sbody["data"], "tasks.provision").await;
+        let started = task_copy(nested.0, &task).await.is_some();
+        assert_eq!(taken().await, 2);
+        assert_ne!(wst == StatusCode::ACCEPTED, started, "{wbody}");
+        s.bus.release_held();
+        settle_linux_wakeups(&app).await;
+        assert_eq!(taken().await, 2);
+    }
+
+    /// A nested start leaves a failed node only for one whose `task_slots` can hold it at all.
+    #[laravel::test(app = linux_app)]
+    async fn a_node_smaller_than_the_copy_is_no_failover_target(app: Application) {
+        let Fleet { s, plain, nested } = beast(&app, 2).await;
+        add_linux_node(&s, "shark", "10.44.0.6", None, true).await;
+        let fields = clusters::Fields {
+            name: "lan".into(),
+            tld: None,
+        };
+        let cluster = clusters::insert(&fields, Utc::now()).await.unwrap();
+        for node in ["beast", "shark"] {
+            clusters::add_member(cluster, node, Utc::now())
+                .await
+                .unwrap();
+        }
+        for (_, default) in [plain, nested] {
+            enable_replica(&s, default, "shark").await;
+        }
+        for (slots, plain_moves, nested_moves) in [(1, true, false), (2, true, true)] {
+            patch_task_settings(&s, "shark", json!(true), json!(slots)).await;
+            for (project, moves) in [(plain.0, plain_moves), (nested.0, nested_moves)] {
+                assert_eq!(
+                    crate::api::instances::other_linux_task_node(&s, project, "beast")
+                        .await
+                        .unwrap(),
+                    moves,
+                    "{slots}"
+                );
+            }
+        }
+    }
+}
+
 /// A Linux start leaves the node its copy failed on once, only for a confirmed node or provisioning failure, and takes
 /// its other copy through the same queue, slots and eligibility as any start.
 mod start_failover_respects_placement {
@@ -2366,8 +2687,8 @@ mod start_failover_respects_placement {
 
     async fn awake() -> (usize, usize) {
         (
-            idb::awake_task_copy_count("beast").await.unwrap(),
-            idb::awake_task_copy_count("shark").await.unwrap(),
+            idb::awake_linux_task_slots("beast").await.unwrap(),
+            idb::awake_linux_task_slots("shark").await.unwrap(),
         )
     }
 

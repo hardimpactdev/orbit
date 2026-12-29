@@ -848,7 +848,8 @@ impl WebToolbar {
             .px(px(12.0))
             .py(px(10.0))
             .text_size(px(TEXT_PX))
-            .child(div().text_color(muted).child(message))
+            // In a narrow panel the words wrap and the button stays.
+            .child(div().min_w_0().text_color(muted).child(message))
             .children(button.map(|label| {
                 chrome::text_button(
                     "laravel-toolbar-orbit-load",

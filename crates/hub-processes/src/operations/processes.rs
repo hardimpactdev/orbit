@@ -427,8 +427,8 @@ async fn apply_update(
 }
 
 /// The codes of a `process.create` or `process.update` that left the Process as it was: never sent
-/// ([`DOCKER_COMMAND_UNSUPPORTED`]), refused by the agent before any change (a request, account, unit or target that does
-/// not pass its checks), or a replaced unit put back with its previous state (`process.activation_failed`).
+/// ([`DOCKER_COMMAND_UNSUPPORTED`]), ended by the agent before any change (a request, account, unit or target that does
+/// not pass its checks, or a Docker read or pull that failed), or a replaced unit put back with its previous state (`process.activation_failed`).
 const UNCHANGED: &[&str] = &[
     DOCKER_COMMAND_UNSUPPORTED,
     "process.invalid",

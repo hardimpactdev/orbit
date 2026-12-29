@@ -248,7 +248,10 @@ pub fn call_timeout(kind: &str) -> Duration {
         rpc::kind::WEBSOCKET_HEALTH
         | rpc::kind::DOCKER_PROCESS_STATE
         | rpc::kind::CADDY_METRICS_DISCOVERY => Duration::from_secs(4),
-        <rpc::DependencyScan as rpc::Call>::KIND => Duration::from_secs(10),
+        // The agent asks Docker for up to three seconds.
+        rpc::kind::DOCKER_AVAILABLE | <rpc::DependencyScan as rpc::Call>::KIND => {
+            Duration::from_secs(10)
+        }
         rpc::kind::DATABASE_TABLES | rpc::kind::DATABASE_SCHEMA | rpc::kind::DATABASE_QUERY => {
             DATABASE_READ_TIMEOUT
         }

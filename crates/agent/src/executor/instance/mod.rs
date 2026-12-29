@@ -22,6 +22,7 @@
 
 mod attach;
 pub(crate) mod bootstrap;
+pub(crate) mod build_jobs;
 pub(super) mod check;
 pub(crate) mod conn;
 pub(super) mod dependencies;
@@ -35,7 +36,7 @@ pub(super) mod incus;
 pub(crate) use incus::running_since;
 mod machine;
 pub(super) mod mail;
-mod nested;
+pub(crate) mod nested;
 pub(crate) mod peer;
 mod phases;
 pub(super) mod php_bridge;
@@ -655,6 +656,8 @@ const GIB: u64 = 1024 * MIB;
 const MAX_RELEASE_MEMORY_BYTES: u64 = 8 * GIB;
 const MIN_RELEASE_MEMORY_BYTES: u64 = 512 * MIB;
 const MAX_RELEASE_CPUS: usize = 4;
+/// A nested-fleet container compiles the fleet it runs, so it may use more of the node than a standard one.
+const MAX_NESTED_CPUS: usize = 8;
 
 /// Orbit's development container settings: an isolated ID map, 4 CPUs, 8 GiB and 4,096 processes, for a create and a copy alike.
 fn settings() -> std::collections::BTreeMap<String, String> {
@@ -723,6 +726,22 @@ fn host_cpus() -> Option<usize> {
         .map(std::num::NonZeroUsize::get)
 }
 
+/// A nested-fleet container's `limits.cpu` on a node with `host_cpus`: `min(8, host_cpus).max(1)`.
+pub(crate) fn nested_cpus(host_cpus: usize) -> String {
+    host_cpus.clamp(1, MAX_NESTED_CPUS).to_string()
+}
+
+/// [`nested_cpus`] on this node.
+///
+/// # Errors
+///
+/// `instance.host_cpus_unreadable` when the node does not say how many CPUs it has.
+pub(crate) fn host_nested_cpus() -> Result<String, String> {
+    host_cpus().map(nested_cpus).ok_or_else(|| {
+        "instance.host_cpus_unreadable: the node's CPU count is unavailable".to_owned()
+    })
+}
+
 /// The resource limits that apply to every production release container of an Instance.
 fn release_settings() -> std::collections::BTreeMap<String, String> {
     release_settings_for_host(host_mem_bytes(), host_cpus())
@@ -783,7 +802,7 @@ fn copy_seed(
     instance_id: u64,
     name: &str,
     from: &CopyFrom<'_>,
-    inner: Option<(&str, String)>,
+    inner: Option<nested::Own<'_>>,
     task: bool,
 ) -> Result<Option<nested::FreshTask>, String> {
     if target == from.project && name == from.instance {
@@ -823,20 +842,21 @@ pub(super) struct CopyFrom<'a> {
 
 /// The copy's create in project `target` (the node's shared Instance project, or its nested project for a nested
 /// Instance): the seed's snapshot with the copy's own NIC ([`copy_seed`]) and, for a nested-fleet copy, its own inner
-/// volume and memory limit in place of its default's.
+/// volume, memory limit and CPU limit in place of its default's.
 fn copy_order(
     s: &Settings,
     target: &str,
     instance_id: u64,
     name: &str,
     from: &CopyFrom<'_>,
-    inner: Option<(&str, String)>,
+    inner: Option<nested::Own<'_>>,
 ) -> InstanceRequest {
     let mut devices =
         std::collections::BTreeMap::from([("eth0".into(), access::instance_nic(s, instance_id))]);
     let mut config = settings();
-    if let Some((pool, memory)) = inner {
+    if let Some(nested::Own { pool, memory, cpus }) = inner {
         config.insert("limits.memory".into(), memory);
+        config.insert("limits.cpu".into(), cpus);
         devices.insert(
             orbit_proto::nested_fleet::DEVICE.into(),
             nested::device(pool, instance_id),
@@ -2220,6 +2240,10 @@ mod tests {
             project(s),
             "a plain copy stays in the shared project"
         );
+        let config = order.config.as_ref().expect("the copy's limits");
+        assert_eq!(config["limits.cpu"], "4", "a standard container");
+        assert_eq!(config["limits.memory"], "8GiB");
+        assert_eq!(build_jobs::from_config(config), Ok(2));
         let devices = order.devices.expect("seed devices");
         assert!(!devices.contains_key("inner-pool"));
         let nic = &devices["eth0"];
@@ -2243,13 +2267,34 @@ mod tests {
             instance: "orbit-base",
             snapshot: "base-20261212-0800-abc",
         };
+        for (host, cpus) in [(16, "8"), (6, "6"), (4, "4")] {
+            let order = copy_order(
+                s,
+                &nested_project(s),
+                9,
+                "instance-9",
+                &from,
+                Some(nested::Own {
+                    pool: "orbit-instances",
+                    memory: "32GiB".into(),
+                    cpus: nested_cpus(host),
+                }),
+            );
+            let config = order.config.expect("the copy's limits");
+            assert_eq!(config["limits.cpu"], cpus, "{host}");
+            assert_eq!(config["limits.memory"], "32GiB");
+        }
         let order = copy_order(
             s,
             &nested_project(s),
             9,
             "instance-9",
             &from,
-            Some(("orbit-instances", "32GiB".into())),
+            Some(nested::Own {
+                pool: "orbit-instances",
+                memory: "32GiB".into(),
+                cpus: nested_cpus(16),
+            }),
         );
         let source = order.source.clone().expect("source");
         assert_eq!(source.project, "orbit-instances-nested");

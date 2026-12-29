@@ -19,6 +19,9 @@ const URL_INPUT_ID: &str = "url.input";
 const URL_SUBMIT_ID: &str = "url.submit";
 const TAB_SELECT_PREFIX: &str = "tab.select:";
 const TAB_CLOSE_PREFIX: &str = "tab.close:";
+/// From the toolbar's containers to its edges and to each other (`conn_ui::chrome::BAR_INSET_PX`,
+/// which this crate cannot name: it draws nothing).
+const TOOLBAR_INSET_PX: f32 = 4.0;
 
 /// One logical browser tab whose CEF `BrowserView` lives on the host under `surface_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -472,9 +475,9 @@ impl BrowserPanelApp {
         };
 
         let toolbar_row = UiNode::Row {
-            gap: 8.0,
-            padding_x: 8.0,
-            padding_y: 7.5,
+            gap: TOOLBAR_INSET_PX,
+            padding_x: TOOLBAR_INSET_PX,
+            padding_y: TOOLBAR_INSET_PX,
             border_bottom: true,
             children: vec![nav_pill, address_bar, actions_pill],
         };

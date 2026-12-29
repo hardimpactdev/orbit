@@ -3147,11 +3147,15 @@ async fn observe_with(
             // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
             // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
             let park_attention = !matches!(turn.transition, Transition::Ended);
+            let reviewed = matches!(turn.transition, Transition::Review(..));
             Box::pin(tasks::transaction(async {
                 advance(task, observation, turn).await?;
                 changed(task).await
             }))
             .await?;
+            if reviewed {
+                crate::defects::file_beside(Utc::now()).await;
+            }
             (true, park_attention)
         } else {
             (false, false)
@@ -3521,11 +3525,19 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 .await?;
             }
         }
-        Transition::Review(run_id, receipt) => {
+        Transition::Review(run_id, mut receipt) => {
+            // They decide nothing here: the verdict goes on as if the receipt had none.
+            let unrelated = receipt.take_unrelated_defects();
             // The handoff names the dispatched run the receipt is named after.
             let run_id = &run_id;
             let handoff =
                 store::handoff(task, task, active.id, run_id, Receipt::Review(&receipt)).await?;
+            if !unrelated.is_empty() {
+                let project = tasks::find(task).await?.project_id;
+                if context::selectors(project).await?.orbit {
+                    crate::defects::record(task, handoff, &unrelated, observed_now).await?;
+                }
+            }
             finish_turn(task, active.id).await?;
             // The verdict ends the round its guidance steered.
             workflow.review.guidance.clear();
@@ -8457,6 +8469,9 @@ mod guidance_tests;
 
 #[cfg(test)]
 mod review_guard_tests;
+
+#[cfg(test)]
+mod unrelated_defect_tests;
 
 #[cfg(test)]
 pub(crate) mod wake_tests;

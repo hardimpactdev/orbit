@@ -1772,7 +1772,11 @@ async fn lowering_task_slots_or_disabling_task_instances_preserves_existing_inst
 async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
     let s = state(&app).await;
     let now = Utc::now();
-    for (name, ip, slots) in [("beast", "10.44.0.5", 3_u16), ("sabre", "10.44.0.6", 2_u16)] {
+    for (name, ip, slots) in [
+        ("beast", "10.44.0.5", 3_u16),
+        ("sabre", "10.44.0.6", 2),
+        ("quad", "10.44.0.7", 4),
+    ] {
         db::insert_node(name, ip, &["app-dev".into()], now)
             .await
             .unwrap();
@@ -1786,14 +1790,14 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
             .await
             .unwrap();
     }
-    let project = db::projects::insert_project(
-        &db::projects::ProjectFields {
-            name: "Shop".into(),
-            slug: "shop".into(),
-            code: "SHP".into(),
+    let add_project = async |slug: &str| {
+        let fields = db::projects::ProjectFields {
+            name: slug.into(),
+            slug: slug.into(),
+            code: slug[..3].to_uppercase(),
             kind: "laravel-app".into(),
-            repository_url: Some("https://github.com/a/shop".into()),
-            repository_identity: Some("github.com/a/shop".into()),
+            repository_url: Some(format!("https://github.com/a/{slug}")),
+            repository_identity: Some(format!("github.com/a/{slug}")),
             source_access: "github_app".into(),
             default_branch: Some("main".into()),
             root: Some("public".into()),
@@ -1802,14 +1806,16 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
             mail: orbit_proto::DevelopmentMail::Mailpit,
             php_version: None,
             bun_version: None,
-        },
-        now,
-    )
-    .await
-    .unwrap();
+        };
+        db::projects::insert_project(&fields, now).await.unwrap().id
+    };
+    let project = add_project("shop").await;
+    let orbit = add_project("orbit").await;
+    let fleet =
+        serde_json::from_value(json!({"api": "http://10.0.0.1:8080", "nodes": ["n"]})).unwrap();
+    db::nested_fleets::set(orbit, Some(&fleet)).await.unwrap();
 
-    let add_instance = |node: &str, name: &str, source: Option<i64>, restricted: bool| {
-        let project_id = project.id;
+    let add = |project_id: i64, node: &str, name: &str, source: Option<i64>, restricted: bool| {
         let node = node.to_owned();
         let name = name.to_owned();
         async move {
@@ -1837,6 +1843,9 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
                 .unwrap();
             i.id
         }
+    };
+    let add_instance = |node: &str, name: &str, source: Option<i64>, restricted: bool| {
+        add(project, node, name, source, restricted)
     };
 
     let def = add_instance("beast", "default", None, false).await;
@@ -1872,6 +1881,56 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
     let (st, show_beast) = call(&s, Method::GET, "/api/v1/nodes/beast", None).await;
     assert_eq!(st, StatusCode::OK, "{show_beast}");
     assert_eq!(show_beast["data"]["task_slots_used"], 1);
+
+    // A nested-fleet Project's task Instance takes two slots, a feature Instance of it none.
+    let used = async |wanted: usize| {
+        let (st, shown) = call(&s, Method::GET, "/api/v1/nodes/quad", None).await;
+        assert_eq!(st, StatusCode::OK, "{shown}");
+        assert_eq!(shown["data"]["task_slots_used"], wanted, "{shown}");
+        let (st, listed) = call(&s, Method::GET, "/api/v1/nodes", None).await;
+        assert_eq!(st, StatusCode::OK, "{listed}");
+        let nodes = listed["data"].as_array().unwrap();
+        let quad = nodes.iter().find(|n| n["name"] == "quad").unwrap();
+        assert_eq!(quad["task_slots_used"], wanted, "{quad}");
+    };
+    let power = async |id: i64, power: &str| {
+        db::instances::set_power(id, power, now).await.unwrap();
+    };
+    let (asleep, awake) = (db::instances::power::ASLEEP, db::instances::power::AWAKE);
+    used(0).await;
+    add(orbit, "quad", "default", None, false).await;
+    let first = add(orbit, "quad", "task-5", None, true).await;
+    used(2).await;
+    let second = add(orbit, "quad", "task-6", None, true).await;
+    used(4).await;
+    power(second, asleep).await;
+    let plain = [
+        add_instance("quad", "task-7", Some(def), true).await,
+        add_instance("quad", "task-8", Some(def), true).await,
+    ];
+    used(4).await;
+    for id in [first, plain[0], plain[1]] {
+        power(id, asleep).await;
+    }
+    used(0).await;
+    // A pending wake holds slots for admission only. Usage follows once the Instance is awake.
+    let wake = crate::operations::record(
+        "quad",
+        crate::operations::kinds::INSTANCE_WAKE,
+        json!({"instance_id": first}),
+    )
+    .await
+    .unwrap();
+    used(0).await;
+    assert_eq!(
+        crate::extensions::taken_linux_task_slots("quad", None)
+            .await
+            .unwrap(),
+        2,
+        "{wake:?}"
+    );
+    power(first, awake).await;
+    used(2).await;
 }
 
 #[laravel::test(app = crate::app::testing)]

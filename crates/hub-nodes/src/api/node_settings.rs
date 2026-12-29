@@ -1106,7 +1106,7 @@ async fn update_node(
     let runtimes = orbit_hub_core::converge::runtimes_digest(&n).await?;
     let conn = db::conn::node_env_summary(&n.name).await?;
     let fleet_root_ca = crate::db::pki::root_certificate().await?;
-    let task_slots_used = db::instances::awake_task_copy_count(&n.name).await?;
+    let task_slots_used = db::instances::awake_linux_task_slots(&n.name).await?;
     let mut reply = json!({
         "data": view(
             state,

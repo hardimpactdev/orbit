@@ -72,7 +72,7 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
         .map(|(id, _)| id)
         .collect();
     let mut ordered = Vec::with_capacity(instances.len());
-    let mut task_copies = 0;
+    let mut task_slots = 0;
     for i in &instances {
         if a.state
             .locks
@@ -111,14 +111,15 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
             if i.power != idb::power::ASLEEP {
                 return Err(busy());
             }
-            task_copies += 1;
+            task_slots += db::nested_fleets::slot_weight(i.project_id).await?;
         }
         admission::guard_private_routes(i, target).await?;
+        admission::refuse_nested_fleet(i).await?;
         admission::check_development(a.state, i, target).await?;
         ordered.push((i.is_default() || !copies.is_empty(), i.id));
     }
-    if task_copies > 0 {
-        admission::check_task_capacity(a.target, task_copies).await?;
+    if task_slots > 0 {
+        admission::check_task_capacity(a.target, task_slots).await?;
     }
     if has_conn(&ordered).await? {
         crate::api::private_address(a.target)?;

@@ -74,6 +74,7 @@ pub(super) struct Table {
 
 /// The internet and the Instance bridge speak IPv4 at least, so a rule for all of it is one for everyone.
 const EVERYONE: &str = "0.0.0.0/0";
+const EVERYONE_IPV6: &str = "::/0";
 
 /// What the first of the `ordered` rules that matches everything from `source` says about it; none when no rule does.
 fn ruled(rules: &[FirewallRule], port: &str, protocol: &str, source: &str) -> Option<bool> {
@@ -112,6 +113,66 @@ fn exposed(
     })
 }
 
+/// Whether the node keeps the port of `opening` for SSH.
+fn is_ssh(table: &Table, opening: &Opening) -> Result<bool, String> {
+    if opening.path != Path::Host || opening.protocol != Protocol::Tcp {
+        return Ok(false);
+    }
+    let ports = table.ssh_ports.as_ref();
+    let ports = ports.ok_or("its agent does not say which ports are SSH's; update it first")?;
+    Ok(ports.contains(&opening.port))
+}
+
+/// Whether the strict `table` lets a connection through `opening` whatever address it comes from: nothing may deny it to anyone
+/// before something admits everyone. For a port that is open to the public, [`admits`] leaves a narrower deny to the operator. Here one
+/// caller has to get in, and nobody knows its address. Without `at` that can be one of IPv4 or of IPv6.
+///
+/// # Errors
+///
+/// What can stop it, for the caller's error text.
+pub(super) fn admits_any_source(table: &Table, opening: &Opening) -> Result<(), String> {
+    let protocol = match opening.protocol {
+        Protocol::Tcp => "tcp",
+        Protocol::Udp => "udp",
+    };
+    let number = opening.port.to_string();
+    let port = format!("{number}/{protocol}");
+    if is_ssh(table, opening)? {
+        return Err(format!("only the admin set reaches SSH on {port}"));
+    }
+    let rules = ordered(table.snapshot.rules.clone());
+    let families: &[&str] = match opening.at {
+        Some(IpAddr::V4(_)) => &[EVERYONE],
+        Some(IpAddr::V6(_)) => &[EVERYONE_IPV6],
+        None => &[EVERYONE, EVERYONE_IPV6],
+    };
+    for family in families {
+        let covers = |rule: &FirewallRule| rule.source == *family || contains(&rule.source, family);
+        // The first rule that denies it to some, or admits all. An allow for some leaves the others to the next one.
+        let mut matching = rules.iter().filter(|rule| {
+            let concerns = covers(rule) || contains(family, &rule.source);
+            concerns
+                && overlap(rule.protocol(), rule.port(), protocol, &number)
+                && (!rule.allows() || covers(rule))
+        });
+        match matching.next() {
+            Some(rule) if rule.allows() => {}
+            Some(rule) => {
+                let source = &rule.source;
+                return Err(format!(
+                    "an operator rule denies {port} to {source}, which the proxy can come from"
+                ));
+            }
+            None if exposed(&table.snapshot, opening, None, None) => {}
+            None => {
+                let zone = opening.zone.as_str();
+                return Err(format!("nothing opens {port} on {zone} to all of {family}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the strict `table` lets a connection through `opening`, from each of `sources` or, with
 /// none, from everyone in its zone. `own` is the node's address there.
 ///
@@ -131,14 +192,7 @@ pub(super) fn admits(
     let number = opening.port.to_string();
     let port = format!("{number}/{protocol}");
     let snapshot = &table.snapshot;
-    let ssh = if opening.path == Path::Host && opening.protocol == Protocol::Tcp {
-        let ports = table.ssh_ports.as_ref();
-        let ports = ports.ok_or("its agent does not say which ports are SSH's; update it first")?;
-        ports.contains(&opening.port)
-    } else {
-        false
-    };
-    if ssh {
+    if is_ssh(table, opening)? {
         let admin = snapshot.source_sets.get(ADMIN_SET);
         let every = |ip: &IpAddr| admin.is_some_and(|admin| admin.contains(ip));
         let named = opening.zone == Zone::Wireguard && !sources.is_empty();

@@ -37,6 +37,7 @@ Each list in `evidence` is oldest first.
 - `deliveries`: each delivery receipt, with the `reported_checks` the implementer says it ran and its `verification_summary`. The Hub did not run `reported_checks`; `checks` holds the checks it ran.
 - `reviews`: each review receipt with its verdict and that verdict's own fields.
 - `findings`: every blocking finding a reviewer raised, including ones a later round resolved.
+- `unrelated_defects`: each [defect outside the task](/concepts/tasks#unrelated-defects-in-the-orbit-project) a reviewer reported, with its `state`. `filed` names the Backlog task in `task_id`, which is `null` once that task is deleted. `failed` gives the last `error` code and `next_attempt_at`.
 - `conversations`: every Conn conversation the task's agents ran in, each with its own latest `usage` and `line_diff`. A correction or conflict round's new conversation does not erase an earlier one.
 - `usage`: those conversations' usage summed, each conversation's latest cumulative usage counted once, or `null` when none has usage. `costUsd` is `null` and `costSource` is `unreported` unless every conversation with usage reports a cost.
 

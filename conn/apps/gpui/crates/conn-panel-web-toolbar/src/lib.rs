@@ -37,9 +37,9 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Bounds, ClickEvent, Context, Corners, Entity, EventEmitter, FontWeight, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
-    Styled, Subscription, Task, Window, canvas, deferred, div, px, relative,
+    AvailableSpace, Bounds, ClickEvent, Context, Corners, Entity, EventEmitter, FontWeight,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Render, Styled, Subscription, Task, Window, canvas, deferred, div, px, relative,
 };
 
 use self::parts::TEXT_PX;
@@ -58,8 +58,12 @@ const PAGE_TAB: &str = "page";
 /// `OPEN_DELAY_MS` / `CLOSE_DELAY_MS`.
 const OPEN_DELAY: Duration = Duration::from_millis(75);
 const CLOSE_DELAY: Duration = Duration::from_millis(120);
-/// The bar's height: a 1px top border, 7.5px padding twice and the 32px group.
-const BAR_HEIGHT_PX: f32 = 48.0;
+/// The undocked bar's height: a 1px top border, 7.5px padding twice and the 32px group.
+const UNDOCKED_BAR_HEIGHT_PX: f32 = 48.0;
+/// The timings, memory, queries and models.
+const METRIC_COUNT: usize = 4;
+/// Below this width the docked bar cuts a route's name shorter.
+const SHORT_ROUTE_WIDTH: f32 = 400.0;
 /// `@2xl`, `@3xl`, `@4xl` container widths of the bar.
 pub const WIDTH_2XL: f32 = 672.0;
 pub const WIDTH_3XL: f32 = 768.0;
@@ -137,6 +141,11 @@ pub struct WebToolbar {
     page_bounds: Rc<Cell<Option<WebRect>>>,
     bar_width: Rc<Cell<f32>>,
     frame_corners: Rc<dyn Fn(Bounds<Pixels>) -> Corners<Pixels>>,
+    /// Drawn with the panel bars' shared controls (see [`Self::docked`]).
+    docked: bool,
+    /// Tests: how often the bar and its flyout were rendered.
+    #[cfg(any(test, feature = "test-support"))]
+    pub renders_for_test: usize,
     pinned: Option<PanelId>,
     hovered: Option<PanelId>,
     hover_task: Option<Task<()>>,
@@ -195,6 +204,9 @@ impl WebToolbar {
             page_bounds,
             bar_width: Rc::new(Cell::new(0.0)),
             frame_corners: Rc::new(|_| Corners::default()),
+            docked: false,
+            #[cfg(any(test, feature = "test-support"))]
+            renders_for_test: 0,
             pinned: None,
             hovered: None,
             hover_task: None,
@@ -227,6 +239,32 @@ impl WebToolbar {
     ) -> Self {
         self.frame_corners = Rc::new(corners);
         self
+    }
+
+    /// Draws the bar as a panel's bottom bar (`chrome::bar`), with a flyout in line with its
+    /// containers. A narrow one leaves out the versions and then whole metrics, never Orbit.
+    #[must_use]
+    pub const fn docked(mut self) -> Self {
+        self.docked = true;
+        self
+    }
+
+    /// The bar for its host's column. It is reused while only what is above it changes, so a page
+    /// that paints frames does not render the bar and an open flyout again.
+    pub fn element(bar: &Entity<Self>, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let style = gpui_kit::StyleRefinement::default()
+            .w_full()
+            .h(px(bar.read(cx).height()))
+            .flex_shrink_0();
+        bar.clone().cached(style).into_any_element()
+    }
+
+    const fn height(&self) -> f32 {
+        if self.docked {
+            chrome::BAR_HEIGHT_PX
+        } else {
+            UNDOCKED_BAR_HEIGHT_PX
+        }
     }
 
     /// Shows another tab of the store (the API panel keeps one per project).
@@ -485,9 +523,20 @@ impl WebToolbar {
 
     // ─── Flyout resize ──────────────────────────────────────────────────────
 
+    /// The flyout's distance from the page's edges, and from the bar's own.
+    const fn sheet_insets(&self) -> (f32, f32) {
+        if self.docked {
+            // The bar has the same inset above its containers.
+            (chrome::BAR_INSET_PX, 0.0)
+        } else {
+            (TOOLBAR_SHEET_INSET, TOOLBAR_SHEET_INSET)
+        }
+    }
+
     fn sync_available(&mut self) {
         let page = self.page_bounds.get().map_or(0.0, |bounds| bounds.height);
-        let available = (page - 2.0 * TOOLBAR_SHEET_INSET).floor().max(0.0);
+        let (edge, bar) = self.sheet_insets();
+        let available = (page - edge - bar).floor().max(0.0);
         if available > 0.0 {
             self.resize.available = available;
         }
@@ -567,42 +616,66 @@ impl WebToolbar {
 
     // ─── Render ─────────────────────────────────────────────────────────────
 
+    /// A container of bar items.
+    fn bar_group(&self) -> gpui_kit::Div {
+        if self.docked {
+            chrome::bar_group(&self.tokens)
+        } else {
+            chrome::toolbar_group(&self.tokens)
+        }
+    }
+
     /// A bar item: flat inside its group, a light fill on hover, a stronger one while open.
     fn bar_item(
         &self,
         id: PanelId,
         label: &str,
-        left_pad: f32,
-        shrink: bool,
         children: Vec<gpui_kit::AnyElement>,
         cx: &mut Context<'_, Self>,
     ) -> gpui_kit::AnyElement {
         let active = self.active() == Some(id);
         let fg = to_hsla(self.tokens.foreground);
-        let hover = hsla_alpha(self.tokens.foreground, 0.06);
-        let pressed = hsla_alpha(self.tokens.foreground, 0.10);
-        let mut item = h_flex()
-            .id(gpui_kit::SharedString::from(format!(
-                "laravel-toolbar-item-{}",
-                id.key()
-            )))
-            .test_support()
+        let element_id = gpui_kit::SharedString::from(format!("laravel-toolbar-item-{}", id.key()));
+        let item = if self.docked {
+            let state = if active {
+                chrome::BarButtonState::Open
+            } else {
+                chrome::BarButtonState::Idle
+            };
+            let item = chrome::bar_button(element_id, &self.tokens, state)
+                .line_height(px(chrome::XS_LINE_HEIGHT_PX));
+            // Orbit has only its mark, in the middle of a square.
+            if id == PanelId::Orbit {
+                item
+            } else {
+                item.px(px(8.0))
+            }
+        } else {
+            let hover = hsla_alpha(self.tokens.foreground, 0.06);
+            let pressed = hsla_alpha(self.tokens.foreground, 0.10);
+            h_flex()
+                .id(element_id)
+                .h(px(24.0))
+                .flex_shrink_0()
+                .items_center()
+                .pl(px(if id == PanelId::Request { 4.0 } else { 8.0 }))
+                .pr(px(8.0))
+                .rounded_full()
+                .cursor_pointer()
+                .font_weight(FontWeight::MEDIUM)
+                .hover(move |s| s.bg(hover))
+                .when(active, |item| item.bg(pressed))
+        };
+        item.test_support()
             .a11y_button(
                 format!("browser.laravel-toolbar.item.{}", id.key()),
                 label.to_owned(),
             )
-            .h(px(24.0))
-            .min_w_0()
-            .items_center()
             .gap(px(4.0))
-            .pl(px(left_pad))
-            .pr(px(8.0))
-            .rounded_full()
-            .cursor_pointer()
             .text_size(px(TEXT_PX))
-            .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
-            .hover(move |s| s.bg(hover))
+            // The route gives way before anything else.
+            .when(id == PanelId::Request, |item| item.min_w_0().flex_shrink(1.0))
             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                 if *hovered {
                     this.enter(id, cx);
@@ -612,12 +685,9 @@ impl WebToolbar {
             }))
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.toggle(id, cx);
-            }));
-        if active {
-            item = item.bg(pressed);
-        }
-        item = if shrink { item } else { item.flex_shrink_0() };
-        item.children(children).into_any_element()
+            }))
+            .children(children)
+            .into_any_element()
     }
 
     fn bar_icon(&self, concept: &'static str) -> gpui_kit::AnyElement {
@@ -641,7 +711,92 @@ impl WebToolbar {
             .into_any_element()
     }
 
-    fn render_bar(&self, cx: &mut Context<'_, Self>) -> gpui_kit::AnyElement {
+    /// An item's icon, with a dot while what is behind it needs a look.
+    fn bar_mark(&self, icon: gpui_kit::AnyElement, warned: bool) -> gpui_kit::AnyElement {
+        div()
+            .relative()
+            .child(icon)
+            .children(warned.then(|| {
+                div()
+                    .absolute()
+                    .top(px(-2.0))
+                    .right(px(-2.0))
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(to_hsla(self.tokens.warning))
+            }))
+            .into_any_element()
+    }
+
+    /// The bar, laid out for the width it gets: which parts it has depends on that.
+    fn render_bar(&self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+        let toolbar = cx.entity();
+        let last_width = self.bar_width.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let width = f32::from(bounds.size.width);
+                // An open panel chose its columns by the width before this one.
+                if last_width.replace(width) != width && toolbar.read(cx).active().is_some() {
+                    let toolbar = toolbar.downgrade();
+                    cx.defer(move |cx| {
+                        let _ = toolbar.update(cx, |_, cx| cx.notify());
+                    });
+                }
+                let mut bar = Self::fit_bar(&toolbar, width, window, cx);
+                bar.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                bar
+            },
+            |_, mut bar, window, cx| bar.paint(window, cx),
+        )
+        .size_full()
+    }
+
+    /// The bar with as many metrics as fit in `width`. They leave whole, the last one first; an
+    /// undocked bar keeps them all.
+    fn fit_bar(
+        toolbar: &Entity<Self>,
+        width: f32,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        let route_width = {
+            let characters = if width < SHORT_ROUTE_WIDTH {
+                12.0
+            } else {
+                18.0
+            };
+            let text = window.text_system();
+            let font = text.resolve_font(&window.text_style().font());
+            text.ch_advance(font, px(TEXT_PX))
+                .map_or(px(TEXT_PX * characters), |ch| ch * characters)
+        };
+        let mut metrics = METRIC_COUNT;
+        loop {
+            let mut bar =
+                toolbar.update(cx, |this, cx| this.bar_row(width, metrics, route_width, cx));
+            if metrics == 0 || !toolbar.read(cx).docked {
+                return bar;
+            }
+            let natural = bar.layout_as_root(
+                gpui_kit::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                window,
+                cx,
+            );
+            if f32::from(natural.width) <= width {
+                return bar;
+            }
+            metrics -= 1;
+        }
+    }
+
+    /// The bar's row for `width`, with its first `metrics` metrics.
+    fn bar_row(
+        &self,
+        width: f32,
+        metrics: usize,
+        route_width: Pixels,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::AnyElement {
         let tokens = &self.tokens;
         let tab = self.store.tab(&self.tab_key);
         let selected = tab.and_then(|tab| tab.shown_data());
@@ -650,14 +805,14 @@ impl WebToolbar {
             let row = tab.shown_row()?;
             Some(summarize(row, selected))
         });
-        let wide = self.bar_width.get() >= WIDTH_2XL;
 
-        let mut left = chrome::toolbar_group(tokens).min_w_0();
+        let mut left = self
+            .bar_group()
+            .min_w_0()
+            .when(self.docked, |group| group.flex_auto().overflow_hidden());
         left = left.child(self.bar_item(
             PanelId::Requests,
             "Requests on this page",
-            8.0,
-            false,
             vec![
                 self.bar_icon("superhero/list.svg"),
                 self.bar_text(format_count(history_len as f64), false),
@@ -665,188 +820,172 @@ impl WebToolbar {
             cx,
         ));
         if let Some(summary) = &summary {
+            let route = self.bar_text(
+                summary
+                    .route_name
+                    .clone()
+                    .unwrap_or_else(|| "Unnamed route".to_owned()),
+                true,
+            );
             left = left.child(self.bar_item(
                 PanelId::Request,
                 "Request details",
-                4.0,
-                true,
                 vec![
-                    parts::status_badge(tokens, summary.status),
-                    parts::method_badge(tokens, &summary.method),
-                    self.bar_text(
-                        summary.route_name.clone().unwrap_or_else(|| "Unnamed route".to_owned()),
-                        true,
-                    ),
-                ],
+                        parts::status_badge(tokens, summary.status),
+                        parts::method_badge(tokens, &summary.method),
+                        div()
+                            .min_w_0()
+                            .when(self.docked, |route| route.max_w(route_width))
+                            .child(route)
+                            .into_any_element(),
+                    ],
                 cx,
             ));
         }
 
-        let mut row = h_flex()
+        let row = if self.docked {
+            chrome::bar(tokens, chrome::BarEdge::Bottom)
+        } else {
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(6.0))
+                .py(px(7.5))
+                .border_t_1()
+                .border_color(to_hsla(tokens.shell_divider))
+        };
+        let mut row = row
             .id("laravel-toolbar-bar")
             .test_support()
             .a11y_group("browser.laravel-toolbar.bar", "Laravel toolbar")
-            .w_full()
             .overflow_hidden()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(6.0))
-            .py(px(7.5))
-            .border_t_1()
-            .border_color(to_hsla(tokens.shell_divider))
             .child(left);
 
-        if let Some(data) = selected {
-            let issues = has_query_issues(data);
-            let database_icon = div()
-                .relative()
-                .child(self.bar_icon("superhero/database.svg"))
-                .children(issues.then(|| {
-                    div()
-                        .absolute()
-                        .top(px(-2.0))
-                        .right(px(-2.0))
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(to_hsla(tokens.warning))
-                }))
-                .into_any_element();
-            let stats = chrome::toolbar_group(tokens)
-                .flex_shrink_0()
-                .child(self.bar_item(
-                    PanelId::Timings,
-                    "Timings",
-                    8.0,
-                    false,
-                    vec![
-                        self.bar_icon("superhero/timer.svg"),
-                        self.bar_text(format_ms(model::wall_time_ms(data)), false),
-                    ],
-                    cx,
-                ))
-                .child(self.bar_item(
-                    PanelId::Memory,
-                    "Memory",
-                    8.0,
-                    false,
-                    vec![
-                            self.bar_icon("superhero/memory.svg"),
-                            self.bar_text(
-                                model::str_at(
-                                    data,
-                                    &["profiler", "total_allocated_memory", "formattedValue"],
-                                )
-                                .unwrap_or("–")
-                                .to_owned(),
-                                false,
-                            ),
-                        ],
-                    cx,
-                ))
-                .child(self.bar_item(
-                    PanelId::Database,
-                    "Database queries",
-                    8.0,
-                    false,
-                    vec![
-                        database_icon,
-                        self.bar_text(
-                            format_count(
-                                model::at(data, &["queries", "queries"])
-                                    .and_then(serde_json::Value::as_array)
-                                    .map_or(0, Vec::len) as f64,
-                            ),
-                            false,
-                        ),
-                    ],
-                    cx,
-                ))
-                .child(self.bar_item(
-                    PanelId::Models,
-                    "Eloquent models",
-                    8.0,
-                    false,
-                    vec![
-                        self.bar_icon("superhero/package.svg"),
-                        self.bar_text(format_count(model_count(data) as f64), false),
-                    ],
-                    cx,
-                ));
-            row = row.child(stats);
+        if let Some(data) = selected
+            && metrics > 0
+        {
+            row = row.child(
+                self.bar_group()
+                    .children(self.metric_items(data, metrics, cx)),
+            );
         }
 
         let mut right = h_flex()
             .ml_auto()
             .flex_shrink_0()
             .items_center()
-            .gap(px(8.0));
+            .gap(px(if self.docked {
+                chrome::BAR_INSET_PX
+            } else {
+                8.0
+            }));
+        let mut has_right = false;
         // The idle entry shows for any page Orbit could serve; nothing is asked until the user
         // loads controls from its panel.
         if self.orbit.is_eligible() {
-            let warned = self.orbit.has_warnings();
-            let icon = div()
-                .relative()
-                .child(orbit::orbit_icon(tokens))
-                .children(warned.then(|| {
-                    div()
-                        .absolute()
-                        .top(px(-2.0))
-                        .right(px(-2.0))
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(to_hsla(tokens.warning))
-                }))
-                .into_any_element();
-            right = right.child(chrome::toolbar_group(tokens).child(self.bar_item(
+            has_right = true;
+            let icon = self.bar_mark(orbit::orbit_icon(tokens), self.orbit.has_warnings());
+            right = right.child(self.bar_group().child(self.bar_item(
                 PanelId::Orbit,
                 "Orbit",
-                8.0,
-                false,
                 vec![icon],
                 cx,
             )));
         }
-        if let (Some(data), true) = (selected, wide) {
-            let app = model::framework(Some(data));
-            let php_version = model::str_at(data, &["php", "version"]);
-            let short = |version: Option<&str>| {
-                version.map_or_else(
-                    || "–".to_owned(),
-                    |v| v.split('.').take(2).collect::<Vec<_>>().join("."),
-                )
-            };
-            let mut content = Vec::new();
-            if app.name == "Symfony" {
-                content.push(parts::brand_icon(tokens, parts::Brand::Symfony));
-            } else if app.is_laravel {
-                content.push(parts::brand_icon(tokens, parts::Brand::Laravel));
-            }
-            content.push(self.bar_text(short(app.version.as_deref()), true));
-            content.push(self.bar_text("·", true));
-            content.push(parts::brand_icon(tokens, parts::Brand::Php));
-            content.push(self.bar_text(short(php_version), true));
-            right = right.child(chrome::toolbar_group(tokens).child(self.bar_item(
-                PanelId::Environment,
-                &format!("{} and PHP", app.name),
-                8.0,
-                false,
-                content,
-                cx,
-            )));
+        if let (Some(data), true) = (selected, width >= WIDTH_2XL) {
+            has_right = true;
+            right = right.child(self.bar_group().child(self.environment_item(data, cx)));
         }
-        row = row.child(right);
+        row.when(has_right, |row| row.child(right))
+            .into_any_element()
+    }
 
-        let width = self.bar_width.clone();
-        row.child(
-            canvas(
-                move |bounds, _window, _cx| width.set(f32::from(bounds.size.width)),
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .size_full(),
+    /// The first `count` metrics of a request.
+    fn metric_items(
+        &self,
+        data: &ToolbarData,
+        count: usize,
+        cx: &mut Context<'_, Self>,
+    ) -> Vec<gpui_kit::AnyElement> {
+        let memory = model::str_at(
+            data,
+            &["profiler", "total_allocated_memory", "formattedValue"],
         )
-        .relative()
-        .into_any_element()
+        .unwrap_or("–")
+        .to_owned();
+        let queries = model::at(data, &["queries", "queries"])
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        let metrics: [_; METRIC_COUNT] = [
+            (
+                PanelId::Timings,
+                "Timings",
+                self.bar_icon("superhero/timer.svg"),
+                format_ms(model::wall_time_ms(data)),
+            ),
+            (
+                PanelId::Memory,
+                "Memory",
+                self.bar_icon("superhero/memory.svg"),
+                memory,
+            ),
+            (
+                PanelId::Database,
+                "Database queries",
+                self.bar_mark(
+                    self.bar_icon("superhero/database.svg"),
+                    has_query_issues(data),
+                ),
+                format_count(queries as f64),
+            ),
+            (
+                PanelId::Models,
+                "Eloquent models",
+                self.bar_icon("superhero/package.svg"),
+                format_count(model_count(data) as f64),
+            ),
+        ];
+        metrics
+            .into_iter()
+            .take(count)
+            .map(|(id, label, icon, value)| {
+                self.bar_item(id, label, vec![icon, self.bar_text(value, false)], cx)
+            })
+            .collect()
+    }
+
+    /// The versions of the framework and PHP.
+    fn environment_item(
+        &self,
+        data: &ToolbarData,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::AnyElement {
+        let tokens = &self.tokens;
+        let app = model::framework(Some(data));
+        let php_version = model::str_at(data, &["php", "version"]);
+        let short = |version: Option<&str>| {
+            version.map_or_else(
+                || "–".to_owned(),
+                |v| v.split('.').take(2).collect::<Vec<_>>().join("."),
+            )
+        };
+        let mut content = Vec::new();
+        if app.name == "Symfony" {
+            content.push(parts::brand_icon(tokens, parts::Brand::Symfony));
+        } else if app.is_laravel {
+            content.push(parts::brand_icon(tokens, parts::Brand::Laravel));
+        }
+        content.push(self.bar_text(short(app.version.as_deref()), true));
+        content.push(self.bar_text("·", true));
+        content.push(parts::brand_icon(tokens, parts::Brand::Php));
+        content.push(self.bar_text(short(php_version), true));
+        self.bar_item(
+            PanelId::Environment,
+            &format!("{} and PHP", app.name),
+            content,
+            cx,
+        )
     }
 
     /// The floating sheet over the page, inset like the bar's groups.
@@ -868,7 +1007,8 @@ impl WebToolbar {
             PanelId::Orbit => self.render_orbit_panel(window, cx),
             PanelId::Environment => self.render_environment_panel(window, cx),
         };
-        let inset = TOOLBAR_SHEET_INSET;
+        let docked = self.docked;
+        let (inset, bar_inset) = self.sheet_insets();
         let sheet = div()
             .id("laravel-toolbar-sheet")
             .test_support()
@@ -880,7 +1020,7 @@ impl WebToolbar {
             .absolute()
             .left(px(inset))
             .right(px(inset))
-            .bottom(px(inset))
+            .bottom(px(bar_inset))
             .h(px(height))
             .overflow_hidden()
             .rounded(px(12.0))
@@ -889,10 +1029,11 @@ impl WebToolbar {
             .bg(to_hsla(tokens.shell_card))
             .text_color(to_hsla(tokens.foreground))
             .shadow_lg()
-            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                 if *hovered {
                     this.stay();
-                } else if this.pinned.is_none() {
+                } else if docked || this.pinned.is_none() {
+                    // Docked, a pinned panel comes back from under the one hovered over it.
                     this.leave(cx);
                 }
             }))
@@ -905,7 +1046,7 @@ impl WebToolbar {
                 .left_0()
                 .right_0()
                 .bottom(relative(1.0))
-                .h(px(height + 2.0 * inset))
+                .h(px(height + inset + bar_inset))
                 .child(sheet),
         )
         .with_priority(3)
@@ -1107,6 +1248,9 @@ impl WebToolbar {
             },
         );
         self._subscriptions.push(subscription);
+        // The bar is reused until it is notified: the field's caret and selection change with it.
+        self._subscriptions
+            .push(cx.observe(&input, |_, _, cx| cx.notify()));
         self.search = Some(input.clone());
         input
     }
@@ -1114,6 +1258,10 @@ impl WebToolbar {
 
 impl Render for WebToolbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.renders_for_test += 1;
+        }
         self.sync_available();
         let corners = self.frame_corners.clone();
         let fill = to_hsla(self.tokens.shell_card);
@@ -1141,7 +1289,7 @@ impl Render for WebToolbar {
             .relative()
             .flex_shrink_0()
             .w_full()
-            .h(px(BAR_HEIGHT_PX))
+            .h(px(self.height()))
             .child(background)
             .child(bar)
             .children(sheet)

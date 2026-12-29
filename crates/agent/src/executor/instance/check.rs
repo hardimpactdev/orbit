@@ -25,7 +25,9 @@ use orbit_proto::{
 };
 use serde_json::{Value, json};
 
-use super::{Context, WORKSPACE, conn, container_name, git_at, in_workspace, parse, project_of};
+use super::{
+    Context, WORKSPACE, build_jobs, conn, container_name, git_at, in_workspace, parse, project_of,
+};
 use crate::executor::cancellation;
 
 /// `runuser`'s own path.
@@ -109,12 +111,15 @@ struct Instance<'a> {
     /// The container and user Git reads as; `None` reads on this machine (tests).
     at: Option<At>,
     profile: String,
+    /// The container's `CARGO_BUILD_JOBS` ([`build_jobs`]).
+    jobs: u64,
     exec: &'a Exec<'a>,
 }
 
 impl Steps for Instance<'_> {
     fn resolve(&self, application: &str) -> Result<(String, String), ActionError> {
         let argv = agent_argv(
+            self.jobs,
             task_check::RESOLVE,
             &["orbit-resolve", self.workspace, application],
         );
@@ -192,7 +197,7 @@ impl Steps for Instance<'_> {
         command: &str,
         timeout: Duration,
     ) -> Result<(i64, Vec<u8>), ActionError> {
-        let argv = agent_argv(LAUNCH, &["orbit-check", &self.profile, "status"]);
+        let argv = agent_argv(self.jobs, LAUNCH, &["orbit-check", &self.profile, "status"]);
         let ran = (self.exec)(
             &argv,
             folder,
@@ -209,7 +214,7 @@ impl Steps for Instance<'_> {
     }
 
     fn report_file(&self) -> Result<Option<String>, ActionError> {
-        let argv = agent_argv(task_check::REPORT_FILE, &["orbit-report"]);
+        let argv = agent_argv(self.jobs, task_check::REPORT_FILE, &["orbit-report"]);
         let ran = (self.exec)(
             &argv,
             "/",
@@ -223,7 +228,11 @@ impl Steps for Instance<'_> {
 
     fn read_report(&self, path: &str) -> Option<Vec<u8>> {
         let limit = REPORT_BYTES + 1;
-        let argv = agent_argv(REPORT_READ, &["orbit-report", path, &limit.to_string()]);
+        let argv = agent_argv(
+            self.jobs,
+            REPORT_READ,
+            &["orbit-report", path, &limit.to_string()],
+        );
         match (self.exec)(
             &argv,
             "/",
@@ -242,7 +251,7 @@ impl Steps for Instance<'_> {
     }
 
     fn remove_report(&self, path: &str) {
-        let argv = agent_argv(REPORT_REMOVE, &["orbit-report", path]);
+        let argv = agent_argv(self.jobs, REPORT_REMOVE, &["orbit-report", path]);
         if !matches!(
             (self.exec)(
                 &argv,
@@ -265,14 +274,14 @@ pub(super) fn runtime_profile(prefix: &str) -> String {
     format!("/etc/profile.d/90-{prefix}-runtime.sh")
 }
 
-/// `runuser` into `agent` with its groups and a fresh environment of Conn Server's unit variables and `agent`'s names.
-/// The program to run follows.
-pub(super) fn agent_prefix() -> Vec<String> {
+/// `runuser` into `agent` with its groups and a fresh environment of Conn Server's unit variables and `agent`'s names,
+/// in a container that builds with `jobs`. The program to run follows.
+pub(super) fn agent_prefix(jobs: u64) -> Vec<String> {
     let mut argv: Vec<String> = [RUNUSER, "-u", "agent", "--", "/usr/bin/env", "-i"]
         .map(str::to_owned)
         .into();
     argv.extend(
-        conn::check_environment()
+        conn::check_environment(jobs)
             .into_iter()
             .chain([
                 ("USER", "agent".to_owned()),
@@ -285,8 +294,8 @@ pub(super) fn agent_prefix() -> Vec<String> {
 }
 
 /// [`agent_prefix`], then `/bin/bash -ec script args`.
-pub(super) fn agent_argv(script: &str, args: &[&str]) -> Vec<String> {
-    let mut argv = agent_prefix();
+pub(super) fn agent_argv(jobs: u64, script: &str, args: &[&str]) -> Vec<String> {
+    let mut argv = agent_prefix(jobs);
     argv.extend(["/bin/bash", "-ec", script].map(str::to_owned));
     argv.extend(args.iter().map(|arg| (*arg).to_owned()));
     argv
@@ -344,6 +353,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         workspace: WORKSPACE,
         at: Some(git_at(&project, &name)?),
         profile: runtime_profile(&ctx.roles.prefix),
+        jobs: build_jobs::read(&Local::default(), &project, &name)?,
         exec: &exec,
     };
     task_check::check(&instance, &order).map(|checked| json!(checked))
@@ -512,6 +522,7 @@ mod tests {
     fn check_with(workspace: &Path, profile: &str, order: &Check) -> Result<Checked, ActionError> {
         let workspace = workspace.to_str().unwrap();
         let instance = Instance {
+            jobs: 2,
             workspace,
             at: None,
             profile: profile.to_owned(),
@@ -710,11 +721,21 @@ mod tests {
             std::os::unix::fs::symlink("/bin/true", path).unwrap();
         }
         let script = r#"test -z "${MODEL_KEY:-}"
-test "$CARGO_BUILD_JOBS" = 2
 test ! -v LIBSQLITE3_FLAGS
 test "$(command -v cargo)" = "$HOME/.cargo/bin/cargo"
-printf '%s %s' "$PATH" "$(command -v tool)""#;
-        for managed in [false, true] {
+printf '%s %s %s' "$CARGO_BUILD_JOBS" "$PATH" "$(command -v tool)""#;
+        for (managed, memory, cpus, jobs) in [
+            (false, "8GiB", "4", "2"),
+            (false, "12GiB", "8", "4"),
+            // The profile stays from here on.
+            (true, "8GiB", "4", "2"),
+            (true, "16GiB", "8", "6"),
+            (true, "24GiB", "8", "8"),
+            (true, "24GiB", "4", "4"),
+        ] {
+            let limits = [("limits.memory", memory), ("limits.cpu", cpus)]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()));
+            let build_jobs = super::build_jobs::from_config(&limits.into()).unwrap();
             if managed {
                 std::fs::write(
                     &profile,
@@ -722,7 +743,11 @@ printf '%s %s' "$PATH" "$(command -v tool)""#;
                 )
                 .unwrap();
             }
-            let mut argv = agent_argv(LAUNCH, &["orbit-check", profile.to_str().unwrap()]);
+            let mut argv = agent_argv(
+                build_jobs,
+                LAUNCH,
+                &["orbit-check", profile.to_str().unwrap()],
+            );
             argv[6] = format!("HOME={}", home.display());
             let ExecOutput {
                 code, stdout: raw, ..
@@ -737,6 +762,8 @@ printf '%s %s' "$PATH" "$(command -v tool)""#;
             .unwrap();
             assert_eq!(code, 0);
             let output = String::from_utf8(raw).unwrap();
+            let (got, output) = output.split_once(' ').unwrap();
+            assert_eq!(got, jobs, "{memory} {cpus}");
             let (path, tool) = output.rsplit_once(' ').unwrap();
             assert!(path.split(':').all(|dir| Path::new(dir).is_absolute()));
             assert!(path.contains("/opt/orbit-runtime/bin:") && path.contains("/.bun/bin:"));
@@ -876,7 +903,7 @@ printf '%s %s' "$PATH" "$(command -v tool)""#;
 
     #[test]
     fn every_exec_runs_as_agent_with_its_groups_and_conn_servers_unit_environment_only() {
-        let argv = agent_argv(LAUNCH, &["orbit-check", &runtime_profile("orbit")]);
+        let argv = agent_argv(6, LAUNCH, &["orbit-check", &runtime_profile("orbit")]);
         // `runuser -u` opens agent's session with its supplementary groups; no group option narrows them.
         assert_eq!(
             argv[..6],
@@ -900,7 +927,7 @@ printf '%s %s' "$PATH" "$(command -v tool)""#;
                 "HOME=/home/agent",
                 "XDG_RUNTIME_DIR=/run/user/2750",
                 "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-                "CARGO_BUILD_JOBS=2",
+                "CARGO_BUILD_JOBS=6",
                 "USER=agent",
                 "LOGNAME=agent",
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -1042,6 +1069,7 @@ ln -sf "$PWD/report.json" "$ORBIT_CHECK_REPORT_PATH""#,
         };
         let run_in_incus_7_8 = |order: &Check| {
             let instance = Instance {
+                jobs: 2,
                 workspace: ws.to_str().unwrap(),
                 at: None,
                 profile: "/nonexistent/runtime.sh".to_owned(),

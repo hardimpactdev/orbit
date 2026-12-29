@@ -107,7 +107,21 @@ An Operation that is on the node or names it in its input refuses the rename unt
 | `devices` | boolean or `null` | off | macOS only, Hub authority only. Offers the Mac's simulators and emulators to grant holders, whether `remote_control` is on or off. The Hub applies it by itself and installs the Tools it needs. `409 devices.port_in_use` while an Instance holds port `3790`. |
 | `devices_allow_agents` | boolean or `null` | off | macOS only, Hub authority only. Lets [agents in Linux Instances](/concepts/instance-devices) use the devices this Mac offers. Turning it off ends agent access only. |
 | `task_instances` | boolean or `null` | unset | Opts a Linux `app-dev` node into running Orbit task Instances (`true` enables admission, `false` disables it, `null` clears the override). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Hub immediately without [`node:converge`](/api/node/converge) and never stops existing running Instances. |
-| `task_slots` | integer or `null` | unset | Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting onto it; feature Instances, default Instances and sleeping task Instances never count (`1` to `64`, or `null` to clear). Feature Instances do not count against `task_slots`; the [idle sleep](/concepts/sleep-transfer-and-logs) timer bounds them. Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Hub immediately without [`node:converge`](/api/node/converge); lowering the cap only governs future admissions and never stops existing running Instances. |
+| `task_slots` | integer or `null` | unset | The task slots of this node (`1` to `64`, or `null` to clear). See [how slots are counted](#task-slots). Feature Instances never count; the [idle sleep](/concepts/sleep-transfer-and-logs) timer bounds them. Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Hub immediately without [`node:converge`](/api/node/converge); lowering the cap only governs future admissions and never stops existing running Instances. |
+
+### Task slots
+
+A Linux task Instance takes `2` slots when its Project has a [`nested_fleet`](/api/project/update), else `1`. A nested fleet runs a container and the fleet inside it, which needs about twice the memory and CPU. The weight follows the Project's setting, so no separate setting exists.
+
+| Counts against `task_slots` | In `task_slots_used` |
+| --- | --- |
+| Awake task Instances, also while they are created or destroyed | Yes |
+| Sleeping task Instances with a pending wake | No |
+| Task Instances on their way to this node with [`instance:transfer`](/api/instance/transfer) | No |
+
+A start, wake, transfer or relocation goes ahead only when the slots it needs fit beside all of these. With `task_slots: 4`, a node runs two task Instances of nested-fleet Projects, or one of them and two others, or four others. With `task_slots: 1`, it runs none of a nested-fleet Project, and such a start waits for a node with room.
+
+Sleeping task Instances without a pending wake, feature Instances, default Instances and macOS VMs never count. `task_slots_used` in [`node:show`](/api/node/show) and [`node:list`](/api/node/list) can therefore be lower than what admission counts while a wake or transfer is pending.
 
 Mailpit has no per-node settings. The fleet runs one, on the node with the [`mail-dev`](/concepts/nodes-and-roles#roles) role, on fixed ports: SMTP on `1025` and the web UI on `8026`.
 
