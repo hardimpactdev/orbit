@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::api::tests::{TestState, call, finished, instance_on, state};
+use crate::api::tests::{SERVING_IP, TestState, call, finished, instance_on, state};
 use crate::bus::fake::Agent;
 use crate::live_bus::{LiveBus, eventually, identity};
 use crate::presence::Transport;
 use crate::realtime::drain;
+use crate::vpn::zone::{Answer, Zone};
 use crate::{AppState, access, bus_link, db, vpn};
 
 const SECRET: &str = "synthetic-private-value";
@@ -315,6 +316,169 @@ async fn a_live_log_outlives_the_rename_of_its_node(app: Application) {
     next(2).await;
 }
 
+/// A request to `path` from `peer` whose `body` comes only once `release` says so. `reading` hears that its handler waits for it, so
+/// that whoever sent it is authorized by then.
+async fn paused(
+    app: &Application,
+    (method, path, peer): (Method, &str, [u8; 4]),
+    body: Value,
+    reading: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> (StatusCode, Value) {
+    use tower::ServiceExt as _;
+    let body = futures::stream::once(async move {
+        reading.send(()).unwrap();
+        release.await.unwrap();
+        Ok::<_, std::io::Error>(body.to_string())
+    });
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from_stream(body))
+        .unwrap();
+    let peer = axum::extract::ConnectInfo(std::net::SocketAddr::from((peer, 0)));
+    request.extensions_mut().insert(peer);
+    let answered = app.clone().into_router().oneshot(request).await.unwrap();
+    let status = answered.status();
+    let bytes = axum::body::to_bytes(answered.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// A request that was let in for one node waits for the rest of itself while the node gets another name and a new node takes the
+/// former one. It does nothing to the new node, whoever sent it. The same request sent now is another matter.
+#[laravel::test(app = with_fake_agent)]
+async fn a_request_that_waited_through_a_rename_never_reaches_the_next_node(app: Application) {
+    let s = state(&app).await;
+    let agent = Arc::clone(s.bus.agent().unwrap());
+    let now = Utc::now();
+    let laptop = [10, 44, 0, 13];
+    db::access::insert_operator_node("laptop", "10.44.0.13", "macos", now)
+        .await
+        .unwrap();
+    let enroll = async |address: String| {
+        db::insert_node("web", "web", &[], now).await.unwrap();
+        db::access::set_address("web", Some(&address))
+            .await
+            .unwrap();
+        let key = agent.seal_key("web");
+        db::record_seal_key("web", &key).await.unwrap();
+        crate::presence::test_seen("web", "0.1.0", now)
+            .await
+            .unwrap();
+        db::node_ids::require("web").await.unwrap()
+    };
+    let ping = json!({"kind": action::PING, "params": {}});
+    let actions = "/api/v1/nodes/web/actions";
+    let role = json!({"role": "app-prod"});
+    // The first has a grant to the node that was there, and none to the next. The Hub may do anything to either.
+    for (n, (method, path, peer, body)) in [
+        (Method::POST, actions, laptop, ping.clone()),
+        (Method::POST, actions, SERVING_IP.octets(), ping.clone()),
+        (
+            Method::POST,
+            "/api/v1/nodes/web/roles",
+            SERVING_IP.octets(),
+            role,
+        ),
+        (
+            Method::PATCH,
+            "/api/v1/nodes/web",
+            SERVING_IP.octets(),
+            json!({"tags": ["late"]}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let first = match db::node_ids::find("web").await.unwrap() {
+            Some(node) => node,
+            None => enroll(format!("10.44.0.{}", 60 + n)).await,
+        };
+        if peer == laptop {
+            db::access::add_grant("laptop", "web", now).await.unwrap();
+        }
+        let operations = crate::api::tests::operation_count().await;
+        let runs = agent.runs().len();
+        let (reading, authorized) = tokio::sync::oneshot::channel();
+        let (go, release) = tokio::sync::oneshot::channel();
+        let request = paused(&app, (method, path, peer), body, reading, release);
+        let handoff = async {
+            authorized.await.unwrap();
+            let name = format!("edge-{n}");
+            agent.renamed("web", &name);
+            let (status, res) = rename(&s, "web", &name).await;
+            assert_eq!(status, StatusCode::OK, "{res}");
+            let next = enroll(format!("10.44.0.{}", 40 + n)).await;
+            assert_ne!(next, first);
+            go.send(()).unwrap();
+            next
+        };
+        let ((status, res), next) = tokio::join!(request, handoff);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {res}");
+        assert_eq!(res["error"]["code"], "not_found", "{path}");
+        assert_eq!(
+            crate::api::tests::operation_count().await,
+            operations,
+            "{path}"
+        );
+        assert_eq!(agent.runs().len(), runs, "{path}");
+        let untouched = db::get_node("web").await.unwrap().unwrap();
+        assert_eq!(untouched.id, next);
+        assert!(untouched.tags.is_empty() && untouched.roles.is_empty());
+
+        // The grant is still the first node's.
+        let name = format!("edge-{n}");
+        assert_eq!(
+            db::access::has_grant("laptop", &name).await.unwrap(),
+            peer == laptop
+        );
+        assert!(!db::access::has_grant("laptop", "web").await.unwrap());
+    }
+    // Whoever asks now means the node that has the name now.
+    let id = self::ping(&s, "web").await;
+    assert_eq!(finished(&s, &id).await["status"], "succeeded");
+}
+
+/// The name of a node is free for another one only for who asks after it was given up.
+#[laravel::test(app = with_fake_agent)]
+async fn a_request_that_waited_does_not_take_the_name_either(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    for (node, address) in [("web", "10.44.0.31"), ("other", "10.44.0.32")] {
+        db::insert_node(node, node, &[], now).await.unwrap();
+        db::access::set_address(node, Some(address)).await.unwrap();
+    }
+    let device =
+        json!({"name": "web", "agent": false, "platform": "ios", "wireguard_ip": "10.44.0.50"});
+    for (method, path, body, code) in [
+        (Method::POST, "/api/v1/nodes", device, "node.exists"),
+        (
+            Method::PATCH,
+            "/api/v1/nodes/other",
+            json!({"name": "web"}),
+            "validation.failed",
+        ),
+    ] {
+        let (reading, authorized) = tokio::sync::oneshot::channel();
+        let (go, release) = tokio::sync::oneshot::channel();
+        let target = (method, path, SERVING_IP.octets());
+        let request = paused(&app, target, body, reading, release);
+        let given_up = async {
+            authorized.await.unwrap();
+            assert_eq!(rename(&s, "web", "edge").await.0, StatusCode::OK);
+            go.send(()).unwrap();
+        };
+        let ((_, res), ()) = tokio::join!(request, given_up);
+        assert_eq!(res["error"]["code"], code, "{res}");
+        assert_eq!(db::node_ids::find("web").await.unwrap(), None);
+        assert_eq!(rename(&s, "edge", "web").await.0, StatusCode::OK);
+    }
+}
+
 /// Each row of every table, as SQL writes its values.
 async fn records() -> std::collections::BTreeMap<String, Vec<String>> {
     let read = async |query: String| -> Vec<String> {
@@ -434,6 +598,14 @@ async fn a_rename_writes_the_name_and_nothing_else(app: Application) {
     assert_eq!(s.presence.connection("edge"), connection);
 }
 
+fn with_fake_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new(|_, _| Ok(json!({})));
+        let bus = crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix);
+        state.bus = Arc::new(bus.with_agent(agent));
+    })
+}
+
 fn vpn_agent() -> Application {
     crate::app::testing_with(|state| {
         let agent = Agent::new(|kind, params| match kind {
@@ -475,6 +647,39 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
             .await
             .unwrap();
     }
+    // `services` answers `reverb.orbit`, and a Cluster's Router everything below `lab`.
+    db::insert_node("services", "services", &[], now)
+        .await
+        .unwrap();
+    db::access::set_address("services", Some("10.44.0.34"))
+        .await
+        .unwrap();
+    db::set_role("services", "websocket", "active", now)
+        .await
+        .unwrap();
+    let fields = db::clusters::Fields {
+        name: "Lab".into(),
+        tld: Some("lab".into()),
+    };
+    let router = crate::vpn::zone::ClusterAnswer {
+        cluster_id: db::clusters::insert(&fields, now).await.unwrap(),
+        tld: fields.tld,
+        names: vec![],
+        router_address: [10, 44, 0, 34].into(),
+    };
+    db::vpn::set_cluster_answer(&router, now).await.unwrap();
+    for domain in ["shop.example.com", "api.edge.orbit"] {
+        db::sql(
+            "INSERT INTO routes (node, domain, publication, status, created_at, updated_at)
+             VALUES ((SELECT id FROM nodes WHERE name = 'sibling'), ?1, 'private', 'active', ?2, ?2)",
+        )
+        .unwrap()
+        .bind(domain)
+        .bind(db::ts(now))
+        .statement()
+        .await
+        .unwrap();
+    }
     let body = json!({"address": "10.44.0.1/24"});
     let (status, res) = call(&s, Method::PATCH, "/api/v1/vpn", Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{res}");
@@ -489,12 +694,37 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
         sent.unwrap().params["dns"].clone()
     };
     let domain = db::vpn::settings().await.unwrap().unwrap().domain;
-    let names = |zone: &Value, node: &str| {
-        let record = zone["records"][format!("{node}.{domain}")].clone();
-        (record, zone["suffixes"][node].clone())
+    assert_eq!(domain, "orbit");
+    // What a machine that asks the DNS server gets, as the server finds it.
+    let answer = |zone: &Value, name: &str| {
+        let zone: Zone = serde_json::from_value(zone.clone()).unwrap();
+        zone.answer(name, true, [10, 44, 0, 250].into())
     };
-    let (at, sibling) = (json!("10.44.0.31"), json!("10.44.0.33"));
-    assert_eq!(names(&zone(), "web").1, at, "{}", zone());
+    let own = |node: &str| {
+        [
+            format!("{node}.orbit"),
+            format!("site.{node}.orbit"),
+            format!("site.{node}"),
+        ]
+    };
+    let (at, sibling) = (
+        Answer::Address([10, 44, 0, 31].into()),
+        Answer::Address([10, 44, 0, 33].into()),
+    );
+    let before = zone();
+    for name in own("web") {
+        assert_eq!(answer(&before, &name), at, "{name}: {before}");
+    }
+    let theirs = [
+        "sibling.orbit",
+        "site.sibling.orbit",
+        "shop.example.com",
+        "api.edge.orbit",
+    ];
+    for name in theirs {
+        assert_eq!(answer(&before, name), sibling, "{name}: {before}");
+    }
+    assert_eq!(answer(&before, "edge.orbit"), Answer::Forward);
 
     drain(&s, |_, _| std::future::ready(true)).await;
     let (orders, operations) = (
@@ -502,8 +732,19 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
         crate::api::tests::operation_count().await,
     );
     // One is refused before the transaction, and one ends within it, after the name was written.
-    let (status, res) = rename(&s, "web", "Sibling").await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    for (name, refusal, code) in [
+        ("Sibling", 422, "validation.failed"),
+        // The private DNS has no such name.
+        ("web_2", 422, "validation.failed"),
+        ("web-", 422, "validation.failed"),
+        // It answers these for others, though no Route or record says so.
+        ("reverb", 409, "node.name_conflict"),
+        ("Lab", 409, "node.name_conflict"),
+    ] {
+        let (status, res) = rename(&s, "web", name).await;
+        assert_eq!(status.as_u16(), refusal, "{name}: {res}");
+        assert_eq!(res["error"]["code"], code, "{name}: {res}");
+    }
     db::sql(
         "CREATE TRIGGER refuses AFTER UPDATE OF name ON nodes BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
     )
@@ -536,8 +777,8 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
     assert_eq!(agent.runs().len(), orders);
     assert_eq!(crate::api::tests::operation_count().await, operations);
 
-    agent.renamed("web", "edge");
-    let (status, res) = rename(&s, "web", "edge").await;
+    agent.renamed("web", "Edge");
+    let (status, res) = rename(&s, "web", "Edge").await;
     assert_eq!(status, StatusCode::OK, "{res}");
     let filter = db::OperationFilter {
         node: Some("vpn"),
@@ -549,9 +790,16 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
     let push = finished(&s, &push[0].1.id.to_string()).await;
     assert_eq!(push["status"], "succeeded", "{push}");
     let zone = zone();
-    assert_eq!(names(&zone, "edge").1, at, "{zone}");
-    assert_eq!(names(&zone, "web"), (Value::Null, Value::Null), "{zone}");
-    assert_eq!(names(&zone, "sibling").1, sibling);
+    for name in own("Edge") {
+        assert_eq!(answer(&zone, &name), at, "{name}: {zone}");
+    }
+    for name in own("web") {
+        assert_eq!(answer(&zone, &name), Answer::Forward, "{name}: {zone}");
+    }
+    // Its own Routes, one of them below the new name, are the sibling's as before.
+    for name in theirs {
+        assert_eq!(answer(&zone, name), sibling, "{name}: {zone}");
+    }
 
     events.clear();
     drain(&s, |subject, payload| {
@@ -566,6 +814,6 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
     assert_eq!(nodes[0].0, "orbit.events.node.deleted");
     assert_eq!(nodes[0].1["data"], json!({"name": "web"}));
     assert_eq!(nodes[1].0, "orbit.events.node.updated");
-    assert_eq!(nodes[1].1["id"], "edge");
+    assert_eq!(nodes[1].1["id"], "Edge");
     assert_eq!(nodes[1].1["data"]["online"], true, "{:?}", nodes[1].1);
 }

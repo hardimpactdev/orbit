@@ -235,26 +235,39 @@ pub enum Step {
     },
 }
 
+impl Step {
+    /// The end of `plan` that carries the step out.
+    #[must_use]
+    pub fn end<'a>(&self, plan: &'a Plan) -> &'a str {
+        match self {
+            Self::Probe { .. }
+            | Self::PullRootRefresh { .. }
+            | Self::RemoveRootStage
+            | Self::PullInnerRefresh { .. }
+            | Self::CleanupDestinationStage
+            | Self::Pull { .. }
+            | Self::Verify
+            | Self::Cleanup { staging: false, .. } => &plan.destination,
+            _ => &plan.source,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Order {
+    /// Who carries the step out, as its agent knows itself on the wire. Neither a node's name nor its label in the plan says that:
+    /// a node can get another name while its agent runs.
+    pub node: String,
+    /// Its ends have the labels that the agents keep on their stages. A label never changes and is never another node's.
     pub plan: Plan,
     pub action: Step,
 }
 
 impl Order {
+    /// Whether the agent that is `node` on the wire carries the step out.
     #[must_use]
-    pub fn node(&self) -> &str {
-        match self.action {
-            Step::Probe { .. }
-            | Step::PullRootRefresh { .. }
-            | Step::RemoveRootStage
-            | Step::PullInnerRefresh { .. }
-            | Step::CleanupDestinationStage
-            | Step::Pull { .. }
-            | Step::Verify
-            | Step::Cleanup { staging: false, .. } => &self.plan.destination,
-            _ => &self.plan.source,
-        }
+    pub fn is_for(&self, node: &str) -> bool {
+        self.node == node
     }
 }
 

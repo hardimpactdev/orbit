@@ -98,6 +98,7 @@
       "      Note over GW: Delete the node record<br/>succeeded · contacted · roles_removed · agent",
       "      %%> Result:",
       "      %%> - deletes the node with its roles, Tools, apt repositories and websocket state (an offline removal also its own Processes), and sets `node` to `null` on any generic Project referencing it",
+      "      %%> - reserves the node's WireGuard address, in the same transaction, until each node with strict access has confirmed a firewall revision without it; a removed node with strict access holds back no address any more",
       "      %%> - ends the node's AI router key with its record, then deletes it in CLIProxyAPI in the background; a router that does not answer delays only that, and the Hub tries again every five minutes",
       "      %%> - the database refuses to delete a node that still owns any record above, so no removal takes them along",
       "      %%> - marks `node.remove` as `succeeded` with `contacted` (`true` or `false`), `roles_removed` (ordered list of roles removed on the node), and `agent` output (or `null`)",

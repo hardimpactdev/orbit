@@ -49,7 +49,7 @@ The hub answers from its zone:
 | Name | Answer |
 | --- | --- |
 | An exact record, such as `hub.orbit` or an outside-TLD Route domain | Its address. |
-| A suffix, such as a Cluster or Node TLD | Its address, for the suffix itself and every name below it. The most specific suffix wins. |
+| A suffix, such as a Cluster or Node TLD, or a node's name `<node>.<domain>` | Its address, for the suffix itself and every name below it. The most specific suffix wins. |
 | A zone name asked for another type, such as `AAAA`, or one Orbit withholds | No records (NODATA). |
 | Any other name | The hub forwards the question to its own upstream resolvers. When none answers, the reply is `SERVFAIL`. |
 

@@ -194,6 +194,7 @@ fn replica_app() -> Application {
     })
 }
 
+/// The nodes are from before the labels, so the stages on them have their names of then.
 async fn fixture(s: &TestState) -> (i64, i64) {
     online_dev(s).await;
     let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
@@ -232,6 +233,11 @@ async fn fixture(s: &TestState) -> (i64, i64) {
             .await
             .unwrap();
     }
+    db::sql("INSERT INTO replica_node_labels (node, label) SELECT id, name FROM nodes")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
     (id, cluster)
 }
 
@@ -2922,4 +2928,106 @@ async fn replica_cleanup_follows_its_node_and_not_its_name(app: Application) {
     cleanup(&s).await.unwrap();
     assert_eq!(agent.runs().len(), sent, "the other node is sent nothing");
     assert_eq!(replicas::pending().await.unwrap().len(), left);
+}
+
+/// Both ends of an enabled replica get other names, and other nodes take theirs. The next seed still goes from the one to the
+/// other, with what their agents know them and their stages by, and so does the cleanup. The new nodes are asked for nothing.
+#[laravel::test(app=replica_app)]
+async fn replica_refresh_and_cleanup_follow_both_ends_through_their_renames(app: Application) {
+    use crate::{db::replicas, operations::replicas::cleanup};
+    use orbit_hub_core::node_rename::Renaming;
+    use orbit_proto::replica::Order;
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let seed = async |version: &str| {
+        idb::set_seed(id, &format!("seed-{version}"), version, Utc::now())
+            .await
+            .unwrap();
+    };
+    seed("0000005").await;
+    let op = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    while cleanup(&s).await.unwrap() {}
+
+    let mut ends = std::collections::BTreeMap::new();
+    for (old, new) in [("dev", "origin"), ("remote", "mirror")] {
+        let node = db::node_ids::require(old).await.unwrap();
+        ends.insert(new, node.to_string());
+        let renaming = Renaming::begin(&s).await;
+        db::transaction(async |_| renaming.rename(node, new).await)
+            .await
+            .unwrap();
+        agent.renamed(old, new);
+        // Another node, with the same role.
+        db::insert_node(old, "10.44.0.17", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        db::set_role(old, "app-dev", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key(old, &agent.seal_key(old))
+            .await
+            .unwrap();
+        crate::presence::test_seen(old, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        assert_ne!(db::node_ids::require(old).await.unwrap(), node);
+    }
+    let sent = agent.runs().len();
+
+    seed("2222222").await;
+    let op = set(&s, id, "mirror", true).await;
+    let refreshed = done(&s, &op).await;
+    assert_eq!(refreshed["status"], "succeeded", "{refreshed}");
+    assert_eq!(list(&s, id).await[0]["readiness"], "ready");
+    let op = set(&s, id, "mirror", false).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    while cleanup(&s).await.unwrap() {}
+    assert!(replicas::pending().await.unwrap().is_empty());
+
+    let runs = agent.runs().split_off(sent);
+    let mut steps = std::collections::BTreeSet::new();
+    for run in runs.iter().filter(|r| r.kind == action::INSTANCE_REPLICA) {
+        let own = &ends[run.node.as_str()];
+        let order: Order = serde_json::from_value(run.params.clone()).unwrap();
+        for end in ends.values() {
+            assert_eq!(order.is_for(end), end == own, "{}", run.node);
+        }
+        assert!(!order.is_for("dev") && !order.is_for("remote"));
+        // The labels are the ones on the stages.
+        assert_eq!(
+            (&*order.plan.source, &*order.plan.destination),
+            ("dev", "remote")
+        );
+        steps.insert(run.params["action"]["step"].as_str().unwrap().to_owned());
+    }
+    for step in ["probe", "offer", "verify", "remove_root_stage", "cleanup"] {
+        assert!(steps.contains(step), "{step}: {steps:?}");
+    }
+}
+
+/// A node that joined after the labels is on the stages by its identity, which no other node ever has.
+#[laravel::test(app=replica_app)]
+async fn a_later_node_is_on_its_stages_by_its_identity(app: Application) {
+    use crate::db::replicas::{labelled, recorded};
+    let s = state(&app).await;
+    fixture(&s).await;
+    db::insert_node("late", "10.44.0.19", &[], Utc::now())
+        .await
+        .unwrap();
+    let late = db::node_ids::require("late").await.unwrap().to_string();
+    let plan = orbit_proto::replica::Plan {
+        generation: uuid::Uuid::new_v4(),
+        source: "dev".into(),
+        destination: "late".into(),
+        instance_id: 1,
+        snapshot: "seed-abc1234".into(),
+        source_ip: "192.168.42.10".parse().unwrap(),
+        destination_ip: None,
+        port: 8444,
+        nested: None,
+    };
+    let told = labelled(&recorded(&plan).await.unwrap()).await.unwrap();
+    assert_eq!((told.source.as_str(), told.destination), ("dev", late));
 }

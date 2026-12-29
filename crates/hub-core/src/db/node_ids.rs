@@ -12,18 +12,20 @@ use serde_json::Value;
 
 use super::{Operation, Result, json_list, sql};
 use crate::node_id::NodeId;
+use crate::node_rename::outdated;
 use crate::operations::kinds;
 
 pub mod upgrade;
 
-/// The node called `name` now.
+/// The node called `name` now. Within a request, none when another one had the name as it began ([`crate::node_rename`]).
 pub async fn find(name: &str) -> Result<Option<NodeId>> {
-    sql("SELECT id FROM nodes WHERE name = ?1")?
+    let found = sql("SELECT id FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?
         .map(|row| NodeId::read(&row, 0))
-        .transpose()
+        .transpose()?;
+    Ok(found.filter(|_| !outdated(name)))
 }
 
 /// The code of an Operation refused because it names a node that nobody has, or has any more: the node was renamed or removed
@@ -46,16 +48,15 @@ pub async fn require_all<T: AsRef<str>>(names: &[T]) -> Result<Vec<NodeId>> {
     Ok(ids)
 }
 
-/// Whether a node other than `except` is called `name`, in any spelling.
+/// Whether a node other than `except` is called `name`, in any spelling. One that had it as this request began still has it here.
 pub async fn taken(name: &str, except: NodeId) -> Result<bool> {
-    Ok(
-        sql("SELECT EXISTS (SELECT 1 FROM nodes WHERE lower(name) = lower(?1) AND id <> ?2)")?
+    Ok(outdated(name)
+        || sql("SELECT EXISTS (SELECT 1 FROM nodes WHERE lower(name) = lower(?1) AND id <> ?2)")?
             .bind(name)
             .bind(except.to_string())
             .scalar::<bool>()
             .await?
-            .unwrap_or(false),
-    )
+            .unwrap_or(false))
 }
 
 /// The current name of node `id`, unless it is gone.

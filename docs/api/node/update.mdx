@@ -25,7 +25,7 @@ curl -s -X PATCH -H 'Content-Type: application/json' \
 
 - **Fields.** The update body accepts `name`, `platform`, `wireguard_ip`, `lan_ip`, `wireguard_public_key`, `settings`, and `dns_server_override`. Supply at least one field. An unchanged patch returns `meta.skipped` with the value `node.unchanged`.
 - **`platform`** is `linux` for a node Orbit manages, or `macos` or `ipados` for an operator device. Every node starts as `linux`. Only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`).
-- **`name`** is 1 to 63 letters, digits, `-` or `_`, and needs Hub access. See [Rename a node](#rename-a-node).
+- **`name`** is one DNS label: 1 to 63 letters, digits or `-`, beginning and ending with a letter or a digit. It needs Hub access. See [Rename a node](#rename-a-node).
 - A node that has checked in keeps its platform during credential rotation. The check uses the node's recorded check-in even while it waits for the agent to reconnect.
 - **`dns_server_override`** sets the node's private resolver for Orbit names. It must be the WireGuard address or the recorded `lan_ip` of the node that holds the active `dns` role; any other address is `422 validation.failed`. Send `null` to go back to the `dns` node's WireGuard address, the default. Omit it to keep the stored value. Only Hub access sets it, and only on a managed Linux VPN peer (`409 node.dns_server_override_unmanaged`). With no `dns` node or several, the change is refused (`409 dns.owner_missing`, `409 dns.owner_ambiguous`). Orbit re-converges only that node's WireGuard peer before it answers, and returns the outcome in `meta.dns_server_converge`. A `lan_ip` resolver must answer the node's check from the node itself: the node must be online (`409 node.offline`), and when the check fails or the node gives no proof within 60 seconds, Orbit writes the previous resolver back, answers `502 node.dns_server_override_unreachable`, and sends the node its previous resolver after the order already in flight.
 - **`wireguard_public_key`** is canonical base64 of exactly 32 bytes. Only an operator device takes one: a Linux node's agent makes and keeps its own key (`409 node.wireguard_key_managed`). The `vpn` node and the hub's key are refused (`409 node.wireguard_key_hub`), and a key another node has is refused (`409 node.wireguard_key_taken`). The `platform` in the same request counts.
@@ -65,7 +65,15 @@ curl -s -X PATCH -H 'Content-Type: application/json' \
 
 A new name changes what the node is called and nothing else. The node keeps its `id`, credentials, roles, grants, Instances and Operations, and its agent goes on working over the connection it has. Orbit saves the name whole or not at all, then sends live clients `node.deleted` for the former name and `node.updated` for the new one.
 
-The node's private DNS names move with it. `<name>.<domain>`, and every name below `<name>`, answer under the new name, and the former names stop answering. Routes keep their own domains. Another node can take the former name, and gets nothing of the renamed node.
+The node's private DNS names move with it, in lower case, and the former ones stop answering:
+
+| Name | Answers with the node |
+| --- | --- |
+| `<name>.<domain>` | Always. |
+| `*.<name>.<domain>` | Unless the node is a member of a Cluster and does not hold `app-dev`: its Routes then answer through the Cluster. |
+| `*.<name>` | On a node that holds `app-dev`, or `app-prod` outside a Cluster. |
+
+Here `<domain>` is the VPN domain, `orbit` by default. Routes keep their own domains and answers, also one below a node's name. Another node can take the former name, and gets nothing of the renamed node: a request that was waiting when the name changed answers `404 not_found` and does not reach the next node.
 
 Orbit does not change these for you:
 
@@ -126,12 +134,14 @@ Mailpit has no per-node settings. The fleet runs one, on the node with the [`mai
 | `409` | `node.vpn_hub` | The node holds the `vpn` role; its name stays. |
 | `409` | `node.removing` | The node is being removed. |
 | `409` | `node.name_reserved` | The name is one of the Hub's own node, such as `hub`. While that node is [changing its name](/guides/rename-the-hub-node), so is the one it may need back. |
-| `409` | `node.name_conflict` | A VPN peer, Route or private DNS record already claims the name. The message lists each. |
+| `409` | `node.name_conflict` | A VPN peer, Route or private DNS record already claims the name, or the private DNS answers it for something else, such as a Cluster's Router or the node behind `reverb.orbit`. The message says which. |
 | `409` | `operation.target_busy` | Another Operation holds the node, or for a new name, one that is queued or running involves it. |
 | `409` | `node.role_active` | `instance_project`, `instance_pool`, or `zfs_parent_dataset` changed while `app-dev` is `active`, `pending`, or `removing`. |
 | `409` | `node.wireguard_key_managed` | The node runs Linux; its agent keeps its own key. |
 | `409` | `node.wireguard_key_hub` | The node is the `vpn` node, or the key is the hub's. |
 | `409` | `node.wireguard_key_taken` | Another node has this key. |
+| `409` | `node.wireguard_ip_taken` | Another node uses the WireGuard address. |
+| `409` | `node.wireguard_ip_held` | Another node had the address, and the firewall of a node with strict access may still admit it. `error.details` has the `address` and the `waiting_nodes`. A node can take back its own former address at once. See [Freed addresses](/architecture#freed-addresses). |
 | `409` | `node.wireguard_ip_managed` | The node runs Linux and its agent manages its WireGuard address. |
 | `409` | `node.serving_host` | The node is the Hub's serving host; its name and address come from the Hub configuration. |
 | `409` | `cluster.lan_ip_conflict` | Another member of the node's Cluster has this LAN address. |

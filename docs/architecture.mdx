@@ -160,7 +160,9 @@ The Hub derives each Linux node's source sets and exposures from its own records
 | Mailpit | The `app-dev` nodes | WireGuard |
 | Reverb | The nodes whose Instances were given that listener | The network of its address |
 | Conn Server, port 3773 over TCP and UDP | The nodes in its host's `accessible_by` | WireGuard |
-| The services of an enabled extension | The nodes the extension names | WireGuard |
+| [AI Router](/concepts/ai-router), on the port of its `cliproxy_url`, while the extension is on | The `app-dev` nodes and the Macs, which send it model requests, and the Hub | The network of the address each one reaches it at |
+| A router with node keys that ended and still have to be deleted | The Hub | The network of its address |
+| The other services of an enabled extension | The nodes the extension names | WireGuard |
 
 - **Kept current.** Every five seconds the Hub reads its records once, derives all nodes from them and compares each with what it numbered last. Only a node whose content changed gets a new revision. A node that is away gets it with its next report. A node that is removed or gets another address leaves every set.
 - **Sent again.** A node that stays connected and does not take a revision gets the same one again, after 10 seconds at first and at most five minutes apart. That revision can be the one that takes access away. A revision conflict and a rule change that waits for its answer are left alone.
@@ -168,7 +170,19 @@ The Hub derives each Linux node's source sets and exposures from its own records
 - **Containers.** A port that a Docker container publishes on the address its consumers dial, or on every address, is a `docker` path. A container that publishes the same port on another address of the node leaves this one to the node's own listener.
 - **Roles.** A role opens its ports from the start of its installation. When the installation fails they close, unless the role was active before. A role that was active keeps its ports until its removal succeeds.
 - **Reverb.** The Hub records which listener the web side and the worker side of an Instance were given. A listener whose removal failed admits only the nodes that still have it. Before the Hub sends an order that can change a side's listener, it marks the side as unresolved. The node's confirmation settles it. After a lost answer the mark stays: only the last confirmed listener lets the side in, and the Hub logs the Instance. The next deploy or attachment change that succeeds settles it. After a Hub rollback, an earlier release can give out listeners without recording them. The next start of a release that does works them out from the Operations, and marks a side where they allow more than one. A node with such a listener must not get strict access before that.
-- **Extensions.** The Hub asks only the enabled ones. When one does not answer, every node keeps the revision it has.
+- **Extensions.** The Hub asks only the enabled ones what their services use. It asks every extension, enabled or not, what its cleanup still has to reach, and opens that to the Hub alone. When one does not answer, every node keeps the revision it has.
+- **AI Router.** The host in `cliproxy_url` can be an address or a private name, and both open the same port of the same node. A name counts for each node as the address that the private DNS answers it. When a Route serves that name on the port in the URL, nothing more opens: the Route has its web access. A host outside the fleet opens nothing. Without a client key in the setup only the Hub gets in, because the nodes send nothing there. After you replace or destroy the setup, or turn the extension off, no node gets in any more. The Hub keeps its way to the router only while a node key that ended still has to be deleted there, over failed attempts and restarts. A new setup, a destroy and the switch count with the next derivation.
+
+##### Freed addresses
+
+A strict node admits its peers by WireGuard address. An address that a node leaves, because it is removed or gets another one, must not give the next node the former one's access. So the Hub reserves it until every strict node has confirmed a firewall revision without it.
+
+- **What ends the wait.** The strict node's own report that it applied a revision this Hub issued without the address, or a later one. A node that is offline, or comes back with its former table, keeps the address reserved. When a revision that was already under way still names the address, the wait starts again.
+- **What you see.** [`node:add`](/api/node/add) and [`node:update`](/api/node/update) refuse a reserved address with `409 node.wireguard_ip_held` and name the nodes that still wait. The Hub's own serving address follows the same rule at its start and in `hub-restore`.
+- **What to do.** Bring those nodes online, choose another address, or remove a node that does not come back. A removed node holds back nothing.
+- **What never waits.** A node can take back its own former address at once. Nodes with legacy access hold back no address.
+
+The Hub stores the waits, so a restart loses none.
 
 #### Load the table before the network starts
 

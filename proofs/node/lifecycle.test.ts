@@ -199,6 +199,7 @@ test(
           [
             [409, "node.serving_host", "PATCH", "/nodes/" + serving, { name: "node-renamed" }],
             [422, "validation.failed", "PATCH", path, { name: "NODE-B" }],
+            [422, "validation.failed", "PATCH", path, { name: "worker_2" }],
             [409, "node.name_reserved", "PATCH", path, { name: "hub" }],
             [403, "node_access.required", "PATCH", path, { name: "node-renamed" }, peer],
           ],

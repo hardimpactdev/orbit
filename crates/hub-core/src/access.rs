@@ -879,6 +879,9 @@ pub async fn record_serving(serving: &crate::Serving) -> laravel::Result<()> {
     let address = serving.address.to_string();
     db::transaction(async |_| {
         let holder = adb::node_at(&address).await?.map(|peer| peer.name);
+        if holder.is_none() {
+            db::address_waits::refuse_held(&address, &serving.node).await?;
+        }
         match (db::get_node(&serving.node).await?, holder) {
             (None, None) => {
                 adb::insert_operator_node(&serving.node, &address, "linux", chrono::Utc::now())

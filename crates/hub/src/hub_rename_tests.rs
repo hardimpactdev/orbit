@@ -163,7 +163,11 @@ fn template() -> &'static [u8] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orbit.db");
         laravel::testing::__run(
-            crate::app::tool(path.to_str().unwrap(), None).scope(async || {
+            crate::app::tool(
+                path.to_str().unwrap(),
+                orbit_hub_core::access::WireGuardNetwork::testing(),
+            )
+            .scope(async || {
                 crate::app::migrate().await.unwrap();
                 laravel::db::default_connection().unwrap().close().await;
             }),

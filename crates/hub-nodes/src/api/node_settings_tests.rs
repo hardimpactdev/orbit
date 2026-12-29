@@ -46,6 +46,70 @@ async fn managed_linux_address_cannot_be_changed_with_node_update(app: Applicati
     assert_eq!(reply["data"]["wireguard_ip"], "10.44.0.5");
 }
 
+/// `gone` was removed and `moved` got another address. The strict node may still admit both former ones.
+#[laravel::test(app = crate::app::testing)]
+async fn a_held_address_is_refused_with_the_nodes_still_waiting(app: Application) {
+    let state = state(&app).await;
+    let add = async |name: &str, address: &str| {
+        let body =
+            json!({"name": name, "wireguard_ip": address, "agent": false, "platform": "macos"});
+        call(&state, Method::POST, "/api/v1/nodes", Some(body)).await
+    };
+    for (name, last) in [("strict", 10), ("gone", 11), ("moved", 12), ("laptop", 13)] {
+        let (status, body) = add(name, &format!("10.44.0.{last}")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let strict = orbit_proto::firewall::exposure::Access::Strict;
+    fdb::set_access("strict", strict).await.unwrap();
+    assert!(db::node_removal::delete("gone", false).await.unwrap());
+    let readdress = async |name: &str, address: &str| {
+        patch(&state, name, json!({"wireguard_ip": address})).await
+    };
+    let (status, body) = readdress("moved", "10.44.0.22").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let managed = json!({
+        "name": "next", "host": "10.0.0.7", "wireguard_ip": "10.44.0.11",
+        "ssh_host_fingerprint": crate::api::tests::FP,
+    });
+    let managed = call(&state, Method::POST, "/api/v1/nodes", Some(managed)).await;
+    for (address, (status, body)) in [
+        ("10.44.0.11", add("next", "10.44.0.11").await),
+        ("10.44.0.11", managed),
+        ("10.44.0.11", readdress("laptop", "10.44.0.11").await),
+        ("10.44.0.12", add("next", "10.44.0.12").await),
+        ("10.44.0.12", readdress("laptop", "10.44.0.12").await),
+    ] {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "node.wireguard_ip_held");
+        let details = json!({"address": address, "waiting_nodes": ["strict"]});
+        assert_eq!(body["error"]["details"], details);
+    }
+    // Nothing changed.
+    assert!(db::get_node("next").await.unwrap().is_none());
+    let laptop = db::get_node("laptop").await.unwrap().unwrap();
+    assert_eq!(laptop.wireguard_ip.as_deref(), Some("10.44.0.13"));
+    let (_, operations) = call(&state, Method::GET, "/api/v1/operations", None).await;
+    assert_eq!(operations["data"], json!([]));
+
+    // An address in use is another matter.
+    for (status, body) in [
+        add("next", "10.44.0.10").await,
+        readdress("laptop", "10.44.0.22").await,
+    ] {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "node.wireguard_ip_taken");
+    }
+    // Another free address is available meanwhile, and a node takes back its own.
+    let (status, body) = add("next", "10.44.0.30").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for (name, address) in [("laptop", "10.44.0.31"), ("moved", "10.44.0.12")] {
+        let (status, body) = readdress(name, address).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["wireguard_ip"], address);
+    }
+}
+
 fn key(byte: u8) -> String {
     STANDARD.encode([byte; 32])
 }
@@ -398,6 +462,80 @@ async fn a_name_that_something_else_has_is_refused(app: Application) {
         keeps_its_name(&state, "n1", name, conflict, "node.name_conflict").await;
     }
     let (status, res) = patch(&state, "n1", json!({"name": "free"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+}
+
+/// A name that the publisher would leave out of the private DNS is none for a node, with and without a VPN.
+#[laravel::test(app = crate::app::testing)]
+async fn a_name_that_the_private_dns_cannot_have_is_refused(app: Application) {
+    let state = state(&app).await;
+    managed(&state, "n1", "10.44.0.5").await;
+    let refused = (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed");
+    for vpn in [false, true] {
+        if vpn {
+            vpn_domain().await;
+        }
+        for name in ["worker_2", "-edge", "edge-", "_", &"a".repeat(64)] {
+            keeps_its_name(&state, "n1", name, refused.0, refused.1).await;
+        }
+    }
+    // A label alone can be long enough for the whole name to be too long.
+    let domain = [63, 63, 62].map(|length| "d".repeat(length)).join(".");
+    db::sql("UPDATE vpn SET domain = ?1")
+        .unwrap()
+        .bind(domain)
+        .statement()
+        .await
+        .unwrap();
+    keeps_its_name(&state, "n1", &"a".repeat(63), refused.0, refused.1).await;
+    db::sql("UPDATE vpn SET domain = 'mesh'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (status, res) = patch(&state, "n1", json!({"name": "Worker-2"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let settings = db::vpn::settings().await.unwrap().unwrap();
+    let zone = crate::vpn::canonical_zone(&settings, None).await.unwrap();
+    for name in ["worker-2.mesh", "site.Worker-2.mesh"] {
+        let answer = zone.answer(name, true, [10, 44, 0, 9].into());
+        let own = crate::vpn::zone::Answer::Address([10, 44, 0, 5].into());
+        assert_eq!(answer, own, "{name}");
+    }
+}
+
+/// With a new address the sessions end before the change is saved, so a name that is another's in the zone is refused before that.
+#[laravel::test(app = crate::app::testing)]
+async fn a_name_of_another_owner_is_refused_before_the_sessions_end(app: Application) {
+    let state = state(&app).await;
+    let before = managed(&state, "n1", "10.44.0.5").await;
+    db::node_settings::set_platform("n1", "macos")
+        .await
+        .unwrap();
+    node("services", &["websocket"]).await;
+    db::access::set_address("services", Some("10.44.0.6"))
+        .await
+        .unwrap();
+    vpn_domain().await;
+    db::sql("UPDATE vpn SET domain = 'orbit'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    for (name, address, code) in [
+        ("reverb", "10.44.0.8", "node.name_conflict"),
+        ("free", "10.44.0.6", "node.wireguard_ip_taken"),
+    ] {
+        let body = json!({"name": name, "wireguard_ip": address});
+        let (status, res) = patch(&state, "n1", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], code, "{res}");
+    }
+    assert!(!state.bus_access.barred().contains_key(&before.id));
+    let kept = db::get_node("n1").await.unwrap().unwrap();
+    assert_eq!(kept.wireguard_ip, before.wireguard_ip);
+    // The holder of the role may have the name of its role.
+    let (status, res) = patch(&state, "services", json!({"name": "reverb"})).await;
     assert_eq!(status, StatusCode::OK, "{res}");
 }
 

@@ -13,6 +13,7 @@
 //!   sync, and gets what the Hub wants now once the change is committed ([`renumber`]) or with its next report.
 //! - The source sets and exposures come from many more records. They are derived again and compared
 //!   ([`super::exposures::supervise`]), not marked.
+//! - A strict node's report also says which freed WireGuard addresses it no longer admits ([`db::address_waits`]).
 //! - A node that stays connected and does not take a revision gets it again ([`outstanding`]).
 //! - A new number is given out only right after the node itself said what it holds ([`Queue::prepare`]). Its last report
 //!   does not count: it can be older than a revocation this Hub, restored from a backup, knows nothing about.
@@ -22,11 +23,12 @@
 //!   operator starts goes past it ([`overrule`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use orbit_proto::firewall::exposure::{ADMIN_SET, Access, Source, Zone};
 use orbit_proto::firewall::{
     Applied, Apply, ClusterLanAllow, ClusterLanProtocol, FirewallRule, Report, Snapshot, Transport,
     TransportPorts, Verdict,
@@ -539,6 +541,19 @@ pub async fn current(state: &AppState, node: &db::Node) -> Result<bool, JobError
 pub(crate) fn reported(state: &AppState, node: &db::Node) {
     let numbered = &node.firewall;
     state.firewall_attempts.take(&node.name, None);
+    if numbered.access == Access::Strict
+        && let Some(applied) = state
+            .node_states
+            .latest(&node.name)
+            .and_then(|report| report.firewall?.applied)
+    {
+        let node = node.name.clone();
+        laravel::task::spawn(async move {
+            if let Err(error) = db::address_waits::confirmed(&node, applied).await {
+                tracing::warn!(%node, %error, "could not record which addresses the node no longer admits");
+            }
+        });
+    }
     // An agent switched to one without snapshots loads the rules this one kept, a change it applied among them.
     let rolled_back = !takes(state, node) && numbered.change.is_some();
     if !(takes(state, node) || rolled_back) || !state.presence.is_online(&node.name) {
@@ -724,16 +739,19 @@ impl<'a> Queue<'a> {
         let takes_addresses = known.supports(FIREWALL_GRANTS_CAPABILITY);
         let addresses = takes_addresses.then_some(&snapshot.peer_addresses);
         let exposures = snapshot.strict_digest();
+        let sources = exposures.map(|_| wireguard_sources(&snapshot));
         if change.is_some()
             || numbered.stale
             || numbered.conflict
             || numbered.wanted != Some(next)
             || numbered.peer_addresses.as_ref() != addresses
             || numbered.exposures != exposures
+            || numbered.sources != sources
         {
             let beside = fdb::Beside {
                 peer_addresses: addresses,
                 exposures,
+                sources,
             };
             if self.records.is_some() {
                 // The node was asked meanwhile, and what changed since is not in these records.
@@ -1119,6 +1137,20 @@ async fn content(
         snapshot.peer_addresses = crate::bulk::peer_addresses(node, &nodes, &fleet.clusters);
     }
     Ok(snapshot)
+}
+
+/// The addresses that `snapshot` admits on WireGuard. Those of its other sets are LAN addresses.
+fn wireguard_sources(snapshot: &Snapshot) -> BTreeSet<IpAddr> {
+    let exposures = snapshot.exposures.iter();
+    let sets = exposures.filter_map(|exposure| match &exposure.source {
+        Source::Set(name) if exposure.zone == Zone::Wireguard => Some(name.as_str()),
+        _ => None,
+    });
+    sets.chain([ADMIN_SET])
+        .filter_map(|name| snapshot.source_sets.get(name))
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// Fills in what only a strict node uses: its access, its LAN address, and what the Hub's records give it.

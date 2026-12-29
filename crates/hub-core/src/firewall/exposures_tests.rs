@@ -731,12 +731,16 @@ async fn only_changed_nodes_get_a_new_revision(app: Application) {
     assert_eq!(revisions().await, [3, 2, 1]);
 }
 
-/// A node that is gone, or has another address, leaves every source set at its former one.
+/// A node that is gone, or has another address, leaves every source set at its former one. The Hub gives that address to nobody
+/// else while a strict node may admit it as the former one.
 #[laravel::test(app = app)]
 async fn removal_and_readdressing_update_every_set(app: Application) {
     let state = crate::testing::state(&app).await;
     record_serving().await;
-    connected(&state, "strict", 10, Access::Strict).await;
+    let both = ["strict", "strict-2"];
+    for (name, last) in both.into_iter().zip([10, 12]) {
+        connected(&state, name, last, Access::Strict).await;
+    }
     connected(&state, "legacy", 11, Access::Legacy).await;
     let now = Utc::now();
     for (name, last) in [("moves", 20), ("goes", 21)] {
@@ -755,16 +759,223 @@ async fn removal_and_readdressing_update_every_set(app: Application) {
         })
     };
     assert_eq!([admits(20), admits(21)], [[true; 2]; 2]);
+    let waiting = async |last: u8, node: &str| {
+        let address = format!("10.44.0.{last}");
+        db::address_waits::waiting(&address, node).await.unwrap()
+    };
     db::access::set_address("moves", Some("10.44.0.22"))
         .await
         .unwrap();
     db::access::remove_node_grants("goes").await.unwrap();
     assert!(db::node_removal::delete("goes", false).await.unwrap());
+    for last in [20, 21] {
+        assert_eq!(waiting(last, "new").await, both, "{last}");
+    }
+    // It can go back to its own address at once.
+    assert_eq!(waiting(20, "moves").await, NOBODY);
     refresh(&state).await;
     assert_eq!(
         [admits(20), admits(21), admits(22)],
         [[false; 2], [false; 2], [true; 2]]
     );
+    // Each strict node confirms for itself.
+    reports(&state, "strict").await;
+    for last in [20, 21] {
+        assert_eq!(waiting(last, "new").await, ["strict-2"], "{last}");
+    }
+    reports(&state, "strict-2").await;
+    for last in [20, 21] {
+        assert_eq!(waiting(last, "new").await, NOBODY, "{last}");
+    }
+}
+
+/// Nobody waits.
+const NOBODY: [&str; 0] = [];
+
+/// The strict node `strict`, which admits `goes` at `10.44.0.21` to SSH.
+async fn strict_admits_goes(state: &TestState) {
+    record_serving().await;
+    connected(state, "strict", 10, Access::Strict).await;
+    node("goes", 21, &[]).await;
+    db::access::add_grant("goes", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    refresh(state).await;
+}
+
+async fn goes_leaves() {
+    db::access::remove_node_grants("goes").await.unwrap();
+    assert!(db::node_removal::delete("goes", false).await.unwrap());
+}
+
+/// The strict nodes for which nobody new gets `10.44.0.21`.
+async fn waiting_for_goes() -> Vec<String> {
+    db::address_waits::waiting("10.44.0.21", "new")
+        .await
+        .unwrap()
+}
+
+/// A snapshot that was under way when the address was freed names it once more. What the node confirmed before is not enough,
+/// also when that ended the wait already.
+#[laravel::test(app = app)]
+async fn a_late_snapshot_with_a_freed_address_starts_the_wait_again(app: Application) {
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    connected(&state, "strict", 10, Access::Strict).await;
+    refresh(&state).await;
+    let current = async || {
+        let node = db::get_node("strict").await.unwrap().unwrap();
+        node.firewall.wanted.unwrap()
+    };
+    let digest = current().await.digest;
+    let number = async |revision, sources: &[&str]| {
+        let wanted = orbit_proto::firewall::Applied { revision, digest };
+        let beside = db::firewall::Beside {
+            exposures: Some(digest),
+            sources: Some(sources.iter().map(|ip| ip.parse().unwrap()).collect()),
+            ..Default::default()
+        };
+        db::firewall::number("strict", wanted, beside, None)
+            .await
+            .unwrap();
+        wanted
+    };
+    let confirmed = async |applied| {
+        db::address_waits::confirmed("strict", applied)
+            .await
+            .unwrap();
+    };
+    for ended_before in [false, true] {
+        node("goes", 21, &[]).await;
+        let first = current().await;
+        db::node_removal::delete("goes", false).await.unwrap();
+        // The node never admitted it: any word of this revision will do.
+        assert_eq!(waiting_for_goes().await, ["strict"]);
+        if ended_before {
+            confirmed(first).await;
+            assert_eq!(waiting_for_goes().await, NOBODY);
+        }
+        let late = number(first.revision + 1, &["10.44.0.21"]).await;
+        for earlier in [first, late] {
+            confirmed(earlier).await;
+            assert_eq!(waiting_for_goes().await, ["strict"]);
+        }
+        let without = number(first.revision + 2, &[]).await;
+        for earlier in [first, late] {
+            confirmed(earlier).await;
+            assert_eq!(waiting_for_goes().await, ["strict"]);
+        }
+        confirmed(without).await;
+        assert_eq!(waiting_for_goes().await, NOBODY);
+    }
+}
+
+#[laravel::test(app = app)]
+async fn an_offline_strict_node_blocks_reuse_of_the_address(app: Application) {
+    let state = crate::testing::state(&app).await;
+    strict_admits_goes(&state).await;
+    let agent = state.bus.agent().unwrap();
+    let before = agent.firewall("strict", |f| f.held.clone());
+    state.presence.forget("strict");
+    goes_leaves().await;
+    for _ in 0..3 {
+        refresh(&state).await;
+        assert_eq!(waiting_for_goes().await, ["strict"]);
+    }
+    assert_eq!(agent.firewall("strict", |f| f.held.clone()), before);
+    // The Hub does not take it for itself either.
+    let serving = crate::Serving {
+        node: "hub-2".into(),
+        address: [10, 44, 0, 21].into(),
+    };
+    let refused = crate::access::record_serving(&serving).await.unwrap_err();
+    assert!(refused.to_string().contains("the firewall of strict"));
+    assert!(db::get_node("hub-2").await.unwrap().is_none());
+
+    // It is back with its former table, and does not take another: its word for that one frees nothing.
+    agent.firewall("strict", |f| f.fails = Some("firewall.apply_failed"));
+    presence::test_come_online(&state, "strict", Utc::now())
+        .await
+        .unwrap();
+    reports(&state, "strict").await;
+    refresh(&state).await;
+    reports(&state, "strict").await;
+    assert_eq!(agent.firewall("strict", |f| f.held.clone()), before);
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+
+    // The Hub numbered one without the address meanwhile. That the node took it, its next report says.
+    agent.firewall("strict", |f| f.fails = None);
+    refresh(&state).await;
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    reports(&state, "strict").await;
+    assert_eq!(waiting_for_goes().await, NOBODY);
+}
+
+/// Another Hub's revision can be higher and still name the address.
+#[laravel::test(app = app)]
+async fn a_revision_this_hub_never_issued_ends_no_wait(app: Application) {
+    let state = crate::testing::state(&app).await;
+    strict_admits_goes(&state).await;
+    let agent = state.bus.agent().unwrap();
+    let mut other = agent.firewall("strict", |f| f.held.clone()).unwrap();
+    other.revision += 5;
+    goes_leaves().await;
+    refresh(&state).await;
+    let taken = agent.firewall("strict", |f| f.held.replace(other));
+    reports(&state, "strict").await;
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    agent.firewall("strict", |f| f.held = taken.clone());
+    reports(&state, "strict").await;
+    assert_eq!(waiting_for_goes().await, NOBODY);
+}
+
+#[laravel::test(app = app)]
+async fn legacy_nodes_and_removed_strict_nodes_hold_no_address(app: Application) {
+    let state = crate::testing::state(&app).await;
+    strict_admits_goes(&state).await;
+    connected(&state, "legacy", 11, Access::Legacy).await;
+    refresh(&state).await;
+    for name in ["strict", "legacy"] {
+        state.presence.forget(name);
+    }
+    goes_leaves().await;
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    let rows = async || {
+        let count = "SELECT COUNT(*) FROM wireguard_address_waits";
+        sql(count).unwrap().scalar::<i64>().await.unwrap()
+    };
+    assert_eq!(rows().await, Some(1));
+    assert!(db::node_removal::delete("strict", false).await.unwrap());
+    assert_eq!(waiting_for_goes().await, NOBODY);
+    assert_eq!(
+        rows().await,
+        Some(0),
+        "not the strict node's own address either"
+    );
+}
+
+/// The release before gives numbers without their addresses, and frees one without a wait. This one learns from the last
+/// snapshot it knows that the node may admit it.
+#[laravel::test(app = app)]
+async fn an_address_that_an_earlier_release_freed_waits_too(app: Application) {
+    let state = crate::testing::state(&app).await;
+    strict_admits_goes(&state).await;
+    state.presence.forget("strict");
+    goes_leaves().await;
+    for earlier in [
+        "DELETE FROM wireguard_address_waits",
+        "UPDATE nodes SET firewall_revision = firewall_revision + 1 WHERE name = 'strict'",
+    ] {
+        sql(earlier).unwrap().statement().await.unwrap();
+    }
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    presence::test_come_online(&state, "strict", Utc::now())
+        .await
+        .unwrap();
+    refresh(&state).await;
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    reports(&state, "strict").await;
+    assert_eq!(waiting_for_goes().await, NOBODY);
 }
 
 /// Reports what the node holds, and waits for the work that starts.
@@ -929,15 +1140,8 @@ async fn a_refused_revision_goes_out_again_over_the_same_connection(app: Applica
     assert_eq!(agent.firewall("strict", |f| f.held.clone()), Some(ahead));
 }
 
-/// A Route's upstream can be a name. What the private DNS answers its proxy counts, as that address does.
-#[laravel::test(app = app)]
-async fn an_upstream_with_a_private_name_admits_its_proxy(app: Application) {
-    let state = crate::testing::state(&app).await;
-    for (name, last) in [("services", 10), ("edge", 11), ("other", 12)] {
-        node(name, last, &[]).await;
-    }
-    process("services", "panel", &["10.44.0.10:3000:80"]).await;
-    process("services", "search", &["10.44.0.10:7700:80"]).await;
+/// A VPN, and with it the private DNS: each node answers as `<node>.fleet.test`.
+async fn private_names() {
     let vpn = db::vpn::Settings {
         address: "10.44.0.1/24".into(),
         listen_port: 51820,
@@ -950,6 +1154,18 @@ async fn an_upstream_with_a_private_name_admits_its_proxy(app: Application) {
         peer_policy: None,
         converged_at: None,
     };
+    db::vpn::set_settings(&vpn, Utc::now()).await.unwrap();
+}
+
+/// A Route's upstream can be a name. What the private DNS answers its proxy counts, as that address does.
+#[laravel::test(app = app)]
+async fn an_upstream_with_a_private_name_admits_its_proxy(app: Application) {
+    let state = crate::testing::state(&app).await;
+    for (name, last) in [("services", 10), ("edge", 11), ("other", 12)] {
+        node(name, last, &[]).await;
+    }
+    process("services", "panel", &["10.44.0.10:3000:80"]).await;
+    process("services", "search", &["10.44.0.10:7700:80"]).await;
     let proxy = async |domain: &str, node: &str, upstream: &str| {
         route(domain, node, "private", Some(upstream)).await;
     };
@@ -971,7 +1187,7 @@ async fn an_upstream_with_a_private_name_admits_its_proxy(app: Application) {
     // Without a VPN there is no private DNS.
     let open = async || only(open(&state, "services").await, "process");
     assert_eq!(open().await, []);
-    db::vpn::set_settings(&vpn, Utc::now()).await.unwrap();
+    private_names().await;
     let expected = [
         ("process-3000-tcp-wireguard-docker", "edge"),
         ("process-7700-tcp-wireguard-docker", "edge"),
@@ -1012,6 +1228,7 @@ async fn a_node_has_no_exposure_to_itself(app: Application) {
 /// What a fixture extension declares, and how often it can still say so before it fails.
 struct Declares {
     exposures: Vec<orbit_extension::NodeExposure>,
+    cleanups: Vec<orbit_extension::CleanupExposure>,
     answers: usize,
     asked: usize,
 }
@@ -1021,6 +1238,7 @@ type Declaring = std::sync::Mutex<Declares>;
 const fn declares() -> Declaring {
     std::sync::Mutex::new(Declares {
         exposures: Vec::new(),
+        cleanups: Vec::new(),
         answers: 0,
         asked: 0,
     })
@@ -1029,6 +1247,9 @@ const fn declares() -> Declaring {
 /// Each belongs to one test: tests run beside each other, and the registry is the process's.
 static EXPORTER: Declaring = declares();
 static COUNTER: Declaring = declares();
+static ENDPOINT: Declaring = declares();
+/// The Hub asks for its cleanup whatever is enabled, so other tests see it too: its hosts are in this one alone.
+static LEAVER: Declaring = declares();
 const EXPORTER_PORT: u16 = 9100;
 
 struct Fixture(&'static str, &'static Declaring);
@@ -1063,6 +1284,15 @@ impl orbit_extension::Extension for Fixture {
             Ok(declares.exposures.clone())
         })
     }
+
+    fn cleanup_exposures(
+        &self,
+    ) -> futures::future::BoxFuture<
+        '_,
+        orbit_extension::HostResult<Vec<orbit_extension::CleanupExposure>>,
+    > {
+        Box::pin(async { Ok(self.1.lock().unwrap().cleanups.clone()) })
+    }
 }
 
 fn register_fixtures() {
@@ -1070,6 +1300,8 @@ fn register_fixtures() {
         let mut registry = orbit_extension::Registry::new();
         registry.register(Fixture("exporter", &EXPORTER));
         registry.register(Fixture("counter", &COUNTER));
+        registry.register(Fixture("endpoint", &ENDPOINT));
+        registry.register(Fixture("leaver", &LEAVER));
         registry
     });
 }
@@ -1150,6 +1382,204 @@ async fn an_enabled_extension_declares_the_ports_of_its_services(app: Applicatio
     }
     db::extensions::set("exporter", false).await.unwrap();
     assert_eq!(exporter().await, []);
+}
+
+/// An endpoint by name opens what its address opens, for each consumer where the private DNS sends it.
+#[laravel::test(app = app)]
+async fn an_endpoint_opens_its_port_on_the_node_that_each_consumer_reaches(app: Application) {
+    register_fixtures();
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    private_names().await;
+    for (name, last, roles) in [
+        ("models", 10, &["app-prod"] as &[_]),
+        ("dev", 11, &["app-dev"]),
+        ("other", 12, &["app-dev"]),
+        ("plain", 13, &[]),
+    ] {
+        node(name, last, roles).await;
+    }
+    let now = Utc::now();
+    for (domain, publication) in [("ai.example.test", "private"), ("ai.example.com", "public")] {
+        let id = route(domain, "models", publication, None).await;
+        db::routes::set_status(id, "active", now).await.unwrap();
+    }
+    db::extensions::set("endpoint", true).await.unwrap();
+    let declare = |host: &str, port: u16| {
+        let mut declares = ENDPOINT.lock().unwrap();
+        declares.answers = usize::MAX;
+        declares.exposures = vec![orbit_extension::NodeExposure {
+            node: host.into(),
+            service: "endpoint",
+            port,
+            consumers: vec!["dev".into()],
+            hub: true,
+        }];
+    };
+    // Every node that opens something for it, with who gets in.
+    let opened = async |host: &str, port: u16| {
+        declare(host, port);
+        let records = Records::load(&state, None).await.unwrap();
+        let nodes = records.fleet.nodes.iter();
+        let declared = nodes.flat_map(|node| {
+            let ours = |d: &Declared| d.reasons.contains(&record("extension endpoint"));
+            let exposures = records.derive(node).exposures.into_iter().filter(ours);
+            exposures.map(|d| (node.name.clone(), d))
+        });
+        declared.collect::<Vec<_>>()
+    };
+
+    let by_address = opened("10.44.0.10", 8317).await;
+    let [(on, declared)] = &by_address[..] else {
+        panic!("{by_address:?}");
+    };
+    assert_eq!(on, "models");
+    assert_eq!(declared.exposure.name, "endpoint-8317-tcp-wireguard");
+    let own = Destination::Address([10, 44, 0, 10].into());
+    assert_eq!(declared.exposure.destination, own);
+    let consumers = declared.consumers.as_ref().unwrap().keys();
+    assert!(consumers.eq(["dev", SERVING_NODE]));
+    // The node's own name in any case, and that of a Route on a port the Route does not serve.
+    for name in ["Models.fleet.test.", "ai.example.test."] {
+        assert_eq!(opened(name, 8317).await, by_address, "{name}");
+    }
+    // On a web port too, unless a Route serves the name there. That one has its web access.
+    for port in [80, 443] {
+        let by_address = opened("10.44.0.10", port).await;
+        assert_eq!(by_address.len(), 1);
+        assert_eq!(opened("models.fleet.test.", port).await, by_address);
+        assert_eq!(opened("ai.example.test.", port).await, []);
+    }
+    // Names and addresses of no node, a public Route's name, and a host the DNS does not know that is called as a node.
+    for host in [
+        "unknown.fleet.test.",
+        "services.example.com.",
+        "ai.example.com.",
+        "plain.",
+        "203.0.113.9",
+        "127.0.0.1",
+    ] {
+        assert_eq!(opened(host, 8317).await, [], "{host}");
+    }
+
+    // A container that publishes the port is reached through Docker, by name as by address.
+    let id = process("models", "router", &["10.44.0.10:8317:8317"]).await;
+    let docker = opened("10.44.0.10", 8317).await;
+    assert_eq!(docker[0].1.exposure.path, Path::Docker);
+    assert_eq!(opened("models.fleet.test.", 8317).await, docker);
+    db::processes::delete_process(id).await.unwrap();
+
+    // The private DNS can answer one node another address.
+    let seed = crate::testing::seed_private_dns_record;
+    seed("record", "split.example.test", "10.44.0.10", "").await;
+    seed("record", "split.example.test", "10.44.0.12", "dev").await;
+    let who = |opened: Vec<(String, Declared)>| {
+        let who = opened.into_iter().map(|(node, declared)| {
+            let consumers = declared.consumers.unwrap().into_keys();
+            (node, consumers.collect::<Vec<_>>().join(","))
+        });
+        who.collect::<BTreeMap<_, _>>()
+    };
+    let split = [("models", SERVING_NODE), ("other", "dev")];
+    assert_eq!(
+        who(opened("split.example.test.", 8317).await),
+        pairs(&split).into_iter().collect()
+    );
+
+    // At a LAN address the node opens the port on that LAN, to the consumers that are there.
+    lan("models", 10).await;
+    lan("dev", 11).await;
+    let on_lan = opened("192.168.6.10", 8317).await;
+    assert_eq!(on_lan[0].1.exposure.zone, Zone::ClusterLan);
+    assert_eq!(
+        who(on_lan),
+        pairs(&[("models", "dev")]).into_iter().collect()
+    );
+
+    // A Route in a Cluster is served by the Router, at whose address its name answers.
+    let fields = Fields {
+        name: "home".into(),
+        tld: None,
+    };
+    let cluster = db::clusters::insert(&fields, now).await.unwrap();
+    for member in ["models", "other"] {
+        db::clusters::add_member(cluster, member, now)
+            .await
+            .unwrap();
+    }
+    let (router, active) = (Some("other"), Some("active"));
+    db::clusters::set_router(cluster, router, active, None, State::Active, now)
+        .await
+        .unwrap();
+    seed("record", "ai.example.test", "10.44.0.12", "").await;
+    assert_eq!(opened("ai.example.test.", 443).await, []);
+    let at_router = who(opened("ai.example.test.", 8317).await);
+    let both = format!("dev,{SERVING_NODE}");
+    assert_eq!(at_router, pairs(&[("other", &both)]).into_iter().collect());
+
+    db::extensions::set("endpoint", false).await.unwrap();
+    assert_eq!(opened("10.44.0.10", 8317).await, []);
+}
+
+/// What an extension still has to clean up keeps the Hub's way there and nobody else's, whatever its switch says.
+#[laravel::test(app = app)]
+async fn a_cleanup_keeps_its_port_open_to_the_hub_alone_while_nothing_is_enabled(app: Application) {
+    register_fixtures();
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    private_names().await;
+    node("leaver-host", 240, &[]).await;
+    node("dev", 11, &["app-dev"]).await;
+    let old = ["10.44.0.240", "leaver-host.fleet.test."];
+    let set = |exposures: &[(&str, u16)], cleanups: &[(&str, u16)]| {
+        let mut declares = LEAVER.lock().unwrap();
+        declares.answers = usize::MAX;
+        let service = "leaver";
+        let exposure = |&(node, port): &(&str, u16)| orbit_extension::NodeExposure {
+            node: node.to_owned(),
+            service,
+            port,
+            consumers: vec!["dev".into()],
+            hub: true,
+        };
+        declares.exposures = exposures.iter().map(exposure).collect();
+        let cleanup = |&(node, port): &(&str, u16)| orbit_extension::CleanupExposure {
+            node: node.to_owned(),
+            service,
+            port,
+        };
+        declares.cleanups = cleanups.iter().map(cleanup).collect();
+    };
+    let leaver = async || only(open(&state, "leaver-host").await, "leaver");
+    let hub_only = pairs(&[("leaver-8317-tcp-wireguard", SERVING_NODE)]);
+    assert_eq!(db::extensions::enabled().await.unwrap(), [""; 0]);
+    for host in old {
+        // What the extension itself uses stays out while it is off.
+        set(&[(host, 8318)], &[(host, 8317)]);
+        assert_eq!(leaver().await, hub_only, "{host}");
+    }
+    set(&[(old[0], 8318)], &[]);
+    assert_eq!(leaver().await, []);
+
+    // Beside a new endpoint on the same node, the end of the cleanup closes the old port and leaves the new one as it was.
+    db::extensions::set("leaver", true).await.unwrap();
+    let new = async || {
+        let exposures = derived(&state, "leaver-host").await.exposures.into_iter();
+        let mut new = exposures.filter(|d| d.exposure.port.get() == 8318);
+        new.next().unwrap()
+    };
+    let who = format!("dev,{SERVING_NODE}");
+    let current = ("leaver-8318-tcp-wireguard", &*who);
+    set(&[(old[0], 8318)], &[(old[1], 8317)]);
+    let before = new().await;
+    let both = pairs(&[("leaver-8317-tcp-wireguard", SERVING_NODE), current]);
+    assert_eq!(leaver().await, both);
+    set(&[(old[0], 8318)], &[]);
+    assert_eq!(leaver().await, pairs(&[current]));
+    assert_eq!(new().await, before);
+    // And the port of the endpoint in use keeps its consumers beside a cleanup there, and after it.
+    set(&[(old[0], 8318)], &[(old[1], 8318)]);
+    assert_eq!(leaver().await, pairs(&[current]));
 }
 
 /// A side whose listener nobody knows is let in nowhere for it, and the nodes that may have it say so.

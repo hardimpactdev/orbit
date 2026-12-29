@@ -551,14 +551,17 @@ async fn rewrite_serving(
         let network = network.context(
             "the backup is from before nodes had identities: set ORBIT_WIREGUARD_CIDR so that it can be upgraded",
         )?;
-        app::tool(path, Some(network))
+        app::tool(path, network)
     } else {
         app::offline_tool(staged, false)
     };
     let (from, to) = (from.clone(), to.clone());
     app.scope(async move || {
+        // The records below are read and written as this release keeps them.
         if upgrades {
             app::migrate().await?;
+        } else {
+            app::migrate_pending().await?;
         }
         let result = db::transaction(async |_| {
             let old = db::get_node(&from.node).await?;
@@ -590,6 +593,7 @@ async fn rewrite_serving(
                     to.address, holder.name
                 )));
             }
+            db::address_waits::refuse_held(&to.address, &from.node).await?;
             if to.node != from.node {
                 db::node_settings::rename(old.id, &to.node).await?;
             }

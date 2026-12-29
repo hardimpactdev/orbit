@@ -53,7 +53,7 @@ pub struct Nats {
 /// What an action may need to know about the agent.
 pub struct Context {
     pub started_at: DateTime<Utc>,
-    /// What the node is called (`ORBIT_NODE`). An order that says which nodes it is about has their names.
+    /// What the node was called when the agent was set up (`ORBIT_NODE`). For people: the node can have another name by now.
     pub name: String,
     /// Who the node is on the wire: its identity, or its name while the agent has none ([`crate::identity`]).
     pub node: String,

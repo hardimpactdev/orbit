@@ -12,10 +12,10 @@
 use std::collections::BTreeMap;
 
 use laravel::crypt::Encrypted;
-use orbit_extension::{Host, HostResult, Refusal, Secret};
+use orbit_extension::{CleanupExposure, Host, HostResult, Refusal, Secret};
 
 use crate::{
-    collector::{Config, FetchError, Management, random_key, router_origin},
+    collector::{Config, FetchError, Management, random_key, router_endpoint, router_origin},
     lifecycle::{database_error, encrypt},
     node_access::holds_key,
     runtime::load_config,
@@ -320,6 +320,32 @@ pub(crate) async fn end_left(host: &dyn Host) -> HostResult<()> {
         }
     }
     result
+}
+
+/// The ports the Hub needs until it has deleted every key that ended: of each router it left ([`end_left`]), and of the
+/// present one ([`settle`]). It reads the records of the keys, never a key.
+pub(crate) async fn cleanup_exposures(host: &dyn Host) -> HostResult<Vec<CleanupExposure>> {
+    let rows = host
+        .database()?
+        .query(
+            "SELECT router_url FROM ai_router_node_keys WHERE router_url IS NOT NULL
+             UNION
+             SELECT router_url FROM ai_router_setups WHERE id = 1 AND EXISTS
+                 (SELECT 1 FROM ai_router_node_keys WHERE node IS NULL AND router_url IS NULL)",
+        )
+        .select()
+        .await
+        .map_err(database_error)?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let url: String = row.try_get(0).map_err(database_error)?;
+        out.extend(router_endpoint(&url).map(|(node, port)| CleanupExposure {
+            node,
+            service: crate::SLUG,
+            port,
+        }));
+    }
+    Ok(out)
 }
 
 /// Runs `replace`, which saves a setup for the present router with the client key `new`. Where the router lists the client

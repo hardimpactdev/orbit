@@ -862,5 +862,11 @@ pub async fn undo(tx: &mut Transaction<'_>) -> Result<()> {
     move_replicas(tx, Way::ToNames).await?;
     move_schedules(tx, Way::ToNames).await?;
     rebuild(tx, Way::ToNames).await?;
+    // The labels are of these identities. The next upgrade makes others, and labels for them.
+    run(tx, "DROP TABLE IF EXISTS replica_node_labels").await?;
+    tx.query("DELETE FROM migrations WHERE migration = ?1")
+        .bind(crate::db::replicas::LABELS_MIGRATION)
+        .statement()
+        .await?;
     run(tx, "DROP TABLE identities").await
 }

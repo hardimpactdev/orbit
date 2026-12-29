@@ -52,17 +52,18 @@ When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite da
   </Step>
 
   <Step title="Set the serving identity" titleSize="h2">
-    The Hub takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. The database holds the old Hub's node with its WireGuard address and grants. When the Hub starts, it refuses in only two cases:
+    The Hub takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. The database holds the old Hub's node with its WireGuard address and grants. When the Hub starts, it refuses in only three cases:
 
     - `ORBIT_SERVING_ADDRESS` belongs to a different node in the database.
     - The node named by `ORBIT_SERVING_NODE` exists with a different WireGuard address.
+    - The Hub would take `ORBIT_SERVING_ADDRESS` as a new address, and it is still [reserved](/architecture#freed-addresses) because a removed or readdressed node had it.
 
-    A new node name with a new address is not refused. The Hub adds the new node and starts, while the old Hub's node keeps its old address and its grants. A clean start therefore does not prove the identity is right.
+    A new node name with a new address that is not reserved is not refused. The Hub adds the new node and starts, while the old Hub's node keeps its old address and its grants. A clean start therefore does not prove the identity is right.
 
     Each backup's encrypted manifest records the serving node and address of the Hub that took it. `hub-restore` compares that identity with the one you name and never guesses one:
 
     - Without `--serving-node` and `--serving-address`, it keeps the backup's identity and prints it. When the shell that runs it already sets `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` to a different identity, it refuses and asks for both flags.
-    - With both flags, it moves the backup's serving node to the name and address you give. The node keeps its grants, roles and records under the new name. It refuses when another node in the backup already has that name or address, and when the flags differ from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` set in its shell.
+    - With both flags, it moves the backup's serving node to the name and address you give. The node keeps its grants, roles and records under the new name. It refuses when another node in the backup already has that name or address, when the address is still [reserved](/architecture#freed-addresses), and when the flags differ from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` set in its shell.
     - A backup taken before the Hub recorded its serving identity, or by a Hub without one, has no serving record to rewrite. `hub-restore` installs it unchanged and refuses the flags.
 
     When the new host uses a different node name or address, name the new identity:

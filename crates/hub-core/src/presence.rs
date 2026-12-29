@@ -47,6 +47,7 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, mpsc, watch};
 use crate::{
     AppState,
     db::{self, SealKeyRecord},
+    node_rename::GivenUp,
 };
 
 /// Grace period after a node's last main NATS connection closes before marking it offline.
@@ -280,6 +281,7 @@ pub struct Presence {
     names: Arc<tokio::sync::RwLock<()>>,
     /// Counts the renames.
     renamed: Arc<watch::Sender<u64>>,
+    given_up: GivenUp,
 }
 
 /// While it lives no node gets another name.
@@ -293,6 +295,7 @@ impl Default for Presence {
             changed: Arc::new(watch::channel(0).0),
             names: Arc::default(),
             renamed: Arc::new(watch::channel(0).0),
+            given_up: GivenUp::default(),
         }
     }
 }
@@ -351,6 +354,11 @@ impl Presence {
     /// Waits until nobody holds [`Self::names`], and keeps it so.
     pub(crate) async fn renaming(&self) -> OwnedRwLockWriteGuard<()> {
         Arc::clone(&self.names).write_owned().await
+    }
+
+    /// The names that nodes gave up.
+    pub(crate) fn given_up(&self) -> &GivenUp {
+        &self.given_up
     }
 
     /// A receiver that changes with every rename, once [`Self::names`] can be had again.

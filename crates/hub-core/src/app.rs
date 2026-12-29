@@ -97,8 +97,22 @@ fn without_nats_wire_trace(level: &LogLevel) -> LogLevel {
 }
 
 /// The application without services: configuration, database, middleware and routes. `listen` is
-/// `ORBIT_LISTEN`, already checked by [`listen_address`].
+/// `ORBIT_LISTEN`, already checked by [`listen_address`]. Who serves sets the WireGuard network; a test has one from the start.
 pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
+    let app = configure_without_network(listen, env, database);
+    #[cfg(any(test, feature = "test-fixtures"))]
+    let app = app.with_config(|config, _| {
+        config.set(crate::access::WireGuardNetwork::testing());
+    });
+    app
+}
+
+/// [`configure`] for a command that may know no WireGuard network. A test does not give it one either.
+pub fn configure_without_network(
+    listen: &str,
+    env: Env,
+    database: ConnectionConfig,
+) -> ApplicationBuilder {
     let (host, port) = listen_address(listen).expect("ORBIT_LISTEN is checked at startup");
     let url = format!("http://{listen}");
     let level = std::env::var("RUST_LOG").ok();
@@ -107,8 +121,6 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         .with_config(move |config, env| {
             config.set(crate::access::TrustedProxies::default());
             config.set(crate::access::HubHosts::default());
-            #[cfg(any(test, feature = "test-fixtures"))]
-            config.set(crate::access::WireGuardNetwork::testing());
             for extension in crate::extensions::registry().iter() {
                 extension.configure(config, env);
             }
@@ -163,8 +175,18 @@ pub fn check_key() -> laravel::Result<()> {
         .map_err(|err| laravel::Error::msg(format!("APP_KEY: {err}")))
 }
 
-/// Applies the Hub schema before the serving application starts.
+/// Applies the Hub schema before the serving application starts. It also checks the nodes' addresses against the WireGuard
+/// network, which has to be configured.
 pub async fn migrate() -> laravel::Result<()> {
+    migrate_pending().await?;
+    // The core migration may already be recorded even when an extension migration just ran.
+    crate::db::transaction(async |tx| schema_migration::migrate(tx).await).await?;
+    crate::db::kept_access::take_in().await
+}
+
+/// Applies only the migrations that the database has not recorded. One whose nodes have identities needs no WireGuard network
+/// for that, and keeps every address it holds.
+pub async fn migrate_pending() -> laravel::Result<()> {
     let migrations = migrations();
     let migrator = laravel_database::db::migrations::Migrator {
         connection: laravel::db::default_connection()?,
@@ -173,7 +195,5 @@ pub async fn migrate() -> laravel::Result<()> {
     migrator
         .migrate(|name| tracing::info!(migration = name, "applying migration"))
         .await?;
-    // The core migration may already be recorded even when an extension migration just ran.
-    crate::db::transaction(async |tx| schema_migration::migrate(tx).await).await?;
-    crate::db::kept_access::take_in().await
+    Ok(())
 }

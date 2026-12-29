@@ -346,6 +346,18 @@ pub(crate) fn router_origin(url: &str) -> &str {
         .trim_end_matches("/v8/management")
 }
 
+/// The host that a router's saved URL names, as [`orbit_extension::NodeExposure::node`] takes one, and its port. Nothing
+/// else of the URL. None for an IPv6 host: no node has such an address.
+pub(crate) fn router_endpoint(url: &str) -> Option<(String, u16)> {
+    let url = url::Url::parse(url).ok()?;
+    let host = match url.host()? {
+        url::Host::Ipv4(address) => address.to_string(),
+        url::Host::Domain(name) => format!("{}.", name.trim_end_matches('.')),
+        url::Host::Ipv6(_) => return None,
+    };
+    Some((host, url.port_or_known_default()?))
+}
+
 /// Whether a router with these client keys lets everyone in: it ignores blank ones.
 fn open(keys: &[String]) -> bool {
     keys.iter().all(|key| key.trim().is_empty())

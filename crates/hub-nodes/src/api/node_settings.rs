@@ -35,6 +35,7 @@ use crate::{
     db::{self, node_settings as sdb},
     node_rename::Renaming,
     operations::cluster_routes::RouteChanges,
+    vpn::zone,
 };
 
 pub fn routes(route: &mut super::Api<'_>) {
@@ -651,12 +652,13 @@ async fn update_node(
             (normalized != current.tags).then_some(normalized)
         }
     };
+    // The node answers in the private DNS under it, which has no name with a `_`.
     if let Some(n) = name
-        && !valid_name(n)
+        && !(valid_name(n) && zone::valid_name(&zone::normalize(n)))
     {
         return Err(ApiError::validation(
             "name",
-            "The name field must be 1 to 63 letters, digits, - or _.",
+            "The name field must be 1 to 63 letters, digits or -, and begin and end with a letter or a digit.",
         ));
     }
     if let Some(p) = platform
@@ -715,8 +717,25 @@ async fn update_node(
         }
     }
     if let Some(new) = name {
-        // Before anything that a refusal by the transaction cannot undo.
         check_rename(state, &current, new, address.as_deref()).await?;
+        // The change of an address or a key ends the node's sessions first, which no refusal undoes. So look now whether the name
+        // would be the node's in the zone, and take it all back.
+        if address.is_some() || key.is_some() {
+            let trial: ApiResult<()> = super::transaction(async || {
+                if let Some(address) = &address {
+                    check_address_available(&current.name, address).await?;
+                    sdb::set_wireguard_address(&current.name, address).await?;
+                }
+                sdb::rename(current.id, new).await?;
+                check_zone(state, new).await?;
+                Err(ApiError::conflict(TRIAL, "Only a trial."))
+            })
+            .await;
+            match trial {
+                Err(error) if error.code == TRIAL => {}
+                refused => refused?,
+            }
+        }
     }
     let caddy_ports_changed = settings.as_ref().is_some_and(|next| {
         next.caddy_http_port != current.settings.caddy_http_port
@@ -996,6 +1015,8 @@ async fn update_node(
         }
         if let (Some(new), Some(renaming)) = (name, renaming.take()) {
             renaming.rename(current.id, new).await?;
+            // Only the zone with the new name says whose it is there: Routes, Clusters and roles have names of their own.
+            check_zone(state, new).await?;
             // The private DNS has the name too. This goes with the commit: a repeat of the request would find nothing to do.
             let state = state.clone();
             laravel::db::after_commit(move || async move {
@@ -1506,6 +1527,42 @@ fn check_platform_change(node: &db::Node) -> ApiResult<()> {
     Ok(())
 }
 
+/// How a rename that is only tried ends.
+const TRIAL: &str = "node.rename_trial";
+
+/// Refuses the name `new`, which its node has within this transaction, when the private DNS would answer somebody else for it, or
+/// could not have it.
+async fn check_zone(state: &AppState, new: &str) -> ApiResult<()> {
+    let Some(settings) = db::vpn::settings().await? else {
+        return Ok(());
+    };
+    if !zone::valid_name(&zone::normalize(&format!("{new}.{}", settings.domain))) {
+        return Err(ApiError::validation(
+            "name",
+            format!(
+                "The private DNS cannot have the name {new}.{}.",
+                settings.domain
+            ),
+        ));
+    }
+    let node = find_node(new).await?;
+    let address = node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok());
+    if let Some(name) = crate::vpn::foreign_name(state, new, address).await? {
+        return Err(name_conflict(
+            new,
+            &format!("the private DNS answers {name} for something else"),
+        ));
+    }
+    Ok(())
+}
+
+fn name_conflict(new: &str, why: &str) -> ApiError {
+    ApiError::conflict(
+        "node.name_conflict",
+        format!("The name [{new}] is not free: {why}."),
+    )
+}
+
 /// Refuses the name `new` for `node`, which has the WireGuard address `address` after this request or else keeps its own.
 async fn check_rename(
     state: &AppState,
@@ -1572,10 +1629,7 @@ async fn check_rename(
     let address = address.or(node.wireguard_ip.as_deref());
     let claims = db::hub_rename::name_claims(new, &below, address).await?;
     if !claims.is_empty() {
-        return Err(ApiError::conflict(
-            "node.name_conflict",
-            format!("The name [{new}] is not free: {}.", claims.join(", ")),
-        ));
+        return Err(name_conflict(new, &claims.join(", ")));
     }
     // A job that waits or runs knows its nodes by the names they had when it began, with or without a Node lock.
     if !db::hub_rename::open_operations(name).await?.is_empty() {

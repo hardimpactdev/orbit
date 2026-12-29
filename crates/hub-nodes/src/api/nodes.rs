@@ -447,6 +447,13 @@ async fn add(
             "name must be 1 to 63 letters, digits, - or _",
         ));
     }
+    // The name was another node's when this request began.
+    if crate::node_rename::outdated(&body.name) {
+        return Err(ApiError::conflict(
+            "node.exists",
+            format!("node {} already exists", body.name),
+        ));
+    }
     let lan_ip = crate::lan::validate(body.lan_ip.as_deref())?;
     let network = access::WireGuardNetwork::configured();
     let wireguard_ip = network
@@ -806,6 +813,12 @@ pub(super) async fn check_address_available(node: &str, address: &str) -> ApiRes
             "node.wireguard_ip_taken",
             "The WireGuard address conflicts with a staged VPN peer or hub.",
         ));
+    }
+    let waiting = db::address_waits::waiting(address, node).await?;
+    if !waiting.is_empty() {
+        let message = db::address_waits::held(address, &waiting);
+        return Err(ApiError::conflict("node.wireguard_ip_held", message)
+            .with_details(json!({"address": address, "waiting_nodes": waiting})));
     }
     Ok(())
 }
