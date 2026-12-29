@@ -642,6 +642,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
       {/* The toolbar appears once a response brought toolbar data. */}
       {state !== "empty" && history.length > 0 && (
         <WebToolbar
+          line
           pageRef={page}
           pinned={pinned}
           onPin={setPinned}
