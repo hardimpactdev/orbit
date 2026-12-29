@@ -274,6 +274,7 @@ impl<N: Netfilter> Firewall<N> {
             rules: rules::order(&self.rules),
             live: described,
             applied,
+            ssh_ports: Some(self.policy.ssh_ports.iter().copied().collect()),
         })
     }
 

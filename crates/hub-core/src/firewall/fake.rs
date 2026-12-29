@@ -1,5 +1,7 @@
 //! A node's firewall as an agent that takes snapshots keeps it, for tests ([`crate::bus::fake::Agent::keep_firewall`]).
 
+use std::collections::BTreeSet;
+
 use chrono::Utc;
 use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::{
@@ -34,11 +36,18 @@ pub struct Node {
     pub earlier: bool,
     /// What another Hub has it hold by the time the next snapshot arrives.
     pub overtaken_by: Option<Snapshot>,
+    /// The ports it keeps for SSH beside 22.
+    pub ssh_ports: Vec<u16>,
 }
 
 impl Node {
     pub fn applied(&self) -> Option<Applied> {
         self.held.as_ref().map(Snapshot::applied)
+    }
+
+    /// What it says about SSH.
+    fn ssh(&self) -> BTreeSet<u16> {
+        self.ssh_ports.iter().copied().chain([22]).collect()
     }
 
     /// The ids of the rules it holds.
@@ -149,6 +158,7 @@ impl Node {
             rules: self.table().to_vec(),
             live,
             applied: self.applied().filter(|_| !self.earlier),
+            ssh_ports: Some(self.ssh()),
         }))
     }
 }
@@ -182,8 +192,9 @@ pub async fn announce_strict(state: &AppState, node: &str) {
 /// The state report `node` sends now: a healthy firewall with the snapshot the test agent keeps for it.
 pub fn report(state: &AppState, node: &str) -> NodeState {
     let agent = state.bus.agent().expect("a fake agent");
-    let applied = agent.firewall(node, |firewall| {
-        firewall.applied().filter(|_| !firewall.earlier)
+    let (applied, ssh_ports) = agent.firewall(node, |firewall| {
+        let applied = firewall.applied().filter(|_| !firewall.earlier);
+        (applied, firewall.ssh())
     });
     let mut report: NodeState = serde_json::from_value(json!({
         "node": node, "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
@@ -201,6 +212,7 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
         boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
         wireguard_listen_port: None,
         applied,
+        ssh_ports: Some(ssh_ports),
     });
     report
 }

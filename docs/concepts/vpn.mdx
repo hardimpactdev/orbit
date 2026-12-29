@@ -57,6 +57,8 @@ The hub answers from its zone:
 
 `mailpit.<suffix>` wins over any wildcard or imported answer for the suffix. It answers with the WireGuard address of the [`mail-dev`](/concepts/nodes-and-roles#roles) node, or of the Router when that node belongs to an active Cluster in Router mode. In direct mode it answers with the node's address once `cluster:mode:set` has proved the name. In an active Cluster without either answer it does not resolve (NODATA), even when a suffix covers it.
 
+A node answers `<node>.<domain>` and every name below it that no Route or Cluster has. A private Route on a member of an active Cluster answers only through the Cluster's Router or a proved direct answer. Without one it does not resolve (NODATA), even when a node's name covers it.
+
 Answers carry a TTL of 30 seconds and the authoritative flag. A requester is the WireGuard address the question comes from. Cluster names answer with the Router's (or direct owner's) WireGuard address for every requester, including Cluster members; direct LAN WireGuard peers carry same-LAN traffic inside WireGuard, while `overrides` keeps imported requester-specific answers.
 
 ## Error codes

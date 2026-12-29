@@ -772,6 +772,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                     peer_addresses: Default::default(),
                     access: Default::default(),
                     exposures: None,
+                    recorded: None,
+                    ahead: None,
                     sources: None,
                 },
             };

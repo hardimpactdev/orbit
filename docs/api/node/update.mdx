@@ -70,10 +70,10 @@ The node's private DNS names move with it, in lower case, and the former ones st
 | Name | Answers with the node |
 | --- | --- |
 | `<name>.<domain>` | Always. |
-| `*.<name>.<domain>` | Unless the node is a member of a Cluster and does not hold `app-dev`: its Routes then answer through the Cluster. |
+| `*.<name>.<domain>` | Always, except for names that a Route or a Cluster has. |
 | `*.<name>` | On a node that holds `app-dev`, or `app-prod` outside a Cluster. |
 
-Here `<domain>` is the VPN domain, `orbit` by default. Routes keep their own domains and answers, also one below a node's name. Another node can take the former name, and gets nothing of the renamed node: a request that was waiting when the name changed answers `404 not_found` and does not reach the next node.
+Here `<domain>` is the VPN domain, `orbit` by default. Routes keep their own domains and answers, also one below a node's name. A private Route on a member of an active Cluster answers through that Cluster alone: until its Router or a direct proof stands for it, it does not resolve (NODATA), even below a node's name. Another node can take the former name, and gets nothing of the renamed node: a request that was waiting when the name changed answers `404 not_found` and does not reach the next node.
 
 Orbit does not change these for you:
 

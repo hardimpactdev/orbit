@@ -668,14 +668,36 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
         router_address: [10, 44, 0, 34].into(),
     };
     db::vpn::set_cluster_answer(&router, now).await.unwrap();
-    for domain in ["shop.example.com", "api.edge.orbit"] {
+    // A member of the running Cluster, with a Route that its Router does not stand for.
+    db::insert_node("member", "member", &[], now).await.unwrap();
+    db::access::set_address("member", Some("10.44.0.35"))
+        .await
+        .unwrap();
+    db::set_role("member", "app-prod", "active", now)
+        .await
+        .unwrap();
+    db::record_seal_key("member", &agent.seal_key("member"))
+        .await
+        .unwrap();
+    db::clusters::add_member(router.cluster_id, "member", now)
+        .await
+        .unwrap();
+    db::clusters::set_state(router.cluster_id, db::clusters::State::Active, now)
+        .await
+        .unwrap();
+    for (node, domain) in [
+        ("sibling", "shop.example.com"),
+        ("sibling", "api.edge.orbit"),
+        ("member", "app.crew.orbit"),
+    ] {
         db::sql(
             "INSERT INTO routes (node, domain, publication, status, created_at, updated_at)
-             VALUES ((SELECT id FROM nodes WHERE name = 'sibling'), ?1, 'private', 'active', ?2, ?2)",
+             VALUES ((SELECT id FROM nodes WHERE name = ?3), ?1, 'private', 'active', ?2, ?2)",
         )
         .unwrap()
         .bind(domain)
         .bind(db::ts(now))
+        .bind(node)
         .statement()
         .await
         .unwrap();
@@ -686,7 +708,7 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
     let (_, res) = call(&s, Method::POST, "/api/v1/vpn/converge", None).await;
     let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    let zone = || {
+    let published = || {
         let sent = agent
             .runs()
             .into_iter()
@@ -711,7 +733,7 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
         Answer::Address([10, 44, 0, 31].into()),
         Answer::Address([10, 44, 0, 33].into()),
     );
-    let before = zone();
+    let before = published();
     for name in own("web") {
         assert_eq!(answer(&before, &name), at, "{name}: {before}");
     }
@@ -789,7 +811,7 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
     let push = db::list_operations(&filter, 1).await.unwrap();
     let push = finished(&s, &push[0].1.id.to_string()).await;
     assert_eq!(push["status"], "succeeded", "{push}");
-    let zone = zone();
+    let zone = published();
     for name in own("Edge") {
         assert_eq!(answer(&zone, &name), at, "{name}: {zone}");
     }
@@ -816,4 +838,28 @@ async fn only_a_saved_rename_reaches_the_dns_and_the_clients(app: Application) {
     assert_eq!(nodes[1].0, "orbit.events.node.updated");
     assert_eq!(nodes[1].1["id"], "Edge");
     assert_eq!(nodes[1].1["data"]["online"], true, "{:?}", nodes[1].1);
+
+    // A member of a Cluster moves all of its names too. Its Route has no answer while nothing in the Cluster stands for it, though
+    // the node's new name covers it.
+    let crew = Answer::Address([10, 44, 0, 35].into());
+    for name in ["member.orbit", "site.member.orbit"] {
+        assert_eq!(answer(&zone, name), crew, "{name}: {zone}");
+    }
+    agent.renamed("member", "crew");
+    let (status, res) = rename(&s, "member", "crew").await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let push = db::list_operations(&filter, 1).await.unwrap();
+    let push = finished(&s, &push[0].1.id.to_string()).await;
+    assert_eq!(push["status"], "succeeded", "{push}");
+    let zone = published();
+    for name in ["crew.orbit", "site.crew.orbit"] {
+        assert_eq!(answer(&zone, name), crew, "{name}: {zone}");
+    }
+    for name in ["member.orbit", "site.member.orbit"] {
+        assert_eq!(answer(&zone, name), Answer::Forward, "{name}: {zone}");
+    }
+    assert_eq!(answer(&zone, "app.crew.orbit"), Answer::NoData, "{zone}");
+    for name in theirs {
+        assert_eq!(answer(&zone, name), sibling, "{name}: {zone}");
+    }
 }

@@ -176,6 +176,7 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     copy_fleet_rollout(&tx)?;
     copy_webhook_events(&tx)?;
     copy_nats_user(&tx)?;
+    copy_firewall_numbers(&tx)?;
     tx.commit()?;
     conn.close().map_err(|(_, err)| err)?;
     Ok(())
@@ -259,6 +260,38 @@ fn copy_nats_user(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             "DELETE FROM main.hub_nats_user;
              INSERT INTO main.hub_nats_user (id, phase, updated_at)
              SELECT id, phase, updated_at FROM live.hub_nats_user;",
+        )?;
+    }
+    Ok(())
+}
+
+/// A restore does not turn the nodes' firewalls back. Notes for each node the higher number that the stopped Hub gave it. The
+/// restored one decides at its start whether it goes on from there or leaves the node to an operator
+/// (`firewall::snapshot::take_up_restored`).
+fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let has = |schema: &str| {
+        tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('nodes', ?1) WHERE name = 'firewall_ahead')",
+            [schema],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if has("live")? && has("main")? {
+        // A policy that is not of the row's own revision says nothing: an earlier release gave that number. Nor does a node
+        // that waits for a rule change, or holds something its Hub never sent it.
+        tx.execute_batch(
+            "UPDATE main.nodes SET firewall_ahead = NULL;
+             UPDATE main.nodes SET firewall_ahead = json_object(
+                 'revision', l.firewall_revision, 'digest', l.firewall_digest,
+                 'exposures', substr(l.firewall_exposures, instr(l.firewall_exposures, ' ') + 1),
+                 'peer_addresses', json(l.firewall_peer_addresses),
+                 'sources', json(CASE WHEN json_extract(l.firewall_sources, '$.revision') = l.firewall_revision
+                     THEN json_extract(l.firewall_sources, '$.addresses') END),
+                 'recorded', substr(l.firewall_recorded, instr(l.firewall_recorded, ' ') + 1))
+             FROM live.nodes l
+             WHERE l.id = nodes.id AND l.firewall_revision > nodes.firewall_revision
+               AND l.firewall_change IS NULL AND l.firewall_conflict = 0
+               AND l.firewall_recorded GLOB l.firewall_revision || ' *';",
         )?;
     }
     Ok(())
@@ -577,6 +610,293 @@ mod tests {
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .unwrap();
         assert_eq!(integrity, "ok");
+    }
+
+    /// What happens between the backup and the restore.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Since {
+        Nothing,
+        /// An Operation closes one of its paths early.
+        Closed,
+        /// It opens another one.
+        Opened,
+        /// It closes one, and a grant is revoked as well.
+        Revoked,
+        /// It closes one, and a grant is revoked that the backup has and the node had yet to hear of.
+        Withdrawn,
+        /// The first Operation opens its paths: the backup has none.
+        First,
+        /// It closes one while it installs a role, which the backup has under way.
+        Installing,
+        /// The node was away when a Cluster elsewhere changed, which marked it, and then came the backup. Once it is back,
+        /// nothing about it turned out to be different, and an Operation closes a path.
+        Away,
+        /// The same, but then the node itself joins that Cluster.
+        Joined,
+    }
+
+    /// The backup is taken while the Hub serves, so it holds the paths of the Operations that run then. None of them runs again.
+    #[tokio::test]
+    async fn a_restore_ends_the_paths_of_the_operations_it_ends() {
+        restored(Since::Nothing).await;
+    }
+
+    /// The node applied another revision since the backup, which differs in nothing but such a path.
+    #[tokio::test]
+    async fn a_restore_ends_the_paths_of_a_node_that_went_on_since() {
+        restored(Since::Closed).await;
+        restored(Since::Opened).await;
+        restored(Since::First).await;
+        restored(Since::Installing).await;
+    }
+
+    /// A change of the LAN records marks every node whose peers dial it, also one that it does not touch.
+    #[tokio::test]
+    async fn a_restore_ends_the_paths_of_a_node_that_a_change_elsewhere_marked() {
+        restored(Since::Away).await;
+    }
+
+    /// A policy that somebody decided since the backup is not the backup's to undo: an operator has to.
+    #[tokio::test]
+    async fn a_restore_leaves_a_node_with_another_policy_as_it_is() {
+        restored(Since::Revoked).await;
+        restored(Since::Withdrawn).await;
+        restored(Since::Joined).await;
+    }
+
+    async fn restored(since: Since) {
+        use orbit_hub_core::db::held_paths;
+        use orbit_hub_core::firewall::exposures::{Opening, Records, refresh};
+        use orbit_hub_core::firewall::fake;
+        use orbit_hub_core::operations::interrupt;
+        use orbit_proto::firewall::exposure::{Path, Protocol, Source, Zone};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        // The node keeps its firewall while the Hub stops, restores and starts.
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+        let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
+        let held = || agent.firewall("data", |f| f.held.clone()).unwrap();
+        // The ways of `dev`; what a role opens is for everyone.
+        let ports = || -> Vec<u16> {
+            let exposures = held().exposures.into_iter();
+            let named = exposures.filter(|e| e.source != Source::Any);
+            named.map(|e| e.port.get()).collect()
+        };
+        let reports = async |state: &crate::AppState| {
+            let report = fake::report(state, "data");
+            let now = chrono::Utc::now();
+            let taken = crate::presence::test_report(state, report, now).await;
+            taken.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let starts = async |state: &crate::AppState| {
+            fake::announce_strict(state, "data").await;
+            // As every agent that can render strict access, it also keeps grants.
+            let mut known = state.node_states.known_roles("data");
+            let grants = orbit_proto::FIREWALL_GRANTS_CAPABILITY;
+            known.capabilities.push(grants.into());
+            state.node_states.record_known_roles("data", known);
+            let now = chrono::Utc::now();
+            let online = crate::presence::test_come_online(state, "data", now).await;
+            online.unwrap();
+        };
+        let opening = |service: &str, port| Opening {
+            node: "data".into(),
+            consumer: Some("dev".into()),
+            service: service.into(),
+            zone: Zone::Wireguard,
+            port,
+            protocol: Protocol::Tcp,
+            path: Path::Docker,
+            at: None,
+        };
+
+        let app = hub();
+        let operation = app
+            .scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                let now = chrono::Utc::now();
+                let settings = orbit_proto::RoleSettings::default();
+                for (name, address) in [("data", "10.44.0.10"), ("dev", "10.44.0.11")] {
+                    let at = Some(address);
+                    db::insert_node_with_settings(name, address, &[], &settings, at, now).await?;
+                }
+                db::set_nats_key("data", "synthetic-data").await?;
+                db::record_seal_key("data", &agent.seal_key("data")).await?;
+                agent.keep_firewall("data", fake::Node::default());
+                let serving = orbit_hub_core::testing::SERVING_NODE;
+                if since == Since::Revoked {
+                    db::access::add_grant("dev", serving, now).await?;
+                }
+                if since == Since::Installing {
+                    db::set_role("data", "ingress", "pending", now).await?;
+                }
+                starts(&state).await;
+                refresh(&state).await;
+                let installs = orbit_hub_core::operations::kind::ROLE_ADD;
+                let role = serde_json::json!({"role": "ingress"});
+                let op = match since {
+                    Since::Installing => operations::record("data", installs, role).await?,
+                    _ => operations::record("dev", "proof.path", serde_json::json!({})).await?,
+                };
+                let both = [opening("cache", 5432), opening("database", 5433)];
+                if since != Since::First {
+                    held_paths::hold(op.id, &both).await?;
+                    refresh(&state).await;
+                    assert_eq!(ports(), [5432, 5433]);
+                }
+                if since == Since::Withdrawn {
+                    db::access::add_grant("dev", serving, now).await?;
+                }
+                let marked = matches!(since, Since::Away | Since::Joined);
+                let elsewhere = if marked {
+                    crate::presence::test_go_offline(&state, "data", now).await;
+                    let fields = db::clusters::Fields {
+                        name: "elsewhere".into(),
+                        tld: Some("elsewhere".into()),
+                    };
+                    let cluster = db::clusters::insert(&fields, now).await?;
+                    for (name, last) in [("router", 20), ("member", 21)] {
+                        let address = format!("10.44.0.{last}");
+                        let at = Some(address.as_str());
+                        db::insert_node_with_settings(name, &address, &[], &settings, at, now)
+                            .await?;
+                        let lan = [192, 168, 6, last].into();
+                        db::node_settings::set_lan_ip(name, Some(lan)).await?;
+                        db::clusters::add_member(cluster, name, now).await?;
+                    }
+                    let active = db::clusters::State::Active;
+                    let router = Some("router");
+                    db::clusters::set_router(cluster, router, Some("active"), None, active, now)
+                        .await?;
+                    Some(cluster)
+                } else {
+                    None
+                };
+                let node = db::get_node("data").await?.unwrap();
+                assert_eq!(node.firewall.stale, marked, "{since:?}");
+                snapshot_with_keys(&target, ["test app key", "test seed"])
+                    .await
+                    .unwrap();
+                let backup = held().revision;
+                if marked {
+                    starts(&state).await;
+                    reports(&state).await;
+                    let node = db::get_node("data").await?.unwrap();
+                    assert!(!node.firewall.stale, "{since:?}");
+                    assert_eq!(held().revision, backup, "nothing changed for it");
+                }
+                if since == Since::Joined {
+                    let lan = [192, 168, 6, 10].into();
+                    db::node_settings::set_lan_ip("data", Some(lan)).await?;
+                    db::clusters::add_member(elsewhere.unwrap(), "data", now).await?;
+                    reports(&state).await;
+                }
+                let left = match since {
+                    Since::Nothing => vec![5432, 5433],
+                    Since::First => {
+                        held_paths::hold(op.id, &both).await?;
+                        vec![5432, 5433]
+                    }
+                    Since::Opened => {
+                        // For a node that the backup does not know.
+                        let at = Some("10.44.0.12");
+                        db::insert_node_with_settings("new", "10.44.0.12", &[], &settings, at, now)
+                            .await?;
+                        let later = Opening {
+                            consumer: Some("new".into()),
+                            ..opening("later", 5434)
+                        };
+                        held_paths::hold(op.id, &[later]).await?;
+                        // The new node marked `data`, which its next report settles.
+                        reports(&state).await;
+                        vec![5432, 5433, 5434]
+                    }
+                    _ => {
+                        held_paths::close(op.id, "cache").await?;
+                        vec![5433]
+                    }
+                };
+                if matches!(since, Since::Revoked | Since::Withdrawn) {
+                    db::access::remove_grant("dev", serving).await?;
+                }
+                refresh(&state).await;
+                assert_eq!(ports(), left, "{since:?}");
+                if since == Since::Joined {
+                    assert!(held().revision > backup && !held().cluster_lan.is_empty());
+                } else {
+                    let ahead = u64::from(since != Since::Nothing);
+                    assert_eq!(held().revision, backup + ahead, "{since:?}");
+                }
+                let admission = Admission {
+                    commit: FIRST,
+                    trigger: Trigger::Rollback,
+                    previous: SECOND,
+                    restore_from: Some(target.clone()),
+                };
+                let (op, _) = records::admit("data", admission).await?;
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>(op.id)
+            })
+            .await
+            .unwrap();
+        drop(app);
+        let before = held();
+        restore(&path, &target, operation).await.unwrap();
+        let count = "SELECT count(*) FROM firewall_held_paths";
+        let database = open_database(&path).unwrap();
+        let count: i64 = database.query_row(count, [], |row| row.get(0)).unwrap();
+        let backed_up = if since == Since::First { 0 } else { 2 };
+        assert_eq!(count, backed_up, "what the backup holds");
+        database.close().unwrap();
+
+        for start in 1..=2 {
+            let app = hub();
+            app.scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                starts(&state).await;
+                // The node reports before the Hub looked at what it got since.
+                reports(&state).await;
+                interrupt::release_restored(&state).await?;
+                assert_eq!(held_paths::list().await?, [], "{since:?} {start}");
+                // Nobody else gets that node's address while `data` admits it as that one.
+                let waiting = async || {
+                    db::address_waits::waiting("10.44.0.12", "another")
+                        .await
+                        .unwrap()
+                };
+                let admits = since == Since::Opened && start == 1;
+                assert_eq!(
+                    waiting().await.len(),
+                    usize::from(admits),
+                    "{since:?} {start}"
+                );
+                operations::resume(&state).await?;
+                let records = Records::load(&state, None).await.unwrap();
+                let derived = records.derive(records.node("data").unwrap());
+                assert_eq!(derived.exposures, [], "{since:?} {start}");
+                reports(&state).await;
+                refresh(&state).await;
+                reports(&state).await;
+                assert!(waiting().await.is_empty(), "{since:?} {start}");
+                let node = db::get_node("data").await?.unwrap();
+                if matches!(since, Since::Revoked | Since::Withdrawn | Since::Joined) {
+                    assert_eq!(held(), before, "{start}");
+                    assert!(node.firewall.conflict, "{start}");
+                } else {
+                    assert_eq!(held().exposures, [], "{since:?} {start}");
+                    assert!(held().revision > before.revision);
+                    assert!(!node.firewall.conflict, "{since:?} {start}");
+                }
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]

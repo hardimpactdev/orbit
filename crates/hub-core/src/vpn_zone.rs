@@ -4,7 +4,8 @@
 //! `hub.orbit`, and `gateway.orbit` until every fleet has moved to it, are reserved for the Hub's serving host
 //! (`ORBIT_SERVING_NODE`): no role, Route, import or node name can claim them. That host is not the WireGuard VPN hub,
 //! the holder of the `vpn` role.
-//! A node answers `<node>.<domain>` and every name below it that no Route or Cluster has.
+//! A node answers `<node>.<domain>` and every name below it that no Route or Cluster has. A Route below it that has no answer
+//! of its own is withheld, so the node never stands in for it.
 //! The zone omits records and overrides already covered by the same answer from the most specific suffix.
 
 use std::collections::BTreeSet;
@@ -107,14 +108,15 @@ pub struct Serving {
 /// Everything the zone is built from.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
-    /// The VPN domain: each node answers as `<node>.<domain>`, and below that unless its Cluster answers for it
-    /// ([`Facts::answers_below`]).
+    /// The VPN domain: each node answers as `<node>.<domain>`, and every name below that.
     pub domain: String,
     pub nodes: Vec<NodeFacts>,
     /// Hub peers that are no node: name and address.
     pub peers: Vec<(String, Ipv4Addr)>,
     /// Served Routes (pending or active): domain and node.
     pub routes: Vec<(String, String)>,
+    /// The domains of the Routes on members of active Clusters. They answer only through the Cluster's stored answers.
+    pub through_cluster: Vec<String>,
     /// Active Routes a singleton role owns under a reserved name, such as the fleet's Mailpit. Each name wins over every
     /// wildcard, imported answer and other Cluster.
     pub managed: Vec<ManagedRoute>,
@@ -125,18 +127,6 @@ pub struct Facts {
     pub imported: Vec<Imported>,
     /// The serving host. Without one the zone has none of [`HUB_NAMES`].
     pub serving: Option<Serving>,
-}
-
-impl Facts {
-    /// Whether `node` answers every name below its own: `*.<node>.<domain>`. A member of a Cluster does only for the development
-    /// sites on it. What else it serves has the answers of the Cluster, or none while no Router or proof stands for them.
-    fn answers_below(&self, node: &NodeFacts) -> bool {
-        !self.clustered_nodes.contains(&node.name)
-            || node
-                .roles
-                .iter()
-                .any(|(role, status)| role == "app-dev" && status == "active")
-    }
 }
 
 /// The first name of the node `name` at `address` that somebody else has in `zone`, which was built with it: `<name>.<domain>`,
@@ -157,9 +147,8 @@ pub fn foreign_name(
     if other(zone.suffixes.get(&full)) {
         return Some(format!("*.{full}"));
     }
-    // A Router or a wildcard that covers the whole domain.
-    let answered = zone.answer(&full, true, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    if address.is_some_and(|address| answered != Answer::Address(address)) {
+    // Every node with an address has it as a suffix, unless a Router or a wildcard covers the whole domain.
+    if zone.suffixes.get(&full).copied() != address {
         return Some(full);
     }
     if other(zone.records.get(&bare)) || other(zone.suffixes.get(&bare)) {
@@ -211,7 +200,7 @@ pub struct FromRecords {
 ///
 /// A member of an active Cluster answers its private names only through the Cluster's stored answers: its Router's, or the
 /// proved direct answers `cluster:mode:set` recorded. Without either (no Router, a failed or forcibly cleared one), its Routes
-/// publish nothing rather than an unproved direct route.
+/// publish nothing rather than an unproved direct route, and no name of a node that covers them answers instead.
 ///
 /// # Errors
 ///
@@ -251,6 +240,11 @@ pub async fn read(
             .iter()
             .filter(|r| !r.fleet_mailpit && !answered.contains(&r.node))
             .map(|r| (r.domain.clone(), r.node.clone()))
+            .collect(),
+        through_cluster: routes
+            .iter()
+            .filter(|r| !r.fleet_mailpit && answered.contains(&r.node))
+            .map(|r| r.domain.clone())
             .collect(),
         managed: routes
             .iter()
@@ -357,12 +351,14 @@ pub fn build(facts: &Facts) -> Zone {
             }
         }
     }
+    let mut node_names = BTreeSet::new();
     for n in &facts.nodes {
         if let Some(a) = n.address {
             let name = normalize(&format!("{}.{}", n.name, facts.domain));
             // The Hub's names are the serving host's alone, and nobody has any below them.
-            if facts.answers_below(n) && !HUB_NAMES.contains(&name.as_str()) {
+            if !HUB_NAMES.contains(&name.as_str()) {
                 zone.suffixes.insert(name.clone(), a);
+                node_names.insert(name.clone());
             }
             zone.records.insert(name, a);
         }
@@ -464,6 +460,23 @@ pub fn build(facts: &Facts) -> Zone {
                 if !routed_names.contains(&name) {
                     zone.records.insert(name, address);
                 }
+            }
+        }
+    }
+    // What only a node's own name covers by now is a Route that nothing stands for yet.
+    let covered_by_node = |zone: &Zone, name: &str| {
+        suffix_of(&zone.suffixes, name)
+            .is_some_and(|suffix| node_names.contains(suffix) && !routed_suffixes.contains(suffix))
+    };
+    for domain in &facts.through_cluster {
+        if let Some(suffix) = domain.strip_prefix("*.").map(normalize) {
+            if covered_by_node(&zone, &suffix) {
+                zone.suffixes.insert(suffix, WITHHELD);
+            }
+        } else {
+            let name = normalize(domain);
+            if !zone.records.contains_key(&name) && covered_by_node(&zone, &name) {
+                zone.records.insert(name, WITHHELD);
             }
         }
     }
@@ -636,6 +649,7 @@ mod tests {
                 ("Docs.Example.com.".into(), "dev".into()),
                 ("gone.alt".into(), "fresh".into()),
             ],
+            through_cluster: vec![],
             managed: vec![],
             clusters: vec![],
             direct: vec![],
@@ -728,13 +742,72 @@ mod tests {
             assert_eq!(z.answer(name, true, ASKING), Answer::Forward, "{name}");
         }
 
-        // In a Cluster its Routes answer through that or not at all, and a name below its own says nothing else.
+        // The same in a Cluster, whatever its roles. Only its Routes answer through the Cluster, or not at all: neither its own
+        // name nor another node's stands in for one.
         f.clustered_nodes.insert("Edge".into());
+        f.through_cluster = [
+            "app.edge.orbit",
+            "*.apps.edge.orbit",
+            "app.other.orbit",
+            "app.example.com",
+        ]
+        .map(String::from)
+        .into();
+        for roles in [&["app-prod"][..], &["app-prod", "app-dev"], &[]] {
+            f.nodes[0].roles = roles
+                .iter()
+                .map(|role| ((*role).into(), "active".into()))
+                .collect();
+            let z = build(&f);
+            for name in ["edge.orbit", "site.edge.orbit"] {
+                assert_eq!(z.answer(name, true, ASKING), edge, "{name}: {roles:?}");
+            }
+            for name in [
+                "app.edge.orbit",
+                "apps.edge.orbit",
+                "x.apps.edge.orbit",
+                "app.other.orbit",
+            ] {
+                assert_eq!(z.answer(name, true, ASKING), Answer::NoData, "{name}");
+            }
+            assert_eq!(z.answer("api.edge.orbit", true, ASKING), other);
+            assert_eq!(z.answer("app.example.com", true, ASKING), Answer::Forward);
+            assert_eq!(
+                foreign_name(&z, "Edge", "orbit", Some(ip("10.44.0.5"))),
+                None
+            );
+            z.validate().unwrap();
+        }
+        // The Router stands for them once it is there.
+        let router = Answer::Address(ip("10.44.0.9"));
+        f.clusters.push(ClusterAnswer {
+            cluster_id: 1,
+            tld: Some("lab".into()),
+            names: vec!["app.edge.orbit".into(), "*.apps.edge.orbit".into()],
+            router_address: ip("10.44.0.9"),
+        });
         let z = build(&f);
-        assert_eq!(z.answer("edge.orbit", true, ASKING), edge);
-        assert_eq!(z.answer("site.edge.orbit", true, ASKING), Answer::Forward);
-        f.nodes[0].roles.push(("app-dev".into(), "active".into()));
-        assert_eq!(build(&f).answer("site.edge.orbit", true, ASKING), edge);
+        for name in ["app.edge.orbit", "x.apps.edge.orbit"] {
+            assert_eq!(z.answer(name, true, ASKING), router, "{name}");
+        }
+        for name in ["edge.orbit", "site.edge.orbit"] {
+            assert_eq!(z.answer(name, true, ASKING), edge, "{name}");
+        }
+    }
+
+    /// A wildcard Route of a member for everything below the member itself withholds all of that, and leaves the node its name.
+    #[test]
+    fn a_withheld_wildcard_on_a_nodes_own_name_leaves_the_name() {
+        let z = build(&Facts {
+            domain: "orbit".into(),
+            nodes: vec![node("edge", "10.44.0.5", &[])],
+            clustered_nodes: ["edge".into()].into(),
+            through_cluster: vec!["*.edge.orbit".into()],
+            ..Facts::default()
+        });
+        let own = Answer::Address(ip("10.44.0.5"));
+        assert_eq!(z.answer("edge.orbit", true, ASKING), own);
+        assert_eq!(z.answer("site.edge.orbit", true, ASKING), Answer::NoData);
     }
 
     #[test]

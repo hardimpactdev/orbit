@@ -280,7 +280,7 @@ fn list_shows_the_rules_in_order_and_whether_the_table_matches() {
     let out = fw.list(None).unwrap();
     assert_eq!(
         json!(out),
-        json!({"table": "orbit_firewall", "present": false, "in_sync": false, "rules": [], "live": []})
+        json!({"table": "orbit_firewall", "present": false, "in_sync": false, "rules": [], "live": [], "ssh_ports": [22]})
     );
     fw.rules = vec![
         smtp(Verdict::Deny, 1),
@@ -342,7 +342,7 @@ fn enforce_mode_keeps_default_drop_table_without_rules_and_syncs_policy_changes(
     let listed = fw.list(None).unwrap();
     assert_eq!(
         json!(listed),
-        json!({"table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []})
+        json!({"table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [], "ssh_ports": [22]})
     );
 
     // Adding then removing the only operator rule keeps the default-drop table present.
