@@ -26,6 +26,7 @@ export function Table<Row>({
   rowId,
   onOpen,
   selected,
+  detail,
   sortedBy,
   empty = "Nothing here yet.",
 }: {
@@ -37,6 +38,8 @@ export function Table<Row>({
   onOpen?: (row: Row) => void;
   /** The `rowId` of the row whose detail shows beside the table. */
   selected?: string;
+  /** A second, quiet line in the first cell, shown only while a column is left out. */
+  detail?: (row: Row) => ReactNode;
   /** The column and direction at first, for columns with `sort`. */
   sortedBy?: { key: string; descending?: boolean };
   empty?: ReactNode;
@@ -112,6 +115,9 @@ export function Table<Row>({
                     </button>
                   ) : (
                     column.cell(row)
+                  )}
+                  {index === 0 && detail && shown.length < columns.length && (
+                    <small className="mcx-row-detail">{detail(row)}</small>
                   )}
                 </td>
               ))}

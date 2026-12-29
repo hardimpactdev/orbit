@@ -6,6 +6,8 @@ export * from "./detail";
 export * from "./status";
 export * from "./states";
 export * from "./log";
+export * from "./meter";
+export * from "./copy";
 export * from "./confirm";
 export * from "./dialog";
 export * from "./form";
@@ -17,7 +19,7 @@ export { Checkbox } from "../../Checkbox";
 export { EmptyState, EmptyStateList } from "../../EmptyState";
 export { Icon } from "../../Icon";
 export { Menu, type MenuEntry } from "../../Menu";
-export { DetailNotice } from "../../MissionControlPage";
+export { DetailNotice, usePrompt, type Prompt } from "../../MissionControlPage";
 export { Property, PropertyLink, PropertyList } from "../../MissionControlProperties";
 export { Nothing } from "../../MissionControlRows";
 export {
@@ -33,4 +35,4 @@ export {
 export { Pill } from "../../Pill";
 export { StateIcon, type StateName } from "../../StateIcon";
 export { TextBox, TextLine } from "../../TextBox";
-export { useLabChoice } from "../../labState";
+export { useLabChoice, useLabRoute } from "../../labState";

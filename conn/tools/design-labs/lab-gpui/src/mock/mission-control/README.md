@@ -53,7 +53,7 @@ and direct links work by themselves. Your component stays mounted between list a
 Import everything from `../shared`. It also re-exports the lab's parts: `PanelBar…`, `PanelBarTabs`,
 `PropertyList`, `Property`, `PropertyLink`, `StateIcon`, `Menu`, `EmptyState`, `Nothing`,
 `DetailNotice`, `Checkbox`, `Pill`, `TextBox`, `TextLine`, `Button`, `IconButton`,
-`InlineIconButton`, `Icon`, `useLabChoice`.
+`InlineIconButton`, `Icon`, `usePrompt`, `useLabChoice`, `useLabRoute`.
 
 **List page.**
 
@@ -72,6 +72,9 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
 ```
 
 `from` is the table's width below which a column is left out: keep two or three without it.
+`detail={(r) => …}` adds a quiet second line while a column is left out, so nothing is lost when narrow.
+`Filter` takes `find="Find a command"` for a long list. A page without search, filters or actions has
+its name in the bar from 720px.
 `selected` marks a row, `align: "end"` is for figures. A main action is a `PanelBarPlay` or a
 `PanelBarButton primary` in `actions`.
 
@@ -109,6 +112,11 @@ words). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={l
 `<EmptyState icon="route" title="No routes">…</EmptyState>` for a page with nothing, `Nothing` for an
 empty part of one. Offer them in the lab's inspector:
 `useLabChoice("Mission Control", "routesState", "Routes", ["ready", "loading", "error", "empty"])`.
+
+**Meter and copy.** `<Meter label="CPU" ratio={0.42} />` (amber from `warn` 0.6, red from `bad` 0.85;
+`reading` replaces "42%"). `<Copy value={id} label="Copy request" />` behind an id, address or command.
+`const prompt = usePrompt()` says an action's result once: `prompt.tell("Started converge.")`, and
+`{prompt.view}` in a detail's `notices`.
 
 **Log.** `<LogPane label="Deployment log" lines={lines} actions={…} />`: filter, wrap, copy, and it
 follows its end. Lines with "error" or "failed" are red, "warn" amber.

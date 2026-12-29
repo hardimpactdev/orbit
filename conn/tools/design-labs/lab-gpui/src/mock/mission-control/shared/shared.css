@@ -24,9 +24,17 @@
 }
 /* Narrow, the shell's bar already says it. */
 @container mc (max-width: 719px) {
-  .mcx-bar-connection {
+  .mcx-bar-connection,
+  .mcx .mcx-title-bar {
     display: none;
   }
+}
+/* The page's name starts 12px from the edge, as a breadcrumb does, in a bar as high as any. */
+.mcx .mcx-title-bar .panel-bar-box {
+  min-height: var(--bar-control);
+}
+.mcx .mcx-title-bar .panel-bar-box > .panel-bar-text:first-child {
+  padding-left: var(--mcx-text);
 }
 /* No scrollbar: it would take the content off the bar's edges. */
 .mcx-body {
@@ -144,6 +152,54 @@
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.mcx-row-detail {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+}
+/* With its second line a row is 44px. */
+.mcx .mcx-table td:has(> .mcx-row-detail) {
+  padding-block: 4px;
+}
+.mcx-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+}
+.mcx-meter > i {
+  width: 48px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--line);
+}
+.mcx-meter b {
+  display: block;
+  height: 100%;
+  background: var(--muted);
+}
+.mcx-meter[data-tone="warning"] {
+  color: var(--state-warning);
+}
+.mcx-meter[data-tone="warning"] b {
+  background: var(--state-warning);
+}
+.mcx-meter[data-tone="bad"] {
+  color: var(--state-bad);
+}
+.mcx-meter[data-tone="bad"] b {
+  background: var(--state-bad);
 }
 .mcx .mcx-nothing,
 .mcx-loading {
