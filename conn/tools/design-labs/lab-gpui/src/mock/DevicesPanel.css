@@ -853,11 +853,11 @@
 }
 
 /* Over rows with actions, a heading's buttons stand in their column: inside the card's line and padding. The
-   ⋯ is 24px, so its middle stands under that of a 28px square. */
+   bare icon, as ⋯ or Refresh, is 24px, so its middle stands under that of a 28px square. */
 .dev-section-head[data-column] > .dev-section-actions {
   margin-right: calc(var(--dev-pad) + 1px);
 }
-.dev-section-head[data-column] > .dev-section-actions > .dev-anchor {
+.dev-section-head[data-column] > .dev-section-actions > :is(.dev-anchor, .dev-icon-btn) {
   margin-right: 2px;
 }
 

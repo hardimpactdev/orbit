@@ -330,8 +330,8 @@ function Banner({
 }
 
 /** What a row is doing, and what it says while it does. */
-type RowAction = "start" | "open" | "off";
-const ROW_ACTION_WORDS: Record<RowAction, string> = { start: "Starting…", open: "Opening…", off: "Powering off…" };
+type RowAction = "start" | "open" | "off" | "refresh";
+const ROW_ACTION_WORDS: Record<RowAction, string> = { start: "Starting…", open: "Opening…", off: "Powering off…", refresh: "Refreshing…" };
 
 /** A row says its state under its name. `about`, what it is and where it runs, is its tooltip and is read. */
 const rowAbout = (name: string, about: string, state: string) => ({
@@ -2378,9 +2378,22 @@ export function DevicesPanel() {
                 icon="desktop"
                 title="Virtual Machines"
                 actions={
-                  <PanelBarGroup>
-                    <PanelBarButton icon="refresh" label="Refresh virtual machines" />
-                  </PanelBarGroup>
+                  <button
+                    type="button"
+                    className="dev-icon-btn"
+                    aria-label="Refresh virtual machines"
+                    aria-busy={!!busy["vm-refresh"] || undefined}
+                    data-tip="Refresh virtual machines"
+                    onClick={() => !busy["vm-refresh"] && work("vm-refresh", "refresh", () => {})}
+                  >
+                    {busy["vm-refresh"] ? (
+                      <span className="dev-spin">
+                        <Icon name="spinner" />
+                      </span>
+                    ) : (
+                      <Icon name="refresh" />
+                    )}
+                  </button>
                 }
               />
               <div className="dev-card">
