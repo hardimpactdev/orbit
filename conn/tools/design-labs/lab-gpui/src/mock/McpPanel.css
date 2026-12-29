@@ -1,4 +1,6 @@
 .mcp-lab {
+  /* From the edge of a part to its text. The lines in it run from edge to edge. */
+  --part-pad: 12px;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -125,6 +127,11 @@
   min-height: 0;
   border-right: 1px solid var(--list-line);
 }
+/* This row's words are as far under the line as those of the sections are under the containers of the top bar:
+   that bar's own inset, then the space over a row of tabs. The search is level with them. */
+.mcp-catalog > :is(.mcp-items, .mcp-item) > .panel-bar:first-child {
+  padding-top: calc(var(--control-inset) + var(--tabs-top));
+}
 .mcp-items-list {
   display: grid;
   flex: 1;
@@ -165,7 +172,7 @@
 .mcp-info,
 .mcp-output,
 .mcp-server {
-  padding: 12px;
+  padding: var(--part-pad);
 }
 .mcp-info strong {
   font-weight: 550;
@@ -259,9 +266,12 @@
   color: var(--ink);
 }
 .mcp-fields-list {
+  --field-space: 14px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--field-space);
+  /* What is before and after the list is 8px farther than the text in it is from its lines. */
+  margin-block: 6px;
   color: var(--muted);
   font-size: 12px;
   line-height: 18px;
@@ -271,13 +281,14 @@
 }
 /* Lines inside a part are not heavier than those between the parts. */
 .mcp-fields-list > div {
+  margin-inline: calc(-1 * var(--part-pad));
   border-block: 1px solid var(--list-line);
 }
 .mcp-fields-list > div > div {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px 0;
+  padding: var(--field-space) var(--part-pad);
   overflow-wrap: anywhere;
 }
 .mcp-fields-list > div > div + div {
@@ -562,7 +573,8 @@
   gap: 12px;
 }
 .mcp-server > .mcp-info {
-  padding: 0 0 12px;
+  margin-inline: calc(-1 * var(--part-pad));
+  padding: 0 var(--part-pad) var(--part-pad);
   border-bottom: 1px solid var(--list-line);
 }
 .mcp-pairs {

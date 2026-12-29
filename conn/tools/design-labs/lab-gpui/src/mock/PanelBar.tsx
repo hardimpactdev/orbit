@@ -19,13 +19,11 @@ const classes = (...names: (string | false | undefined)[]) => names.filter(Boole
  * One row of controls, `--control-inset` from the edges and from each other. One part takes the width that
  * is left: a field, a selector, a `wide` group or a `PanelBarSpacer`. Under a top bar, what follows is one surface with
  * it. `line` draws a line to the content, under a top bar and over a bottom one: for a panel of several
- * parts, or where the content would run into the bar. `underLine` is for a bar right under another one's line:
- * its underlined tabs then need no space of their own above them.
+ * parts, or where the content would run into the bar.
  */
 export function PanelBar({
   edge = "top",
   line,
-  underLine,
   label,
   className,
   children,
@@ -33,7 +31,6 @@ export function PanelBar({
 }: HTMLAttributes<HTMLDivElement> & {
   edge?: "top" | "bottom";
   line?: boolean;
-  underLine?: boolean;
   label: string;
   ref?: Ref<HTMLDivElement>;
 }) {
@@ -45,7 +42,6 @@ export function PanelBar({
       className={classes("panel-bar", className)}
       data-edge={edge}
       data-line={line || undefined}
-      data-under-line={underLine || undefined}
     >
       <div className="panel-bar-box">{children}</div>
     </div>
