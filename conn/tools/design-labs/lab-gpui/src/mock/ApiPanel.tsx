@@ -2,6 +2,7 @@
 // Conn docks under it. Sends are answered by `apiFixture.ts`.
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
+import { CodeField } from "./CodeField";
 import { Icon } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
@@ -35,7 +36,7 @@ import {
   respond,
 } from "./apiFixture";
 import type { Request } from "./browserFixture";
-import { TextBox, TextLine } from "./TextBox";
+import { TextLine } from "./TextBox";
 import { initialProcesses, WebToolbar, type PanelId } from "./WebToolbar";
 import "./DataSyntax.css";
 import "./ApiPanel.css";
@@ -96,6 +97,18 @@ function paramRows({ url, params = [] }: ApiRequestDraft): readonly ApiHeaderRow
 }
 
 const sendsNoBody = (method: string) => method === "GET" || method === "HEAD";
+const contentType = (headers: readonly { name: string; value: string }[]) =>
+  headers.find((header) => header.name.toLowerCase() === "content-type")?.value ?? "";
+/** What the shared highlighter colours a body as. Other types stay plain, and so does a body that would take it
+ *  long: a quarter of a megabyte is about 12,000 lines. */
+function textLanguage(type: string, text: string): string {
+  if (text.length > 250_000) return "";
+  if (/html|xml/.test(type)) return "xml";
+  return type.includes("json") ? "json" : "";
+}
+/** The open tab is the text of a body, which is a block of its own, with a line under it. */
+const isText = ({ method, bodyMode = "json" }: ApiRequestDraft, tab: EditorTab) =>
+  tab === "body" && !sendsNoBody(method) && (bodyMode === "json" || bodyMode === "raw");
 /** The body as it goes out, as Conn decides it (`bridge.ts`); a form's fields are encoded. */
 function sentBody({ method, bodyMode = "json", body, form = [] }: ApiRequestDraft): string {
   if (sendsNoBody(method) || bodyMode === "none") return "";
@@ -185,7 +198,7 @@ function RequestEditor({
     </PanelBarGroup>
   );
   return (
-    <div className="la-editor">
+    <div className="la-editor" data-text={isText(request, tab) || undefined}>
       <PanelBar line label="Request sections">
         <PanelBarTabs
           underline
@@ -224,7 +237,7 @@ function RequestEditor({
               : []),
           ])}
       </PanelBar>
-      <div className="la-editor-body panel-bar-scroller">
+      <div className="la-editor-body data-syntax panel-bar-scroller">
         {tab === "headers" ? (
           <NameValueRows
             key="headers"
@@ -259,7 +272,8 @@ function RequestEditor({
             onChange={(form) => onChange({ form })}
           />
         ) : (
-          <TextBox
+          <CodeField
+            language={textLanguage(mode === "json" ? "json" : contentType(request.headers.filter((row) => row.enabled)), request.body)}
             value={request.body}
             placeholder={'{\n  "name": "value"\n}'}
             aria-label="Request body"
@@ -276,8 +290,7 @@ function RequestEditor({
 function formatResponseBody(response: ApiResponse): string {
   if (response.bodyEncoding === "base64")
     return `Binary response (${formatBytes(response.size)}). The panel shows text bodies only.`;
-  const type = response.headers.find((header) => header.name.toLowerCase() === "content-type");
-  if (!type?.value.includes("json") && !/^\s*[[{]/.test(response.body)) return response.body;
+  if (!contentType(response.headers).includes("json") && !/^\s*[[{]/.test(response.body)) return response.body;
   try {
     return JSON.stringify(JSON.parse(response.body), null, 2);
   } catch {
@@ -285,19 +298,25 @@ function formatResponseBody(response: ApiResponse): string {
   }
 }
 
-/** What the shared highlighter colours the body as. Other types stay plain, and so does a body that would take
- *  it long: a quarter of a megabyte is about 12,000 lines. */
-function bodyLanguage(response: ApiResponse): string {
-  if (response.bodyEncoding === "base64" || response.body.length > 250_000) return "";
-  const type = response.headers.find((header) => header.name.toLowerCase() === "content-type")?.value ?? "";
-  if (/html|xml/.test(type)) return "xml";
-  return type.includes("json") || /^\s*[[{]/.test(response.body) ? "json" : "";
+/** A response can be JSON without saying so. */
+function bodyLanguage({ headers, body, bodyEncoding }: ApiResponse): string {
+  if (bodyEncoding === "base64") return "";
+  const type = contentType(headers);
+  return textLanguage(!/html|xml/.test(type) && /^\s*[[{]/.test(body) ? "json" : type, body);
 }
 
 const statusTone = (status: number) =>
   status >= 500 ? "error" : status >= 400 ? "warning" : status >= 300 ? "info" : "success";
 
-function ResponseView({ response, sending }: { response: ApiResponse | null; sending: boolean }) {
+function ResponseView({
+  response,
+  sending,
+  underLine,
+}: {
+  response: ApiResponse | null;
+  sending: boolean;
+  underLine: boolean;
+}) {
   const [tab, setTab] = useState<"body" | "headers">("body");
   const [raw, setRaw] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -324,7 +343,7 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
   if (!response)
     return (
       <div className="la-response">
-        <PanelBar line label="Response sections">
+        <PanelBar line underLine={underLine} label="Response sections">
           {tabs}
         </PanelBar>
         <div className="la-empty" role="status">
@@ -341,7 +360,7 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
   ];
   return (
     <div className="la-response">
-      <PanelBar line label="Response sections">
+      <PanelBar line underLine={underLine} label="Response sections">
         {tabs}
         {tab === "body" && !response.error && (
           <PanelBarFigures>{[formatMs(response.durationMs), formatBytes(response.size)]}</PanelBarFigures>
@@ -623,7 +642,12 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
       </PanelBar>
       <div className="la-page" ref={page}>
         <RequestEditor key={selected.id} request={selected} tab={tab} onTab={setTab} onChange={change} />
-        <ResponseView key={`response:${selected.id}`} response={response} sending={sending} />
+        <ResponseView
+          key={`response:${selected.id}`}
+          response={response}
+          sending={sending}
+          underLine={isText(selected, tab)}
+        />
       </div>
       {/* The toolbar appears once a response brought toolbar data. */}
       {state !== "empty" && history.length > 0 && (

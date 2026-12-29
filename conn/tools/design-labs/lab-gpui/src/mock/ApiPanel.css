@@ -59,6 +59,14 @@
      bar's containers. Space, not a line, sets it apart, also where long rows are cut off. */
   padding-bottom: var(--control-inset);
 }
+/* The text of a body is a block of its own, which scrolls, with a line under it. */
+.la-editor[data-text] {
+  padding-bottom: 0;
+  border-bottom: 1px solid var(--list-line);
+}
+.la-editor[data-text] > .la-editor-body {
+  display: contents;
+}
 .la-editor-body {
   min-height: 0;
   /* The last pixel is for the line around what has the focus. */
@@ -68,13 +76,13 @@
   padding: calc(var(--list-space) - var(--control-inset)) 0 1px;
 }
 /* Containers are as far from the line as from each other. No scrollbar: it would take the containers out of line with the bar's. */
-.la-editor-body:has(> .name-value-rows, > .name-value-empty, > .text-box) {
+.la-editor-body:has(> .name-value-rows, > .name-value-empty) {
   display: flex;
   flex-direction: column;
   padding: var(--control-inset) var(--control-inset) 1px;
   scrollbar-width: none;
 }
-.la-editor-body > :not(.text-box) {
+.la-editor-body > :not(.code-field) {
   flex: none;
 }
 .la-note {
