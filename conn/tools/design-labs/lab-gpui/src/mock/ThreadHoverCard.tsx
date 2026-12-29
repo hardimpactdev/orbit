@@ -473,7 +473,7 @@ export function ThreadHoverCard({
   return (
     <div
       ref={cardRef}
-      className="thread-hover-card"
+      className="thread-hover-card thread-card"
       data-testid="sidebar-thread-hover-card"
       data-pinned={pinned || undefined}
       popover="manual"

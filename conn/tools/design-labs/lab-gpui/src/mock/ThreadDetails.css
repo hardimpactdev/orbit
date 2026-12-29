@@ -9,9 +9,6 @@
   max-height: calc(100% - 68px);
   overflow: auto;
   outline: none;
-  border: 1px solid var(--line);
-  border-radius: var(--control-corner);
-  background: var(--raised);
   box-shadow: 0 8px 24px #0003;
 }
 .desktop[data-panel="true"] .thread-inspector {

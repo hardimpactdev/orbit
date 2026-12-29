@@ -167,7 +167,7 @@ export function ThreadDetails({
     <>
       <div className="details-dismiss" aria-hidden="true" onClick={onClose} />
       <div
-        className="thread-inspector"
+        className="thread-inspector thread-card"
         ref={card}
         role="dialog"
         aria-label="Thread details"

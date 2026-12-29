@@ -32,7 +32,6 @@ import {
 import { Composer } from "./Composer";
 import { DesktopTooltip } from "./DesktopTooltip";
 import { ThreadHoverCard } from "./ThreadHoverCard";
-import { HOVER_CARD_RADII, type HoverCardRadius } from "./threadHoverCardState";
 import { Icon, Tool } from "./Icon";
 import { SidePanel } from "./Panel";
 import { LabProjectContext } from "./LabProjectContext";
@@ -411,13 +410,6 @@ function DesktopLab() {
       "outside" && shellPanels === "separate"
       ? "outside"
       : "inside";
-  // Lab: tune the sidebar thread hover card's corner radius (defaults to `14px`, the cards' corners; GPUI is `CARD_RADIUS_PX = 8`).
-  const rawHoverCardRadius = useLabChoice("Shell", "hoverCard", "Hover card", HOVER_CARD_RADII, "14px");
-  const hoverCardRadius: HoverCardRadius = HOVER_CARD_RADII.includes(
-    rawHoverCardRadius as HoverCardRadius,
-  )
-    ? (rawHoverCardRadius as HoverCardRadius)
-    : "14px";
   const pinHoverCard =
     useLabChoice("Shell", "pinHoverCard", "Pin hover card", ["off", "on"], "off") === "on";
   // Lab: compare hiding the 54px far-left workspace rail (moving Settings into the sidebar header) against the current shell.
@@ -480,7 +472,6 @@ function DesktopLab() {
       data-rail={sideRail}
       style={
         {
-          "--hover-card-radius": hoverCardRadius,
           ...(narrowGap && { "--panel-gap": "2px" }),
           ...(wideCorners && { "--shell-radius": "24px" }),
         } as CSSProperties
