@@ -100,11 +100,14 @@ const look = () => {
     }
   };
   const lane = (element) => !!element.closest("[data-lane]");
+  // A roomy table's words, and what is said under it, stand under the search's drawn icon instead.
+  const line = root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
   starts(".mcx-card", "own", (element) => (lane(element) ? 12 : 8));
   starts(".mcx-group-head", "own", (element) => (lane(element) ? 11.3 : 8));
-  starts(".mcx-table:not(.mcx-card .mcx-table)", "page", 12);
+  starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.dataset.roomy ? 16 : 12));
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);
-  starts(".mc-detail-head h2, .mc-detail-notice, .mcx-body > p, .mcx-cards > p, .mc-detail-content > p, .mc-rows", "page", 12);
+  starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows", "page", 12);
+  starts(".mcx-body > p", "page", line);
 
   // What says a state, and with which colour.
   const said = [...root.querySelectorAll(".mcx-status")]

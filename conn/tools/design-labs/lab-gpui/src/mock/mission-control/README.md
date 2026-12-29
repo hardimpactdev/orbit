@@ -74,7 +74,9 @@ Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px.
-`selected` marks a row, `align: "end"` is for figures. A main action is a `PanelBarPlay` or a
+`selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 16px over and under its words
+(42px and its line), starts them under the search's drawn icon and sets the headings in capitals. Only
+Routes has it, to be judged there. A main action is a `PanelBarPlay` or a
 `PanelBarButton primary` in `actions`.
 
 **Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.

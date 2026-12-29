@@ -108,6 +108,28 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* `roomy`: words start under the drawn icon of the search over them, and end as far from the other side. A row is
+   as high as that gives over and under its words, from capital top to baseline: 42px and its line. */
+.mcx .mcx-table[data-roomy] {
+  --mcx-edge: calc(var(--control-inset) + var(--field-pad) + 2px);
+}
+.mcx .mcx-table[data-roomy] th {
+  height: 42px;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+}
+.mcx .mcx-table[data-roomy] td {
+  height: 43px;
+}
+/* A button takes neither from its heading by itself. */
+.mcx .mcx-table[data-roomy] th button {
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+/* With a second line, the same room over the first and under the second. */
+.mcx .mcx-table[data-roomy] td:has(> .mcx-row-detail) {
+  padding-block: 11px 12px;
+}
 /* Its text does not count towards the column's width, so it cannot push the others out. */
 .mcx .mcx-table td[data-flex] {
   max-width: 0;

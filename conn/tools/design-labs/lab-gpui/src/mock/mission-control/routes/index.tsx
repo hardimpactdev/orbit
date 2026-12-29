@@ -141,6 +141,7 @@ export default function RoutesPage({ item, open }: PageProps) {
         <>
           <Table
             label="Routes"
+            roomy
             rows={shown}
             rowId={(route) => route.id}
             onOpen={(route) => open({ item: route.id })}
