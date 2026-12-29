@@ -336,7 +336,9 @@ async fn queue_fields_round_trip(app: Application) {
         let change = store::upsert_pr(&read(state, queue)).await.unwrap();
         assert_eq!(change.is_some(), changed, "{queue:?}");
         assert_eq!(facts().await, expected, "{queue:?}");
-        let waits = store::queued_numbers(project.id, "main").await.unwrap();
+        let waits = store::queued_numbers(project.id, Some("main"))
+            .await
+            .unwrap();
         assert_eq!(waits.len(), usize::from(expected[1].is_some()), "{queue:?}");
     }
     let first = read(PullRequestState::Open, MergeQueue::Queued(2));
@@ -353,7 +355,7 @@ async fn queue_fields_round_trip(app: Application) {
     assert_eq!(sync().await["degraded"], false);
     let refused = Some("Not granted.");
     for (error, new) in [(refused, true), (refused, false), (None, true)] {
-        let recorded = store::set_merge_queue_error(project.id, error).await;
+        let recorded = store::set_merge_queue_error(project.id, error, None).await;
         assert_eq!(recorded.unwrap(), new);
         store::upsert_source(&source).await.unwrap();
         let sync = sync().await;
@@ -361,7 +363,7 @@ async fn queue_fields_round_trip(app: Application) {
         let notice = sync["notice"].as_str().unwrap_or_default();
         assert_eq!(notice.contains("Not granted."), error.is_some(), "{sync}");
     }
-    store::set_merge_queue_error(project.id, refused)
+    store::set_merge_queue_error(project.id, refused, None)
         .await
         .unwrap();
     let retargeted = PrSource {

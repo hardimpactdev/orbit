@@ -242,6 +242,8 @@ pub async fn upsert_source(source: &PrSource) -> Result<()> {
             installation_id = excluded.installation_id,
             merge_queue_error = CASE WHEN pr_sources.repository_id = excluded.repository_id
                 THEN pr_sources.merge_queue_error END,
+            merge_queue_refused_at = CASE WHEN pr_sources.repository_id = excluded.repository_id
+                THEN pr_sources.merge_queue_refused_at END,
             repository_id = excluded.repository_id,
             repository = excluded.repository,
             state = excluded.state,
@@ -297,14 +299,24 @@ pub async fn mark_rate_limited(
     Ok(())
 }
 
-/// Records why GitHub left pull requests out of a tracked source's list, or that it did not. Returns whether that is new.
-pub async fn set_merge_queue_error(project_id: i64, error: Option<&str>) -> Result<bool> {
+/// Records why GitHub left pull requests out of a tracked source's list, or that it did not. `refused_at` is the time of a
+/// list that it refused as a whole. Returns whether the error is new.
+pub async fn set_merge_queue_error(
+    project_id: i64,
+    error: Option<&str>,
+    refused_at: Option<DateTime<Utc>>,
+) -> Result<bool> {
     let changed = sql("UPDATE pr_sources SET merge_queue_error = ?2
          WHERE project_id = ?1 AND merge_queue_error IS NOT ?2")?
     .bind(project_id)
     .bind(error)
     .update()
     .await?;
+    sql("UPDATE pr_sources SET merge_queue_refused_at = ?2 WHERE project_id = ?1")?
+        .bind(project_id)
+        .bind(refused_at.map(ts))
+        .statement()
+        .await?;
     Ok(changed > 0)
 }
 
@@ -321,10 +333,15 @@ pub async fn mark_queue_unread(project_id: i64, number: i64, error: &str) -> Res
     Ok(rows > 0)
 }
 
-/// Why the last read of an open pull request could not tell its merge queue facts, when it could not.
+/// Why the last read of an open pull request could not tell its merge queue facts, when it could not: its own, or a later
+/// list that GitHub refused as a whole.
 pub async fn queue_error(project_id: i64, number: i64) -> Result<Option<String>> {
-    let row = sql("SELECT merge_queue_error FROM pull_requests
-         WHERE project_id = ?1 AND number = ?2 AND state = 'open'")?
+    let row = sql(
+        "SELECT COALESCE(pr.merge_queue_error, CASE WHEN s.merge_queue_refused_at > pr.synced_at
+                THEN s.merge_queue_error END)
+         FROM pull_requests pr JOIN pr_sources s ON s.project_id = pr.project_id
+         WHERE pr.project_id = ?1 AND pr.number = ?2 AND pr.state = 'open'",
+    )?
     .bind(project_id)
     .bind(number)
     .select_one()
@@ -532,10 +549,10 @@ pub async fn open_numbers(project_id: i64, repository_id: i64) -> Result<Vec<i64
     rows.iter().map(|r| r.try_get(0)).collect()
 }
 
-/// The open pull requests of a project that were last read in the merge queue of `base_branch`.
-pub async fn queued_numbers(project_id: i64, base_branch: &str) -> Result<Vec<i64>> {
+/// The open pull requests of a project that were last read in the merge queue of `base_branch`, or in any.
+pub async fn queued_numbers(project_id: i64, base_branch: Option<&str>) -> Result<Vec<i64>> {
     let rows = sql("SELECT number FROM pull_requests
-         WHERE project_id = ?1 AND base_branch = ?2 AND state = 'open' AND in_merge_queue = 1
+         WHERE project_id = ?1 AND (?2 IS NULL OR base_branch = ?2) AND state = 'open' AND in_merge_queue = 1
          ORDER BY number")?
     .bind(project_id)
     .bind(base_branch)

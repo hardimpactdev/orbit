@@ -75,13 +75,16 @@ sequenceDiagram
     %%> - an empty rollup means no checks and clears the stored ones
     %%> - a rollup missing from a partial answer keeps the stored state and counts of the same head commit, and clears them for a new one; it never purges
     %%> Merge queue:
-    %%> - a hinted queue is read from the open list, in one read per 50 PRs and never one per queued PR, until every PR that the hints named or that was last seen in the queue is found, for at most 20 reads
-    %%> - only a single PR left to find, or one that a look at every open PR did not find, is read on its own; when the list is longer or GitHub left PRs out of it, the rest wait for the next try together, and their hints are announced at once
+    %%> - a hinted queue is read from the open list, in one read per 50 PRs and never one per queued PR, until every PR that the hints named or that was last seen in the queue is found
+    %%> - a pass takes at most 20 such reads; a longer list is read on from there every 5 seconds until everyone is found or it ends, later events are looked for after that, and a failed step waits longer, up to 10 minutes, and goes on where it was
+    %%> - the safety sync reads the first 250 open PRs and leaves queued PRs behind them to such a look
+    %%> - only a single PR left to find, or one that a look at every open PR did not find, is read on its own; the others are always looked for together, and what their hints reported is announced at once
     %%> - only PRs of that base branch, the hinted ones and those with a failed read are stored from it
     %%> - `isInMergeQueue` false without an error is an exit and clears the position; a closed or merged PR is always out
     %%> - facts that GitHub withholds, refuses or contradicts keep the stored ones, never clear them, and give the row a `merge_queue_error`, which the list shows as its notice and the lookup as its error until a read of that PR succeeds
     %%> - a PR that GitHub leaves out of the list with an error is no exit; its row, if there is one, and the source get the `merge_queue_error`, and the source loses it with a later look at every open PR
-    %%> - a queue, and each PR whose facts failed, also one last seen outside the queue, is tried again after 5 seconds, then after twice as long each time until the safety sync takes over; a missing grant is not
+    %%> - a list that GitHub refuses as a whole because of the merge queue gives the source the error too, and the lookup of every row read before then
+    %%> - a queue, and each PR whose facts failed, also one last seen outside the queue, is tried again after 5 seconds, then after twice as long each time, up to 10 minutes; a missing grant is not
     %%> - the safety sync fills rows stored before these facts existed and catches missed events
     G->>D: Upsert rows & learn what changed<br/>a count or a queue position alone included
     Note over G: Evict the cached views the change can alter<br/>for a hinted PR even when its row stayed the same

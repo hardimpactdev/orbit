@@ -589,6 +589,9 @@ pub async fn fetch_repository_list_page(
         .get("pullRequests")
         .filter(|v| !v.is_null())
         .ok_or_else(|| {
+            if withheld.failed() {
+                return PrReadError::MergeQueue(withheld.why());
+            }
             PrReadError::Unavailable("Missing pull requests in GitHub answer.".into())
         })?;
     // An error in a field that is never null takes the whole pull request with it. A page with such a gap must not look

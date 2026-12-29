@@ -20,14 +20,14 @@ use tokio::time::Instant;
 
 use super::{
     DetailCache, ListSyncPage, ListSyncParams, PrReadError, fetch_pr_summary,
-    fetch_repository_list_page,
+    fetch_repository_list_page, read_token,
 };
 use crate::db::{
     projects,
     pull_requests::{self as store, Change, PrSource, SourceState, UpsertPullRequest},
 };
 use crate::github::Repository;
-use crate::github::read_cache::ReadCache;
+use crate::github::read_cache::{Permission, ReadCache};
 use crate::github::token::project_repository;
 
 /// Time between two safety syncs, which catch any silently dropped GitHub webhook delivery.
@@ -36,7 +36,7 @@ pub const PERIOD: Duration = Duration::from_secs(600);
 pub const HINT_WINDOW: Duration = Duration::from_secs(5);
 /// Pages of open PRs read per project during a full scan (50/page = up to 250 open PRs/project).
 const OPEN_PAGES: usize = 5;
-/// Pages of open PRs read for a merge queue whose PRs are not on the first ones (up to 1000 open PRs/project).
+/// Pages of open PRs read at once for a merge queue whose PRs are not on the first ones. A longer list is read in steps.
 const QUEUE_PAGES: usize = 20;
 /// Recent closed/merged PRs fetched per project during a full scan.
 const RECENT_CLOSED_LIMIT: usize = 30;
@@ -59,6 +59,8 @@ struct Work {
     queues: BTreeSet<String>,
     /// Those of `numbers` to read together with the merge queues.
     named: BTreeSet<i64>,
+    /// The next step of the Project's [`Scan`] is due.
+    scan: bool,
 }
 
 impl Work {
@@ -71,6 +73,7 @@ impl Work {
 
     fn merge(&mut self, other: Self) {
         self.full |= other.full;
+        self.scan |= other.scan;
         self.queues.extend(other.queues);
         self.named.extend(other.named);
         for (number, reported) in other.numbers {
@@ -201,6 +204,43 @@ impl Owed {
     }
 }
 
+/// A look through the open list for pull requests in a merge queue.
+#[derive(Debug, Clone, Default)]
+struct Look {
+    /// The page to go on from, or the first one.
+    after: Option<String>,
+    /// The pull requests that no page has shown yet.
+    waiting: BTreeSet<i64>,
+    /// The base branches whose other pull requests are stored on the way: one may be queued without the Hub knowing it.
+    branches: BTreeSet<String>,
+    /// Why GitHub left pull requests out of a page, when it did.
+    gap: Option<String>,
+    /// The last page was read.
+    ended: bool,
+}
+
+/// A [`Look`] through a list that is too long for one pass. It goes on until it found everyone or the list ended, because the
+/// safety sync does not get that far. A failure only makes it wait longer.
+#[derive(Debug)]
+struct Scan {
+    /// When its next step starts.
+    due: Instant,
+    /// The wait after a failure.
+    delay: Duration,
+    look: Look,
+    /// Those that a later event was about, after it had passed them perhaps. They are looked for from the first page again.
+    again: BTreeSet<i64>,
+}
+
+/// Where the pull requests of one Project are read.
+#[derive(Clone, Copy)]
+struct Upstream<'a> {
+    api: &'a str,
+    read_cache: &'a ReadCache,
+    project_id: i64,
+    repo: &'a Repository,
+}
+
 /// A pull request whose summary could not be read, until a later read succeeds. Its stored row can name an old head.
 #[derive(Debug)]
 struct Unread {
@@ -252,6 +292,8 @@ struct Queue {
     queue_hints: BTreeMap<(i64, String), QueueHint>,
     /// Merge queue facts to read again, by Project ID.
     owed: BTreeMap<i64, Owed>,
+    /// Looks through long lists, by Project ID.
+    scans: BTreeMap<i64, Scan>,
 }
 
 /// The work that [`PrObserver::take_due`] took out of the queue.
@@ -404,6 +446,7 @@ impl Queue {
             .chain(self.unread.values().map(|unread| unread.due))
             .chain(self.queue_hints.values().map(|hint| hint.due))
             .chain(self.owed.values().map(|owed| owed.due))
+            .chain(self.scans.values().map(|scan| scan.due))
             .min()
     }
 }
@@ -681,6 +724,12 @@ impl PrObserver {
                         break;
                     }
                 };
+                {
+                    let known = |id: &i64| projects.iter().any(|(project, _)| project == id);
+                    let mut queue = self.queue();
+                    queue.scans.retain(|id, _| known(id));
+                    queue.owed.retain(|id, _| known(id));
+                }
                 for (project_id, repo) in &projects {
                     if due.full_all {
                         full.entry(*project_id).or_default().full = true;
@@ -741,12 +790,17 @@ impl PrObserver {
                     work.add(*number, None);
                 }
             }
-            queue
-                .owed
-                .retain(|_, owed| !owed.is_empty() && (owed.due > now || owed.delay < PERIOD));
+            for (project_id, scan) in &mut queue.scans {
+                if scan.due <= now {
+                    scan.due = now + scan.delay;
+                    scan.delay = PERIOD.min(scan.delay * 2);
+                    due.projects.entry(*project_id).or_default().scan = true;
+                }
+            }
+            queue.owed.retain(|_, owed| !owed.is_empty());
             for (project_id, owed) in &mut queue.owed {
                 if owed.due <= now {
-                    owed.delay *= 2;
+                    owed.delay = PERIOD.min(owed.delay * 2);
                     owed.due = now + owed.delay;
                     // What fails again comes back, with the longer wait.
                     let work = due.projects.entry(*project_id).or_default();
@@ -902,30 +956,45 @@ impl PrObserver {
             self.hold(project_id, until, work);
             return;
         }
+        let to = Upstream {
+            api,
+            read_cache,
+            project_id,
+            repo,
+        };
         work.full |= work.numbers.len() > DIRTY_PROMOTE_THRESHOLD;
         if work.full {
             let synced = self
                 .sync_project_full(api, read_cache, project_id, repo, &mut work, news)
                 .await;
-            if let Err(error) = synced
-                && self.stopped(project_id, &error, &mut work, news).await
-            {
-                return;
+            if let Err(error) = synced {
+                self.list_failed(to, &error, news).await;
+                if self.stopped(project_id, &error, &mut work, news).await {
+                    return;
+                }
             }
             // Only what the full sync did not read is left, such as an older closed pull request.
             work.full = false;
         }
         if !work.queues.is_empty() || !work.named.is_empty() {
-            let read = self
-                .sync_queues(api, read_cache, project_id, repo, &mut work, news)
-                .await;
+            let read = self.sync_queues(to, &mut work, news).await;
             if let Err(error) = read {
+                self.list_failed(to, &error, news).await;
                 if self.stopped(project_id, &error, &mut work, news).await {
                     return;
                 }
                 let named = std::mem::take(&mut work.named);
                 self.defer(project_id, &named, &mut work, news);
                 self.owe(project_id, &work.queues, &named);
+            }
+            work.queues.clear();
+        }
+        if work.scan
+            && let Err(error) = self.resume(to, &mut work, news).await
+        {
+            self.list_failed(to, &error, news).await;
+            if self.stopped(project_id, &error, &mut work, news).await {
+                return;
             }
         }
         while let Some((&number, hinted)) = work.numbers.first_key_value() {
@@ -987,39 +1056,84 @@ impl PrObserver {
 
     /// Reads the merge queues of `work` again for the pull requests that webhooks named and those last read in such a queue,
     /// whose place a change to another one moves. They come from the open list, not one by one, with every other pull request
-    /// of those base branches. What was read is taken out of `work`.
-    ///
-    /// A single one is left to its own read, and so is each that a look at every open pull request did not find: it is no
-    /// longer open. When GitHub could not tell, or the list is too long, the others wait for the next try together.
+    /// of those base branches. What was read is taken out of `work`. Those that a [`Scan`] under way still looks for are left
+    /// to it: it reads them later than now.
     async fn sync_queues(
         &self,
-        api: &str,
-        read_cache: &ReadCache,
-        project_id: i64,
-        repo: &Repository,
+        to: Upstream<'_>,
         work: &mut Work,
         news: &mut News,
     ) -> Result<(), PrReadError> {
-        let unlisted = |error| {
-            tracing::warn!(project_id, %error, "pr observer could not list a merge queue");
-            PrReadError::Unavailable("The stored merge queue could not be read.".into())
-        };
+        let project_id = to.project_id;
         let mut waiting = work.named.clone();
         for branch in &work.queues {
-            let queued = store::queued_numbers(project_id, branch).await;
-            waiting.extend(queued.map_err(unlisted)?);
+            let queued = store::queued_numbers(project_id, Some(branch)).await;
+            waiting.extend(queued.map_err(|error| unlisted(project_id, &error))?);
         }
-        let mut wanted = waiting.clone();
-        let unread = store::queue_unread_numbers(project_id).await;
-        wanted.extend(unread.map_err(unlisted)?);
+        if let Some(scan) = self.queue().scans.get(&project_id) {
+            waiting.retain(|number| !scan.look.waiting.contains(number));
+        }
+        let mut look = Look {
+            waiting,
+            branches: work.queues.clone(),
+            ..Look::default()
+        };
+        self.look(to, &mut look, work, news).await?;
+        self.conclude(project_id, look, work, news).await;
+        Ok(())
+    }
 
+    /// Goes on with the Project's [`Scan`] where its last step ended.
+    async fn resume(
+        &self,
+        to: Upstream<'_>,
+        work: &mut Work,
+        news: &mut News,
+    ) -> Result<(), PrReadError> {
+        let project_id = to.project_id;
+        let look = self.queue().scans.get(&project_id).map(|s| s.look.clone());
+        let Some(mut look) = look else {
+            return Ok(());
+        };
+        let read = self.look(to, &mut look, work, news).await;
+        if read.is_err() {
+            // It keeps the pages it got through, and its longer wait.
+            if let Some(scan) = self.queue().scans.get_mut(&project_id) {
+                // A cursor that GitHub never takes again must not hold it up for good.
+                if scan.delay >= PERIOD {
+                    look.after = None;
+                }
+                scan.look = look;
+            }
+            return read;
+        }
+        let again = self.queue().scans.remove(&project_id).map(|s| s.again);
+        self.conclude(project_id, look, work, news).await;
+        self.scan(
+            project_id,
+            Look {
+                waiting: again.unwrap_or_default(),
+                ..Look::default()
+            },
+        );
+        Ok(())
+    }
+
+    /// Reads up to [`QUEUE_PAGES`] pages of the open list from where `look` is, until at most one of those it waits for is left.
+    async fn look(
+        &self,
+        to: Upstream<'_>,
+        look: &mut Look,
+        work: &mut Work,
+        news: &mut News,
+    ) -> Result<(), PrReadError> {
+        let project_id = to.project_id;
+        let mut wanted = look.waiting.clone();
+        let unread = store::queue_unread_numbers(project_id).await;
+        wanted.extend(unread.map_err(|error| unlisted(project_id, &error))?);
         let now = (self.clock)();
-        let mut after: Option<String> = None;
-        let mut gap = None;
-        let mut failed = BTreeSet::new();
-        let mut complete = false;
         for _ in 0..QUEUE_PAGES {
-            if waiting.len() <= 1 {
+            if look.waiting.len() <= 1 {
                 break;
             }
             let read = self.reported();
@@ -1027,17 +1141,19 @@ impl PrObserver {
                 project_id,
                 states: &["OPEN"],
                 first: 50,
-                after: after.as_deref(),
+                after: look.after.as_deref(),
                 now,
             };
-            let mut page = fetch_repository_list_page(read_cache, api, repo, params).await?;
+            let mut page =
+                fetch_repository_list_page(to.read_cache, to.api, to.repo, params).await?;
             let _ = store::upsert_source(&source(project_id, &page, None, now)).await;
+            let mut failed = BTreeSet::new();
             for item in &page.items {
-                waiting.remove(&item.number);
+                look.waiting.remove(&item.number);
                 work.named.remove(&item.number);
                 if !work.numbers.contains_key(&item.number)
                     && !wanted.contains(&item.number)
-                    && !work.queues.contains(&item.base_branch)
+                    && !look.branches.contains(&item.base_branch)
                 {
                     continue;
                 }
@@ -1049,30 +1165,59 @@ impl PrObserver {
             }
             // At once, because a later page can fail.
             self.owe(project_id, &BTreeSet::new(), &failed);
-            gap = gap.or(page.gap.take());
-            after = page.next_cursor.take();
-            if after.is_none() {
-                complete = gap.is_none();
+            look.gap = look.gap.take().or(page.gap.take());
+            look.after = page.next_cursor.take();
+            if look.after.is_none() {
+                look.ended = true;
                 break;
             }
         }
-        if gap.is_some() || complete {
-            self.gap(project_id, gap.as_deref(), news).await;
+        Ok(())
+    }
+
+    /// Decides about those that `look` still waits for. A single one is left to its own read, and so is each that a look at
+    /// every open pull request did not find: it is no longer open. When GitHub left some out, the rest wait for the next try
+    /// together. When the list goes on, a [`Scan`] does too.
+    async fn conclude(&self, project_id: i64, look: Look, work: &mut Work, news: &mut News) {
+        if look.gap.is_some() || look.ended {
+            self.gap(project_id, look.gap.as_deref(), None, news).await;
         }
-        if complete || waiting.len() <= 1 {
-            for number in waiting {
+        if look.waiting.len() <= 1 || (look.ended && look.gap.is_none()) {
+            for number in look.waiting {
                 work.add(number, None);
             }
-        } else {
-            if let Some(reason) = &gap {
-                for number in &waiting {
-                    self.unread(project_id, *number, reason, news).await;
-                }
-            }
-            self.defer(project_id, &waiting, work, news);
-            self.owe(project_id, &BTreeSet::new(), &waiting);
+            return;
         }
-        Ok(())
+        self.defer(project_id, &look.waiting, work, news);
+        if !look.ended {
+            self.scan(project_id, look);
+            return;
+        }
+        for number in &look.waiting {
+            let reason = look.gap.as_deref().unwrap_or_default();
+            self.unread(project_id, *number, reason, news).await;
+        }
+        self.owe(project_id, &BTreeSet::new(), &look.waiting);
+    }
+
+    /// Has the Project's [`Scan`] look for what `look` waits for. One under way takes them when it is through, so events that
+    /// keep coming never send it back to the first page.
+    fn scan(&self, project_id: i64, look: Look) {
+        if look.waiting.is_empty() {
+            return;
+        }
+        let mut queue = self.queue();
+        if let Some(scan) = queue.scans.get_mut(&project_id) {
+            scan.again.extend(look.waiting);
+            return;
+        }
+        let scan = Scan {
+            due: Instant::now() + HINT_WINDOW,
+            delay: HINT_WINDOW,
+            look,
+            again: BTreeSet::new(),
+        };
+        queue.scans.insert(project_id, scan);
     }
 
     /// Announces what was reported for `numbers` without a read, and takes them out of `work`. A pull request with new
@@ -1090,8 +1235,8 @@ impl PrObserver {
         }
     }
 
-    /// Reads the merge queues of `branches` and the pull requests `numbers` again later, ever less often, until the safety
-    /// sync takes over.
+    /// Reads the merge queues of `branches` and the pull requests `numbers` again later, ever less often, but never more
+    /// than [`PERIOD`] apart: the safety sync does not see the end of a long list.
     fn owe(&self, project_id: i64, branches: &BTreeSet<String>, numbers: &BTreeSet<i64>) {
         if branches.is_empty() && numbers.is_empty() {
             return;
@@ -1108,9 +1253,44 @@ impl PrObserver {
         owed.numbers.extend(numbers);
     }
 
-    /// Records for the list why GitHub left pull requests out of an answer, or that it did not.
-    async fn gap(&self, project_id: i64, reason: Option<&str>, news: &mut News) {
-        match store::set_merge_queue_error(project_id, reason).await {
+    /// Records for the list that GitHub refused all of it because of the merge queue, which no page and so no row can tell. A
+    /// Project that never got a page has no source yet, so this makes one: without a repository ID, which the first page sets.
+    async fn list_failed(&self, to: Upstream<'_>, error: &PrReadError, news: &mut News) {
+        let PrReadError::MergeQueue(reason) = error else {
+            return;
+        };
+        let now = (self.clock)();
+        let sources = store::list_sources().await.unwrap_or_default();
+        if !sources.iter().any(|s| s.project_id == to.project_id)
+            && let Ok((_, installation_id, _)) =
+                read_token(to.read_cache, to.api, to.repo, Permission::PullRequests).await
+        {
+            let _ = store::upsert_source(&PrSource {
+                project_id: to.project_id,
+                installation_id,
+                repository_id: 0,
+                repository: format!("{}/{}", to.repo.owner, to.repo.name),
+                state: SourceState::Current,
+                retry_after: None,
+                last_reconciled_at: None,
+                degraded_reason: None,
+                updated_at: now,
+            })
+            .await;
+        }
+        self.gap(to.project_id, Some(reason), Some(now), news).await;
+    }
+
+    /// Records for the list why GitHub left pull requests out of an answer, or that it did not. `refused_at` is the time of a
+    /// list that it refused as a whole.
+    async fn gap(
+        &self,
+        project_id: i64,
+        reason: Option<&str>,
+        refused_at: Option<DateTime<Utc>>,
+        news: &mut News,
+    ) {
+        match store::set_merge_queue_error(project_id, reason, refused_at).await {
             Ok(changed) => news.changed |= changed,
             Err(error) => {
                 tracing::warn!(project_id, %error, "pr observer could not record a merge queue read");
@@ -1127,7 +1307,7 @@ impl PrObserver {
             Ok(false) => {
                 let sources = store::list_sources().await.unwrap_or_default();
                 if sources.iter().any(|source| source.project_id == project_id) {
-                    self.gap(project_id, Some(reason), news).await;
+                    self.gap(project_id, Some(reason), None, news).await;
                 } else {
                     let work = Work {
                         full: true,
@@ -1216,6 +1396,7 @@ impl PrObserver {
                     let mut queue = self.queue();
                     queue.unread.retain(|target, _| target.0 != project_id);
                     queue.owed.remove(&project_id);
+                    queue.scans.remove(&project_id);
                 }
                 if store::purge_project(project_id).await.is_ok_and(|n| n > 0) {
                     news.changed = true;
@@ -1291,6 +1472,7 @@ impl PrObserver {
         };
 
         let mut scanned = false;
+        let mut deeper = None;
         let mut gap = None;
         let mut failed = BTreeSet::new();
         let mut read = self.reported();
@@ -1311,13 +1493,14 @@ impl PrObserver {
                 break;
             };
             if number == OPEN_PAGES {
+                deeper = Some(after);
                 break;
             }
             read = self.reported();
             open = page(&["OPEN"], 50, Some(&after)).await?;
         }
 
-        self.gap(project_id, gap.as_deref(), news).await;
+        self.gap(project_id, gap.as_deref(), None, news).await;
         // A pull request that GitHub left out is not one that disappeared.
         if let Some(reason) = gap.as_deref().filter(|_| scanned) {
             let stored = store::open_numbers(project_id, open.repository_id).await;
@@ -1329,6 +1512,29 @@ impl PrObserver {
             }
         }
         self.owe(project_id, &BTreeSet::new(), &failed);
+        // Members of a merge queue that are too deep in the list for this sync have a scan of their own.
+        if !scanned {
+            let queued = store::queued_numbers(project_id, None).await;
+            let mut waiting: BTreeSet<i64> = queued.unwrap_or_default().into_iter().collect();
+            waiting.extend(
+                store::queue_unread_numbers(project_id)
+                    .await
+                    .unwrap_or_default(),
+            );
+            waiting.retain(|number| !seen.contains(number));
+            let known = self.queue().scans.contains_key(&project_id);
+            if !known {
+                self.scan(
+                    project_id,
+                    Look {
+                        after: deeper,
+                        waiting,
+                        gap: gap.clone(),
+                        ..Look::default()
+                    },
+                );
+            }
+        }
         let open_complete = scanned && gap.is_none();
 
         // Also pull recent closed/merged PRs (top 30) so Merged/Closed filters work immediately.
@@ -1373,6 +1579,11 @@ impl PrObserver {
         }
         Ok(())
     }
+}
+
+fn unlisted(project_id: i64, error: &laravel::Error) -> PrReadError {
+    tracing::warn!(project_id, %error, "pr observer could not list a merge queue");
+    PrReadError::Unavailable("The stored merge queue could not be read.".into())
 }
 
 /// When a pause ends that GitHub asked for until `retry_at`.
