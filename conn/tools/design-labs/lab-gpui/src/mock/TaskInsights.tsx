@@ -53,7 +53,9 @@ function Trend({ metric, expanded = false }: { metric: Metric; expanded?: boolea
   const values = points.map((point) => point.value);
   const low = Math.min(...values),
     high = Math.max(...values);
-  const x = (i: number) => 1 + (98 * i) / Math.max(1, points.length - 1);
+  // The small one fills its box; the opened one leaves room for half of the line that shows a point.
+  const inset = expanded ? 1 : 0;
+  const x = (i: number) => inset + ((100 - 2 * inset) * i) / Math.max(1, points.length - 1);
   const y = (v: number) => (high === low ? 50 : 92 - (84 * (v - low)) / (high - low));
   const line = points.map((p, i) => x(i) + "," + y(p.value)).join(" ");
   const inspected = hover === null ? null : points[hover];
@@ -105,7 +107,7 @@ function Trend({ metric, expanded = false }: { metric: Metric; expanded?: boolea
               vectorEffect="non-scaling-stroke"
             />
           ))}
-        <polygon points={`1,100 ${line} 99,100`} fill={`url(#${gradient})`} />
+        <polygon points={`${inset},100 ${line} ${100 - inset},100`} fill={`url(#${gradient})`} />
         <polyline
           points={line}
           fill="none"
