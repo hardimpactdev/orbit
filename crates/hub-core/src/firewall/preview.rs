@@ -48,11 +48,11 @@ pub enum Effect {
 /// The preview of a node without what identifies it. `rules` are all rules on record.
 #[must_use]
 pub fn of(derived: &Derived, rules: Vec<Rule>, context: &Context<'_>) -> Value {
-    let rules = ordered(rules);
-    let held: Vec<&Rule> = rules
-        .iter()
-        .filter(|rule| rule.held == Some(true))
-        .collect();
+    // The node orders the rules it holds. One it does not hold must not move them.
+    let (held, others): (Vec<Rule>, Vec<Rule>) =
+        rules.into_iter().partition(|rule| rule.held == Some(true));
+    let (held, others) = (ordered(held), ordered(others));
+    let held: Vec<&Rule> = held.iter().collect();
     let exposures: Vec<Value> = derived.exposures.iter().map(exposure).collect();
     let network = &context.network;
     json!({
@@ -62,9 +62,11 @@ pub fn of(derived: &Derived, rules: Vec<Rule>, context: &Context<'_>) -> Value {
             .iter()
             .map(|rule| operator_rule(rule, &held, derived, network))
             .collect::<Vec<_>>(),
-        "unfinished_rules": rules
+        "unfinished_rules": held
             .iter()
-            .filter(|rule| rule.status != status::ACTIVE || rule.held != Some(true))
+            .copied()
+            .filter(|rule| rule.status != status::ACTIVE)
+            .chain(&others)
             .map(|rule| json!({
                 "id": rule.id, "action": rule.action, "port": rule.port, "protocol": rule.protocol,
                 "source": rule.source, "status": rule.status, "error_code": rule.error_code,

@@ -1546,3 +1546,74 @@ async fn failed_target_listener_keeps_source_active_and_rolls_back_target(app: A
     );
     assert!(runs.iter().all(|r| r.node == "target"), "{runs:?}");
 }
+
+/// The backend of a moving Route is the one in the new ingress node's Cluster. Another Cluster has a strict node with the same
+/// LAN address, first by name, that admits nobody.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_relocate_asks_the_backend_of_its_own_cluster(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let now = Utc::now();
+    let mut clusters = Vec::new();
+    for name in ["home", "away"] {
+        let fields = db::clusters::Fields {
+            name: name.into(),
+            tld: Some(name.into()),
+        };
+        clusters.push(db::clusters::insert(&fields, now).await.unwrap());
+    }
+    for (name, last, lan, cluster, role) in [
+        ("source", 10, 10, 0, "ingress"),
+        ("target", 11, 11, 0, ""),
+        ("z-backend", 20, 40, 0, ""),
+        ("a-backend", 21, 40, 1, ""),
+    ] {
+        let address = format!("10.44.0.{last}");
+        relocation_node(agent, name, &address, role).await;
+        db::access::set_address(name, Some(&address)).await.unwrap();
+        db::node_settings::set_lan_ip(name, Some([192, 168, 6, lan].into()))
+            .await
+            .unwrap();
+        db::clusters::add_member(clusters[cluster], name, now)
+            .await
+            .unwrap();
+        if role.is_empty() && name != "target" {
+            strict_node(&state, name, &address).await;
+        }
+    }
+    let route = db::routes::NewRoute {
+        domain: "shop.example.test".into(),
+        node: "source".into(),
+        publication: "public".into(),
+        upstream: Some("http://192.168.6.40:9000".into()),
+        instance_id: None,
+        web_root: None,
+    };
+    let route = db::routes::insert(&route, now).await.unwrap().unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
+    refresh(&state, None).await;
+    let move_it = async || {
+        let body = json!({"force": true});
+        let (status, reply) = relocate(&state, "target", "ingress", body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        finished(&state, reply["data"]["id"].as_str().unwrap()).await
+    };
+    let done = move_it().await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let rule = db::firewall::NewRule {
+        node: "z-backend",
+        action: "allow",
+        port: "9000",
+        protocol: "tcp",
+        source: "192.168.6.11",
+        label: None,
+    };
+    let allow = db::firewall::insert(&rule, now).await.unwrap();
+    let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+    let query = db::sql(hold).unwrap().bind(allow);
+    query.statement().await.unwrap();
+    let done = move_it().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}

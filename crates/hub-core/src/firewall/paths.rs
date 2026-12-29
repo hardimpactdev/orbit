@@ -40,7 +40,7 @@ pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobErr
 /// [`open`], and checks as well the paths in `recorded`, which the Operation uses and does not open: those that `records`
 /// gave already, and those that something else has to give. A node that settled on `records` is judged by the snapshot it
 /// holds and can be away. Any other one may have yet to hear of them, so they wait for it.
-async fn open_beside(
+pub(crate) async fn open_beside(
     state: &AppState,
     openings: Vec<Opening>,
     recorded: Vec<Opening>,

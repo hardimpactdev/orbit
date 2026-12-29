@@ -541,3 +541,101 @@ async fn a_create_stops_at_a_deny_in_front_of_a_path_on_record(app: Application)
     create().await;
     assert_eq!(positions(&s, action::INSTANCE_CREATE).len(), 1);
 }
+
+/// One Instance has the service on record without an order, because nothing of it runs yet. That says nothing of whether the
+/// service's node opened the way, so a running Instance on the same node waits for it.
+#[laravel::test(app = app::<5>)]
+async fn a_service_on_record_for_another_instance_is_still_confirmed(app: Application) {
+    let s = state(&app).await;
+    let live = fleet(&s).await;
+    let now = Utc::now();
+    let mut services = Vec::new();
+    for port in [8080, 8081, 8082] {
+        let ports = format!("10.44.0.10:{port}:80");
+        let spec = json!({"image": format!("service@sha256:{}", "a".repeat(64)), "ports": [ports]});
+        let process = db::processes::NewProcess {
+            node: "data".into(),
+            instance_id: None,
+            project_process_id: None,
+            name: format!("service-{port}"),
+            runtime: "docker".into(),
+            spec: spec.as_object().unwrap().clone(),
+            desired_state: "running".into(),
+        };
+        let id = db::processes::insert_process(&process, now)
+            .await
+            .unwrap()
+            .id;
+        services.push(id);
+    }
+    let query = db::sql("UPDATE processes SET status = 'active'").unwrap();
+    query.statement().await.unwrap();
+    let waiting = instance_on("web", "later", "laravel-app", "active").await;
+    let query = db::sql("UPDATE instances SET container = NULL, release_live = NULL WHERE id = ?1");
+    query.unwrap().bind(waiting).statement().await.unwrap();
+    let path = |id: i64| format!("/api/v1/instances/{id}/node-service-targets");
+    let attach = async |id: i64, at: usize| {
+        let port = 8080 + at;
+        let body = json!({
+            "process_id": services[at], "port": port,
+            "host_env_key": format!("S{port}_HOST"), "port_env_key": format!("S{port}_PORT"),
+        });
+        call(&s, Method::POST, &path(id), Some(body)).await
+    };
+    let failure = async || {
+        let query = db::sql("SELECT error_code FROM operations ORDER BY rowid DESC LIMIT 1");
+        query.unwrap().scalar::<String>().await.unwrap()
+    };
+    let orders = || positions(&s, action::INSTANCE_CONNECTION_ENVIRONMENT).len();
+    for at in [1, 2] {
+        let (status, res) = attach(live, at).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+    }
+    let attached = async || db::node_services::list(live).await.unwrap();
+    let kept = attached().await;
+    assert_eq!(kept.len(), 2);
+
+    s.presence.forget("data");
+    let (status, res) = attach(waiting, 0).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    refresh(&s, None).await;
+    let before = orders();
+    let (status, res) = attach(live, 0).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+    assert_eq!(failure().await.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!((orders(), attached().await), (before, kept.clone()));
+
+    // A detach leaves the other service as it is and asks nothing of its node.
+    let gone = format!("{}/{}", path(live), kept[0].id);
+    let (status, res) = call(&s, Method::DELETE, &gone, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    // Back again it takes the revision, but a deny comes first. Without that the attachment goes through.
+    crate::presence::test_seen("data", "0.1.0", now)
+        .await
+        .unwrap();
+    refresh(&s, None).await;
+    let rule = db::firewall::NewRule {
+        node: "data",
+        action: "deny",
+        port: "8080",
+        protocol: "tcp",
+        source: "10.44.0.11",
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, now).await.unwrap();
+    let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+    let query = db::sql(hold).unwrap().bind(deny);
+    query.statement().await.unwrap();
+    let before = orders();
+    let (status, res) = attach(live, 0).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+    assert_eq!(failure().await.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!((orders(), attached().await.len()), (before, 1));
+    db::firewall::delete(deny).await.unwrap();
+    let (status, res) = attach(live, 0).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(attached().await.len(), 2);
+}

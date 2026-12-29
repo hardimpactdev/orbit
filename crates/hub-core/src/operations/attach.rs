@@ -533,28 +533,39 @@ impl Change {
             .any(|field| named(&format!("{field}_HOST"), field))
     }
 
-    /// Opens the way from `consumer` to every endpoint of its `access` that is not open for it yet, or that this change
-    /// writes into the environment. The latter stay open when the change fails after it wrote them.
+    /// Opens the way from `consumer` to every endpoint of its `access` that is new to this Instance, or that this change
+    /// writes into the environment. The latter stay open when the change fails after it wrote them. What the Instance had
+    /// already is in use and needs nothing. That another Instance has it says only that it is on record.
     async fn open_paths(
         &self,
         state: &AppState,
-        stored: &Map<String, Value>,
+        i: &Instance,
         accesses: &[(&str, &Value)],
     ) -> Result<(), super::JobError> {
         let records = Records::load(state, None).await?;
-        let mut openings = Vec::new();
+        let (mut openings, mut recorded) = (Vec::new(), Vec::new());
         for (consumer, access) in accesses {
+            let before = current_access_for_node(i, consumer, &state.domain_suffix)
+                .await
+                .map_err(db_err)?;
+            let before = before["endpoints"].as_array();
             let endpoints = access["endpoints"].as_array().into_iter().flatten();
             for endpoint in endpoints {
-                let written = self.writes(stored, endpoint);
+                let written = self.writes(&i.environment, endpoint);
+                if !written && before.is_some_and(|before| before.contains(endpoint)) {
+                    continue;
+                }
                 let access = json!({"endpoints": [endpoint]});
-                let mut needed = records.endpoints(consumer, &access);
-                // What is open and stays as it is was in use before this change.
-                needed.retain(|opening| written || !records.opens(opening));
-                openings.extend(needed);
+                for opening in records.endpoints(consumer, &access) {
+                    if written || !records.opens(&opening) {
+                        openings.push(opening);
+                    } else {
+                        recorded.push(opening);
+                    }
+                }
             }
         }
-        paths::open(state, openings).await
+        paths::open_beside(state, openings, recorded, &records).await
     }
 }
 
@@ -732,7 +743,7 @@ pub async fn rebind_websocket(
             (i.node.as_str(), &change.access),
             (worker_node, &worker_access),
         ];
-        change.open_paths(state, &i.environment, &accesses).await?;
+        change.open_paths(state, i, &accesses).await?;
         let web_step = format!("{step}-web");
         let worker_step = format!("{step}-worker");
         let web_out = send_step(
@@ -759,7 +770,7 @@ pub async fn rebind_websocket(
         return Ok(web_out);
     }
     change
-        .open_paths(state, &i.environment, &[(&i.node, &change.access)])
+        .open_paths(state, i, &[(&i.node, &change.access)])
         .await?;
     send_step(
         state,
@@ -860,7 +871,7 @@ where
             (change.node.as_str(), &change.access),
             (worker_node, &worker_access),
         ];
-        change.open_paths(&state, stored, &accesses).await?;
+        change.open_paths(&state, &current, &accesses).await?;
         let (web, worker) = (Some(ReleaseRole::Web), Some(ReleaseRole::Worker));
         sides.push((change.node.clone(), format!("{step}-web"), web_access, web));
         sides.push((
@@ -871,7 +882,7 @@ where
         ));
     } else {
         change
-            .open_paths(&state, stored, &[(&change.node, &change.access)])
+            .open_paths(&state, &current, &[(&change.node, &change.access)])
             .await?;
         let access = change.access.clone();
         sides.push((change.node.clone(), step.to_owned(), access, None));

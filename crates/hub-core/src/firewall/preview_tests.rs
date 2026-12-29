@@ -387,3 +387,18 @@ fn a_public_allow_widens_a_private_web_port() {
     let deny = vec![rule(1, "deny", "443", "203.0.113.0/24")];
     assert_eq!(widened(&derived(), deny), []);
 }
+
+/// The node orders the rules it holds. A rule that never got there would put the third one before the second.
+#[test]
+fn a_rule_the_node_does_not_hold_leaves_the_order_of_the_others() {
+    let mut failed = rule(1, "allow", "500", "any");
+    failed.held = Some(false);
+    let rules = vec![
+        failed,
+        rule(2, "allow", "443", "203.0.113.0/24"),
+        rule(3, "deny", "443:500", "203.0.113.0/24"),
+    ];
+    let widens = [("web".to_owned(), "widens".to_owned())];
+    let effects = effects(rules);
+    assert_eq!(effects, [(2, widens.to_vec()), (3, vec![])]);
+}

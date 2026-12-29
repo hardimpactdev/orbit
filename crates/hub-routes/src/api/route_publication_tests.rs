@@ -1985,3 +1985,95 @@ fn a_route_to_a_process_on_a_strict_node_waits_for_its_firewall() {
         assert!(!open().iter().any(|name| name.starts_with("process-3000")));
     }));
 }
+
+/// Two Clusters use one LAN address for a host service that no record names. The Route's own Cluster decides which node's
+/// firewall counts, whichever of the two names comes first.
+#[test]
+fn an_upstream_on_a_shared_lan_address_asks_the_node_of_its_own_cluster() {
+    use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
+
+    for (ours, theirs) in [("a-backend", "z-backend"), ("z-backend", "a-backend")] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(answer);
+        let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            let now = Utc::now();
+            let nodes = [
+                ("edge", 11, 30, "home"),
+                (ours, 12, 40, "home"),
+                (theirs, 13, 40, "away"),
+            ];
+            let mut clusters = std::collections::BTreeMap::new();
+            for name in ["home", "away"] {
+                let fields = db::clusters::Fields {
+                    name: name.into(),
+                    tld: Some(name.into()),
+                };
+                clusters.insert(name, db::clusters::insert(&fields, now).await.unwrap());
+            }
+            for (name, last, lan, cluster) in nodes {
+                let address = format!("10.44.0.{last}");
+                let settings = orbit_proto::RoleSettings::default();
+                db::insert_node_with_settings(name, &address, &[], &settings, Some(&address), now)
+                    .await
+                    .unwrap();
+                db::set_nats_key(name, &format!("synthetic-{name}"))
+                    .await
+                    .unwrap();
+                let seal = agent.seal_key(name);
+                db::record_seal_key(name, &seal).await.unwrap();
+                crate::presence::test_seen(name, "0.1.0", now)
+                    .await
+                    .unwrap();
+                db::node_settings::set_lan_ip(name, Some([192, 168, 6, lan].into()))
+                    .await
+                    .unwrap();
+                db::clusters::add_member(clusters[cluster], name, now)
+                    .await
+                    .unwrap();
+            }
+            db::set_role("edge", "app-prod", "active", now)
+                .await
+                .unwrap();
+            for name in [ours, theirs] {
+                agent.keep_firewall(name, fake::Node::default());
+                fake::announce_strict(&s, name).await;
+            }
+            refresh(&s, None).await;
+            let rule = async |node: &str, action: &str| {
+                let rule = db::firewall::NewRule {
+                    node,
+                    action,
+                    port: "9000",
+                    protocol: "tcp",
+                    source: "192.168.6.30",
+                    label: None,
+                };
+                let id = db::firewall::insert(&rule, now).await.unwrap();
+                let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+                let held = db::sql(hold).unwrap().bind(id).statement().await;
+                held.unwrap();
+                id
+            };
+            let create = async |domain: &str| {
+                let upstream = "http://192.168.6.40:9000";
+                let body = json!({"domain": domain, "node": "edge", "upstream": upstream});
+                let (status, res) = call(&s, Method::POST, "/api/v1/routes", Some(body)).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+                finished(&s, res["data"]["id"].as_str().unwrap()).await
+            };
+            let allow = rule(ours, "allow").await;
+            let done = create("one.orbit").await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+
+            db::firewall::delete(allow).await.unwrap();
+            rule(ours, "deny").await;
+            rule(theirs, "allow").await;
+            let done = create("two.orbit").await;
+            assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        }));
+    }
+}

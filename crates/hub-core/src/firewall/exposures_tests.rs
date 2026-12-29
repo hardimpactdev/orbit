@@ -456,6 +456,78 @@ async fn reverb_admits_the_nodes_whose_instances_use_that_listener(app: Applicat
     let expected = [("reverb-8443-tcp-wireguard", "dev")];
     assert_eq!(only(open(&state, "aws").await, "reverb"), pairs(&expected));
     assert_eq!(only(open(&state, "live").await, "reverb"), []);
+
+    // Reverb may run until its role is gone. The next choice is open meanwhile too.
+    let host = "UPDATE nodes SET host = '10.44.0.10' WHERE name = 'aws'";
+    sql(host).unwrap().statement().await.unwrap();
+    db::set_role("aws", "websocket", "removing", now)
+        .await
+        .unwrap();
+    for done in ["removing", "failed"] {
+        if done == "failed" {
+            db::fail_role_removal("aws", "websocket", now)
+                .await
+                .unwrap();
+        }
+        for listener in ["aws", "live"] {
+            let open = only(open(&state, listener).await, "reverb");
+            assert_eq!(open, pairs(&expected), "{listener} {done}");
+        }
+    }
+    db::delete_role("aws", "websocket").await.unwrap();
+    assert_eq!(only(open(&state, "aws").await, "reverb"), []);
+    // One that never answered keeps nobody.
+    db::set_role("aws", "websocket", "pending", now)
+        .await
+        .unwrap();
+    db::fail_role_add("aws", "websocket", now).await.unwrap();
+    assert_eq!(only(open(&state, "aws").await, "reverb"), []);
+}
+
+/// Two Clusters use the same LAN addresses. An upstream there is the node of the Route's own Cluster, whatever the names.
+#[laravel::test(app = app)]
+async fn an_upstream_on_a_shared_lan_address_is_in_the_cluster_of_its_route(app: Application) {
+    let state = crate::testing::state(&app).await;
+    let now = Utc::now();
+    for (cluster, proxy, backend, last) in [
+        ("one", "proxy-one", "a-backend", 10),
+        ("two", "proxy-two", "z-backend", 20),
+    ] {
+        let fields = Fields {
+            name: cluster.into(),
+            tld: Some(cluster.into()),
+        };
+        let cluster = db::clusters::insert(&fields, now).await.unwrap();
+        for (name, last, address) in [(proxy, last, 30), (backend, last + 1, 40)] {
+            node(name, last, &[]).await;
+            lan(name, address).await;
+            db::clusters::add_member(cluster, name, now).await.unwrap();
+        }
+    }
+    process("a-backend", "one", &["192.168.6.40:3000:80"]).await;
+    node("outside", 30, &[]).await;
+    let records = Records::load(&state, None).await.unwrap();
+    let to = |route: &str, port: u16| {
+        let upstream = format!("http://192.168.6.40:{port}");
+        let opened = records.upstream(route, &upstream);
+        let unrecorded = records.unrecorded_upstream(route, &upstream);
+        let names = |openings: Vec<Opening>| openings.into_iter().map(|o| o.node).collect();
+        let (a, b): (Vec<String>, Vec<String>) =
+            (names(opened), names(unrecorded.into_iter().collect()));
+        (a.join(","), b.join(","))
+    };
+    let named = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(to("proxy-one", 3000), named("a-backend", ""));
+    // Its own Cluster's node publishes nothing, so the Process of the other one is not what answers.
+    assert_eq!(to("proxy-two", 3000), named("", "z-backend"));
+    assert_eq!(to("proxy-one", 9000), named("", "a-backend"));
+    assert_eq!(to("proxy-two", 9000), named("", "z-backend"));
+    // From neither LAN the address is no node's.
+    assert_eq!(to("outside", 9000), named("", ""));
+    let access = json!({"endpoints": [{"address": "192.168.6.40", "port": 7000}]});
+    for (consumer, backend) in [("proxy-one", "a-backend"), ("proxy-two", "z-backend")] {
+        assert_eq!(records.endpoints(consumer, &access)[0].node, backend);
+    }
 }
 
 #[laravel::test(app = app)]

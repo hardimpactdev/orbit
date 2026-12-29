@@ -44,6 +44,7 @@
       "    %%> - an upstream that is a Node Process on another node: that node's firewall admits the serving node; a public Route: the serving node's web ports are open to everyone",
       "    %%> - a node with strict access has to report the revision that opens it, otherwise the Operation fails with `firewall.path_not_open` and nothing is sent",
       "    %%> - an upstream port on another node with strict access that no Node Process publishes needs an operator rule or another exposure, otherwise the Operation fails the same way",
+      "    %%> - two Clusters can use the same LAN address: an upstream there is the node in the serving node's own Cluster",
       "    GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders",
       "    %%> What it does:",
       "    %%> - loads every `active` Route plus this `pending` Route on the serving node (resolving development app Routes to port 8080 and production Routes to the Instance's live release), names the Routes other running Operations hold in `keep`, and publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout)",

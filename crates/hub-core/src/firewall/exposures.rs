@@ -31,7 +31,7 @@ use crate::db::databases::Network;
 use crate::db::held_paths::{self, Held};
 use crate::db::websockets::NodeRecord;
 use crate::db::{self, Node, sql};
-use crate::operations::attach::{REVERB_PORT, listener_for};
+use crate::operations::attach::REVERB_PORT;
 use crate::operations::{JobError, db_err};
 
 /// How often every node is derived again.
@@ -568,6 +568,39 @@ impl Records {
         }
     }
 
+    /// The nodes with the address `at` on WireGuard or on their LAN.
+    fn at(&self, at: &str) -> impl Iterator<Item = &Node> {
+        let has = move |ip: &Option<String>| ip.as_deref() == Some(at);
+        self.nodes
+            .iter()
+            .filter(move |node| has(&node.wireguard_ip) || has(&node.lan_ip))
+    }
+
+    /// The Cluster of the node `name`.
+    fn cluster_of(&self, name: &str) -> Option<i64> {
+        let of = |cluster: &&Cluster| cluster.nodes.iter().any(|member| member == name);
+        self.clusters.iter().find(of).map(|cluster| cluster.id)
+    }
+
+    /// How near `node` is to `consumer` at its address `at`. A LAN address is only one within a Cluster, so the nearest node
+    /// that has it is the one `consumer` reaches. None when `consumer` does not reach `node` there.
+    fn distance(&self, consumer: &str, node: &Node, at: &str) -> Option<Distance> {
+        if node.name == consumer || node.lan_ip.as_deref() != Some(at) {
+            return Some(Distance::Unique);
+        }
+        if node.wireguard_ip.as_deref() == Some(at) {
+            return Some(Distance::Unique);
+        }
+        match (self.cluster_of(consumer), self.cluster_of(&node.name)) {
+            (Some(a), Some(b)) if a == b => Some(Distance::SameCluster),
+            (Some(_), Some(_)) => None,
+            _ => {
+                let own = self.node(consumer).and_then(|node| node.lan_ip.as_deref());
+                crate::lan::peer(own, Some(at)).map(|_| Distance::SameLan)
+            }
+        }
+    }
+
     /// How a connection to `port` of `node` ends: at a container that publishes it, or at the node.
     fn path(&self, node: &str, port: u16) -> Path {
         let docker = self
@@ -588,26 +621,30 @@ impl Records {
             .filter_map(|endpoint| {
                 let at = endpoint["address"].as_str()?;
                 let port = u16::try_from(endpoint["port"].as_u64()?).ok()?;
-                let server = self.servers.iter().find(|server| {
+                // Another Cluster can have the same LAN address, also with the same service on it.
+                let far = |node: &str| {
+                    let node = self.node(node);
+                    node.and_then(|node| self.distance(consumer, node, at))
+                        .unwrap_or(Distance::OtherLan)
+                };
+                let servers = self.servers.iter().filter(|server| {
                     server.port == port
                         && [&server.address, &server.lan_address]
                             .into_iter()
                             .flatten()
                             .any(|address| address == at)
                 });
+                let server = servers.min_by_key(|server| far(&server.node));
                 let listener = self
                     .every_listener
                     .iter()
-                    .find(|listener| port == REVERB_PORT && listener.address == at);
+                    .filter(|listener| port == REVERB_PORT && listener.address == at)
+                    .min_by_key(|listener| far(&listener.node));
                 let (service, path, node) = match (server, listener) {
                     (Some(server), _) => (DATABASE, Path::Docker, self.node(&server.node)?),
                     (_, Some(listener)) => (REVERB, Path::Host, self.node(&listener.node)?),
                     _ => {
-                        let at = |ip: &Option<String>| ip.as_deref() == Some(at);
-                        let node = self
-                            .nodes
-                            .iter()
-                            .find(|node| at(&node.wireguard_ip) || at(&node.lan_ip))?;
+                        let node = self.at(at).min_by_key(|node| far(&node.name))?;
                         (PROCESS, Path::Docker, node)
                     }
                 };
@@ -733,16 +770,26 @@ impl Records {
         let host: Ipv4Addr = url.host_str()?.parse().ok()?;
         let port = url.port_or_known_default()?;
         let at = host.to_string();
-        let node = self.nodes.iter().find(|node| {
-            [&node.wireguard_ip, &node.lan_ip]
-                .into_iter()
-                .any(|ip| ip.as_ref() == Some(&at))
-        })?;
-        let published = self.published.iter().find(|published| {
-            published.node == node.name
-                && published.port == port
-                && (published.address == host || published.address.is_unspecified())
-        });
+        let publishes = |node: &Node| {
+            self.published.iter().find(|published| {
+                published.node == node.name
+                    && published.port == port
+                    && (published.address == host || published.address.is_unspecified())
+            })
+        };
+        let mut near: Vec<(Distance, &Node)> = self
+            .at(&at)
+            .filter_map(|node| Some((self.distance(route_node, node, &at)?, node)))
+            .collect();
+        let nearest = near.iter().map(|(distance, _)| *distance).min()?;
+        near.retain(|(distance, _)| *distance == nearest);
+        // Nodes in no Cluster can share an address too, and no record says which one answers. A Process on one of them does.
+        let (node, published) = match near[..] {
+            [(_, node)] => (node, publishes(node)),
+            _ => near
+                .iter()
+                .find_map(|(_, node)| Some((*node, Some(publishes(node)?))))?,
+        };
         let opening = Opening {
             node: node.name.clone(),
             consumer: Some(route_node.to_owned()),
@@ -789,6 +836,18 @@ impl Records {
         let port = orbit_proto::firewall::BUS_PORT.get();
         vec![everyone(node, "bus", Zone::Wireguard, port, Protocol::Udp)]
     }
+}
+
+/// How a node at an address relates to the one that dials it, the nearest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Distance {
+    /// The node itself, or an address that only one node has.
+    Unique,
+    SameCluster,
+    /// The same private /24, and at least one of them is in no Cluster.
+    SameLan,
+    /// Not where the dialing node's records lead.
+    OtherLan,
 }
 
 const WEB: &str = "web";
@@ -916,13 +975,10 @@ fn web_peers(records: &Records, node: &Node) -> Vec<(String, Reason)> {
             out.extend(routers.map(|router| (router.clone(), reason.clone())));
         }
     }
-    let cluster = |name: &str| {
-        let of = |cluster: &&Cluster| cluster.nodes.iter().any(|member| member == name);
-        records.clusters.iter().find(of).map(|cluster| cluster.id)
-    };
     for ingress in &records.nodes {
         let shares = || {
-            let [a, b] = [ingress, node].map(|n| (cluster(&n.name), n.lan_ip.as_deref()));
+            let [a, b] =
+                [ingress, node].map(|n| (records.cluster_of(&n.name), n.lan_ip.as_deref()));
             crate::lan::peer_host(a.0, a.1, b.0, b.1, None).is_some()
         };
         if ingress.name != node.name && records.holds(ingress, "ingress") && shares() {
@@ -1051,23 +1107,49 @@ fn mail(holder: &str, sender: &str) -> Opening {
     }
 }
 
-/// Reverb's private listener, for the nodes whose Instances attach a websocket app and pick this one.
+/// Reverb's private listener, for the nodes whose Instances attach a websocket app and pick this one. A listener whose role
+/// is being removed, or whose removal failed, is no Instance's choice any more. It keeps those that chose it before.
 fn reverb(records: &Records, node: &Node) -> Vec<Entry> {
+    const ROLE: &str = "websocket";
+    let active: Vec<(&str, &str)> = records
+        .listeners
+        .iter()
+        .map(|listener| (listener.node.as_str(), listener.address.as_str()))
+        .collect();
+    let leaving = records.nodes.iter().filter(|node| {
+        let ends = |held: &db::Role| held.role == ROLE && held.status != "pending";
+        let chosen = active.iter().any(|(name, _)| *name == node.name);
+        !chosen && node.roles.iter().any(ends) && records.holds(node, ROLE)
+    });
+    let mut before = active.clone();
+    before.extend(leaving.filter_map(|node| {
+        let of = |listener: &&NodeRecord| listener.node == node.name;
+        let recorded = records.every_listener.iter().find(of);
+        // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
+        let address = recorded.map_or(node.host.as_str(), |listener| listener.address.as_str());
+        address.parse::<Ipv4Addr>().ok()?;
+        Some((node.name.as_str(), address))
+    }));
+    before.sort_unstable();
+    let pick = |consumer: &str, listeners: &[(&str, &str)]| {
+        let own = listeners.iter().find(|(name, _)| *name == consumer);
+        own.or(listeners.first())
+            .filter(|(name, _)| *name == node.name)
+            .map(|(_, address)| (*address).to_owned())
+    };
     let uses = records.reverb_uses.iter().filter_map(|consumer| {
-        let listener = listener_for(consumer, &records.listeners)?;
-        (listener.node == node.name).then(|| {
-            let opening = Opening {
-                consumer: Some(consumer.clone()),
-                ..everyone(
-                    &node.name,
-                    REVERB,
-                    Records::zone(node, &listener.address),
-                    REVERB_PORT,
-                    Protocol::Tcp,
-                )
-            };
-            (opening, record("websocket listener"))
-        })
+        let address = pick(consumer, &active).or_else(|| pick(consumer, &before))?;
+        let opening = Opening {
+            consumer: Some(consumer.clone()),
+            ..everyone(
+                &node.name,
+                REVERB,
+                Records::zone(node, &address),
+                REVERB_PORT,
+                Protocol::Tcp,
+            )
+        };
+        Some((opening, record("websocket listener")))
     });
     uses.collect()
 }
