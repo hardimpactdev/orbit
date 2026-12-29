@@ -96,7 +96,7 @@ function Groups({ current, onOpen }: { current: string; onOpen: (id: string) => 
   return groups.map((group) => (
     <Fragment key={group.heading ?? ""}>
       {group.heading && <h3>{group.heading}</h3>}
-      <div className="mc-nav-group" role="group" aria-label={group.heading}>
+      <div className="mc-nav-group side-list" role="group" aria-label={group.heading}>
         {group.sections.map((section) => (
           <Row key={section.id} section={section} current={current} onOpen={onOpen} />
         ))}

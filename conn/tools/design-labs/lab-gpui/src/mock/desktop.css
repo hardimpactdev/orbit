@@ -1009,8 +1009,8 @@ dt {
   --panel-list-row-padding: 3px var(--field-pad) 5px;
   padding: 0 var(--shell-inset) var(--shell-inset) 0;
 }
-/* The list beside a panel's content, or in Mission Control the one that holds its rows. Each row reaches half
-   of the gap past its shape, so that the pointer is always on one of them. */
+/* The list beside a panel's content; in Mission Control also what holds the rows of its files, and a group of
+   its sections. Each row reaches half of the gap past its shape, so that the pointer is always on one of them. */
 :where(.side-list) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

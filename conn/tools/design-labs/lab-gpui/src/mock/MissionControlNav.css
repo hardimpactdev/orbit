@@ -23,7 +23,15 @@
   line-height: 20px;
 }
 .mc-nav h3 {
-  padding: 8px calc(22px - var(--control-inset)) 0 calc(22px - var(--control-inset) + var(--card-edge));
+  padding: 8px var(--nav-pad) 0;
+}
+/* The marks and the words stand as in the thread list: a 14px icon on the middle of its 16px marks, the label at
+   its titles' x. A heading starts, and a count ends, as far from the item's edge as the icon does. */
+.mc-nav,
+.mc-bar-menu {
+  --nav-icon: 14px;
+  --nav-pad: calc(var(--row-pad) + (var(--row-mark) - var(--nav-icon)) / 2);
+  --nav-gap: calc(var(--row-title) - var(--nav-pad) - var(--nav-icon));
 }
 .mc-nav-group {
   display: flex;
@@ -33,10 +41,10 @@
 .mc-nav-group button {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--nav-gap);
   height: 32px;
-  padding: 0 14px;
-  border-radius: 8px;
+  padding: 0 var(--nav-pad);
+  border-radius: var(--control-corner);
   color: var(--ink);
   font-size: 13px;
   line-height: 20px;
@@ -53,14 +61,9 @@
   outline: 1px solid var(--native-focus);
   outline-offset: -1px;
 }
-/* The content starts and ends 22px from the sidebar's edges. */
-.mc-nav .mc-nav-group button {
-  padding-inline: calc(22px - var(--control-inset) + var(--card-edge)) calc(22px - var(--control-inset));
-  border-radius: var(--control-corner);
-}
 .mc-nav-group .icon {
-  width: 14px;
-  height: 14px;
+  width: var(--nav-icon);
+  height: var(--nav-icon);
 }
 .mc-nav-label {
   flex: 1;
@@ -136,15 +139,18 @@
 }
 .mc-bar-menu h3 {
   margin: 4px -4px 0;
-  padding: 4px 12px;
+  padding: 4px calc(4px + var(--nav-pad));
   border-top: 1px solid var(--line);
 }
-.mc-bar-menu .mc-nav-group .mc-nav-count {
+/* Over the menu's rule for its words, so that the count ends at the item's end. */
+.mc-bar-menu .mc-nav-group .mc-nav-count.mc-nav-count {
   flex: none;
 }
 .mc-bar-menu .mc-nav-group button {
+  gap: var(--nav-gap);
   height: 28px;
-  padding: 0 8px;
+  padding: 0 var(--nav-pad);
+  border-radius: 8px;
 }
 
 @container mc (min-width: 720px) {
