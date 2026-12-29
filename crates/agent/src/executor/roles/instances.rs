@@ -2582,6 +2582,22 @@ fn converge_existing_instances(
         ..Maintenance::default()
     };
     let mut problems = Vec::new();
+    // First: Conn's reconciliation reads the limit after this converge.
+    let mut limited = false;
+    if is_nested {
+        use crate::executor::instance::{host_nested_cpus, incus, nested};
+        let cpus = host_nested_cpus()?;
+        let (changed, issues) = converge_nested_cpus(
+            &mut maintenance,
+            items,
+            &host.project,
+            &cpus,
+            |name| Ok(incus::instance(&host.project, name)?.map(|present| present.status)),
+            |name| nested::ensure_cpus(None, &host.project, name, &cpus),
+        );
+        limited = changed;
+        problems.extend(issues);
+    }
     let no_dns = converge_existing_containers(
         &mut maintenance,
         items,
@@ -2679,7 +2695,7 @@ fn converge_existing_instances(
             crate::executor::schedules::converge_reporter(&host.egress.prefix, &host.project, name)
         },
     );
-    let mut changed = false;
+    let mut changed = limited;
     for pass in [no_dns, vp_homes, runtime_env, reporters] {
         let (updated, issues) = pass?;
         changed |= updated;
@@ -2731,6 +2747,83 @@ fn converge_existing_instances(
     problems.extend(maintenance.busy.into_values());
     problems.extend(mount_problems);
     Ok((changed, problems))
+}
+
+/// The `limits.cpu` each development container of a `recursion=1` instance list sets itself, by name, for those in a
+/// state the limit can change in ([`takes_limits`]). A replica generation is no such container: each copy gets its own.
+fn cpu_limits(items: &[Value]) -> BTreeMap<String, Option<String>> {
+    items
+        .iter()
+        .filter(|item| {
+            item["type"] == "container" && takes_limits(item["status"].as_str().unwrap_or_default())
+        })
+        .filter_map(|item| {
+            let name = item["name"].as_str()?;
+            let id = container_instance(name)?;
+            (name == crate::executor::instance::container_name(id)).then(|| {
+                let limit = item["config"]["limits.cpu"].as_str().map(str::to_owned);
+                (name.to_owned(), limit)
+            })
+        })
+        .collect()
+}
+
+/// [`cpu_limits`] of `project` in Incus now, for the drift check.
+pub(super) fn read_cpu_limits(
+    local: &Local,
+    project: &str,
+) -> Result<BTreeMap<String, Option<String>>, String> {
+    let items: Vec<Value> = local
+        .query(
+            &format!("/1.0/instances?project={project}&recursion=1"),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .map_err(|f| format!("{}: {}", f.code, f.detail))?;
+    Ok(cpu_limits(&items))
+}
+
+/// Whether a container with this status takes a new resource limit. It is configuration only, so unlike the steps that
+/// write files it also reaches a stopped nested container and a frozen one, whose wake sets no limit.
+fn takes_limits(status: &str) -> bool {
+    matches!(status, "Running" | "Stopped" | "Frozen")
+}
+
+/// Gives each nested-fleet container of `items` whose `limits.cpu` is not `cpus` that limit, under its Instance's lock
+/// and after `status` read it again. A container that has the limit is not touched. Answers whether one changed, and
+/// each that could not be changed as a problem: the drift check names it until a later converge does.
+fn converge_nested_cpus(
+    maintenance: &mut Maintenance,
+    items: &[Value],
+    project: &str,
+    cpus: &str,
+    mut status: impl FnMut(&str) -> Result<Option<String>, String>,
+    mut ensure: impl FnMut(&str) -> Result<bool, String>,
+) -> (bool, Vec<String>) {
+    let mut changed = false;
+    let mut problems = Vec::new();
+    for (name, limit) in cpu_limits(items) {
+        if limit.as_deref() == Some(cpus) {
+            continue;
+        }
+        let Some(_guard) =
+            container_instance(&name).and_then(|id| maintenance.hold(project, &name, id))
+        else {
+            continue;
+        };
+        let applied = status(&name).and_then(|live| match live {
+            Some(status) if takes_limits(&status) => ensure(&name),
+            _ => Ok(false),
+        });
+        match applied {
+            Ok(updated) => changed |= updated,
+            Err(error) => {
+                tracing::warn!(%project, container = %name, %error, "set the CPU limit failed");
+                maintenance.skipped.insert(name.clone());
+                problems.push(format!("{project}/{name}: limits.cpu: {error}"));
+            }
+        }
+    }
+    (changed, problems)
 }
 
 /// What [`pin_running_addresses`] found.
@@ -6879,6 +6972,131 @@ mod tests {
             pins,
             [("instance-6494".to_owned(), "10.253.0.40".to_owned())]
         );
+    }
+
+    /// Existing nested containers, whatever state they rest in, get the node's CPU limit once; then nothing drifts.
+    #[test]
+    fn nested_containers_converge_their_cpu_limit_once_and_then_do_not_drift() {
+        use crate::executor::instance::{build_jobs, nested, nested_cpus};
+        let project = "orbit-nested";
+        for (host, wanted, jobs) in [(16, "8", 8), (6, "6", 6), (4, "4", 4)] {
+            let fake = orbit_incus::fake::Fake::new();
+            let local = Local::at(&fake.socket());
+            let url = |name: &str| format!("/1.0/instances/{name}?project={project}");
+            let names = [
+                ("instance-901461", "Running", Some("2")),
+                ("instance-901462", "Stopped", Some("2")),
+                ("instance-901463", "Frozen", None),
+                ("instance-901464", "Running", Some(wanted)),
+                // Not a container of an Instance: every copy of a replica gets its own limit.
+                ("replica-1", "Stopped", Some("2")),
+                ("instance-901465", "Stopping", Some("2")),
+            ];
+            for (name, status, cpus) in names {
+                let mut config = json!({"limits.memory": "24GiB"});
+                if let Some(cpus) = cpus {
+                    config["limits.cpu"] = json!(cpus);
+                }
+                fake.insert(
+                    &url(name),
+                    json!({"name": name, "type": "container", "status": status, "config": config}),
+                );
+            }
+            let list = || -> Vec<Value> {
+                let items: Vec<_> = names
+                    .iter()
+                    .map(|(name, ..)| fake.doc(&url(name)).unwrap())
+                    .collect();
+                fake.insert(
+                    &format!("/1.0/instances?project={project}&recursion=1"),
+                    json!(items),
+                );
+                items
+            };
+            let cpus = nested_cpus(host);
+            assert_eq!(cpus, wanted);
+            let converge = |items: &[Value]| {
+                converge_nested_cpus(
+                    &mut Maintenance::development(),
+                    items,
+                    project,
+                    &cpus,
+                    |name| {
+                        Ok(fake
+                            .doc(&url(name))
+                            .map(|c| c["status"].as_str().unwrap().into()))
+                    },
+                    |name| nested::ensure_cpus(Some(&fake.socket()), project, name, &cpus),
+                )
+            };
+            let drifted = || {
+                list();
+                let limits = read_cpu_limits(&local, project).unwrap();
+                assert_eq!(limits.len(), 4);
+                limits
+                    .into_iter()
+                    .filter(|(_, limit)| limit.as_deref() != Some(wanted))
+                    .count()
+            };
+            assert_eq!(drifted(), 3);
+            assert_eq!(converge(&list()), (true, vec![]));
+            assert_eq!(drifted(), 0);
+            let config = fake.doc(&url("instance-901461")).unwrap()["config"].clone();
+            assert_eq!(
+                config,
+                json!({"limits.memory": "24GiB", "limits.cpu": wanted})
+            );
+            // What Conn Server's unit and a task's command read next.
+            let config = serde_json::from_value(config).unwrap();
+            assert_eq!(build_jobs::from_config(&config), Ok(jobs));
+            for name in ["replica-1", "instance-901465"] {
+                assert_eq!(fake.doc(&url(name)).unwrap()["config"]["limits.cpu"], "2");
+            }
+            let calls = fake.calls().len();
+            assert_eq!(converge(&list()), (false, vec![]));
+            assert_eq!(fake.calls().len(), calls, "a repeat asks Incus nothing");
+        }
+    }
+
+    #[test]
+    fn a_busy_gone_or_failing_nested_container_keeps_the_others_cpu_limit_converging() {
+        let mut items = [
+            "instance-901471",
+            "instance-901472",
+            "instance-901473",
+            "instance-901474",
+        ]
+        .map(|name| container(name, "Running", None));
+        for item in &mut items {
+            item["config"] = json!({"limits.cpu": "4"});
+        }
+        let mut run = Maintenance::development();
+        let order = instance_lock::hold(901_471);
+        let mut set = Vec::new();
+        let (changed, problems) = converge_nested_cpus(
+            &mut run,
+            &items,
+            "orbit-nested",
+            "8",
+            |name| Ok((name != "instance-901472").then(|| "Running".to_owned())),
+            |name| {
+                if name == "instance-901473" {
+                    return Err("incus.api_failed: HTTP 500".into());
+                }
+                assert!(instance_lock::try_hold(901_474).is_none(), "under its lock");
+                set.push(name.to_owned());
+                Ok(true)
+            },
+        );
+        drop(order);
+        assert!(changed);
+        assert_eq!(set, ["instance-901474"]);
+        assert_eq!(
+            problems,
+            ["orbit-nested/instance-901473: limits.cpu: incus.api_failed: HTTP 500"]
+        );
+        assert!(run.busy.contains_key("instance-901471"));
+        assert_eq!(run.skipped, BTreeSet::from(["instance-901473".to_owned()]));
     }
 
     /// An unpinned container stays recorded until a converge pins it or it is gone; a skipped one keeps its record.

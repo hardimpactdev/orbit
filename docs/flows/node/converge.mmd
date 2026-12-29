@@ -200,6 +200,7 @@ sequenceDiagram
           %%> - Report `instance.busy` once per project and container in `problems`. Successful host work still returns `converged`.
           %%> - Record the deferred work on disk. Even after an agent restart, the next ordinary converge retries it despite a matching role digest. Clear the record after successful maintenance or when the container is gone or no longer eligible.
           %%> - Skip frozen, stopped nested and transitioning containers without keeping stale busy drift. Wake or start handles maintenance for sleeping and stopped nested Instances.
+          %%> - Give each nested-fleet container `limits.cpu` = the node's CPU count, at least 1 and at most 8, in place and without a restart, also when it is frozen or stopped. Another value, or a nested project Incus does not list, is drift. Its memory limit changes only before a start. Standard development containers keep 4 CPUs and 8 GiB.
         end
       end
       Note over N: Activate the approved provider CLIs
@@ -237,6 +238,7 @@ sequenceDiagram
         Note over N: Reconcile Conn before reporting Node state
         %%> - Skip busy Instances without waiting. Queue Conn Server work and include deferred Conn work in the role's problems and persistent drift. `conn.conn_server_restart_pending` means the Conn Server is too old to read its providers again before its deferred restart, `conn.provider_refresh_pending` that it did not read them again, and `conn.reconcile_failed` that an earlier step failed. The Agent's log has the cause.
         %%> - A running Instance gets the Incus proxy device `conn-udp` at the address of its `conn` device when it is missing or differs. `Environment=CONN_QUIC=0` goes from its Conn Server unit. A Conn Server still running with `CONN_QUIC=0` restarts once it is idle; a busy one is deferred.
+        %%> - `CARGO_BUILD_JOBS` in the Conn Server unit follows the container's effective memory limit: 2 below 12 GiB, 4 below 16 GiB, 6 below 20 GiB, else 8, and never more than its `limits.cpu`. A changed limit rewrites the unit, and a Conn Server still running with another value restarts once it is idle. An unreadable limit fails this Instance's step (`instance.limits_unreadable` in the Agent's log).
       end
       opt app-dev node, and the order names an active mail-dev holder
         Note over N: Switch development mail to the holder<br/>probe · proxies · own Mailpit last

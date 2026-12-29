@@ -47,7 +47,7 @@ use zeroize::Zeroizing;
 
 use super::incus::{self, exec, incus_error};
 use super::rebind::sync_model_env;
-use super::{AGENT_UID, WORKSPACE, container_name, parse, project_of};
+use super::{AGENT_UID, WORKSPACE, build_jobs, container_name, parse, project_of};
 use crate::executor::roles;
 use crate::executor::{Context, instance_lock};
 
@@ -85,8 +85,6 @@ pub(crate) fn runtime_binary(s: &roles::Settings) -> String {
         roles::runtime::conn_server::BINARY_NAME
     )
 }
-/// Limit concurrent compiler processes under the 8 GiB development Instance ceiling.
-const CARGO_BUILD_JOBS: u8 = 2;
 const ROOT_FILE: FileOwner = FileOwner {
     uid: 0,
     gid: 0,
@@ -118,13 +116,14 @@ pub(super) fn foreign_state(name: &str, id: u64) -> bool {
 }
 
 /// The non-secret variables [`unit`] sets for the server, which `tasks.check` gives its command too. The model key reaches
-/// the server only through the drop-in's `EnvironmentFile`, never through these.
-pub(super) fn check_environment() -> [(&'static str, String); 4] {
+/// the server only through the drop-in's `EnvironmentFile`, never through these. `jobs` is the container's
+/// ([`build_jobs`]).
+pub(super) fn check_environment(jobs: u64) -> [(&'static str, String); 4] {
     [
         ("HOME", HOME.to_owned()),
         ("XDG_RUNTIME_DIR", format!("/run/user/{AGENT_UID}")),
         ("AGY_CLI_DISABLE_AUTO_UPDATE", "true".to_owned()),
-        ("CARGO_BUILD_JOBS", CARGO_BUILD_JOBS.to_string()),
+        ("CARGO_BUILD_JOBS", jobs.to_string()),
     ]
 }
 
@@ -320,7 +319,7 @@ pub fn socket_unit() -> String {
 /// publish both on the node.
 #[cfg(test)]
 pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
-    unit_for_mode(s, id, conn, false)
+    unit_for_mode(s, id, conn, 2, false)
 }
 
 // systemd expands the inherited PATH as one argument. Keep the Instance's
@@ -333,8 +332,15 @@ fn service_command(binary: &str) -> String {
 }
 
 /// Renders `conn-server.service` either with systemd socket activation (`Requires=`/`After=`
-/// `conn-server.socket`) or without it for legacy Conn Server binaries that bind port 3773 directly.
-pub fn unit_for_mode(s: &roles::Settings, id: u64, conn: &Conn, socket_activation: bool) -> String {
+/// `conn-server.socket`) or without it for legacy Conn Server binaries that bind port 3773 directly. `jobs` is the
+/// container's `CARGO_BUILD_JOBS` ([`build_jobs`]).
+pub fn unit_for_mode(
+    s: &roles::Settings,
+    id: u64,
+    conn: &Conn,
+    jobs: u64,
+    socket_activation: bool,
+) -> String {
     let binary = service_command(&runtime_binary(s));
     let (after, requires) = if socket_activation {
         (
@@ -351,7 +357,7 @@ pub fn unit_for_mode(s: &roles::Settings, id: u64, conn: &Conn, socket_activatio
         "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter={after}\n\
          Requires={requires}\n\n\
          [Service]\nUser={USER}\nEnvironment=HOME={HOME}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{AGENT_UID}\n\
-         Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
+         Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={jobs}\n\
          WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
          ExecStart={binary} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
          {ready}\nTimeoutStartSec=60\n\
@@ -430,13 +436,15 @@ pub fn prepare_copy(
     conn: &Conn,
 ) -> Result<(), String> {
     let client = Local::default();
+    // The copy's own limits: its seed's unit holds its default's.
+    let jobs = build_jobs::read(&client, project, name)?;
     let socket_activation = roles::runtime::active_conn_server(Path::new(&roles::runtime::root(s)))
         .is_some_and(|(_, path)| binary_supports_socket_activation(&path));
     write_unit(
         &client,
         project,
         name,
-        &unit_for_mode(s, id, conn, socket_activation),
+        &unit_for_mode(s, id, conn, jobs, socket_activation),
     )?;
     if socket_activation {
         write_socket_unit(&client, project, name)?;
@@ -780,6 +788,7 @@ pub fn start(
     let (active_id, pinned_binary) =
         roles::runtime::ensure_host_conn_server(&s, conn_server_use(started))?;
     let socket_activation = binary_supports_socket_activation(Path::new(&pinned_binary));
+    let jobs = build_jobs::read(&client, project, name)?;
     let environment_changed = sync_model_env(ctx, project, name)?;
     let identity_changed = write_orbit_instance(project, name, conn)?;
     let socket_changed = if socket_activation {
@@ -791,7 +800,7 @@ pub fn start(
         &client,
         project,
         name,
-        &unit_for_mode(&s, id, conn, socket_activation),
+        &unit_for_mode(&s, id, conn, jobs, socket_activation),
     )? || socket_changed
         || environment_changed;
     start_service(
@@ -918,6 +927,29 @@ pub(crate) fn rewrite_unit_quic(unit_text: &str) -> Option<String> {
     (updated != unit_text).then_some(updated)
 }
 
+/// Sets the unit's `Environment=CARGO_BUILD_JOBS=` to `jobs`, once, and adds it to a unit without one, preserving every
+/// other line verbatim. Returns `Some(updated)` only if the unit changed.
+pub(crate) fn rewrite_unit_build_jobs(unit_text: &str, jobs: u64) -> Option<String> {
+    const SETTING: &str = "Environment=CARGO_BUILD_JOBS=";
+    let wanted = format!("{SETTING}{jobs}\n");
+    let mut set = !unit_text.lines().any(|line| line.starts_with(SETTING));
+    let mut missing = set;
+    let mut updated = String::with_capacity(unit_text.len() + wanted.len());
+    for segment in unit_text.split_inclusive('\n') {
+        if !segment.starts_with(SETTING) {
+            updated.push_str(segment);
+            if missing && segment.trim_end() == "[Service]" {
+                updated.push_str(&wanted);
+                missing = false;
+            }
+        } else if !set {
+            updated.push_str(&wanted);
+            set = true;
+        }
+    }
+    (updated != unit_text).then_some(updated)
+}
+
 /// Rewrites `[Unit]` `After=` and `Requires=` lines in `conn-server.service` to add or remove
 /// `conn-server.socket`, preserving every other line verbatim.
 /// Returns `Some(updated)` only if the unit changed.
@@ -1035,7 +1067,8 @@ pub(crate) fn unit_has_socket_activation(unit_text: &str) -> bool {
 
 /// Migrates a container's `conn-server.service` unit in place (without starting or restarting the
 /// container) if its `ExecStart` still points at legacy `/opt/conn-server/current/conn-server`, its
-/// `ExecStartPost` asks another path than `/health` or it turns QUIC off.
+/// `ExecStartPost` asks another path than `/health`, it turns QUIC off or its `CARGO_BUILD_JOBS` is not the one the
+/// container's limits give ([`build_jobs`]).
 /// When `socket_activation` is `Some(enabled)`, also converges `conn-server.socket` and the
 /// service's `[Unit]` dependency lines to match `enabled`.
 /// Returns `Ok(true)` if any unit file was modified.
@@ -1067,6 +1100,11 @@ pub(super) fn migrate_unit_for_mode(
         service_changed = true;
     }
     if let Some(updated) = rewrite_unit_quic(&text) {
+        text = updated;
+        service_changed = true;
+    }
+    let jobs = build_jobs::read(client, project, name)?;
+    if let Some(updated) = rewrite_unit_build_jobs(&text, jobs) {
         text = updated;
         service_changed = true;
     }
@@ -1191,11 +1229,11 @@ fn service_started(project: &str, name: &str) -> Result<chrono::DateTime<chrono:
 }
 
 /// Prints the main process id of unit `$1` and `current` when it runs with the runtime `$2`'s `PATH` and `SHELL`,
-/// without the retired `CONN_QUIC=0`, and with every development runtime parity variable declared in `$3`
-/// (`90-<prefix>-runtime.conf`), else `old`. It inspects only these values and never prints the environment.
+/// without the retired `CONN_QUIC=0`, with `$4` as its `CARGO_BUILD_JOBS`, and with every development runtime parity
+/// variable declared in `$3` (`90-<prefix>-runtime.conf`), else `old`. It inspects only these values and never prints the environment.
 const SERVICE_ENVIRONMENT_SCRIPT: &str = r#"
 set -eu
-unit=$1 root=$2 runtime_conf=${3:-}
+unit=$1 root=$2 runtime_conf=$3 jobs=$4
 pid=$(systemctl show --property=MainPID --value -- "$unit")
 test "$pid" -gt 0
 env=/proc/$pid/environ
@@ -1204,6 +1242,7 @@ status=current
 grep -zq "^PATH=$root/bin:" "$env" || { test "$?" -eq 1; status=old; }
 grep -zFxq "SHELL=$root/conn-login" "$env" || { test "$?" -eq 1; status=old; }
 if grep -zFxq "CONN_QUIC=0" "$env"; then status=old; else test "$?" -eq 1; fi
+grep -zFxq "CARGO_BUILD_JOBS=$jobs" "$env" || { test "$?" -eq 1; status=old; }
 if [ -n "$runtime_conf" ] && [ -r "$runtime_conf" ]; then
     if grep -Fq "ORBIT_TEST_NATS_SERVER=" "$runtime_conf"; then
         grep -zq "^ORBIT_TEST_NATS_SERVER=" "$env" || { test "$?" -eq 1; status=old; }
@@ -1226,14 +1265,18 @@ fn service_environment(
     name: &str,
     root: &str,
     runtime_conf: &str,
+    jobs: u64,
 ) -> Result<(u32, bool), String> {
-    service_environment_with(root, runtime_conf, |argv| exec(project, name, 15, argv))
+    service_environment_with(root, runtime_conf, jobs, |argv| {
+        exec(project, name, 15, argv)
+    })
 }
 
 /// The server's main process id and whether its live environment is the one its unit now sets.
 fn service_environment_with(
     root: &str,
     runtime_conf: &str,
+    jobs: u64,
     run: impl FnOnce(&[&str]) -> Result<String, String>,
 ) -> Result<(u32, bool), String> {
     let out = run(&[
@@ -1244,6 +1287,7 @@ fn service_environment_with(
         UNIT,
         root,
         runtime_conf,
+        &jobs.to_string(),
     ])?;
     let (pid, status) = out
         .trim()
@@ -1269,6 +1313,7 @@ pub(super) fn requires_environment_adoption(
             name,
             &roles::runtime::root(s),
             &roles::instances::runtime_conf_path(&s.prefix),
+            build_jobs::read(&Local::default(), project, name)?,
         )?
         .1)
 }
@@ -1350,7 +1395,7 @@ impl RunningConnProbe {
 /// first word is field 3 (state), so word 20 is field 22 (starttime).
 const RUNNING_CONN_SCRIPT: &str = r#"
 set -efu
-unit=$1 root=$2 socket_unit=$3 legacy_root=$4 proc=$5 runtime_conf=${6:-}
+unit=$1 root=$2 socket_unit=$3 legacy_root=$4 proc=$5 runtime_conf=$6 jobs=$7
 legacy=0 socket=0
 if [ -d "$legacy_root" ] && [ ! -L "$legacy_root" ]; then legacy=1; fi
 if state=$(systemctl show --property=ActiveState --value -- "$socket_unit") && [ "$state" = active ]; then socket=1; fi
@@ -1368,6 +1413,7 @@ case "$active" in
         grep -zq "^PATH=$root/bin:" "$env" || { test "$?" -eq 1; status=old; }
         grep -zFxq "SHELL=$root/conn-login" "$env" || { test "$?" -eq 1; status=old; }
         if grep -zFxq "CONN_QUIC=0" "$env"; then status=old; else test "$?" -eq 1; fi
+        grep -zFxq "CARGO_BUILD_JOBS=$jobs" "$env" || { test "$?" -eq 1; status=old; }
         if [ -n "$runtime_conf" ] && [ -r "$runtime_conf" ]; then
             if grep -Fq "ORBIT_TEST_NATS_SERVER=" "$runtime_conf"; then
                 grep -zq "^ORBIT_TEST_NATS_SERVER=" "$env" || { test "$?" -eq 1; status=old; }
@@ -1399,6 +1445,7 @@ fn probe_running_conn_server(
     name: &str,
     root: &str,
     runtime_conf: &str,
+    jobs: u64,
 ) -> Result<RunningConnProbe, String> {
     let argv = [
         "sh",
@@ -1411,6 +1458,7 @@ fn probe_running_conn_server(
         LEGACY_ROOT,
         "/proc",
         runtime_conf,
+        &jobs.to_string(),
     ];
     RunningConnProbe::parse(&exec(project, name, 15, &argv)?)
 }
@@ -1741,7 +1789,8 @@ fn reconcile_against_install(
     if migrate_unit_if_needed(&client, s, project, name)? || needs_daemon_reload {
         exec(project, name, 30, &["systemctl", "daemon-reload"])?;
     }
-    let mut probe = probe_running_conn_server(project, name, &runtime_root, &runtime_conf)?;
+    let jobs = build_jobs::read(&client, project, name)?;
+    let mut probe = probe_running_conn_server(project, name, &runtime_root, &runtime_conf, jobs)?;
     let socket_active = probe.socket_active;
     let service_has_socket = read_unit_file(&client, project, name, UNIT_PATH)
         .is_some_and(|text| unit_has_socket_activation(&text));
@@ -1767,7 +1816,8 @@ fn reconcile_against_install(
         },
         ReconcileDecision::RestartNow => {
             // The idle check applies only to the same process, with the same environment.
-            let check = probe_running_conn_server(project, name, &runtime_root, &runtime_conf)?;
+            let check =
+                probe_running_conn_server(project, name, &runtime_root, &runtime_conf, jobs)?;
             if check.active_exe != probe.active_exe
                 || check.pid != probe.pid
                 || check.environment_current != probe.environment_current
@@ -1841,7 +1891,8 @@ fn reconcile_against_install(
                 exec(project, name, 65, &["systemctl", "start", "--", UNIT])?;
             }
             conn_guest::answers(published(project, name)?)?;
-            let restarted = probe_running_conn_server(project, name, &runtime_root, &runtime_conf)?;
+            let restarted =
+                probe_running_conn_server(project, name, &runtime_root, &runtime_conf, jobs)?;
             if !restarted.environment_current || restarted.pid == probe.pid {
                 return Err("conn.provider_path_pending".into());
             }
@@ -2361,6 +2412,7 @@ pub(super) fn refresh_providers_with_identity(
                 name,
                 &roles::runtime::root(s),
                 &roles::instances::runtime_conf_path(&s.prefix),
+                build_jobs::read(&Local::default(), project, name)?,
             )
         },
         |exe| {
@@ -3972,8 +4024,8 @@ pub(super) mod tests {
         let fake = orbit_incus::fake::Fake::new();
         let client = Local::at(&fake.socket());
         let s = roles::tests::settings("orbit");
-        let legacy = "[Service]\nEnvironment=CONN_QUIC=0\nEnvironment=CUSTOM=1\nExecStart=/opt/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
-        let expected = "[Service]\nEnvironment=CUSTOM=1\nExecStart=/usr/bin/env PATH=/opt/orbit-runtime/bin:${PATH} SHELL=/opt/orbit-runtime/conn-login /opt/orbit-runtime/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
+        let legacy = "[Service]\nEnvironment=CARGO_BUILD_JOBS=2\nEnvironment=CONN_QUIC=0\nEnvironment=CUSTOM=1\nExecStart=/opt/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
+        let expected = "[Service]\nEnvironment=CARGO_BUILD_JOBS=4\nEnvironment=CUSTOM=1\nExecStart=/usr/bin/env PATH=/opt/orbit-runtime/bin:${PATH} SHELL=/opt/orbit-runtime/conn-login /opt/orbit-runtime/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
         let url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service HTTP/1.0";
         let get_reply = format!(
             "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0644\r\nContent-Length: {}\r\n\r\n{legacy}",
@@ -3986,6 +4038,7 @@ pub(super) mod tests {
             expected.as_bytes(),
             b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
         );
+        limit(&fake, "12GiB", "8");
         assert_eq!(
             migrate_unit_if_needed(&client, &s, "orbit-instances", "instance-7"),
             Ok(true)
@@ -4080,19 +4133,92 @@ pub(super) mod tests {
 
     #[test]
     fn the_check_environment_is_the_units_own_and_holds_no_secret() {
-        let u = unit(&roles::tests::settings("orbit"), 12, &conn());
-        for (key, value) in check_environment() {
-            assert!(!key.contains("KEY") && !key.contains("TOKEN"), "{key}");
+        let s = roles::tests::settings("orbit");
+        for jobs in [1, 2, 4, 6, 8] {
+            let u = unit_for_mode(&s, 12, &conn(), jobs, true);
+            for (key, value) in check_environment(jobs) {
+                assert!(!key.contains("KEY") && !key.contains("TOKEN"), "{key}");
+                assert!(
+                    u.lines()
+                        .any(|line| line == format!("Environment={key}={value}")),
+                    "{key} in {u}"
+                );
+            }
             assert!(
-                u.lines()
-                    .any(|line| line == format!("Environment={key}={value}")),
-                "{key} in {u}"
+                !u.contains("EnvironmentFile"),
+                "the model key stays in the drop-in"
             );
         }
-        assert!(
-            !u.contains("EnvironmentFile"),
-            "the model key stays in the drop-in"
+    }
+
+    /// The effective limits of `instance-7`, as Incus answers them.
+    fn limit(fake: &orbit_incus::fake::Fake, memory: &str, cpus: &str) {
+        fake.insert(
+            "/1.0/instances/instance-7?project=orbit-instances",
+            json!({"expanded_config": {"limits.memory": memory, "limits.cpu": cpus}}),
         );
+    }
+
+    #[test]
+    fn rewrite_unit_build_jobs_sets_one_line_and_is_idempotent() {
+        let s = roles::tests::settings("orbit");
+        let at = |jobs| unit_for_mode(&s, 12, &conn(), jobs, true);
+        // Exactly the unit a fresh start writes, so neither path rewrites the other's.
+        assert_eq!(rewrite_unit_build_jobs(&at(2), 6), Some(at(6)));
+        assert_eq!(rewrite_unit_build_jobs(&at(8), 4), Some(at(4)));
+        assert_eq!(rewrite_unit_build_jobs(&at(6), 6), None);
+        let bare = "[Unit]\nDescription=x\n\n[Service]\nExecStart=/bin/true\n";
+        let set = "[Unit]\nDescription=x\n\n[Service]\nEnvironment=CARGO_BUILD_JOBS=4\nExecStart=/bin/true\n";
+        assert_eq!(rewrite_unit_build_jobs(bare, 4).as_deref(), Some(set));
+        // The last of two assignments would win in systemd.
+        let twice = set.replace("ExecStart=", "Environment=CARGO_BUILD_JOBS=2\nExecStart=");
+        assert_eq!(rewrite_unit_build_jobs(&twice, 4).as_deref(), Some(set));
+        assert_eq!(rewrite_unit_build_jobs(set, 4), None);
+    }
+
+    /// An existing container's unit follows its limits: a raised `limits.cpu`, then a lower memory limit, each once.
+    #[test]
+    fn migrate_unit_follows_the_containers_limits_and_reports_unreadable_ones() {
+        let fake = orbit_incus::fake::Fake::new();
+        let client = Local::at(&fake.socket());
+        let s = roles::tests::settings("orbit");
+        let url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service HTTP/1.0";
+        let held = |jobs: u64| {
+            let text = unit_for_mode(&s, 7, &conn(), jobs, false);
+            let reply = format!(
+                "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0644\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            );
+            fake.file_exchange(&format!("GET {url}"), &[], b"", reply.as_bytes());
+        };
+        let migrate = || migrate_unit_if_needed(&client, &s, "orbit-instances", "instance-7");
+        for (memory, cpus, before, after) in [
+            ("8GiB", "4", 2, 2),
+            ("24GiB", "4", 2, 4),
+            ("24GiB", "8", 4, 8),
+            ("24GiB", "8", 8, 8),
+            ("12GiB", "8", 8, 4),
+        ] {
+            limit(&fake, memory, cpus);
+            held(before);
+            if before != after {
+                fake.file_exchange(
+                    &format!("POST {url}"),
+                    &["X-Incus-uid: 0", "X-Incus-gid: 0", "X-Incus-mode: 0644"],
+                    unit_for_mode(&s, 7, &conn(), after, false).as_bytes(),
+                    b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+            assert_eq!(migrate(), Ok(before != after), "{memory} {cpus}");
+            // A task's command gets what the unit now sets.
+            let jobs = build_jobs::read(&client, "orbit-instances", "instance-7").unwrap();
+            assert_eq!(jobs, after);
+        }
+        limit(&fake, "50%", "8");
+        held(4);
+        let error = migrate().unwrap_err();
+        assert!(error.starts_with("instance.limits_unreadable: "), "{error}");
+        fake.assert_file_exchanges_finished();
     }
 
     #[test]
@@ -4109,8 +4235,8 @@ pub(super) mod tests {
         }
 
         let s = roles::tests::settings("orbit");
-        let activated = unit_for_mode(&s, 12, &conn(), true);
-        let legacy = unit_for_mode(&s, 12, &conn(), false);
+        let activated = unit_for_mode(&s, 12, &conn(), 2, true);
+        let legacy = unit_for_mode(&s, 12, &conn(), 2, false);
         assert!(
             activated.contains("After=network.target user@2750.service conn-server.socket\n"),
             "{activated}"
@@ -4145,13 +4271,19 @@ pub(super) mod tests {
 
     /// Runs [`SERVICE_ENVIRONMENT_SCRIPT`] against a live process that holds `quic` in its environment.
     pub(in super::super) fn live_environment_is_current(quic: Option<&str>) -> bool {
+        live_environment_has(quic, 2)
+    }
+
+    /// [`live_environment_is_current`] for a container that builds with `jobs`; the process has 2.
+    fn live_environment_has(quic: Option<&str>, jobs: u64) -> bool {
         let root = "/opt/orbit-runtime";
         let mut server = std::process::Command::new("/bin/sleep");
         server
             .arg("60")
             .env_clear()
             .env("PATH", format!("{root}/bin:/usr/bin:/bin"))
-            .env("SHELL", format!("{root}/conn-login"));
+            .env("SHELL", format!("{root}/conn-login"))
+            .env("CARGO_BUILD_JOBS", "2");
         if let Some(value) = quic {
             server.env("CONN_QUIC", value);
         }
@@ -4169,7 +4301,7 @@ pub(super) mod tests {
         // A function, not a file on `PATH`: a parallel test's fork can hold a new file open for writing, and the shell
         // then skips it as busy and asks the host's own `systemctl`.
         let stub = format!("systemctl() {{ echo {}; }}", server.id());
-        let answer = service_environment_with(root, "", |argv| {
+        let answer = service_environment_with(root, "", jobs, |argv| {
             let [shell, flag, script, args @ ..] = argv else {
                 panic!("not a shell script: {argv:?}");
             };
@@ -4194,6 +4326,7 @@ pub(super) mod tests {
     fn a_server_running_with_quic_off_restarts_only_when_idle() {
         assert!(live_environment_is_current(None));
         assert!(live_environment_is_current(Some("1")));
+        assert!(!live_environment_has(None, 4), "the limits changed");
         let current = live_environment_is_current(Some("0"));
         assert!(!current);
 
@@ -4221,8 +4354,8 @@ pub(super) mod tests {
     #[test]
     fn rewrite_unit_socket_activation_round_trips_and_is_idempotent() {
         let s = roles::tests::settings("orbit");
-        let legacy = unit_for_mode(&s, 12, &conn(), false);
-        let activated = unit_for_mode(&s, 12, &conn(), true);
+        let legacy = unit_for_mode(&s, 12, &conn(), 2, false);
+        let activated = unit_for_mode(&s, 12, &conn(), 2, true);
 
         let upgraded = rewrite_unit_socket_activation(&legacy, true).expect("legacy -> activated");
         assert_eq!(upgraded, activated);
@@ -4345,6 +4478,7 @@ pub(super) mod tests {
                 .arg(path("legacy"))
                 .arg(path("proc"))
                 .arg(runtime_conf)
+                .arg("4")
                 .env("STATE", state)
                 .env("SOCKET", socket)
                 .output()
@@ -4356,7 +4490,7 @@ pub(super) mod tests {
             }
             RunningConnProbe::parse(&stdout)
         };
-        let current = "PATH=/runtime/bin:/bin\0SHELL=/runtime/conn-login\0PRIVATE=fixture\0";
+        let current = "PATH=/runtime/bin:/bin\0SHELL=/runtime/conn-login\0CARGO_BUILD_JOBS=4\0PRIVATE=fixture\0";
         fs::write(path("proc/42/environ"), current).unwrap();
         let probe = run("active", "active", "").unwrap();
         assert_eq!(probe.identity(), Some(identity()));
@@ -4367,6 +4501,8 @@ pub(super) mod tests {
             format!("{current}CONN_QUIC=0\0"),
             current.replace("bin:", "bin-old:"),
             current.replace("conn-login", "sh"),
+            current.replace("JOBS=4", "JOBS=2"),
+            current.replace("CARGO_BUILD_JOBS=4\0", ""),
         ] {
             fs::write(path("proc/42/environ"), old).unwrap();
             let probe = run("active", "inactive", "").unwrap();
@@ -5047,14 +5183,15 @@ pub(super) mod tests {
         let fake = orbit_incus::fake::Fake::new();
         let client = Local::at(&fake.socket());
         let s = roles::tests::settings("orbit");
-        let legacy = unit_for_mode(&s, 7, &conn(), false);
-        let activated = unit_for_mode(&s, 7, &conn(), true);
+        let legacy = unit_for_mode(&s, 7, &conn(), 2, false);
+        let activated = unit_for_mode(&s, 7, &conn(), 2, true);
         let sock = socket_unit();
 
         let svc_url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service HTTP/1.0";
         let sock_url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.socket HTTP/1.0";
         let wants_url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fsockets.target.wants%2Fconn-server.socket HTTP/1.0";
 
+        limit(&fake, "8GiB", "4");
         // 1. Enable socket activation on a stopped container.
         let legacy_reply = format!(
             "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0644\r\nContent-Length: {}\r\n\r\n{legacy}",
