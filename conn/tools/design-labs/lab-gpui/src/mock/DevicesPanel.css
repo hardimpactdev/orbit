@@ -957,7 +957,10 @@
   background: var(--dev-highlight);
 }
 
+/* Cut out: the tile is filled with the icon's colour, and the icon has the colour of what the tile stands on,
+   the card unless `--dev-behind` says otherwise. */
 .dev-tile {
+  --dev-tile-fill: var(--dev-muted);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -965,8 +968,8 @@
   width: var(--dev-tile-size);
   height: var(--dev-tile-size);
   border-radius: 8px;
-  border: 1px solid var(--dev-card-border);
-  color: var(--dev-muted);
+  background: var(--dev-tile-fill);
+  color: var(--dev-behind, var(--dev-card));
 }
 
 .dev-tile .icon {
@@ -975,14 +978,29 @@
 }
 
 .dev-tile[data-tone] {
-  color: var(--dev-tone);
+  --dev-tile-fill: var(--dev-tone);
+}
+/* Not on a card, or on one without a fill: the panel's surface is behind. */
+.dev-card[data-variant="dashed"] .dev-tile,
+.dev-hero > .dev-tile,
+.dev-loading-inner > .dev-tile {
+  --dev-behind: var(--side);
+}
+/* The stream's overlay and a view without a bar stand on the thread's surface. */
+.dev-stream-overlay .dev-tile,
+.devices-panel > .dev-loading-view:first-child .dev-tile {
+  --dev-behind: var(--dev-bg);
+}
+
+/* Apple's and Android's marks carry their weight under their middle: half a pixel up, they look centred. */
+.dev-tile .icon:is([data-glyph="apple"], [data-glyph="android"]) {
+  translate: 0 -0.5px;
 }
 
 .dev-tile[data-size="lg"] {
   width: 48px;
   height: 48px;
   border-radius: 12px;
-  background: var(--dev-card);
 }
 
 .dev-tile[data-size="lg"] .icon {
@@ -1863,7 +1881,8 @@
 .dev-scroll[data-list] .dev-section {
   gap: 4px;
 }
-.dev-scroll[data-list] .dev-section > .dev-card + .dev-card {
+/* 12px between a section's cards too, and between the manage page's explanation and its first Mac. */
+.dev-scroll[data-list] .dev-section > :is(.dev-card, .dev-section-intro) + .dev-card {
   margin-top: 8px;
 }
 /* A heading is laid out as the search over it: its icon under the search's, its name under the search's text. */
