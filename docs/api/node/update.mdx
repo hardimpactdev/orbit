@@ -141,7 +141,7 @@ Mailpit has no per-node settings. The fleet runs one, on the node with the [`mai
 | `409` | `node.wireguard_key_hub` | The node is the `vpn` node, or the key is the hub's. |
 | `409` | `node.wireguard_key_taken` | Another node has this key. |
 | `409` | `node.wireguard_ip_taken` | Another node uses the WireGuard address. |
-| `409` | `node.wireguard_ip_held` | Another node had the address, and the firewall of a node with strict access may still admit it. `error.details` has the `address` and the `waiting_nodes`. A node can take back its own former address at once. See [Freed addresses](/architecture#freed-addresses). |
+| `409` | `node.wireguard_ip_held` | Another node had the address, and the firewall of a node with strict access may still admit it. `error.details` has the `address` and the `waiting_nodes`. A node can take back its own former address at once. See [Freed addresses](/architecture/firewall-access#freed-addresses). |
 | `409` | `node.wireguard_ip_managed` | The node runs Linux and its agent manages its WireGuard address. |
 | `409` | `node.serving_host` | The node is the Hub's serving host; its name and address come from the Hub configuration. |
 | `409` | `cluster.lan_ip_conflict` | Another member of the node's Cluster has this LAN address. |
