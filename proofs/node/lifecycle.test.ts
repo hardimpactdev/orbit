@@ -360,9 +360,8 @@ ip -br link show type wireguard`,
         const adopted = traces().split("\n");
         facts.push({ adopted });
         expect(adopted).toContain("orbit-agent.service");
-        // It runs before the network at the next boot, and goes with the Agent below.
+        // It loads the firewall before the network at the next boot, and goes with the Agent below.
         expect(adopted).toContain("orbit-agent-firewall.service");
-        expect(script(w, "gateway", "systemctl is-enabled orbit-agent-firewall.service")).toBe("enabled");
         expect(adopted).toContain("table inet orbit_firewall");
         expect(adopted).not.toContain("/etc/ssh/sshd_config.d/01-orbit.conf");
 
@@ -425,6 +424,8 @@ systemctl is-active orbit-agent orbit-caddy orbit-proxy | sort -u || true`,
 
         const joined = await run("POST", "/nodes", body, { kind: "node.add", node: "node-b", seconds: 180 });
         expect(joined.result.bootstrap.agent_version).toBeString();
+        // The Agent brought back the unit that loads its firewall before the network at the next boot.
+        expect(script(w, "node-b", "systemctl is-enabled orbit-agent-firewall.service")).toBe("enabled");
         expect(node("node-b")).toMatchObject({ online: true, nats_key: expect.any(String), seal_key: expect.any(String), agent: { state: "online" } });
         expect(
           script(
