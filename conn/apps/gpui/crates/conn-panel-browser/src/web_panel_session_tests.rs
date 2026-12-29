@@ -425,16 +425,37 @@ impl Render for Stack {
 #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
 #[gpui_kit::test]
 fn only_the_api_panel_docks_its_toolbar(cx: &mut TestAppContext) {
+    use super::super::addons;
     use conn_panel_service_proto::{ApiHeader, ApiResponse, BodyEncoding};
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     let service = AutoService::new();
     install(cx, &service, None);
-    let api = config(super::super::addons::API_CLIENT_ADDON_ID, None, true);
+    // Two registrations: the API Client, and a panel of its own that is called `api`.
+    let row = |id: &str| {
+        json!({"id": id, "driver": "orbit", "url": format!("https://{id}.orbit.test/"),
+               "capabilities": ["api.send"]})
+    };
+    let mounted = |rows: Value| {
+        let section =
+            conn_desktop::orbit::parse_profile_panels(&json!({"schema": 2, "items": rows}))
+                .unwrap_or_else(|| panic!("a profile"));
+        let addons = addons::load_profile_addons(Some(&section), &section.orbit_descriptors());
+        // What a reference to the old id `api` reaches.
+        let panel = addons::find_addon(addons::LEGACY_API_PANEL_ID, &addons);
+        let panel = panel.unwrap_or_else(|| panic!("a panel"));
+        WebPanelConfig::for_addon(panel)
+    };
+    let temp = tempfile::tempdir().unwrap_or_else(|err| panic!("a folder: {err}"));
+    let _user = addons::set_test_panels_dir(temp.path().to_path_buf());
+    let client = mounted(json!([row(addons::API_CLIENT_ADDON_ID)]));
+    let other = mounted(json!([row(addons::API_CLIENT_ADDON_ID), row("api")]));
+    assert_eq!(client.id, addons::API_CLIENT_ADDON_ID, "the alias");
+    assert_eq!(other.id, "api", "claimed by its own registration");
     let (_window, hosts) = mount(
         cx,
         vec![
-            (api, context("env:a")),
-            (static_panel(), context("env:a")),
+            (client, context("env:a")),
+            (other, context("env:a")),
             (plain_panel(), context("env:a")),
         ],
     );

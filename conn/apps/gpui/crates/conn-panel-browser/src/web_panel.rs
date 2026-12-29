@@ -1521,10 +1521,9 @@ impl WebPanelHost {
                 let tab_key = api_toolbar_tab_key(&context);
                 let root = context.workspace_root.clone().map(std::path::PathBuf::from);
                 let toolbar_clip = card_clip.clone();
-                let docked = matches!(
-                    config.id.as_str(),
-                    super::addons::API_CLIENT_ADDON_ID | super::addons::LEGACY_API_PANEL_ID
-                );
+                // The API Client only. Its old id `api` resolves to it before it mounts, unless
+                // another panel is registered as `api`.
+                let docked = config.id == super::addons::API_CLIENT_ADDON_ID;
                 let toolbar = cx.new(|cx| {
                     let mut bar = WebToolbar::new(
                         tokens.clone(),

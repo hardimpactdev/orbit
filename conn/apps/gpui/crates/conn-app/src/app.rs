@@ -106,6 +106,7 @@ actions!(
         NewThread,
         ToggleTerminal,
         NewRightPanelSurface,
+        FocusBrowserAddress,
         PickerNextField,
         PickerPreviousField
     ]
@@ -130,6 +131,8 @@ pub(crate) fn register_keybindings(cx: &mut App) {
         // `rightPanel.new` (`mod+t`, `rightPanelOpen && !terminalFocus`) opens the `+` menu, or a
         // new Browser tab while a Browser tab has the keyboard.
         KeyBinding::new("cmd-t", NewRightPanelSurface, None),
+        // `preview.focusUrl` (`mod+l`, `previewFocus`).
+        KeyBinding::new("cmd-l", FocusBrowserAddress, None),
     ]);
 }
 

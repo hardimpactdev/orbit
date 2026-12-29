@@ -55,6 +55,7 @@ use super::browser::{
     BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation, bar_input, bar_spinning_icon,
 };
 use crate::preview_host::{BrowserHandle, Handles, PageFacts};
+use crate::toolbar_region::ToolbarRegion;
 use conn_annotations::AnnotationAction;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar::WebToolbarEvent;
@@ -361,6 +362,22 @@ impl ManagedInput {
     }
 }
 
+/// What the user typed in a tab's address field and did not submit. The child holds it too, but
+/// a restarted child starts from the page's address.
+struct AddressDraft {
+    text: String,
+    /// The page's address then. A new one takes the draft's place.
+    page: String,
+}
+
+/// A restarted child on its way back to the shown tab. It first shows its owner's first tab, and
+/// addresses before drafts: none of that may reach the field.
+struct Restoring {
+    surface_id: String,
+    /// What the field shows once the child is back.
+    address: String,
+}
+
 /// Live host-owned [`BrowserPanel`] surface surviving `conn-browser-panel` child restarts.
 struct SurfaceEntry {
     browser: Entity<BrowserPanel>,
@@ -424,7 +441,13 @@ pub struct DeclarativeBrowserPanel {
     child_error: Option<String>,
     restart_count: u64,
     tree: Option<UiNode>,
+    /// The toolbar row of the tree shown now, which [`Self::toolbar`] draws.
+    toolbar_row: Option<UiNode>,
+    toolbar: Entity<ToolbarRegion<Self>>,
     inputs: HashMap<String, ManagedInput>,
+    /// By surface, also of a page that was evicted.
+    drafts: HashMap<String, AddressDraft>,
+    restoring: Option<Restoring>,
     surfaces: HashMap<String, SurfaceEntry>,
     /// Live surfaces ordered least-recently-shown to most-recently-shown for bounded eviction.
     surfaces_by_use: Vec<String>,
@@ -477,6 +500,7 @@ impl DeclarativeBrowserPanel {
             .detach();
 
         let watcher = start_mtime_watcher(cx);
+        let entity = cx.entity();
 
         let mut panel = Self {
             card_clip,
@@ -497,7 +521,11 @@ impl DeclarativeBrowserPanel {
             child_error: None,
             restart_count: 0,
             tree: None,
+            toolbar_row: None,
+            toolbar: cx.new(|cx| ToolbarRegion::new(&entity, Self::render_toolbar, cx)),
             inputs: HashMap::new(),
+            drafts: HashMap::new(),
+            restoring: None,
             surfaces: HashMap::new(),
             surfaces_by_use: Vec::new(),
             parked_titles: HashMap::new(),
@@ -978,6 +1006,8 @@ impl DeclarativeBrowserPanel {
             && self.active_surface_id.as_deref() != Some(surface_id.as_str())
         {
             self.active_surface_id = Some(surface_id.clone());
+            // The child shows another tab from here on.
+            self.restoring = None;
             if self.surfaces.contains_key(&surface_id) {
                 self.touch_surface_use(&surface_id);
             }
@@ -986,10 +1016,7 @@ impl DeclarativeBrowserPanel {
                 self.send_surface_state(&surface_id, cx);
                 self.evict_parked_surfaces(cx);
             }
-            self.send_to_child(PanelInbound::UiEvent {
-                id: format!("tab.select:{surface_id}"),
-                kind: UiEventKind::Click,
-            });
+            self.send_to_child(select_message(&surface_id));
         }
         cx.notify();
     }
@@ -1059,6 +1086,7 @@ impl DeclarativeBrowserPanel {
             }
             cx.emit(DeclarativeBrowserEvent::TitleChanged);
             cx.emit(DeclarativeBrowserEvent::AddressChanged);
+            self.page_told(&surface_id, shown_address(&url));
             self.send_to_child(PanelInbound::BrowserState {
                 surface_id,
                 url,
@@ -1128,6 +1156,7 @@ impl DeclarativeBrowserPanel {
         };
         let still_bound = self.tab_surfaces.values().any(|sid| sid == &surface_id);
         if !still_bound {
+            self.forget_draft(&surface_id);
             self.surfaces.remove(&surface_id);
             self.surfaces_by_use.retain(|sid| sid != &surface_id);
             self.parked_titles.remove(&surface_id);
@@ -1362,6 +1391,7 @@ impl DeclarativeBrowserPanel {
         self.thread_id = thread_id;
         self.project_id = project_id;
         self.workspace_root = workspace_root;
+        self.restoring = None;
         self.refresh_active_surface_context(cx);
         self.send_to_child(PanelInbound::ContextChanged {
             owner_key: self.owner_key.clone(),
@@ -1389,6 +1419,12 @@ impl DeclarativeBrowserPanel {
             if self.binary_override.is_none()
                 && TEST_BINARY_OVERRIDE.with(|slot| slot.borrow().is_none())
             {
+                // A test that watches what the child is told plays the child.
+                if let Some(observer) = self.inbound_observer.clone() {
+                    for msg in self.handshake(cx) {
+                        let _ = observer.send(msg);
+                    }
+                }
                 return;
             }
             self.child_error = Some(
@@ -1499,6 +1535,7 @@ impl DeclarativeBrowserPanel {
                         ChildEvent::Outbound(msg) => panel.handle_child_outbound(msg, cx),
                         ChildEvent::Exited(reason) => {
                             panel.child = None;
+                            panel.restoring = None;
                             panel.child_error = Some(match reason {
                                 Some(err) => format!("Panel child exited: {err}"),
                                 None => {
@@ -1527,57 +1564,170 @@ impl DeclarativeBrowserPanel {
             _event_task: event_task,
         };
 
-        // Handshake: send Init + current BrowserState of every surviving surface.
-        let init_msg = PanelInbound::Init {
-            owner_key: self.owner_key.clone(),
-            thread_id: self.thread_id.clone(),
-            project_id: self.project_id.clone(),
-            workspace_root: self.workspace_root.clone(),
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(observer) = &self.inbound_observer {
-            let _ = observer.send(init_msg.clone());
-        }
-        session.send(init_msg);
-
-        let mut surface_ids: Vec<String> = self.surfaces.keys().cloned().collect();
-        surface_ids.sort();
-        for surface_id in surface_ids {
-            if let Some(entry) = self.surfaces.get_mut(&surface_id) {
-                let state_msg = entry
-                    .browser
-                    .read(cx)
-                    .nav_state_for_declarative(&surface_id);
-                entry.last_nav_state = Some(state_msg.clone());
-                #[cfg(any(test, feature = "test-support"))]
-                if let Some(observer) = &self.inbound_observer {
-                    let _ = observer.send(state_msg.clone());
-                }
-                session.send(state_msg);
-            }
-        }
-
-        if let Some(active_id) = &self.active_surface_id
-            && surface_belongs_to_owner(active_id, &self.owner_key)
-        {
-            let select_msg = PanelInbound::UiEvent {
-                id: format!("tab.select:{active_id}"),
-                kind: UiEventKind::Click,
-            };
+        for msg in self.handshake(cx) {
             #[cfg(any(test, feature = "test-support"))]
             if let Some(observer) = &self.inbound_observer {
-                let _ = observer.send(select_msg.clone());
+                let _ = observer.send(msg.clone());
             }
-            session.send(select_msg);
+            session.send(msg);
         }
 
         self.child_error = None;
         self.child = Some(session);
     }
 
+    /// What brings a new child to where the one before it was: the owner, the page of every
+    /// surviving surface, what was typed in each tab and not submitted, and the shown tab. From
+    /// here on only that tab's restored tree is shown.
+    fn handshake(&mut self, cx: &mut Context<'_, Self>) -> Vec<PanelInbound> {
+        let mut messages = vec![PanelInbound::Init {
+            owner_key: self.owner_key.clone(),
+            thread_id: self.thread_id.clone(),
+            project_id: self.project_id.clone(),
+            workspace_root: self.workspace_root.clone(),
+        }];
+
+        let mut surface_ids: Vec<String> = self.surfaces.keys().cloned().collect();
+        surface_ids.sort();
+        for surface_id in surface_ids {
+            let Some(entry) = self.surfaces.get_mut(&surface_id) else {
+                continue;
+            };
+            let state = entry
+                .browser
+                .read(cx)
+                .nav_state_for_declarative(&surface_id);
+            entry.last_nav_state = Some(state.clone());
+            self.page_told(&surface_id, &page_address(Some(&state)));
+            messages.push(state);
+        }
+
+        // The child takes a draft for the shown tab of the owner it is at: its own last.
+        let mut drafts: Vec<(bool, String, String)> = self
+            .drafts
+            .iter()
+            .filter_map(|(surface_id, draft)| {
+                let (owner, _) = surface_id.rsplit_once(":tab-")?;
+                if !self.surfaces.contains_key(surface_id) {
+                    // Its page was evicted: the child would take the page's return for a move.
+                    messages.push(PanelInbound::BrowserState {
+                        surface_id: surface_id.clone(),
+                        url: draft.page.clone(),
+                        title: String::new(),
+                        loading: false,
+                        can_go_back: false,
+                        can_go_forward: false,
+                        appearance: None,
+                    });
+                }
+                Some((
+                    owner == self.owner_key,
+                    owner.to_owned(),
+                    surface_id.clone(),
+                ))
+            })
+            .collect();
+        drafts.sort();
+        let mut at = self.owner_key.clone();
+        for (_, owner, surface_id) in drafts {
+            if owner != at {
+                messages.push(self.context_message(&owner));
+                at = owner;
+            }
+            let Some(draft) = self.drafts.get(&surface_id) else {
+                continue;
+            };
+            messages.push(select_message(&surface_id));
+            messages.push(PanelInbound::UiEvent {
+                id: ADDRESS_INPUT_ID.to_owned(),
+                kind: UiEventKind::Change {
+                    value: draft.text.clone(),
+                },
+            });
+        }
+        if at != self.owner_key {
+            messages.push(self.context_message(&self.owner_key));
+        }
+
+        self.restoring = None;
+        if let Some(active) = self
+            .active_surface_id
+            .clone()
+            .filter(|active| surface_belongs_to_owner(active, &self.owner_key))
+        {
+            messages.push(select_message(&active));
+            let page = self
+                .surfaces
+                .get(&active)
+                .and_then(|entry| entry.last_nav_state.as_ref());
+            let address = self
+                .drafts
+                .get(&active)
+                .map_or_else(|| page_address(page), |draft| draft.text.clone());
+            if let Some(field) = self.inputs.get_mut(ADDRESS_INPUT_ID)
+                && field.surface_id.as_deref() == Some(active.as_str())
+            {
+                // What is typed until the child is back follows on this in its trees.
+                field.sent_drafts.clear();
+                field.note_sent(address.clone());
+            }
+            self.restoring = Some(Restoring {
+                surface_id: active,
+                address,
+            });
+        }
+        messages
+    }
+
+    /// The child's context for `owner`: of another owner than the shown one it needs only the key.
+    fn context_message(&self, owner: &str) -> PanelInbound {
+        let shown = owner == self.owner_key;
+        PanelInbound::ContextChanged {
+            owner_key: owner.to_owned(),
+            thread_id: self.thread_id.clone().filter(|_| shown),
+            project_id: self.project_id.clone().filter(|_| shown),
+            workspace_root: self.workspace_root.clone().filter(|_| shown),
+        }
+    }
+
+    /// Whether `tree` is one a restarted child shows on its way back to the shown tab.
+    fn is_restoring(&mut self, tree: &UiNode) -> bool {
+        let Some(restoring) = &self.restoring else {
+            return false;
+        };
+        let back = find_browser_slot(tree) == Some(restoring.surface_id.as_str())
+            && find_address(tree) == Some(restoring.address.as_str());
+        if back {
+            self.restoring = None;
+        }
+        !back
+    }
+
+    /// `surface_id`'s page is at `address` now. Another address than before takes the place of
+    /// what was typed over it, here as in the child.
+    fn page_told(&mut self, surface_id: &str, address: &str) {
+        if self
+            .drafts
+            .get(surface_id)
+            .is_some_and(|draft| shown_address(&draft.page) != address)
+        {
+            self.forget_draft(surface_id);
+        }
+    }
+
+    /// The tab's field no longer holds typed text.
+    fn forget_draft(&mut self, surface_id: &str) {
+        self.drafts.remove(surface_id);
+        self.restoring
+            .take_if(|restoring| restoring.surface_id == surface_id);
+    }
+
     fn handle_child_outbound(&mut self, msg: PanelOutbound, cx: &mut Context<'_, Self>) {
         match msg {
             PanelOutbound::Render { tree } => {
+                if self.is_restoring(&tree) {
+                    return;
+                }
                 self.tree = Some(tree);
                 cx.notify();
             }
@@ -1677,6 +1827,11 @@ impl DeclarativeBrowserPanel {
         let before = entry.last_nav_state.replace(msg.clone());
         let address = page_address(Some(&msg));
         let moved = page_address(before.as_ref()) != address;
+        self.page_told(surface_id, &address);
+        if moved {
+            self.restoring
+                .take_if(|restoring| restoring.surface_id == surface_id);
+        }
         self.send_to_child(msg);
         if moved
             && let Some(field) = self.inputs.get_mut(ADDRESS_INPUT_ID)
@@ -1821,6 +1976,21 @@ impl DeclarativeBrowserPanel {
             return;
         };
         entry.note_sent(draft.clone());
+        if id == ADDRESS_INPUT_ID
+            && let Some(surface_id) = &self.active_surface_id
+        {
+            let page = match self
+                .surfaces
+                .get(surface_id)
+                .and_then(|entry| entry.last_nav_state.as_ref())
+            {
+                Some(PanelInbound::BrowserState { url, .. }) => url.clone(),
+                _ => String::new(),
+            };
+            let text = draft.clone();
+            self.drafts
+                .insert(surface_id.clone(), AddressDraft { text, page });
+        }
         self.send_ui_event(id.to_owned(), UiEventKind::Change { value: draft });
         cx.notify();
     }
@@ -1842,6 +2012,11 @@ impl DeclarativeBrowserPanel {
             .accept(choice, &state, window, cx)
             .unwrap_or_else(|| state.read(cx).value().to_string());
         let target_id = entry.submit_id.borrow().clone();
+        if id == ADDRESS_INPUT_ID
+            && let Some(surface_id) = self.active_surface_id.clone()
+        {
+            self.forget_draft(&surface_id);
+        }
         self.send_ui_event(
             target_id.unwrap_or_else(|| id.to_owned()),
             UiEventKind::Submit { value },
@@ -1896,11 +2071,14 @@ impl DeclarativeBrowserPanel {
                 .is_some_and(|state| state.focus_handle(cx).is_focused(window))
     }
 
-    /// Gives the toolbar's address field the keyboard. The tab selected before this call owns
-    /// what is typed next.
+    /// Gives the toolbar's address field the keyboard, its address selected. The tab selected
+    /// before this call owns what is typed next.
     pub fn focus_address(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(state) = self.address_state() {
-            state.update(cx, |state, cx| state.focus(window, cx));
+            state.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
         }
     }
 
@@ -1981,33 +2159,39 @@ impl DeclarativeBrowserPanel {
                 col.into_any_element()
             }
             UiNode::Row {
+                padding_y,
+                border_bottom: true,
+                ..
+            } => {
+                if self.toolbar_row.as_ref() != Some(node) {
+                    self.toolbar_row = Some(node.clone());
+                    // The row can come from the page's state alone, which notifies nobody.
+                    let toolbar = self.toolbar.downgrade();
+                    cx.defer(move |cx| {
+                        let _ = toolbar.update(cx, |_, cx| cx.notify());
+                    });
+                }
+                let inset = 2.0 * (*padding_y - chrome::BAR_INSET_PX);
+                ToolbarRegion::element(&self.toolbar, chrome::BAR_HEIGHT_PX + inset, cx)
+            }
+            UiNode::Row {
                 gap,
                 padding_x,
                 padding_y,
-                border_bottom,
+                border_bottom: false,
                 children,
             } => {
-                let row = if *border_bottom {
-                    chrome::bar(&self.tokens, chrome::BarEdge::Top)
-                } else {
-                    h_flex().w_full().flex_shrink_0().items_center()
-                };
-                let mut row = row.gap(px(*gap)).px(px(*padding_x)).py(px(*padding_y));
+                let mut row = h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(*gap))
+                    .px(px(*padding_x))
+                    .py(px(*padding_y));
                 for child in children {
                     row = row.child(self.render_node(child, false, window, cx));
                 }
-                if *border_bottom {
-                    row.id("decl-toolbar")
-                        .test_support()
-                        .a11y(
-                            gpui_kit::Role::Toolbar,
-                            "declarative-browser.toolbar",
-                            "Browser toolbar",
-                        )
-                        .into_any_element()
-                } else {
-                    row.into_any_element()
-                }
+                row.into_any_element()
             }
             UiNode::PillGroup { children } => self.render_pill_group(children, window, cx),
             UiNode::Spacer => div().flex_1().into_any_element(),
@@ -2070,6 +2254,35 @@ impl DeclarativeBrowserPanel {
                 .into_any_element(),
             UiNode::BrowserSlot { surface_id } => self.render_browser_slot(surface_id, window, cx),
         }
+    }
+
+    /// The tree's toolbar row. [`Self::toolbar`] draws it.
+    fn render_toolbar(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> AnyElement {
+        let Some(UiNode::Row {
+            gap,
+            padding_x,
+            padding_y,
+            children,
+            ..
+        }) = self.toolbar_row.clone()
+        else {
+            return div().into_any_element();
+        };
+        let mut bar = chrome::bar(&self.tokens, chrome::BarEdge::Top)
+            .gap(px(gap))
+            .px(px(padding_x))
+            .py(px(padding_y));
+        for child in &children {
+            bar = bar.child(self.render_node(child, false, window, cx));
+        }
+        bar.id("decl-toolbar")
+            .test_support()
+            .a11y(
+                gpui_kit::Role::Toolbar,
+                "declarative-browser.toolbar",
+                "Browser toolbar",
+            )
+            .into_any_element()
     }
 
     fn render_pill_group(
@@ -2489,10 +2702,34 @@ fn find_browser_slot(node: &UiNode) -> Option<&str> {
     }
 }
 
+/// The value of a tree's address field.
+fn find_address(node: &UiNode) -> Option<&str> {
+    match node {
+        UiNode::TextInput { id, value, .. } if id == ADDRESS_INPUT_ID => Some(value.as_str()),
+        UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::PillGroup { children } => children.iter().find_map(find_address),
+        _ => None,
+    }
+}
+
+/// The child shows tab `surface_id` from this message on.
+fn select_message(surface_id: &str) -> PanelInbound {
+    PanelInbound::UiEvent {
+        id: format!("tab.select:{surface_id}"),
+        kind: UiEventKind::Click,
+    }
+}
+
+/// What a field shows for `url`: nothing for a blank page.
+fn shown_address(url: &str) -> &str {
+    if is_blank_page(url) { "" } else { url }
+}
+
 /// The address a field shows for a page in this state; none for a blank or unknown one.
 fn page_address(state: Option<&PanelInbound>) -> String {
     match state {
-        Some(PanelInbound::BrowserState { url, .. }) if !is_blank_page(url) => url.clone(),
+        Some(PanelInbound::BrowserState { url, .. }) => shown_address(url).to_owned(),
         _ => String::new(),
     }
 }
@@ -3218,6 +3455,222 @@ mod tests {
         };
         *value = draft.to_owned();
         tree
+    }
+
+    /// The real child's reducer in the child's place. Every tree it answers with is drawn.
+    struct Child {
+        app: conn_browser_panel::BrowserPanelApp,
+        told: mpsc::UnboundedReceiver<PanelInbound>,
+    }
+
+    impl Child {
+        fn attach(cx: &mut TestAppContext, panel: &Entity<DeclarativeBrowserPanel>) -> Self {
+            let (tx, told) = mpsc::unbounded_channel();
+            cx.update(|cx| {
+                panel.update(cx, |p, cx| {
+                    p.set_inbound_observer_for_test(tx);
+                    p.restart_child(cx);
+                });
+            });
+            let app = conn_browser_panel::BrowserPanelApp::new();
+            Self { app, told }
+        }
+
+        /// Answers what it was told so far, and checks each draw with `drawn`.
+        fn answer(
+            &mut self,
+            cx: &mut TestAppContext,
+            window: gpui_kit::AnyWindowHandle,
+            panel: &Entity<DeclarativeBrowserPanel>,
+            mut drawn: impl FnMut(&mut TestAppContext),
+        ) {
+            while let Ok(message) = self.told.try_recv() {
+                for answer in self.app.handle(message) {
+                    cx.update_window(window, |_, w, cx| {
+                        panel.update(cx, |p, cx| p.handle_child_outbound(answer, cx));
+                        w.render_frame(cx);
+                    })
+                    .expect("window");
+                    drawn(cx);
+                }
+            }
+        }
+    }
+
+    /// A restarted child knows no draft. The host brings back what was typed in every tab, also
+    /// in another thread's and in one whose page was evicted, and nothing else reaches the field
+    /// on the way.
+    #[gpui_kit::test]
+    fn a_restarted_child_gets_every_tabs_draft_back(cx: &mut TestAppContext) {
+        const ONE: &str = "https://site.test/one";
+        const TWO: &str = "https://site.test/two";
+        let (window, panel) = open_panel(cx);
+        cx.update(|cx| {
+            panel.update(cx, |p, cx| {
+                p.set_history_context(Some("restarts".into()), None, cx);
+                p.set_visible(true, cx);
+            });
+        });
+        cx.update_window(window, |_, w, _| w.activate_window())
+            .expect("window");
+        cx.run_until_parked();
+        let mut child = Child::attach(cx, &panel);
+        let select = |cx: &mut TestAppContext, child: &mut Child, tab, owner: &str| {
+            cx.update_window(window, |_, w, cx| {
+                panel.update(cx, |p, cx| {
+                    p.set_context(owner.to_owned(), None, None, None, cx);
+                    p.select_tab(tab, owner, Some(&mut *w), cx);
+                });
+                w.render_frame(cx);
+            })
+            .expect("window");
+            child.answer(cx, window, &panel, |_| {});
+        };
+        let open = |cx: &mut TestAppContext, child: &mut Child, tab, url: &str| {
+            let page = cx.read(|cx| panel.read(cx).tab_browser(tab).cloned());
+            let page = page.expect("the tab's page");
+            cx.update(|cx| {
+                page.update(cx, |page, cx| {
+                    page.navigate(url, cx);
+                    page.load_for_test(url, 200);
+                });
+            });
+            child.answer(cx, window, &panel, |_| {});
+        };
+        let enter = |cx: &mut TestAppContext, child: &mut Child, text: &str| {
+            cx.update_window(window, |_, w, cx| {
+                panel.update(cx, |p, cx| p.focus_address(w, cx));
+                w.input(text, cx);
+                w.render_frame(cx);
+            })
+            .expect("window");
+            child.answer(cx, window, &panel, |_| {});
+        };
+        // The field's text without the preview, and whether the list shows.
+        let field = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, w, cx| {
+                let p = panel.read(cx);
+                let field = &p.inputs[ADDRESS_INPUT_ID];
+                let list = w.try_find("browser-completions").is_some();
+                (field.completion.draft(&field.state, cx), list)
+            })
+            .expect("window")
+        };
+        let shows = |text: &str| (text.to_owned(), false);
+
+        select(cx, &mut child, 1, DEFAULT_OWNER_KEY);
+        open(cx, &mut child, 1, TWO);
+        open(cx, &mut child, 1, ONE);
+        assert_eq!(field(cx), shows(ONE));
+        // A prefix with a preview over it, a plain draft, an evicted page's, and one elsewhere.
+        enter(cx, &mut child, "s");
+        assert_eq!(field(cx), ("s".to_owned(), true));
+        select(cx, &mut child, 3, DEFAULT_OWNER_KEY);
+        open(cx, &mut child, 3, "https://site.test/three");
+        enter(cx, &mut child, "third");
+        select(cx, &mut child, 4, "thread:other");
+        enter(cx, &mut child, "elsewhere");
+        select(cx, &mut child, 2, DEFAULT_OWNER_KEY);
+        open(cx, &mut child, 2, TWO);
+        enter(cx, &mut child, "second draft");
+        let state = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let p = panel.read(cx);
+                let pages = [1, 2, 4].map(|tab| {
+                    let page = p.tab_browser(tab).expect("a page");
+                    (page.entity_id(), page.read(cx).page_url())
+                });
+                (p.active_surface_id.clone(), p.active_tab_id, pages)
+            })
+        };
+        cx.update(|cx| {
+            panel.update(cx, |p, _| {
+                let surface = p.bound_surface_for_test(3).expect("a surface");
+                p.surfaces.remove(&surface);
+                p.surfaces_by_use.retain(|sid| *sid != surface);
+                let url = "https://site.test/three".to_owned();
+                p.queue_surface_url(&surface, url, Navigation::Restore);
+            });
+        });
+        let before = state(cx);
+
+        let mut child = Child::attach(cx, &panel);
+        // Typed before the new child is back.
+        cx.update_window(window, |_, w, cx| w.input("!", cx))
+            .expect("window");
+        child.answer(cx, window, &panel, |cx| {
+            assert_eq!(field(cx), shows("second draft!"), "on the way back");
+        });
+        assert_eq!(field(cx), shows("second draft!"));
+        assert!(cx.read(|cx| panel.read(cx).restoring.is_none()), "back");
+        assert_eq!(state(cx), before, "the pages and the selected tab");
+        for (tab, owner, draft) in [
+            (1, DEFAULT_OWNER_KEY, "s"),
+            (2, DEFAULT_OWNER_KEY, "second draft!"),
+            (3, DEFAULT_OWNER_KEY, "third"),
+            (4, "thread:other", "elsewhere"),
+            (1, DEFAULT_OWNER_KEY, "s"),
+        ] {
+            select(cx, &mut child, tab, owner);
+            assert_eq!(field(cx), shows(draft), "tab {tab}");
+            // The child's own tree says so, not only the host's memory.
+            let tree = cx.read(|cx| panel.read(cx).tree.clone()).expect("a tree");
+            assert_eq!(find_address(&tree), Some(draft), "tab {tab}");
+        }
+
+        // A submitted address and a page that moved are no drafts: a restart shows the page's.
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |p, cx| p.focus_address(w, cx));
+            w.input(ONE, cx);
+            w.press("enter", cx);
+        })
+        .expect("window");
+        child.answer(cx, window, &panel, |_| {});
+        select(cx, &mut child, 2, DEFAULT_OWNER_KEY);
+        open(cx, &mut child, 2, "https://site.test/moved");
+        let mut child = Child::attach(cx, &panel);
+        child.answer(cx, window, &panel, |cx| {
+            assert_eq!(field(cx), shows("https://site.test/moved"));
+        });
+        select(cx, &mut child, 1, DEFAULT_OWNER_KEY);
+        assert_eq!(field(cx), shows(ONE));
+    }
+
+    /// The page's frames reach neither toolbar, as in the in-process Browser.
+    #[gpui_kit::test]
+    fn page_frames_do_not_build_the_declarative_toolbar_again(cx: &mut TestAppContext) {
+        let (window, panel) = open_panel(cx);
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |p, cx| {
+                p.set_visible(true, cx);
+                p.select_tab(1, DEFAULT_OWNER_KEY, Some(&mut *w), cx);
+            });
+        })
+        .expect("window");
+        cx.run_until_parked();
+        let page = cx.read(|cx| panel.read(cx).tab_browser(1).cloned());
+        let page = page.expect("the tab's page");
+        let renders =
+            |cx: &mut TestAppContext| cx.read(|cx| panel.read(cx).toolbar.read(cx).renders);
+        let before = renders(cx);
+        let frames = cx.read(|cx| page.read(cx).frames_drawn_for_test(cx));
+        for _ in 0..5 {
+            cx.update(|cx| page.update(cx, |page, cx| page.page_woke(&mut None, cx)));
+            cx.run_until_parked();
+        }
+        assert_eq!(renders(cx), before);
+        assert_eq!(
+            cx.read(|cx| page.read(cx).frames_drawn_for_test(cx)),
+            frames + 5
+        );
+        cx.update(|cx| page.update(cx, |page, cx| page.navigate("https://frames.test/", cx)));
+        cx.run_until_parked();
+        assert!(renders(cx) > before, "the new address");
+        let shown = cx.read(|cx| {
+            let field = panel.read(cx).address_input_for_test().expect("a field");
+            field.read(cx).value().to_string()
+        });
+        assert_eq!(shown, "https://frames.test/");
     }
 
     /// Each tab's draft is what was typed in it. A preview never reaches the child, a tree the

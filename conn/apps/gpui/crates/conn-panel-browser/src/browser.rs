@@ -62,6 +62,8 @@ use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _, FloatingSurface
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 
+use crate::toolbar_region::{PageFrames, ToolbarRegion};
+
 mod favicons;
 mod history;
 mod recent_page;
@@ -234,6 +236,8 @@ pub struct BrowserChromeSnapshot {
 /// Browser right-panel surface with navigation toolbar, soft URL field, and
 /// on-demand CEF offscreen-rendered view.
 pub struct BrowserPanel {
+    toolbar: Entity<ToolbarRegion<Self>>,
+    frames: Entity<PageFrames>,
     card_clip: conn_ui::chrome::CardClip,
     tokens: Tokens,
     project_id: Option<String>,
@@ -356,6 +360,8 @@ pub struct BrowserPanel {
     filled: RefCell<Vec<VaultLoginField>>,
     #[cfg(any(test, feature = "test-support"))]
     sent_pointer: Vec<(&'static str, i32, i32)>,
+    #[cfg(any(test, feature = "test-support"))]
+    sent_keys: Vec<String>,
     /// The load error view's Retry, a tab stop.
     load_error_retry_focus: FocusHandle,
     /// A main-frame load error standing in for Chromium's, for headless tests of the error view.
@@ -488,7 +494,10 @@ impl BrowserPanel {
             }
         });
 
+        let panel = cx.entity();
         Self {
+            toolbar: cx.new(|cx| ToolbarRegion::new(&panel, Self::render_toolbar, cx)),
+            frames: cx.new(|_| PageFrames::default()),
             card_clip,
             tokens,
             project_id: None,
@@ -565,6 +574,8 @@ impl BrowserPanel {
             filled: RefCell::new(Vec::new()),
             #[cfg(any(test, feature = "test-support"))]
             sent_pointer: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            sent_keys: Vec::new(),
             load_error_retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             #[cfg(any(test, feature = "test-support"))]
             load_error_for_test: None,
@@ -666,10 +677,12 @@ impl BrowserPanel {
             || self.url_input.focus_handle(cx).is_focused(window)
     }
 
-    /// Gives the built-in toolbar's address field the keyboard.
+    /// Gives the built-in toolbar's address field the keyboard, its address selected.
     pub fn focus_address(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.url_input
-            .update(cx, |input, cx| input.focus(window, cx));
+        self.url_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
     }
 
     fn step_completion(&mut self, down: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -875,6 +888,22 @@ impl BrowserPanel {
             .as_ref()
             .map(BrowserView::page_state_generation);
         page_state_advanced(current, seen)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frames_drawn_for_test(&self, cx: &gpui_kit::App) -> usize {
+        self.frames.read(cx).renders
+    }
+
+    /// The page woke this panel. A new frame only repaints the page: the title, address and
+    /// history are read again, and the toolbar drawn again, when the page says one changed.
+    pub(crate) fn page_woke(&mut self, seen: &mut Option<u64>, cx: &mut Context<'_, Self>) {
+        if self.page_state_changed(seen) {
+            self.report_title(cx);
+            cx.notify();
+        } else {
+            self.frames.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// Tells the host when the tab title or the committed address changed.
@@ -2785,15 +2814,10 @@ impl BrowserPanel {
                             panel.update(cx, |panel, cx| {
                                 panel.phase = RuntimePhase::Running;
                                 panel.wake_task = Some(cx.spawn(async move |this, cx| {
-                                    // A new frame only repaints; the tab's title, address and history
-                                    // are read again only when the page says one of them changed.
                                     let mut seen_page_state = None;
                                     while wake_rx.recv().await.is_some() {
                                         let alive = this.update(cx, |panel, cx| {
-                                            if panel.page_state_changed(&mut seen_page_state) {
-                                                panel.report_title(cx);
-                                            }
-                                            cx.notify();
+                                            panel.page_woke(&mut seen_page_state, cx);
                                         });
                                         if alive.is_err() {
                                             break;
@@ -3040,6 +3064,12 @@ impl BrowserPanel {
         &self.sent_pointer
     }
 
+    /// The keys pressed in the page, view or not.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sent_keys_for_test(&self) -> &[String] {
+        &self.sent_keys
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
         let bounds = self.last_bounds.get()?;
@@ -3247,6 +3277,8 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        self.sent_keys.push(event.keystroke.key.clone());
         let first = if crate::web_keyboard::edits_text(&event.keystroke) {
             self.page_use.type_text()
         } else {
@@ -3688,6 +3720,56 @@ impl BrowserPanel {
     fn render_actions_toolbar_group(&self, cx: &mut Context<'_, Self>) -> gpui_kit::Div {
         chrome::bar_group(&self.tokens).children(self.action_buttons(cx))
     }
+
+    /// Navigation, the address and the actions. [`Self::toolbar`] draws it.
+    fn render_toolbar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::AnyElement {
+        let vault_slot = self.render_vault_slot(cx);
+        let completions = render_completions(
+            &self.completion,
+            chrome::BAR_CONTROL_PX,
+            &self.tokens,
+            Self::choose_completion,
+            cx,
+        );
+
+        chrome::bar(&self.tokens, chrome::BarEdge::Top)
+            .id("browser-toolbar")
+            .test_support()
+            .a11y(
+                gpui_kit::Role::Toolbar,
+                "browser.toolbar",
+                "Browser toolbar",
+            )
+            .child(self.render_nav_toolbar_group(cx))
+            .child(
+                chrome::bar_field(
+                    &self.tokens,
+                    self.url_input.focus_handle(cx).is_focused(window),
+                    "superhero/globe.svg",
+                    bar_input(&self.url_input),
+                    vault_slot,
+                )
+                .id("browser-url-bar")
+                .test_support()
+                .a11y_group("browser.url-bar", format!("Address bar: {}", self.url))
+                .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                    this.step_completion(false, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                    this.step_completion(true, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                    this.dismiss_completion(window, cx);
+                }))
+                .children(completions),
+            )
+            .child(self.render_actions_toolbar_group(cx))
+            .into_any_element()
+    }
 }
 
 impl Render for BrowserPanel {
@@ -3858,7 +3940,8 @@ impl Render for BrowserPanel {
                 .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
                     this.handle_key_up(event, window, cx);
                 }))
-                .child(page_canvas);
+                .child(page_canvas)
+                .child(self.frames.clone());
 
             // A page that failed to load: say why, in the page area, with a way to try again.
             if let Some(error) = self.page_load_error() {
@@ -3973,52 +4056,14 @@ impl Render for BrowserPanel {
                 .children(prompt_dialog);
         }
 
-        let vault_slot = self.render_vault_slot(cx);
-        let completions = render_completions(
-            &self.completion,
-            chrome::BAR_CONTROL_PX,
-            &self.tokens,
-            Self::choose_completion,
-            cx,
-        );
-
         v_flex()
             .relative()
             .size_full()
-            .child(
-                chrome::bar(&self.tokens, chrome::BarEdge::Top)
-                    .id("browser-toolbar")
-                    .test_support()
-                    .a11y(
-                        gpui_kit::Role::Toolbar,
-                        "browser.toolbar",
-                        "Browser toolbar",
-                    )
-                    .child(self.render_nav_toolbar_group(cx))
-                    .child(
-                        chrome::bar_field(
-                            &self.tokens,
-                            self.url_input.focus_handle(cx).is_focused(window),
-                            "superhero/globe.svg",
-                            bar_input(&self.url_input),
-                            vault_slot,
-                        )
-                        .id("browser-url-bar")
-                        .test_support()
-                        .a11y_group("browser.url-bar", format!("Address bar: {}", self.url))
-                        .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                            this.step_completion(false, window, cx);
-                        }))
-                        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                            this.step_completion(true, window, cx);
-                        }))
-                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                            this.dismiss_completion(window, cx);
-                        }))
-                        .children(completions),
-                    )
-                    .child(self.render_actions_toolbar_group(cx)),
-            )
+            .child(ToolbarRegion::element(
+                &self.toolbar,
+                chrome::BAR_HEIGHT_PX,
+                cx,
+            ))
             .child(body)
             .children(laravel_bar)
             .children(vault_popover)
@@ -4557,6 +4602,100 @@ mod surface_tests {
             assert_eq!(panel.read(cx).target_url(), PAGE);
         })
         .expect("completions");
+    }
+
+    /// The page's frames repaint it alone, over and over. What the toolbars show still follows
+    /// the page and the keyboard.
+    #[cfg(feature = "panel-web-toolbar")]
+    #[gpui_kit::test]
+    fn page_frames_do_not_build_the_toolbars_again(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        const PAGE: &str = "https://frames.test/page";
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let tokens = crate::shots::tokens_for("dark-ocean");
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                window.activate_window();
+                cx.new(|cx| BrowserPanel::new(tokens, Default::default(), window, cx))
+            })
+            .expect("a window")
+        });
+        cx.update(|cx| {
+            panel.update(cx, |page, cx| {
+                page.set_history_context(Some("frames".into()), None, cx);
+                page.navigate(PAGE, cx);
+                page.load_for_test(PAGE, 200);
+            });
+            panel.read(cx).laravel_toolbar().update(cx, |bar, cx| {
+                let data = serde_json::json!({
+                    "request_id": "r1", "profiler": {},
+                    "request": {"method": "GET", "uri": "/page"},
+                });
+                let data = serde_json::from_value(data).expect("a payload");
+                bar.on_page_data(Some(data), PAGE, cx);
+            });
+        });
+        cx.run_until_parked();
+        let renders = |cx: &mut gpui_kit::TestAppContext| {
+            cx.read(|cx| {
+                let page = panel.read(cx);
+                (
+                    page.frames.read(cx).renders,
+                    page.toolbar.read(cx).renders,
+                    page.laravel_toolbar.read(cx).renders_for_test,
+                )
+            })
+        };
+        let mut seen = None;
+        let mut frames = |cx: &mut gpui_kit::TestAppContext| {
+            // The draw of a new address sets the field's text, which the next draw takes up once.
+            cx.update(|cx| panel.update(cx, |page, cx| page.page_woke(&mut seen, cx)));
+            cx.run_until_parked();
+            let (page, top, bottom) = renders(cx);
+            for _ in 0..5 {
+                cx.update(|cx| panel.update(cx, |page, cx| page.page_woke(&mut seen, cx)));
+                cx.run_until_parked();
+            }
+            assert_eq!(renders(cx), (page + 5, top, bottom), "frames only");
+            top
+        };
+        let top = frames(cx);
+
+        // A navigation, then typing with its completions, and frames again after each.
+        cx.update(|cx| {
+            panel.update(cx, |page, cx| page.navigate("https://frames.test/next", cx));
+        });
+        cx.run_until_parked();
+        assert!(renders(cx).1 > top, "the new address");
+        cx.update_window(window, |_, w, _| {
+            assert_eq!(
+                w.find("browser-url-bar").label(),
+                Some("Address bar: https://frames.test/next")
+            );
+        })
+        .expect("window");
+        let top = frames(cx);
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |page, cx| page.focus_address(w, cx));
+            w.input("frames", cx);
+        })
+        .expect("typing");
+        cx.run_until_parked();
+        assert!(renders(cx).1 > top, "the typed text");
+        let id = window.window_id();
+        let _ = conn_ui::overlay::take_frame(id);
+        frames(cx);
+        assert_eq!(
+            conn_ui::overlay::take_frame(id).len(),
+            6,
+            "each reused frame still counts the open list"
+        );
+        cx.update_window(window, |_, w, cx| {
+            assert_completions_under(w, "browser-url-bar");
+            w.render_frame(cx);
+        })
+        .expect("window");
     }
 
     /// With a panel pinned under it, a page that moves to one without data has its whole area

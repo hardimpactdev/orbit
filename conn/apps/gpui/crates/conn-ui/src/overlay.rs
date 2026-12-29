@@ -28,22 +28,46 @@ use gpui_kit::{
 
 /// Where the overlays of one cached view reach, kept while its frame is reused.
 #[derive(Clone, Debug, Default)]
-pub struct Covers(Rc<RefCell<Vec<Bounds<Pixels>>>>);
+pub struct Covers {
+    reaches: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    in_frame: bool,
+}
 
 impl Covers {
+    /// For a cached view no reader watches: its overlays also count in the window's frame list.
+    /// The view around it calls [`Self::replay`] each frame, after it.
+    #[must_use]
+    pub fn in_frame() -> Self {
+        Self {
+            in_frame: true,
+            ..Self::default()
+        }
+    }
+
+    /// Counts the overlays of a reused frame in `window`'s frame list again. A view that renders
+    /// in this frame has none yet: they register themselves.
+    pub fn replay(&self, window: &Window) {
+        for reach in self.reaches.borrow().iter() {
+            add_to_frame(window, *reach);
+        }
+    }
+
     /// Starts the view's render: the overlays it draws now replace the old ones.
     pub fn begin(&self) {
-        self.0.borrow_mut().clear();
+        self.reaches.borrow_mut().clear();
     }
 
     /// Whether one of the view's overlays reaches `area`.
     #[must_use]
     pub fn reaches(&self, area: &Bounds<Pixels>) -> bool {
-        self.0.borrow().iter().any(|reach| reach.intersects(area))
+        self.reaches
+            .borrow()
+            .iter()
+            .any(|reach| reach.intersects(area))
     }
 
     fn add(&self, reach: Bounds<Pixels>) {
-        self.0.borrow_mut().push(reach);
+        self.reaches.borrow_mut().push(reach);
     }
 }
 
@@ -71,6 +95,11 @@ thread_local! {
     /// Where the overlays drawn outside any scope reach, by window, since their reader last took
     /// them.
     static FRAME: RefCell<HashMap<WindowId, Vec<Bounds<Pixels>>>> = RefCell::new(HashMap::new());
+}
+
+fn add_to_frame(window: &Window, reach: Bounds<Pixels>) {
+    let id = window.window_handle().window_id();
+    FRAME.with(|frame| frame.borrow_mut().entry(id).or_default().push(reach));
 }
 
 /// Renders `f` for a cached view: the overlays its content builds count in `covers`.
@@ -159,11 +188,13 @@ impl Element for Covering {
         // anything, so whoever reads the count in its paint sees this frame's overlays.
         let reach = reach(bounds);
         match &self.covers {
-            Some(covers) => covers.add(reach),
-            None => {
-                let id = window.window_handle().window_id();
-                FRAME.with(|frame| frame.borrow_mut().entry(id).or_default().push(reach));
+            Some(covers) => {
+                covers.add(reach);
+                if covers.in_frame {
+                    add_to_frame(window, reach);
+                }
             }
+            None => add_to_frame(window, reach),
         }
         self.child.prepaint(window, cx);
     }

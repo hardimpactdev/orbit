@@ -144,8 +144,8 @@ pub struct WebToolbar {
     /// Drawn with the panel bars' shared controls (see [`Self::docked`]).
     docked: bool,
     /// Tests: how often the bar and its flyout were rendered.
-    #[cfg(test)]
-    renders_for_test: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    pub renders_for_test: usize,
     pinned: Option<PanelId>,
     hovered: Option<PanelId>,
     hover_task: Option<Task<()>>,
@@ -205,7 +205,7 @@ impl WebToolbar {
             bar_width: Rc::new(Cell::new(0.0)),
             frame_corners: Rc::new(|_| Corners::default()),
             docked: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             renders_for_test: 0,
             pinned: None,
             hovered: None,
@@ -1258,7 +1258,7 @@ impl WebToolbar {
 
 impl Render for WebToolbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.renders_for_test += 1;
         }
