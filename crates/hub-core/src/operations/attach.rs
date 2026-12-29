@@ -465,6 +465,93 @@ pub struct Change {
     pub restore_autostart: bool,
 }
 
+/// The websocket listener that `access` gives a container on `node`. The access names only an address, so one that no single
+/// listener on record has is unresolved.
+async fn listener_in(node: &str, access: &Value) -> crate::db::Result<wdb::Binding> {
+    let hosts = access["hosts"].as_array().into_iter().flatten();
+    let named = |host: &&Value| {
+        let name = host["name"].as_str();
+        name.is_some_and(|name| name.starts_with("reverb."))
+    };
+    let Some(address) = hosts.into_iter().find(named).map(|host| &host["address"]) else {
+        return Ok(wdb::Binding::None);
+    };
+    let is_at = |listener: &wdb::NodeRecord| {
+        let bridge = listener.bridge_address.as_deref();
+        let at = server_address(node, &listener.node, Some(&listener.address), bridge);
+        at.is_some_and(|at| *address == at.to_string())
+    };
+    // The one it picks comes first: two Clusters can have a listener at the same address.
+    let active = wdb::node_records().await?;
+    if let Some(picked) = listener_for(node, &active).filter(|picked| is_at(picked)) {
+        return Ok(wdb::Binding::To(picked.node.clone()));
+    }
+    let mut there = wdb::every_node_record().await?;
+    there.retain(is_at);
+    Ok(match (there.pop(), there.is_empty()) {
+        (Some(only), true) => wdb::Binding::To(only.node),
+        _ => wdb::Binding::Unresolved,
+    })
+}
+
+/// Records which websocket listener the container of `side` on `node` has, now that it took `access`.
+pub async fn bind_listener(
+    instance_id: i64,
+    side: wdb::Side,
+    node: &str,
+    access: &Value,
+) -> crate::db::Result<()> {
+    wdb::bind(instance_id, side, &listener_in(node, access).await?).await
+}
+
+/// Records that the container of `side` on `node` may have taken `access`: its order failed, which can be before or after that.
+pub async fn doubt_listener(
+    instance_id: i64,
+    side: wdb::Side,
+    node: &str,
+    access: &Value,
+) -> crate::db::Result<()> {
+    wdb::doubt(instance_id, side, &listener_in(node, access).await?).await
+}
+
+/// Whether the node's answer says that a container took the access. A production Instance without a release has none yet.
+fn took_access(answer: &Value) -> bool {
+    answer["environment"]["status"] != "deferred"
+}
+
+/// [`bind_listener`], for a node's `answer` to an order that carried `access`.
+async fn bind_answered(
+    instance_id: i64,
+    side: wdb::Side,
+    node: &str,
+    access: &Value,
+    answer: &Value,
+) -> crate::db::Result<()> {
+    if took_access(answer) {
+        bind_listener(instance_id, side, node, access).await?;
+    }
+    Ok(())
+}
+
+/// Sends `instance.connection_environment` with `access` as the step `step`, for the container of `side` on `node`.
+async fn send_access(
+    state: &AppState,
+    (instance_id, side): (i64, wdb::Side),
+    node: &str,
+    access: &Value,
+    step: &str,
+    params: Value,
+) -> JobResult {
+    let kind = action::INSTANCE_CONNECTION_ENVIRONMENT;
+    let answer = send_step(state, node, kind, step, params).await;
+    if answer.is_err() {
+        doubt_listener(instance_id, side, node, access)
+            .await
+            .map_err(db_err)?;
+    }
+    answer
+}
+
 impl Change {
     /// The node's params. Values to remove travel as fingerprints only.
     fn params(&self, stored: &Map<String, Value>) -> Value {
@@ -603,33 +690,36 @@ async fn web_access_with_split_services(
     ))
 }
 
-/// Retargets an attached Instance's network access without rewriting its app credentials.
+/// Retargets an attached Instance's network access without rewriting its app credentials: its web and its worker side each
+/// take the one of `listeners` that they pick.
 pub async fn rebind_websocket(
     state: &AppState,
     i: &Instance,
-    listener: Option<&wdb::NodeRecord>,
+    listeners: &[wdb::NodeRecord],
     step: &str,
 ) -> JobResult {
     require_online(state, &i.node).await?;
-    let prefixes = ddb::targets(i.id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|t| t.prefix)
-        .collect::<Vec<_>>();
     let application = super::instances::application_of(i.id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
+    let prefixes: Vec<_> = ddb::targets(i.id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|target| target.prefix)
+        .collect();
     let services = nsdb::list(i.id).await.map_err(db_err)?;
-    let web_base_access = access(
-        &i.node,
-        &prefixes,
-        &i.environment,
-        listener,
-        &state.domain_suffix,
-        &services,
-    );
+    let access_on = |node: &str| {
+        access(
+            node,
+            &prefixes,
+            &i.environment,
+            listener_for(node, listeners),
+            &state.domain_suffix,
+            &services,
+        )
+    };
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
@@ -637,59 +727,57 @@ pub async fn rebind_websocket(
         application,
         set: Map::new(),
         forget: Vec::new(),
-        access: web_base_access.clone(),
+        access: access_on(&i.node),
         restore_autostart: false,
     };
+    let (web, worker) = ((i.id, wdb::Side::Web), (i.id, wdb::Side::Worker));
     if let Some(worker_node) = i.worker_node.as_deref() {
         require_online(state, worker_node).await?;
         let read_step = format!("{step}-worker-read");
-        let web_access =
-            web_access_with_split_services(state, i, worker_node, web_base_access, &read_step)
-                .await?;
-        let records = match listener {
-            Some(_) => wdb::node_records().await.map_err(db_err)?,
-            None => Vec::new(),
-        };
-        let worker_listener = match listener {
-            Some(_) => listener_for(worker_node, &records).or(listener),
-            None => None,
-        };
-        let worker_access = access(
+        let web_access = web_access_with_split_services(
+            state,
+            i,
             worker_node,
-            &prefixes,
-            &i.environment,
-            worker_listener,
-            &state.domain_suffix,
-            &services,
-        );
+            change.access.clone(),
+            &read_step,
+        )
+        .await?;
+        let worker_access = access_on(worker_node);
+        let web_params = change.params_for(&i.environment, &web_access, Some(ReleaseRole::Web));
         let web_step = format!("{step}-web");
+        let web_out = send_access(state, web, &i.node, &web_access, &web_step, web_params).await?;
+        bind_answered(i.id, wdb::Side::Web, &i.node, &web_access, &web_out)
+            .await
+            .map_err(db_err)?;
+        let worker_params =
+            change.params_for(&i.environment, &worker_access, Some(ReleaseRole::Worker));
         let worker_step = format!("{step}-worker");
-        let web_out = send_step(
+        let worker_out = send_access(
             state,
-            &i.node,
-            action::INSTANCE_CONNECTION_ENVIRONMENT,
-            &web_step,
-            change.params_for(&i.environment, &web_access, Some(ReleaseRole::Web)),
-        )
-        .await?;
-        send_step(
-            state,
+            worker,
             worker_node,
-            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &worker_access,
             &worker_step,
-            change.params_for(&i.environment, &worker_access, Some(ReleaseRole::Worker)),
+            worker_params,
         )
         .await?;
+        bind_answered(
+            i.id,
+            wdb::Side::Worker,
+            worker_node,
+            &worker_access,
+            &worker_out,
+        )
+        .await
+        .map_err(db_err)?;
         return Ok(web_out);
     }
-    send_step(
-        state,
-        &i.node,
-        action::INSTANCE_CONNECTION_ENVIRONMENT,
-        step,
-        change.params(&i.environment),
-    )
-    .await
+    let params = change.params(&i.environment);
+    let out = send_access(state, web, &i.node, &change.access, step, params).await?;
+    bind_answered(i.id, wdb::Side::Web, &i.node, &change.access, &out)
+        .await
+        .map_err(db_err)?;
+    Ok(out)
 }
 
 /// Runs the change on the node, then records it with `record` and stores the keys in one transaction. Answers the node's
@@ -757,7 +845,9 @@ where
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", change.instance_id))?;
-    let (out, worker_out) = if let Some(worker_node) = current.worker_node.as_deref() {
+    let web_node = change.node.clone();
+    let id = change.instance_id;
+    let (out, web_access, worker) = if let Some(worker_node) = current.worker_node.as_deref() {
         require_online(&state, worker_node).await?;
         let read_step = format!("{step}-worker-read");
         let web_access = web_access_with_split_services(
@@ -772,18 +862,24 @@ where
             worker_access_from(worker_node, &change.access, &state.domain_suffix).await?;
         let web_step = format!("{step}-web");
         let worker_step = format!("{step}-worker");
-        let web_out = send_step(
+        let web_out = send_access(
             &state,
+            (id, wdb::Side::Web),
             &change.node,
-            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &web_access,
             &web_step,
             change.params_for(&current.environment, &web_access, Some(ReleaseRole::Web)),
         )
         .await?;
-        let worker_out = send_step(
+        // The worker's order can fail when the web side already has its new access.
+        bind_answered(id, wdb::Side::Web, &web_node, &web_access, &web_out)
+            .await
+            .map_err(db_err)?;
+        let worker_out = send_access(
             &state,
+            (id, wdb::Side::Worker),
             worker_node,
-            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &worker_access,
             &worker_step,
             change.params_for(
                 &current.environment,
@@ -792,17 +888,19 @@ where
             ),
         )
         .await?;
-        (web_out, Some(worker_out))
+        let worker = (worker_node.to_owned(), worker_access, worker_out);
+        (web_out, web_access, Some(worker))
     } else {
-        let out = send_step(
+        let out = send_access(
             &state,
+            (id, wdb::Side::Web),
             &change.node,
-            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &change.access,
             step,
             change.params(&current.environment),
         )
         .await?;
-        (out, None)
+        (out, change.access.clone(), None)
     };
     let env = crate::db::transaction(async |_| {
         let mut env = idb::get(change.instance_id)
@@ -816,6 +914,10 @@ where
         }
         env.extend(change.set);
         record().await?;
+        bind_answered(id, wdb::Side::Web, &web_node, &web_access, &out).await?;
+        if let Some((node, access, answer)) = &worker {
+            bind_answered(id, wdb::Side::Worker, node, access, answer).await?;
+        }
         idb::set_environment(change.instance_id, &env, Utc::now()).await?;
         Ok(env)
     })
@@ -830,9 +932,14 @@ where
         ) || report["access"]["changed"] == true
     };
     // `deferred`: no release serves yet, so the stored keys are the change.
-    result["changed"] = json!(changed_of(&out) || worker_out.as_ref().is_some_and(changed_of));
+    result["changed"] = json!(
+        changed_of(&out)
+            || worker
+                .as_ref()
+                .is_some_and(|(.., answer)| changed_of(answer))
+    );
     result["node"] = out;
-    if let Some(worker) = worker_out {
+    if let Some((.., worker)) = worker {
         result["worker"] = worker;
     }
     Ok(result)

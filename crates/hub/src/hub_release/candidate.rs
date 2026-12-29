@@ -465,16 +465,6 @@ mod tests {
         Ok(waits.then_some(candidate))
     }
 
-    /// [`schema`] after a switch back, without what the upgrade only added: the previous Hub ignores the transports of the
-    /// orders, and the next upgrade still finds them.
-    fn returned(database: &Path) -> Vec<String> {
-        let (added, known): (Vec<_>, Vec<_>) = schema(database).into_iter().partition(|line| {
-            line.contains("order_transports") || line.starts_with("operations.orders_pinned ")
-        });
-        assert_eq!(added.len(), 10, "{added:?}");
-        known
-    }
-
     /// Every column, index and trigger.
     fn schema(database: &Path) -> Vec<String> {
         rows(
@@ -486,6 +476,31 @@ mod tests {
              WHERE type IN ('index', 'trigger', 'view')
              ORDER BY 1",
         )
+    }
+
+    /// [`schema`] after a switch back, without what the upgrade only added on top of the identities: the previous Hub ignores
+    /// the transports of the orders and what strict access needs, and the next upgrade still finds them.
+    fn returned(database: &Path) -> Vec<String> {
+        const ACCESS: [&str; 8] = [
+            "node_roles_served.",
+            "index sqlite_autoindex_node_roles_served_1 ",
+            "nodes.firewall_access ",
+            "nodes.firewall_exposures ",
+            "websocket_app_targets.listener_node ",
+            "websocket_app_targets.worker_listener_node ",
+            "websocket_unresolved_listeners.",
+            "index sqlite_autoindex_websocket_unresolved_listeners_1 ",
+        ];
+        let (transports, known): (Vec<_>, Vec<_>) =
+            schema(database).into_iter().partition(|line| {
+                line.contains("order_transports") || line.starts_with("operations.orders_pinned ")
+            });
+        assert_eq!(transports.len(), 10, "{transports:?}");
+        for added in ACCESS {
+            assert!(known.iter().any(|line| line.starts_with(added)), "{added}");
+        }
+        let access = |line: &String| ACCESS.iter().any(|added| line.starts_with(added));
+        known.into_iter().filter(|line| !access(line)).collect()
     }
 
     /// A database as the previous Hub left it when its updater started this one for `operation`, with a finished rollout

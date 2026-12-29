@@ -297,7 +297,9 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     .statement()
     .await
     .unwrap();
-    fdb::number("n1", backup, None, None).await.unwrap();
+    fdb::number("n1", backup, Default::default(), None)
+        .await
+        .unwrap();
 
     let state = &restarted(state);
     let sent = orders(state);
@@ -867,7 +869,7 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             .unwrap();
         let ports = state.firewall_ports.transport();
         let first = Snapshot::new(1, Vec::new(), ports, Vec::new());
-        fdb::number(name, first.applied(), None, None)
+        fdb::number(name, first.applied(), Default::default(), None)
             .await
             .unwrap();
     }
@@ -883,7 +885,7 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             let numbered = numbered(name).await;
             if numbered.stale {
                 marked.push_str(name);
-                fdb::number(name, numbered.wanted.unwrap(), None, None)
+                fdb::number(name, numbered.wanted.unwrap(), Default::default(), None)
                     .await
                     .unwrap();
             }
@@ -1158,9 +1160,10 @@ async fn only_an_agent_that_renders_strict_access_gets_its_members(app: Applicat
     let updated = converge().await;
     assert_eq!(updated["access"], "legacy");
     assert_eq!(updated["lan_address"], "192.168.6.10");
-    for none in ["source_sets", "exposures"] {
-        assert!(updated.get(none).is_none(), "{none}");
-    }
+    // What the Hub's records give it, which a legacy node ignores.
+    let hub = json!({"admin": [crate::testing::SERVING_IP]});
+    assert_eq!(updated["source_sets"], hub);
+    assert!(updated.get("exposures").is_none());
     held(state, "a", "allow", "8081").await;
     let changed = sent(action::FIREWALL_APPLY, "snapshot");
     assert_eq!(changed["access"], "legacy");

@@ -133,6 +133,22 @@ impl Snapshot {
         Digest(Sha256::digest(bytes).into())
     }
 
+    /// The digest of what only a strict node uses, whatever the node's access is. A legacy [`Self::digest`] leaves it out, so
+    /// the Hub tells from here that it changed. None for a snapshot without those members.
+    #[must_use]
+    pub fn strict_digest(&self) -> Option<Digest> {
+        let access = self.access?;
+        let Self {
+            lan_address,
+            source_sets,
+            exposures,
+            ..
+        } = self.clone().canonical();
+        let bytes = serde_json::to_vec(&(access, lan_address, source_sets, exposures))
+            .expect("a firewall snapshot serializes");
+        Some(Digest(Sha256::digest(bytes).into()))
+    }
+
     /// What a node reports once it applied this snapshot.
     #[must_use]
     pub fn applied(&self) -> Applied {

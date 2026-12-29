@@ -1386,6 +1386,8 @@ async fn deploy_default(
                 } else {
                     None
                 };
+                let attachments = deploy_attachments(state, &i).await?;
+                let access = attachments["access"].clone();
                 let params = json!({
                     "runtime": runtime,
                     "instance_id": i.id,
@@ -1403,7 +1405,7 @@ async fn deploy_default(
                     "preserve_step_records": preserve_step_records,
                     "web": web(&i, &p),
                     "processes": jobs::instance_params(&plan.records),
-                    "attachments": deploy_attachments(state, &i).await?,
+                    "attachments": attachments,
                     "nested": nested_fleet(&i, &p).await?,
                 });
                 let answer = async {
@@ -1423,6 +1425,13 @@ async fn deploy_default(
                     Ok(answer) => answer,
                     Err(e) => {
                         jobs::abandon_instance_plan(&plan).await?;
+                        // The container takes the attachments before the steps, which may have failed.
+                        if !access.is_null() {
+                            let web = crate::db::websockets::Side::Web;
+                            attach::doubt_listener(i.id, web, &i.node, &access)
+                                .await
+                                .map_err(db_err)?;
+                        }
                         return Err(e);
                     }
                 };
@@ -1444,6 +1453,10 @@ async fn deploy_default(
                         });
                     if seed_changed {
                         idb::set_seed(id, &seed, &commit, now).await?;
+                    }
+                    if !access.is_null() {
+                        let web = crate::db::websockets::Side::Web;
+                        attach::bind_listener(i.id, web, &i.node, &access).await?;
                     }
                     let removed =
                         jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"]))

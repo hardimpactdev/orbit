@@ -329,6 +329,122 @@ pub async fn set_target(instance_id: i64, app: i64, now: DateTime<Utc>) -> Resul
     Ok(())
 }
 
+/// One side of an Instance that reaches a listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The Instance's own node.
+    Web,
+    /// Its worker node.
+    Worker,
+}
+
+impl Side {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Worker => "worker",
+        }
+    }
+}
+
+/// The listener a container has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Binding {
+    /// The one on this node.
+    To(String),
+    None,
+    /// It has one, and no record tells which. Nobody is let in for it ([`unresolved_listeners`]).
+    Unresolved,
+}
+
+/// Records which listener the `side` of an attached Instance has now. Nothing for an Instance that attaches no app.
+pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
+    let update = match side {
+        Side::Web => {
+            "UPDATE websocket_app_targets SET listener_node = (SELECT id FROM nodes WHERE name = ?2) WHERE instance_id = ?1"
+        }
+        Side::Worker => {
+            "UPDATE websocket_app_targets SET worker_listener_node = (SELECT id FROM nodes WHERE name = ?2) WHERE instance_id = ?1"
+        }
+    };
+    let listener = match binding {
+        Binding::To(node) => Some(node.as_str()),
+        Binding::None | Binding::Unresolved => None,
+    };
+    crate::db::transaction(async |_| {
+        let attached = sql(update)?
+            .bind(instance_id)
+            .bind(listener)
+            .update()
+            .await?;
+        sql("DELETE FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2")?
+            .bind(instance_id)
+            .bind(side.as_str())
+            .delete()
+            .await?;
+        if attached > 0 && *binding == Binding::Unresolved {
+            unresolve(instance_id, side).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn unresolve(instance_id: i64, side: Side) -> Result<()> {
+    sql("INSERT INTO websocket_unresolved_listeners (instance_id, side) VALUES (?1, ?2) ON CONFLICT DO NOTHING")?
+        .bind(instance_id)
+        .bind(side.as_str())
+        .statement()
+        .await
+        .map(drop)
+}
+
+/// Records that the `side` of an Instance may have `binding` by now, or still the one it had: that one stays on record, and the
+/// side is unresolved unless they are the same.
+pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
+    crate::db::transaction(async |_| {
+        let recorded = match side {
+            Side::Web => "SELECT n.name FROM websocket_app_targets t LEFT JOIN nodes n ON n.id = t.listener_node WHERE t.instance_id = ?1",
+            Side::Worker => "SELECT n.name FROM websocket_app_targets t LEFT JOIN nodes n ON n.id = t.worker_listener_node WHERE t.instance_id = ?1",
+        };
+        let recorded = sql(recorded)?.bind(instance_id).scalar::<Option<String>>().await?;
+        let recorded = recorded.map(|node| node.map_or(Binding::None, Binding::To));
+        if recorded.is_some_and(|recorded| recorded != *binding) {
+            unresolve(instance_id, side).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// One side of an Instance that has a listener nobody knows.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnresolvedListener {
+    pub instance_id: i64,
+    /// `web` or `worker`.
+    pub side: String,
+    /// The node the side runs on.
+    pub consumer: String,
+}
+
+/// Every side whose listener is unresolved. The next deploy of the Instance, or change of its attachments, that succeeds settles
+/// it. Until then a listener whose removal failed may have a consumer that its node would close out under strict access.
+pub async fn unresolved_listeners() -> Result<Vec<UnresolvedListener>> {
+    sql("SELECT u.instance_id, u.side, n.name FROM websocket_unresolved_listeners u JOIN instances i ON i.id = u.instance_id
+         JOIN nodes n ON n.id = CASE u.side WHEN 'web' THEN i.node ELSE i.worker_node END ORDER BY 1, 2")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(UnresolvedListener {
+                instance_id: r.try_get(0)?,
+                side: r.try_get(1)?,
+                consumer: r.try_get(2)?,
+            })
+        })
+        .collect()
+}
+
 /// Removes the Instance's attachment of `app`. Returns false when it held another app or none.
 pub async fn delete_target(instance_id: i64, app: i64) -> Result<bool> {
     let n =
@@ -419,6 +535,17 @@ pub async fn node_records() -> Result<Vec<NodeRecord>> {
         .iter()
         .map(node_row)
         .collect()
+}
+
+/// Every listener on record, also one that waits for its role: a relocation rebinds Instances to it before that.
+pub async fn every_node_record() -> Result<Vec<NodeRecord>> {
+    sql("SELECT (SELECT name FROM nodes WHERE id = node), epoch, revision, address, bridge_address, applied_at
+         FROM websocket_nodes ORDER BY 1")?
+    .select()
+    .await?
+    .iter()
+    .map(node_row)
+    .collect()
 }
 
 /// The nodes where the websocket role is active, by name.
