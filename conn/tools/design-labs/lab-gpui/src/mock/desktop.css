@@ -2270,11 +2270,12 @@ dt {
 }
 .task-board {
   --board-pad: var(--control-inset);
+  /* From one card to the next. At the sides a lane has no space of its own: its cards run from edge to edge. */
   --lane-pad: var(--control-inset);
   /* One left line per column: the project's mark, and every word. In the first it is that of the magnifier in the
      bar, which is drawn 2px into its box. */
-  --card-pad: calc(var(--field-pad) + 2px - var(--lane-pad));
-  --board-start: calc(var(--board-pad) + var(--lane-pad) + var(--card-pad));
+  --card-pad: calc(var(--field-pad) + 2px);
+  --board-start: calc(var(--board-pad) + var(--card-pad));
   /* A letter is drawn about this much into its box, so that its words start that much before the line. */
   --letter-start: 0.055em;
   /* A card is as far from the page as a container is from the darkest surface, a lane 40% of that way. */
@@ -2356,10 +2357,12 @@ dt {
   min-height: 0;
   background: var(--board-lane);
   border-radius: var(--control-corner);
-  padding: 3px var(--lane-pad) 0;
+  /* Its cards end at its corners. */
+  overflow: clip;
+  padding-top: 3px;
 }
 /* The lane's cards scroll under its fixed header and fade out where there is more to show. The
-   last card scrolls clear of the fade with the lane's own padding below it; keyboard focus
+   last card scrolls clear of the fade, down to the lane's edge; keyboard focus
    scrolls a card clear of the fades. */
 .board-lane-cards {
   --fade-top: 0px;
@@ -2367,7 +2370,6 @@ dt {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding-bottom: var(--lane-pad);
   scroll-padding-block: 24px;
   mask-image: linear-gradient(
     to bottom,
@@ -2401,7 +2403,7 @@ dt {
   padding: 8px var(--card-pad);
   gap: 6px;
   background: var(--board-card);
-  border-radius: 8px;
+  border-radius: var(--control-corner);
   font-size: 14px;
   line-height: 20px;
 }

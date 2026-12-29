@@ -224,14 +224,16 @@ function audit(view, tones) {
       if (round(box.height) !== 32 || radii(style, box).some((r) => r !== 10)) fail("control", `navigation row ${size}`, element);
       continue;
     }
-    // A row fills its list, or it is a card; its words start at the left.
+    // A row fills its list, or it is a card; its words start at the left. A card's own button fills all of its inside.
     const parent = element.parentElement;
     const room = parent.getBoundingClientRect().width;
+    const isCard = element.matches(".board-card-open") && !bordered && !filled && Math.abs(room - 2 * parseFloat(getComputedStyle(parent).paddingLeft) - box.width) < 1;
     const isRow =
-      !element.closest("dd, nav[aria-label=Breadcrumb]") &&
-      !bordered &&
-      ["left", "start"].includes(style.textAlign) &&
-      ((box.width >= 160 && box.width >= room * 0.9) || box.height >= 100);
+      isCard ||
+      (!element.closest("dd, nav[aria-label=Breadcrumb]") &&
+        !bordered &&
+        ["left", "start"].includes(style.textAlign) &&
+        ((box.width >= 160 && box.width >= room * 0.9) || box.height >= 100));
     if (isRow) {
       if (radii(style, box).some((r) => r !== 0 && r !== 10)) fail("control", `row with a ${round(radii(style, box)[0])}px radius`, element);
       continue;
@@ -487,9 +489,10 @@ function audit(view, tones) {
   }
 
   // Radii: pills and circles, 8px, 12px; 10px for a bar's containers, what is as high as they are, rows,
-  // links, a detail page's buttons and the board's lanes, which run parallel to the panel's corners.
+  // links, a detail page's buttons and the board's lanes, which run parallel to the panel's corners, with the cards
+  // that fill them.
   const tens =
-    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link, .board-lanes > section";
+    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link, .board-lanes > section, .board-card";
   for (const element of root.querySelectorAll("*")) {
     if (element instanceof SVGElement) continue;
     const style = getComputedStyle(element);
