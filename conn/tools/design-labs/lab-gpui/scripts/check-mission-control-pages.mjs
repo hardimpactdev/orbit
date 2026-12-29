@@ -66,7 +66,7 @@ const look = () => {
     }
   }
 
-  // Words and icons start on one line: 12px from the page's edge, in a lane as far as on the board.
+  // Words and icons start on one line: 12px from the page's edge, or where a roomy table's words do.
   const drawn = (element) => {
     const found = [];
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -99,11 +99,12 @@ const look = () => {
       if (Math.abs(from - wanted) > 1.6) fail("left line", `"${first[1].slice(0, 24)}" starts ${from.toFixed(1)}px in, not ${wanted}`, element);
     }
   };
-  const lane = (element) => !!element.closest("[data-lane]");
-  // A roomy table's words, and what is said under it, stand under the search's drawn icon instead.
-  const line = root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
-  starts(".mcx-card", "own", (element) => (lane(element) ? 12 : 8));
-  starts(".mcx-group-head", "own", (element) => (lane(element) ? 11.3 : 8));
+  const roomy = (element) => !!element.closest(".mcx-group")?.querySelector(".mcx-table[data-roomy]");
+  // A roomy table's words, and what is said under it, stand under the search's drawn icon instead. The Dashboard's
+  // stand in containers, and its loading line under the page's name, which is level with theirs.
+  const line = root.querySelector('.mcx[aria-label="Dashboard"]') ? 20 : root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
+  starts(".mcx-card", "own", (element) => (roomy(element) ? 16 : 8));
+  starts(".mcx-group-head", "own", (element) => (roomy(element) ? 16 : 8));
   starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.dataset.roomy ? 16 : 12));
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);
   starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows", "page", 12);

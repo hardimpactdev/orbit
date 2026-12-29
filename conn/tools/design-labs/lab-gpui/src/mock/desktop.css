@@ -2276,16 +2276,16 @@ dt {
   gap: 4px;
   color: var(--muted);
 }
-/* A lane and what stands on it: the Tasks board's, and Mission Control's blocks that look like its lanes. */
+/* A lane and what stands on it: the Tasks board's. The Dashboard's containers have a lane's colour. */
 .task-board,
 .mcx {
-  /* A letter is drawn about this much into its box, so that its words start that much before the line. */
-  --letter-start: 0.055em;
   /* A card is as far from the page as a container is from the darkest surface, a lane 40% of that way. */
   --board-card: color-mix(in oklab, var(--bg) 92%, var(--ink));
   --board-lane: color-mix(in srgb, var(--board-card) 40%, var(--bg));
 }
 .task-board {
+  /* A letter is drawn about this much into its box, so that its words start that much before the line. */
+  --letter-start: 0.055em;
   --board-pad: var(--control-inset);
   /* From one card to the next. At the sides a lane has no space of its own: its cards run from edge to edge. */
   --lane-pad: var(--control-inset);
@@ -2303,7 +2303,7 @@ dt {
   --board-lane: color-mix(in srgb, var(--ink) 5%, var(--bg));
 }
 /* Muted words on it are as dark as on the shell, for 4.5:1. */
-.desktop[data-theme="light"] .mcx .mcx-group[data-lane] > .mcx-group-head,
+.desktop[data-theme="light"] .mcx .mcx-dashboard .mcx-card,
 .desktop[data-theme="light"] .board-lanes :is(section > header, .board-lane-empty) {
   --muted: color-mix(in oklab, var(--native-textMuted) 92%, #000);
 }

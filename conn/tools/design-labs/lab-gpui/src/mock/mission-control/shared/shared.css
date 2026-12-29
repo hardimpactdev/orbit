@@ -130,6 +130,9 @@
 .mcx .mcx-table[data-roomy] td:has(> .mcx-row-detail) {
   padding-block: 11px 12px;
 }
+.mcx .mcx-table[data-roomy] > .mcx-nothing {
+  padding-block: 11px;
+}
 /* Its text does not count towards the column's width, so it cannot push the others out. */
 .mcx .mcx-table td[data-flex] {
   max-width: 0;
@@ -283,10 +286,6 @@
     grid-column: 1 / -1;
   }
 }
-/* Lanes beside each other are equally high, as on the board; cards are as high as what is in them. */
-.mcx-cards[data-lanes] {
-  align-items: stretch;
-}
 .mcx-group {
   display: flex;
   flex-direction: column;
@@ -344,58 +343,6 @@
 /* A property's icon is drawn 2px into its box. */
 .mcx .mcx-card .mc-properties {
   padding: 4px 7px 4px 5px;
-}
-
-/* `lane`: a lane of the Tasks board. Its title and count stand in it, as a lane's do, and its content in a
-   container with a card's colour, against the lane's left, right and bottom edge. Words start at one x. */
-.mcx .mcx-group[data-lane] {
-  --mcx-text: calc(var(--field-pad) + 2px);
-  gap: 0;
-  overflow: clip;
-  padding-top: 3px;
-  border-radius: var(--control-corner);
-  background: var(--board-lane);
-}
-.mcx .mcx-group[data-lane] > .mcx-group-head {
-  flex: none;
-  height: 28px;
-  min-height: 28px;
-  margin-block-end: 6px;
-  padding: 0 var(--mcx-text) 0 calc(var(--mcx-text) - var(--letter-start));
-  color: var(--muted);
-  font-size: var(--field-text);
-}
-.mcx .mcx-group[data-lane] > .mcx-group-head h3 {
-  color: inherit;
-  font: inherit;
-  line-height: 20px;
-}
-/* The count ends where the cards' words do, or before the heading's buttons. */
-.mcx .mcx-group[data-lane] > .mcx-group-head > small {
-  margin-left: auto;
-  color: inherit;
-  font-size: inherit;
-}
-.mcx .mcx-group[data-lane] > .mcx-group-head > small + .mcx-group-actions {
-  margin-left: 0;
-}
-.mcx .mcx-group[data-lane] > .mcx-card {
-  --mcx-text: calc(var(--field-pad) + 2px);
-  --mcx-edge: calc(var(--field-pad) + 2px);
-  --mcx-card: var(--board-card);
-  flex: none;
-  padding: 0;
-  border: 0;
-  border-radius: var(--control-corner);
-  background: var(--board-card);
-}
-/* Its rows end with the container, so that a short table does not read as one that scrolls. */
-.mcx .mcx-group[data-lane] > .mcx-card > :last-child:is(.mcx-table, :has(.mcx-table)) {
-  margin-bottom: 0;
-}
-/* As far apart as the board's lanes, and as far from the page's edges. */
-.mcx-cards[data-lanes] {
-  gap: var(--control-inset);
 }
 
 /* Status: grey words; a problem's in its colour. */

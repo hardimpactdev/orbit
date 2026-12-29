@@ -75,8 +75,8 @@ Below 560px of page width a filter in the bar shows its icon alone.
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px.
 `selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 16px over and under its words
-(42px and its line), starts them under the search's drawn icon and sets the headings in capitals. Only
-Routes has it, to be judged there. A main action is a `PanelBarPlay` or a
+(42px and its line), starts them under the search's drawn icon and sets the headings in capitals. Routes
+and the Dashboard have it, to be judged there. A main action is a `PanelBarPlay` or a
 `PanelBarButton primary` in `actions`.
 
 **Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.
@@ -108,9 +108,9 @@ as it is.
 </Cards>
 ```
 
-**Lanes.** `<Card lane …>`, or `<Cards lanes>` for all of them: a block like a lane of the Tasks board,
-with its title and count inside and its content in a container of a card's colour against its left, right
-and bottom edge. Lanes stand 4px apart, and side by side they are equally high. The Dashboard has them.
+**Sections.** The Dashboard's own, in `dashboard.css`: a line between two, each a title and count on the
+page and one container of a lane's colour with a `roomy` table. A section shows at least four whole rows;
+when the window is too low for that, the page scrolls.
 
 **States.** `<Status state={stateOf(route.label)}>{route.label}</Status>`: a state in words (see
 [State colours](#state-colours)). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,
@@ -192,8 +192,7 @@ The lab's, not the real panel's.
 - **Tables:** rows 28px, from edge to edge of the page or card, with a 1px line under the headings and
   between the rows, none under the last. Hover, focus and selection tint the whole row. A side list with a
   chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
-- **Cards:** 16px corners, 4px from the edges, 12px between groups. Each is as high as what is in it;
-  lanes beside each other are equally high.
+- **Cards:** 16px corners, 4px from the edges, 12px between groups. Each is as high as what is in it.
 - **Buttons:** never fully rounded. Only switches are.
 - **Colour:** a normal state is grey words; only a problem has a colour.
 - **Narrow:** the page is as narrow as 360px. Drop columns, stack cards, never scroll sideways.
