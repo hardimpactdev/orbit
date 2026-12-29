@@ -21,7 +21,6 @@ Still being designed, so not to be built from the lab yet: Mission Control's pag
 
 - **What they share** is under [Shared design](#shared-design): the measures, the colours, the bar and the parts. What is particular to one of them is in its own section, with a link to its states.
 - **How they work stays as it is in the app** unless a section says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared measures and parts.
-- **"Open"** in a section is what is not decided yet. Until it is, that part stays as it is in the app.
 - **Where this file and the lab differ,** the lab is right.
 
 ## Panel references
@@ -267,7 +266,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Unlike the app:** its box has 16px corners and stands 48px from the sides (16px in a narrow thread) and 16px from the bottom; its messages keep those 48px too. Its buttons are round, send and stop 32px; the queue, the goal and the requests have the box's 16px. What the lab does not draw stays: the context meter, the chips for permissions, plan mode and machine, the strip with branch and worktree under the box, the stash, the menus for files, skills and commands, dictation's states, what is said about the provider. A chip or button of these in the tools is 28px with 8px corners.
 
-**Open:** the messages themselves, their cards, and the space between them are not part of this. The lab spaces them differently from the app; only their column is approved.
+**Not part of this:** the messages themselves, their cards and the space between them stay as they are in the app, also where the lab spaces them differently. Only their column changes.
 
 ### Thread details
 
@@ -337,7 +336,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Unlike the app:** the pages and the page are one shape there, with a line between them; its search is 30px with 7px corners, its rows are 32px with 8px corners, and close is round. The list of pages stays the app's, with Editor and Passwords; the lab's "Projects" is only a sample.
 
-**Open:** the controls on the pages (fields, choices, forms, tables) are not designed: they stay as they are in the app, in the groups and rows described here.
+**Not part of this:** the controls on the pages (fields, choices, forms, tables). They stay as they are in the app, in the groups and rows described here.
 
 ## The approved panels
 
