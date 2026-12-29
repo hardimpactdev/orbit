@@ -9,6 +9,7 @@ use orbit_hub_core::firewall::exposures::refresh;
 use orbit_hub_core::firewall::{fake, paths, snapshot};
 use orbit_proto::action;
 use orbit_proto::firewall::Snapshot;
+use orbit_proto::firewall::exposure::Source;
 use serde_json::{Value, json};
 
 use crate::api::instances::tests::instance_on;
@@ -501,6 +502,83 @@ async fn a_retry_without_the_database_keeps_its_credentials_out_of_the_seed_and_
         assert!(names("guard").contains(&json!(credential)));
     }
     assert_eq!(ddb::targets(copy).await.unwrap(), []);
+}
+
+/// The retry names another database under the prefix of the one that the failed create left on record. No snapshot of it lets the
+/// Instance's node back in to the old server, whose credentials and access the container has until the retry's order.
+#[laravel::test(app = creating_app)]
+async fn a_retry_with_another_database_never_reopens_the_way_to_the_first(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    let old = database("shop", "data", 5432, "10.44.0.10", None).await;
+    let new = database("next", "data", 5433, "10.44.0.10", None).await;
+    takes_instances(&s, "other").await;
+    schedule_that_fails(&s).await;
+    let body = |slug: &str| json!({"project": "blog", "node": "other", "name": "default", "databases": [slug]});
+    // The ports that each snapshot opens to the Instance's node.
+    let ports = |run: &Run| {
+        let applied: Snapshot = serde_json::from_value(run.params["snapshot"].clone()).unwrap();
+        let member = "10.44.0.13".parse().unwrap();
+        let open = applied.exposures.iter().filter(|exposure| {
+            matches!(&exposure.source, Source::Set(set) if applied.source_sets[set].contains(&member))
+        });
+        open.map(|exposure| exposure.port.get()).collect::<Vec<_>>()
+    };
+    let done = operate(&s, "/api/v1/instances", body("shop")).await;
+    assert_eq!(done["error_code"], "schedule.calendar_invalid", "{done}");
+    let id = done["input"]["instance_id"].as_i64().unwrap();
+    let on_record = async || {
+        let targets = ddb::targets(id).await.unwrap().into_iter();
+        targets.map(|target| target.database.id).collect::<Vec<_>>()
+    };
+    assert_eq!(on_record().await, [old]);
+    let last = |s: &TestState| {
+        let run = runs(s)
+            .into_iter()
+            .rfind(|run| run.kind == action::FIREWALL_APPLY);
+        ports(&run.unwrap())
+    };
+    assert_eq!(last(&s), [5432]);
+    refresh(&s).await;
+    assert_eq!(last(&s), Vec::<u16>::new());
+
+    // A retry that is refused, one that fails late as the first did, and one that succeeds.
+    let agent = s.bus.agent().unwrap();
+    for (refuses, fails) in [(true, true), (false, true), (false, false)] {
+        if !fails {
+            retire_schedule(&s).await;
+        }
+        let before = runs(&s).len();
+        agent.firewall("data", |f| {
+            f.fails = refuses.then_some("firewall.apply_failed")
+        });
+        let done = operate(&s, "/api/v1/instances", body("next")).await;
+        agent.firewall("data", |f| f.fails = None);
+        assert_eq!(done["status"] == "succeeded", !fails, "{done}");
+        assert_eq!(done["input"]["instance_id"], id);
+        refresh(&s).await;
+        let ran = runs(&s).split_off(before);
+        let applied = ran.iter().filter(|run| run.kind == action::FIREWALL_APPLY);
+        let applied: Vec<_> = applied.map(ports).collect();
+        assert!(
+            applied.iter().all(|open| !open.contains(&5432)),
+            "{applied:?}"
+        );
+        let ordered = ran
+            .iter()
+            .position(|run| run.kind == action::INSTANCE_CREATE);
+        assert_eq!(ordered.is_none(), refuses);
+        if let Some(ordered) = ordered {
+            let opened = ran[..ordered]
+                .iter()
+                .rfind(|run| run.kind == action::FIREWALL_APPLY);
+            assert_eq!(ports(opened.unwrap()), [5433]);
+            assert_eq!(on_record().await, [new]);
+        }
+        let open: &[u16] = if fails { &[] } else { &[5433] };
+        assert_eq!(last(&s), open);
+        assert_eq!(held_paths::list().await.unwrap(), []);
+    }
 }
 
 /// An Instance that was active and failed in its removal still has its container, so it keeps its paths until it is gone.

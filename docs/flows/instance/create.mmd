@@ -268,7 +268,7 @@ sequenceDiagram
       G->>D: Mark Operation failed<br/>status: failed
       %%> Result:
       %%> - marks the Instance `failed`, withdraws any published Route, and records the error on `instance.create`
-      %%> - the attachments that the container took stay on record, but a failed create opens no firewall path with them. A retry carries them beside the databases it names, so that the node gives them access and keeps their keys out of the seed
+      %%> - the attachments that the container took stay on record, but open no firewall path before a create succeeded. A retry carries them beside the databases it names, except one whose prefix it gives to another database, so that the node gives them access and keeps their keys out of the seed
       %%> - a macOS `instance.vm_limit_reached` or `instance.vm_template_unverified` receipt fails `instance.create` with that retryable code: no timer runs and nothing is flagged `needs_attention` here; the caller retries, or the tasks extension requeues the start at its original `queued_at` and the next slot release or cap increase wakes it (see `task/start` and `task/slot-release`)
     end
     loop poll_after_seconds (2–15 s) until terminal

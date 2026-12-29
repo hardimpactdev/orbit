@@ -725,7 +725,7 @@ async fn create_phases(
                     .map_err(db_err)?;
             }
             // The container holds them from here on, also when a later phase fails the create: a retry, the next seed and the
-            // copies go by this record. A failed create opens no path with it (`firewall::exposures`).
+            // copies go by this record. It opens no path before the create succeeded (`firewall::exposures`).
             attachments.record(id).await?;
             let mut phases = made["phases"].clone();
             add_phase(&mut phases, "prep", &prep);
