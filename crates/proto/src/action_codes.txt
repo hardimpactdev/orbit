@@ -508,6 +508,7 @@ http.log.access
 http.probe_unmet
 hub.bulk.orbit.invalid
 hub.endpoint
+hub.failed
 hub.pub
 hub.public_key
 hub_key.invalid
@@ -785,6 +786,8 @@ node.bootstrap_unsafe
 node.busy
 node.converge
 node.doctor
+node.identity_refused
+node.identity_unavailable
 node.offline
 node.pool_expand
 node.proof

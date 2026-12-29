@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use orbit_proto::firewall::Applied;
 pub(super) use orbit_proto::firewall::confirm::TURN;
-use orbit_proto::firewall::confirm::{CONNECTION, LIMIT, Request, subject};
+use orbit_proto::firewall::confirm::{LIMIT, Request, subject};
+use orbit_proto::identity::{FIREWALL_CONFIRMATION, side_client};
 
 use crate::hub_switch::{Store, effective_nats_url};
 
@@ -106,8 +107,10 @@ impl Hub {
     async fn attempt(&self, applied: Applied) -> anyhow::Result<()> {
         let switch = self.switch.load()?;
         let url = effective_nats_url(&self.bootstrap, switch.as_ref());
-        let options = crate::nats_options(&self.credentials, &self.node, CONNECTION)?
-            .connection_timeout(ATTEMPT);
+        // Not the agent's main connection, which says whether the node is online.
+        let name = side_client(&self.node, FIREWALL_CONFIRMATION);
+        let options =
+            crate::nats_options(&self.credentials, &self.node, &name)?.connection_timeout(ATTEMPT);
         let client = tokio::time::timeout(ATTEMPT, options.connect(url))
             .await
             .context("the broker took no connection")??;

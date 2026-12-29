@@ -24,6 +24,9 @@
 //! node has is read from its address, never assumed. A rollback renames the node back and never restores the snapshot,
 //! which would lose what the Hub did since; the snapshot is for a database that turns out damaged.
 //!
+//! An Agent that moved to the node's identity ([`node_wire`]) is that on NATS before and after: the rename then changes only
+//! what people call the node, and restarts no Agent.
+//!
 //! A serving node of any other name keeps it, and only the NATS user rotates. One that is also the WireGuard hub is
 //! refused: this command leaves the `vpn` role and `vpn.hub_node` alone.
 
@@ -37,7 +40,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use orbit_hub_core::db::{
     self, hub_rename as records,
     nats_user::{self, Phase},
-    order_transports,
+    node_wire, order_transports,
 };
 use orbit_hub_core::{EffectiveBroker, bus::Bus, nats_auth::Keys, presence};
 use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
@@ -250,7 +253,7 @@ trait Host {
     async fn converge_broker(&mut self, restart: bool) -> Result<bool>;
     /// Whether the running broker lets in the user the Hub connects as in `phase`. An error when it does not say.
     async fn admits(&mut self, phase: Phase) -> Result<bool>;
-    /// How many orders of `node` wait on NATS, and how many its Agent took from there and has not finished.
+    /// How many orders of the node that is `node` on NATS wait there, and how many its Agent took and has not finished.
     async fn unfinished_orders(&mut self, node: &str) -> Result<(u64, u64)>;
     /// Deletes the orders of `node` that wait.
     async fn drop_orders(&mut self, node: &str) -> Result<()>;
@@ -258,10 +261,10 @@ trait Host {
     async fn add_node(&mut self, node: &str) -> Result<()>;
     /// Deletes what the broker keeps under the name `node`.
     async fn forget_node(&mut self, node: &str) -> Result<()>;
-    /// Whether the Agent with `nats_key` is connected as `node` at the moment.
-    async fn agent_connected(&mut self, node: &str, nats_key: &str) -> Result<bool>;
-    /// Waits until the Agent with `nats_key` is connected as `node`.
-    async fn await_agent(&mut self, node: &str, nats_key: &str) -> Result<()>;
+    /// Whether the Agent with `nats_key` is connected as one of `tokens` at the moment.
+    async fn agent_connected(&mut self, tokens: &[String], nats_key: &str) -> Result<bool>;
+    /// Waits until the Agent with `nats_key` is connected as one of `tokens`.
+    async fn await_agent(&mut self, tokens: &[String], nats_key: &str) -> Result<()>;
     /// The live connections of the former NATS user.
     async fn legacy_connections(&mut self) -> Result<Vec<String>>;
 }
@@ -570,7 +573,7 @@ impl<H: Host> Rename<H> {
 
         self.shift(journal, Way::Forth).await?;
         set_names(journal, &journal.to)?;
-        if journal.agent.is_some() {
+        if journal.agent.is_some() && self.wire(&journal.to).await?.legacy.is_some() {
             self.host.add_node(&journal.to).await?;
         }
         self.host.start_hub(&journal.unit).await?;
@@ -603,7 +606,12 @@ impl<H: Host> Rename<H> {
     /// records know those on the bus, whoever waited for them. The Hub asks the Agent what became of each while it serves; one
     /// that ends while the Hub is stopped still counts, until the Hub is back.
     async fn unfinished_orders(&mut self, node: &str) -> Result<(u64, u64)> {
-        let (waiting, taken) = self.host.unfinished_orders(node).await?;
+        let (mut waiting, mut taken) = (0, 0);
+        for token in self.wire(node).await?.ever() {
+            let orders = self.host.unfinished_orders(&token).await?;
+            waiting += orders.0;
+            taken += orders.1;
+        }
         let name = node.to_owned();
         let on_bus = self
             .db(async move || order_transports::unfinished_on(&name, chrono::Utc::now()).await)
@@ -622,21 +630,34 @@ impl<H: Host> Rename<H> {
             taken == 0,
             "hub_rename.orders_open: the Agent of {node} works on {taken} order(s); try again once they are finished"
         );
+        if self.wire(node).await?.legacy.is_none() {
+            // They are for the node's identity, which stays.
+            return Ok(());
+        }
         self.host.drop_orders(node).await
     }
 
-    /// Brings the Agent back as `node`. One that is connected under that name never left it and may be at work, so it is
-    /// not restarted.
+    /// Brings the Agent of `node` back as who the node is on NATS now. One that is connected as that never left it and may be
+    /// at work, so it is not restarted. So neither is one that moved to the node's identity, which a rename does not change.
     async fn reconnect_agent(&mut self, journal: &Journal, node: &str) -> Result<()> {
         let Some(agent) = &journal.agent else {
             return Ok(());
         };
         let nats_key = self.agent_key(node).await?;
-        if self.host.agent_connected(node, &nats_key).await? {
+        let tokens = self.wire(node).await?.ever();
+        if self.host.agent_connected(&tokens, &nats_key).await? {
             return Ok(());
         }
         self.host.restart_agent(&agent.unit).await?;
-        self.host.await_agent(node, &nats_key).await
+        self.host.await_agent(&tokens, &nats_key).await
+    }
+
+    /// Who `node` is on NATS, as the records have it.
+    async fn wire(&self, node: &str) -> Result<node_wire::Wire> {
+        let name = node.to_owned();
+        self.db(async move || node_wire::of(&name).await)
+            .await?
+            .with_context(|| format!("the Hub has no node {node}"))
     }
 
     /// The public nkey the Agent of `node` connects with.
@@ -726,7 +747,7 @@ impl<H: Host> Rename<H> {
             }
             if reverses {
                 self.refuse_reverse(journal).await?;
-                if journal.agent.is_some() {
+                if journal.agent.is_some() && self.wire(&current).await?.legacy.is_some() {
                     self.host.drop_orders(&current).await?;
                 }
             }
@@ -824,7 +845,8 @@ impl<H: Host> Rename<H> {
             self.host.hub_unit().await?;
             if journal.agent.is_some() {
                 let nats_key = self.agent_key(&journal.to).await?;
-                self.host.await_agent(&journal.to, &nats_key).await?;
+                let tokens = self.wire(&journal.to).await?.ever();
+                self.host.await_agent(&tokens, &nats_key).await?;
             }
             let former = self.host.legacy_connections().await?;
             ensure!(
@@ -1193,14 +1215,14 @@ impl Host for System {
             .map_err(anyhow::Error::msg)
     }
 
-    async fn agent_connected(&mut self, node: &str, nats_key: &str) -> Result<bool> {
+    async fn agent_connected(&mut self, tokens: &[String], nats_key: &str) -> Result<bool> {
         let client = self.connect(Phase::Active).await?;
-        presence::agent_connected(&client, node, nats_key).await
+        presence::agent_connected(&client, tokens, nats_key).await
     }
 
-    async fn await_agent(&mut self, node: &str, nats_key: &str) -> Result<()> {
+    async fn await_agent(&mut self, tokens: &[String], nats_key: &str) -> Result<()> {
         let client = self.connect(Phase::Active).await?;
-        presence::await_agent(&client, node, nats_key, AGENT_WINDOW).await
+        presence::await_agent(&client, tokens, nats_key, AGENT_WINDOW).await
     }
 
     async fn legacy_connections(&mut self) -> Result<Vec<String>> {

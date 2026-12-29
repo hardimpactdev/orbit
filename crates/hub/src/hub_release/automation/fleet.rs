@@ -717,8 +717,14 @@ async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Du
     // after the check finishes, adding at most two extra polls.
     let works = futures::future::join_all(last.nodes.keys().map(|name| async move {
         let on_bus = orbit_hub_core::db::order_transports::unfinished_on(name, Utc::now()).await;
-        matches!(on_bus, Ok(1..))
-            || matches!(app_state.bus.unfinished_orders(name).await, Ok((_, 1..)))
+        if matches!(on_bus, Ok(1..)) {
+            return true;
+        }
+        // Nobody on NATS works on nothing.
+        let Ok(Some(token)) = orbit_hub_core::db::node_wire::token(name).await else {
+            return false;
+        };
+        matches!(app_state.bus.unfinished_orders(&token).await, Ok((_, 1..)))
     }))
     .await;
     if works.into_iter().all(|works| works) {

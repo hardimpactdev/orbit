@@ -1390,7 +1390,7 @@ fn with_zfs_lock(mut answer: Value, lock: replica::ZfsLock) -> Value {
 
 fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let order: Order = super::parse(params)?;
-    if ctx.node != order.node() {
+    if ctx.name != order.node() {
         return Err(invalid());
     }
     let Order { plan: p, action } = order;

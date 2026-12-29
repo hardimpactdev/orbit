@@ -60,6 +60,7 @@ pub mod nats_auth;
 pub mod nats_config;
 pub mod node_id;
 pub mod node_requests;
+pub mod node_wire;
 pub mod objects;
 pub mod pki;
 pub mod power_notices;

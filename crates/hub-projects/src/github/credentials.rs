@@ -73,9 +73,13 @@ mod tests {
     };
 
     async fn dev_node() -> seal::SealKey {
-        db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
-            .await
-            .unwrap();
+        // Agents from before the identities, which ask under their nodes' names.
+        for node in ["dev", "other"] {
+            db::insert_node(node, "h", &["app-dev".into()], Utc::now())
+                .await
+                .unwrap();
+            db::node_wire::test_legacy(node, None).await;
+        }
         let key = seal::SealKey::generate();
         db::record_seal_key("dev", &key.public()).await.unwrap();
         key

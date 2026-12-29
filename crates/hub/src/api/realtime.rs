@@ -133,7 +133,7 @@ async fn authenticate(
     };
     let now = chrono::Utc::now().timestamp();
     let (token, expires_at) = state.nats_keys.mint_realtime_grant(
-        &caller.node,
+        caller.node_id,
         peer.ip(),
         &state.subject_prefix,
         now,
@@ -189,7 +189,7 @@ async fn ticket(
         .map_err(|error| error.message().to_owned())?;
     if !peers
         || !access
-            .admits(&bus.endpoint, &caller.node, &generation)
+            .admits(&bus.endpoint, caller.node_id, &generation)
             .await
     {
         return Ok(None);
@@ -204,7 +204,7 @@ async fn ticket(
     }
     let claims = Claims {
         id: Id(*uuid::Uuid::new_v4().as_bytes()),
-        user: caller.node.clone(),
+        user: caller.node_id.to_string(),
         generation,
         issued_at,
         expires_at,

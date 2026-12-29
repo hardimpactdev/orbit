@@ -636,9 +636,10 @@ fn conn_client_flow() {
             "unexpected realtime grant fields"
         );
         let peer = std::net::Ipv4Addr::from(CLIENT).into();
-        assert!(crate::nats_auth::test_realtime_grant(&s, token, peer, "phone", expiry).await);
+        let phone = db::node_ids::require("phone").await.unwrap();
+        assert!(crate::nats_auth::test_realtime_grant(&s, token, peer, phone, expiry).await);
         assert!(
-            !crate::nats_auth::test_realtime_grant(&s, token, SERVING_IP.into(), "phone", expiry)
+            !crate::nats_auth::test_realtime_grant(&s, token, SERVING_IP.into(), phone, expiry)
                 .await
         );
 
@@ -647,7 +648,7 @@ fn conn_client_flow() {
                 .await
                 .unwrap()
         );
-        assert!(!crate::nats_auth::test_realtime_grant(&s, token, peer, "phone", expiry).await);
+        assert!(!crate::nats_auth::test_realtime_grant(&s, token, peer, phone, expiry).await);
         let refused = call(
             &s,
             Method::GET,

@@ -11,8 +11,9 @@
 //! (`log.streams_apply`); while a stream is open its relay sends the list again every [`RENEW`], since the agent ends
 //! every stream after 60 seconds without one. The agent publishes each stream's frames on `<prefix>.logs.<node>.<stream>`;
 //! the relay redacts them again against the stored environment values and writes one JSON frame per line
-//! (`application/x-ndjson`). A `log.ended` frame, or the client closing the response, ends the stream. So does the node's move to
-//! the bus ([`moved`]): its agent may be on NATS no more, and nobody would tell.
+//! (`application/x-ndjson`). A `log.ended` frame, or the client closing the response, ends the stream. So does a move of the node
+//! ([`moved`]), to the bus or from its name to its identity on NATS ([`crate::node_wire`]): its agent publishes nothing for the
+//! stream any more where the relay listens, and nobody would tell.
 //!
 //! Replaces Orbit's log-stream leases (`OpenLogStreamAction`, `RenewLogStreamAction`, `CloseLogStreamAction`): the HTTP
 //! response is the lease, so there are no log-stream endpoints.
@@ -34,7 +35,7 @@ use orbit_bus_client::link::{CONNECTION_WINDOW, STREAM_WINDOW};
 use orbit_bus_proto::{code, fleet};
 use orbit_proto::action;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use crate::bus_link::HUB_WINDOW;
@@ -69,10 +70,14 @@ const OPEN: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-fix
     30
 });
 
+/// How long [`moved`] waits before it reads the records again after it could not.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
 /// The streams that are open over NATS, and the room for logs over the message bus.
 #[derive(Clone, Default)]
 pub struct Streams {
-    /// Of every node: node → stream id → the stream's entry in `log.streams_apply`.
+    /// Of every node, under who it was on NATS when the stream opened, as the stream's frames come from that one alone: token → stream
+    /// id → the stream's entry in `log.streams_apply`.
     open: Arc<Mutex<HashMap<String, BTreeMap<String, Value>>>>,
     /// How many logs of each node the Hub follows over the message bus.
     follows: Arc<Mutex<HashMap<String, usize>>>,
@@ -98,13 +103,13 @@ impl Drop for Slot {
 
 struct Viewer {
     streams: Streams,
-    node: String,
+    token: String,
     id: String,
 }
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        self.streams.remove(&self.node, &self.id);
+        self.streams.remove(&self.token, &self.id);
     }
 }
 
@@ -139,52 +144,77 @@ impl Streams {
         ))
     }
 
-    fn add(&self, node: &str, id: &str, entry: Value) {
+    fn add(&self, token: &str, id: &str, entry: Value) {
         self.with(|m| {
-            m.entry(node.to_owned())
+            m.entry(token.to_owned())
                 .or_default()
                 .insert(id.to_owned(), entry)
         });
     }
 
-    fn remove(&self, node: &str, id: &str) {
+    fn remove(&self, token: &str, id: &str) {
         self.with(|m| {
-            if let Some(streams) = m.get_mut(node) {
+            if let Some(streams) = m.get_mut(token) {
                 streams.remove(id);
                 if streams.is_empty() {
-                    m.remove(node);
+                    m.remove(token);
                 }
             }
         });
     }
 
-    /// The node's whole list, as `log.streams_apply` takes it.
-    pub fn list(&self, node: &str) -> Vec<Value> {
+    /// The whole list of the node that is `token` on NATS, as `log.streams_apply` takes it.
+    pub fn list(&self, token: &str) -> Vec<Value> {
         self.with(|m| {
-            m.get(node)
+            m.get(token)
                 .map(|s| s.values().cloned().collect())
                 .unwrap_or_default()
         })
     }
 }
 
-/// Returns once `node` is on the message bus, whatever NATS has: a stream over NATS ends then. A node that is away for a moment is
-/// not.
-async fn moved(state: &AppState, node: &str) {
-    let mut changes = state.presence.changes();
-    while state.presence.transport(node) != Some(Transport::Bus) {
-        if changes.changed().await.is_err() {
-            std::future::pending::<()>().await;
+/// Returns once a stream of `node` over NATS, where the node was `token` when it opened, has no source any more: the node is on the
+/// message bus, whatever NATS has, or its agent gave the token up for the node's identity. A node that is away for a moment has not
+/// moved, and neither has one whose agent only learned its identity: it may still come back as it was.
+async fn moved(state: &AppState, node: &str, token: &str) {
+    let mut reached = state.presence.changes();
+    let mut wires = state.wires.changes();
+    let on_bus = || state.presence.transport(node) == Some(Transport::Bus);
+    while !on_bus() {
+        match crate::db::node_wire::token(node).await {
+            Ok(now) if now.as_deref() != Some(token) => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, %node, "cannot read who the node of a live log is on NATS");
+                tokio::time::sleep(LOOK_AGAIN).await;
+                continue;
+            }
+        }
+        // The records change with `wires` alone, and presence changes far more often.
+        loop {
+            tokio::select! {
+                () = change(&mut wires) => break,
+                () = change(&mut reached) => if on_bus() { return },
+            }
         }
     }
 }
 
-/// Sends the node its whole list of open streams. They are on NATS, so the list never goes anywhere else.
-async fn apply(state: &AppState, node: &str) -> crate::operations::JobResult {
-    let streams = state.log_streams.list(node);
+/// Returns with the next change, and never once nobody can make one any more.
+async fn change(changes: &mut watch::Receiver<u64>) {
+    if changes.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Sends the node that is `token` on NATS its whole list of open streams there. The list never goes anywhere else: not to the message
+/// bus, and not to who the node became since.
+async fn apply(state: &AppState, node: &str, token: &str) -> crate::operations::JobResult {
+    let streams = state.log_streams.list(token);
     operations::send_action_over_nats(
         state,
         node,
+        token,
         action::LOG_STREAMS_APPLY,
         json!({"streams": streams}),
     )
@@ -225,7 +255,12 @@ pub async fn follow(
         return over_bus(state, node, &source, lines, values, failed).await;
     }
     let id = stream_id();
-    let subject = orbit_proto::subject::log_stream(&state.subject_prefix, node, &id);
+    let token = crate::node_wire::token(node).await;
+    let token = token.map_err(|error| {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        ApiError::new(unavailable, "node.unavailable", error.to_string())
+    })?;
+    let subject = orbit_proto::subject::log_stream(&state.subject_prefix, &token, &id);
     // Subscribed and flushed before the agent hears of the stream, so its first lines are not missed.
     let mut frames = state.nats.subscribe(subject).await.map_err(|e| {
         ApiError::new(
@@ -254,22 +289,22 @@ pub async fn follow(
         })?;
     }
     state.log_streams.add(
-        node,
+        &token,
         &id,
         json!({"id": id, "lines": lines, "source": source}),
     );
     let viewer = Viewer {
         streams: state.log_streams.clone(),
-        node: node.to_owned(),
+        token: token.clone(),
         id: id.clone(),
     };
     let out = tokio::select! {
         biased;
-        () = moved(state, node) => {
-            let why = "the node just moved to the message bus; try again";
+        () = moved(state, node, &token) => {
+            let why = "the node just moved; try again";
             return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", why));
         }
-        out = apply(state, node) => out,
+        out = apply(state, node, &token) => out,
     };
     let out =
         out.map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, failed, error.to_string()))?;
@@ -304,7 +339,7 @@ pub async fn follow(
                         }
                     }
                     _ = renew.tick() => {
-                        if let Err(err) = apply(&relay, &node).await {
+                        if let Err(err) = apply(&relay, &node, &token).await {
                             tracing::warn!(%err, %node, stream = %id, "log stream renew failed");
                         }
                     }
@@ -315,21 +350,21 @@ pub async fn follow(
         // Beside all of it: a client that does not read, or an order that nobody answers any more, holds up the relay.
         let moved = tokio::select! {
             biased;
-            () = self::moved(&relay, &node) => true,
+            () = self::moved(&relay, &node, &token) => true,
             () = relayed => false,
         };
         drop(viewer);
         if moved {
-            // An agent that is still on NATS ends its streams by itself, as nobody renews them.
-            tracing::info!(%node, stream = %id, "a live log on NATS ended with the node's move to the message bus");
+            // An agent that still has the stream ends it by itself, as nobody renews it.
+            tracing::info!(%node, stream = %id, "a live log on NATS ended with the node's move");
             let _ = timeout(STALL, tx.send(broke_off(Some(&id)).into())).await;
             return;
         }
         // Nobody answers it any more once the node moved.
         let closed = tokio::select! {
             biased;
-            () = self::moved(&relay, &node) => return,
-            closed = apply(&relay, &node) => closed,
+            () = self::moved(&relay, &node, &token) => return,
+            closed = apply(&relay, &node, &token) => closed,
         };
         if let Err(err) = closed {
             tracing::warn!(%err, %node, stream = %id, "log stream close failed");
@@ -397,7 +432,10 @@ async fn over_bus(
 ) -> Result<Response, ApiError> {
     let slot = state.log_streams.slot(node)?;
     let request = json!({"lines": lines, "source": source}).to_string();
-    let subject = fleet::to_node(node, fleet::LOG);
+    let subject = fleet::to_node(
+        &crate::db::node_ids::require(node).await?.to_string(),
+        fleet::LOG,
+    );
     // The node answers a stream it opened with an empty frame first, so a refusal is this request's answer.
     let open = async {
         let mut log = state.bus_link.open_log(&subject, request.into()).await?;

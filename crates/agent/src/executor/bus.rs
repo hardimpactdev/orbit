@@ -311,6 +311,29 @@ impl Running {
         }
     }
 
+    /// Whether nothing runs and no swap is next.
+    pub fn is_idle(&self) -> bool {
+        let state = self.0.state.lock().expect("running orders");
+        state.running.is_empty()
+            && state.background == 0
+            && state.relays == 0
+            && !state.swapping
+            && !state.draining
+    }
+
+    /// Takes no more orders and starts no more background changes, and waits up to `limit` for those that run: the agent
+    /// starts again as its node's identity.
+    pub async fn close(&self, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        let drained = self.drain(limit, deadline).await;
+        if drained != Drained::Settled {
+            tracing::warn!(
+                ?drained,
+                "the agent starts again before all of its work ended"
+            );
+        }
+    }
+
     /// Takes orders and background changes again, after a restart that did not happen.
     #[cfg(test)]
     fn resume(&self) {

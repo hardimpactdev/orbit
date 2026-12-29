@@ -38,6 +38,32 @@ pub(super) fn plan() -> Plan {
     }
 }
 
+/// The plan has the nodes' names, which both also keep on their stages. An agent that has moved to its identity knows its
+/// own there by what the node is called.
+#[test]
+fn an_order_finds_its_node_by_name_once_the_agent_has_an_identity() {
+    let mut ctx = crate::executor::tests::ctx();
+    ctx.name = "one".into();
+    ctx.node = Uuid::new_v4().to_string();
+    let mut p = plan();
+    p.nested = None;
+    // An order past the check finds the generation at work.
+    BUSY.lock().unwrap().insert(p.generation);
+    let code = |ctx: &Context, action| {
+        let order = Order {
+            plan: p.clone(),
+            action,
+        };
+        run(ctx, &json!(order)).unwrap_err().code().to_owned()
+    };
+    let busy = "instance.replica_busy";
+    assert_eq!(code(&ctx, Step::CleanupSharedSourceStage), busy);
+    assert_eq!(code(&ctx, Step::CleanupDestinationStage), INVALID);
+    ctx.name = "two".into();
+    assert_eq!(code(&ctx, Step::CleanupDestinationStage), busy);
+    BUSY.lock().unwrap().remove(&p.generation);
+}
+
 #[test]
 fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
     use super::super::{CopyFrom, GIB, copy_order};

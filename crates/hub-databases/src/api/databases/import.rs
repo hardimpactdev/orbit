@@ -229,10 +229,8 @@ pub(super) async fn import(
     let mut dump = json!({"name": object, "size": size, "sha256": sha256});
     match carrier {
         Carrier::Nats => {
-            dump["bucket"] = json!(orbit_proto::object::in_bucket(
-                &state.subject_prefix,
-                &server.node
-            ));
+            let bucket = orbit_hub_core::node_wire::in_bucket(&state, &server.node).await;
+            dump["bucket"] = json!(bucket.map_err(|e| store_unavailable(e.to_string()))?);
         }
         Carrier::Bulk => dump[Carrier::PARAM] = json!(carrier),
     }
@@ -275,7 +273,8 @@ async fn store(
     match carrier {
         Carrier::Nats => crate::objects::put_for_node(state, node, object, upload).await,
         Carrier::Bulk => {
-            let place = crate::objects::Place::In(node);
+            let id = orbit_hub_core::node_wire::stores_under(state, node).await;
+            let place = crate::objects::Place::In(&id.map_err(|e| e.to_string())?);
             state
                 .artifacts
                 .put(place, object, Kind::DatabaseDump, upload, DUMP_MAX)
@@ -395,6 +394,7 @@ mod tests {
         db::databases as ddb,
     };
     use chrono::Utc;
+    use orbit_hub_core::testing::wire;
     use orbit_hub_test_support::databases::reachable_database;
 
     fn hex(bytes: &[u8]) -> String {
@@ -487,7 +487,7 @@ mod tests {
         let s = state(&app).await;
         reachable_database(&s).await;
         let agent = s.bus.agent().unwrap().clone();
-        let bucket = orbit_proto::object::in_bucket(&s.subject_prefix, "db");
+        let bucket = orbit_proto::object::in_bucket(&s.subject_prefix, &wire("db").await);
         for (n, (dump, suffix)) in [
             (&b"CREATE TABLE orders (id bigint);\n"[..], ".sql"),
             (&b"\x1f\x8b\x08synthetic gzip bytes"[..], ".sql.gz"),
@@ -556,7 +556,8 @@ mod tests {
             order,
             &json!({"carrier": "bulk", "name": name, "size": dump.len(), "sha256": hex(dump)})
         );
-        let (_, stored) = s.artifacts.open(Place::In("db"), name).unwrap();
+        let node = wire("db").await;
+        let (_, stored) = s.artifacts.open(Place::In(&node), name).unwrap();
         assert_eq!(
             (stored.bytes, stored.sha256),
             (dump.len() as u64, hex(dump))
@@ -564,7 +565,7 @@ mod tests {
         s.bus.release_held();
         let done = finished(&s, op["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
-        assert!(s.artifacts.open(Place::In("db"), name).is_err());
+        assert!(s.artifacts.open(Place::In(&node), name).is_err());
         assert!(agent.object_moves().is_empty());
 
         crate::bulk::test_report(&s, "db", true, Some(&"A".repeat(43)));
@@ -672,7 +673,8 @@ mod tests {
             assert_eq!((&done["error_code"], &done["error"]), (&json!(code), &json!(error)));
             assert_eq!(agent.runs().len(), n + 1);
             let name = agent.runs()[n].params["dump"]["name"].clone();
-            let place = crate::objects::Place::In("db");
+            let node = wire("db").await;
+            let place = crate::objects::Place::In(&node);
             assert!(s.artifacts.open(place, name.as_str().unwrap()).is_err());
         }
         assert!(agent.object_moves().is_empty());
@@ -739,10 +741,80 @@ mod tests {
         assert_eq!(agent.runs().len(), 2);
     }
 
+    /// A dump can take as long to arrive as its node's agent takes to become the node's identity. Whichever way it goes, all of it is
+    /// there for the order, which then goes to the identity.
+    #[laravel::test(app = loading_agent)]
+    async fn a_dump_that_arrives_while_its_node_moves_is_there_for_the_order(app: Application) {
+        use crate::db::node_wire;
+
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let id = crate::db::node_ids::require("db").await.unwrap();
+        for ready in [true, false] {
+            if ready {
+                crate::bulk::test_ready(&s, &["db"]).await;
+            } else {
+                crate::bulk::test_report(&s, "db", true, None);
+            }
+            node_wire::test_legacy("db", None).await;
+            agent.hold_kind(action::DATABASE_IMPORT);
+            let before = agent.runs().len();
+            let (parts, body) = tokio::sync::mpsc::unbounded_channel::<io::Result<Bytes>>();
+            // The upload has its first part once it asks for the second.
+            let begun = std::sync::Arc::new(tokio::sync::Notify::new());
+            let begins = std::sync::Arc::clone(&begun);
+            let body = futures::stream::unfold((body, 0), move |(mut body, asked)| {
+                if asked == 1 {
+                    begins.notify_one();
+                }
+                async move { Some((body.recv().await?, (body, asked + 1))) }
+            });
+            parts.send(Ok(Bytes::from_static(b"SELECT 1;\n"))).unwrap();
+            let state: Inject<AppState> = std::sync::Arc::new((*s).clone()).into();
+            let request = import(
+                state,
+                Path("shop".into()),
+                Body::from_stream(Box::pin(body)),
+            );
+            let limit = std::time::Duration::from_secs(10);
+            let moves = async {
+                let begun = tokio::time::timeout(limit, begun.notified());
+                begun.await.expect("the upload begins");
+                node_wire::begin_cutover(id).await.unwrap();
+                parts.send(Ok(Bytes::from_static(b"SELECT 2;\n"))).unwrap();
+                drop(parts);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                assert_eq!(agent.runs().len(), before, "no order goes to the name");
+                assert!(node_wire::finish_cutover(id, "db").await.unwrap());
+            };
+            let (response, ()) = tokio::join!(request, moves);
+            let response = response.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let accepted = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+            let accepted: Value = serde_json::from_slice(&accepted.unwrap()).unwrap();
+            agent.wait_for_held_receipt().await;
+            let dump = agent.runs()[before].params["dump"].clone();
+            let name = dump["name"].as_str().unwrap();
+            if ready {
+                let place = crate::objects::Place::In(&id.to_string());
+                let (_, stored) = s.artifacts.open(place, name).unwrap();
+                assert_eq!(dump["size"], stored.bytes);
+            } else {
+                assert_eq!(agent.sent(name).unwrap(), b"SELECT 1;\nSELECT 2;\n");
+            }
+            s.bus.release_held();
+            // The database takes the next import once this one ended.
+            let done = finished(&s, accepted["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        }
+    }
+
     /// An upload past the limit or cut off fails the store, says why, and leaves no object.
     #[laravel::test(app = loading_agent)]
     async fn an_oversized_or_broken_upload_stores_nothing(app: Application) {
         let s = state(&app).await;
+        reachable_database(&s).await;
         let mut oversized = Upload::new(chunks(&[b"SELECT 1;"]));
         oversized.size = DUMP_MAX;
         let cut = [
@@ -761,7 +833,8 @@ mod tests {
                     .unwrap_err();
                 assert_eq!((upload.too_large, upload.failed), flags, "{carrier:?}");
             }
-            let place = crate::objects::Place::In("db");
+            let node = wire("db").await;
+            let place = crate::objects::Place::In(&node);
             assert!(s.artifacts.open(place, "dump.sql").is_err());
         }
         let agent = s.bus.agent().unwrap();

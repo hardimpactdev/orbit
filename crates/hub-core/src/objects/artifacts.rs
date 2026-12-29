@@ -1,6 +1,9 @@
 //! The Hub's artifact store for the bulk lane ([`crate::bulk`]): files under `<data dir>/artifacts`, never in NATS. A
 //! transfer with a node that is not ready for the lane uses the NATS object buckets of [`super`].
 //!
+//! A node's artifacts are under its identity, also while its agent still has a name on NATS. Only those that a Hub from before the
+//! identities kept are under that name, until the node gives it up ([`Store::adopt_node`]).
+//!
 //! - [`Place::In`]: what the Hub hands one node. Only that node gets a ticket to read it.
 //! - [`Place::Out`]: what one node hands the Hub. The Hub first says which name it expects ([`Store::expect`]); a node
 //!   can write nothing else.
@@ -18,11 +21,12 @@
 //! Hub: no ticket is signed for it and nothing opens it, and the hourly sweep ([`crate::bulk::serve`]) frees its disk. A
 //! deleted name is remembered as long, which is longer than any ticket for it lives.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read as _;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use data_encoding::HEXLOWER;
 use orbit_bulk::session::{Block, Depot, Sink};
@@ -68,7 +72,19 @@ pub struct Store {
     /// The uploads that are being written or expected right now. Two connections never write one file. The lock on it also
     /// orders a deletion against them.
     writing: Arc<Mutex<HashSet<PathBuf>>>,
+    /// The nodes that a Hub from before the identities knew, by their names on NATS, until nothing is left under those.
+    names: Arc<RwLock<HashMap<String, Named>>>,
 }
+
+/// A node with a name on NATS.
+#[derive(Debug, Clone)]
+struct Named {
+    id: String,
+    /// Tickets may name the node by it. A node that gives it up is only its identity there.
+    open: bool,
+}
+
+type Names = HashMap<String, Named>;
 
 impl Store {
     #[must_use]
@@ -76,6 +92,7 @@ impl Store {
         Self {
             root,
             writing: Arc::default(),
+            names: Arc::default(),
         }
     }
 
@@ -83,6 +100,58 @@ impl Store {
     #[must_use]
     pub fn beside(db_path: &Path) -> Self {
         Self::new(db_path.parent().unwrap_or(Path::new("")).join(DIR))
+    }
+
+    /// The node `id` has the `name` on NATS, under which a Hub from before the identities may have kept its artifacts: they are found
+    /// there too until [`Self::adopt_node`]. With `open`, so are they for tickets that name the node by it.
+    pub(crate) fn know_name(&self, name: &str, id: &str, open: bool) {
+        let named = Named {
+            id: id.to_owned(),
+            open,
+        };
+        let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
+        names.insert(name.to_owned(), named);
+    }
+
+    /// No ticket that names the node `id` as `name` opens anything any more. What is under the name is still found for the identity.
+    pub(crate) fn close_name(&self, name: &str, id: &str) {
+        self.know_name(name, id, false);
+    }
+
+    fn names(&self) -> RwLockReadGuard<'_, Names> {
+        self.names.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where the store keeps its files.
+    #[cfg(test)]
+    pub(crate) fn test_root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The shelf that has the folder of artifact `name` of `place`, which names a node by its identity: the one of the identity, where
+    /// this Hub puts everything, or else the one of the name that the node still has. The names stay as they are while the caller has
+    /// them, and so does the shelf.
+    fn shelf_with(&self, names: &Names, place: Place<'_>, name: &str) -> Shelf {
+        let own = self.shelf(place);
+        let has = |shelf: &Shelf| shelf.dir(name).is_ok_and(|dir| dir.exists());
+        if has(&own) {
+            return own;
+        }
+        self.former_shelf(names, place).filter(has).unwrap_or(own)
+    }
+
+    /// The shelf that `place` was for a Hub from before the identities, while its node still has a name.
+    fn former_shelf(&self, names: &Names, place: Place<'_>) -> Option<Shelf> {
+        let former = |id: &str| {
+            let mut named = names.iter();
+            named.find_map(|(name, named)| (named.id == id).then_some(name.as_str()))
+        };
+        let former = match place {
+            Place::In(id) => former(id).map(Place::In),
+            Place::Out(id) => former(id).map(Place::Out),
+            Place::SeedArchives => None,
+        };
+        former.map(|place| self.shelf(place))
     }
 
     fn shelf(&self, place: Place<'_>) -> Shelf {
@@ -172,7 +241,11 @@ impl Store {
         self.sweep();
         let shelf = self.shelf(Place::Out(node));
         let _writing = Writing::start(self, shelf.dir(name)?)?;
-        if shelf.dir(name)?.exists() {
+        if (self
+            .shelf_with(&self.names(), Place::Out(node), name)
+            .dir(name)?)
+        .exists()
+        {
             return Err(name_used());
         }
         let expectation = Expectation {
@@ -198,7 +271,11 @@ impl Store {
         let (store, node, name) = (self.clone(), node.to_owned(), name.to_owned());
         blocking(move || {
             let place = Place::Out(&node);
-            let taken = read_whole(&store.shelf(place), &name, limit);
+            let taken = read_whole(
+                &store.shelf_with(&store.names(), place, &name),
+                &name,
+                limit,
+            );
             if let Err(error) = store.remove(place, &name) {
                 tracing::warn!(%error, artifact = %name, "a taken artifact stays until it expires");
             }
@@ -209,24 +286,16 @@ impl Store {
 
     /// What the Hub expects from `node` under `name`, for a ticket to write it.
     pub(crate) fn expected(&self, node: &str, name: &str) -> Result<(Kind, u64, bool), Error> {
-        let shelf = self.shelf(Place::Out(node));
-        let dir = shelf.dir(name)?;
-        if dir.join(DELETED).exists() {
-            return Err(name_used());
-        }
-        let expected: Option<Expectation> = read_json(&dir.join(EXPECTED))?;
-        match expected {
-            Some(e) if !shelf.expired(name)? => Ok((e.kind, e.limit, e.write_once)),
-            _ => Err(Error::refused(
-                code::MISSING,
-                "the Hub expects no such upload",
-            )),
-        }
+        expected_on(
+            &self.shelf_with(&self.names(), Place::Out(node), name),
+            name,
+        )
     }
 
     /// What the Hub keeps for `node` under `name`, for a ticket to read it.
     pub(crate) fn kept(&self, node: &str, name: &str) -> Result<(Kind, Stored), Error> {
-        let shelf = self.shelf(Place::In(node));
+        let names = self.names();
+        let shelf = self.shelf_with(&names, Place::In(node), name);
         let kind = read_json(&shelf.dir(name)?.join(KIND))?;
         kind.zip(shelf.get(name)?)
             .ok_or_else(|| Error::refused(code::MISSING, "the Hub keeps no such artifact"))
@@ -237,7 +306,7 @@ impl Store {
     /// # Errors
     /// [`code::MISSING`] when it is absent, incomplete or expired, or [`Error::Local`].
     pub fn open(&self, place: Place<'_>, name: &str) -> Result<(File, Stored), Error> {
-        self.shelf(place).open(name)
+        self.shelf_with(&self.names(), place, name).open(name)
     }
 
     /// Stores `bytes` as if `node` had uploaded them under the name the Hub expects.
@@ -248,7 +317,7 @@ impl Store {
             sha256: HEXLOWER.encode(&Sha256::digest(bytes)),
             bytes: bytes.len() as u64,
         };
-        let shelf = self.shelf(Place::Out(node));
+        let shelf = self.shelf_with(&self.names(), Place::Out(node), name);
         let mut upload = shelf.incoming(name, stored).expect("a new upload");
         upload
             .accept(Block::new(bytes.to_vec()))
@@ -266,14 +335,26 @@ impl Store {
         write_json(&shelf.dir(name)?.join(KIND), &Kind::SeedArchive)
     }
 
+    /// [`Self::receive_with`] for a caller that has not looked at the names.
+    #[cfg(test)]
+    fn receive(&self, node: &str, ticket: &Verified, artifact: &Stored) -> Result<Upload, Error> {
+        self.receive_with(&self.names(), node, ticket, artifact)
+    }
+
     /// Opens the upload `ticket` allows. The first ticket that writes claims the name; the same upload continues it, and
     /// another one is refused once the artifact is stored or its name is write-once.
-    fn receive(&self, node: &str, ticket: &Verified, artifact: &Stored) -> Result<Upload, Error> {
+    fn receive_with(
+        &self,
+        names: &Names,
+        node: &str,
+        ticket: &Verified,
+        artifact: &Stored,
+    ) -> Result<Upload, Error> {
         let name = &ticket.artifact_id;
-        let shelf = self.shelf(Place::Out(node));
+        let shelf = self.shelf_with(names, Place::Out(node), name);
         let dir = shelf.dir(name)?;
         let writing = Writing::start(self, dir.clone())?;
-        let (_, limit, write_once) = self.expected(node, name)?;
+        let (_, limit, write_once) = expected_on(&shelf, name)?;
         if write_once != ticket.write_once || artifact.bytes > limit {
             return Err(Error::refused(
                 code::TICKET_INVALID,
@@ -313,16 +394,28 @@ impl Store {
     }
 
     /// Removes artifact `name`. The name of an upload stays used until the sweep takes it. A connection that writes the
-    /// upload right now cannot complete it, and its files go when that connection ends.
+    /// upload right now cannot complete it, and its files go when that connection ends. One that an earlier Hub kept under the node's
+    /// name goes with it, also when this Hub stored it for the identity since.
     ///
     /// # Errors
     /// [`Error::Local`].
     pub fn remove(&self, place: Place<'_>, name: &str) -> Result<(), Error> {
-        let shelf = self.shelf(place);
-        if !matches!(place, Place::Out(_)) {
-            return shelf.remove(name);
+        let names = self.names();
+        for shelf in [self.former_shelf(&names, place), Some(self.shelf(place))]
+            .into_iter()
+            .flatten()
+        {
+            if matches!(place, Place::Out(_)) {
+                self.delete_upload(&shelf.dir(name)?)?;
+            } else {
+                shelf.remove(name)?;
+            }
         }
-        let dir = shelf.dir(name)?;
+        Ok(())
+    }
+
+    /// Deletes the upload in `dir` if there is one, and keeps its name used.
+    fn delete_upload(&self, dir: &Path) -> Result<(), Error> {
         let writing = lock(&self.writing);
         if !dir.exists() {
             return Ok(());
@@ -330,13 +423,13 @@ impl Store {
         if !dir.join(DELETED).exists() {
             write_json(&dir.join(DELETED), &())?;
         }
-        if writing.contains(&dir) {
+        if writing.contains(dir) {
             return Ok(());
         }
-        clear_deleted(&dir)
+        clear_deleted(dir)
     }
 
-    /// Removes what was kept for or taken from a node that no longer has its name.
+    /// Removes what was kept for or taken from a node that is gone.
     pub fn forget_node(&self, node: &str) {
         for side in ["in", "out"] {
             let dir = self.root.join(side).join(node);
@@ -346,6 +439,57 @@ impl Store {
                 tracing::warn!(%error, dir = %dir.display(), "remove a node's artifacts");
             }
         }
+    }
+
+    /// Moves what an earlier Hub kept under a node's `name` to its identity `id`, so that nothing is left of the name. What is not
+    /// there is skipped, so a repeat goes on where the one before failed. Until it is done, both are found for the identity.
+    ///
+    /// # Errors
+    /// [`code::BUSY`] while an upload still goes to the name, or [`Error::Local`]. Something may be left then.
+    pub(crate) fn adopt_node(&self, name: &str, id: &str) -> Result<(), Error> {
+        // Whoever looks for one of them waits, and finds it where it is then.
+        let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
+        let former = self.root.join("out").join(name);
+        if lock(&self.writing)
+            .iter()
+            .any(|dir| dir.starts_with(&former))
+        {
+            return Err(Error::refused(
+                code::BUSY,
+                "a connection still writes an artifact of the node",
+            ));
+        }
+        for side in ["in", "out"] {
+            let (from, to) = (
+                self.root.join(side).join(name),
+                self.root.join(side).join(id),
+            );
+            let moved = std::fs::read_dir(&from).and_then(|entries| {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&to)?;
+                for entry in entries {
+                    let entry = entry?;
+                    let target = to.join(entry.file_name());
+                    if target.exists() {
+                        // The present Hub wrote it since.
+                        std::fs::remove_dir_all(entry.path())?;
+                    } else {
+                        std::fs::rename(entry.path(), target)?;
+                    }
+                }
+                File::open(&to)?.sync_all()?;
+                std::fs::remove_dir(&from)
+            });
+            if let Err(error) = moved
+                && from.exists()
+            {
+                return Err(Error::Local(format!("move {}: {error}", from.display())));
+            }
+        }
+        names.remove(name);
+        Ok(())
     }
 
     /// Removes what nobody took for a day. Runs before each new artifact, at the Hub's start and every hour.
@@ -395,6 +539,34 @@ fn read_whole(shelf: &Shelf, name: &str, limit: u64) -> Result<(Vec<u8>, Stored)
         ));
     }
     Ok((bytes, stored))
+}
+
+/// What the Hub expects as upload `name` on `shelf`.
+fn expected_on(shelf: &Shelf, name: &str) -> Result<(Kind, u64, bool), Error> {
+    let dir = shelf.dir(name)?;
+    if dir.join(DELETED).exists() {
+        return Err(name_used());
+    }
+    let expected: Option<Expectation> = read_json(&dir.join(EXPECTED))?;
+    match expected {
+        Some(e) if !shelf.expired(name)? => Ok((e.kind, e.limit, e.write_once)),
+        _ => Err(Error::refused(
+            code::MISSING,
+            "the Hub expects no such upload",
+        )),
+    }
+}
+
+/// The identity of the node that a ticket names as `principal`: its identity, or the name it still has on NATS.
+///
+/// # Errors
+/// [`code::MISSING`] for a name that its node gave up: there is nothing for it.
+fn identity_of<'a>(names: &'a Names, principal: &'a str) -> Result<&'a str, Error> {
+    match names.get(principal) {
+        Some(named) if named.open => Ok(&named.id),
+        Some(_) => Err(Error::refused(code::MISSING, "the node gave this name up")),
+        None => Ok(principal),
+    }
 }
 
 fn name_used() -> Error {
@@ -507,7 +679,10 @@ impl Depot for Store {
     fn source(&self, ticket: &Verified) -> Result<(File, Stored), Error> {
         match (&ticket.mode, &ticket.dest) {
             (Mode::HubDownload, Principal::Node(node)) => {
-                self.shelf(Place::In(node)).open(&ticket.artifact_id)
+                let names = self.names();
+                let place = Place::In(identity_of(&names, node)?);
+                let name = &ticket.artifact_id;
+                self.shelf_with(&names, place, name).open(name)
             }
             _ => Err(Error::refused(code::WRONG_DIRECTION, "not a Hub download")),
         }
@@ -516,7 +691,9 @@ impl Depot for Store {
     fn sink(&self, ticket: &Verified, artifact: &Stored) -> Result<Box<dyn Sink>, Error> {
         match (&ticket.mode, &ticket.source) {
             (Mode::HubUpload, Principal::Node(node)) => {
-                Ok(Box::new(self.receive(node, ticket, artifact)?))
+                let names = self.names();
+                let node = identity_of(&names, node)?;
+                Ok(Box::new(self.receive_with(&names, node, ticket, artifact)?))
             }
             _ => Err(Error::refused(code::WRONG_DIRECTION, "not a Hub upload")),
         }

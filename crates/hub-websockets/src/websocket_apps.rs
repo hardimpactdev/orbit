@@ -48,16 +48,22 @@ async fn bucket(state: &AppState) -> Result<jetstream::kv::Store> {
     Ok(js.get_key_value(&name).await?)
 }
 
+/// The seal key of each node that serves websocket apps, by who the node is on NATS. One that is nobody there right now gets
+/// all of them when it asks.
 async fn recipients() -> db::Result<BTreeMap<String, String>> {
-    db::sql(
+    let rows = db::sql(
         "SELECT n.name, n.seal_key FROM nodes n JOIN node_roles r ON r.node = n.id
              WHERE r.role = 'websocket' AND r.status <> 'removing' AND n.seal_key IS NOT NULL",
     )?
     .select()
-    .await?
-    .iter()
-    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
-    .collect()
+    .await?;
+    let mut recipients = BTreeMap::new();
+    for row in rows {
+        if let Some(token) = db::node_wire::token(&row.try_get::<String>(0)?).await? {
+            recipients.insert(token, row.try_get(1)?);
+        }
+    }
+    Ok(recipients)
 }
 
 fn headers(version: &apps::Version) -> HeaderMap {
@@ -134,14 +140,14 @@ pub async fn delete(state: &AppState, app_id: &str, version: &apps::Version) -> 
 async fn announce(state: &AppState) {
     let told = async {
         let nodes = db::sql(
-            "SELECT n.name FROM nodes n JOIN node_roles r ON r.node = n.id
+            "SELECT n.id FROM nodes n JOIN node_roles r ON r.node = n.id
              WHERE r.role = 'websocket' AND r.status <> 'removing'",
         )?
         .select()
         .await?;
         for node in nodes {
-            let node: String = node.try_get(0)?;
-            state.bus_link.notify(&node, Notice::WebsocketApps);
+            let node = orbit_hub_core::node_id::NodeId::read(&node, 0)?;
+            state.bus_link.notify(node, Notice::WebsocketApps);
         }
         db::Result::Ok(())
     };
@@ -319,12 +325,13 @@ mod tests {
         db::record_seal_key("destination", &seal.public())
             .await
             .unwrap();
-        let inbox = "_INBOX.destination.relocation";
-        let mut replies = state.nats.subscribe(inbox).await.unwrap();
+        let destination = orbit_hub_core::testing::wire("destination").await;
+        let inbox = format!("_INBOX.{destination}.relocation");
+        let mut replies = state.nats.subscribe(inbox.clone()).await.unwrap();
         state
             .nats
             .publish_with_reply(
-                wire::snapshot_subject(&state.subject_prefix, "destination"),
+                wire::snapshot_subject(&state.subject_prefix, &destination),
                 inbox,
                 serde_json::to_vec(&wire::PageRequest::default())
                     .unwrap()

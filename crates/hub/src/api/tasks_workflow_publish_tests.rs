@@ -354,6 +354,8 @@ async fn hub(nats: Option<async_nats::Client>) -> Fixture {
 impl Fixture {
     async fn fleet(&self) -> TestState {
         let (s, _, default) = fleet(&self.app).await;
+        // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+        db::node_wire::test_legacy(NODE, None).await;
         let base = self.repo.head("main").unwrap();
         idb::set_seed(default, "seed", &base, Utc::now())
             .await

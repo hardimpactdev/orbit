@@ -17,7 +17,8 @@ use crate::{
     AppState,
     asks::{Asks, Failure},
     bus_link::{Link, Notice},
-    db,
+    db::{self, node_wire::Wire},
+    node_id::NodeId,
     node_requests::{NodeRequest, NodeRequests},
 };
 
@@ -154,7 +155,8 @@ pub struct Publisher {
     bus: BusRequests,
     store: kv::Store,
     max_payload: usize,
-    previous: BTreeMap<String, Policy>,
+    /// What each node was told last, and under which token.
+    previous: BTreeMap<NodeId, (String, Policy)>,
 }
 
 /// Subscribe before publishing so reconnecting nodes cannot miss the bootstrap.
@@ -179,6 +181,64 @@ pub async fn start(state: &AppState) -> anyhow::Result<Publisher> {
         max_payload: state.nats.max_payload().saturating_sub(1024),
         previous: BTreeMap::new(),
     })
+}
+
+/// The key of the committed policy of `node`, which only the Hub reads.
+fn head(node: &str) -> String {
+    format!("state.{node}")
+}
+
+/// Removes what the bucket holds under the name `legacy` that the node `id` gave up.
+///
+/// # Errors
+/// NATS did not do it, or the node's policy is not committed under its identity yet: its revisions go on from those under the
+/// name.
+pub(crate) async fn retire(state: &AppState, legacy: &str, id: NodeId) -> anyhow::Result<()> {
+    use futures::TryStreamExt as _;
+
+    let store = jetstream::new(state.nats.clone())
+        .get_key_value(egress::bucket(&state.subject_prefix))
+        .await;
+    let store = match store {
+        Ok(store) => store,
+        // The publisher makes it before anybody gets a policy.
+        Err(error) if missing(&error) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let former = store.get(head(legacy)).await?;
+    if let Some(former) = former {
+        let committed = store.get(head(&id.to_string())).await?;
+        anyhow::ensure!(
+            next_revision(committed.as_deref())? > next_revision(Some(&former))?,
+            "the node's policy is not committed under its identity yet"
+        );
+    }
+    let parts = format!("part.{legacy}.");
+    let mut keys = store.keys().await?;
+    let mut stale = vec![head(legacy), legacy.to_owned()];
+    while let Some(key) = keys.try_next().await? {
+        if key.starts_with(&parts) {
+            stale.push(key);
+        }
+    }
+    for key in stale {
+        store.purge(key).await?;
+    }
+    Ok(())
+}
+
+fn missing(error: &jetstream::context::KeyValueError) -> bool {
+    use jetstream::context::{GetStreamError, GetStreamErrorKind, KeyValueErrorKind};
+    use std::error::Error as _;
+
+    error.kind() == KeyValueErrorKind::GetBucket
+        && error
+            .source()
+            .and_then(|source| source.downcast_ref::<GetStreamError>())
+            .is_some_and(|source| {
+                matches!(source.kind(), GetStreamErrorKind::JetStream(e)
+                    if e.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND)
+            })
 }
 
 fn next_revision(stored: Option<&[u8]>) -> anyhow::Result<u64> {
@@ -206,19 +266,28 @@ impl Publisher {
         let current = inventory()
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        self.previous.retain(|node, _| current.contains_key(node));
+        let mut wires = db::node_wire::all()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        self.previous
+            .retain(|id, _| wires.values().any(|wire| wire.id == *id));
         let mut failure = None;
         for (node, policy) in current {
-            if self.previous.get(&node) == Some(&policy) {
+            // A node that was recorded or removed since has a change of its own.
+            let Some(wire) = wires.remove(&node) else {
+                continue;
+            };
+            let told = (wire.token().unwrap_or_default(), policy);
+            if self.previous.get(&wire.id) == Some(&told) {
                 continue;
             }
-            match self.write(&state.bus_link, &node, &policy, origin).await {
+            match self.write(&state.bus_link, &wire, &told.1, origin).await {
                 Ok(()) => {
-                    self.previous.insert(node, policy);
+                    self.previous.insert(wire.id, told);
                 }
                 Err(error) => {
                     tracing::warn!(%node, %error, "publish egress policy");
-                    self.previous.remove(&node);
+                    self.previous.remove(&wire.id);
                     failure = Some(error);
                 }
             }
@@ -226,17 +295,25 @@ impl Publisher {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Commits the node's `policy` under its identity, and announces it to whoever the node is on NATS now.
     async fn write(
         &self,
         bus: &Link,
-        node: &str,
+        wire: &Wire,
         policy: &Policy,
         origin: Option<SocketAddr>,
     ) -> anyhow::Result<()> {
-        let key = format!("state.{node}");
+        let node = &wire.id.to_string();
+        let key = head(node);
         let entry = self.store.entry(&key).await?;
         let expected = entry.as_ref().map_or(0, |entry| entry.revision);
-        let next = next_revision(entry.as_ref().map(|entry| entry.value.as_ref()))?;
+        let mut next = next_revision(entry.as_ref().map(|entry| entry.value.as_ref()))?;
+        if let Some(legacy) = &wire.legacy {
+            // The agent keeps the newest revision it got, and takes no older one for a newer policy. A Hub from before
+            // identities counted under the name.
+            let former = self.store.get(head(legacy)).await?;
+            next = next.max(next_revision(former.as_deref())?);
+        }
         let (body, parts) = policy.snapshot(next, origin).encode(self.max_payload)?;
         if !parts.is_empty() {
             let manifest: Manifest = serde_json::from_slice(&body)?;
@@ -248,8 +325,12 @@ impl Publisher {
         // announce a snapshot on the node's key after its revision has committed.
         self.store.update(&key, body.clone(), expected).await?;
         // A node on the message bus asks for the committed head, whatever becomes of the announcement on NATS.
-        bus.notify(node, Notice::Egress);
-        let announced = self.store.put(node, body).await;
+        bus.notify(wire.id, Notice::Egress);
+        // Nobody listens while the node has no token. It asks for its policy when it comes back.
+        let announced = match wire.token() {
+            Some(token) => self.store.put(token, body).await.map(drop),
+            None => Ok(()),
+        };
         // A reader racing this replacement restarts its fetch from the committed head.
         if let Some(old) = entry.and_then(|entry| Manifest::parse(&entry.value)) {
             for index in 0..old.parts {
@@ -283,11 +364,9 @@ impl Publisher {
         if matches!(action, Some(Request::Import)) {
             self.publish(state).await?;
         }
-        let head = self
-            .store
-            .get(format!("state.{node}"))
-            .await?
-            .unwrap_or_default();
+        let id = db::node_ids::require(node).await;
+        let node = &id.map_err(|error| anyhow::anyhow!("{error}"))?.to_string();
+        let head = self.store.get(head(node)).await?.unwrap_or_default();
         let reply = match action {
             Some(Request::Part { revision, index }) => match Manifest::parse(&head) {
                 Some(m) if m.revision == revision && index < m.parts => self
@@ -505,6 +584,7 @@ mod tests {
             state.nats = live.hub.clone();
             state.subject_prefix = "alt".into();
             let id = instance("shop").await;
+            db::node_wire::test_legacy("n1", None).await;
             let project_id = db::instances::get(id).await.unwrap().unwrap().project_id;
             for index in 1..32 {
                 db::instances::insert(
@@ -599,6 +679,7 @@ mod tests {
             state.subject_prefix = "alt".into();
             state.node_http_address = Some("10.0.0.1:8080".parse().unwrap());
             let id = instance("shop").await;
+            db::node_wire::test_legacy("n1", None).await;
             let client = live.node("n1", &key).await;
             let mut updates = client
                 .subscribe(egress::updates("alt", "n1"))
@@ -666,7 +747,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
     async fn live_nats_a_changed_policy_is_told_on_the_bus(app: laravel::Application) {
-        use crate::live_bus::LiveBus;
+        use crate::live_bus::{LiveBus, identity};
         use orbit_bus_client::client::{Delivery, Event};
 
         let nats = crate::bus::test_nats::Nats::start().await;
@@ -680,7 +761,11 @@ mod tests {
         let node = bus.join(&state, "n1").await;
         let publisher = start(&state).await.unwrap();
         publisher.bus_requests().answer_nodes(&state.asks);
-        let mut notices = node.subscribe("node.n1.notice.egress").await.unwrap();
+        let own = identity("n1").await;
+        let mut notices = node
+            .subscribe(&format!("node.{own}.notice.egress"))
+            .await
+            .unwrap();
         let domains = ["example.com".to_owned()];
         let check = async {
             replace(Scope::Hub, &domains).await.unwrap();
@@ -689,7 +774,7 @@ mod tests {
                 if !matches!(event, Event::Item(Delivery::Message { .. })) {
                     continue;
                 }
-                let subject = orbit_bus_proto::fleet::to_hub(ask::EGRESS, "n1");
+                let subject = orbit_bus_proto::fleet::to_hub(ask::EGRESS, &own);
                 let limit = Duration::from_secs(5);
                 let head = node.call(&subject, Bytes::new(), limit).await.unwrap();
                 // The first notice may be of the policy before.

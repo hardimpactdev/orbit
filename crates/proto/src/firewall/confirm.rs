@@ -16,10 +16,6 @@ pub const LIMIT: Duration = Duration::from_secs(20);
 /// and then put the former table back.
 pub const TURN: Duration = Duration::from_secs(60);
 
-/// The name of the connection a node opens for one confirmation. It is not the agent's main one, which says whether the
-/// node is online.
-pub const CONNECTION: &str = "orbit-agent firewall confirmation";
-
 /// The member of a `node.converge` order that an operator asked for. The agent then tries the facts of the node again
 /// that the Hub did not confirm before, such as the roles a failed order left behind. An order without it leaves them.
 pub const RETRY_PARAM: &str = "retry_firewall";

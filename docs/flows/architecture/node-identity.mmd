@@ -1,0 +1,62 @@
+sequenceDiagram
+  %% kind: architecture.node-identity
+  autonumber
+  %% lane A icon=server pill=agent tone=amber
+  %% lane N icon=workflow pill=broker tone=green
+  %% lane G icon=hub pill=control tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant A as Orbit Agent<br/>orbit-agent
+  participant N as NATS<br/>nats-server
+  participant G as Hub<br/>auth callout
+  participant D as SQLite<br/>nodes
+  Note over A: Who am I?<br/>ORBIT_NODE_ID · stored identity
+  %%> - a node enrolled since identities is its UUID (`nodes.id`) on NATS from its first connection. An agent from before knows itself by its node's name, `nodes.legacy_wire_name`, until this flow moved it
+  %%> - on Linux the identity is in `agent.env` or `/var/lib/orbit/agent/node_id`, on macOS in `config.json`. With two that differ the agent does not connect
+  A->>N: Connect with the node's nkey, as who it is
+  N->>G: May it?
+  %%> - the nkey says which node it is, and the client name as whom of the node it comes. Exactly one of the two counts at a time, and the JWT is for that alone
+  %%> - any other client name is refused (`nats.identity_refused`)
+  alt it comes as its name
+    G->>D: Take back a move that the agent did not finish
+    %%> - only `migrating` is taken back, by the agent's main connection: it stopped before it stored its identity
+    %%> - while the node is `cutting_over`, and after it moved, its name is refused
+    G-->>A: JWT for the name's subjects only
+    Note over A: Finish the orders that came<br/>and wait until nothing runs
+    A->>G: Ask for the identity<br/>orbit.agent.{name}.migrate_identity
+    alt the node has work under way
+      G--xA: node.busy
+      %%> - an Operation or another change holds the node, an Operation that sent it an order has not ended, an order waits or runs, an object is under its name that is yet to be taken, the release that started the Hub can still switch back, or the Hub has not taken a chat it observed
+      %%> - the agent keeps its name and asks again after 5 seconds
+    else nothing is under way
+      G->>D: migrating
+      %%> - new orders for the node wait from here on, also after a restart of the Hub, for up to 60 seconds (`node.identity_moving`)
+      G-->>A: The identity, signed with the Hub's key
+      Note over A: Check the signature with the pinned Hub key,<br/>store the identity for good and start again
+      %%> - an answer to another question, or signed by another Hub, counts for nothing
+      %%> - it is stored once, whole and with mode 0600. An agent that cannot store it starts again under its name
+    end
+  else it comes as its identity, and the node still has a name
+    G->>D: cutting_over
+    %%> - before anything else, so neither the name nor the identity gets in from here on, whatever happens to the Hub
+    G->>N: End every session of the name, and see that none is left
+    %%> - a live log that is open on NATS under the name ends with `log.ended` (`source_unavailable`), and the next one opens under the identity
+    G->>N: Remove what the name has
+    %%> - its orders and their consumer, the bucket it writes into, reported state and internet policy
+    %%> - nothing that the Hub stores for the node goes: the Hub keeps that under the identity from the start, on its disk and in NATS, and only the Hub names where it is. So an upload goes on through the move, and its order finds it
+    %%> - what a Hub from before the identities stored is under the name, where the node reads it as long as it has that. Here it goes to the identity: files on the Hub's disk at once, and objects in NATS in one task that goes on between the agent's tries and after a restart of the Hub, however long it takes. Orders for the node wait for it
+    %%> - an order on the message bus that is half through an object goes on where it began to read, for each place it gets names the bucket. The name's bucket stays until every such order has ended
+    %%> - none of this begins while the release that started the Hub can still switch back. The Hub before it then finds everything as it was, and until then this one stores nothing for a node with a name
+    alt something may be left
+      G--xA: nats.identity_pending
+      %%> - the records stay as they are. The agent tries again, and each try goes on with what is left
+    else nothing is left
+      G->>D: Forget the name
+      %%> - for good: a trigger refuses a name for a node that has none
+      G-->>A: JWT for the identity's subjects only
+    end
+  else it comes as its identity
+    G-->>A: JWT for the identity's subjects only
+  end
+  %%> - the bulk lane's certificates and tickets and the forwarding proof of model and annotation requests name the node the same way
+  %%> - the message bus knows only identities. A node that is there gets the certificate and tickets of the bulk lane as its identity, also while it has a name on NATS
+  %%> - what a node says of itself counts only under who it is on the transport that brought it

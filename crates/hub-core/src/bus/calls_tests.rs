@@ -13,7 +13,7 @@ use orbit_proto::rpc::{self, Call as _};
 use serde_json::{Value, json};
 
 use super::{Bus, Callee, fake::Agent};
-use crate::live_bus::{LiveBus, eventually};
+use crate::live_bus::{LiveBus, eventually, identity};
 use crate::presence::{self, ConnId, Transport};
 use crate::{AppState, db, operations};
 
@@ -65,7 +65,7 @@ type Asked = Arc<Mutex<Vec<Value>>>;
 async fn serve(agent: &Client, node: &str) -> (Serving, Asked) {
     let asked = Asked::default();
     let calls = Arc::clone(&asked);
-    let subject = fleet::to_node(node, fleet::RPC);
+    let subject = fleet::to_node(&identity(node).await, fleet::RPC);
     let serving = agent.serve_calls(&subject, move |request| {
         let call: Value = serde_json::from_slice(&request.payload).unwrap();
         calls.lock().unwrap().push(call.clone());
@@ -239,13 +239,16 @@ async fn no_log_shows_what_a_call_or_a_live_log_holds(app: Application) {
     let agent = bus.join(&state, "new").await;
     let (_serving, asked) = serve(&agent, "new").await;
     let _logs = agent
-        .serve_logs(&fleet::to_node("new", fleet::LOG), async |_, log| {
-            let line = json!({"event": "log.lines", "data": {"lines": [SECRET]}});
-            for frame in [String::new(), format!("{{{SECRET}"), line.to_string()] {
-                log.send(frame.into()).await.ok();
-            }
-            Err(Refusal::new("synthetic.hunter", SECRET))
-        })
+        .serve_logs(
+            &fleet::to_node(&identity("new").await, fleet::LOG),
+            async |_, log| {
+                let line = json!({"event": "log.lines", "data": {"lines": [SECRET]}});
+                for frame in [String::new(), format!("{{{SECRET}"), line.to_string()] {
+                    log.send(frame.into()).await.ok();
+                }
+                Err(Refusal::new("synthetic.hunter", SECRET))
+            },
+        )
         .await
         .unwrap();
     let query = rpc::DatabaseQuery {

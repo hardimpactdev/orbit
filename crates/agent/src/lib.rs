@@ -19,6 +19,8 @@ pub mod conn_relay;
 mod test_nats;
 
 pub mod dependencies;
+#[cfg(unix)]
+pub mod identity;
 pub mod lan_controller;
 pub mod lane;
 pub mod pins;

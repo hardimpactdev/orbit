@@ -127,9 +127,19 @@ impl NodeAccess {
             let payload = serde_json::to_vec(&update).map_err(|_| unavailable())?;
             let nats = host.nats()?;
             host.notify(Some(node), Notice::ModelAccess).await;
-            nats.publish(access_updates(host.subject_prefix(), node), payload.into())
+            // An agent that is moving to the node's identity asks for the complete state when it is back.
+            let Some(token) = orbit_hub_core::db::node_wire::token(node)
                 .await
-                .map_err(|_| unavailable())
+                .map_err(database_error)?
+            else {
+                return Ok(());
+            };
+            nats.publish(
+                access_updates(host.subject_prefix(), &token),
+                payload.into(),
+            )
+            .await
+            .map_err(|_| unavailable())
         };
         if let Err(error) = published.await {
             tracing::warn!(node, code = error.code, "model access update not sent");

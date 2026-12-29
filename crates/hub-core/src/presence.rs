@@ -113,7 +113,7 @@ impl Connection {
     }
 }
 
-/// Whether `client_name` is the main agent NATS connection for `node`:
+/// Whether `client_name` is the main agent NATS connection of the agent that is `node` on NATS ([`crate::db::node_wire`]):
 /// `orbit-agent <node>` on Linux or `orbit-agent-<node>` on macOS.
 ///
 /// Secondary connections opened by an agent (websocket apps, AI forwarder, replica/hub-switch
@@ -355,6 +355,16 @@ impl Presence {
         };
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
         change
+    }
+
+    /// The node whose main NATS connection `conn` is. The broker names a connection that ended by the token its agent had
+    /// then, which may be nobody's by now.
+    fn of_connection(&self, conn: &ConnId) -> Option<String> {
+        let nodes = self.nodes.read().expect("presence lock poisoned");
+        let found = nodes
+            .iter()
+            .find(|(_, seen)| seen.connections.contains_key(conn));
+        found.map(|(node, _)| node.clone())
     }
 
     /// Removes a main NATS connection `conn` for `node`. When the last main connection closes, returns
@@ -887,7 +897,7 @@ pub async fn test_node_state_put(
     {
         main_connected(state, &node, ConnId::new("test", 1), at).await;
     }
-    apply_node_state_bytes(state, &node, &payload, at, true, Over::Nats).await
+    apply_node_state_bytes(state, (&node, &node), &payload, at, true, Over::Nats).await
 }
 
 /// The stream config of the node state KV bucket: one value per key with no max age, so a quiet
@@ -923,16 +933,18 @@ pub async fn bucket(nats: &async_nats::Client, prefix: &str) -> anyhow::Result<S
         .map_err(|e| anyhow::anyhow!("open KV bucket {name}: {e}"))
 }
 
-/// Purges `node`'s key from the `orbit_node_state` JetStream KV bucket so a removed, revoked, or
-/// rekeyed node's old `NodeState` (including its `seal_key`) cannot be reseeded later if the name
-/// is reused.
-pub async fn purge_node_state(state: &AppState, node: &str) -> anyhow::Result<()> {
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        purge_node_state_on(&state.nats, &state.subject_prefix, node),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("NATS node state purge timed out"))?
+/// Purges what a removed, revoked, or rekeyed node put into the `orbit_node_state` JetStream KV bucket under any of its
+/// `tokens` ([`crate::db::node_wire::Wire::ever`]), so its old `NodeState` (including its `seal_key`) cannot be reseeded later.
+pub async fn purge_node_state(state: &AppState, tokens: &[String]) -> anyhow::Result<()> {
+    let purge = async {
+        for token in tokens {
+            purge_node_state_on(&state.nats, &state.subject_prefix, token).await?;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(15), purge)
+        .await
+        .map_err(|_| anyhow::anyhow!("NATS node state purge timed out"))?
 }
 
 pub(crate) async fn purge_node_state_on(
@@ -943,9 +955,28 @@ pub(crate) async fn purge_node_state_on(
     let server = nats.server_info().server_id;
     anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
     let js = jetstream::new(nats.clone());
-    let bucket_name = kv::node_state_bucket(prefix);
-    let stream_name = format!("KV_{bucket_name}");
-    let stream = match js.get_stream(&stream_name).await {
+    // An earlier Hub also kept the heartbeats that agents from then put.
+    for (bucket, subject) in [
+        (
+            kv::node_state_bucket(prefix),
+            kv::node_state_subject(prefix, node),
+        ),
+        (
+            kv::presence_bucket(prefix),
+            kv::presence_subject(prefix, node),
+        ),
+    ] {
+        purge_key(&js, &format!("KV_{bucket}"), &subject).await?;
+    }
+    Ok(())
+}
+
+async fn purge_key(
+    js: &jetstream::Context,
+    stream_name: &str,
+    subject: &str,
+) -> anyhow::Result<()> {
+    let stream = match js.get_stream(stream_name).await {
         Ok(stream) => stream,
         Err(err)
             if matches!(
@@ -957,17 +988,14 @@ pub(crate) async fn purge_node_state_on(
             return Ok(());
         }
         Err(err) => {
-            return Err(anyhow::anyhow!(
-                "open node state stream {stream_name}: {err}"
-            ));
+            return Err(anyhow::anyhow!("open stream {stream_name}: {err}"));
         }
     };
-    let subject = kv::node_state_subject(prefix, node);
     stream
         .purge()
-        .filter(&subject)
+        .filter(subject)
         .await
-        .map_err(|e| anyhow::anyhow!("purge node state key {subject}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("purge key {subject}: {e}"))?;
     Ok(())
 }
 
@@ -1135,14 +1163,15 @@ pub(crate) async fn fetch_connz(
     Ok(out)
 }
 
-/// Waits until the main agent connection of `node`, whose nkey is `nats_key`, is live under that name, at most `within`.
-/// It subscribes to the connect advisories before it reads the live connections, so it misses none in between.
+/// Waits until the main agent connection of the node that is one of `tokens` ([`crate::db::node_wire::Wire::ever`]) and whose
+/// nkey is `nats_key` is live, at most `within`. It subscribes to the connect advisories before it reads the live connections,
+/// so it misses none in between.
 ///
 /// # Errors
 /// Fails when the broker does not answer, or the agent does not connect in time.
 pub async fn await_agent(
     nats: &async_nats::Client,
-    node: &str,
+    tokens: &[String],
     nats_key: &str,
     within: Duration,
 ) -> anyhow::Result<()> {
@@ -1150,7 +1179,7 @@ pub async fn await_agent(
         let mut connects = nats.subscribe(nats_proto::CONNECT_ADVISORY).await?;
         nats.flush().await?;
         loop {
-            if agent_connected(nats, node, nats_key).await? {
+            if agent_connected(nats, tokens, nats_key).await? {
                 return Ok(());
             }
             anyhow::ensure!(
@@ -1161,28 +1190,31 @@ pub async fn await_agent(
     };
     tokio::time::timeout(within, wait).await.map_err(|_| {
         anyhow::anyhow!(
-            "the agent did not connect to NATS as {node} within {}s",
+            "the agent did not connect to NATS as {} within {}s",
+            tokens.join(" or "),
             within.as_secs()
         )
     })?
 }
 
-/// Whether the main agent connection of `node`, whose nkey is `nats_key`, is live under that name at the moment.
+/// Whether the main agent connection of the node that is one of `tokens` and whose nkey is `nats_key` is live at the moment.
 ///
 /// # Errors
 /// Fails when the broker does not answer.
 pub async fn agent_connected(
     nats: &async_nats::Client,
-    node: &str,
+    tokens: &[String],
     nats_key: &str,
 ) -> anyhow::Result<bool> {
-    // The callout names an admitted agent after the node its nkey belongs to.
-    let user = format!("node-{node}");
     Ok(fetch_connz(nats, CONNZ_PAGE_LIMIT)
         .await?
         .iter()
         .any(|(_, admitted, name, _)| {
-            (*admitted == user || admitted == nats_key) && is_main_agent_connection(node, name)
+            tokens.iter().any(|token| {
+                // The callout names an admitted agent after its token.
+                (admitted.strip_prefix("node-") == Some(token) || admitted == nats_key)
+                    && is_main_agent_connection(token, name)
+            })
         }))
 }
 
@@ -1205,40 +1237,35 @@ pub async fn connected_as(nats: &async_nats::Client, nkey: &str) -> anyhow::Resu
         .collect())
 }
 
-/// Resolves a `(user, client_name)` pair from a NATS advisory or CONNZ record to a managed node
-/// name when the connection is that node's main agent connection.
+/// The node whose main agent connection a `(user, client_name)` pair from a NATS advisory or CONNZ record is.
 ///
-/// Hub's auth callout (`crate::nats_auth`) authenticates each node by `db::node_by_nats_key` and
-/// stamps `name = "node-<node>"` (`sub = <nkey>`) on the issued user JWT; `nats-server` reports
-/// that authenticated username in `client.user` / `authorized_user` (or the `U...` nkey when no
-/// `name` claim is set). Both forms are resolved here, and `require_keyed` refuses unkeyed or
-/// unknown nodes on connect/seed.
-async fn resolve_main_node(user: &str, client_name: &str, require_keyed: bool) -> Option<String> {
-    if let Some(node) = user.strip_prefix("node-") {
-        if !is_main_agent_connection(node, client_name) {
-            return None;
-        }
-        if !require_keyed {
-            return Some(node.to_owned());
-        }
-        return match db::get_node(node).await {
-            Ok(Some(record)) if record.nats_key.is_some() => Some(record.name),
-            Ok(_) => None,
-            Err(err) => {
-                tracing::warn!(node, %err, "lookup node for NATS connection");
-                None
-            }
-        };
-    }
-    let node = match db::node_by_nats_key(user).await {
-        Ok(Some(node)) => node,
-        Ok(None) => return None,
+/// Hub's auth callout (`crate::nats_auth`) finds each agent's node by its key and stamps `name = "node-<token>"`
+/// (`sub = <nkey>`) on the issued user JWT, with the token the node has ([`db::node_wire`]); `nats-server` reports that
+/// authenticated username in `client.user` / `authorized_user` (or the `U...` nkey when no `name` claim is set). Both forms
+/// are resolved here. A token that is nobody's now, and an unkeyed node, are refused.
+async fn resolve_main_node(user: &str, client_name: &str) -> Option<String> {
+    let wire = match user.strip_prefix("node-") {
+        Some(token) => db::node_wire::named(token).await,
+        None => db::node_wire::of_key(user).await,
+    };
+    let wire = match wire {
+        Ok(wire) => wire?,
         Err(err) => {
-            tracing::warn!(%err, "lookup node by NATS key");
+            tracing::warn!(%err, "lookup node for NATS connection");
             return None;
         }
     };
-    is_main_agent_connection(&node, client_name).then_some(node)
+    if !is_main_agent_connection(&wire.token()?, client_name) {
+        return None;
+    }
+    match db::get_node(&wire.name).await {
+        Ok(Some(record)) if record.nats_key.is_some() => Some(record.name),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(node = %wire.name, %err, "lookup node for NATS connection");
+            None
+        }
+    }
 }
 
 /// Arms a one-shot [`DISCONNECT_GRACE`] deadline for `node`. When it fires, if `conn_gen` still
@@ -1342,10 +1369,15 @@ pub(crate) async fn apply_advisory(
     ) else {
         return;
     };
-    let Some(node) = resolve_main_node(user, client_name, is_connect).await else {
+    let conn = ConnId::new(advisory.server.id, advisory.client.id);
+    let node = if is_connect {
+        resolve_main_node(user, client_name).await
+    } else {
+        state.presence.of_connection(&conn)
+    };
+    let Some(node) = node else {
         return;
     };
-    let conn = ConnId::new(advisory.server.id, advisory.client.id);
     let was_ready = state.presence.ai_router_direct_ready(&node);
     let came_online = if is_connect {
         let start = advisory.client.start.unwrap_or_else(Utc::now);
@@ -1632,21 +1664,21 @@ fn refresh_cluster_lan_peers(state: &AppState, node: &str) {
     });
 }
 
-/// Processes one raw `NodeState` payload of the node `key`: a KV put the broker stored at `stored`, or a report the bus
-/// brought then. Returns whether it was accepted (false if invalid, unknown/unkeyed node, or stale `(boot_id, seq)`).
+/// Processes one raw `NodeState` payload of `from`, a node's name and who the node is to its agent: a KV put the broker stored
+/// at `stored`, or a report the bus brought then. Returns whether it was accepted (false if invalid, unknown/unkeyed node, or stale `(boot_id, seq)`).
 ///
 /// The bucket keeps the last put of a node that moved to the bus, and the Hub reads it again whenever it comes back to NATS.
 /// That one is from another boot perhaps, which `(boot_id, seq)` takes for a newer one, but never newer than what the node
 /// said over the bus.
 async fn apply_node_state_bytes(
     state: &AppState,
-    key: &str,
+    from: (&str, &str),
     value: &[u8],
     stored: DateTime<Utc>,
     queue_events: bool,
     over: Over,
 ) -> bool {
-    let taken = take_node_state(state, key, value, stored, queue_events, over).await;
+    let taken = take_node_state(state, from, value, stored, queue_events, over).await;
     taken.unwrap_or_else(|err| {
         tracing::error!(%err, "read node for state");
         false
@@ -1659,13 +1691,13 @@ async fn apply_node_state_bytes(
 /// The node's record could not be read, and nothing of the report was taken.
 async fn take_node_state(
     state: &AppState,
-    key: &str,
+    (name, key): (&str, &str),
     value: &[u8],
     stored: DateTime<Utc>,
     queue_events: bool,
     over: Over,
 ) -> db::Result<bool> {
-    let observed: NodeState = match serde_json::from_slice(value) {
+    let mut observed: NodeState = match serde_json::from_slice(value) {
         Ok(s) => s,
         Err(err) => {
             // Its text can quote the report.
@@ -1677,6 +1709,8 @@ async fn take_node_state(
         tracing::warn!(key = %key, node = %observed.node, "state node does not match its key");
         return Ok(false);
     }
+    // From here on it is about the node by its name, as everything in the Hub.
+    name.clone_into(&mut observed.node);
     let known_roles = serde_json::from_slice::<KnownRoles>(value).unwrap_or_default();
     let node_record = match db::get_node(&observed.node).await? {
         Some(n) if n.nats_key.is_some() => n,
@@ -1802,9 +1836,18 @@ impl Follower {
     /// Takes one node state entry from a node the Hub knows. A seed (`queue_events` false)
     /// wakes nothing.
     async fn node_state(&self, entry: Entry, queue_events: bool) {
+        let node = match db::node_wire::named(&entry.key).await {
+            Ok(Some(node)) => node.name,
+            // Left by a node that is gone, or that is somebody else on NATS now.
+            Ok(None) => return,
+            Err(err) => {
+                tracing::error!(%err, key = %entry.key, "read node for state");
+                return;
+            }
+        };
         if entry.operation != Operation::Put {
             let was_on_lan = if queue_events {
-                match db::get_node(&entry.key).await {
+                match db::get_node(&node).await {
                     Ok(Some(node)) if node.platform != "linux" => node
                         .lan_ip
                         .as_deref()
@@ -1815,15 +1858,15 @@ impl Follower {
             } else {
                 false
             };
-            self.state.node_states.forget(&entry.key);
+            self.state.node_states.forget(&node);
             if was_on_lan {
-                refresh_cluster_lan_peers(&self.state, &entry.key);
+                refresh_cluster_lan_peers(&self.state, &node);
             }
             return;
         }
         let at = stored_at(&entry, Utc::now());
-        let (key, value) = (&entry.key, &entry.value);
-        apply_node_state_bytes(&self.state, key, value, at, queue_events, Over::Nats).await;
+        let (from, value) = ((node.as_str(), entry.key.as_str()), &entry.value);
+        apply_node_state_bytes(&self.state, from, value, at, queue_events, Over::Nats).await;
     }
 
     /// Subscribes to NATS connection advisories FIRST, then takes a CONNZ snapshot and reconciles
@@ -1840,7 +1883,7 @@ impl Follower {
         let raw = fetch_connz(&self.state.nats, self.connz_page).await?;
         let mut live: HashMap<String, Connections> = HashMap::new();
         for (conn, user, client_name, start) in raw {
-            if let Some(node) = resolve_main_node(&user, &client_name, true).await {
+            if let Some(node) = resolve_main_node(&user, &client_name).await {
                 live.entry(node).or_default().insert(conn, start);
             }
         }
@@ -2128,7 +2171,8 @@ pub fn answer_nodes(state: &AppState) {
         let state = app.clone();
         async move {
             let report: NodeState = crate::asks::read(&payload)?;
-            if report.node != node {
+            let id = db::node_ids::require(&node).await?.to_string();
+            if report.node != id {
                 let why = "the report is about another node";
                 return Err(orbit_bus_proto::Refusal::new(crate::asks::INVALID, why).into());
             }
@@ -2137,7 +2181,7 @@ pub fn answer_nodes(state: &AppState) {
             let over = Over::Bus {
                 connection: ask::state_connection(&payload),
             };
-            take_node_state(&state, &node, &payload, Utc::now(), true, over).await?;
+            take_node_state(&state, (&node, &id), &payload, Utc::now(), true, over).await?;
             Ok::<_, crate::asks::Failure>(())
         }
     });
@@ -2298,6 +2342,46 @@ pub async fn follow_bus(state: &AppState, bus: &Client, stop: impl Future<Output
     tokio::join!(follow, tell);
 }
 
+/// `event` with the node's name in place of its identity, by which the bus knows it. `names` keeps that of each node that came,
+/// so one that goes, or loses its place in the records first, goes at once. None for a node that is not in the records: the
+/// bus lets in only whom the Hub names, so it lost its place since.
+///
+/// # Errors
+/// The records cannot be read. The caller asks the bus anew, as the node would be left out otherwise.
+async fn named(
+    names: &mut HashMap<String, String>,
+    event: Event<OnBus>,
+) -> Result<Option<Event<OnBus>>, Error> {
+    let Event::Item(OnBus {
+        node: id,
+        connection_id,
+    }) = event
+    else {
+        return Ok(Some(event));
+    };
+    let node = match (connection_id, names.get(&id)) {
+        (None, Some(name)) => name.clone(),
+        (None, None) => return Ok(None),
+        (Some(_), _) => {
+            let name = match id.parse() {
+                Ok(id) => db::node_ids::name(id).await,
+                Err(_) => Ok(None),
+            };
+            let name = name.map_err(|error| {
+                tracing::warn!(node = %id, %error, "cannot look up a node on the message bus");
+                Error::Lost("the Hub cannot read its records".into())
+            })?;
+            let Some(name) = name else { return Ok(None) };
+            names.insert(id, name.clone());
+            name
+        }
+    };
+    Ok(Some(Event::Item(OnBus {
+        node,
+        connection_id,
+    })))
+}
+
 /// Follows until `stop`.
 async fn follow_feed(
     presence: &Presence,
@@ -2312,6 +2396,7 @@ async fn follow_feed(
         feed = bus.watch_presence() => feed?,
     };
     let mut view = BusView::new(connection(&status.borrow_and_update()));
+    let mut names = HashMap::new();
     loop {
         tokio::select! {
             // The Hub learns that it lost the bus before it learns anything over the next connection.
@@ -2323,8 +2408,11 @@ async fn follow_feed(
                 tell(view.connection(presence, now));
             }
             event = feed.next() => {
+                let Some(event) = named(&mut names, event?).await? else {
+                    continue;
+                };
                 let now = connection(&status.borrow());
-                tell(view.take(presence, event?, now));
+                tell(view.take(presence, event, now));
             }
         }
     }
@@ -2469,16 +2557,16 @@ mod tests {
             "orbit-agent websocket-apps"
         ));
         assert!(!is_main_agent_connection("beast", "orbit-agent-switch"));
-        // A node name has no space, so the firewall's confirmation can never be taken for a node's main connection.
-        assert!(!is_main_agent_connection(
-            "beast",
-            orbit_proto::firewall::confirm::CONNECTION
-        ));
-        assert!(!orbit_proto::is_subject_token(
-            orbit_proto::firewall::confirm::CONNECTION
-                .strip_prefix("orbit-agent ")
-                .unwrap()
-        ));
+        // A token has no space, so no other connection of the agent can be taken for a node's main one.
+        for purpose in orbit_proto::identity::PURPOSES {
+            let side = orbit_proto::identity::side_client("beast", purpose);
+            assert!(!is_main_agent_connection("beast", &side));
+            let named = side.strip_prefix("orbit-agent ").unwrap();
+            assert!(!orbit_proto::is_subject_token(named));
+        }
+        for side in orbit_proto::identity::UNNAMED_CLIENTS {
+            assert!(!is_main_agent_connection("beast", side));
+        }
         assert!(!is_main_agent_connection("beast", "orbit-hub"));
         assert!(!is_main_agent_connection("beast", ""));
 
@@ -2663,6 +2751,8 @@ mod tests {
             db::insert_node(node, node, &[], Utc::now()).await.unwrap();
             let key = format!("key of {node}");
             db::set_nats_key(node, &key).await.unwrap();
+            // On NATS its agent knows itself by the name. On the bus nobody does.
+            db::node_wire::test_legacy(node, None).await;
         }
         let _ = updates(state).await;
     }
@@ -2838,7 +2928,8 @@ mod tests {
         answer_nodes(&state);
         let mut agent = test_agent_state(seal::SealKey::generate().public());
         agent.ai_router_direct_ready = true;
-        let mut report = minimal_state("a", Some(uuid::Uuid::new_v4()), 0, Some(agent));
+        let id = db::node_ids::require("a").await.unwrap().to_string();
+        let mut report = minimal_state(&id, Some(uuid::Uuid::new_v4()), 0, Some(agent));
         let mut tell = async |over: Option<u8>, ready: bool| {
             report.seq += 1;
             report.observed_at = Utc::now();
@@ -2892,8 +2983,12 @@ mod tests {
         report.seq += 1;
         report.observed_at = Utc::now();
         report.agent.as_mut().unwrap().ai_router_direct_ready = true;
+        report.node = "a".into();
         let payload = serde_json::to_vec(&report).unwrap();
-        assert!(apply_node_state_bytes(&state, "a", &payload, Utc::now(), true, Over::Nats).await);
+        assert!(
+            apply_node_state_bytes(&state, ("a", "a"), &payload, Utc::now(), true, Over::Nats)
+                .await
+        );
         assert!(ready());
         // Another live connection keeps what was said over it.
         test_bus(&state, "a", Some(6)).await;
@@ -2918,7 +3013,7 @@ mod tests {
         };
         let put = async |report: &NodeState| {
             let payload = serde_json::to_vec(report).unwrap();
-            apply_node_state_bytes(&state, "a", &payload, Utc::now(), true, Over::Nats).await
+            apply_node_state_bytes(&state, ("a", "a"), &payload, Utc::now(), true, Over::Nats).await
         };
         let tell = async |node: &str, payload: Vec<u8>| {
             let answer = state.asks.test_ask(ask::STATE, node, payload).await;
@@ -2933,7 +3028,11 @@ mod tests {
             !state.presence.ai_router_direct_ready("a"),
             "not over the bus"
         );
-        let over_bus = report("over bus", 0, true);
+        let mut over_bus = report("over bus", 0, true);
+        let named = ask::state_report(&over_bus, &Id([1; 16]).to_string()).unwrap();
+        let refused = tell("a", named).await;
+        assert_eq!(refused, Err(crate::asks::INVALID.to_owned()), "by its name");
+        over_bus.node = db::node_ids::require("a").await.unwrap().to_string();
         let payload = ask::state_report(&over_bus, &Id([1; 16]).to_string()).unwrap();
         assert_eq!(tell("a", payload.clone()).await, Ok(()));
         assert_eq!(version(), "over bus");
@@ -3165,6 +3264,7 @@ mod tests {
         let now = Utc::now();
         db::insert_node("n1", "192.0.2.1", &[], now).await.unwrap();
         db::set_nats_key("n1", "UKEY1").await.unwrap();
+        db::node_wire::test_legacy("n1", None).await;
 
         let connect_payload = serde_json::to_vec(&json!({
             "server": {"id": "S1"},
@@ -3250,6 +3350,7 @@ mod tests {
             db::set_nats_key(node, &format!("key-{node}"))
                 .await
                 .unwrap();
+            db::node_wire::test_legacy(node, None).await;
             db::set_role(node, role, "active", now).await.unwrap();
         }
         let advisory = |node: &str, cid: u64| {
@@ -3398,7 +3499,7 @@ mod tests {
         old["seq"] = json!(2);
         old["capabilities"] = json!([orbit_proto::PRESENT_NAMES_CAPABILITY]);
         let old = serde_json::to_vec(&old).unwrap();
-        assert!(apply_node_state_bytes(&state, "n1", &old, now, true, Over::Nats).await);
+        assert!(apply_node_state_bytes(&state, ("n1", "n1"), &old, now, true, Over::Nats).await);
         assert_eq!(seen(&state), (false, None));
 
         // The updated agent can, and has yet to. Then an order pins the key while the agent runs on.
@@ -3419,6 +3520,7 @@ mod tests {
         let at = |seconds: i64| start + chrono::TimeDelta::seconds(seconds);
         db::insert_node("n1", "10.0.0.5", &[], start).await.unwrap();
         db::set_nats_key("n1", "key-n1").await.unwrap();
+        db::node_wire::test_legacy("n1", None).await;
         let mut agent = test_agent_state(seal::SealKey::generate().public());
         agent.ai_router_direct_ready = true;
         agent.version = "last-known".into();
@@ -3710,7 +3812,7 @@ mod tests {
         /// The broker half of `orbit-hub hub-rename`: during the rotation a real `nats-server` lets both of the Hub's
         /// users in directly, tells which connections still use the former one, sees the Agent under its node's name,
         /// and forgets a name nothing uses any more. A reload alone never changes the users.
-        #[tokio::test]
+        #[laravel::test(app = crate::testing::testing)]
         #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
         async fn live_nats_rotates_the_hub_user_and_forgets_a_renamed_node() {
             use crate::{bus::Bus, db::nats_user::Phase, nats_auth::tests::keys};
@@ -3721,6 +3823,10 @@ mod tests {
                     .await
             };
             let a = KeyPair::new_user();
+            for node in ["a", "b"] {
+                crate::testing::ensure_node(node).await;
+                db::node_wire::test_legacy(node, None).await;
+            }
             let legacy = Live::start(&[("a", &a)]).await;
             legacy.reload_authorization(&keys().in_phase(Phase::Admitted).server_config());
             assert!(connect(&legacy, Phase::Active).await.is_err());
@@ -3735,15 +3841,16 @@ mod tests {
             drop(former);
 
             let key = a.public_key();
-            let absent = await_agent(&hub, "a", &key, Duration::from_millis(300)).await;
+            let absent = await_agent(&hub, &["a".into()], &key, Duration::from_millis(300)).await;
             assert!(absent.is_err());
+            let a_tokens = ["a".into()];
             let (connected, _agent) = tokio::join!(
-                await_agent(&hub, "a", &key, Duration::from_secs(10)),
+                await_agent(&hub, &a_tokens, &key, Duration::from_secs(10)),
                 connect_main(&live, "a", &a)
             );
             connected.unwrap();
             // The same Agent under another name is not the renamed one.
-            let other = await_agent(&hub, "b", &key, Duration::from_millis(300)).await;
+            let other = await_agent(&hub, &["b".into()], &key, Duration::from_millis(300)).await;
             assert!(other.is_err());
 
             let bus = Bus::new(hub.clone(), "alt");
@@ -3757,8 +3864,14 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(bus.unfinished_orders("a").await.unwrap(), (1, 0));
-            let out = orbit_proto::object::out_bucket("alt", "a");
-            crate::objects::bucket(&hub, out.clone()).await.unwrap();
+            let own = [
+                orbit_proto::object::in_bucket("alt", "a"),
+                orbit_proto::object::out_bucket("alt", "a"),
+            ];
+            let other = orbit_proto::object::in_bucket("alt", "b");
+            for name in own.iter().chain([&other]) {
+                crate::objects::bucket(&hub, name.clone()).await.unwrap();
+            }
             let state = bucket(&hub, "alt").await.unwrap();
             for node in ["a", "b"] {
                 state.put(node, "{}".into()).await.unwrap();
@@ -3766,7 +3879,10 @@ mod tests {
             for _ in 0..2 {
                 bus.forget_node(&hub, "a").await.unwrap();
                 assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
-                assert!(js.get_object_store(&out).await.is_err());
+                for name in &own {
+                    assert!(js.get_object_store(name).await.is_err(), "{name}");
+                }
+                assert!(js.get_object_store(&other).await.is_ok());
                 assert!(state.entry("a").await.unwrap().is_none());
                 assert!(state.entry("b").await.unwrap().is_some());
             }
@@ -3787,6 +3903,7 @@ mod tests {
                     .await
                     .unwrap();
                 db::set_nats_key(node, &key.public_key()).await.unwrap();
+                db::node_wire::test_legacy(node, None).await;
             }
             s
         }
@@ -4099,11 +4216,13 @@ mod tests {
             until(&s.presence, Duration::from_secs(5), |p| !p.is_online("a")).await;
             assert!(s.presence.is_online("b"));
             let key = a.public_key();
-            let absent = await_agent(&live.hub, "a", &key, Duration::from_millis(300)).await;
+            let absent =
+                await_agent(&live.hub, &["a".into()], &key, Duration::from_millis(300)).await;
             assert!(absent.is_err());
+            let a_tokens = ["a".into()];
             let connected;
             (connected, main_a) = tokio::join!(
-                await_agent(&live.hub, "a", &key, Duration::from_secs(10)),
+                await_agent(&live.hub, &a_tokens, &key, Duration::from_secs(10)),
                 connect_main(&live, "a", &a)
             );
             connected.unwrap();
@@ -4118,9 +4237,14 @@ mod tests {
             let restarted = live.hub.server_info().server_id;
             assert_ne!(restarted, server);
             for (node, key) in [("a", &a), ("b", &b)] {
-                await_agent(&live.hub, node, &key.public_key(), Duration::from_secs(20))
-                    .await
-                    .unwrap();
+                await_agent(
+                    &live.hub,
+                    &[(*node).to_string()],
+                    &key.public_key(),
+                    Duration::from_secs(20),
+                )
+                .await
+                .unwrap();
             }
             // As the Hub's own client reports its reconnect.
             s.nats_connection.send_replace((1, true));
@@ -4342,7 +4466,7 @@ mod tests {
             assert!(store.get("a").await.unwrap().is_some());
             assert!(store.get("b").await.unwrap().is_some());
 
-            purge_node_state(&s, "a").await.unwrap();
+            purge_node_state(&s, &["a".into()]).await.unwrap();
             assert!(
                 store.get("a").await.unwrap().is_none(),
                 "purged node key must return nothing"

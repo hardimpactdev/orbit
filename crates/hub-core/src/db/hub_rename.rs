@@ -1,8 +1,8 @@
 //! The records `orbit-hub hub-rename` reads and writes: what stands in the way of the Hub's serving node taking another
 //! name, the rename itself, and what holds while it can still be undone.
 //!
-//! The node's name is a NATS subject and the agent's identity, so `node:update` refuses it for a node whose agent has
-//! connected (`node.rename_managed`). This is the one way around that, for the serving node alone and only while the Hub
+//! The node's name is a NATS subject and the agent's identity until the agent moved to `nodes.id` ([`super::node_wire`]), so
+//! `node:update` refuses it for a node whose agent has connected (`node.rename_managed`). This is the one way around that, for the serving node alone and only while the Hub
 //! is stopped.
 //!
 //! From [`begin`] to [`finish`] one row of `hub_rename` reserves the name the node does not have: a rollback needs it
@@ -280,6 +280,12 @@ pub async fn apply(
         // The reservation gives way to the node it was made for, and turns to the name the node leaves.
         sql("DELETE FROM hub_rename")?.statement().await?;
         node_settings::rename(node_ids::require(from).await?, to).await?;
+        // An agent that still knows itself by its node's name takes the new one from `ORBIT_NODE`. One that moved to its
+        // identity has no name on NATS, and gets none back (`db::node_wire`).
+        sql("UPDATE nodes SET legacy_wire_name = ?1 WHERE name = ?1 AND legacy_wire_name IS NOT NULL")?
+            .bind(to)
+            .statement()
+            .await?;
         hold(to, from, true).await?;
         if let Some(role) = role {
             sql("UPDATE node_roles SET role = ?2 WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND role IN (?3, ?4)")?

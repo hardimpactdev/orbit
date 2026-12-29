@@ -10,6 +10,7 @@ use orbit_bus_proto::ticket::CLOCK_SKEW;
 use sha2::{Digest as _, Sha256};
 
 use super::{Result, sql};
+use crate::node_id::NodeId;
 
 /// Has the Hub give the bus the records again once they are committed, whatever becomes of whoever changed them. Every event
 /// of a node does the same ([`crate::realtime`]); a change of who may use the bus without one calls this.
@@ -72,29 +73,34 @@ fn generation(context: &[u8], parts: &[Option<&str>]) -> Generation {
 }
 
 /// The nodes that may connect, those that hold a key, and which of their certificates count.
-pub async fn nodes() -> Result<BTreeMap<String, Generation>> {
-    let rows = sql("SELECT name, nats_key FROM nodes WHERE nats_key IS NOT NULL")?
+pub async fn nodes() -> Result<BTreeMap<NodeId, Generation>> {
+    let rows = sql("SELECT id, nats_key FROM nodes WHERE nats_key IS NOT NULL")?
         .select()
         .await?;
     rows.iter()
-        .map(|row| Ok((row.try_get(0)?, node_generation(&row.try_get::<String>(1)?))))
+        .map(|row| {
+            let key: String = row.try_get(1)?;
+            Ok((NodeId::read(row, 0)?, node_generation(&key)))
+        })
         .collect()
 }
 
-/// Whether `generation` is the one of the key that the records have for `node` now.
-pub async fn holds(node: &str, generation: &Generation) -> Result<bool> {
-    let key = sql("SELECT nats_key FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL")?
-        .bind(node)
-        .scalar::<String>()
+/// The name of `node`, if `generation` is the one of the key that the records have for it now.
+pub async fn holds(node: NodeId, generation: &Generation) -> Result<Option<String>> {
+    let row = sql("SELECT name, nats_key FROM nodes WHERE id = ?1 AND nats_key IS NOT NULL")?
+        .bind(node.to_string())
+        .select_one()
         .await?;
-    Ok(key.is_some_and(|key| node_generation(&key) == *generation))
+    let Some(row) = row else { return Ok(None) };
+    let (name, key): (String, String) = (row.try_get(0)?, row.try_get(1)?);
+    Ok((node_generation(&key) == *generation).then_some(name))
 }
 
 /// The nodes whose person's app may hear the Hub's notices: the serving host and those with a grant to it.
-pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, User>> {
+pub async fn users(serving: Option<&str>) -> Result<BTreeMap<NodeId, User>> {
     // A node that is being removed keeps its agent until the end, and its person's app nothing.
     let rows = sql(
-        "SELECT n.name, n.wireguard_public_key, coalesce(n.wireguard_ip, n.host), n.created_at, a.created_at
+        "SELECT n.id, n.wireguard_public_key, coalesce(n.wireguard_ip, n.host), n.created_at, a.created_at
          FROM nodes n LEFT JOIN node_access a ON a.consumer = n.id AND a.serving = (SELECT id FROM nodes WHERE name = ?1)
          WHERE (n.name = ?1 OR a.consumer IS NOT NULL)
            AND n.id NOT IN (SELECT node FROM node_removals)",
@@ -110,7 +116,7 @@ pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, User>> {
                 machine: machine_generation(key?.as_deref(), address?.as_deref(), &created),
                 granted: row.try_get(4)?,
             };
-            Ok((row.try_get(0)?, user))
+            Ok((NodeId::read(row, 0)?, user))
         })
         .collect()
 }
@@ -173,17 +179,17 @@ pub async fn ticketed_at(node: &str, now: DateTime<Utc>) -> Result<Vec<String>> 
 }
 
 /// Notes that `bus` confirmed a list on which only the tickets count that `admits` names, by node and generation.
-pub async fn confirmed(bus: &Endpoint, admits: impl Fn(&str, &str) -> bool) -> Result<()> {
+pub async fn confirmed(bus: &Endpoint, admits: impl Fn(NodeId, &str) -> bool) -> Result<()> {
     let bus = bus.to_string();
-    let rows = sql("SELECT (SELECT name FROM nodes WHERE id = node), generation FROM bus_tickets WHERE bus = ?1")?
+    let rows = sql("SELECT node, generation FROM bus_tickets WHERE bus = ?1")?
         .bind(&bus)
         .select()
         .await?;
     for row in rows {
-        let (node, generation): (String, String) = (row.try_get(0)?, row.try_get(1)?);
-        if !admits(&node, &generation) {
-            sql("DELETE FROM bus_tickets WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND bus = ?2 AND generation = ?3")?
-                .bind(&node)
+        let (node, generation): (NodeId, String) = (NodeId::read(&row, 0)?, row.try_get(1)?);
+        if !admits(node, &generation) {
+            sql("DELETE FROM bus_tickets WHERE node = ?1 AND bus = ?2 AND generation = ?3")?
+                .bind(node.to_string())
                 .bind(&bus)
                 .bind(&generation)
                 .delete()
@@ -278,14 +284,15 @@ mod tests {
         let now = Utc::now();
         db::insert_node("mini", "10.0.0.5", &[], now).await.unwrap();
         db::set_nats_key("mini", "first").await.unwrap();
-        let first = nodes().await.unwrap()["mini"];
+        let id = db::node_ids::require("mini").await.unwrap();
+        let first = nodes().await.unwrap()[&id];
         assert_eq!(first, node_generation("first"));
         assert!(certified("mini", "first", None, now).await.unwrap());
         let noted = certified_at("mini").await.unwrap();
         assert!(noted.is_some());
 
         db::set_nats_key("mini", "second").await.unwrap();
-        assert_ne!(nodes().await.unwrap()["mini"], first);
+        assert_ne!(nodes().await.unwrap()[&id], first);
         assert!(!certified("mini", "first", None, now).await.unwrap());
         db::access::set_address("mini", Some("10.44.0.5"))
             .await
@@ -314,11 +321,18 @@ mod tests {
             .await
             .unwrap();
         let held = users(Some("serving")).await.unwrap();
-        assert!(held.keys().eq(["laptop", "serving"]));
+        let laptop = db::node_ids::require("laptop").await.unwrap();
+        let serving = db::node_ids::require("serving").await.unwrap();
+        assert_eq!(
+            held.keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [laptop, serving].into()
+        );
         assert!(users(None).await.unwrap().is_empty());
 
         // Each part of its identity ends the tickets it had.
-        let mut seen = vec![held["laptop"].clone()];
+        let mut seen = vec![held[&laptop].clone()];
         for change in [
             "UPDATE nodes SET wireguard_public_key = 'another' WHERE name = 'laptop'",
             "UPDATE nodes SET wireguard_ip = '10.44.0.9' WHERE name = 'laptop'",
@@ -326,7 +340,7 @@ mod tests {
             "UPDATE node_access SET created_at = '2030-01-01T00:00:00Z' WHERE consumer = (SELECT id FROM nodes WHERE name = 'laptop')",
         ] {
             db::sql(change).unwrap().statement().await.unwrap();
-            let now = users(Some("serving")).await.unwrap()["laptop"].clone();
+            let now = users(Some("serving")).await.unwrap()[&laptop].clone();
             assert!(!seen.contains(&now), "{change}");
             seen.push(now);
         }

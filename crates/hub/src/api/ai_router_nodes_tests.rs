@@ -240,6 +240,8 @@ async fn credentials(name: &str, nats_key: &KeyPair) -> SealKey {
         .unwrap();
     let seal = SealKey::generate();
     db::record_seal_key(name, &seal.public()).await.unwrap();
+    // The fixtures' agents talk under the node's name, as those from before the identities do.
+    db::node_wire::test_legacy(name, None).await;
     seal
 }
 
@@ -794,11 +796,8 @@ impl Following {
             change(state);
         })
         .create();
-        let (options, connection) = connection_options(
-            nats_key.seed().unwrap(),
-            orbit_proto::subject::inbox("first"),
-            Arc::default(),
-        );
+        let (options, connection) =
+            connection_options(nats_key.seed().unwrap(), "first", Arc::default());
         let client = options.connect(&live.url).await.unwrap();
         Self {
             live,
@@ -837,6 +836,7 @@ impl Following {
         db::record_seal_key("first", &agent.seal_key("first"))
             .await
             .unwrap();
+        db::node_wire::test_legacy("first", None).await;
         let seal = Arc::clone(agent);
         self.follow_with(self.connection.clone(), move |sealed| {
             String::from_utf8(seal.open_sealed("first", sealed)?).ok()
@@ -2375,6 +2375,7 @@ async fn live_nats_a_node_keeps_its_way_to_the_router_while_the_hub_is_away() {
 
 /// Whether the node on the bus gets what `ask` stands for, and its state.
 async fn over_bus(agent: &orbit_bus_client::Client, node: &str) -> (bool, AccessState) {
+    let node = &crate::live_bus::identity(node).await;
     let subject = |what| orbit_bus_proto::fleet::to_hub(what, node);
     let forwards = subject(orbit_proto::ask::MODEL_FORWARDING);
     let forwards = agent.call(&forwards, Vec::new().into(), LIMIT).await;
@@ -2394,7 +2395,7 @@ async fn over_bus(agent: &orbit_bus_client::Client, node: &str) -> (bool, Access
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_the_switch_reaches_the_bus_while_nats_is_away() {
-    use crate::live_bus::{LiveBus, eventually};
+    use crate::live_bus::{LiveBus, eventually, identity};
     use orbit_ai_forwarder::{activation_changed, activation_subject};
     use orbit_bus_client::client::{Delivery, Event};
 
@@ -2412,7 +2413,10 @@ async fn live_nats_the_switch_reaches_the_bus_while_nats_is_away() {
             .unwrap();
         let agent = bus.join(&s, "first").await;
         let mut notices = agent
-            .subscribe("node.first.notice.model-access")
+            .subscribe(&format!(
+                "node.{}.notice.model-access",
+                identity("first").await
+            ))
             .await
             .unwrap();
         let mut heard = async || {
