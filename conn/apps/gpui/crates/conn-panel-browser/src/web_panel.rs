@@ -1521,6 +1521,9 @@ impl WebPanelHost {
                 let tab_key = api_toolbar_tab_key(&context);
                 let root = context.workspace_root.clone().map(std::path::PathBuf::from);
                 let toolbar_clip = card_clip.clone();
+                // The API Client only. Its old id `api` resolves to it before it mounts, unless
+                // another panel is registered as `api`.
+                let docked = config.id == super::addons::API_CLIENT_ADDON_ID;
                 let toolbar = cx.new(|cx| {
                     let mut bar = WebToolbar::new(
                         tokens.clone(),
@@ -1529,6 +1532,9 @@ impl WebPanelHost {
                         cx,
                     )
                     .with_frame_corners(move |bounds| toolbar_clip.frame_corners(bounds));
+                    if docked {
+                        bar = bar.docked();
+                    }
                     bar.set_tab_key(&tab_key, cx);
                     bar.set_project_root(root, cx);
                     bar
@@ -3978,7 +3984,10 @@ impl Render for WebPanelHost {
         let load_failure = self.render_load_failure(cx);
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let (Some(toolbar), Some(area)) = (&self.laravel_toolbar, &self.toolbar_area) {
-            let bar = toolbar.read(cx).is_visible().then(|| toolbar.clone());
+            let bar = toolbar
+                .read(cx)
+                .is_visible()
+                .then(|| WebToolbar::element(toolbar, cx));
             let area = area.clone();
             return v_flex()
                 .relative()
@@ -3990,24 +3999,24 @@ impl Render for WebPanelHost {
                         .min_h_0()
                         .w_full()
                         .child(self.surface.clone())
-                        .children(load_failure),
+                        .children(load_failure)
+                        .child(
+                            gpui_kit::canvas(
+                                move |bounds, _window, _cx| {
+                                    area.set(Some(conn_web::Rect {
+                                        x: f32::from(bounds.origin.x),
+                                        y: f32::from(bounds.origin.y),
+                                        width: f32::from(bounds.size.width),
+                                        height: f32::from(bounds.size.height),
+                                    }));
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
                 )
                 .children(bar)
-                .child(
-                    gpui_kit::canvas(
-                        move |bounds, _window, _cx| {
-                            area.set(Some(conn_web::Rect {
-                                x: f32::from(bounds.origin.x),
-                                y: f32::from(bounds.origin.y),
-                                width: f32::from(bounds.size.width),
-                                height: (f32::from(bounds.size.height) - 48.0).max(0.0),
-                            }));
-                        },
-                        |_, (), _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
                 .into_any_element();
         }
         div()

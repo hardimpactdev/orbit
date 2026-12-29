@@ -405,6 +405,120 @@ fn a_session_the_service_ends_replaces_only_its_own_view(cx: &mut TestAppContext
     );
 }
 
+/// Panels one above the other, each 300px high.
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+struct Stack(Vec<Entity<WebPanelHost>>);
+
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+impl Render for Stack {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        div().size_full().children(
+            self.0
+                .iter()
+                .map(|host| div().w_full().h(gpui_kit::px(300.0)).child(host.clone())),
+        )
+    }
+}
+
+/// The API panel docks its toolbar with the panel bars' controls, under what its page keeps of
+/// the panel. Another panel with the same bridge has the bar it had.
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+#[gpui_kit::test]
+fn only_the_api_panel_docks_its_toolbar(cx: &mut TestAppContext) {
+    use super::super::addons;
+    use conn_panel_service_proto::{ApiHeader, ApiResponse, BodyEncoding};
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    let service = AutoService::new();
+    install(cx, &service, None);
+    // Two registrations: the API Client, and a panel of its own that is called `api`.
+    let row = |id: &str| {
+        json!({"id": id, "driver": "orbit", "url": format!("https://{id}.orbit.test/"),
+               "capabilities": ["api.send"]})
+    };
+    let mounted = |rows: Value| {
+        let section =
+            conn_desktop::orbit::parse_profile_panels(&json!({"schema": 2, "items": rows}))
+                .unwrap_or_else(|| panic!("a profile"));
+        let addons = addons::load_profile_addons(Some(&section), &section.orbit_descriptors());
+        // What a reference to the old id `api` reaches.
+        let panel = addons::find_addon(addons::LEGACY_API_PANEL_ID, &addons);
+        let panel = panel.unwrap_or_else(|| panic!("a panel"));
+        WebPanelConfig::for_addon(panel)
+    };
+    let temp = tempfile::tempdir().unwrap_or_else(|err| panic!("a folder: {err}"));
+    let _user = addons::set_test_panels_dir(temp.path().to_path_buf());
+    let client = mounted(json!([row(addons::API_CLIENT_ADDON_ID)]));
+    let other = mounted(json!([row(addons::API_CLIENT_ADDON_ID), row("api")]));
+    assert_eq!(client.id, addons::API_CLIENT_ADDON_ID, "the alias");
+    assert_eq!(other.id, "api", "claimed by its own registration");
+    let (_window, hosts) = mount(
+        cx,
+        vec![
+            (client, context("env:a")),
+            (other, context("env:a")),
+            (plain_panel(), context("env:a")),
+        ],
+    );
+    let stacked = hosts.clone();
+    let window = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+            cx.new(|_| Stack(stacked))
+        })
+        .unwrap_or_else(|err| panic!("window: {err}"))
+        .0
+    });
+    let bars = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find_all_by_label("Laravel toolbar")
+                .iter()
+                .map(|bar| {
+                    let bounds = bar.bounds();
+                    (f32::from(bounds.top()), f32::from(bounds.bottom()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|err| panic!("frame: {err}"))
+    };
+    assert_eq!(bars(cx), [], "nothing before a response has data");
+    for host in &hosts {
+        let response = ApiResponse {
+            error: None,
+            status: 200,
+            status_text: "OK".to_owned(),
+            url: "https://app.test/posts".to_owned(),
+            headers: vec![ApiHeader {
+                name: "x-toolbar".to_owned(),
+                value: "eyJyZXF1ZXN0X2lkIjoicjEiLCJwcm9maWxlciI6e30sInJlcXVlc3QiOnsibWV0aG9kIjoiR0VUIiwidXJpIjoiL3Bvc3RzIiwicm91dGVfbmFtZSI6InBvc3RzLmluZGV4In0sInJlc3BvbnNlIjp7InN0YXR1c19jb2RlIjoyMDB9fQ==".to_owned(),
+            }],
+            body: String::new(),
+            body_encoding: BodyEncoding::Text,
+            size: 0,
+            truncated: false,
+            duration_ms: 1.0,
+        };
+        host.update(cx, |host, cx| {
+            host.api_response_observed(
+                "GET".to_owned(),
+                "https://app.test/posts".to_owned(),
+                response,
+                cx,
+            );
+        });
+    }
+    assert_eq!(bars(cx), [(263.0, 300.0), (552.0, 600.0)]);
+    let area = hosts[0].read_with(cx, |host, _| {
+        host.toolbar_area.as_ref().and_then(|a| a.get())
+    });
+    let area = area.unwrap_or_else(|| panic!("the page's area"));
+    assert_eq!(
+        (area.y, area.height),
+        (0.0, 263.0),
+        "what the flyout may cover"
+    );
+}
+
 #[cfg(feature = "panel-api")]
 #[gpui_kit::test]
 fn an_ambiguous_requests_scope_replaces_only_that_panels_session_and_view(cx: &mut TestAppContext) {

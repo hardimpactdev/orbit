@@ -46,7 +46,7 @@ The shared [shell token implementation](../../../crates/conn-theme/src/tokens.rs
 | `--shell-highlight` | `fg` @ 8% alpha (light: 6%) | Hover/selected pills, settings groups, raised `Kbd` |
 | `--shell-tile` | `mix(sidebar 80%, fg)` | Empty-state icon tiles |
 | `--shell-tile-border` | `mix(sidebar 92%, fg)` | Empty-state icon tile border |
-| `--shell-field` | `mix(sidebar 92%, fg)` | Soft search & browser address fields |
+| `--shell-field` | `mix(sidebar 92%, fg)` | Soft search fields; the fill of docked bar controls (light: `surface`) |
 | `--shell-control` | `mix(sidebar 91%, fg)` | `ToolbarGroup` fill, soft field hover |
 | `--shell-divider` | `mix(sidebar 89%, fg)` | Dividers inside cards, panel splits, list rows |
 | `--shell-divider-header` | `mix(sidebar 82%, fg)` | Header-height dividers, soft field & `ToolbarGroup` borders |
@@ -76,7 +76,8 @@ The shared [shell token implementation](../../../crates/conn-theme/src/tokens.rs
 ## 4. Controls & Shared Components
 
 - **`ToolbarGroup`:** Height `32px` (`h-8`), pill radius (`9999px` — controlled by one `--toolbar-radius` token), `3px` inner padding holding `24px` ghost icon/label buttons, `--shell-control` fill, `--shell-divider-header` border, `8px` gap between adjacent groups. Pressed toggles keep no fill and brighten their icon to `foreground` (never blue).
-- **Soft fields (Files search, Browser address bar):** Height `32px` (`h-8`), `--toolbar-radius`, `--shell-field` fill, `--shell-divider-header` border, leading search/globe icon, `13px` text.
+- **Docked bars (Browser, the Orbit toolbar under a page and under the API panel):** `chrome::bar`, the lab's `PanelBar`. `28px` containers with `10px` corners, `4px` from the edges and from each other; what reacts inside is `24px` with `8px` corners; `13px` text (the Orbit toolbar `12px`), `16px` icons (`14px`). A bar is `36px` plus a `1px` line on the side of the page, `chrome::BAR_HEIGHT_PX`. A surface opts in: every other bar keeps `ToolbarGroup`. Below `672px` the Orbit toolbar leaves out the versions; metrics without room go whole, the last one first, and Orbit always stays; below `400px` a route's name is cut at 12 characters.
+- **Soft fields (Files search):** Height `32px` (`h-8`), `--toolbar-radius`, `--shell-field` fill, `--shell-divider-header` border, leading search/globe icon, `13px` text.
 - **Shell header action buttons:** `28px` buttons inside the `44px` header use `8px` corner radius (`TAB_RADIUS_PX`), matching panel tabs (`Hide`/`Show sidebar`, `Settings`, `Thread details`, `Toggle terminal`, `Toggle right panel`, `Maximize / Restore`, `+` Add tab, and Route switcher). Panel-body buttons keep `CONTROL_RADIUS_PX` (`6px`), search-pill `Filter`/`New thread` stay `rounded_full()`, and tab close `×` stays `4px`.
 - **Switches:** Pill track (`9999px`), checked color `--switch-on`, concentric thumb.
 - **Key caps (`Kbd`):** Raised style using `--shell-highlight` fill and light text.
