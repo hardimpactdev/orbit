@@ -139,6 +139,9 @@
 .lab-db-editor {
   --row: 18px;
   --row-inset: 9px;
+  /* 1px lower than centred: so it shares the baseline of the tables' search in the Mac's system font, which
+     stands that much lower than a stand-in font measures. */
+  --row-drop: 1px;
   position: relative;
   display: flex;
   flex: 0 1 auto;
@@ -151,7 +154,7 @@
 .lab-db-editor > :is(pre, textarea) {
   box-sizing: border-box;
   margin: 0;
-  padding: var(--row-inset) var(--db-text-x);
+  padding: calc(var(--row-inset) + var(--row-drop)) var(--db-text-x) calc(var(--row-inset) - var(--row-drop));
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 4;
@@ -178,7 +181,7 @@
   min-height: 0;
   max-height: calc(12 * var(--row) + 2 * var(--row-inset));
   /* The cursor's row keeps the space under it also where the query scrolls. */
-  scroll-padding-block: var(--row-inset);
+  scroll-padding-block: calc(var(--row-inset) + var(--row-drop)) calc(var(--row-inset) - var(--row-drop));
   border: 0;
   border-radius: 0;
   outline: 0;
