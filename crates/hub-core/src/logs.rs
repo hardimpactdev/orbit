@@ -1,17 +1,25 @@
-//! Live logs: `instance:logs` and `process:logs` with `follow=true` stream over one HTTP response.
+//! Live logs: `instance:logs` and `process:logs` with `follow=true` stream over one HTTP response, from the transport that
+//! reaches the node when the log opens ([`crate::presence::Presence::transport`]). A log never changes to the other one.
 //!
-//! The Hub keeps every node's open streams here. Opening, renewing and closing a stream sends the node its whole list
+//! On the message bus ([`over_bus`]) each is one live log of the node (`node.<node>.log`), which the node ends when the Hub
+//! leaves it. A client that reads slowly slows the source down. One that takes nothing for [`STALL`] loses the log, as what
+//! waits for it takes room on the Hub's connection to the bus and on the node's: the Hub follows at most [`MAX_FOLLOWS`] at once,
+//! and [`MAX_NODE_FOLLOWS`] of one node. A log that breaks off, because the node or the bus went away, ends with a `log.ended` of
+//! the Hub's own.
+//!
+//! On NATS the Hub keeps every node's open streams here. Opening, renewing and closing a stream sends the node its whole list
 //! (`log.streams_apply`); while a stream is open its relay sends the list again every [`RENEW`], since the agent ends
 //! every stream after 60 seconds without one. The agent publishes each stream's frames on `<prefix>.logs.<node>.<stream>`;
 //! the relay redacts them again against the stored environment values and writes one JSON frame per line
-//! (`application/x-ndjson`). A `log.ended` frame, or the client closing the response, ends the stream.
+//! (`application/x-ndjson`). A `log.ended` frame, or the client closing the response, ends the stream. So does the node's move to
+//! the bus ([`moved`]): its agent may be on NATS no more, and nobody would tell.
 //!
 //! Replaces Orbit's log-stream leases (`OpenLogStreamAction`, `RenewLogStreamAction`, `CloseLogStreamAction`): the HTTP
 //! response is the lease, so there are no log-stream endpoints.
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::{
@@ -20,18 +28,73 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::StreamExt as _;
+use orbit_bus_client::Error;
+use orbit_bus_client::client::LogReader;
+use orbit_bus_client::link::{CONNECTION_WINDOW, STREAM_WINDOW};
+use orbit_bus_proto::{code, fleet};
 use orbit_proto::action;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 
+use crate::bus_link::HUB_WINDOW;
+use crate::bus_orders::reason;
+use crate::presence::Transport;
 use crate::{AppState, api::ApiError, operations, redact};
 
 /// How often an open stream's list is sent again; the agent ends every stream after 60 s without one.
-pub const RENEW: Duration = Duration::from_secs(15);
+pub const RENEW: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-fixtures")) {
+    1
+} else {
+    15
+});
+/// The live logs the Hub follows over the message bus at once. All of them may stand still, and the rest of its connection
+/// goes on.
+pub const MAX_FOLLOWS: usize = 16;
+const _: () = assert!(MAX_FOLLOWS * STREAM_WINDOW < HUB_WINDOW);
+/// Those of one node. Its agent sends all of them, and every answer to a call, over one connection to the bus, which has less room
+/// than the Hub's.
+pub const MAX_NODE_FOLLOWS: usize = 6;
+const _: () = assert!(MAX_NODE_FOLLOWS * STREAM_WINDOW < CONNECTION_WINDOW);
+/// How long a client may take none of its log.
+const STALL: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-fixtures")) {
+    6
+} else {
+    30
+});
+/// How long a node may take to open a log over the message bus, or to refuse it.
+const OPEN: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-fixtures")) {
+    3
+} else {
+    30
+});
 
-/// The open streams of every node: node → stream id → the stream's entry in `log.streams_apply`.
+/// The streams that are open over NATS, and the room for logs over the message bus.
 #[derive(Clone, Default)]
-pub struct Streams(Arc<Mutex<HashMap<String, BTreeMap<String, Value>>>>);
+pub struct Streams {
+    /// Of every node: node → stream id → the stream's entry in `log.streams_apply`.
+    open: Arc<Mutex<HashMap<String, BTreeMap<String, Value>>>>,
+    /// How many logs of each node the Hub follows over the message bus.
+    follows: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// The room of one log over the message bus. Dropped, it is free again.
+struct Slot {
+    streams: Streams,
+    node: String,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut follows = self.streams.follows();
+        if let Some(count) = follows.get_mut(&self.node) {
+            *count -= 1;
+            if *count == 0 {
+                follows.remove(&self.node);
+            }
+        }
+    }
+}
 
 struct Viewer {
     streams: Streams,
@@ -47,7 +110,33 @@ impl Drop for Viewer {
 
 impl Streams {
     fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, BTreeMap<String, Value>>) -> T) -> T {
-        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&mut self.open.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn follows(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.follows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Room for one more log of `node` over the message bus.
+    fn slot(&self, node: &str) -> Result<Slot, ApiError> {
+        let mut follows = self.follows();
+        let of_node = follows.get(node).copied().unwrap_or_default();
+        let full = if of_node >= MAX_NODE_FOLLOWS {
+            format!("The Hub follows {MAX_NODE_FOLLOWS} live logs of node {node} already.")
+        } else if follows.values().sum::<usize>() >= MAX_FOLLOWS {
+            format!("The Hub follows {MAX_FOLLOWS} live logs already.")
+        } else {
+            follows.insert(node.to_owned(), of_node + 1);
+            return Ok(Slot {
+                streams: self.clone(),
+                node: node.to_owned(),
+            });
+        };
+        Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "log.limit",
+            format!("{full} Close one and try again."),
+        ))
     }
 
     fn add(&self, node: &str, id: &str, entry: Value) {
@@ -79,10 +168,21 @@ impl Streams {
     }
 }
 
-/// Sends the node its whole list of open streams.
+/// Returns once `node` is on the message bus, whatever NATS has: a stream over NATS ends then. A node that is away for a moment is
+/// not.
+async fn moved(state: &AppState, node: &str) {
+    let mut changes = state.presence.changes();
+    while state.presence.transport(node) != Some(Transport::Bus) {
+        if changes.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Sends the node its whole list of open streams. They are on NATS, so the list never goes anywhere else.
 async fn apply(state: &AppState, node: &str) -> crate::operations::JobResult {
     let streams = state.log_streams.list(node);
-    operations::send_action(
+    operations::send_action_over_nats(
         state,
         node,
         action::LOG_STREAMS_APPLY,
@@ -121,6 +221,9 @@ pub async fn follow(
     values: Vec<String>,
     failed: &'static str,
 ) -> Result<Response, ApiError> {
+    if state.presence.transport(node) == Some(Transport::Bus) {
+        return over_bus(state, node, &source, lines, values, failed).await;
+    }
     let id = stream_id();
     let subject = orbit_proto::subject::log_stream(&state.subject_prefix, node, &id);
     // Subscribed and flushed before the agent hears of the stream, so its first lines are not missed.
@@ -160,9 +263,16 @@ pub async fn follow(
         node: node.to_owned(),
         id: id.clone(),
     };
-    let out = apply(state, node)
-        .await
-        .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, failed, error.to_string()))?;
+    let out = tokio::select! {
+        biased;
+        () = moved(state, node) => {
+            let why = "the node just moved to the message bus; try again";
+            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", why));
+        }
+        out = apply(state, node) => out,
+    };
+    let out =
+        out.map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, failed, error.to_string()))?;
     if let Some(r) = out["refused"]
         .as_array()
         .and_then(|r| r.iter().find(|r| r["id"] == id.as_str()))
@@ -183,39 +293,166 @@ pub async fn follow(
     let node = node.to_owned();
     laravel::task::spawn(async move {
         let mut renew = tokio::time::interval_at(tokio::time::Instant::now() + RENEW, RENEW);
-        loop {
-            tokio::select! {
-                frame = frames.next() => {
-                    let Some(frame) = frame else { break };
-                    let Some((line, ended)) = relay_frame(&frame.payload, &values) else { continue };
-                    if tx.send(Bytes::from(line)).await.is_err() || ended {
-                        break;
+        let relayed = async {
+            loop {
+                tokio::select! {
+                    frame = frames.next() => {
+                        let Some(frame) = frame else { break };
+                        let Some((line, ended)) = relay_frame(&frame.payload, &values) else { continue };
+                        if tx.send(Bytes::from(line)).await.is_err() || ended {
+                            break;
+                        }
                     }
-                }
-                _ = renew.tick() => {
-                    if let Err(err) = apply(&relay, &node).await {
-                        tracing::warn!(%err, %node, stream = %id, "log stream renew failed");
+                    _ = renew.tick() => {
+                        if let Err(err) = apply(&relay, &node).await {
+                            tracing::warn!(%err, %node, stream = %id, "log stream renew failed");
+                        }
                     }
+                    () = tx.closed() => break,
                 }
-                () = tx.closed() => break,
             }
-        }
+        };
+        // Beside all of it: a client that does not read, or an order that nobody answers any more, holds up the relay.
+        let moved = tokio::select! {
+            biased;
+            () = self::moved(&relay, &node) => true,
+            () = relayed => false,
+        };
         drop(viewer);
-        if let Err(err) = apply(&relay, &node).await {
+        if moved {
+            // An agent that is still on NATS ends its streams by itself, as nobody renews them.
+            tracing::info!(%node, stream = %id, "a live log on NATS ended with the node's move to the message bus");
+            let _ = timeout(STALL, tx.send(broke_off(Some(&id)).into())).await;
+            return;
+        }
+        // Nobody answers it any more once the node moved.
+        let closed = tokio::select! {
+            biased;
+            () = self::moved(&relay, &node) => return,
+            closed = apply(&relay, &node) => closed,
+        };
+        if let Err(err) = closed {
             tracing::warn!(%err, %node, stream = %id, "log stream close failed");
         }
     });
-    let body = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|b| (Ok::<_, Infallible>(b), rx))
+    Ok(answer(rx))
+}
+
+/// The last line of a log that ended without one of the node's own.
+fn broke_off(stream: Option<&str>) -> String {
+    let mut data = json!({"reason": "source_unavailable"});
+    if let Some(stream) = stream {
+        data["stream"] = stream.into();
+    }
+    format!("{}\n", json!({"event": "log.ended", "data": data}))
+}
+
+/// The response that carries `lines` until nobody sends one any more.
+fn answer(lines: mpsc::Receiver<Bytes>) -> Response {
+    let body = futures::stream::unfold(lines, |mut lines| async move {
+        lines.recv().await.map(|b| (Ok::<_, Infallible>(b), lines))
     });
-    Ok((
+    (
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
             (header::CACHE_CONTROL, "no-store"),
         ],
         Body::from_stream(body),
     )
-        .into_response())
+        .into_response()
+}
+
+/// Why the node opened no stream on the message bus: its own reason, or that it is away. The reason may quote what a command
+/// printed, so it is redacted as the lines are.
+fn refused(error: &Error, values: &[String], failed: &'static str) -> ApiError {
+    let away = |why: &str| {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        ApiError::new(status, "node.unavailable", format!("message bus: {why}"))
+    };
+    let Error::Refused(refusal) = error else {
+        return away(reason(error));
+    };
+    let said = redact::log_text(&refusal.message, values);
+    match refusal.code.as_str() {
+        code::NO_SERVICE | code::SERVICE_LOST => away(reason(error)),
+        "process.target_inactive" => ApiError::conflict("process.target_inactive", said),
+        "log.limit" => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "log.limit", said),
+        _ => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            failed,
+            format!("the node refused the stream: {said}"),
+        ),
+    }
+}
+
+/// [`follow`] over the message bus. Everything the log holds goes with its reader: the slot, the task and, over the bus, the
+/// source on the node.
+async fn over_bus(
+    state: &AppState,
+    node: &str,
+    source: &Value,
+    lines: u32,
+    values: Vec<String>,
+    failed: &'static str,
+) -> Result<Response, ApiError> {
+    let slot = state.log_streams.slot(node)?;
+    let request = json!({"lines": lines, "source": source}).to_string();
+    let subject = fleet::to_node(node, fleet::LOG);
+    // The node answers a stream it opened with an empty frame first, so a refusal is this request's answer.
+    let open = async {
+        let mut log = state.bus_link.open_log(&subject, request.into()).await?;
+        let opened = log.next().await?;
+        Ok::<_, Error>((log, opened.is_some()))
+    };
+    let (log, opened) = timeout(OPEN, open)
+        .await
+        .map_err(|_| {
+            let why = format!("node {node} did not answer within {}s", OPEN.as_secs());
+            ApiError::new(StatusCode::BAD_GATEWAY, failed, why)
+        })?
+        .map_err(|error| refused(&error, &values, failed))?;
+    let (lines, body) = mpsc::channel(1);
+    if opened {
+        let node = node.to_owned();
+        laravel::task::spawn(async move {
+            // Dropped the other way round: the log leaves the connections before another one takes its room.
+            let _slot = slot;
+            let mut log = log;
+            // There is room only once the client took the line before, however quiet the source is.
+            while let Ok(Ok(room)) = timeout(STALL, lines.reserve()).await {
+                let next = tokio::select! {
+                    next = next_line(&mut log, &node, &values) => next,
+                    () = lines.closed() => None,
+                };
+                let Some((line, ended)) = next else { return };
+                room.send(Bytes::from(line));
+                if ended {
+                    return;
+                }
+            }
+        });
+    }
+    Ok(answer(body))
+}
+
+/// The next line for the client, and whether it is the last. A log that breaks off ends with a `log.ended` of the Hub's own, so
+/// the client can tell it from one that is only quiet.
+async fn next_line(log: &mut LogReader, node: &str, values: &[String]) -> Option<(String, bool)> {
+    loop {
+        match log.next().await {
+            Ok(Some(frame)) => {
+                if let Some(line) = relay_frame(&frame, values) {
+                    return Some(line);
+                }
+            }
+            Ok(None) => return None,
+            Err(error) => {
+                // Not what the node said: that may quote the log.
+                tracing::info!(%node, why = reason(&error), "a live log broke off");
+                return Some((broke_off(None), true));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -263,5 +500,33 @@ mod tests {
             json!({"event": "log.ended", "data": {"stream": "x", "reason": "source_unavailable"}});
         assert!(relay_frame(end.to_string().as_bytes(), &values).unwrap().1);
         assert!(relay_frame(b"not json", &values).is_none());
+    }
+
+    #[test]
+    fn a_nodes_reason_is_redacted_and_an_absent_node_is_unavailable() {
+        let values = ["s3cr3t-value".to_owned()];
+        let refuse = |code: &str| {
+            let said = "https://u:pw@host failed: s3cr3t-value";
+            let error = Error::Refused(orbit_bus_proto::Refusal::new(code, said));
+            refused(&error, &values, "process.logs_failed")
+        };
+        for (code, answer) in [
+            ("log.source_failed", "process.logs_failed"),
+            ("process.target_inactive", "process.target_inactive"),
+            ("log.limit", "log.limit"),
+        ] {
+            let error = refuse(code);
+            assert_eq!(error.code, answer);
+            assert!(error.message.contains("[REDACTED]"), "{error:?}");
+            assert!(!error.message.contains("s3cr3t") && !error.message.contains("u:pw"));
+        }
+        for code in [code::NO_SERVICE, code::SERVICE_LOST] {
+            let error = refuse(code);
+            assert_eq!(error.code, "node.unavailable");
+            assert_eq!(error.message, format!("message bus: {code}"));
+        }
+        let lost = refused(&Error::Lost("s3cr3t-value".into()), &values, "x");
+        assert_eq!(lost.code, "node.unavailable");
+        assert!(!lost.message.contains("s3cr3t"));
     }
 }

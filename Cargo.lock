@@ -3951,6 +3951,7 @@ dependencies = [
  "chrono",
  "futures",
  "laravel-rust",
+ "orbit-bus-proto",
  "orbit-github-api",
  "orbit-hub-shared-operations",
  "orbit-proto",

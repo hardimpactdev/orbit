@@ -14,6 +14,10 @@
 //!
 //! The nodes learn the bus's address when they ask for their certificate ([`certify`]). Those that are on the bus count as
 //! online ([`presence::follow_bus`]), and the Hub answers there what it answers over NATS ([`crate::asks`]).
+//!
+//! What the Hub tells everybody goes out on both transports. Here it is a notice, which says only that something changed
+//! ([`Link::notify`], [`Link::tell_apps`]). It waits in a queue of its own, so the bus never holds up whoever tells it, and
+//! nothing says whether it arrived: whoever connects, or sees the Hub come back, reads everything again.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -22,10 +26,14 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_bus_client::client::LogReader;
 use orbit_bus_client::link::{CONNECTION_WINDOW, Tuning};
 use orbit_bus_client::{Client, Config, Credentials, Error};
+use orbit_bus_proto::fleet;
+pub use orbit_bus_proto::fleet::Notice;
 use orbit_bus_proto::{Endpoint, Id, PORT, Principal, code, principal::generation_name};
 use orbit_proto::node_key::{Certified, Certify};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::access::{self, RevokeFailureCode, WireGuardNetwork};
@@ -38,7 +46,7 @@ const HUB_CERTIFICATE: TimeDelta = TimeDelta::days(365);
 /// How long a node's certificate lasts, unless the Fleet Root CA ends sooner. Its agent asks for a new one well before.
 const NODE_CERTIFICATE: TimeDelta = TimeDelta::hours(24);
 /// How many bytes may wait for the Hub, which talks to the whole fleet over one connection.
-const HUB_WINDOW: usize = 4 * CONNECTION_WINDOW;
+pub(crate) const HUB_WINDOW: usize = 4 * CONNECTION_WINDOW;
 /// How often the Hub looks where the records say the bus is. `orbit-hub bus-config` gives the role from another process, so
 /// no signal within this one tells of every change.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
@@ -77,6 +85,8 @@ pub struct Dialed {
     root: String,
     /// When its own certificate is old enough for a new one.
     renew: DateTime<Utc>,
+    /// What waits to be published, in order: each subject with its payload. The last copy ends [`send_notices`].
+    notices: mpsc::UnboundedSender<(String, Bytes)>,
 }
 
 impl Dialed {
@@ -225,6 +235,24 @@ impl Link {
         payload: Bytes,
         limit: Duration,
     ) -> Result<Bytes, Error> {
+        self.now(async |client| client.call(subject, payload, limit).await)
+            .await
+    }
+
+    /// Opens the live log `subject` over the connection there is now. The log ends with that connection.
+    ///
+    /// # Errors
+    /// As [`Self::call`]. A refusal comes with the first [`LogReader::next`].
+    pub(crate) async fn open_log(&self, subject: &str, payload: Bytes) -> Result<LogReader, Error> {
+        self.now(async |client| client.open_log(subject, payload).await)
+            .await
+    }
+
+    /// Does `work` over the connection there is now, and gives it up when that ends.
+    async fn now<T>(
+        &self,
+        work: impl AsyncFnOnce(&Client) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let away = || Error::Lost("the Hub is not on the message bus".into());
         let dialed = self.client().ok_or_else(away)?;
         let mut status = dialed.client.status();
@@ -235,8 +263,50 @@ impl Link {
         });
         tokio::select! {
             biased;
-            answer = dialed.client.call(subject, payload, limit) => answer,
+            done = work(&dialed.client) => done,
             _ = left => Err(away()),
+        }
+    }
+
+    /// Whether the Hub has a connection to the bus now.
+    pub(crate) fn connected(&self) -> bool {
+        self.client()
+            .is_some_and(|dialed| dialed.connection().is_some())
+    }
+
+    /// Queues `payload` for everybody who hears `subject`. Nobody does while the Hub is away.
+    fn publish(&self, subject: String, payload: Bytes) {
+        let on_it = |dialed: &Dialed| dialed.connection().is_some();
+        if let Some(dialed) = self.client().filter(on_it) {
+            // Without a receiver the client was given up.
+            let _ = dialed.notices.send((subject, payload));
+        }
+    }
+
+    /// Tells `node` over the bus that something changed, after that was committed. Never waits.
+    pub fn notify(&self, node: &str, notice: Notice) {
+        self.publish(notice.subject(node), Bytes::new());
+    }
+
+    /// [`Self::notify`] for every node that may be on the bus. The Hub may learn a moment late that one came, so it does not
+    /// matter whom it sees there.
+    pub async fn notify_all(&self, notice: Notice) {
+        if !self.connected() {
+            return;
+        }
+        match db::bus_access::nodes().await {
+            Ok(nodes) => nodes.keys().for_each(|node| self.notify(node, notice)),
+            Err(error) => {
+                tracing::warn!(%error, notice = notice.name(), "cannot read whom to tell over the message bus");
+            }
+        }
+    }
+
+    /// Tells people's apps over the bus that something changed, after that was committed. Never waits.
+    pub fn tell_apps(&self, notice: &impl serde::Serialize) {
+        match serde_json::to_vec(notice) {
+            Ok(payload) => self.publish(fleet::CONN_EVENTS.to_owned(), payload.into()),
+            Err(_) => tracing::error!("a notice for the apps is no JSON"),
         }
     }
 
@@ -342,12 +412,26 @@ async fn dial(
         tuning: tuning(),
     })
     .map_err(anyhow::Error::msg)?;
+    let (notices, queued) = mpsc::unbounded_channel();
+    tokio::spawn(send_notices(client.clone(), queued));
     Ok(Dialed {
         client,
         at,
         root: root.certificate,
         renew: now + lifetime / 2,
+        notices,
     })
+}
+
+/// Publishes what is queued, in order. A connection that stands still holds up the queue until the client notices, and what
+/// waits then is lost with it.
+async fn send_notices(client: Client, mut queued: mpsc::UnboundedReceiver<(String, Bytes)>) {
+    while let Some((subject, payload)) = queued.recv().await {
+        if let Err(error) = client.publish(&subject, payload).await {
+            let why = bus_orders::reason(&error);
+            tracing::debug!(%subject, why, "a notice did not reach the message bus");
+        }
+    }
 }
 
 fn tuning() -> Tuning {

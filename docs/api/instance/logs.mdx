@@ -34,7 +34,7 @@ With `follow=true` the response is `application/x-ndjson`: one JSON frame per li
 {"event":"log.ended","data":{"stream":"5f0c…","reason":"source_unavailable"}}
 ```
 
-The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame when the log goes away (`source_unavailable`) or the Hub stops renewing it (`list_unavailable`). [`process:logs`](/api/process/logs) follows a Process's journal the same way.
+The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame when the log goes away (`source_unavailable`) or the Hub stops renewing it (`list_unavailable`). A node on the message bus streams its log there: the stream also ends with `source_unavailable` when the node or the bus goes away, without a `stream` in that frame, and a reader that takes nothing for 30 seconds loses it. A stream over NATS ends with `source_unavailable` when its node moves to the message bus: open it again. [`process:logs`](/api/process/logs) follows a Process's journal the same way.
 
 ## Flow
 
@@ -54,5 +54,6 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.lifecycle_conflict` | The Instance has no container yet, such as a production Instance before its first release. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or `follow` is not `true` or `false` (per-field messages in `error.details`). |
+| `429` | `log.limit` | With `follow=true`: the Hub follows 16 live logs over the message bus already, or 6 of this node, or the node serves as many as it may. Close one and try again. |
 | `502` | `instance.logs_failed` | The node could not read the log, refused the stream, or did not answer. |
 | `503` | `node.unavailable` | The Instance's node is offline. |

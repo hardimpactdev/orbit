@@ -158,7 +158,7 @@ pub fn fits(timeout: Duration) -> Result<(), JobError> {
 }
 
 /// What went wrong, without anything the other end said.
-fn reason(error: &Error) -> &str {
+pub(crate) fn reason(error: &Error) -> &str {
     match error {
         Error::Refused(refusal) if is_action_code(&refusal.code) => &refusal.code,
         // The other end can say anything.

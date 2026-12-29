@@ -33,6 +33,7 @@ use orbit_proto::{Order, action, instance_exec::Exec, rpc};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::bus::Callee;
 use crate::{
     AppState, bus_orders,
     db::{self, Operation, Status},
@@ -1506,6 +1507,19 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
     send_order(state, node, kind, params, order_id(kind, None)).await
 }
 
+/// [`send_action`] for what belongs to NATS whatever reaches the node: the streams an agent publishes there.
+pub(crate) async fn send_action_over_nats(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+) -> JobResult {
+    let id = order_id(kind, None);
+    let pinned = db::order_transports::pin(&id, node, Some(Transport::Nats)).await;
+    pinned.map_err(db_err)?;
+    send_order(state, node, kind, params, id).await
+}
+
 /// Sends one action as the job's step `step` (letters, digits and `-`): its order id stays the same however many sends
 /// of `kind` the job skips on a later run.
 pub async fn send_step(
@@ -1518,7 +1532,7 @@ pub async fn send_step(
     send_order(state, node, kind, params, order_id(kind, Some(step))).await
 }
 
-/// Retry budget for transient NATS `NoResponders` on `node`.
+/// Retry budget for transient `NoResponders` on `node`.
 ///
 /// Returns [`crate::bus::NO_RESPONDERS_RETRY_BUDGET`] while the node is online in presence (e.g.
 /// mid-restart within the 15 s presence TTL) or has an active node-level lock (such as an in-flight
@@ -1536,32 +1550,23 @@ pub async fn call_retry_window(state: &AppState, node: &str) -> crate::db::Resul
     })
 }
 
-/// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`]. The call is sealed to the
-/// node's key, as an order is.
+/// Asks `node` one call ([`orbit_proto::rpc`]) over the transport that reaches it ([`crate::bus::Callee`]) and returns its
+/// reply, within [`call_timeout`].
 pub async fn call<C: rpc::Call>(
     state: &AppState,
     node: &str,
     call: &C,
 ) -> Result<C::Reply, String> {
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found")),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            ));
-        }
-        Some(Some(key)) => key,
+    let Some(seal_key) = db::node_seal_key(node).await.map_err(db_err)? else {
+        return Err(format!("node {node} not found"));
     };
-    state
-        .bus
-        .call_retrying(
-            node,
-            &recipient,
-            call,
-            call_timeout(C::KIND),
-            call_retry_window(state, node).await.map_err(db_err)?,
-        )
-        .await
+    let Some(callee) = Callee::new(state, node, seal_key) else {
+        return Err(format!(
+            "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+        ));
+    };
+    let retry = call_retry_window(state, node).await.map_err(db_err)?;
+    callee.call(state, call, call_timeout(C::KIND), retry).await
 }
 
 /// Sends one action as order `id` ([`step_order_id`]) and returns its output.

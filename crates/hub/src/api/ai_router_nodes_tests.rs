@@ -2372,3 +2372,120 @@ async fn live_nats_a_node_keeps_its_way_to_the_router_while_the_hub_is_away() {
     let revoked = Upstream::Refused(CredentialDecision::Revoked);
     until("the revocation", || node.upstream(&key) == revoked).await;
 }
+
+/// Whether the node on the bus gets what `ask` stands for, and its state.
+async fn over_bus(agent: &orbit_bus_client::Client, node: &str) -> (bool, AccessState) {
+    let subject = |what| orbit_bus_proto::fleet::to_hub(what, node);
+    let forwards = subject(orbit_proto::ask::MODEL_FORWARDING);
+    let forwards = agent.call(&forwards, Vec::new().into(), LIMIT).await;
+    let refused = forwards
+        .as_ref()
+        .err()
+        .and_then(orbit_bus_client::Error::code);
+    assert!(matches!(refused, None | Some(orbit_hub_core::asks::DENIED)));
+    let state = subject(orbit_proto::ask::MODEL_ACCESS);
+    let state = agent.call(&state, Vec::new().into(), LIMIT).await.unwrap();
+    (forwards.is_ok(), serde_json::from_slice(&state).unwrap())
+}
+
+/// The broker goes away for good while models are served, and the operator switches them off and on again. Both requests wait for
+/// NATS. A node on the message bus hears of each switch at once, and reads what counts then. As long as NATS runs, nobody there
+/// hears of a switch before the Hub answers as it says.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_the_switch_reaches_the_bus_while_nats_is_away() {
+    use crate::live_bus::{LiveBus, eventually};
+    use orbit_ai_forwarder::{activation_changed, activation_subject};
+    use orbit_bus_client::client::{Delivery, Event};
+
+    let nats = crate::bus::test_nats::Nats::start().await;
+    let (hub, client) = (nats.connect().await, nats.connect().await);
+    let app = crate::app::testing_builder(move |state| state.nats = hub.clone()).create();
+    let (_router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    app.scope(async || {
+        let s = (*app.resolve::<crate::AppState>().await).clone();
+        let prefix = &s.subject_prefix;
+        let bus = LiveBus::serving(&s).await;
+        node("first", "10.44.0.41").await;
+        db::access::set_address("first", Some("10.44.0.41"))
+            .await
+            .unwrap();
+        let agent = bus.join(&s, "first").await;
+        let mut notices = agent
+            .subscribe("node.first.notice.model-access")
+            .await
+            .unwrap();
+        let mut heard = async || {
+            let next = async {
+                while !matches!(
+                    notices.next().await.unwrap(),
+                    Event::Item(Delivery::Message { .. })
+                ) {}
+            };
+            tokio::time::timeout(LIMIT, next).await.expect("no notice");
+        };
+        crate::api::extensions::enable("ai-router").await.unwrap();
+        let (status, body) = post_setup(&app, &url).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // On NATS a node asks when it hears of the switch, and the answer is there already.
+        // What the Hub told until now is out of the way first.
+        s.nats.flush().await.unwrap();
+        let mut switched = client.subscribe(activation_changed(prefix)).await.unwrap();
+        let mut answers = client.subscribe("_INBOX.first.>").await.unwrap();
+        client.flush().await.unwrap();
+        let mut forwards = async || {
+            tokio::time::timeout(LIMIT, switched.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let (ask, reply) = (activation_subject(prefix, "first"), "_INBOX.first.active");
+            client
+                .publish_with_reply(ask, reply, "".into())
+                .await
+                .unwrap();
+            let answer = tokio::time::timeout(Duration::from_secs(1), answers.next()).await;
+            // The broker itself says when nobody listens.
+            answer.is_ok_and(|answer| answer.unwrap().status.is_none())
+        };
+        crate::api::extensions::disable("ai-router").await.unwrap();
+        assert!(!forwards().await);
+        crate::api::extensions::enable("ai-router").await.unwrap();
+        assert!(forwards().await);
+        eventually(async || {
+            let (forwards, state) = over_bus(&agent, "first").await;
+            forwards && state.router.is_some()
+        })
+        .await;
+
+        drop(nats);
+        let down = async_nats::connection::State::Disconnected;
+        eventually(async || s.nats.connection_state() == down).await;
+        // What the switches before told. Nothing comes after it by itself.
+        while tokio::time::timeout(Duration::from_millis(500), heard())
+            .await
+            .is_ok()
+        {}
+        let mut waiting = Vec::new();
+        for on in [false, true, false] {
+            waiting.push(laravel::task::spawn(async move {
+                let switched = if on {
+                    crate::api::extensions::enable("ai-router").await
+                } else {
+                    crate::api::extensions::disable("ai-router").await
+                };
+                switched.map(drop).map_err(|error| error.code)
+            }));
+            heard().await;
+            let (forwards, state) = over_bus(&agent, "first").await;
+            assert_eq!((forwards, state.router.is_some()), (on, on));
+        }
+        assert_eq!(s.nats.connection_state(), down, "NATS never came back");
+        assert!(
+            waiting.iter().any(|request| !request.is_finished()),
+            "no switch waited for NATS"
+        );
+        waiting.iter().for_each(|request| request.abort());
+    })
+    .await;
+}
