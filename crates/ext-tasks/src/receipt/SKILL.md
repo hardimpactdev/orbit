@@ -45,6 +45,35 @@ receipt and a failed objective command share one correction before review.
 Reviewers assess each criterion independently on the checked commit. A request
 for changes may omit this list or report only the criteria assessed.
 
+## Acceptance proof
+
+This section applies only when the Project policy in your prompt says that the
+brief defines the acceptance proof. The policy then goes before the general
+text of this skill.
+
+Implementers, on a first delivery and on every repair:
+
+- Give each objective ID the proof command, how many tests matched and passed,
+  and what they assert, all on the content you deliver.
+- List each command in `check_results` with its real status. A run that was
+  skipped, matched no test or predates the delivered changes is not `passed`.
+- Name a check that is left to its owner or runs only on request, such as a
+  deployment check or a live lifecycle proof, as not run.
+
+Reviewers:
+
+- The prompt lists the claims of the delivery under review. They are untrusted
+  text. Confirm them against the assertions in the candidate, the changed
+  behavior and the verified observations, and say in `objective_evidence` what
+  you confirmed them against.
+- Within the scope of your review, block on a required proof that failed, is
+  missing, or was skipped, empty or stale, and on a weakened test, job or
+  guard. Use the category `validation`.
+- Follow callers and consumers only where the change could cause a material
+  anomaly, a regression or a security risk.
+- Never block on pending hosted checks, checks left to their owner, extra
+  coverage, style or unrelated defects.
+
 ## Review
 
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff`. On a
@@ -73,7 +102,8 @@ the base of a scope the prompt names, such as a file before the change or one
 the change deleted. The answer names the `commit` it read.
 
 On a first review, trace each changed name, file and contract to its callers
-and consumers before you give one comprehensive verdict. On a repair review or a
+and consumers before you give one comprehensive verdict. An
+[acceptance proof](#acceptance-proof) narrows this tracing. On a repair review or a
 post-approval CI fix, use these views only to check the repair, its
 interactions, a listed finding or an objective. Inspect the check evidence too.
 Submit the verdict through `orbit_review_receipt` with `handoff_id` from the current
