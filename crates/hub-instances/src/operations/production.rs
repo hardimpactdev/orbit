@@ -31,8 +31,8 @@ use orbit_proto::production::{
 use serde_json::{Value, json};
 
 use super::instances::{
-    self as ops, application, finish_failed_provision_rollback, load, publish_routes, render_env,
-    secs, web_plan, web_root,
+    self as ops, application, finish_failed_provision_rollback, load, open_paths, publish_routes,
+    render_env, secs, web_plan, web_root,
 };
 use super::processes as jobs;
 use super::schedules;
@@ -214,12 +214,12 @@ pub(crate) async fn release_routes(i: &Instance) -> Result<Vec<Value>, JobError>
 
 /// The release's plan, as the node's `instance.deploy` and `instance.rollback` take it. Its `environment` is a secret.
 async fn plan(
-    state: &AppState,
     i: &Instance,
     p: &Project,
     commit: &str,
     routes: Vec<Value>,
     prepared: &jobs::InstancePlan,
+    access: &Value,
 ) -> Result<Value, JobError> {
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
@@ -268,7 +268,7 @@ async fn plan(
         "after_steps": after.into_iter().map(step).collect::<Vec<_>>(),
         "processes": jobs::instance_params(&prepared.records),
         "schedules": schedules::release_definitions(i, p).await?,
-        "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
+        "access": access,
         "runtime": super::instances::runtime_selection(i).await?,
     }))
 }
@@ -357,6 +357,8 @@ pub async fn deploy(
         ));
     }
     let routes = release_routes(i).await?;
+    // A deploy step, such as a migration, and the new release's first request use what the Instance attaches.
+    let given = Given::open(state, i).await?;
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
         .to_string();
@@ -365,8 +367,18 @@ pub async fn deploy(
         let t = Instant::now();
         reserve_split(state, i, worker_node, &operation).await?;
         let capacity = t.elapsed();
-        let released =
-            release_split(state, i, p, worker_node, peers, &operation, &commit, routes).await;
+        let released = release_split(
+            state,
+            i,
+            p,
+            worker_node,
+            peers,
+            &operation,
+            &commit,
+            routes,
+            given,
+        )
+        .await;
         cdb::free(&operation).await.map_err(db_err)?;
         let (prepared, settled, given) = released?;
         return finish(
@@ -389,7 +401,7 @@ pub async fn deploy(
     let t = Instant::now();
     reserve(state, i, &operation).await?;
     let capacity = t.elapsed();
-    let released = release(state, i, p, &commit, routes).await;
+    let released = release(state, i, p, &commit, routes, given).await;
     // The release ended: its preparation and candidate hold nothing the node's figures do not show.
     cdb::free(&operation).await.map_err(db_err)?;
     let (prepared, res, given) = released?;
@@ -945,6 +957,7 @@ async fn release_split(
     operation: &str,
     commit: &str,
     routes: Vec<Value>,
+    mut given: Given,
 ) -> Result<(jobs::InstancePlan, SplitSettled, Given), JobError> {
     // The worker's preparation is the first order that needs either node ready.
     let nodes = [worker_node, &i.node];
@@ -990,21 +1003,6 @@ async fn release_split(
             Some(peers.web_peer_v4),
             slot,
         );
-        let worker_access =
-            super::attach::current_access_for_node(i, worker_node, &state.domain_suffix)
-                .await
-                .map_err(db_err)?;
-        let web_base_access =
-            super::attach::current_access_for_node(i, &i.node, &state.domain_suffix)
-                .await
-                .map_err(db_err)?;
-        let web_access = split_services::merge_web_access(
-            web_base_access,
-            i.id,
-            &state.domain_suffix,
-            peers.worker_peer_v4,
-            &exposed_services,
-        );
         let web_env = split_services::web_environment(
             &i.environment,
             i.id,
@@ -1012,21 +1010,24 @@ async fn release_split(
             peers.worker_peer_v4,
             &exposed_services,
         );
-        Ok((spec, exposed_services, worker_access, web_access, web_env))
+        Ok((spec, exposed_services, web_env))
     }
     .await;
 
-    let (spec, exposed_services, worker_access, web_access, web_env) = match built_plan {
+    let (spec, exposed_services, web_env) = match built_plan {
         Ok(v) => v,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
             return Err(e);
         }
     };
-    let given = Given {
-        web: web_access.clone(),
-        worker: Some(worker_access.clone()),
-    };
+    given.web = split_services::merge_web_access(
+        given.web,
+        i.id,
+        &state.domain_suffix,
+        peers.worker_peer_v4,
+        &exposed_services,
+    );
     given.doubt(i).await.map_err(db_err)?;
 
     let worker_prepare_params = json!({
@@ -1045,7 +1046,7 @@ async fn release_split(
         "steps": spec.before_steps,
         "processes": jobs::instance_params(&prepared.records),
         "schedules": spec.schedules,
-        "access": worker_access,
+        "access": given.worker,
         "runtime": spec.runtime,
         "push_target": push_target,
         "exposed_services": exposed_services,
@@ -1142,7 +1143,7 @@ async fn release_split(
         "shared_paths": spec.shared_paths,
         "environment": render_env(&web_env),
         "after_steps": spec.after_steps,
-        "access": web_access,
+        "access": given.web,
         "runtime": spec.runtime,
     });
     let web_res = send_step(
@@ -1204,6 +1205,7 @@ async fn release(
     p: &Project,
     commit: &str,
     routes: Vec<Value>,
+    given: Given,
 ) -> Result<(jobs::InstancePlan, JobResult, Given), JobError> {
     // The node serves the release's PHP and Bun minors before its preparation container records them.
     let order = crate::operations::next_order_id(action::INSTANCE_DEPLOY);
@@ -1215,7 +1217,7 @@ async fn release(
             .await?
             .map(|t| t.token);
     let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
-    let mut params = match plan(state, i, p, commit, routes, &prepared).await {
+    let mut params = match plan(i, p, commit, routes, &prepared, &given.web).await {
         Ok(params) => params,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
@@ -1223,7 +1225,6 @@ async fn release(
         }
     };
     params["source_token"] = json!(source_token);
-    let given = Given::web(&params["access"]);
     given.doubt(i).await.map_err(db_err)?;
     let res = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await;
     Ok((prepared, res, given))
@@ -1302,11 +1303,13 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
         )
     })?;
     let routes = release_routes(&i).await?;
+    // The retained release comes back with the access of today.
+    let given = Given::open(state, &i).await?;
     if let Some(worker_node) = i.worker_node.as_deref() {
-        return roll_back_split(state, &i, &p, worker_node, &old, routes, started).await;
+        return roll_back_split(state, &i, &p, worker_node, &old, routes, given, started).await;
     }
     let prepared = jobs::plan_instance_processes(&target(&i, &p)).await?;
-    let mut params = match plan(state, &i, &p, &old, routes, &prepared).await {
+    let mut params = match plan(&i, &p, &old, routes, &prepared, &given.web).await {
         Ok(params) => params,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
@@ -1316,7 +1319,6 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     // A rollback runs no deploy steps.
     params["steps"] = json!([]);
     params["after_steps"] = json!([]);
-    let given = Given::web(&params["access"]);
     given.doubt(&i).await.map_err(db_err)?;
     let res = send_action(state, &i.node, action::INSTANCE_ROLLBACK, params).await;
     finish(
@@ -1338,6 +1340,10 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
 }
 
 /// Paired zero-transfer rollback across `worker_node` and web `i.node`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal split rollback orchestrator"
+)]
 async fn roll_back_split(
     state: &AppState,
     i: &Instance,
@@ -1345,6 +1351,7 @@ async fn roll_back_split(
     worker_node: &str,
     old: &str,
     routes: Vec<Value>,
+    given: Given,
     started: Instant,
 ) -> JobResult {
     let operation = current_operation()
@@ -1352,17 +1359,8 @@ async fn roll_back_split(
         .to_string();
     let peers = split_services::resolve_split_peers(&i.node, worker_node).await?;
     let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
-    let (spec, web_base_access) = match async {
-        let spec = split_release_spec(i, p).await?;
-        let web_base_access =
-            super::attach::current_access_for_node(i, &i.node, &state.domain_suffix)
-                .await
-                .map_err(db_err)?;
-        Ok::<_, JobError>((spec, web_base_access))
-    }
-    .await
-    {
-        Ok(v) => v,
+    let spec = match split_release_spec(i, p).await {
+        Ok(spec) => spec,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
             return Err(e);
@@ -1371,7 +1369,10 @@ async fn roll_back_split(
 
     // The retained worker comes back with the listener of its own time, which no record tells.
     let attached = wdb::target(i.id).await.map_err(db_err)?.is_some();
-    let given = Given::web(&web_base_access);
+    let given = Given {
+        worker: None,
+        ..given
+    };
     given.doubt(i).await.map_err(db_err)?;
     if attached {
         wdb::doubt(i.id, wdb::Side::Worker, &wdb::Binding::Unresolved)
@@ -1452,7 +1453,7 @@ async fn roll_back_split(
     let old_units = worker_prep["units"].clone();
 
     let web_access = split_services::merge_web_access(
-        web_base_access,
+        given.web.clone(),
         i.id,
         &state.domain_suffix,
         peers.worker_peer_v4,
@@ -1584,11 +1585,27 @@ struct Given {
 }
 
 impl Given {
-    fn web(access: &Value) -> Self {
-        Self {
-            web: access.clone(),
-            worker: None,
-        }
+    /// The access of each side from what the Instance attaches now, with the way to all of it open. This comes before the
+    /// first order of the release to either node.
+    async fn open(state: &AppState, i: &Instance) -> Result<Self, JobError> {
+        let access = async |node: &str| {
+            super::attach::current_access_for_node(i, node, &state.domain_suffix)
+                .await
+                .map_err(db_err)
+        };
+        let given = Self {
+            web: access(&i.node).await?,
+            worker: match i.worker_node.as_deref() {
+                Some(node) => Some(access(node).await?),
+                None => None,
+            },
+        };
+        let sides: Vec<_> = given
+            .sides(i)
+            .map(|(_, node, access)| (node, access))
+            .collect();
+        open_paths(state, i.id, &sides, &[]).await?;
+        Ok(given)
     }
 
     fn sides<'a>(

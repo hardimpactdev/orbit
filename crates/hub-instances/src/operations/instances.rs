@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use super::{
     JobResult, cancel, db_err, load_step, record_step, require_online, send_action, send_step,
 };
+use orbit_hub_core::firewall::{exposures::EndpointNode, paths};
 use std::collections::BTreeSet;
 
 use super::attach;
@@ -610,6 +611,10 @@ async fn create_phases(
                     .map(|t| t.token);
             let domain = instance_domain(&i).await?;
             let conn = conn_params(&i, &p, domain.as_deref()).await?;
+            // The create applies them and runs the setup steps before it answers, so a migration needs the way already.
+            let attachments = plan_attachments(state, &i, databases).await?;
+            let access = &attachments.order["access"];
+            open_paths(state, id, &[(&i.node, access)], &attachments.nodes).await?;
             let mut seed_order = seed_archive.clone();
             if let Some(archive) = &mut seed_order {
                 let carrier = seed_archive_on_node(state, &i.node, archive).await?;
@@ -618,7 +623,6 @@ async fn create_phases(
                 }
                 seed_carrier = Some(carrier);
             }
-            let attachments = plan_attachments(state, &i, databases).await?;
             // The node serves the Instance's PHP and Bun minors before the container records them.
             let runtime = runtime_selection(&i).await?;
             let order = crate::operations::next_order_id(action::INSTANCE_CREATE);
@@ -1022,6 +1026,8 @@ struct Attachments {
     /// What the Hub stores once the node made the container: each attachment and the `.env` values.
     targets: Vec<(String, i64)>,
     values: Map<String, Value>,
+    /// The nodes of the database servers.
+    nodes: Vec<EndpointNode>,
     /// One summary per attachment, key names only.
     summaries: Vec<Value>,
 }
@@ -1070,6 +1076,7 @@ async fn plan_attachments(
         order: Value::Null,
         targets: Vec::new(),
         values: Map::new(),
+        nodes: Vec::new(),
         summaries: Vec::new(),
     };
     if databases.is_empty() {
@@ -1116,6 +1123,9 @@ async fn plan_attachments(
         if !prefixes.contains(&spec.prefix) {
             prefixes.push(spec.prefix.clone());
         }
+        // A create attaches over WireGuard.
+        out.nodes
+            .extend(attach::server_nodes(&server, ddb::Network::Wireguard));
         out.targets.push((spec.prefix.clone(), d.id));
         out.summaries.push(json!({
             "instance_id": i.id,
@@ -1137,6 +1147,43 @@ async fn plan_attachments(
         .collect();
     out.order = json!({"environment": environment, "access": access});
     Ok(out)
+}
+
+/// Opens the way from each of `sides`, a node and the access its container is about to get, to every endpoint in it. An
+/// Operation does this before its first order, so a refusal sends none. The paths stay open until it ends. One that goes on
+/// after a Hub restart had them open before it sent anything: an order that may run already waits for nobody.
+///
+/// `added` names the nodes of the endpoints that no attachment of the Instance on record leads to yet.
+///
+/// # Errors
+///
+/// As [`paths::open`].
+pub(crate) async fn open_paths(
+    state: &AppState,
+    instance_id: i64,
+    sides: &[(&str, &Value)],
+    added: &[EndpointNode],
+) -> Result<(), JobError> {
+    let reaches = |access: &Value| {
+        let endpoints = access["endpoints"].as_array();
+        endpoints.is_some_and(|endpoints| !endpoints.is_empty())
+    };
+    if !sides.iter().any(|(_, access)| reaches(access)) {
+        return Ok(());
+    }
+    let opened = json!(sides);
+    if load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened) {
+        return Ok(());
+    }
+    let mut nodes = added.to_vec();
+    nodes.extend(attach::endpoint_nodes(instance_id).await.map_err(db_err)?);
+    for (node, access) in sides {
+        let listener = attach::listener_node(node, access).await.map_err(db_err)?;
+        let known: Vec<_> = nodes.iter().cloned().chain(listener).collect();
+        paths::open_access(state, node, access, &known).await?;
+    }
+    record_step(STEP_PATHS_OPEN, &opened).await?;
+    Ok(())
 }
 
 /// The default's attachment keys and network access. The agent removes them for the seed and restores them before
@@ -1311,6 +1358,9 @@ pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: St
 pub use orbit_hub_core::operations::kinds::instances::*;
 pub use orbit_hub_core::validation::instance::*;
 
+/// The sides whose paths are open ([`open_paths`]).
+const STEP_PATHS_OPEN: &str = "paths.open";
+
 const STEP_DEPLOY_WOKE: &str = "deploy.woke";
 const STEP_DEPLOY_COMMITTED: &str = "deploy.committed";
 const STEP_DEPLOY_SLEEP: &str = "deploy.sleep";
@@ -1332,6 +1382,10 @@ async fn deploy_default(
         }
         None => {
             require_online(state, &i.node).await?;
+            // The deploy steps can use what the default attaches.
+            let attachments = deploy_attachments(state, &i).await?;
+            let access = attachments["access"].clone();
+            open_paths(state, id, &[(&i.node, &access)], &[]).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
             let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
             let (wake_supports_auto_sleep, wake) = if let Some(saved) = &woke_step {
@@ -1388,8 +1442,6 @@ async fn deploy_default(
                 } else {
                     None
                 };
-                let attachments = deploy_attachments(state, &i).await?;
-                let access = attachments["access"].clone();
                 let params = json!({
                     "runtime": runtime,
                     "instance_id": i.id,

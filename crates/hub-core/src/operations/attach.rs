@@ -12,6 +12,9 @@
 //! A server on the Instance's own node is reached at the Instance bridge's address, one on another node at that node's
 //! private address (Orbit reaches its servers over WireGuard).
 //!
+//! A server or listener on a node with strict access admits a consumer only once its firewall says so. The way opens with
+//! `firewall::paths::open_access`, for which [`endpoint_nodes`] and [`listener_node`] name the node behind each endpoint.
+//!
 //! A production Instance's change lands in its live release container; with no release yet the node defers it, and the
 //! first release takes the stored keys and the same access from its plan ([`current_access`]).
 
@@ -26,6 +29,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{JobResult, db_err, require_online};
+use crate::firewall::exposures::EndpointNode;
 use crate::{
     AppState,
     db::{
@@ -465,21 +469,81 @@ pub struct Change {
     pub restore_autostart: bool,
 }
 
-/// The websocket listener that `access` gives a container on `node`. The access names only an address, so one that no single
-/// listener on record has is unresolved.
-async fn listener_in(node: &str, access: &Value) -> crate::db::Result<wdb::Binding> {
-    let hosts = access["hosts"].as_array().into_iter().flatten();
+/// The nodes that the Instance's databases and services on record lead to, each at the address its attachment dials from
+/// another node.
+pub async fn endpoint_nodes(instance_id: i64) -> crate::db::Result<Vec<EndpointNode>> {
+    let mut nodes = Vec::new();
+    for target in ddb::targets(instance_id).await? {
+        if let Some(server) = ddb::get_server_by_id(target.database.server_id).await? {
+            nodes.extend(server_nodes(&server, target.network));
+        }
+    }
+    let services = nsdb::list(instance_id).await?;
+    nodes.extend(services.iter().map(service_node));
+    Ok(nodes)
+}
+
+/// The node of a database server at its address on `network`. Its address on the other one is left out: on a LAN that can be
+/// somebody else's in the consumer's Cluster.
+pub fn server_nodes(server: &Server, network: ddb::Network) -> Option<EndpointNode> {
+    let address = match network {
+        ddb::Network::Wireguard => &server.address,
+        ddb::Network::Lan => &server.lan_address,
+    };
+    Some(EndpointNode {
+        node: server.node.clone(),
+        address: address.clone()?,
+        port: u16::try_from(server.port).ok()?,
+    })
+}
+
+pub fn service_node(service: &nsdb::Target) -> EndpointNode {
+    EndpointNode {
+        node: service.node.clone(),
+        address: service.address.to_string(),
+        port: service.port,
+    }
+}
+
+/// The node of the websocket listener that `access` gives a container on `consumer`. None without one, or when no record
+/// tells which it is.
+pub async fn listener_node(
+    consumer: &str,
+    access: &Value,
+) -> crate::db::Result<Option<EndpointNode>> {
+    let Some(address) = reverb_address(access) else {
+        return Ok(None);
+    };
+    Ok(match listener_in(consumer, access).await? {
+        wdb::Binding::To(node) => Some(EndpointNode {
+            node,
+            address: address.to_owned(),
+            port: REVERB_PORT,
+        }),
+        _ => None,
+    })
+}
+
+/// Where `access` has a container reach Reverb's listener.
+fn reverb_address(access: &Value) -> Option<&str> {
+    let mut hosts = access["hosts"].as_array()?.iter();
     let named = |host: &&Value| {
         let name = host["name"].as_str();
         name.is_some_and(|name| name.starts_with("reverb."))
     };
-    let Some(address) = hosts.into_iter().find(named).map(|host| &host["address"]) else {
+    hosts.find(named)?["address"].as_str()
+}
+
+/// The websocket listener that `access` gives a container on `node`. The access names only an address, so one that no single
+/// listener on record has is unresolved.
+async fn listener_in(node: &str, access: &Value) -> crate::db::Result<wdb::Binding> {
+    let Some(address) = reverb_address(access) else {
         return Ok(wdb::Binding::None);
     };
     let is_at = |listener: &wdb::NodeRecord| {
         let bridge = listener.bridge_address.as_deref();
         let at = server_address(node, &listener.node, Some(&listener.address), bridge);
-        at.is_some_and(|at| *address == at.to_string())
+        at.is_some_and(|at| address == at.to_string())
     };
     // The one it picks comes first: two Clusters can have a listener at the same address.
     let active = wdb::node_records().await?;

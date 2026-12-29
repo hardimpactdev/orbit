@@ -45,6 +45,13 @@ sequenceDiagram
     %%> - resolves the deployment branch's remote head when `commit` is omitted after the first release
     %%> - refuses a commit already retained as `live` or `old` (`deployment.selection_invalid`)
     %%> - takes only the Instance's `active` Routes for readiness and public checks; `failed`, `pending`, and `removing` Routes are left out, and with no active Route the deploy fails with `deployment.route_unavailable` before the node is asked
+    %% outcome: path-not-open | G | failed | firewall.path_not_open | A Node with strict access does not admit a side of the release to a service it attaches.
+    opt The Instance attaches databases, services or a websocket app
+      Note over G: Open the way to each of them<br/>firewall.path_not_open
+      %%> What it does:
+      %%> - before any order goes out, for the Instance's node and, on a split Instance, for its worker node too, so a refusal for one of them stops both
+      %%> - each one on another node with strict access has to admit them by then, also when its path is on record already, as before a first deploy. Otherwise the deploy fails with `firewall.path_not_open`
+    end
     G->>N: Read node capacity figures<br/>instance.capacity_read · orbit.agent.{node}.orders
     N->>A: Read memory, pool, and container cgroups
     A-->>N: Publish receipt<br/>mem_available · pool · preparation · live
