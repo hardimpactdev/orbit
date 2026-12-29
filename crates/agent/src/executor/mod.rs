@@ -255,12 +255,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
             schedules::install_instance_definitions_action(ctx, &req.params)
         }
-        action::CONN_SESSION_ISSUE => {
-            instance::session_issue(ctx, &req.params).map_err(ActionError::from)
-        }
-        action::CONN_SESSION_REVOKE => {
-            instance::session_revoke(ctx, &req.params).map_err(ActionError::from)
-        }
+        action::CONN_SESSION_ISSUE => instance::session_issue(ctx, &req.params)
+            .map_err(orbit_agent::conn_guest::host::action_error),
+        action::CONN_SESSION_REVOKE => instance::session_revoke(ctx, &req.params)
+            .map_err(orbit_agent::conn_guest::host::action_error),
         action::CONN_HOST_SESSION_ISSUE => orbit_agent::conn_guest::host::session_issue_action(
             &orbit_agent::conn_guest::host::LiveHost::default(),
             &req.params,
@@ -812,6 +810,50 @@ pub(crate) mod tests {
             res.error_code.as_deref(),
             Some("instance.sleep_unsupported")
         );
+    }
+
+    /// The Hub branches on the code: it defers or reports an asleep Instance, and fails every other revocation.
+    #[test]
+    fn a_session_order_for_a_container_that_does_not_run_answers_its_code() {
+        let ctx = ctx();
+        let issue = json!({
+            "instance_id": 7,
+            "subject": "orbit-held-synthetic",
+            "label": "phone via Orbit",
+            "seal_to": orbit_proto::seal::SealKey::generate().public(),
+        });
+        let revoke = json!({"instance_id": 7, "subjects": ["orbit-held-synthetic"]});
+        let run = |kind, params: &serde_json::Value, status| {
+            instance::test_container_status(status);
+            dispatch(&ctx, &req_with(kind, params.clone()))
+        };
+        for (kind, params) in [
+            (action::CONN_SESSION_ISSUE, &issue),
+            (action::CONN_SESSION_REVOKE, &revoke),
+        ] {
+            for (status, state) in [("Frozen", "frozen"), ("Stopped", "stopped")] {
+                let res = run(kind, params, Some(status));
+                assert_eq!(
+                    res.error_code.as_deref(),
+                    Some("conn.environment_asleep"),
+                    "{kind}"
+                );
+                assert_eq!(
+                    res.error.unwrap(),
+                    format!("conn.environment_asleep: instance 7 is {state}; wake it first")
+                );
+            }
+        }
+        let missing = run(action::CONN_SESSION_ISSUE, &issue, None);
+        assert_eq!(
+            missing.error_code.as_deref(),
+            Some("conn.environment_missing")
+        );
+        // A container that is gone holds no session, so its revoke is done.
+        assert!(run(action::CONN_SESSION_REVOKE, &revoke, None).ok);
+        // An error without a code keeps the general one.
+        let invalid = run(action::CONN_SESSION_REVOKE, &json!({}), None);
+        assert_eq!(invalid.error_code.as_deref(), Some("operation.failed"));
     }
 
     #[test]
