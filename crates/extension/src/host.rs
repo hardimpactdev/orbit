@@ -1207,6 +1207,8 @@ pub trait Host: Transactions {
         &'a self,
         process: &'a ProcessFacts,
     ) -> BoxFuture<'a, HostResult<Option<String>>>;
+    /// Whether Docker answers on a Linux node, asked before an exporter order changes it.
+    fn docker_available<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<bool>>;
     /// Opens node ports for the running Operation before it uses them, and waits until each strict node they are on lets
     /// their consumers through. They stay open until the Operation ends, and longer when
     /// [`crate::Extension::node_exposures`] names them by then. Fails with `firewall.path_not_open`.

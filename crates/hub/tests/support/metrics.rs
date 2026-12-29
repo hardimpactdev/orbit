@@ -2,7 +2,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -941,6 +941,7 @@ fn failing_cadvisor() -> Application {
                 }
                 action::PROCESS_CREATE => Ok(json!({"state": "running"})),
                 rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                rpc::kind::DOCKER_AVAILABLE => Ok(json!(true)),
                 action::METRICS_EXPORTER_CONVERGE => Ok(json!({
                     "docker_available": true, "caddy_metrics_configured": false,
                 })),
@@ -1067,10 +1068,15 @@ fn exporters_failing(failures: &'static [(&'static str, usize, &'static str)]) -
             if let Some((_, _, code)) = failures.iter().find(|f| (f.0, f.1) == (kind, nth)) {
                 return Err(orbit_proto::ActionError::coded(*code, "synthetic failure"));
             }
+            if kind == action::METRICS_EXPORTER_CONVERGE {
+                let port = params["port"].as_u64().unwrap();
+                UNIT.store(port.try_into().unwrap(), Ordering::Relaxed);
+            }
             match kind {
                 action::PROCESS_CREATE => Ok(json!({"state": "running"})),
                 action::PROCESS_UPDATE => Ok(json!({"outcome": "applied", "state": "running"})),
                 rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                rpc::kind::DOCKER_AVAILABLE => Ok(json!(true)),
                 action::METRICS_EXPORTER_CONVERGE => Ok(json!({
                     "docker_available": true,
                     "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
@@ -1134,6 +1140,13 @@ async fn serves(app: &Application, exporters: &[(&str, u16)]) {
     }
 }
 
+/// How many orders of `kind` the agents got.
+async fn orders(app: &Application, kind: &str) -> usize {
+    let state = state(app).await;
+    let runs = state.bus.agent().unwrap().runs();
+    runs.iter().filter(|run| run.kind == kind).count()
+}
+
 async fn refused_exporter(app: &Application, body: Value) -> db::Operation {
     let put = app.request(Method::PUT, EXPORTERS).json(body).await;
     let refused = accepted(&put);
@@ -1148,23 +1161,53 @@ async fn enrolled_exporter(app: &Application, body: Value) {
     settled(app, &accepted(&put), "metrics.exporter_enable").await;
 }
 
-fn failing_third_create() -> Application {
-    // The first two are the stack's.
-    exporters_failing(&[(action::PROCESS_CREATE, 3, "process.converge_failed")])
+/// The port that the node's one exporter unit listens on. The converge order moves it there, whoever set it up.
+static UNIT: AtomicU16 = AtomicU16::new(0);
+
+fn moving_the_unit() -> Application {
+    // The first two creates are the stack's.
+    let app = exporters_failing(&[(action::PROCESS_CREATE, 3, "process.converge_failed")]);
+    UNIT.store(0, Ordering::Relaxed);
+    app
 }
 
-/// A switch to host mode takes over from an exporter that works only once cAdvisor runs as well.
-#[laravel::test(app = failing_third_create)]
+/// A port of the node that answers while the unit listens there.
+async fn unit_port() -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answer = move || async move {
+        if UNIT.load(Ordering::Relaxed) == port {
+            Ok(([(header::CONTENT_TYPE, "text/plain")], METRICS_TEXT))
+        } else {
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    };
+    let router = Router::new().route("/metrics", get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (port, server)
+}
+
+/// The external exporter is the very unit that host mode moves to its own port, so all that can fail comes before that order.
+#[laravel::test(app = moving_the_unit)]
 async fn a_failed_switch_to_host_mode_keeps_the_exporter_that_works(app: Application) {
     use orbit_hub_core::firewall::paths;
 
     let _grafana = strict_fleet(&app).await;
-    let (external, first) = start_exporter("text/plain").await;
-    let (native, second) = start_exporter("text/plain").await;
-    let (moved, third) = start_exporter("text/plain").await;
+    let (external, first) = unit_port().await;
+    let (native, second) = unit_port().await;
+    let (moved, third) = unit_port().await;
+    UNIT.store(external, Ordering::Relaxed);
+    let keeps = async |mode: &str, exporters: &[(&str, u16)], port: u16| {
+        serves(&app, exporters).await;
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", mode)
+            .assert_json_path("data.exporters.0.port", port)
+            .assert_json_path("data.exporters.0.node_exporter", "running");
+    };
     enrolled_exporter(&app, json!({"mode": "external", "port": external})).await;
     let earlier = [("node-exporter", external)];
-    serves(&app, &earlier).await;
+    keeps("external", &earlier, external).await;
 
     let hub = SERVING_IP.to_string();
     let deny = async || {
@@ -1188,31 +1231,30 @@ async fn a_failed_switch_to_host_mode_keeps_the_exporter_that_works(app: Applica
     let rule = deny().await;
     let refused = refused_exporter(&app, json!({"port": native})).await;
     assert_eq!(refused.error_code.as_deref(), Some(paths::NOT_OPEN));
-    serves(&app, &earlier).await;
+    keeps("external", &earlier, external).await;
     db::firewall::delete(rule).await.unwrap();
     // The port opens now, and the image does not come.
     refused_exporter(&app, json!({"port": native})).await;
-    serves(&app, &earlier).await;
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_CONVERGE).await, 0);
+    keeps("external", &earlier, external).await;
 
     enrolled_exporter(&app, json!({"port": native})).await;
     let host = [("cadvisor", 19102), ("node-exporter", native)];
-    serves(&app, &host).await;
+    keeps("host", &host, native).await;
     // To another port as well: the order that moves the native exporter comes after what can be refused.
     let rule = deny().await;
-    let state = state(&app).await;
-    let converged = || {
-        let runs = state.bus.agent().unwrap().runs();
-        let orders = runs.iter();
-        orders
-            .filter(|run| run.kind == action::METRICS_EXPORTER_CONVERGE)
-            .count()
-    };
-    let before = converged();
+    let before = orders(&app, action::METRICS_EXPORTER_CONVERGE).await;
     let refused = refused_exporter(&app, json!({"port": moved})).await;
     assert_eq!(refused.error_code.as_deref(), Some(paths::NOT_OPEN));
-    assert_eq!(converged(), before);
+    assert_eq!(
+        orders(&app, action::METRICS_EXPORTER_CONVERGE).await,
+        before
+    );
     db::firewall::delete(rule).await.unwrap();
-    serves(&app, &host).await;
+    keeps("host", &host, native).await;
+    enrolled_exporter(&app, json!({"port": moved})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", moved)];
+    keeps("host", &host, moved).await;
     for server in [first, second, third] {
         server.abort();
     }
@@ -1284,14 +1326,7 @@ async fn a_failed_switch_to_docker_leaves_an_exporter_that_serves(app: Applicati
     enrolled_exporter(&app, json!({"port": port})).await;
     let host = [("cadvisor", 19102), ("node-exporter", port)];
     serves(&app, &host).await;
-    let state = state(&app).await;
-    let removals = || {
-        let runs = state.bus.agent().unwrap().runs();
-        let orders = runs.iter();
-        orders
-            .filter(|run| run.kind == action::METRICS_EXPORTER_REMOVE)
-            .count()
-    };
+    let removals = async || orders(&app, action::METRICS_EXPORTER_REMOVE).await;
 
     // Caddy keeps its listener: both Docker Processes run, and the native exporter was not told to stop.
     let docker = || json!({"mode": "docker"});
@@ -1300,7 +1335,7 @@ async fn a_failed_switch_to_docker_leaves_an_exporter_that_serves(app: Applicati
         "SELECT COUNT(*) FROM processes WHERE name LIKE 'metrics-%' AND runtime_status = 'running'
                    AND node = (SELECT id FROM nodes WHERE name = 'app-dev')";
     let running = db::sql(running).unwrap().scalar::<i64>().await.unwrap();
-    assert_eq!((running, removals()), (Some(2), 0));
+    assert_eq!((running, removals().await), (Some(2), 0));
     serves(&app, &host).await;
     app.get(METRICS_STATUS)
         .await
@@ -1308,13 +1343,69 @@ async fn a_failed_switch_to_docker_leaves_an_exporter_that_serves(app: Applicati
 
     // The native exporter may have stopped by the time its removal fails, so its successors are on record before.
     refused_exporter(&app, docker()).await;
-    assert_eq!(removals(), 1);
+    assert_eq!(removals().await, 1);
     let successors = [("cadvisor", 19102), ("node-exporter", 19100)];
     serves(&app, &successors).await;
     enrolled_exporter(&app, docker()).await;
-    assert_eq!(removals(), 2);
+    assert_eq!(removals().await, 2);
     serves(&app, &successors).await;
     server.abort();
+}
+
+fn refusing_removals() -> Application {
+    const REFUSED: &str = "action.unknown";
+    exporters_failing(&[
+        (action::METRICS_EXPORTER_REMOVE, 1, REFUSED),
+        (action::METRICS_EXPORTER_REMOVE, 2, REFUSED),
+        (action::METRICS_EXPORTER_REMOVE, 4, REFUSED),
+    ])
+}
+
+/// Docker exporters alone leave no native one to remove. One that a failed switch left goes before anything else changes.
+#[laravel::test(app = refusing_removals)]
+async fn a_switch_from_docker_to_external_keeps_an_exporter_that_serves(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let removals = async || orders(&app, action::METRICS_EXPORTER_REMOVE).await;
+    let (port, server) = start_exporter("text/plain").await;
+    let (native, unit) = start_exporter("text/plain").await;
+    let external = || json!({"mode": "external", "port": port});
+    let docker = || json!({"mode": "docker"});
+    let both = [("cadvisor", 19102), ("node-exporter", 19100)];
+    enrolled_exporter(&app, docker()).await;
+    enrolled_exporter(&app, docker()).await;
+    serves(&app, &both).await;
+    enrolled_exporter(&app, external()).await;
+    assert_eq!(removals().await, 0);
+    serves(&app, &[("node-exporter", port)]).await;
+    let left =
+        "SELECT COUNT(*) FROM processes WHERE node = (SELECT id FROM nodes WHERE name = 'app-dev')";
+    let left = async || db::sql(left).unwrap().scalar::<i64>().await.unwrap();
+    assert_eq!(left().await, Some(0));
+
+    // The switch from native to Docker leaves the native exporter, and the next one cannot remove it either.
+    enrolled_exporter(&app, json!({"port": native})).await;
+    refused_exporter(&app, docker()).await;
+    serves(&app, &both).await;
+    refused_exporter(&app, external()).await;
+    assert_eq!((removals().await, left().await), (2, Some(2)));
+    serves(&app, &both).await;
+    enrolled_exporter(&app, external()).await;
+    assert_eq!((removals().await, left().await), (3, Some(0)));
+    serves(&app, &[("node-exporter", port)]).await;
+
+    // From native straight to external: the one that answers is on record before the native one goes. Disabling finishes that.
+    enrolled_exporter(&app, json!({"port": native})).await;
+    refused_exporter(&app, external()).await;
+    assert_eq!(removals().await, 4);
+    serves(&app, &[("node-exporter", port)]).await;
+    for _ in 0..2 {
+        let disable = app.request(Method::DELETE, EXPORTERS).await;
+        settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+        assert_eq!(removals().await, 5);
+        serves(&app, &[]).await;
+    }
+    server.abort();
+    unit.abort();
 }
 
 /// An exporter enrolled for the Hub alone. A stack makes its node a reader of it, so that way is confirmed before Prometheus
@@ -1819,6 +1910,7 @@ fn native_exporter_app(docker_available: bool) -> Application {
         let agent = Agent::new(move |kind, params| match kind {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
             rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+            rpc::kind::DOCKER_AVAILABLE => Ok(json!(docker_available)),
             action::METRICS_EXPORTER_CONVERGE
                 if docker_available && attempts.fetch_add(1, Ordering::Relaxed) == 0 =>
             {
@@ -2361,6 +2453,7 @@ fn testing_cadvisor_reconcile() -> Application {
                 Ok(json!({"outcome": "applied", "state": "running"}))
             }
             rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+            rpc::kind::DOCKER_AVAILABLE => Ok(json!(true)),
             action::METRICS_EXPORTER_CONVERGE => Ok(json!({
                 "docker_available": true,
                 "caddy_metrics_configured": !params["caddy_metrics"].is_null(),

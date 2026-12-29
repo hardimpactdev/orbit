@@ -380,6 +380,7 @@ dns.verify_failed
 dns.zone_invalid
 dns.zone_missing
 docker.archive_failed
+docker.available
 docker.binding_invalid
 docker.cdi_unavailable
 docker.container_not_owned

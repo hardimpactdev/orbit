@@ -1472,6 +1472,22 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn docker_available<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::operations::call(&self.state, node, &orbit_proto::rpc::DockerAvailable)
+                .await
+                .map_err(|error| {
+                    let code = if error.contains("rpc.unknown") {
+                        "metrics.agent_upgrade_required"
+                    } else {
+                        "metrics.exporter_action_failed"
+                    };
+                    Refusal::conflict(code, orbit_redact::redact_credentials(&error))
+                })
+        })
+    }
+
     fn open_node_exposures(
         &self,
         exposures: Vec<orbit_extension::NodeExposure>,

@@ -39,6 +39,8 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
         return Err(invalid("invalid WireGuard interface"));
     }
     let _guard = EXPORTER.lock().expect("metrics exporter lock");
+    // Before the unit, which an exporter at another port can already use: when Caddy does not take the change, that one serves on.
+    let caddy_metrics_configured = set_caddy(&settings, input.caddy_metrics)?;
     let dropin = dropin(&settings);
     // Write the binding first so the Debian package's post-install start also uses it.
     roles::run(&[
@@ -58,15 +60,18 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
             reload_when: vec![],
         },
     ])?;
-    let caddy_metrics_configured = set_caddy(&settings, input.caddy_metrics)?;
-    let docker_available = orbit_docker::Client::new(orbit_docker::SOCKET, Duration::from_secs(3))
-        .ok()
-        .and_then(|client| orbit_caddy::block_on(async { client.reachable().await }).ok())
-        .unwrap_or(false);
     Ok(json!(ExporterConverged {
-        docker_available,
+        docker_available: docker_available(),
         caddy_metrics_configured,
     }))
+}
+
+/// Whether Docker answers on the node.
+pub(super) fn docker_available() -> bool {
+    orbit_docker::Client::new(orbit_docker::SOCKET, Duration::from_secs(3))
+        .ok()
+        .and_then(|client| orbit_caddy::block_on(async { client.reachable().await }).ok())
+        .unwrap_or(false)
 }
 
 pub(super) fn remove(ctx: &Context) -> Result<Value, String> {
