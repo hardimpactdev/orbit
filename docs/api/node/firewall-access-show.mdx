@@ -60,7 +60,7 @@ Each entry of `closed_flows.items` needs an explanation or a [firewall rule](/ap
 | Published ports of Node Processes | The nodes whose Instances attach one, and those whose Routes proxy to one. |
 | Mailpit and Reverb | Development nodes, and the nodes whose Instances use that listener. |
 | Conn Server, `3773` TCP and UDP | The nodes in the node's `accessible_by`. |
-| Metrics exporters | The node that runs Prometheus, and the Hub. |
+| Metrics exporters | The node that runs Prometheus, and the Hub. A container counts once it was made. |
 | AI router | The nodes that send it model requests, and the Hub. |
 
 A role that is being added counts already. One that failed or is being removed counts only when it was active before.

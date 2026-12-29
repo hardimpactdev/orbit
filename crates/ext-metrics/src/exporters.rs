@@ -261,9 +261,9 @@ pub(super) async fn disable(
     .await
 }
 
-/// The ports of `placement` that Prometheus on `scraper` reads and the Hub probes. Caddy's own metrics are for Prometheus
-/// alone.
-fn exposed(placement: &Exporters, scraper: Option<&str>) -> Vec<NodeExposure> {
+/// The ports of `placement` that Prometheus on `scraper` reads and the Hub probes, that of cAdvisor when it is `on` there.
+/// Caddy's own metrics are for Prometheus alone.
+fn exposed(placement: &Exporters, on: &[Exporter], scraper: Option<&str>) -> Vec<NodeExposure> {
     let expose = |service, port, hub| NodeExposure {
         node: placement.node.clone(),
         service,
@@ -271,10 +271,13 @@ fn exposed(placement: &Exporters, scraper: Option<&str>) -> Vec<NodeExposure> {
         consumers: scraper.map(str::to_owned).into_iter().collect(),
         hub,
     };
-    let mut out = vec![expose("node-exporter", placement.port, true)];
-    if placement.docker_available || placement.mode == ExporterMode::Docker {
-        out.push(expose("cadvisor", CADVISOR_PORT, true));
-    }
+    let mut out: Vec<_> = on
+        .iter()
+        .map(|exporter| match exporter {
+            Exporter::Node => expose("node-exporter", placement.port, true),
+            Exporter::Cadvisor => expose("cadvisor", CADVISOR_PORT, true),
+        })
+        .collect();
     out.extend(
         placement
             .caddy_metrics_port
@@ -283,22 +286,77 @@ fn exposed(placement: &Exporters, scraper: Option<&str>) -> Vec<NodeExposure> {
     out
 }
 
-/// The ports of every enabled exporter.
-pub(super) async fn exposures(db: &Connection) -> HostResult<Vec<NodeExposure>> {
-    let scraper = store::stack(db).await?.map(|stack| stack.node);
-    Ok(store::exporters(db)
-        .await?
-        .iter()
-        .filter(|placement| placement.enabled)
-        .flat_map(|placement| exposed(placement, scraper.as_deref()))
-        .collect())
+/// Whether `node` has the Process `name`, and its container was made. One whose image never came has nothing to reach.
+async fn made(host: &dyn Host, node: &str, name: &str) -> HostResult<bool> {
+    let process = host.process(node, name).await?;
+    Ok(process.is_some_and(|process| process.status == "active"))
+}
+
+/// The exporters of `placement` that are there: a native or external one while it is enrolled, and the container of any
+/// other one that was made.
+async fn present(host: &dyn Host, placement: &Exporters) -> HostResult<Vec<Exporter>> {
+    let mut on = Vec::new();
+    for exporter in Exporter::ALL {
+        let container = match (exporter, placement.mode) {
+            (_, ExporterMode::Docker) => true,
+            (Exporter::Node, ExporterMode::Host | ExporterMode::External) => false,
+            (Exporter::Cadvisor, ExporterMode::Host) if placement.docker_available => true,
+            (Exporter::Cadvisor, ExporterMode::Host | ExporterMode::External) => continue,
+        };
+        if !container || made(host, &placement.node, &exporter.name(placement)).await? {
+            on.push(exporter);
+        }
+    }
+    Ok(on)
+}
+
+/// The ports of every enabled exporter that is there, for the Hub and for Prometheus once its container was made.
+pub(super) async fn exposures(host: &dyn Host, db: &Connection) -> HostResult<Vec<NodeExposure>> {
+    let scraper = match store::stack(db).await? {
+        Some(stack) if made(host, &stack.node, &Workload::Prometheus.name(&stack)).await? => {
+            Some(stack.node)
+        }
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for placement in store::exporters(db).await? {
+        if placement.enabled {
+            let on = present(host, &placement).await?;
+            out.extend(exposed(&placement, &on, scraper.as_deref()));
+        }
+    }
+    Ok(out)
 }
 
 /// Opens the ports of an exporter that is about to be probed or read, before it is recorded.
 async fn open(host: &dyn Host, db: &Connection, placement: &Exporters) -> HostResult<()> {
     let scraper = store::stack(db).await?.map(|stack| stack.node);
-    host.open_node_exposures(exposed(placement, scraper.as_deref()))
+    let on = match placement.mode {
+        ExporterMode::Docker => &Exporter::ALL[..],
+        ExporterMode::Host if placement.docker_available => &Exporter::ALL[..],
+        ExporterMode::Host | ExporterMode::External => &[Exporter::Node],
+    };
+    host.open_node_exposures(exposed(placement, on, scraper.as_deref()))
         .await
+}
+
+/// Opens every enabled exporter to Prometheus on `scraper`, which reads them as soon as it runs. The Hub reads them already.
+pub(super) async fn open_to_scraper(
+    host: &dyn Host,
+    db: &Connection,
+    scraper: &str,
+) -> HostResult<()> {
+    let mut exposures = Vec::new();
+    for placement in store::exporters(db).await? {
+        if placement.enabled {
+            let on = present(host, &placement).await?;
+            exposures.extend(exposed(&placement, &on, Some(scraper)));
+        }
+    }
+    for exposure in &mut exposures {
+        exposure.hub = false;
+    }
+    host.open_node_exposures(exposures).await
 }
 
 fn not_found(node: &str) -> Refusal {

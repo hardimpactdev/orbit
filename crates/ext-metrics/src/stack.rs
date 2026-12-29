@@ -53,9 +53,18 @@ pub(super) async fn enable(
     placement: Stack,
     hub: SocketAddr,
 ) -> HostResult<()> {
-    if store::stack(db).await?.is_none() {
+    let first = store::stack(db).await?.is_none();
+    if first {
+        // From here on an exporter that enrolls opens to this node itself.
         store::place(db, &placement).await?;
-    } else if placement.readiness == Readiness::Ready {
+    }
+    if let Err(error) = exporters::open_to_scraper(host, db, &placement.node).await {
+        if first {
+            store::remove_stack(db).await?;
+        }
+        return Err(error);
+    }
+    if !first && placement.readiness == Readiness::Ready {
         store::set_readiness(db, Readiness::Initializing).await?;
     }
     let published = route(host, &placement)

@@ -733,3 +733,51 @@ async fn a_service_on_a_shared_lan_address_is_judged_on_its_own_node(app: Applic
     let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
 }
+
+/// A restored database holds what ran when its backup was taken. Those Operations do not run again, so their paths end when
+/// the Hub starts. An environment that one of them may have written keeps its own.
+#[laravel::test(app = app::<5>)]
+async fn a_restored_database_keeps_only_the_paths_of_an_unfinished_environment(app: Application) {
+    let s = state(&app).await;
+    let id = fleet(&s).await;
+    let records = Records::load(&s, None).await.unwrap();
+    let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 5432}]});
+    let mut running = Vec::new();
+    for consumer in ["other", "web"] {
+        let input = json!({"instance_id": id, "slug": "shop", "prefix": "DB"});
+        let kind = operations::attach::kind::DATABASE_ADD;
+        let op = operations::record("web", kind, input).await.unwrap();
+        let openings = records.endpoints(consumer, &access, &[]);
+        held_paths::hold(op.id, &openings).await.unwrap();
+        running.push(op.id);
+    }
+    let written = json!({"DB_HOST": "10.44.0.10"});
+    held_paths::begin(running[1], id, written.as_object().unwrap())
+        .await
+        .unwrap();
+    refresh(&s, None).await;
+    assert_eq!(admitted(&s), ["10.44.0.11", "10.44.0.13"]);
+    // What the restore writes for the Operations the backup held running.
+    let code = operations::interrupt::RESTORE_CODE;
+    let restored =
+        "UPDATE operations SET status = 'failed', error = ?1, error_code = ?1, finished_at = NULL
+                    WHERE status = 'running'";
+    let query = db::sql(restored).unwrap().bind(code);
+    query.statement().await.unwrap();
+
+    for _start in 0..2 {
+        orbit_hub_core::operations::resume(&s, |_, _| None)
+            .await
+            .unwrap();
+        refresh(&s, None).await;
+        assert_eq!(admitted(&s), ["10.44.0.11"]);
+        assert!(unfinished(&s).await);
+        let records = Records::load(&s, None).await.unwrap();
+        let derived = records.derive(records.node("data").unwrap());
+        let mut reasons = derived.exposures.iter().flat_map(|e| &e.reasons);
+        assert!(!reasons.any(|reason| matches!(reason, Reason::Operation { .. })));
+    }
+    held_paths::settle(id, &["DB_HOST"]).await.unwrap();
+    refresh(&s, None).await;
+    assert_eq!(admitted(&s), Vec::<String>::new());
+}

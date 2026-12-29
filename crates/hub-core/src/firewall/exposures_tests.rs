@@ -273,11 +273,15 @@ async fn the_lan_reaches_web_ports_from_the_router_and_ingress_nodes_alone(app: 
     let exposure = derived
         .exposures()
         .into_iter()
-        .find(|e| e.name == "web-443-tcp-lan");
+        .find(|e| e.name == "web-443-tcp-lan")
+        .unwrap();
     let own = Destination::Address([192, 168, 6, 10].into());
-    assert_eq!(exposure.unwrap().destination, own);
+    assert_eq!(exposure.destination, own);
     let router: IpAddr = [192, 168, 6, 11].into();
-    assert!(derived.source_sets()["web-443-tcp-lan"].contains(&router));
+    let Source::Set(set) = exposure.source else {
+        panic!("everyone on the LAN")
+    };
+    assert!(derived.source_sets()[&set].contains(&router));
 }
 
 #[laravel::test(app = app)]
@@ -517,6 +521,71 @@ async fn reverb_admits_the_nodes_whose_instances_use_that_listener(app: Applicat
         .unwrap();
     db::fail_role_add("aws", "websocket", now).await.unwrap();
     assert_eq!(reverb("aws").await, []);
+}
+
+/// One proxy to many ports is one source set, which a node takes. Another consumer of one of them changes that port alone.
+#[laravel::test(app = app)]
+async fn ports_with_the_same_consumers_share_a_source_set(app: Application) {
+    use orbit_firewall::policy::exposure::Strict;
+
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    for (name, last) in [("services", 10), ("edge", 11), ("other", 12)] {
+        node(name, last, &[]).await;
+    }
+    let ports: Vec<u16> = (7001..=7040).collect();
+    let bindings: Vec<String> = ports
+        .iter()
+        .map(|port| format!("10.44.0.10:{port}:80"))
+        .collect();
+    let bindings: Vec<&str> = bindings.iter().map(String::as_str).collect();
+    process("services", "panel", &bindings).await;
+    for port in &ports {
+        let upstream = format!("http://10.44.0.10:{port}");
+        route(
+            &format!("p{port}.orbit"),
+            "edge",
+            "private",
+            Some(&upstream),
+        )
+        .await;
+    }
+    let edge = IpAddr::from([10, 44, 0, 11]);
+    let other = IpAddr::from([10, 44, 0, 12]);
+    // The addresses each port admits, as the node that takes the snapshot reads them.
+    let admitted = async || {
+        let derived = derived(&state, "services").await;
+        let strict = Strict {
+            source_sets: derived.source_sets(),
+            exposures: derived.exposures(),
+            ..Strict::default()
+        };
+        assert_eq!(strict.check(&[]), Ok(()));
+        assert!(!strict.source_sets[ADMIN_SET].is_empty());
+        let open = strict.exposures.iter().map(|exposure| {
+            let Source::Set(set) = &exposure.source else {
+                panic!("everyone on {}", exposure.port)
+            };
+            (exposure.port.get(), strict.source_sets[set].clone())
+        });
+        (open.collect::<BTreeMap<_, _>>(), strict.source_sets.len())
+    };
+    let mut expected: BTreeMap<u16, BTreeSet<IpAddr>> = ports
+        .iter()
+        .map(|port| (*port, BTreeSet::from([edge])))
+        .collect();
+    assert_eq!(admitted().await, (expected.clone(), 2));
+
+    // The first port, whose name the shared set has.
+    route(
+        "also.orbit",
+        "other",
+        "private",
+        Some("http://10.44.0.10:7001"),
+    )
+    .await;
+    expected.insert(7001, BTreeSet::from([edge, other]));
+    assert_eq!(admitted().await, (expected, 3));
 }
 
 /// Two Clusters use the same LAN addresses. An upstream there is the node of the Route's own Cluster, whatever the names.

@@ -101,7 +101,7 @@ impl Extension for Metrics {
                     "The Metrics host is unavailable.",
                 )
             })?;
-            exporters::exposures(&host.database()?).await
+            exporters::exposures(&*host, &host.database()?).await
         })
     }
 

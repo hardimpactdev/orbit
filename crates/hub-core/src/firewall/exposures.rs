@@ -181,6 +181,20 @@ impl Derived {
     }
 }
 
+/// Gives the exposures that admit the same addresses one source set, named after the first of them: a node takes only so many
+/// sets, and one consumer can use many ports. A port whose consumers change gets another set, so the others keep theirs.
+fn share_sets(exposures: &mut [Declared]) {
+    let mut sets: BTreeMap<BTreeSet<IpAddr>, String> = BTreeMap::new();
+    for declared in exposures {
+        if let (Source::Set(name), Some(consumers)) =
+            (&mut declared.exposure.source, &declared.consumers)
+        {
+            let members = consumers.values().copied().collect();
+            name.clone_from(sets.entry(members).or_insert_with(|| name.clone()));
+        }
+    }
+}
+
 /// A Route that is served, or about to be.
 #[derive(Debug, Clone)]
 struct Served {
@@ -470,12 +484,14 @@ impl Records {
                     .push((opening, reason));
             }
         }
+        let mut exposures: Vec<Declared> = ports
+            .into_iter()
+            .filter_map(|(name, entries)| self.declare(node, name, entries))
+            .collect();
+        share_sets(&mut exposures);
         Derived {
             admin: self.addresses(self.admins(), Zone::Wireguard, &node.name),
-            exposures: ports
-                .into_iter()
-                .filter_map(|(name, entries)| self.declare(node, name, entries))
-                .collect(),
+            exposures,
         }
     }
 
@@ -620,13 +636,17 @@ impl Records {
         })
     }
 
-    /// How a connection to `port` of `node` ends: at a container that publishes it, or at the node.
+    /// How a connection to `port` of `node` over WireGuard ends: at a container that publishes it there, or at the node. A
+    /// container that publishes it on another address leaves this one to a listener of the node.
     fn path(&self, node: &str, port: u16) -> Path {
-        let docker = self
-            .published
-            .iter()
-            .any(|published| published.node == node && published.port == port);
-        if docker { Path::Docker } else { Path::Host }
+        let published = self.node(node).and_then(|node| {
+            let at = node.wireguard_ip.as_deref()?;
+            self.publishes(node, at, port)
+        });
+        match published {
+            Some(_) => Path::Docker,
+            None => Path::Host,
+        }
     }
 
     /// The openings that `consumer` needs for a container's whole `access` (`operations::attach::access`). An endpoint is an
@@ -815,6 +835,10 @@ impl Records {
     ) -> Option<(Opening, Option<&'a str>)> {
         let url: url::Url = upstream.parse().ok()?;
         let host: Ipv4Addr = url.host_str()?.parse().ok()?;
+        // The proxy's own host, whatever a record calls its address.
+        if host.is_loopback() {
+            return None;
+        }
         let port = url.port_or_known_default()?;
         let at = host.to_string();
         let mut near: Vec<(Distance, &Node)> = self

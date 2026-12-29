@@ -573,6 +573,90 @@ mod tests {
         assert_eq!(integrity, "ok");
     }
 
+    /// The backup is taken while the Hub serves, so it can hold the paths of Operations that run. After the restore and the
+    /// start only those of an environment that may be written are left, also after another start.
+    #[tokio::test]
+    async fn a_restore_ends_the_paths_of_the_operations_it_ends() {
+        use orbit_hub_core::db::held_paths;
+        use orbit_hub_core::firewall::exposures::Opening;
+        use orbit_hub_core::operations::interrupt;
+        use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        let hub = || {
+            let env = laravel::config::Env::from_iter([("APP_KEY", key.clone())]);
+            let database = app::sqlite(path.to_str().unwrap());
+            app::configure("127.0.0.1:8080", env, database).create()
+        };
+        let app = hub();
+        let operation = app
+            .scope(async || {
+                app::migrate().await?;
+                for name in ["hub", "test"] {
+                    orbit_hub_core::testing::ensure_node(name).await;
+                }
+                let instance =
+                    crate::api::tests::instance_on("test", "shop", "laravel-app", "active").await;
+                let mut ops = Vec::new();
+                for port in [5432, 5433] {
+                    let op =
+                        operations::record("test", "proof.path", serde_json::json!({})).await?;
+                    let opening = Opening {
+                        node: "hub".into(),
+                        consumer: Some("test".into()),
+                        service: "database".into(),
+                        zone: Zone::Wireguard,
+                        port,
+                        protocol: Protocol::Tcp,
+                        path: Path::Docker,
+                        at: None,
+                    };
+                    held_paths::hold(op.id, &[opening]).await?;
+                    ops.push(op.id);
+                }
+                let written = serde_json::Map::from_iter([("DB_HOST".into(), "x".into())]);
+                held_paths::begin(ops[1], instance, &written).await?;
+                snapshot_with_keys(&target, ["test app key", "test seed"])
+                    .await
+                    .unwrap();
+                let (op, _) = records::admit(
+                    "hub",
+                    Admission {
+                        commit: FIRST,
+                        trigger: Trigger::Rollback,
+                        previous: SECOND,
+                        restore_from: Some(target.clone()),
+                    },
+                )
+                .await?;
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>(op.id)
+            })
+            .await
+            .unwrap();
+        drop(app);
+        restore(&path, &target, operation).await.unwrap();
+
+        hub()
+            .scope(async || {
+                let ports = async || -> laravel::Result<Vec<u16>> {
+                    let held = held_paths::list().await?;
+                    Ok(held.iter().map(|held| held.opening.port).collect())
+                };
+                assert_eq!(ports().await?, [5432, 5433]);
+                for _start in 0..2 {
+                    interrupt::release_restored().await?;
+                    assert_eq!(ports().await?, [5433]);
+                }
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn explicit_restore_preserves_the_live_release_operation_and_can_restore_the_exact_original()
      {

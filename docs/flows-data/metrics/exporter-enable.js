@@ -56,6 +56,7 @@
       "        end",
       "      else Missing, stopped, or failed cAdvisor",
       "        G->>N: Destroy non-running cAdvisor Process if present, then sealed process.create order",
+      "        %%> When the container is not made, for example because its image does not come, the native exporter stays enrolled and the Operation fails. Port 19102 is open only once a cAdvisor container was made, so it closes with the Operation until a retry makes one.",
       "        N->>D: Create and start cAdvisor on port 19102 with WireGuard /healthz HEALTHCHECK",
       "        %%> cAdvisor runs with `--docker_only=true`: it reports the node's Docker containers and the root totals, and skips Incus containers and systemd units.",
       "      end",

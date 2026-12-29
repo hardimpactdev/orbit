@@ -19,6 +19,8 @@
       "  else Accepted",
       "    G-->>C: 202 Accepted · Operation ID",
       "    G->>G: Record placement and begin initialization",
+      "    Note over G: Open every enabled exporter<br/>to the Metrics node",
+      "    %%> Prometheus reads them as soon as it starts. An exporter node with strict access has to report the firewall revision that opens its ports, unless it holds that one already. Otherwise the Operation fails with `firewall.path_not_open` before Prometheus starts, and a first placement is taken back. The ports stay open to the Metrics node once its Prometheus Process was made.",
       "    opt Route already published",
       "      G->>N: Refresh Routes",
       "    end",

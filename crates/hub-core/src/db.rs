@@ -1703,14 +1703,18 @@ pub async fn unreleased_restored_operations(code: &str) -> Result<Vec<Operation>
     Ok(operations.into_iter().map(|(_, op)| op).collect())
 }
 
-/// Records that a startup released the records of restored Operation `id` ([`unreleased_restored_operations`]).
+/// Records that a startup released the records of restored Operation `id` ([`unreleased_restored_operations`]). The paths it
+/// held end here, as they do with every other Operation ([`finish_operation_in_tx`]).
 pub async fn mark_restored_operation_released(id: Uuid, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
-        .bind(id.to_string())
-        .bind(ts(now))
-        .update()
-        .await?;
-    Ok(())
+    crate::db::transaction(async |_| {
+        sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
+            .bind(id.to_string())
+            .bind(ts(now))
+            .update()
+            .await?;
+        crate::firewall::exposures::refresh_after_commit(held_paths::end(id).await?).await
+    })
+    .await
 }
 
 /// The newest Operation of `kind` for Instance `instance_id`, if any.

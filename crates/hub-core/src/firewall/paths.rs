@@ -212,7 +212,7 @@ pub async fn open_mail(state: &AppState, sender: &str) -> Result<(), JobError> {
     open(state, records.mail_opening(sender).into_iter().collect()).await
 }
 
-/// Opens the ports an extension is about to use.
+/// Opens the ports an extension is about to use, and keeps those that are on record until the running Operation ended.
 ///
 /// # Errors
 ///
@@ -224,9 +224,11 @@ pub async fn open_extension(
     let records = Records::load(state, None).await?;
     let openings = exposures
         .iter()
-        .flat_map(|exposure| records.extension_openings(exposure))
-        .collect();
-    open(state, openings).await
+        .flat_map(|exposure| records.extension_openings(exposure));
+    let (recorded, new): (Vec<_>, Vec<_>) = openings.partition(|opening| records.opens(opening));
+    // The Operation can replace what a record stands for, such as the container of an exporter.
+    keep(recorded.clone()).await?;
+    open_beside(state, new, recorded, &records).await
 }
 
 /// Opens the ports of `role`, which moves from one node to another without being recorded on both, on both of them until
