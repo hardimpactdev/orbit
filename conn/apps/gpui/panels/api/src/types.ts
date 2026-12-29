@@ -57,6 +57,8 @@ export interface ApiRequestDraft {
   readonly headers: readonly KeyValueRow[];
   readonly bodyMode: BodyMode;
   readonly body: string;
+  /** The rows of a form as they were edited; `body` holds the ones that are on, encoded. */
+  readonly form: readonly KeyValueRow[];
   readonly auth: AuthConfig;
 }
 

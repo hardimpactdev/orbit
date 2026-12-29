@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { bootstrapConnPanel, handleToolCall } from "../src/bridge";
+import { formRows } from "../src/lib/requestBody";
 import { createDraft, DEFAULT_OWNER_KEY, useApiPanelStore } from "../src/store/apiStore";
 import type { ApiRequestPayload, ApiResponsePayload } from "../src/types";
 
@@ -255,5 +256,23 @@ describe("window.__connPanel.handleToolCall", () => {
     sends.answer(2, "gone");
     await last;
     expect(useApiPanelStore.getState().results).toEqual({});
+  });
+
+  test("an agent's draft replaces the rows of the form before it", async () => {
+    const store = useApiPanelStore.getState();
+    store.updateTab(DEFAULT_OWNER_KEY, activeId(), {
+      bodyMode: "form",
+      body: "a=1",
+      form: [{ id: "off", name: "b", value: "2", enabled: false }],
+    });
+    await handleToolCall("api_request", {
+      method: "POST",
+      url: "https://a.test/form",
+      body: "team=R%26D",
+      bodyMode: "form",
+      send: false,
+    });
+    const draft = useApiPanelStore.getState().byOwner[DEFAULT_OWNER_KEY].tabs[0]!;
+    expect(formRows(draft).map((row) => [row.name, row.value])).toEqual([["team", "R&D"]]);
   });
 });

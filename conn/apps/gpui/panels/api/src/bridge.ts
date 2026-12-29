@@ -1,3 +1,4 @@
+import { requestBody } from "@/lib/requestBody";
 import { newRowId } from "@/lib/utils";
 import { useApiPanelStore } from "@/store/apiStore";
 import { flushSavedRequestsOnClose, startSavedRequestsSync } from "@/store/savedRequests";
@@ -142,8 +143,7 @@ export function buildRequestPayload(draft: ApiRequestDraft): ApiRequestPayload {
     }
   }
 
-  const bodyless = draft.method === "GET" || draft.method === "HEAD";
-  const body = !bodyless && draft.bodyMode !== "none" && draft.body !== "" ? draft.body : null;
+  const body = requestBody(draft);
 
   if (body !== null && !hasHeader("content-type")) {
     if (draft.bodyMode === "json") {

@@ -6,6 +6,7 @@ import {
   handleToolCall,
   sendActiveDraft,
 } from "../src/bridge";
+import { formBody, formRows } from "../src/lib/requestBody";
 import { createDraft, DEFAULT_OWNER_KEY, useApiPanelStore } from "../src/store/apiStore";
 import {
   flushSavedRequests,
@@ -309,6 +310,40 @@ describe("saved requests", () => {
     expect(Object.keys(results)).toEqual(["req00002"]);
     expect(results.req00002.response?.body).toBe("for A");
     expect(host.posts).toEqual([]);
+  });
+
+  test("a form is saved as its body alone, and its rows come back from it", async () => {
+    const host = fakeHost();
+    host.show("proj-a");
+    const owner = "env:thread-1";
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    open(owner, "proj-a");
+    startSavedRequestsSync();
+    await savedRequestsIdle();
+
+    const store = useApiPanelStore.getState();
+    const form = [
+      { id: "f1", name: "team", value: "R&D", enabled: true },
+      { id: "f2", name: "debug", value: "1", enabled: false },
+    ];
+    const before = shown(owner).bucket.tabs[0];
+    store.updateTab(owner, "req00001", { bodyMode: "form", form, body: formBody(before, form) });
+    await savedRequestsIdle();
+    const saved = host.posts[0].project.requests[0] as Record<string, unknown>;
+    expect(saved).toMatchObject({ body: "team=R%26D", bodyMode: "form" });
+    expect(saved).not.toHaveProperty("form");
+    // The save leaves the row that is off in the open panel.
+    expect(formRows(shown(owner).bucket.tabs[0])).toEqual(form);
+
+    stopSavedRequestsSync();
+    resetStore();
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    open(owner, "proj-a");
+    startSavedRequestsSync();
+    await savedRequestsIdle();
+    const reloaded = shown(owner).bucket.tabs[0];
+    expect(formRows(reloaded).map((row) => [row.name, row.value])).toEqual([["team", "R&D"]]);
+    expect(reloaded.body).toBe("team=R%26D");
   });
 
   test("a load answered for another project binds nothing and saves nothing", async () => {
