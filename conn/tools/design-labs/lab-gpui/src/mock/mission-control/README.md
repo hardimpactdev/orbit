@@ -65,7 +65,7 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
   <Table label="Routes" rows={rows} rowId={(r) => r.id} onOpen={(r) => open({ item: r.id })}
     sortedBy={{ key: "domain" }} empty="No route matches." columns={[
       { key: "domain", label: "Domain", cell: (r) => r.domain, sort: (r) => r.domain },
-      { key: "state", label: "Status", cell: (r) => <Status state="passed">Active</Status> },
+      { key: "state", label: "Status", cell: (r) => <Status state={stateOf(r.status)}>{r.status}</Status> },
       { key: "upstream", label: "Upstream", cell: (r) => r.upstream, from: 560, mono: true, muted: true },
     ]} />
 </Page>
@@ -114,8 +114,8 @@ as it is.
 with its title and count inside and its content in a container of a card's colour against its left, right
 and bottom edge. Lanes stand 4px apart, and side by side they are equally high. The Dashboard has them.
 
-**States.** `<Status state="attention">Offline</Status>` (a `StateIcon` state, or none for plain
-words). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,
+**States.** `<Status state={stateOf(route.label)}>{route.label}</Status>`: a state in words (see
+[State colours](#state-colours)). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,
 `<EmptyState icon="route" title="No routes">…</EmptyState>` for a page with nothing, `Nothing` for an
 empty part of one. Offer them in the lab's inspector:
 `useLabChoice("Mission Control", "routesState", "Routes", ["ready", "loading", "error", "empty"])`.
@@ -162,6 +162,26 @@ dialog and `confirm.ask` over it. Enter in a field sends; Escape closes a menu f
 these ids. Everything is invented: `example.com` or `example.test` domains, no real names, hosts or
 addresses.
 
+## State colours
+
+One rule for all of Mission Control. A page knows what a thing's state is; `shared/health.ts` says how
+it looks.
+
+| | when | |
+| --- | --- | --- |
+| grey, no icon | as it should be, or off on purpose | Active, Succeeded, Queued, Disabled, Asleep |
+| blue icon | being worked on | Creating, Updating, Pending, Removing, Busy, In progress; a running operation |
+| amber | differs or needs a look, and still works | Drift, Missing, No report, Not observed, Unverified, "Active, wanted stopped", update due |
+| red | broken, or down while it should run | Failed, Offline, Interrupted, "Stopped" or "Inactive, wanted running" |
+
+- `stateOf(word)` for a source's word that means the same everywhere. Where it depends on what should
+  be ("Stopped", "Inactive", "Running"), the page decides: `healthState("broken")`.
+- Never colour a normal word. Say what is wrong instead ("Active, wanted stopped"), or keep the word
+  grey and put the reason beside the name ("replay-deliveries · failed").
+- A process's words come from `processState` in `processes/fixture.ts`, on every page that lists them.
+- The sidebar's dot (`MissionControlNav.tsx`) is the worst state on the section's page: red before amber.
+- A load that failed says "The Hub did not answer in time."
+
 ## Style
 
 The lab's, not the real panel's.
@@ -174,7 +194,8 @@ The lab's, not the real panel's.
 - **Tables:** rows 28px, from edge to edge of the page or card, with a 1px line under the headings and
   between the rows, none under the last. Hover, focus and selection tint the whole row. A side list with a
   chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
-- **Cards:** 16px corners, 4px from the edges, 12px between groups.
+- **Cards:** 16px corners, 4px from the edges, 12px between groups. Each is as high as what is in it;
+  lanes beside each other are equally high.
 - **Buttons:** never fully rounded. Only switches are.
 - **Colour:** a normal state is grey words; only a problem has a colour.
 - **Narrow:** the page is as narrow as 360px. Drop columns, stack cards, never scroll sideways.

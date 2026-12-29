@@ -108,7 +108,8 @@ const instanceColumns: readonly Column<InstanceRow>[] = [
 const processColumns: readonly Column<ProcessRow>[] = [
   { key: "name", label: "Name", sort: (row) => row.name, cell: (row) => row.name },
   { key: "where", label: "Where", width: "30%", from: 400, muted: true, sort: (row) => row.where, cell: (row) => row.where },
-  { key: "state", label: "Status", width: "112px", sort: (row) => row.state.words, cell: (row) => say(row.state) },
+  // Where a state's words are cut short here, the tooltip has all of them
+  { key: "state", label: "Status", width: "112px", sort: (row) => row.state.words, cell: (row) => <span data-tip={row.state.words}>{say(row.state)}</span> },
   {
     key: "cpu",
     label: "CPU",
@@ -121,7 +122,7 @@ const processColumns: readonly Column<ProcessRow>[] = [
   },
   {
     key: "memory",
-    label: "MEM",
+    label: "Mem",
     width: "56px",
     from: 400,
     align: "end",

@@ -288,7 +288,7 @@ export default function SchedulesPage({ item, section, open }: PageProps) {
       {state === "loading" ? (
         <Loading label="Connecting to the Orbit Hub…" />
       ) : state === "error" && failed ? (
-        <Failed title="Schedules not loaded" message="The Orbit Hub did not answer." retry={() => setFailed(false)} />
+        <Failed title="Schedules not loaded" message="The Hub did not answer in time." retry={() => setFailed(false)} />
       ) : state === "empty" ? (
         <EmptyState icon="scheduled" title="No schedules">
           Nothing in this fleet runs at set times.

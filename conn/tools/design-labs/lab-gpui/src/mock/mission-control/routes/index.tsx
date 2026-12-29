@@ -132,7 +132,7 @@ export default function RoutesPage({ item, open }: PageProps) {
       {state === "loading" ? (
         <Loading />
       ) : state === "error" && !failedOnce ? (
-        <Failed title="Routes not loaded" message="Hub did not answer in time." retry={() => setRetried(true)} />
+        <Failed title="Routes not loaded" message="The Hub did not answer in time." retry={() => setRetried(true)} />
       ) : state === "empty" ? (
         <EmptyState icon="route" title="No routes">
           A route appears here once an instance or a process has a domain.

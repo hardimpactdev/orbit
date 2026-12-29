@@ -1,5 +1,15 @@
 // A CI node: what holds its places, how full it is, and its runners.
-import { Card, InlineIconButton, Meter, nodeById, Status, Table, type PageProps } from "../shared";
+import {
+  Card,
+  InlineIconButton,
+  Meter,
+  nodeById,
+  Status,
+  Table,
+  type PageProps,
+  healthState,
+  stateOf,
+} from "../shared";
 import { JOBS, type CiNode, type Runner } from "./fixture";
 import { duration } from "./words";
 
@@ -107,7 +117,7 @@ export function CiNodeCard({
             key: "state",
             label: "State",
             cell: (runner) => (
-              <Status {...(runner.state === "Stopped" && { state: "failed" })}>{runner.state}</Status>
+              <Status state={runner.state === "Stopped" ? healthState("broken") : stateOf(runner.state)}>{runner.state}</Status>
             ),
           },
           { key: "version", label: "Version", cell: (runner) => runner.version, muted: true, from: 320 },

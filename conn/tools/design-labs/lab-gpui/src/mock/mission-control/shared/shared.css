@@ -261,12 +261,9 @@
     grid-column: 1 / -1;
   }
 }
-.mcx-cards[data-columns] {
+/* Lanes beside each other are equally high, as on the board; cards are as high as what is in them. */
+.mcx-cards[data-lanes] {
   align-items: stretch;
-}
-/* Two beside each other are equally high. */
-.mcx-cards[data-columns] > .mcx-group > .mcx-card {
-  flex: 1;
 }
 .mcx-group {
   display: flex;
@@ -395,9 +392,23 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* Without properties the head's space is the tabs' space too. */
+/* Without properties the tabs follow the title: their row has its own space over its words. */
+.desktop .mcx .mc-detail-head:has(+ .mc-detail-tabs) {
+  padding-bottom: var(--control-inset);
+}
 .desktop .mcx .mc-detail-head + .mc-detail-tabs {
   margin-top: 0;
+}
+/* A state's shape is drawn 2px into its box, but not on a row's second line, where it is small. */
+.mcx-loading > .state-icon {
+  margin-inline-start: -2px;
+}
+.mcx .mcx-row-detail .mcx-status > .state-icon {
+  margin-inline-start: 0;
+}
+/* What is wrong, said beside a name. */
+.mcx .mc-alarm {
+  color: var(--state-bad);
 }
 .mcx-status {
   display: inline-flex;
