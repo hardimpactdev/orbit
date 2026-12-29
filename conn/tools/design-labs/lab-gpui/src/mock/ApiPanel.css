@@ -55,8 +55,9 @@
   flex: none;
   max-height: 45%;
   min-height: 0;
-  /* Space, not a line, sets the response apart, also where long rows are cut off. */
-  padding-bottom: 8px;
+  /* It ends as a bar does, so the response's row is as far from the last field as the row above is from the top
+     bar's containers. Space, not a line, sets it apart, also where long rows are cut off. */
+  padding-bottom: var(--control-inset);
 }
 .la-editor-body {
   min-height: 0;
@@ -66,8 +67,7 @@
   /* As far under its bar as a page is. */
   padding: calc(var(--list-space) - var(--control-inset)) 0 1px;
 }
-/* Containers are as far from the line as from each other. The response's tabs start 12px under the last one.
-   No scrollbar: it would take the containers out of line with the bar's. */
+/* Containers are as far from the line as from each other. No scrollbar: it would take the containers out of line with the bar's. */
 .la-editor-body:has(> .name-value-rows, > .name-value-empty, > .text-box) {
   display: flex;
   flex-direction: column;

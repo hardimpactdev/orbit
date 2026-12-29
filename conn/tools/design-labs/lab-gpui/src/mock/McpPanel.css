@@ -304,8 +304,9 @@ summary.mcp-part-name:hover {
   flex-direction: column;
   min-height: 0;
   max-height: 50%;
-  /* The result's tabs start 12px under the last argument, without a line. */
-  padding-bottom: 8px;
+  /* It ends as a bar does, so the result's row is as far from the last field as the sections' row is from the top
+     bar's containers. */
+  padding-bottom: var(--control-inset);
 }
 /* Containers as in API: as far from the line as from each other, without a scrollbar that would push them. */
 .mcp-call-body {
@@ -325,10 +326,15 @@ summary.mcp-part-name:hover {
 .mcp-call-body > :is(p, details, .mcp-notice):not(.name-value-empty) {
   margin: 4px 8px;
 }
+.mcp-call-body > :is(p, details, .mcp-notice):last-child {
+  margin-bottom: 0;
+}
 /* A form: more space between two arguments than between a label and its input. What gets the focus, or is
-   wrong, scrolls clear of the fade, with its label. */
+   wrong, scrolls clear of the fade, with its label. The fade ends at the result's row, so that what is still to be
+   seen in it ends where a last field would. */
 .mcp-call-body:has(> .mcp-arguments) {
-  padding-top: 14px;
+  margin-bottom: calc(-1 * var(--control-inset));
+  padding-block: 14px var(--control-inset);
   scroll-padding-block: 36px 24px;
 }
 .mcp-call-body[data-fade-bottom] {
@@ -352,6 +358,10 @@ summary.mcp-part-name:hover {
   gap: 8px;
   max-width: calc(100% - 2 * (var(--part-pad) - var(--control-inset)));
   margin-inline: calc(var(--part-pad) - var(--control-inset));
+}
+/* The box is the edge of such an argument, and is 1px smaller than its line above and below. */
+.mcp-argument-label:has(> .lab-checkbox) {
+  margin-block: -1px;
 }
 /* A type without room wraps out of sight before the name is shortened; the tooltip has it too. */
 .mcp-argument-name {

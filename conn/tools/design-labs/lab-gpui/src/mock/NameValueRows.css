@@ -62,11 +62,11 @@
   width: 16px;
   height: 16px;
 }
-/* One quiet line in the place of the first row. */
+/* One quiet line, as high as the text of a first row. */
 .panel .name-value-empty {
   margin: 0;
-  padding: 0 8px;
+  padding: 4px 8px 0;
   color: var(--muted);
   font-size: 13px;
-  line-height: var(--bar-control);
+  line-height: 20px;
 }
