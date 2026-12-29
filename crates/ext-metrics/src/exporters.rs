@@ -214,6 +214,7 @@ pub(super) async fn enable(
             if let Some(old) = &existing {
                 keep(&*job_host, &db, old, &facts).await?;
             }
+            let before = reader(&*job_host, &db).await?;
             match mode {
                 ExporterMode::Host => {
                     converge_host(
@@ -233,7 +234,8 @@ pub(super) async fn enable(
                 ExporterMode::External => {
                     select_external(&*job_host, &db, &node, existing, address, port).await
                 }
-            }
+            }?;
+            follow_reader(&*job_host, &db, &node, before.as_deref()).await
         }),
     )
     .await
@@ -366,13 +368,29 @@ async fn open(
     placement: &Exporters,
     on: &[Exporter],
 ) -> HostResult<()> {
-    // The node of a deployment that did not finish can be gone. Nobody scrapes from there.
-    let scraper = match store::stack(db).await? {
-        Some(stack) => host.node(&stack.node).await?.map(|node| node.name),
-        None => None,
-    };
+    // A placement without Prometheus reads nothing: `metrics.enable` opens the exporters on record to it before it starts.
+    let scraper = reader(host, db).await?;
     host.open_node_exposures(exposed(placement, on, scraper.as_deref()))
         .await
+}
+
+/// Opens the exporter of `node`, which enrolled just now, to a Prometheus that started since `before` was read.
+async fn follow_reader(
+    host: &dyn Host,
+    db: &Connection,
+    node: &str,
+    before: Option<&str>,
+) -> HostResult<()> {
+    let now = reader(host, db).await?;
+    if now.is_none() || now.as_deref() == before {
+        return Ok(());
+    }
+    let Some(placement) = store::node_exporters(db, node).await? else {
+        return Ok(());
+    };
+    let facts = host.node(node).await?;
+    let ports = served(host, &placement, facts.as_ref(), now.as_deref()).await?;
+    host.open_node_exposures(ports).await
 }
 
 /// Opens every exporter to Prometheus on `scraper`, which reads them as soon as it runs. The Hub reads them already.
@@ -409,6 +427,18 @@ fn placement(node: &str, address: Ipv4Addr, mode: ExporterMode, port: u16) -> Ex
     }
 }
 
+/// Whether an exporter that Orbit runs for the enabled `placement` listens on `port`.
+fn manages(placement: &Exporters, port: u16) -> bool {
+    let cadvisor = match placement.mode {
+        ExporterMode::Docker => true,
+        ExporterMode::Host => placement.docker_available,
+        ExporterMode::External => return false,
+    };
+    port == placement.port
+        || placement.caddy_metrics_port == Some(port)
+        || cadvisor && port == CADVISOR_PORT
+}
+
 async fn select_external(
     host: &dyn Host,
     db: &Connection,
@@ -417,24 +447,27 @@ async fn select_external(
     address: Ipv4Addr,
     port: u16,
 ) -> HostResult<()> {
-    // Also before probing: it could answer in place of the external one.
-    finish_switch(host, db, existing.as_mut()).await?;
     let endpoint = SocketAddrV4::new(address, port);
-    let same_managed_endpoint = existing.as_ref().filter(|row| {
-        row.mode != ExporterMode::External && row.address == address && row.port == port
-    });
-    if let Some(old) = same_managed_endpoint {
-        if old.enabled {
+    // Whatever Orbit runs beside the selection, or left behind, goes before the probe: it could answer in place of the external
+    // one. A refusal costs nothing that serves.
+    finish_switch(host, db, existing.as_mut()).await?;
+    if let Some(old) = &existing {
+        if !old.enabled {
+            uninstall(host, old).await?;
+        } else if old.address == address && manages(old, port) {
             return Err(Refusal::conflict(
                 "metrics.exporter_port_managed",
                 "Disable the managed exporter before registering an external exporter at its address.",
             ));
+        } else {
+            if old.mode != ExporterMode::Docker {
+                remove_process(host, old, Exporter::Node).await?;
+            }
+            if old.mode == ExporterMode::External {
+                remove_process(host, old, Exporter::Cadvisor).await?;
+            }
         }
-        // A previous disable could have failed after withdrawing discovery. Finish
-        // cleanup before probing to avoid mistaking that managed exporter for an external one.
-        uninstall(host, old).await?;
     }
-    let cleaned = same_managed_endpoint.is_some();
     let mut selected = placement(node, address, ExporterMode::External, port);
     open(host, db, &selected, &[Exporter::Node]).await?;
     let unavailable = || {
@@ -451,16 +484,9 @@ async fn select_external(
     if let Some(old) = &existing {
         selected.deployment.clone_from(&old.deployment);
     }
-    let Some(old) = existing.as_ref().filter(|_| !cleaned) else {
+    let Some(old) = existing.as_ref().filter(|old| old.enabled) else {
         return store::select_exporters(db, &selected).await;
     };
-    // What an earlier switch that failed left beside the selection goes first: a refusal costs nothing that serves.
-    if old.mode != ExporterMode::Docker {
-        remove_process(host, old, Exporter::Node).await?;
-    }
-    if old.mode == ExporterMode::External {
-        remove_process(host, old, Exporter::Cadvisor).await?;
-    }
     replace(host, db, old, &mut selected).await
 }
 
@@ -702,6 +728,16 @@ async fn converge_host(
             remove_process(host, &selected, Exporter::Node).await?;
         }
     }
+    if let Some(old) = &existing
+        && old.mode != ExporterMode::Host
+    {
+        // The order can fail half done. The next change or a disable removes what it left, its Caddy listener as well.
+        let begun = Exporters {
+            docker_available: true,
+            ..old.clone()
+        };
+        store::select_exporters(db, &begun).await?;
+    }
     let result = host
         .metrics_exporter_converge(
             node,
@@ -853,6 +889,7 @@ pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
         return Ok(());
     }
     let port = existing.as_ref().map_or(NODE_EXPORTER_PORT, |row| row.port);
+    let before = reader(host, &db).await?;
     converge_host(
         host,
         &db,
@@ -862,7 +899,8 @@ pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
         port,
         RunningProcess::Keep,
     )
-    .await
+    .await?;
+    follow_reader(host, &db, node, before.as_deref()).await
 }
 
 async fn ensure_process(

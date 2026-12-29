@@ -41,11 +41,9 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
     let _guard = EXPORTER.lock().expect("metrics exporter lock");
     let docker_available = docker_available();
     check_docker(&input, docker_available)?;
-    // Before the unit, which an exporter at another port can already use: when Caddy does not take the change, that one serves on.
-    let caddy_metrics_configured = set_caddy(&settings, input.caddy_metrics)?;
     let dropin = dropin(&settings);
     // Write the binding first so the Debian package's post-install start also uses it.
-    roles::run(&[
+    let steps = [
         roles::Step::Dir(roles::Owned::root(
             format!("/etc/systemd/system/{UNIT}.d"),
             0o755,
@@ -61,11 +59,39 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
             restart_when: vec![dropin],
             reload_when: vec![],
         },
-    ])?;
+    ];
+    let caddy_metrics_configured = with_listener(
+        caddy_listener(&settings)?,
+        input.caddy_metrics,
+        |listener| set_caddy(&settings, listener),
+        || roles::run(&steps).map(drop).map_err(ActionError::from),
+    )?;
     Ok(json!(ExporterConverged {
         docker_available,
         caddy_metrics_configured,
     }))
+}
+
+/// Gives Caddy the `wanted` listener before `install` changes the unit, which an exporter at another port can already use: when
+/// Caddy does not take the change, that one serves on. When `install` fails, Caddy gets its `previous` listener back.
+fn with_listener(
+    previous: Option<CaddyMetricsListener>,
+    wanted: Option<CaddyMetricsListener>,
+    mut set: impl FnMut(Option<CaddyMetricsListener>) -> Result<bool, String>,
+    install: impl FnOnce() -> Result<(), ActionError>,
+) -> Result<bool, ActionError> {
+    let configured = set(wanted)?;
+    let Err(error) = install() else {
+        return Ok(configured);
+    };
+    if previous != wanted
+        && let Err(why) = set(previous)
+    {
+        return Err(error.map_message(|text| {
+            format!("{text}; the Caddy metrics listener did not go back: {why}")
+        }));
+    }
+    Err(error)
 }
 
 /// Refuses an order for a node without Docker when Docker answers: the Hub has cAdvisor to prepare first.
@@ -131,15 +157,27 @@ fn validate_listener(listener: Option<CaddyMetricsListener>) -> Result<(), Actio
     Ok(())
 }
 
+fn has_caddy(settings: &roles::Settings) -> Result<bool, String> {
+    let unit = format!("/etc/systemd/system/{}", roles::caddy::unit(settings));
+    Path::new(&unit)
+        .try_exists()
+        .map_err(|error| error.to_string())
+}
+
+/// The metrics listener that Caddy serves.
+fn caddy_listener(settings: &roles::Settings) -> Result<Option<CaddyMetricsListener>, String> {
+    if !has_caddy(settings)? {
+        return Ok(None);
+    }
+    let caddy = roles::caddy::node(settings);
+    orbit_caddy::block_on(async { Ok(caddy.hold().await?.state().metrics_listener) })?
+}
+
 fn set_caddy(
     settings: &roles::Settings,
     listener: Option<CaddyMetricsListener>,
 ) -> Result<bool, String> {
-    let unit = format!("/etc/systemd/system/{}", roles::caddy::unit(settings));
-    if !Path::new(&unit)
-        .try_exists()
-        .map_err(|error| error.to_string())?
-    {
+    if !has_caddy(settings)? {
         return Ok(false);
     }
     let caddy = roles::caddy::node(settings);
@@ -194,6 +232,57 @@ mod tests {
                 "[Service]\nRestart=on-failure\nRestartSec=2\nExecStart=\n",
                 "ExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=10.6.0.8:9100\n"
             )
+        );
+    }
+
+    /// A package that does not install leaves Caddy as it was, and a Caddy that refuses leaves the unit as it was.
+    #[test]
+    fn a_failed_install_gives_caddy_its_listener_back() {
+        let listener = |last| {
+            Some(CaddyMetricsListener {
+                scraper: [10, 6, 0, last].into(),
+                port: 19101,
+            })
+        };
+        let failed = || Err(ActionError::coded("package.install_failed", "synthetic"));
+        for previous in [None, listener(8), listener(9)] {
+            let mut served = previous;
+            let set = |next| {
+                served = next;
+                Ok(next.is_some())
+            };
+            let error = with_listener(previous, listener(9), set, failed).unwrap_err();
+            assert_eq!(error.code(), "package.install_failed");
+            assert_eq!(served, previous);
+        }
+
+        let mut served = None;
+        let set = |next: Option<CaddyMetricsListener>| {
+            served = next;
+            Ok(next.is_some())
+        };
+        assert!(with_listener(None, listener(9), set, || Ok(())).unwrap());
+        assert_eq!(served, listener(9));
+
+        let busy = |_| Err("busy".to_owned());
+        let untouched = || -> Result<(), ActionError> { panic!("the unit was changed") };
+        assert!(with_listener(None, listener(9), busy, untouched).is_err());
+
+        // Both fail: the error names both, under the code of the first.
+        let mut calls = 0;
+        let set = |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(true)
+            } else {
+                Err("busy".into())
+            }
+        };
+        let error = with_listener(None, listener(9), set, failed).unwrap_err();
+        assert_eq!(error.code(), "package.install_failed");
+        assert!(
+            error.to_string().contains("did not go back: busy"),
+            "{error}"
         );
     }
 

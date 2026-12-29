@@ -55,7 +55,6 @@ pub(super) async fn enable(
 ) -> HostResult<()> {
     let first = store::stack(db).await?.is_none();
     if first {
-        // From here on an exporter that enrolls opens to this node itself.
         store::place(db, &placement).await?;
     }
     if let Err(error) = exporters::open_to_scraper(host, db, &placement.node).await {
@@ -87,6 +86,10 @@ pub(super) async fn enable(
         }
         let process = workload.spec(&placement, hub, host.name_prefix());
         settled(host, host.process_create(process).await?).await?;
+        if matches!(workload, Workload::Prometheus) {
+            // One that enrolled meanwhile opened to the Hub alone. From here on it opens to this node itself.
+            exporters::open_to_scraper(host, db, &placement.node).await?;
+        }
         if matches!(workload, Workload::Grafana) && placement.readiness == Readiness::ReplaceGrafana
         {
             store::set_readiness(db, Readiness::Initializing).await?;
