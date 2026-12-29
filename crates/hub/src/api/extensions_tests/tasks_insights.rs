@@ -1488,9 +1488,10 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
     assert_eq!(disabled.text(), "");
 }
 
-/// The task read and task insights count the same tokens for the same task, over several agents and conversations.
+/// Over several agents and conversations, task insights counts complete usage only. The task read also shows what a
+/// conversation with a missing turn reported, so known tokens never disappear while a turn starts.
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn a_task_shows_the_tokens_task_insights_reports(app: Application) {
+async fn a_task_shows_partial_usage_that_task_insights_leaves_out(app: Application) {
     let s = state(&app).await;
     enable_tasks(&s).await;
     let project = project(&s, "alpha").await;
@@ -1519,7 +1520,7 @@ async fn a_task_shows_the_tokens_task_insights_reports(app: Application) {
     assert_eq!(reported, 1800);
     let (status, body) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["data"]["tokens"], reported);
+    assert_eq!(body["data"]["tokens"], 1800 + 70);
     assert_eq!(body["data"]["number"], 1);
 }
 

@@ -296,6 +296,13 @@ pub struct SubtaskCounts {
     pub cancelled: i64,
 }
 
+/// The changed lines a task card shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLineDiff {
+    pub additions: u64,
+    pub deletions: u64,
+}
+
 /// One row of `GET /api/v1/tasks` (or legacy `GET /conn/tasks`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummary {
@@ -346,6 +353,20 @@ pub struct TaskSummary {
     pub workspace: Option<TaskWorkspace>,
     #[serde(default)]
     pub pull_request: Option<TaskPullRequest>,
+    /// What the task's agents used so far, live while a turn runs. `None` is unknown, never zero.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_enum"
+    )]
+    pub tokens: Option<u64>,
+    /// The observed pull request's lines, before that what the task changed in its checkout. `None` is unknown.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_enum"
+    )]
+    pub line_diff: Option<TaskLineDiff>,
     #[serde(default, deserialize_with = "null_default")]
     pub subtask_counts: SubtaskCounts,
     #[serde(default, deserialize_with = "null_default")]
@@ -2370,6 +2391,14 @@ mod tests {
         assert_eq!(state(4), Some(PullRequestState::Merged));
         assert_eq!(state(8), Some(PullRequestState::Closed));
         assert_eq!(state(12), None);
+        let lines = TaskLineDiff {
+            additions: 0,
+            deletions: 3,
+        };
+        assert_eq!(page.tasks[0].tokens, Some(1_234_567));
+        assert_eq!(page.tasks[0].line_diff, Some(lines));
+        let unknown = page.tasks.last().expect("the row of nulls");
+        assert_eq!((unknown.tokens, unknown.line_diff), (None, None));
     }
 
     #[test]

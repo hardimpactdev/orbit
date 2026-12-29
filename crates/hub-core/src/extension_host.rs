@@ -1216,6 +1216,7 @@ impl<S: Resources> Host for HubHost<S> {
         environment_id: &'a str,
         thread_id: &'a str,
         run_id: &'a str,
+        base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
         Box::pin(async move {
             outside_transaction()?;
@@ -1268,7 +1269,7 @@ impl<S: Resources> Host for HubHost<S> {
                     instance_id: uid,
                     thread_id: thread_id.to_owned(),
                     run_id: Some(run_id.to_owned()),
-                    base_commit: None,
+                    base_commit: base_commit.map(str::to_owned),
                 },
             )
             .await

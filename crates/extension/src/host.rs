@@ -1084,13 +1084,14 @@ pub trait Host: Transactions {
         call: orbit_proto::rpc::TaskWork,
     ) -> BoxFuture<'_, HostResult<orbit_proto::conn::Work>>;
     /// Inspects the live state of an accepted Conn agent turn during startup or periodic
-    /// reconciliation.
+    /// reconciliation. The line diff compares the thread's checkout with `base_commit` when it is set.
     fn task_turn_status<'a>(
         &'a self,
         instance_id: i64,
         environment_id: &'a str,
         thread_id: &'a str,
         run_id: &'a str,
+        base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>>;
     /// Number of awake Linux task Instances plus sleeping Linux task Instances with an open
     /// (`queued`/`running`) `instance.wake` Operation currently occupying `task_slots` on `node`.
