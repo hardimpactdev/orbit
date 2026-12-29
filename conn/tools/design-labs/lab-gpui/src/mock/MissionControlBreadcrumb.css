@@ -46,9 +46,9 @@
   flex: none;
   align-items: center;
   gap: 8px;
-  min-height: 49px;
+  min-height: var(--page-bar-height);
   padding: 8px var(--page-pad);
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--list-line);
 }
 @container mc (max-width: 719.98px) {
   .mc-crumbs {

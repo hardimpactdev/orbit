@@ -1,8 +1,8 @@
 // The Checks tab of Mission Control's pull request page.
 import { useState } from "react";
-import { Button, IconButton } from "./Button";
 import { Menu } from "./Menu";
-import { Nothing, Row, Rows, TabToolbar } from "./MissionControlRows";
+import { Nothing, Row, Rows } from "./MissionControlRows";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSpacer, PanelBarText } from "./PanelBar";
 import { checksSummary, type CheckStatus, type PullRequestRecord } from "./pullRequestFixture";
 import { StateIcon, type StateName } from "./StateIcon";
 
@@ -33,28 +33,34 @@ export function CheckList({ pr }: { pr: PullRequestRecord }) {
   const skipped = having("Skipped").length;
   return (
     <section aria-label="Checks">
-      <TabToolbar
-        summary={
-          filter === "All"
+      <PanelBar line label="Checks toolbar" className="mc-tab-bar">
+        <PanelBarText>
+          {filter === "All"
             ? `${summary.passed} of ${summary.total} passed${skipped ? `, ${skipped} skipped` : ""}`
-            : `${shown.length} ${filter.toLowerCase()}`
-        }
-      >
-        {summary.failed > 0 && <Button icon="ai">Fix failing checks</Button>}
-        <Menu
-          label="Filter checks"
-          entries={filters
-            .filter((status) => having(status).length > 0)
-            .map((status) => ({
-              label: status,
-              hint: String(having(status).length),
-              checked: status === filter,
-              run: () => setFilter(status),
-            }))}
-        >
-          {(opener) => <IconButton icon="filter" label="Filter checks" {...opener} />}
-        </Menu>
-      </TabToolbar>
+            : `${shown.length} ${filter.toLowerCase()}`}
+        </PanelBarText>
+        <PanelBarSpacer />
+        <PanelBarGroup>
+          {summary.failed > 0 && (
+            <PanelBarButton icon="ai" label="Fix failing checks">
+              Fix failing checks
+            </PanelBarButton>
+          )}
+          <Menu
+            label="Filter checks"
+            entries={filters
+              .filter((status) => having(status).length > 0)
+              .map((status) => ({
+                label: status,
+                hint: String(having(status).length),
+                checked: status === filter,
+                run: () => setFilter(status),
+              }))}
+          >
+            {(opener) => <PanelBarButton icon="filter" label="Filter checks" {...opener} />}
+          </Menu>
+        </PanelBarGroup>
+      </PanelBar>
       <Rows>
         {shown.map((check) => (
           <Row

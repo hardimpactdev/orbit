@@ -1,17 +1,17 @@
 // The Code tab of Mission Control's pull request page: the changed files, and the review of one of
 // them. The lab draws no patch; the file opens in Conn's own Code view.
 import { useState } from "react";
-import { IconButton, ShrinkingButton } from "./Button";
 import { Glyph } from "./Glyph";
 import { LineDiff } from "./MissionControlProperties";
-import { Nothing, Row, Rows, TabToolbar } from "./MissionControlRows";
+import { Nothing, Row, Rows } from "./MissionControlRows";
 import { ThreadRow } from "./MissionControlThreads";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSpacer, PanelBarText } from "./PanelBar";
 import type { PullRequestRecord } from "./pullRequestFixture";
 import { StateIcon } from "./StateIcon";
 import "./MissionControlCode.css";
 
 /** A path whose folders shorten when it is too long, before the file's name does. */
-function Path({ children }: { children: string }) {
+export function Path({ children }: { children: string }) {
   const name = children.lastIndexOf("/") + 1;
   return (
     <span className="mc-path" data-tip={children}>
@@ -40,9 +40,9 @@ export function Code({
   const threads = threadsOn(open.path);
   return (
     <section aria-label="Code">
-      <TabToolbar
-        summary={
-          listed ? (
+      <PanelBar line label="Code toolbar" className="mc-tab-bar">
+        <PanelBarText>
+          {listed ? (
             `${files.length} changed ${files.length === 1 ? "file" : "files"} · ${viewed.length} of ${files.length} viewed`
           ) : (
             // Without the list nothing else says which file this is.
@@ -50,24 +50,30 @@ export function Code({
               <Path>{open.path}</Path>
               <span>{open.change}</span>
             </span>
-          )
-        }
-      >
-        <ShrinkingButton
-          icon={isViewed ? "check" : "show"}
-          label={isViewed ? "Viewed" : "Mark as viewed"}
-          {...(isViewed ? { active: true } : {})}
-          onClick={() => setViewed(isViewed ? viewed.filter((path) => path !== open.path) : [...viewed, open.path])}
-        />
-        <ShrinkingButton icon="file-code" label="Open in Code" />
-        <IconButton
-          icon="files"
-          label="Show changed file list"
-          active={listed}
-          aria-pressed={listed}
-          onClick={() => setListed(!listed)}
-        />
-      </TabToolbar>
+          )}
+        </PanelBarText>
+        <PanelBarSpacer />
+        <PanelBarGroup>
+          <PanelBarButton
+            icon={isViewed ? "check" : "show"}
+            label={isViewed ? "Viewed" : "Mark as viewed"}
+            data-tip={isViewed ? "Viewed" : "Mark as viewed"}
+            data-on={isViewed}
+            onClick={() => setViewed(isViewed ? viewed.filter((path) => path !== open.path) : [...viewed, open.path])}
+          >
+            <span className="lab-if-wide">{isViewed ? "Viewed" : "Mark as viewed"}</span>
+          </PanelBarButton>
+          <PanelBarButton icon="file-code" label="Open in Code" data-tip="Open in Code">
+            <span className="lab-if-wide">Open in Code</span>
+          </PanelBarButton>
+          <PanelBarButton
+            icon="files"
+            label="Show changed file list"
+            aria-pressed={listed}
+            onClick={() => setListed(!listed)}
+          />
+        </PanelBarGroup>
+      </PanelBar>
       <div className="mc-code" data-listed={listed || undefined}>
         {listed && (
           <nav aria-label="Changed files">
@@ -96,6 +102,15 @@ export function Code({
           </nav>
         )}
         <section aria-label={open.path}>
+          {listed && (
+            <div className="mc-file-head">
+              <Glyph name="file-diff" />
+              <strong>
+                <Path>{open.path}</Path>
+              </strong>
+              <LineDiff added={open.added} removed={open.removed} />
+            </div>
+          )}
           <h3>Review threads</h3>
           {threads.length ? (
             <Rows label="Review threads on this file">

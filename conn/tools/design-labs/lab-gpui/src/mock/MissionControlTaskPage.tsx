@@ -1,6 +1,5 @@
 // Mission Control's redesigned task page. The shipped one is `MissionControlTask.tsx`.
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
-import { Button } from "./Button";
 import { Icon } from "./Icon";
 import { Menu, type MenuEntry } from "./Menu";
 import { Delivery, type StageName } from "./MissionControlDelivery";
@@ -12,6 +11,7 @@ import { Nothing, Row, Rows } from "./MissionControlRows";
 import { isRunning, plainStatus } from "./missionControlStatus";
 import { DetailTabs } from "./MissionControlTabs";
 import { taskRecord, type AgentRecord, type TaskRecord } from "./missionControlTasks";
+import { PanelBarButton, PanelBarGroup } from "./PanelBar";
 import { findPullRequest, formatAge, ordinal } from "./pullRequestFixture";
 import { StateIcon, type StateName } from "./StateIcon";
 import { instanceStateText, taskInstance, useInstanceState } from "./TaskInstance";
@@ -105,18 +105,23 @@ function TaskActions({
   return (
     <>
       {main && (
-        <Button
-          variant="primary"
+        <PanelBarButton
+          primary
+          label={main.hold ? `${main.label}. ${main.hold}` : main.label}
           aria-disabled={main.hold !== undefined}
-          {...(main.hold ? { "aria-label": `${main.label}. ${main.hold}`, "data-tip": main.hold } : {})}
+          data-tip={main.hold}
           onClick={() => {
             if (!main.hold) act(main.label);
           }}
         >
           {main.label}
-        </Button>
+        </PanelBarButton>
       )}
-      <Menu label="Task actions" entries={entries} />
+      <PanelBarGroup>
+        <Menu label="Task actions" entries={entries}>
+          {(opener) => <PanelBarButton icon="more-horizontal" label="Task actions" {...opener} />}
+        </Menu>
+      </PanelBarGroup>
     </>
   );
 }

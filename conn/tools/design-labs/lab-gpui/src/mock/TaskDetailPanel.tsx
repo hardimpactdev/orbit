@@ -4,6 +4,8 @@ import { AgentsList } from "../../../lab-ios/src/components/TaskDetailRows";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { Icon as IosIcon, StatusRing } from "../../../lab-ios/src/components/Icon";
 import { Icon } from "./Icon";
+import { BreadcrumbTrail } from "./MissionControlBreadcrumb";
+import { PanelBar, PanelBarTabs } from "./PanelBar";
 import {
   checkedCount,
   findTask,
@@ -16,7 +18,6 @@ import {
   type TaskObjective,
 } from "./tasksFixture";
 import { instanceStateText, taskInstance, useInstanceState } from "./TaskInstance";
-import "./DetailTabs.css";
 import "./TaskDetailPanel.css";
 
 /** Section strings the panel reads from `section` and reports through `onNavigate`. */
@@ -261,7 +262,7 @@ export function Unavailable({ id, onBack }: Pick<PanelProps, "id" | "onBack">) {
   return (
     <section className="td" aria-label={`Task #${id}`} data-state="unavailable">
       <Nav onBack={onBack} />
-      <div className="td-unavailable" role="status">
+      <div className="td-unavailable page-content" role="status">
         <Glyph name="unplug" size={20} />
         <div>
           <strong>Task unavailable</strong>
@@ -341,8 +342,11 @@ function TaskDetailBody({
 
   return (
     <section className="td" aria-label={`Task ${key}`} data-state="ready" data-section={active}>
-      <Nav task={{ id: task.id, key }} onBack={onBack} />
-      <div className="td-body">
+      <div className="td-nav">
+        <BreadcrumbTrail list="Tasks" current={key} onBack={onBack} />
+        <DatabaseId id={task.id} />
+      </div>
+      <div className="td-body page-content">
         <h2 className="td-title">{task.title}</h2>
         {task.error && (
           <p className="td-error">
@@ -403,28 +407,15 @@ function TaskDetailBody({
               </MetaRow>
             )}
           </dl>
-          <div className="detail-tabs" role="tablist" aria-label="Task detail sections">
-            {TASK_DETAIL_SECTIONS.map((name) => (
-              <button
-                key={name}
-                type="button"
-                role="tab"
-                id={`td-tab-${name}`}
-                aria-selected={active === name}
-                aria-controls="td-tabpanel"
-                onClick={() => select(name)}
-              >
-                {sectionLabels[name]}
-                {counts[name] && <span className="detail-tab-count">{counts[name]}</span>}
-              </button>
-            ))}
-          </div>
-          <div
-            className="td-tabpanel"
-            id="td-tabpanel"
-            role="tabpanel"
-            aria-labelledby={`td-tab-${active}`}
-          >
+          <PanelBar line label="Task detail toolbar" className="td-tabs">
+            <PanelBarTabs
+              label="Task detail sections"
+              tabs={TASK_DETAIL_SECTIONS.map((id) => ({ id, name: sectionLabels[id], count: counts[id] }))}
+              active={active}
+              onPick={select}
+            />
+          </PanelBar>
+          <div className="td-tabpanel" role="tabpanel" aria-label={sectionLabels[active]}>
             {active === "brief" && <Brief source={task.brief} />}
             {active === "objectives" && <ObjectivesList objectives={task.objectives} />}
             {active === "agents" && <AgentsList agents={task.agents} />}

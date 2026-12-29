@@ -16,15 +16,13 @@
 .mc-rows > li {
   position: relative;
 }
-/* A row draws the line above it, from the inset to the inset. The first one does under a toolbar. */
-.mc-rows > li + li::before,
-.mc-tab-toolbar + .mc-rows > li::before,
-.mc-tab-toolbar + .mc-code .mc-rows > li::before {
+/* A row draws the line above it, from the inset to the inset. */
+.mc-rows > li + li::before {
   position: absolute;
   inset: 0 0 auto 2px;
   height: 1px;
   content: "";
-  background: var(--line);
+  background: var(--list-line);
 }
 /* 44px with one line. A row that opens something reaches 8px past the inset on both sides. */
 .mc-row {
@@ -119,25 +117,6 @@ button.mc-row .mc-row-title {
   margin-inline-end: -2px;
 }
 
-.mc-tab-toolbar {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  height: 56px;
-  padding: 0 var(--page-pad);
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 20px;
-}
-.mc-tab-toolbar > span:first-child {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .panel .mc-nothing {
   margin: 0;
   padding: 16px var(--page-pad);

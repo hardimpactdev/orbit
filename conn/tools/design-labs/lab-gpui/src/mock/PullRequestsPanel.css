@@ -11,44 +11,48 @@
   color: var(--ink);
 }
 
-/* Toolbar: open choices, Closed, search over the rest, Project, Author and Clear. */
-.pr-list-tools {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
+/* Toolbar: `PanelBar`'s, with its line over the rows: Open and Closed as tabs, the search over
+   the rest, Project and Author, and Clear. */
+/* As high as every page's top bar, so nothing moves from one page to the next: its containers stand in
+   the middle, as far from the sides as from above. */
+.desktop .pr-list > .pr-list-tools {
+  min-height: var(--page-bar-height);
+  padding-inline: calc((var(--page-bar-height) - 1px - var(--bar-control)) / 2);
 }
-.pr-list-views,
-.pr-list-filters {
-  display: flex;
-  align-items: center;
-  min-width: 0;
+.pr-list .panel-bar-box > .panel-bar-field {
+  min-width: 92px;
 }
 .pr-list-views {
   flex: none;
-  gap: 6px;
+}
+/* The counts in Open's menu are a menu's, not a tab's. */
+.pr-list-views .lab-menu small {
+  font-size: 12px;
 }
 .pr-list-filters {
-  gap: 8px;
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--control-inset);
+  min-width: 0;
 }
 /* The words give way, not the icons. */
-.pr-list-filters > .lab-button {
+.pr-list .panel-bar .pr-list-filters .panel-bar-group {
   flex: 0 1 auto;
 }
-.pr-list-filters > .lab-button > span:not(.icon) {
+.pr-list .panel-bar .pr-filter {
+  flex: 0 1 auto;
+  min-width: var(--control-inner);
+}
+.pr-filter > span:not(.icon) {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.pr-list-tools > .lab-field {
-  min-width: 140px;
-}
-.pr-list-count {
-  color: var(--muted);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
+/* A button on its own is as high as the containers, with 8px corners. */
+.pr-list .panel-bar .pr-list-clear {
+  height: var(--bar-control);
+  border-radius: var(--bar-radius);
 }
 
 /* Rows: flat, edge to edge, one hairline between them. Only the list scrolls. */
@@ -62,7 +66,7 @@
   list-style: none;
 }
 .pr-list-rows > li + li {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--list-line);
 }
 .pr-list-row {
   --badge-behind: var(--bg);
@@ -223,8 +227,11 @@
 .pr-list-fact [data-state-tone] {
   color: var(--tone);
 }
+/* It fills what the rows would. */
 .pr-list-empty {
   display: grid;
+  flex: 1;
+  align-content: start;
   justify-items: center;
   gap: 12px;
   padding: 32px 8px;
@@ -232,19 +239,24 @@
   font-size: 14px;
   line-height: 20px;
 }
-@container pr-list (max-width: 639.98px) {
-  .pr-list-tools {
+@container pr-list (max-width: 519.98px) {
+  /* Two rows of containers stand as close to the sides as to each other. */
+  .desktop .pr-list > .pr-list-tools {
+    padding-inline: var(--control-inset);
+  }
+  .pr-list .panel-bar-box {
     display: grid;
-    grid-template: "search search" 32px "views filters" 32px / auto minmax(0, 1fr);
+    grid-template: "search search" auto "views filters" auto / auto minmax(0, 1fr);
   }
   .pr-list-views {
     grid-area: views;
   }
-  .pr-list-tools > .lab-field {
+  .pr-list .panel-bar-box > .panel-bar-field {
     grid-area: search;
   }
   .pr-list-filters {
     grid-area: filters;
+    justify-content: flex-end;
   }
 }
 @container pr-list (max-width: 599.98px) {
@@ -274,19 +286,13 @@
     display: none;
   }
 }
-/* An unused filter is an Icon button; a used one keeps only its value. */
+/* An unused filter is its icon alone; a used one keeps only its value. */
 @container pr-list (max-width: 399.98px) {
-  .pr-list-filters > .lab-button[data-active="false"] {
-    flex: none;
-    width: 32px;
+  .pr-list .panel-bar .pr-filter[data-on="false"] {
     padding: 0;
   }
-  .pr-list-filters > .lab-button[data-active="false"] > .icon {
-    width: 16px;
-    height: 16px;
-  }
-  .pr-list-filters > .lab-button[data-active="false"] > :not(.icon:first-child),
-  .pr-list-filters > .lab-button[data-active="true"] > .icon {
+  .pr-filter[data-on="false"] > :not(.icon:first-child),
+  .pr-filter[data-on="true"] > .icon:first-child {
     display: none;
   }
 }

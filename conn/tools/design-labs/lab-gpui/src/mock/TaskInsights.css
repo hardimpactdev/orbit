@@ -1,6 +1,6 @@
 .board-insights {
   position: relative;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--list-line);
   flex: none;
 }
 /* The grid sizes both views. */
@@ -32,6 +32,16 @@
   min-height: 128.75px;
   border-radius: 0;
 }
+/* The left column's ink starts on the left edge of the cards under it: a letter's is up to 1px into
+   its box, the chart's first point 1%. */
+.board-insights-grid > button:not([data-column-divider]),
+.board-insight-expanded {
+  padding-left: calc(var(--board-start) - 0.75px);
+}
+.board-insights-grid > button:not([data-column-divider]) > .board-insight-spark {
+  width: calc(101% - 0.75px);
+  margin-left: calc(-1% + 0.75px);
+}
 .board-insights-grid > button::before {
   content: "";
   position: absolute;
@@ -39,10 +49,10 @@
   pointer-events: none;
 }
 .board-insights-grid > [data-column-divider]::before {
-  border-inline-start: 1px solid var(--line);
+  border-inline-start: 1px solid var(--list-line);
 }
 .board-insights-grid > [data-row-divider]::before {
-  border-block-start: 1px solid var(--line);
+  border-block-start: 1px solid var(--list-line);
 }
 .board-insights-grid > button:is(:hover, :focus-visible) {
   background: var(--hover);

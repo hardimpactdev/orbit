@@ -5,8 +5,8 @@ import { EmptyState } from "./EmptyState";
 import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
 import { Button } from "./Button";
-import { SearchField } from "./Field";
 import { Menu } from "./Menu";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch } from "./PanelBar";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { prProjectMark } from "./pullRequestBadge";
 import { REVIEWS } from "./missionControlStatus";
@@ -58,7 +58,6 @@ function Filter({
     <Menu
       label={name}
       find={`Find ${kind}`}
-      align="start"
       entries={[...counts]
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([option, count]) => ({
@@ -70,15 +69,16 @@ function Filter({
         }))}
     >
       {(opener) => (
-        <Button
+        <PanelBarButton
+          className="pr-filter"
           icon={icon}
-          opens
-          active={value !== null}
-          aria-label={value === null ? `Filter by ${kind}` : `${name}: ${value}`}
+          caret
+          data-on={value !== null}
+          label={value === null ? `Filter by ${kind}` : `${name}: ${value}`}
           {...opener}
         >
           <span>{value ?? name}</span>
-        </Button>
+        </PanelBarButton>
       )}
     </Menu>
   );
@@ -257,8 +257,8 @@ export function PullRequestsPanel({
   }
   return (
     <section className="pr-list" aria-label="Pull requests" ref={root}>
-      <div className="pr-list-tools">
-        <div className="pr-list-views">
+      <PanelBar line label="Pull request filters" className="pr-list-tools">
+        <span className="panel-bar-tabs pr-list-views" role="group" aria-label="Pull request state">
           <Menu
             label="Open pull requests"
             align="start"
@@ -270,37 +270,43 @@ export function PullRequestsPanel({
             }))}
           >
             {(opener) => (
-              <Button
-                opens
-                active={!closed}
-                aria-label={`${openView.pill}, ${PULL_REQUESTS.filter(openView.matches).length}`}
+              <PanelBarButton
+                caret
+                aria-pressed={!closed}
+                label={`${openView.pill}, ${PULL_REQUESTS.filter(openView.matches).length}`}
                 {...opener}
               >
                 <span>{openView.pill}</span>
-                <span className="pr-list-count">{PULL_REQUESTS.filter(openView.matches).length}</span>
-              </Button>
+                <small>{PULL_REQUESTS.filter(openView.matches).length}</small>
+              </PanelBarButton>
             )}
           </Menu>
-          <Button active={closed} aria-pressed={closed} onClick={() => onView("closed")}>
+          <PanelBarButton label="Closed" aria-pressed={closed} onClick={() => onView("closed")}>
             Closed
-          </Button>
-        </div>
-        <SearchField label="Search pull requests" value={query} onChange={setQuery} />
-        <div className="pr-list-filters">
-          <Filter kind="project" icon="folder-git" value={project} onChange={setProject} />
-          <Filter kind="author" icon="user" value={author} onChange={setAuthor} />
-          {used >= 2 && <Button onClick={clear}>Clear</Button>}
+          </PanelBarButton>
+        </span>
+        <PanelBarSearch label="Search pull requests" placeholder="Search" value={query} onChange={setQuery} />
+        <span className="pr-list-filters">
+          <PanelBarGroup>
+            <Filter kind="project" icon="folder-git" value={project} onChange={setProject} />
+            <Filter kind="author" icon="user" value={author} onChange={setAuthor} />
+          </PanelBarGroup>
+          {used >= 2 && (
+            <PanelBarButton className="pr-list-clear" label="Clear" onClick={clear}>
+              Clear
+            </PanelBarButton>
+          )}
           <ConnectionStatus />
-        </div>
-      </div>
+        </span>
+      </PanelBar>
       {rows.length ? (
-        <ul className="pr-list-rows">
+        <ul className="pr-list-rows page-content">
           {rows.map((pr) => (
             <Row key={pullRequestId(pr)} pr={pr} width={width} onOpen={() => onOpen(pullRequestId(pr))} />
           ))}
         </ul>
       ) : (
-        <div className="pr-list-empty">
+        <div className="pr-list-empty page-content">
           No matching pull requests
           {used > 0 && (
             <Button onClick={clear}>Clear filters</Button>

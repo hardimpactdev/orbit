@@ -1,9 +1,4 @@
 /* Mission Control's navigation. Values are measured on the running app; hover is the lab's. */
-.mc-nav,
-.mc-bar {
-  --mc-current: light-dark(rgb(0 0 0 / 0.04), rgb(255 255 255 / 0.06));
-  --mc-row-hover: light-dark(rgb(0 0 0 / 0.02), rgb(255 255 255 / 0.03));
-}
 .mc-nav {
   display: none;
   flex: none;
@@ -11,12 +6,11 @@
   gap: 2px;
   box-sizing: border-box;
   width: 208px;
-  /* 8px from the card's edge, its border (`--shell-edge`) included: with the rows' 16px corner that
-     makes the first row concentric with the card's 24px corner. */
-  --mc-edge: 0.5px;
-  padding: calc(8px - var(--mc-edge)) 8px 8px calc(8px - var(--mc-edge));
+  /* The rows stand `--control-inset` from the card's outer edge and from the line. */
+  padding: calc(var(--control-inset) - var(--card-edge)) var(--control-inset)
+    calc(var(--control-inset) - var(--card-edge)) calc(var(--control-inset) - var(--card-edge));
   overflow-y: auto;
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--list-line);
   scrollbar-width: none;
 }
 .mc-nav h3,
@@ -29,7 +23,7 @@
   line-height: 20px;
 }
 .mc-nav h3 {
-  padding: 8px 14px 0 calc(14px + var(--mc-edge));
+  padding: 8px calc(22px - var(--control-inset)) 0 calc(22px - var(--control-inset) + var(--card-edge));
 }
 .mc-nav-group {
   display: flex;
@@ -50,25 +44,19 @@
   white-space: nowrap;
 }
 .mc-nav-group button:hover {
-  background: var(--mc-row-hover);
+  background: var(--hover);
 }
 .mc-nav-group button[aria-current] {
-  background: var(--mc-current);
+  background: var(--selected);
 }
 .mc-nav-group button:focus-visible {
   outline: 1px solid var(--native-focus);
   outline-offset: -1px;
 }
-/* A 1x screen draws the half pixel as a whole one. */
-@media (resolution < 2dppx) {
-  .mc-nav {
-    --mc-edge: 1px;
-  }
-}
-/* A row of the sidebar is a full pill. Its content starts where it did, 22px from the border. */
+/* The content starts and ends 22px from the sidebar's edges. */
 .mc-nav .mc-nav-group button {
-  padding-inline-start: calc(14px + var(--mc-edge));
-  border-radius: 16px;
+  padding-inline: calc(22px - var(--control-inset) + var(--card-edge)) calc(22px - var(--control-inset));
+  border-radius: var(--bar-radius);
 }
 .mc-nav-group .icon {
   width: 14px;
@@ -106,13 +94,30 @@
   align-items: center;
   gap: 8px;
   box-sizing: border-box;
-  height: 49px;
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
+  height: var(--page-bar-height);
+  padding: 8px var(--control-inset);
+  border-bottom: 1px solid var(--list-line);
 }
 .mc-bar-sections {
   display: flex;
   anchor-name: --mc-bar-sections;
+  box-sizing: border-box;
+  height: var(--bar-control);
+  padding: 0 1px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  background: var(--raised);
+}
+.mc-bar .mc-bar-sections > .lab-icon-button {
+  width: calc(var(--bar-control) - 4px);
+  height: calc(var(--bar-control) - 4px);
+  margin: 1px 0;
+  border: 0;
+  border-radius: calc(var(--control-corner) - 2px);
+  background: none;
+}
+.mc-bar .mc-bar-sections > .lab-icon-button:is(:hover, [aria-expanded="true"]) {
+  background: var(--hover);
 }
 .mc-bar-title {
   flex: 1;

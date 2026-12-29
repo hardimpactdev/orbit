@@ -123,10 +123,11 @@ function audit(view, tones) {
     if (!walker.currentNode.data.trim() || seen.has(element) || !visible(element)) continue;
     seen.add(element);
     const text = textOf(getComputedStyle(element));
-    if (!allowed.test(text)) fail("text", text, element);
+    // A count beside a bar button's word, such as a tab's, is small print of its own.
+    if (!allowed.test(text) && !(element.matches(".panel-bar-button small") && text === "11/20 500")) fail("text", text, element);
   }
 
-  // Controls: a Button, an Icon button, an Inline icon button, a field; or a tab, a menu item, a row
+  // Controls: a bar's button or tab, a Button, an Icon button, an Inline icon button, a field; or a menu item, a row
   // or a link, which are not drawn as controls.
   const controls = [...root.querySelectorAll("button, a[href], input, textarea, select, summary, [role=button]")];
   const shown = controls.filter(visible);
@@ -146,11 +147,14 @@ function audit(view, tones) {
     }
     if (element.matches("input, textarea")) {
       const field = bordered ? element : (element.closest("label") ?? element);
+      const inBar = element.closest(".panel-bar-field");
       const outer = getComputedStyle(field);
       const area = field.getBoundingClientRect();
       const want = element.matches("textarea")
         ? { text: "14/20 400", shape: radii(outer, area).every((r) => r === 12) }
-        : { text: "13/20 400", shape: isPill(outer, area) && round(area.height) === 32 };
+        : inBar
+          ? { text: "13/20 400", shape: radii(outer, area).every((r) => r === 10) && round(area.height) === 28 }
+          : { text: "13/20 400", shape: isPill(outer, area) && round(area.height) === 32 };
       if (
         !want.shape ||
         parseFloat(outer.borderTopWidth) !== 1 ||
@@ -169,12 +173,40 @@ function audit(view, tones) {
         fail("menu", `item ${round(box.height)}px high, ${round(radii(style, box)[0])}px radius, ${textOf(style)}`, element);
       continue;
     }
-    if (element.matches("[role=tab]")) {
-      if (bordered || filled || textOf(style) !== "13/20 500") fail("control", `tab ${textOf(style)}`, element);
+    // A bar's button: 24px in a container, 28px on the bar itself, without a line or a fill until it is
+    // pressed, open or chosen. Only the main action is filled at rest; on hold it looks like a container.
+    if (element.matches(".panel-bar-button")) {
+      const main = element.hasAttribute("data-primary");
+      const high = !main && element.closest(".panel-bar-group") ? 24 : 28;
+      const off = element.ariaDisabled === "true";
+      const on = element.matches("[aria-pressed=true], [aria-expanded=true], [aria-selected=true], [data-on=true], :hover");
+      const icon = icons[0]?.getBoundingClientRect().width;
+      const look = main
+        ? fills[style.backgroundColor] === (off ? "control" : "accent")
+        : !bordered && (on || !filled) && (element.ariaSelected !== "true" || filled);
+      if (
+        !look ||
+        round(box.height) !== high ||
+        radii(style, box).some((r) => r !== (main ? 10 : 8)) ||
+        (!words && !main && round(box.width) !== high) ||
+        (words && textOf(style) !== "13/20 500") ||
+        (icon && icon !== 16)
+      )
+        fail(
+          "control",
+          `${element.role === "tab" ? "tab" : main ? "main action" : "bar button"} ${size}, ${round(radii(style, box)[0])}px radius, ${textOf(style)}, ${fills[style.backgroundColor] ?? (filled ? "a" : "no")} fill${icon ? `, ${icon}px icon` : ""}`,
+          element,
+        );
+      continue;
+    }
+    // Below 720px the section menu's button stands in a container of its own.
+    if (element.closest(".mc-bar-sections")) {
+      if (size !== "24×24" || radii(style, box).some((r) => r !== 8) || bordered || icons[0]?.getBoundingClientRect().width !== 16)
+        fail("control", `section menu button ${size}`, element);
       continue;
     }
     if (element.closest("nav[aria-label='Mission Control']")) {
-      if (round(box.height) !== 32 || !isPill(style, box)) fail("control", `navigation row ${size}`, element);
+      if (round(box.height) !== 32 || radii(style, box).some((r) => r !== 8)) fail("control", `navigation row ${size}`, element);
       continue;
     }
     // A row fills its list, or it is a card; its words start at the left.
@@ -194,11 +226,17 @@ function audit(view, tones) {
       const facts = `${words ? round(box.height) + "px high" : size}, ${isPill(style, box) ? "pill" : round(radii(style, box)[0]) + "px radius"}, ${style.borderTopWidth} border, ${fills[style.backgroundColor] ?? "other"} fill`;
       const fill = fills[style.backgroundColor];
       const edge = fill === "control" ? style.borderTopColor === line : clear(style.borderTopColor);
-      const frame = isPill(style, box) && parseFloat(style.borderTopWidth) === 1 && fill && edge;
+      // A Button is a 32px pill. On a detail page and in a bar it is as high as the containers there,
+      // with their corners (8px for one that stands on a bar).
+      // What a popover holds is not part of the bar it opens from.
+      const corner = element.closest(".panel-bar, .mc-crumbs, .mc-bar") && !element.closest("[popover]") ? 8 : element.closest(".mc-detail") ? 10 : 0;
+      const tall = corner ? 28 : 32;
+      const shaped = corner ? radii(style, box).every((r) => r === corner) : isPill(style, box);
+      const frame = shaped && parseFloat(style.borderTopWidth) === 1 && fill && edge;
       if (words) {
-        if (!frame || round(box.height) !== 32 || textOf(style) !== "13/20 500" || (icon && icon !== 14))
+        if (!frame || round(box.height) !== tall || textOf(style) !== "13/20 500" || (icon && icon !== 14))
           fail("control", `text button ${facts}, ${textOf(style)}${icon ? `, ${icon}px icon` : ""}`, element);
-      } else if (!frame || size !== "32×32" || (icon && icon !== 16) || fill !== "control")
+      } else if (!frame || size !== `${tall}×${tall}` || (icon && icon !== 16) || fill !== "control")
         fail("control", `icon button ${facts}${icon ? `, ${icon}px icon` : ""}`, element);
       continue;
     }
@@ -217,6 +255,26 @@ function audit(view, tones) {
     const high = element.closest("nav[aria-label=Breadcrumb]") ? 28 : 24;
     if (box.height > high && !element.closest("[data-prose]")) fail("control", `text button without a border or a fill, ${round(box.height)}px high`, element);
   }
+
+  // A bar's containers: a group of controls, a selector or a search.
+  for (const element of root.querySelectorAll(".panel-bar-group, .panel-bar-field, .mc-bar-sections")) {
+    if (!visible(element) || element.closest("[popover]")) continue;
+    const style = getComputedStyle(element);
+    const box = element.getBoundingClientRect();
+    if (
+      round(box.height) !== 28 ||
+      radii(style, box).some((r) => r !== 10) ||
+      style.borderTopWidth !== "1px" ||
+      style.borderTopColor !== line ||
+      style.backgroundColor !== control
+    )
+      fail("control", `container ${round(box.height)}px high, ${round(radii(style, box)[0])}px radius, ${style.borderTopWidth} border`, element);
+  }
+
+  // The list's bar is as high as the board's and the breadcrumbs, so nothing jumps from page to page.
+  const listBar = root.querySelector(".pr-list-tools");
+  if (listBar && visible(listBar) && root.querySelector(".pr-list").clientWidth >= 520 && round(listBar.getBoundingClientRect().height) !== 49)
+    fail("toolbar", `the list's bar is ${round(listBar.getBoundingClientRect().height)}px high, not 49px`, listBar);
 
   // Being live is normal, so nothing says it. Not being live shows once.
   for (const element of root.querySelectorAll("*"))
@@ -362,13 +420,15 @@ function audit(view, tones) {
         fail("two menus", `beside "${nameOf(second)}"`, first);
     }
 
-  // Radii: pills and circles, 8px, 12px.
+  // Radii: pills and circles, 8px, 12px; 10px for a bar's containers, its main action and a detail
+  // page's buttons.
+  const tens = ".panel-bar-group, .panel-bar-field, .mc-bar-sections, [data-primary], .mc-detail .lab-button, .mc-detail .lab-icon-button";
   for (const element of root.querySelectorAll("*")) {
     if (element instanceof SVGElement) continue;
     const style = getComputedStyle(element);
     if ((style.borderTopLeftRadius === "0px" && style.borderBottomRightRadius === "0px") || !visible(element)) continue;
     const box = element.getBoundingClientRect();
-    if (!isPill(style, box) && radii(style, box).some((r) => r !== 0 && r !== 8 && r !== 12))
+    if (!isPill(style, box) && radii(style, box).some((r) => r !== 0 && r !== 8 && r !== 12 && !(r === 10 && element.matches(tens))))
       fail("radius", `${round(Math.max(...radii(style, box)))}px`, element);
   }
 
@@ -425,7 +485,7 @@ function audit(view, tones) {
       owner && (!clear(ownerStyle.backgroundColor) || (parseFloat(ownerStyle.borderTopWidth) > 0 && !clear(ownerStyle.borderTopColor)));
     // An icon of a button, a menu, a field or an empty page is not a state.
     const inRow = owner && owner.getBoundingClientRect().width >= 160;
-    if (svg.closest("[popover], [role=menu], label, .lab-empty") || (boxed && !inRow) || (owner && !owner.innerText.trim())) continue;
+    if (svg.closest("[popover], [role=menu], label, .lab-empty, .panel-bar") || (boxed && !inRow) || (owner && !owner.innerText.trim())) continue;
     const isLabel = svg.closest("dt") !== null;
     if (!isLabel && !STATE.has(glyph)) continue;
     const animations = svg.closest("[data-glyph]").getAnimations({ subtree: true });
@@ -492,7 +552,8 @@ function audit(view, tones) {
   const tabs = page.querySelector("[role=tablist]");
   if (view.kind === "detail" && tabs) {
     const strip = tabs.getBoundingClientRect();
-    const right = strip.right - parseFloat(getComputedStyle(tabs).paddingRight);
+    const detail = page.querySelector(".mc-detail");
+    const right = detail.getBoundingClientRect().right - parseFloat(getComputedStyle(detail).getPropertyValue("--page-pad"));
     const content = page.querySelector(".mc-detail-content");
     const tool = [...content.querySelectorAll("button")].find((button) => /^(filter|show changed file)/i.test(button.ariaLabel ?? "") && visible(button));
     if (tool) {
@@ -512,7 +573,8 @@ function audit(view, tones) {
           fail("toolbar", `button ${round(y + height / 2 - middle)}px under the tab's toolbar`, button);
       }
     }
-    const paths = [...content.querySelectorAll("[data-tip]")].filter((element) => visible(element) && element.dataset.tip.includes("/") && element.textContent === element.dataset.tip);
+    // The open file's head names it once more, as a diff's does.
+    const paths = [...content.querySelectorAll("[data-tip]")].filter((element) => visible(element) && element.dataset.tip.includes("/") && element.textContent === element.dataset.tip && !element.closest(".mc-file-head"));
     for (const path of paths)
       if (paths.find((other) => other.dataset.tip === path.dataset.tip) !== path) fail("twice", "a file's name stands twice on the tab", path);
     const ends = [page.querySelector("button[aria-label$=' actions']"), tool, ...content.querySelectorAll("time, .mc-row-end")];
@@ -521,7 +583,9 @@ function audit(view, tones) {
       // The words themselves: a box can reach the edge while its words do not.
       const words = document.createRange();
       words.selectNodeContents(end);
-      const off = (end.matches("button") ? end : words).getBoundingClientRect().right - right;
+      // A button in a container ends where its container does.
+      const shape = end.closest(".panel-bar-group") ?? (end.matches("button") ? end : words);
+      const off = shape.getBoundingClientRect().right - right;
       if (Math.abs(off) > 0.5 && Math.abs(off) < 48) fail("right edge", `${round(off)}px from the page's inset`, end);
     }
     // Words that do not fit end in an ellipsis on the inset, they do not run past it.
@@ -536,10 +600,12 @@ function audit(view, tones) {
       const icon = item.querySelector("svg, img");
       if (!icon || !visible(item) || item.closest("[data-prose]") || item.closest("[popover], [role=menu]")) continue;
       const { height } = item.getBoundingClientRect();
-      if (height < 56 && Math.abs(height - 44) > 0.5) fail("row", `${round(height)}px high, not 44px`, item);
+      // The changed files are rows as in the Diff panel.
+      const want = item.closest(".mc-code nav") ? 28 : 44;
+      if (height < 56 && Math.abs(height - want) > 0.5) fail("row", `${round(height)}px high, not ${want}px`, item);
     }
     facts.tabs = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
-      const count = tab.querySelector("span");
+      const count = tab.querySelector("small");
       const style = count && getComputedStyle(count);
       const number = document.createRange();
       if (count) number.selectNodeContents(count);
@@ -560,8 +626,8 @@ function audit(view, tones) {
     facts.rows = content.querySelectorAll(".mc-row").length;
     facts.overflow = tabs.scrollWidth - tabs.clientWidth;
     facts.scrolls = getComputedStyle(tabs).overflowX;
-    // The words of two tabs stand 24px apart, or closer by the same amount when the row is short.
-    const ends24 = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
+    // Each tab is its words with 8px at each side, 4px from the next.
+    const boxes = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
       // The letters, not the boxes around them.
       const letters = [];
       const texts = document.createTreeWalker(tab, NodeFilter.SHOW_TEXT);
@@ -572,13 +638,13 @@ function audit(view, tones) {
       }
       return { tab, words: { x: letters[0].x, right: letters.at(-1).right }, box: tab.getBoundingClientRect() };
     });
-    const gaps = ends24.slice(1).map((next, k) => next.words.x - ends24[k].words.right);
-    const short = tabs.lastElementChild.getBoundingClientRect().right > right - 1;
-    gaps.forEach((gap, k) => {
-      if (Math.abs(gap - (short ? gaps[0] : 24)) > 0.5) fail("tabs", `${round(gap)}px after it, not ${short ? round(gaps[0]) : 24}px`, ends24[k].tab);
+    boxes.slice(1).forEach((next, k) => {
+      const gap = next.box.x - boxes[k].box.right;
+      if (Math.abs(gap - 4) > 0.5) fail("tabs", `${round(gap)}px after it, not 4px`, boxes[k].tab);
     });
-    for (const { tab, words, box } of ends24)
-      if (Math.abs(words.right - box.right) > 0.5 || Math.abs(words.x - box.x) > 0.5) fail("tabs", `${round(box.width - words.right + words.x)}px wider than its words, and its underline too`, tab);
+    for (const { tab, words, box } of boxes)
+      if (Math.abs(words.x - box.x - 8) > 0.5 || Math.abs(box.right - words.right - 8) > 0.5)
+        fail("tabs", `${round(words.x - box.x)}px before its words and ${round(box.right - words.right)}px after, not 8px`, tab);
   }
   if (root.scrollWidth > root.clientWidth || page.scrollWidth > page.clientWidth) fail("overflow", "the page is wider than its panel", page);
   return { problems: problems.map(({ element, ...rest }) => rest), counts, table, facts, said, matched: problems.map((p) => p.element) };
@@ -704,7 +770,8 @@ async function openPage() {
     };
     window.press = async (label) => {
       const button = [...document.querySelectorAll(".mc-page button, .mc-bar button")].filter((b) => b.checkVisibility())
-        .find((b) => b.ariaLabel === label || b.ariaLabel?.startsWith(label + ",") || b.innerText.trim() === label);
+        // A tab also answers to its word without its count.
+        .find((b) => b.ariaLabel === label || b.ariaLabel?.startsWith(label + ",") || b.innerText.trim() === label || (b.role === "tab" && b.firstChild.textContent.trim() === label));
       if (button) { button.click(); await settle(); }
       return !!button;
     }; 0`);
@@ -756,6 +823,8 @@ async function visitList(page, { view, name, states, menus, searches }) {
     // Typing: a filter in use, then nothing found.
     for (const text of searches) {
       await page.evaluate(`(async () => {
+        // The board's search opens on demand.
+        if (!document.querySelector(".mc-page input")) await press("Search tasks");
         const field = document.querySelector(".mc-page input");
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, ${JSON.stringify(text)});
         field.dispatchEvent(new Event("input", { bubbles: true }));

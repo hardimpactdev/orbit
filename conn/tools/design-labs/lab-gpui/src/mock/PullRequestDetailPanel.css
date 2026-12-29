@@ -3,54 +3,50 @@
   display: flex;
   flex-direction: column;
   min-height: 100%;
-  --pr-detail-pad-x: 20px;
-  --pr-file-pad-x: 6px;
+  /* The left edge of every part: the breadcrumb's, the title's, the tabs' words. */
+  --pr-detail-pad-x: calc(var(--control-inset) + 8px);
   /* `file-diff.svg` (16x16 viewBox, rendered at 16px) starts its left page stroke at x = 2.5. */
   --pr-file-icon-inset: 2.5px;
   --pr-added: light-dark(#237440, #7fc69a);
   --pr-removed: var(--native-errorForeground);
 }
+/* What is below the breadcrumb is the page's content, down to the panel's bottom. */
+.pr-detail-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+/* The breadcrumb is text, as in Mission Control, on a strip of the same height. */
 .pr-detail-nav {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 8px;
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 13px;
+  min-height: var(--page-bar-height);
+  box-sizing: border-box;
+  padding: 0 var(--pr-detail-pad-x);
+  border-bottom: 1px solid var(--list-line);
 }
-.pr-detail-nav button {
-  height: 32px;
-  padding-inline: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--raised);
-  color: var(--ink);
-}
-.pr-detail-nav button:hover {
-  background: var(--hover);
-}
-.pr-detail-nav button,
-.pr-detail-toolbar button,
-.pr-detail-tools {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.pr-detail .pr-detail-title > .tool {
+  margin-block: -2px;
+  border-radius: var(--bar-radius);
 }
 .pr-detail-title {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  padding: 14px var(--pr-detail-pad-x);
+  padding: 16px var(--pr-detail-pad-x);
+}
+/* The state and the arrow stand beside the title's first line. */
+.pr-detail-title > .pr-detail-state {
+  margin-top: 2px;
 }
 .pr-detail .pr-detail-title h2 {
   padding: 0;
   border: 0;
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 .pr-detail-state,
 .pr-detail-label {
@@ -71,18 +67,14 @@
 .pr-detail-state[data-state="Closed"] {
   color: var(--pr-removed);
 }
-.pr-detail > .detail-tabs {
-  padding-inline: var(--pr-detail-pad-x);
-  box-shadow: none;
-}
-.pr-detail > .detail-tabs > button:first-child {
-  padding-inline-start: 0;
-}
 .pr-detail .pr-detail-meta {
   display: grid;
   row-gap: 6px;
   /* Align the metadata `file-diff` stroke with the 20px text rail (beats `.panel dl` in desktop.css). */
   padding-inline: calc(var(--pr-detail-pad-x) - var(--pr-file-icon-inset)) var(--pr-detail-pad-x);
+}
+.pr-detail .pr-detail-meta dd .tool {
+  border-radius: var(--bar-radius);
 }
 .pr-detail .pr-detail-meta dt {
   flex: 0 0 112px;
@@ -131,35 +123,12 @@
   font-size: 14px;
   line-height: 1.55;
 }
-.pr-detail-toolbar {
-  min-height: 38px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border-bottom: 1px solid var(--line);
-  padding: 4px var(--pr-detail-pad-x);
-  font-size: 12px;
-  color: var(--muted);
-}
-.pr-detail-toolbar strong,
 .pr-detail-file-head strong {
   color: var(--ink);
   font-weight: 500;
 }
-.pr-detail-toolbar > button,
-.pr-detail-tools {
-  margin-left: auto;
-}
-.pr-detail-toolbar > button {
-  border: 1px solid var(--line);
-  border-radius: 20px;
-  padding: 1px 8px;
-}
-.pr-detail-toolbar > button:hover {
-  background: var(--hover);
-}
 .pr-detail-activity {
-  --color-border: var(--line);
+  --color-border: var(--list-line);
   --color-foreground-muted: var(--muted);
   --color-foreground-tertiary: var(--muted);
   --color-adaptive-emerald-600-400: light-dark(
@@ -169,18 +138,25 @@
   --color-adaptive-sky-600-400: light-dark(oklch(58.8% 0.158 241.966), oklch(74.6% 0.16 232.661));
   --color-warning-foreground: var(--native-warningForeground);
 }
-.pr-detail-activity .pr-detail-toolbar {
-  padding: 8px var(--pr-detail-pad-x);
-}
 .pr-activity-heading {
-  display: grid;
-  line-height: 18px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 8px;
+  overflow: hidden;
+  color: var(--muted);
+  white-space: nowrap;
 }
 .pr-activity-heading strong {
-  font-size: 14px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
 }
 .pr-activity-heading small {
+  overflow: hidden;
   font-size: 12px;
+  text-overflow: ellipsis;
 }
 .pr-activity-body {
   padding: 16px var(--pr-detail-pad-x);
@@ -190,31 +166,13 @@
   padding: 0;
 }
 .pr-timeline {
-  position: relative;
-  --order-width: 108px;
-}
-.pr-timeline-order {
-  z-index: 1;
-  width: var(--order-width);
-  justify-content: center;
-  gap: 5px;
-  color: var(--muted);
-  font-size: inherit;
-}
-.pr-timeline-order:hover {
-  color: var(--ink);
-  background: var(--hover);
+  --order-width: 140px;
 }
 .pr-timeline .ios-pr-timeline > li:first-child {
   padding-inline-end: var(--order-width);
 }
-.pr-detail-activity .tool {
+.pr-check-button {
   anchor-name: --pr-check-filter;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  justify-content: center;
-  background: var(--raised);
 }
 .pr-check-filter:popover-open {
   position: fixed;
@@ -254,18 +212,19 @@
 .pr-detail-files {
   flex: 0 0 min(36%, 224px);
   min-width: 0;
-  /* 20px rail - 6px button padding - 2.5px `file-diff` min-x = 11.5px pill inset, 20px icon ink. */
-  padding: 6px 8px 6px calc(var(--pr-detail-pad-x) - var(--pr-file-pad-x) - var(--pr-file-icon-inset));
-  border-right: 1px solid var(--line);
+  /* As far below the bar's line as in the Diff panel. */
+  padding: var(--list-space) var(--control-inset) var(--control-inset);
+  border-right: 1px solid var(--list-line);
 }
 .pr-detail-files button {
   display: flex;
   align-items: center;
   width: 100%;
-  min-height: 28px;
-  padding: 0 var(--pr-file-pad-x);
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 8px;
   gap: 6px;
-  border-radius: 5px;
+  border-radius: var(--bar-radius);
   color: var(--muted);
 }
 .pr-detail-files button:hover {
@@ -275,29 +234,34 @@
   color: var(--ink);
   background: var(--selected);
 }
-.pr-detail-files [dir="rtl"] {
-  min-width: 0;
+/* Every name starts at the same x; in a narrow list the folders go altogether. */
+.pr-detail-files .mc-path {
   flex: 1;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  text-align: left;
+}
+.pr-detail-files .mc-path > span:first-child {
+  min-width: 0;
 }
 .pr-detail-file {
   flex: 1;
   min-width: 0;
 }
+/* A file's head stays at the top while its diff is read. */
 .pr-detail-file-head {
   display: flex;
+  position: sticky;
+  z-index: 1;
+  top: 0;
   align-items: center;
   gap: 8px;
-  min-height: 36px;
-  padding: 5px var(--pr-detail-pad-x);
-  border-bottom: 1px solid var(--line);
+  min-height: 32px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--list-line);
+  background: var(--bg);
 }
+/* A long path shortens its folders before the file's name, as in the list. */
 .pr-detail-file-head strong {
   min-width: 0;
-  overflow-wrap: anywhere;
   font-size: 12px;
 }
 .pr-detail-file-head label {
@@ -370,9 +334,8 @@
     flex: none;
     max-height: 148px;
     overflow: auto;
-    padding-inline: calc(var(--pr-detail-pad-x) - var(--pr-file-pad-x) - var(--pr-file-icon-inset))
-      calc(var(--pr-detail-pad-x) - var(--pr-file-pad-x));
+    padding-top: var(--control-inset);
     border-right: 0;
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--list-line);
   }
 }

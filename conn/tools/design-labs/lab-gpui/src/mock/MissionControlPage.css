@@ -22,7 +22,7 @@
   position: sticky;
   top: 0;
   z-index: 3;
-  background: var(--bg);
+  background: var(--page-bar, var(--bg));
 }
 
 /* The title wraps beside its actions, which are centred on its first line and end on the inset. */
@@ -49,12 +49,19 @@
   overflow-wrap: anywhere;
   text-wrap: pretty;
 }
-.mc-detail-actions {
-  display: flex;
-  flex: none;
-  gap: 8px;
-  margin-block: -4px;
+.desktop .mc-title-bar {
+  margin-block: -2px;
   margin-inline-start: auto;
+  padding: 0;
+  background: none;
+}
+/* A button outside a bar, such as a form's, is as high and round as the bars' containers. */
+.mc-detail :is(.lab-button, .lab-icon-button) {
+  height: var(--bar-control);
+  border-radius: var(--control-corner);
+}
+.mc-detail .lab-icon-button {
+  width: var(--bar-control);
 }
 
 .panel .mc-detail-notice {
