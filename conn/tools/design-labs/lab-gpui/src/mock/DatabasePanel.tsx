@@ -548,6 +548,7 @@ function DatabaseWorkspace({
           </div>
           <PanelBar line label="Database result toolbar">
             <PanelBarTabs
+              underline
               label="Database result sections"
               tabs={[
                 { id: "Rows", count: result?.rows.length },
