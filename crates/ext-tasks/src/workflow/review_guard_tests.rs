@@ -3456,3 +3456,141 @@ async fn assumptions_show_on_the_review_and_the_pull_request_of_their_delivery(_
     let plain = publication(task).await.unwrap().unwrap().body;
     assert!(!plain.contains("assumptions"), "{plain}");
 }
+
+/// Saves `step` as the task's workflow step, as a restart or another turn would leave it.
+async fn put_step(task: i64, step: Step) {
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    workflow.step = step;
+    store::save(task, &workflow).await.unwrap();
+}
+
+/// The [`super::wake_tests::app`] with the merge policy that a read of the published revisions asks.
+fn show_app() -> Application {
+    crate::tests::app_with(|services| {
+        super::wake_tests::register(services);
+        crate::maintenance::services(services);
+    })
+}
+
+/// `task:show` reports a review as active only while an accepted, nonterminal reviewer turn works on the commit of the
+/// current open revision. A verdict of that commit then decides.
+#[laravel::test(app = show_app)]
+async fn review_tracks_only_the_live_candidate(_app: Application) {
+    use orbit_hub_operations::task::{DeliveryStage, DeliveryStageState as State};
+
+    let task = dispatchable().await;
+    let fake = super::wake_tests::fake("awake").await;
+    let host = fake.host();
+    let reviews = async || -> Vec<DeliveryStage> {
+        let row = tasks::find(task).await.unwrap();
+        crate::evidence::delivery::revisions(&*host, &row, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|revision| revision.stages.review)
+            .collect()
+    };
+    let states = async || -> Vec<State> { reviews().await.iter().map(|r| r.state).collect() };
+    let working = |on: Option<&Commit>| super::tests::active(on.cloned());
+    let mark = async |status: &str| {
+        change(
+            "UPDATE tasks SET status = ?2 WHERE id = ?1",
+            task,
+            status.to_owned(),
+        )
+        .await;
+    };
+
+    // The reviewer's turn is queued, and the task's own status proves nothing.
+    let head = publish_checked(task, 0xa).await;
+    mark("reviewing").await;
+    assert!(reviewing(task).await.unwrap().is_none());
+    assert_eq!(states().await, [State::Pending]);
+
+    // Neither do an implementer, a review of another commit and a terminal run.
+    let queued = store::workflow(task).await.unwrap().unwrap().step;
+    let mut over = working(Some(&head));
+    let Turn::Accepted { terminal, .. } = &mut over.turn else {
+        unreachable!()
+    };
+    *terminal = true;
+    for other in [working(None), working(Some(&sha(9))), over] {
+        put_step(task, Step::Agent(other)).await;
+        assert_eq!(states().await, [State::Pending]);
+    }
+    put_step(task, queued).await;
+
+    // Conn accepted the reviewer's turn on this head. A turn saved without its acceptance time shows none.
+    let turn = accept(task, "review-1", Role::Reviewer, "").await;
+    let shown = reviews().await.remove(0);
+    assert_eq!((shown.state, &shown.at), (State::Active, &None));
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { accepted_at, .. },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected the accepted reviewer")
+    };
+    let at = Utc::now();
+    *accepted_at = Some(at);
+    store::save(task, &workflow).await.unwrap();
+    let shown = reviews().await.remove(0);
+    assert_eq!(
+        (shown.state, shown.at, shown.detail, shown.url),
+        (State::Active, Some(at.to_rfc3339()), None, None)
+    );
+
+    // The turn that is still saved shows nothing once the task ended, or its pull request closed or merged.
+    for ended in ["cancelled", "completed"] {
+        mark(ended).await;
+        assert_eq!(states().await, [State::NotApplicable], "{ended}");
+    }
+    mark("reviewing").await;
+    crate::pulls::state::closed(1, 42).await.unwrap();
+    assert_eq!(states().await, [State::NotApplicable]);
+    crate::pulls::state::observe(1, 42, &head).await.unwrap();
+    assert_eq!(states().await, [State::Active]);
+    let merged = "UPDATE tasks SET merged_at = nullif(?2, '') WHERE id = ?1";
+    change(merged, task, "2026-12-20 12:00:00+00:00".into()).await;
+    assert_eq!(states().await, [State::NotApplicable]);
+    change(merged, task, String::new()).await;
+
+    // The verdict on this head replaces the turn, and stays when another one of the same head is under way.
+    observe_receipt(task, &turn, "review-1", &approval_of(&head)).await;
+    assert_eq!(states().await, [State::Passed]);
+    put_step(task, Step::Agent(working(Some(&head)))).await;
+    for (verdict, state) in [
+        ("approved", State::Passed),
+        ("changes_requested", State::Failed),
+        ("blocked", State::Blocked),
+    ] {
+        change(
+            "UPDATE task_handoffs SET receipt = json_set(receipt, '$.verdict', ?2)
+             WHERE task_id = ?1 AND kind = 'review'",
+            task,
+            verdict.into(),
+        )
+        .await;
+        assert_eq!(states().await, [state], "{verdict}");
+    }
+
+    // A later revision supersedes this one: the reviewer still at work on it counts for neither.
+    tasks_store::sql("DELETE FROM task_handoffs WHERE task_id = ?1 AND kind = 'review'")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(states().await, [State::Active]);
+    change(
+        "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+         VALUES (?1, ?2, 42, 'https://github.com/acme/shop/pull/42', '2026-12-20 12:00:00+00:00')",
+        task,
+        sha(0xb).as_str().to_uppercase(),
+    )
+    .await;
+    assert_eq!(states().await, [State::NotApplicable, State::Pending]);
+    put_step(task, Step::Agent(working(Some(&sha(0xb))))).await;
+    assert_eq!(states().await, [State::NotApplicable, State::Active]);
+}

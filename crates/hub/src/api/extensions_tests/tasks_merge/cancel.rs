@@ -5,7 +5,7 @@
 
 use axum::http::Method;
 
-use super::reconcile::{auto_merge_project, merged_at, owner, standalone};
+use super::reconcile::{auto_merge_project, merged_at, owner, standalone, tick};
 use super::webhook::{awaiting_feedback, build_node_online, deliver_signed, operations};
 use super::*;
 
@@ -330,4 +330,176 @@ async fn late_feedback_and_checks_after_task_cancel_are_ignored() {
         assert!(github.lock().unwrap().queued.is_empty());
     })
     .await;
+}
+
+/// [`cancel_node_order`] on a node whose Conn Server cannot read the task checkout, so every cancel is held.
+fn unreadable_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    if kind == rpc::kind::TASK_WORK {
+        return Err(ActionError::coded(
+            "conn.work_failed",
+            "The work could not be read.",
+        ));
+    }
+    cancel_node_order(kind, params)
+}
+
+/// The published draft of a task whose reviewer's accepted turn works on it, before any verdict or check of it.
+async fn under_review(s: &TestState, github: &MockGitHub) -> (i64, i64) {
+    let (task, instance) = published(s, github, 61).await;
+    github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+    let turn = json!({"Agent": {"id": task, "candidate": HEAD, "nudged": false, "turn": {
+        "Accepted": {"run_id": "review", "requests": [], "terminal": false}
+    }}});
+    for (statement, value) in [
+        (
+            "UPDATE task_workflows SET state = json_set(state, '$.step', json(?2)) WHERE task_id = ?1",
+            turn.to_string(),
+        ),
+        (
+            "DELETE FROM task_handoffs WHERE task_id = ?1 AND ?2 = ''",
+            String::new(),
+        ),
+        (
+            "UPDATE tasks SET status = ?2 WHERE id = ?1",
+            "reviewing".to_owned(),
+        ),
+        (
+            "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+             VALUES (?1, ?2, 61, 'https://github.com/acme/probe-project/pull/61', '2026-12-20 10:00:00+00:00')",
+            HEAD.to_owned(),
+        ),
+    ] {
+        db::sql(statement)
+            .unwrap()
+            .bind(task)
+            .bind(value)
+            .statement()
+            .await
+            .unwrap();
+    }
+    managed_draft(task, HEAD, DraftReview::Pending).await;
+    (task, instance)
+}
+
+/// The `review`, `checks` and `pr` states `task:show` gives the only revision. The read sends GitHub nothing.
+async fn stages(s: &TestState, github: &MockGitHub, task: i64) -> [String; 3] {
+    requests(github);
+    let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(requests(github), Vec::<String>::new());
+    let revisions = body["data"]["delivery_revisions"].as_array().unwrap();
+    assert_eq!(revisions.len(), 1, "{body}");
+    ["review", "checks", "pr"].map(|stage| {
+        revisions[0]["stages"][stage]["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    })
+}
+
+async fn remembered() -> i64 {
+    db::sql("SELECT count(*) FROM task_pull_state")
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn held(task: i64) {
+    let reason = db::sql("SELECT attention_reason FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<Option<String>>()
+        .await
+        .unwrap()
+        .flatten();
+    assert_eq!(reason.as_deref(), Some("unsaved_work"));
+    assert_eq!(status(task).await, "reviewing");
+}
+
+/// An unreviewed draft closed on GitHub while its task's cancel is held: nothing was recorded for the pull request, and
+/// still a read of the task waits for no review or check of it, though the reviewer's accepted turn is still saved. The
+/// close arrives with its webhook, which starts the cancel that is held, or with the tick after an earlier hold.
+#[tokio::test]
+async fn a_closed_unreviewed_draft_waits_for_nothing_while_its_cancel_is_held() {
+    for held_before in [false, true] {
+        let github = MockGitHub::default();
+        let app = merge_app_with(Arc::clone(&github), unreadable_node_order, None);
+        app.scope(async || {
+            let s = state(&app).await;
+            let (task, instance) = under_review(&s, &github).await;
+            tick().await;
+            crate::extensions::settle_background().await;
+            assert_eq!(
+                stages(&s, &github, task).await,
+                ["active", "pending", "active"]
+            );
+            if held_before {
+                let op = cancel(&app, &s, task, None).await;
+                assert_eq!(op.status, db::Status::Failed, "{op:?}");
+                held(task).await;
+                // Its pull request is still open, so the review goes on.
+                assert_eq!(
+                    stages(&s, &github, task).await,
+                    ["active", "pending", "active"]
+                );
+            }
+            assert_eq!(remembered().await, 0);
+
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("closed");
+            deliver_signed(&s, "pull_request", &closed(61, false)).await;
+            if held_before {
+                // The held cancel is left alone, and the tick reads the close.
+                crate::extensions::settle_background().await;
+                tick().await;
+                crate::extensions::settle_background().await;
+                assert_eq!(operations("tasks.cancel").await.len(), 1);
+            } else {
+                let op = started(&app, "tasks.cancel", task).await;
+                assert_eq!(op.status, db::Status::Failed, "{op:?}");
+            }
+            held(task).await;
+            assert!(instances::get(instance).await.unwrap().is_some());
+            assert_eq!(
+                stages(&s, &github, task).await,
+                ["not_applicable", "not_applicable", "failed"]
+            );
+
+            // Reopened, the same review goes on.
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("open");
+            tick().await;
+            crate::extensions::settle_background().await;
+            assert_eq!(
+                stages(&s, &github, task).await,
+                ["active", "pending", "active"]
+            );
+
+            // Recorded results outlive another close.
+            approve(task, HEAD).await;
+            for statement in [
+                "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+                 SELECT task_id, work_id, agent_id, 'delivery', 'delivery', commit_sha, '{}', created_at
+                 FROM task_handoffs WHERE task_id = ?1",
+                "INSERT INTO task_checks (task_id, work_id, handoff_id, kind, commit_sha, status, safe_summary, created_at)
+                 SELECT task_id, work_id, id, 'command', commit_sha, 'passed', 's', created_at
+                 FROM task_handoffs WHERE task_id = ?1 AND kind = 'delivery'",
+            ] {
+                db::sql(statement)
+                    .unwrap()
+                    .bind(task)
+                    .statement()
+                    .await
+                    .unwrap();
+            }
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("closed");
+            tick().await;
+            crate::extensions::settle_background().await;
+            assert_eq!(
+                stages(&s, &github, task).await,
+                ["passed", "passed", "failed"]
+            );
+        })
+        .await;
+    }
 }
