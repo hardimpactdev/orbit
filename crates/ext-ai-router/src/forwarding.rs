@@ -318,7 +318,7 @@ async fn hears_activation(host: &dyn Host, node: &str) -> HostResult<bool> {
 
 /// App-dev nodes and macOS task runners forward the model requests of their Instances.
 /// A macOS node cannot hold the Linux-only `app-dev` role, so its platform admits it.
-fn forwards_models(node: &NodeFacts) -> bool {
+pub(crate) fn forwards_models(node: &NodeFacts) -> bool {
     node.platform == "macos" || node.roles.iter().any(|role| role == "app-dev")
 }
 

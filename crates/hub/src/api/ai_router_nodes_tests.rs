@@ -6,6 +6,8 @@
 //!   empty list turns the router's authentication off;
 //! - the first node key turns that authentication on, and the Hub's own client key keeps working;
 //! - a router the Hub leaves while it does not answer still loses its node keys later, also after a Hub restart;
+//! - the firewall of a router's node admits the nodes that forward models and the Hub while the switch is on, and then the
+//!   Hub alone until the last key there is deleted;
 //! - removing a node ends its key only, also when the router is away at that moment, and a new node of the same name
 //!   never gets the old key; a renamed node keeps its key;
 //! - over a live broker, a node hears of each real change at once, and one that was offline starts from the complete
@@ -39,7 +41,8 @@ use orbit_ai_forwarder::{
     connection_options, follow_access,
 };
 use orbit_extension::Host;
-use orbit_hub_core::testing::{CredentialFixture, NodeAccessFixture};
+use orbit_hub_core::firewall::exposures::{Declared, Records};
+use orbit_hub_core::testing::{CredentialFixture, NodeAccessFixture, SERVING_NODE};
 use orbit_proto::seal::SealKey;
 use serde_json::json;
 use tokio::{net::TcpListener, sync::oneshot};
@@ -1759,6 +1762,256 @@ async fn live_nats_a_router_left_while_it_was_away_loses_its_node_keys_after_a_h
         assert_eq!(node_keys().await, 0);
     })
     .await;
+}
+
+/// Records the node `router` at the address of the fixture routers, and answers the URL of each there. `0.0.0.0` is this
+/// host too, and unlike `127.0.0.1` not every node's own.
+async fn on_router_node<const N: usize>(urls: [&str; N]) -> [String; N] {
+    let (name, address) = ("router", "0.0.0.0");
+    db::insert_node(name, address, &[], Utc::now())
+        .await
+        .unwrap();
+    on_wireguard().await;
+    urls.map(|url| url.replace("127.0.0.1", address))
+}
+
+/// Gives each node its host address on `WireGuard`.
+async fn on_wireguard() {
+    sql("UPDATE nodes SET wireguard_ip = host WHERE wireguard_ip IS NULL").await;
+}
+
+fn port(url: &str) -> u16 {
+    url.rsplit_once(':').unwrap().1.parse().unwrap()
+}
+
+/// What the node `router` opens for the extension. None of it, reasons included, says anything of `secrets`.
+async fn declared(app: &Application, secrets: &[&str]) -> Vec<Declared> {
+    let s = state(app).await;
+    let records = Records::load(&s, None).await.unwrap();
+    let derived = records.derive(records.node("router").unwrap());
+    let shown = format!("{derived:?}");
+    for secret in secrets.iter().chain([&MANAGEMENT, &OPERATOR]) {
+        assert!(!shown.contains(secret), "a key is in an exposure");
+    }
+    let mut exposures = derived.exposures;
+    exposures.retain(|declared| declared.exposure.name.starts_with("ai-router-"));
+    exposures
+}
+
+/// Each port of [`declared`] with the nodes it admits.
+async fn admitted(app: &Application, secrets: &[&str]) -> Vec<(u16, Vec<String>)> {
+    let ports = declared(app, secrets).await.into_iter().map(|declared| {
+        let consumers = declared.consumers.expect("never everyone");
+        (
+            declared.exposure.port.get(),
+            consumers.into_keys().collect(),
+        )
+    });
+    let mut ports: Vec<_> = ports.collect();
+    ports.sort_unstable();
+    ports
+}
+
+fn admits(ports: &[(u16, &[&str])]) -> Vec<(u16, Vec<String>)> {
+    let mut ports: Vec<_> = ports
+        .iter()
+        .map(|(port, names)| {
+            let mut names: Vec<_> = names.iter().map(|&name| name.to_owned()).collect();
+            names.sort_unstable();
+            (*port, names)
+        })
+        .collect();
+    ports.sort_unstable();
+    ports
+}
+
+/// One run of the periodic key check while a router is away.
+async fn fails_to_delete() {
+    let registry = crate::extensions::registry();
+    let work = &registry.find("ai-router").unwrap().scheduled_work()[0];
+    let error = crate::extensions::schedule::tick("ai-router", work).await;
+    assert_eq!(error.unwrap_err().code, "ai_router.node_keys_unavailable");
+}
+
+/// A node key can end while the switch is off. The Hub alone keeps its way to the router until it has deleted that key there.
+#[test]
+fn a_disabled_router_admits_the_hub_alone_until_its_last_ended_key_is_deleted() {
+    let keys = Mutex::new(Vec::new());
+    let test = async || {
+        let app = crate::app::testing();
+        app.scope(async || {
+            let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+            let [url] = on_router_node([&url]).await;
+            let (gone_seal, stays_seal) = (
+                node("gone", "10.44.0.41").await,
+                node("stays", "10.44.0.42").await,
+            );
+            for (name, address, platform) in [
+                ("mac", "10.44.0.43", "macos"),
+                ("plain", "10.44.0.44", "linux"),
+            ] {
+                db::insert_node(name, address, &[], Utc::now())
+                    .await
+                    .unwrap();
+                db::node_settings::set_platform(name, platform)
+                    .await
+                    .unwrap();
+            }
+            on_wireguard().await;
+            db::extensions::set("ai-router", true).await.unwrap();
+            assert_eq!(admitted(&app, &[]).await, [], "never set up");
+
+            setup(&url).await;
+            let hub = Hub::of(&app).await;
+            hub.ensure("gone").await;
+            hub.ensure("stays").await;
+            let gone = hub.key("gone", &gone_seal).await;
+            let stays = hub.key("stays", &stays_seal).await;
+            *keys.lock().unwrap() = vec![gone.clone(), stays.clone()];
+            let secrets = [&*gone, &*stays];
+            let on = admits(&[(port(&url), &[SERVING_NODE, "gone", "stays", "mac"])]);
+            assert_eq!(admitted(&app, &secrets).await, on);
+            // Without a client key no node gets the router, so none sends anything there.
+            sql("UPDATE ai_router_setups SET client_key = NULL").await;
+            let hub_only = admits(&[(port(&url), &[SERVING_NODE])]);
+            assert_eq!(admitted(&app, &secrets).await, hub_only);
+            sql("UPDATE ai_router_setups SET client_key = management_key").await;
+            assert_eq!(admitted(&app, &secrets).await, on);
+
+            // The switch ends no key, so there is nothing to delete.
+            db::extensions::set("ai-router", false).await.unwrap();
+            assert_eq!(admitted(&app, &secrets).await, []);
+            router.leaves();
+            db::delete_role("gone", "app-dev").await.unwrap();
+            for _ in 0..2 {
+                fails_to_delete().await;
+                assert_eq!(admitted(&app, &secrets).await, hub_only);
+            }
+            assert!(router.holds(&gone));
+            router.returns().await;
+            tick().await;
+            assert!(!router.holds(&gone) && router.holds(&stays));
+            assert_eq!(admitted(&app, &secrets).await, []);
+        })
+        .await;
+    };
+    let name = "api::ai_router_nodes_tests::a_disabled_router_admits_the_hub_alone_until_its_last_ended_key_is_deleted";
+    let log = super::conn_tests::captured_log(name, || {
+        let runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = { runtime }.enable_all().build().unwrap();
+        runtime.block_on(test());
+    });
+    let Some(log) = log else { return };
+    assert!(log.contains("CLIProxyAPI node keys could not be changed"));
+    let keys = keys.into_inner().unwrap();
+    assert_eq!(keys.len(), 2);
+    for key in keys
+        .iter()
+        .map(String::as_str)
+        .chain([MANAGEMENT, OPERATOR])
+    {
+        assert!(!log.contains(key), "a key is in the log");
+    }
+}
+
+/// A router the Hub left, for another one on the same node or for none, admits the Hub alone until the last key there is
+/// deleted, over failed attempts and restarts. Its successor stays as it is.
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_router_the_hub_left_admits_the_hub_alone_until_its_last_key_is_deleted() {
+    use laravel::crypt::{Cipher, Encrypter};
+    let live = Live::start(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let app_key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    // Each call is the Hub after another restart.
+    let hub_process = || {
+        let nats = live.hub.clone();
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        crate::app::testing_on_builder(&path, &app_key, agent, Arc::default(), move |state| {
+            state.nats = nats.clone();
+            state.subject_prefix = PREFIX.into();
+        })
+        .create()
+    };
+    let (router, url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    let (next, next_url) = Cliproxy::start(Some(&[OPERATOR])).await;
+    let both = [SERVING_NODE, "dev"];
+
+    let app = hub_process();
+    let (url, next_url, old, new, after_move) = app
+        .scope(async || {
+            let [url, next_url] = on_router_node([&url, &next_url]).await;
+            let seal = node("dev", "10.44.0.41").await;
+            on_wireguard().await;
+            // A router that never got a node key leaves no path behind.
+            setup("http://0.0.0.0:9").await;
+            db::extensions::set("ai-router", true).await.unwrap();
+            assert_eq!(admitted(&app, &[]).await, admits(&[(9, &both)]));
+            let (status, body) = post_setup(&app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(admitted(&app, &[]).await, admits(&[(port(&url), &both)]));
+
+            let hub = Hub::of(&app).await;
+            hub.ensure("dev").await;
+            let old = hub.key("dev", &seal).await;
+            router.leaves();
+            let (status, body) = post_setup(&app, &next_url).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            hub.ensure("dev").await;
+            let new = hub.key("dev", &seal).await;
+            fails_to_delete().await;
+            let after_move = admits(&[(port(&url), &[SERVING_NODE]), (port(&next_url), &both)]);
+            assert_eq!(admitted(&app, &[&old, &new]).await, after_move);
+            (url, next_url, old, new, after_move)
+        })
+        .await;
+    drop(app);
+
+    let secrets = [&*old, &*new];
+    let app = hub_process();
+    app.scope(async || {
+        assert_eq!(admitted(&app, &secrets).await, after_move);
+        fails_to_delete().await;
+        assert_eq!(admitted(&app, &secrets).await, after_move);
+        let successor = async || {
+            let mut declared = declared(&app, &secrets).await;
+            declared.retain(|declared| declared.exposure.port.get() == port(&next_url));
+            declared
+        };
+        let before = successor().await;
+        router.returns().await;
+        tick().await;
+        assert!(!router.holds(&old));
+        let moved = admits(&[(port(&next_url), &both)]);
+        assert_eq!(admitted(&app, &secrets).await, moved);
+        assert_eq!(successor().await, before);
+
+        next.leaves();
+        let s = state(&app).await;
+        let (status, body) = call(&s, Method::DELETE, "/api/v1/ai-router", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        fails_to_delete().await;
+        let left = admits(&[(port(&next_url), &[SERVING_NODE])]);
+        assert_eq!(admitted(&app, &secrets).await, left);
+        // Nothing about it depends on the switch.
+        db::extensions::set("ai-router", false).await.unwrap();
+        assert_eq!(admitted(&app, &secrets).await, left);
+    })
+    .await;
+    drop(app);
+
+    let app = hub_process();
+    app.scope(async || {
+        let left = admits(&[(port(&next_url), &[SERVING_NODE])]);
+        assert_eq!(admitted(&app, &secrets).await, left);
+        next.returns().await;
+        tick().await;
+        assert!(!next.holds(&new));
+        assert_eq!(admitted(&app, &secrets).await, []);
+    })
+    .await;
+    assert_ne!(url, next_url);
 }
 
 /// The Hub comes back to a router that still has keys of its first time there, with a newer management key.

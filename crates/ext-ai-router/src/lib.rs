@@ -29,8 +29,8 @@ use laravel::{
     db::Migrations,
 };
 use orbit_extension::{
-    Api, ApprovedModel, ApprovedModels, EncryptedColumn, EncryptedTable, Extension, Host,
-    HostResult, NewModel, Registry, ScheduledWork,
+    Api, ApprovedModel, ApprovedModels, CleanupExposure, EncryptedColumn, EncryptedTable,
+    Extension, Host, HostResult, NewModel, NodeExposure, NodeFacts, Registry, ScheduledWork,
 };
 
 const SLUG: &str = "ai-router";
@@ -129,6 +129,17 @@ impl Extension for AiRouter {
         Box::pin(async move {
             node_access::converged(&*node_access().await?, &*host().await?, node).await
         })
+    }
+
+    fn node_exposures<'a>(
+        &'a self,
+        nodes: &'a [NodeFacts],
+    ) -> BoxFuture<'a, HostResult<Vec<NodeExposure>>> {
+        Box::pin(async { node_access::exposures(&*host().await?, nodes).await })
+    }
+
+    fn cleanup_exposures(&self) -> BoxFuture<'_, HostResult<Vec<CleanupExposure>>> {
+        Box::pin(async { router_keys::cleanup_exposures(&*host().await?).await })
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
