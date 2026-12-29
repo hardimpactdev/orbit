@@ -12,13 +12,11 @@ import {
   PanelBarButton,
   PanelBarField,
   PanelBarDivider,
-  PanelBarFloat,
   PanelBarGroup,
   PanelBarPlay,
   PanelBarSpacer,
   PanelBarTabs,
   PanelBarText,
-  panelBarView,
 } from "./PanelBar";
 import {
   API_METHODS,
@@ -107,6 +105,15 @@ function sentBody({ method, bodyMode = "json", body, form = [] }: ApiRequestDraf
 
 /* ─── The request editor ───────────────────────────────────────────────── */
 
+/** Quiet figures before what stands at the end of a row of tabs. Where there is no room the last goes first. */
+const Figures = ({ children }: { children: readonly string[] }) => (
+  <PanelBarText className="la-figures">
+    {children.map((figure, index) => (
+      <span key={index}>{figure}</span>
+    ))}
+  </PanelBarText>
+);
+
 function AuthEditor({ auth, onChange }: { auth: ApiAuth; onChange: (auth: ApiAuth) => void }) {
   const field = (key: "token" | "username" | "password" | "apiKeyName" | "apiKeyValue", label: string, placeholder = "") => (
     <label className="la-auth-field">
@@ -163,9 +170,9 @@ function RequestEditor({
     tab === "headers" ? "header" : tab === "params" ? "parameter" : tab === "body" && !bodyless && mode === "form" ? "field" : null;
   const active = (rows: readonly ApiHeaderRow[]) => rows.filter((r) => r.enabled && r.name.trim()).length;
   // Params and Auth are opened from the requests menu and show as tabs only while open.
-  const tabs: { id: (typeof TAB_NAMES)[EditorTab]; count?: number | string | undefined; label?: string }[] = [
+  const tabs: { id: (typeof TAB_NAMES)[EditorTab]; count?: number | undefined }[] = [
     { id: "Headers", count: active(request.headers) || undefined },
-    bytes ? { id: "Body", count: formatBytes(bytes), label: `Body, ${bytes} ${bytes === 1 ? "byte" : "bytes"}` } : { id: "Body" },
+    { id: "Body" },
     ...(tab === "params" ? [{ id: "Params" as const, count: active(params) || undefined }] : []),
     ...(tab === "auth" ? [{ id: "Auth" as const }] : []),
   ];
@@ -197,7 +204,7 @@ function RequestEditor({
           active={TAB_NAMES[tab]}
           onPick={(name) => onTab(name.toLowerCase() as EditorTab)}
         />
-        <PanelBarSpacer />
+        {tab === "body" && bytes > 0 ? <Figures>{[formatBytes(bytes)]}</Figures> : <PanelBarSpacer />}
         {noun && (
           <PanelBarGroup>
             <PanelBarButton icon="add" label={`Add ${noun}`} onClick={() => list.current?.add()} />
@@ -346,40 +353,34 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
     ...(response.error ? [response.error] : []),
     ...(response.truncated ? ["The body is larger than 20 MB; the panel shows the first 20 MB."] : []),
   ];
-  const tools =
-    tab === "body" && !empty && formatted
-      ? [
-          hasRaw && (
-            <PanelBarButton
-              key="raw"
-              icon="code"
-              label={raw ? "Show formatted" : "Show raw"}
-              aria-pressed={raw}
-              onClick={() => setRaw(!raw)}
-            />
-          ),
-          <PanelBarButton
-            key="copy"
-            icon={copied ? "check" : "copy"}
-            label={copied ? "Copied" : "Copy response"}
-            onClick={() => {
-              void navigator.clipboard?.writeText(shown).then(() => {
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1400);
-              });
-            }}
-          />,
-        ].filter(Boolean)
-      : [];
   return (
     <div className="la-response">
       <PanelBar line label="Response sections">
         {tabs}
-        {response.error ? null : (
-          <PanelBarText className="la-meta">
-            <span>{formatMs(response.durationMs)}</span>
-            <span>{formatBytes(response.size)}</span>
-          </PanelBarText>
+        {tab === "body" && !response.error && (
+          <Figures>{[formatMs(response.durationMs), formatBytes(response.size)]}</Figures>
+        )}
+        {tab === "body" && !empty && formatted && (
+          <PanelBarGroup role="group" aria-label="Response body">
+            {hasRaw && (
+              <PanelBarButton
+                icon="code"
+                label={raw ? "Show formatted" : "Show raw"}
+                aria-pressed={raw}
+                onClick={() => setRaw(!raw)}
+              />
+            )}
+            <PanelBarButton
+              icon={copied ? "check" : "copy"}
+              label={copied ? "Copied" : "Copy response"}
+              onClick={() => {
+                void navigator.clipboard?.writeText(shown).then(() => {
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 1400);
+                });
+              }}
+            />
+          </PanelBarGroup>
         )}
       </PanelBar>
       <div className="la-response-content">
@@ -389,26 +390,23 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
             <span>{notice}</span>
           </div>
         ))}
-        <div {...panelBarView(tools, "la-response-view")}>
-          {tools.length > 0 && <PanelBarFloat label="Response actions">{tools}</PanelBarFloat>}
-          <div className="la-response-body panel-bar-scroller">
-            {tab === "headers" ? (
-              response.headers.map((header, index) => (
-                <div key={`${header.name}-${index}`} className="la-header-row">
-                  <span>{header.name}</span>
-                  <span>{header.value}</span>
-                </div>
-              ))
-            ) : empty ? (
-              <p className="la-note">
-                {response.status} {response.statusText}: the response has no body.
-              </p>
-            ) : (
-              <pre className="data-syntax">
-                <HighlightedCode code={shown} language={bodyLanguage(response)} />
-              </pre>
-            )}
-          </div>
+        <div className="la-response-body panel-bar-scroller">
+          {tab === "headers" ? (
+            response.headers.map((header, index) => (
+              <div key={`${header.name}-${index}`} className="la-header-row">
+                <span>{header.name}</span>
+                <span>{header.value}</span>
+              </div>
+            ))
+          ) : empty ? (
+            <p className="la-note">
+              {response.status} {response.statusText}: the response has no body.
+            </p>
+          ) : (
+            <pre className="data-syntax">
+              <HighlightedCode code={shown} language={bodyLanguage(response)} />
+            </pre>
+          )}
         </div>
       </div>
     </div>

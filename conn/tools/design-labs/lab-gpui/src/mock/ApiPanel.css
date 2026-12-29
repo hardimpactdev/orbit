@@ -123,8 +123,7 @@
   flex: 1;
   min-height: 0;
 }
-.la-response-content,
-.la-response-view {
+.la-response-content {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -243,18 +242,22 @@
   color: var(--la-muted);
   opacity: 0.7;
 }
-/* One line at the end of the row. What has no room wraps out of sight: the size first, then the time. */
-.panel-bar .la-meta {
+/* One line before the containers at the end of a row, 8px from them. What has no room wraps out of sight. */
+.panel-bar .la-figures {
   display: flex;
   flex: 1;
   flex-wrap: wrap;
   align-content: flex-start;
-  align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  min-width: 0;
   height: 20px;
-  /* As far from the edge as what is in a container under it. */
-  padding-right: var(--field-pad);
+  padding-right: 4px;
   font-variant-numeric: tabular-nums;
+}
+/* The line's first item, without a width: a figure can only wrap away behind another. */
+.la-figures::before {
+  width: 0;
+  height: 20px;
+  margin-right: -8px;
+  content: "";
 }
