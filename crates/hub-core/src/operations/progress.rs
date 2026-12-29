@@ -355,6 +355,7 @@ mod tests {
                 "2026_12_28_990000_order_transports",
                 db::node_wire::MIGRATION,
                 "2026_12_29_100000_firewall_exposures",
+                "2026_12_29_110000_wireguard_address_waits",
             ]
         );
 

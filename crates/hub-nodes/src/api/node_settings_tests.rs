@@ -46,6 +46,70 @@ async fn managed_linux_address_cannot_be_changed_with_node_update(app: Applicati
     assert_eq!(reply["data"]["wireguard_ip"], "10.44.0.5");
 }
 
+/// `gone` was removed and `moved` got another address. The strict node may still admit both former ones.
+#[laravel::test(app = crate::app::testing)]
+async fn a_held_address_is_refused_with_the_nodes_still_waiting(app: Application) {
+    let state = state(&app).await;
+    let add = async |name: &str, address: &str| {
+        let body =
+            json!({"name": name, "wireguard_ip": address, "agent": false, "platform": "macos"});
+        call(&state, Method::POST, "/api/v1/nodes", Some(body)).await
+    };
+    for (name, last) in [("strict", 10), ("gone", 11), ("moved", 12), ("laptop", 13)] {
+        let (status, body) = add(name, &format!("10.44.0.{last}")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let strict = orbit_proto::firewall::exposure::Access::Strict;
+    fdb::set_access("strict", strict).await.unwrap();
+    assert!(db::node_removal::delete("gone", false).await.unwrap());
+    let readdress = async |name: &str, address: &str| {
+        patch(&state, name, json!({"wireguard_ip": address})).await
+    };
+    let (status, body) = readdress("moved", "10.44.0.22").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let managed = json!({
+        "name": "next", "host": "10.0.0.7", "wireguard_ip": "10.44.0.11",
+        "ssh_host_fingerprint": crate::api::tests::FP,
+    });
+    let managed = call(&state, Method::POST, "/api/v1/nodes", Some(managed)).await;
+    for (address, (status, body)) in [
+        ("10.44.0.11", add("next", "10.44.0.11").await),
+        ("10.44.0.11", managed),
+        ("10.44.0.11", readdress("laptop", "10.44.0.11").await),
+        ("10.44.0.12", add("next", "10.44.0.12").await),
+        ("10.44.0.12", readdress("laptop", "10.44.0.12").await),
+    ] {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "node.wireguard_ip_held");
+        let details = json!({"address": address, "waiting_nodes": ["strict"]});
+        assert_eq!(body["error"]["details"], details);
+    }
+    // Nothing changed.
+    assert!(db::get_node("next").await.unwrap().is_none());
+    let laptop = db::get_node("laptop").await.unwrap().unwrap();
+    assert_eq!(laptop.wireguard_ip.as_deref(), Some("10.44.0.13"));
+    let (_, operations) = call(&state, Method::GET, "/api/v1/operations", None).await;
+    assert_eq!(operations["data"], json!([]));
+
+    // An address in use is another matter.
+    for (status, body) in [
+        add("next", "10.44.0.10").await,
+        readdress("laptop", "10.44.0.22").await,
+    ] {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "node.wireguard_ip_taken");
+    }
+    // Another free address is available meanwhile, and a node takes back its own.
+    let (status, body) = add("next", "10.44.0.30").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for (name, address) in [("laptop", "10.44.0.31"), ("moved", "10.44.0.12")] {
+        let (status, body) = readdress(name, address).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["wireguard_ip"], address);
+    }
+}
+
 fn key(byte: u8) -> String {
     STANDARD.encode([byte; 32])
 }

@@ -731,12 +731,16 @@ async fn only_changed_nodes_get_a_new_revision(app: Application) {
     assert_eq!(revisions().await, [3, 2, 1]);
 }
 
-/// A node that is gone, or has another address, leaves every source set at its former one.
+/// A node that is gone, or has another address, leaves every source set at its former one. The Hub gives that address to nobody
+/// else while a strict node may admit it as the former one.
 #[laravel::test(app = app)]
 async fn removal_and_readdressing_update_every_set(app: Application) {
     let state = crate::testing::state(&app).await;
     record_serving().await;
-    connected(&state, "strict", 10, Access::Strict).await;
+    let both = ["strict", "strict-2"];
+    for (name, last) in both.into_iter().zip([10, 12]) {
+        connected(&state, name, last, Access::Strict).await;
+    }
     connected(&state, "legacy", 11, Access::Legacy).await;
     let now = Utc::now();
     for (name, last) in [("moves", 20), ("goes", 21)] {
@@ -755,16 +759,223 @@ async fn removal_and_readdressing_update_every_set(app: Application) {
         })
     };
     assert_eq!([admits(20), admits(21)], [[true; 2]; 2]);
+    let waiting = async |last: u8, node: &str| {
+        let address = format!("10.44.0.{last}");
+        db::address_waits::waiting(&address, node).await.unwrap()
+    };
     db::access::set_address("moves", Some("10.44.0.22"))
         .await
         .unwrap();
     db::access::remove_node_grants("goes").await.unwrap();
     assert!(db::node_removal::delete("goes", false).await.unwrap());
+    for last in [20, 21] {
+        assert_eq!(waiting(last, "new").await, both, "{last}");
+    }
+    // It can go back to its own address at once.
+    assert_eq!(waiting(20, "moves").await, NOBODY);
     refresh(&state).await;
     assert_eq!(
         [admits(20), admits(21), admits(22)],
         [[false; 2], [false; 2], [true; 2]]
     );
+    // Each strict node confirms for itself.
+    reports(&state, "strict").await;
+    for last in [20, 21] {
+        assert_eq!(waiting(last, "new").await, ["strict-2"], "{last}");
+    }
+    reports(&state, "strict-2").await;
+    for last in [20, 21] {
+        assert_eq!(waiting(last, "new").await, NOBODY, "{last}");
+    }
+}
+
+/// Nobody waits.
+const NOBODY: [&str; 0] = [];
+
+/// The strict node `strict`, which admits `goes` at `10.44.0.21` to SSH.
+async fn strict_admits_goes(state: &TestState) {
+    record_serving().await;
+    connected(state, "strict", 10, Access::Strict).await;
+    node("goes", 21, &[]).await;
+    db::access::add_grant("goes", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    refresh(state).await;
+}
+
+async fn goes_leaves() {
+    db::access::remove_node_grants("goes").await.unwrap();
+    assert!(db::node_removal::delete("goes", false).await.unwrap());
+}
+
+/// The strict nodes for which nobody new gets `10.44.0.21`.
+async fn waiting_for_goes() -> Vec<String> {
+    db::address_waits::waiting("10.44.0.21", "new")
+        .await
+        .unwrap()
+}
+
+/// A snapshot that was under way when the address was freed names it once more. What the node confirmed before is not enough,
+/// also when that ended the wait already.
+#[laravel::test(app = app)]
+async fn a_late_snapshot_with_a_freed_address_starts_the_wait_again(app: Application) {
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    connected(&state, "strict", 10, Access::Strict).await;
+    refresh(&state).await;
+    let current = async || {
+        let node = db::get_node("strict").await.unwrap().unwrap();
+        node.firewall.wanted.unwrap()
+    };
+    let digest = current().await.digest;
+    let number = async |revision, sources: &[&str]| {
+        let wanted = orbit_proto::firewall::Applied { revision, digest };
+        let beside = db::firewall::Beside {
+            exposures: Some(digest),
+            sources: Some(sources.iter().map(|ip| ip.parse().unwrap()).collect()),
+            ..Default::default()
+        };
+        db::firewall::number("strict", wanted, beside, None)
+            .await
+            .unwrap();
+        wanted
+    };
+    let confirmed = async |applied| {
+        db::address_waits::confirmed("strict", applied)
+            .await
+            .unwrap();
+    };
+    for ended_before in [false, true] {
+        node("goes", 21, &[]).await;
+        let first = current().await;
+        db::node_removal::delete("goes", false).await.unwrap();
+        // The node never admitted it: any word of this revision will do.
+        assert_eq!(waiting_for_goes().await, ["strict"]);
+        if ended_before {
+            confirmed(first).await;
+            assert_eq!(waiting_for_goes().await, NOBODY);
+        }
+        let late = number(first.revision + 1, &["10.44.0.21"]).await;
+        for earlier in [first, late] {
+            confirmed(earlier).await;
+            assert_eq!(waiting_for_goes().await, ["strict"]);
+        }
+        let without = number(first.revision + 2, &[]).await;
+        for earlier in [first, late] {
+            confirmed(earlier).await;
+            assert_eq!(waiting_for_goes().await, ["strict"]);
+        }
+        confirmed(without).await;
+        assert_eq!(waiting_for_goes().await, NOBODY);
+    }
+}
+
+#[laravel::test(app = app)]
+async fn an_offline_strict_node_blocks_reuse_of_the_address(app: Application) {
+    let state = crate::testing::state(&app).await;
+    strict_admits_goes(&state).await;
+    let agent = state.bus.agent().unwrap();
+    let before = agent.firewall("strict", |f| f.held.clone());
+    state.presence.forget("strict");
+    goes_leaves().await;
+    for _ in 0..3 {
+        refresh(&state).await;
+        assert_eq!(waiting_for_goes().await, ["strict"]);
+    }
+    assert_eq!(agent.firewall("strict", |f| f.held.clone()), before);
+    // The Hub does not take it for itself either.
+    let serving = crate::Serving {
+        node: "hub-2".into(),
+        address: [10, 44, 0, 21].into(),
+    };
+    let refused = crate::access::record_serving(&serving).await.unwrap_err();
+    assert!(refused.to_string().contains("the firewall of strict"));
+    assert!(db::get_node("hub-2").await.unwrap().is_none());
+
+    // It is back with its former table, and does not take another: its word for that one frees nothing.
+    agent.firewall("strict", |f| f.fails = Some("firewall.apply_failed"));
+    presence::test_come_online(&state, "strict", Utc::now())
+        .await
+        .unwrap();
+    reports(&state, "strict").await;
+    refresh(&state).await;
+    reports(&state, "strict").await;
+    assert_eq!(agent.firewall("strict", |f| f.held.clone()), before);
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+
+    // The Hub numbered one without the address meanwhile. That the node took it, its next report says.
+    agent.firewall("strict", |f| f.fails = None);
+    refresh(&state).await;
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    reports(&state, "strict").await;
+    assert_eq!(waiting_for_goes().await, NOBODY);
+}
+
+/// Another Hub's revision can be higher and still name the address.
+#[laravel::test(app = app)]
+async fn a_revision_this_hub_never_issued_ends_no_wait(app: Application) {
+    let state = crate::testing::state(&app).await;
+    strict_admits_goes(&state).await;
+    let agent = state.bus.agent().unwrap();
+    let mut other = agent.firewall("strict", |f| f.held.clone()).unwrap();
+    other.revision += 5;
+    goes_leaves().await;
+    refresh(&state).await;
+    let taken = agent.firewall("strict", |f| f.held.replace(other));
+    reports(&state, "strict").await;
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    agent.firewall("strict", |f| f.held = taken.clone());
+    reports(&state, "strict").await;
+    assert_eq!(waiting_for_goes().await, NOBODY);
+}
+
+#[laravel::test(app = app)]
+async fn legacy_nodes_and_removed_strict_nodes_hold_no_address(app: Application) {
+    let state = crate::testing::state(&app).await;
+    strict_admits_goes(&state).await;
+    connected(&state, "legacy", 11, Access::Legacy).await;
+    refresh(&state).await;
+    for name in ["strict", "legacy"] {
+        state.presence.forget(name);
+    }
+    goes_leaves().await;
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    let rows = async || {
+        let count = "SELECT COUNT(*) FROM wireguard_address_waits";
+        sql(count).unwrap().scalar::<i64>().await.unwrap()
+    };
+    assert_eq!(rows().await, Some(1));
+    assert!(db::node_removal::delete("strict", false).await.unwrap());
+    assert_eq!(waiting_for_goes().await, NOBODY);
+    assert_eq!(
+        rows().await,
+        Some(0),
+        "not the strict node's own address either"
+    );
+}
+
+/// The release before gives numbers without their addresses, and frees one without a wait. This one learns from the last
+/// snapshot it knows that the node may admit it.
+#[laravel::test(app = app)]
+async fn an_address_that_an_earlier_release_freed_waits_too(app: Application) {
+    let state = crate::testing::state(&app).await;
+    strict_admits_goes(&state).await;
+    state.presence.forget("strict");
+    goes_leaves().await;
+    for earlier in [
+        "DELETE FROM wireguard_address_waits",
+        "UPDATE nodes SET firewall_revision = firewall_revision + 1 WHERE name = 'strict'",
+    ] {
+        sql(earlier).unwrap().statement().await.unwrap();
+    }
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    presence::test_come_online(&state, "strict", Utc::now())
+        .await
+        .unwrap();
+    refresh(&state).await;
+    assert_eq!(waiting_for_goes().await, ["strict"]);
+    reports(&state, "strict").await;
+    assert_eq!(waiting_for_goes().await, NOBODY);
 }
 
 /// Reports what the node holds, and waits for the work that starts.

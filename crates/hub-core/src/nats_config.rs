@@ -50,7 +50,7 @@ fn parse_url(value: &str) -> anyhow::Result<Option<Url>> {
 }
 
 pub fn from_env(
-    tool: fn(&str, Option<WireGuardNetwork>) -> laravel::Application,
+    tool: fn(&str, WireGuardNetwork) -> laravel::Application,
     offline_tool: fn(&Path, bool) -> laravel::Application,
 ) -> anyhow::Result<String> {
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
@@ -91,7 +91,7 @@ pub fn from_env(
     let app = if stored_root.is_some() {
         offline_tool(db_path, true)
     } else {
-        tool(db_path.to_str().context("invalid ORBIT_DB")?, Some(network))
+        tool(db_path.to_str().context("invalid ORBIT_DB")?, network)
     };
     let root = root_of(&app, db_path)?;
     render_at(&keys, &root, &url, &listen.to_string(), &pem, now)
