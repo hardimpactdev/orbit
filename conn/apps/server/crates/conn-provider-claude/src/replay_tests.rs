@@ -217,6 +217,7 @@ fn replay(name: &str, runtime_mode: &str) -> Replay {
 /// - TS re-sends an unchanged provider thread when Claude's background-task roster changes
 ///   (`pendingBackgroundTasks`, which the trait does not carry): the field is dropped and a
 ///   thread equal to the last one sent is folded.
+/// - A running turn's partial `turnTokenUsage` is Conn's own: TS sends it only when the turn ends.
 fn normalize(events: &[Value]) -> Vec<Value> {
     let mut text = serde_json::to_string(events).unwrap();
     let mut ids: Vec<String> = Vec::new();
@@ -249,6 +250,10 @@ fn normalize(events: &[Value]) -> Vec<Value> {
             thread.remove("nativeMetadata");
             thread.remove("goal");
             thread.remove("pendingBackgroundTasks");
+        }
+        if event["providerTurn"]["status"] == "running" {
+            let turn = event["providerTurn"].as_object_mut().unwrap();
+            turn.remove("turnTokenUsage");
         }
         if event["type"] == "provider_turn.updated" && out.last() == Some(&event) {
             continue;
@@ -2883,4 +2888,135 @@ fn task_review_boundary_actual_tool_requests_on_git_checkout() {
     assert_eq!(head, git(&["rev-parse", "HEAD"]));
     assert!(git(&["status", "--porcelain"]).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The `turnTokenUsage` rows `frame` makes, with their turn's model and status.
+fn turn_usage_rows(mapper: &mut Mapper<FixedEnv>, frame: Value) -> Vec<Value> {
+    mapper
+        .handle(Inbound::from_value(frame))
+        .into_iter()
+        .filter_map(|out| match out {
+            Out::Event(ProviderEvent::ProviderTurnUpdated { provider_turn, .. }) => {
+                Some(to_json(&provider_turn))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A running turn shows the tokens of its API calls so far, each `message.id` once, however often
+/// its counts are repeated. The result's usage replaces them.
+#[test]
+fn a_running_turn_counts_each_api_call_once() {
+    let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
+    let started = mapper.begin_turn(
+        &turn_input(1, &provider_thread("live"), "test", "full-access"),
+        "default",
+    );
+    assert!(started.iter().all(|out| !matches!(out,
+        Out::Event(ProviderEvent::ProviderTurnUpdated { provider_turn, .. })
+            if to_json(provider_turn).get("turnTokenUsage").is_some())));
+
+    let start = |id: &str, usage: Value| {
+        json!({"type": "stream_event", "parent_tool_use_id": null, "event": {
+            "type": "message_start",
+            "message": {"id": id, "model": "claude-opus-5-5", "usage": usage}}})
+    };
+    let delta = |usage: Value| {
+        json!({"type": "stream_event", "parent_tool_use_id": null, "event": {
+            "type": "message_delta", "delta": {}, "usage": usage}})
+    };
+    let whole = |id: &str, parent: Value, usage: Value| {
+        json!({"type": "assistant", "uuid": format!("u-{id}"), "parent_tool_use_id": parent,
+            "message": {"id": id, "model": "claude-opus-5-5", "content": [], "usage": usage}})
+    };
+    let first = json!({"input_tokens": 10, "cache_creation_input_tokens": 20,
+        "cache_read_input_tokens": 70, "output_tokens": 1});
+    // Input, cached input, cache creation and output of the latest row, which must be partial.
+    let counts = |rows: &[Value]| {
+        let row = rows.last().expect("a running row");
+        let usage = &row["turnTokenUsage"];
+        assert_eq!(row["status"], "running");
+        assert_eq!(usage["usageStatus"], "partial", "{row}");
+        assert_eq!(usage["usageScope"], "main_agent");
+        assert_eq!(usage["models"], json!(["claude-opus-5-5"]));
+        [
+            "inputTokens",
+            "cachedInputTokens",
+            "cacheCreationTokens",
+            "outputTokens",
+        ]
+        .map(|key| usage[key].as_u64().unwrap())
+    };
+
+    // No counters yet, no usage row.
+    let empty = turn_usage_rows(&mut mapper, start("m0", json!({})));
+    assert!(empty.iter().all(|row| row.get("turnTokenUsage").is_none()));
+
+    let rows = turn_usage_rows(&mut mapper, start("m1", first.clone()));
+    assert_eq!(counts(&rows), [100, 70, 20, 1]);
+    // The same call's whole frames, one per content block, repeat its first counts.
+    for _ in 0..2 {
+        let _ = turn_usage_rows(&mut mapper, whole("m1", Value::Null, first.clone()));
+    }
+    // A delta holds the message's totals so far, not increments.
+    for output in [30, 45, 45] {
+        let rows = turn_usage_rows(
+            &mut mapper,
+            delta(json!({"output_tokens": output,
+                "output_tokens_details": {"thinking_tokens": 12}})),
+        );
+        assert_eq!(counts(&rows), [100, 70, 20, output]);
+        assert_eq!(rows[0]["turnTokenUsage"]["reasoningTokens"], 12);
+    }
+
+    // The second call adds to the first. A late frame of the first and a subagent's call do not.
+    let second = json!({"input_tokens": 5, "cache_read_input_tokens": 95, "output_tokens": 2});
+    let rows = turn_usage_rows(&mut mapper, start("m2", second));
+    assert_eq!(counts(&rows), [200, 165, 20, 47]);
+    let _ = turn_usage_rows(
+        &mut mapper,
+        whole(
+            "sub",
+            json!("tool"),
+            json!({"input_tokens": 900, "output_tokens": 900}),
+        ),
+    );
+    let rows = turn_usage_rows(&mut mapper, delta(json!({"output_tokens": 8})));
+    assert_eq!(counts(&rows), [200, 165, 20, 53]);
+    let _ = turn_usage_rows(&mut mapper, whole("m1", Value::Null, first));
+
+    // A call that was not streamed counts from its whole frame, once.
+    let third = json!({"input_tokens": 50, "output_tokens": 4});
+    let rows = turn_usage_rows(&mut mapper, whole("m3", Value::Null, third.clone()));
+    assert_eq!(counts(&rows), [250, 165, 20, 57]);
+    let _ = turn_usage_rows(&mut mapper, whole("m3", Value::Null, third));
+
+    // Compaction resets the context size, not what the turn used.
+    let rows = turn_usage_rows(
+        &mut mapper,
+        json!({"type": "system", "subtype": "compact_boundary", "uuid": "b",
+            "compact_metadata": {"trigger": "auto", "pre_tokens": 300, "post_tokens": 10}}),
+    );
+    assert_eq!(rows.last().unwrap()["tokenUsage"]["usedTokens"], 10);
+    assert_eq!(counts(&rows), [250, 165, 20, 57]);
+
+    // The result is the authority, also where it differs.
+    let rows = turn_usage_rows(
+        &mut mapper,
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok",
+            "terminal_reason": "completed", "num_turns": 1, "total_cost_usd": 0,
+            "duration_ms": 1, "duration_api_ms": 1,
+            "usage": {"input_tokens": 60, "cache_creation_input_tokens": 20,
+                "cache_read_input_tokens": 165, "output_tokens": 60},
+            "modelUsage": {}}),
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last["status"], "completed");
+    assert_eq!(
+        last["turnTokenUsage"],
+        json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "complete",
+            "models": ["claude-opus-5-5"], "inputTokens": 245, "cachedInputTokens": 165,
+            "cacheCreationTokens": 20, "outputTokens": 60})
+    );
 }

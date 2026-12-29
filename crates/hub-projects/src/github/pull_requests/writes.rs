@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use laravel::http::client::reqwest::{Method, StatusCode};
+use orbit_extension::task_merge::{ORBIT_REPOSITORY, is_orbit};
 use orbit_github_pr::{
     graphql::{
         GraphQlOperation,
@@ -26,6 +27,8 @@ use crate::github::{
 #[derive(Debug, Clone)]
 pub enum PrWriteError {
     Conflict(String),
+    /// Only GitHub's merge queue merges the repository.
+    QueueOnly,
     Forbidden(String),
     NotFound(String),
     Validation(String),
@@ -40,6 +43,10 @@ impl std::fmt::Display for PrWriteError {
             | Self::NotFound(msg)
             | Self::Validation(msg)
             | Self::Unavailable(msg) => f.write_str(msg),
+            Self::QueueOnly => write!(
+                f,
+                "{ORBIT_REPOSITORY} merges only through the merge queue of main. Add the pull request to that queue on GitHub; if it is missing, a repository administrator must restore it."
+            ),
         }
     }
 }
@@ -587,7 +594,7 @@ fn check_expected_head(actual: &str, expected: Option<&str>) -> Result<(), PrWri
 }
 
 /// Executes a pull request lifecycle action (`merge`, `ready`, `draft`, `close`, `reopen`,
-/// `delete-branch`, `update-branch`).
+/// `delete-branch`, `update-branch`). Orbit's own repository refuses `merge`: only its merge queue merges.
 pub async fn run_pr_action(
     api: &str,
     token: &str,
@@ -599,7 +606,17 @@ pub async fn run_pr_action(
 ) -> Result<Value, PrWriteError> {
     let owner = encode_component(&repo.owner);
     let name = encode_component(&repo.name);
+    let queue_only = |repository: &str| {
+        if action == "merge" && is_orbit(repository) {
+            Err(PrWriteError::QueueOnly)
+        } else {
+            Ok(())
+        }
+    };
+    queue_only(&format!("{}/{}", repo.owner, repo.name))?;
     let identity = pr_identity(api, token, repo, number).await?;
+    // GitHub still answers a renamed repository's old name.
+    queue_only(&identity.base_repository)?;
     let pr_node_id = identity.id;
     let head_sha = identity.head_sha;
     let head_ref = identity.head_ref;

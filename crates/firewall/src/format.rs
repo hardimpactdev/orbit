@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use crate::nft::{
     Base, Chain, CmpOp, CtKey, Expr, Hook, MetaKey, NFPROTO_IPV4, NFPROTO_IPV6, Rule, Ruleset,
-    Verdict,
+    SetKind, TYPE_IFNAME, TYPE_IPV4, TYPE_IPV6, Verdict,
 };
 use crate::policy::{Family, address_text, interface_text};
 
@@ -22,7 +22,19 @@ pub fn ruleset(table: &Ruleset) -> String {
     for set in &table.sets {
         let _ = writeln!(out, "\tset {} {{", set.name);
         let _ = writeln!(out, "\t\ttype {}", key_type(set.key_type));
-        let _ = writeln!(out, "\t\tflags timeout\n\t}}\n");
+        if set.kind != SetKind::Fixed {
+            let _ = writeln!(out, "\t\tflags timeout");
+        }
+        let members: Vec<_> = table
+            .elements
+            .iter()
+            .filter(|(name, element)| *name == set.name && element.expires_ms.is_none())
+            .filter_map(|(_, element)| address_text(&element.key, None))
+            .collect();
+        if !members.is_empty() {
+            let _ = writeln!(out, "\t\telements = {{ {} }}", members.join(", "));
+        }
+        let _ = writeln!(out, "\t}}\n");
     }
     for (idx, chain) in table.chains.iter().enumerate() {
         if idx > 0 {
@@ -34,11 +46,13 @@ pub fn ruleset(table: &Ruleset) -> String {
     out
 }
 
-/// The `nft` name of a set's key type. The policy table has these two.
+/// The `nft` name of a set's key type. The policy table has these.
 fn key_type(number: u32) -> String {
     match number {
         13 => "inet_service".into(),
-        41 => "ifname".into(),
+        TYPE_IFNAME => "ifname".into(),
+        TYPE_IPV4 => "ipv4_addr".into(),
+        TYPE_IPV6 => "ipv6_addr".into(),
         other => other.to_string(),
     }
 }
@@ -200,7 +214,7 @@ fn match_ip_payload(slice: &[Expr]) -> Option<(String, usize)> {
         (NFPROTO_IPV6, 24, 16) => "ip6 daddr",
         _ => return None,
     };
-    let (addr, used) = read_masked_addr(&slice[3..])?;
+    let (addr, used) = read_addr(&slice[3..])?;
     Some((format!("{label} {addr}"), 3 + used))
 }
 
@@ -224,7 +238,7 @@ fn match_ct_ip(slice: &[Expr]) -> Option<(String, usize)> {
         CtKey::DST_IP => "ct original ip daddr",
         _ => return None,
     };
-    let (addr, used) = read_masked_addr(&rest[1..])?;
+    let (addr, used) = read_addr(&rest[1..])?;
     Some((format!("{label} {addr}"), skip + 1 + used))
 }
 
@@ -349,8 +363,10 @@ fn match_simple(slice: &[Expr]) -> Option<(String, usize)> {
     }
 }
 
-fn read_masked_addr(slice: &[Expr]) -> Option<(String, usize)> {
+/// The address, network or named set that a loaded address is compared with.
+fn read_addr(slice: &[Expr]) -> Option<(String, usize)> {
     match slice {
+        [Expr::Lookup { set, .. }, ..] => Some((format!("@{set}"), 1)),
         [
             Expr::Bitwise { mask, .. },
             Expr::Cmp {
@@ -498,6 +514,8 @@ mod tests {
             }],
             lan_dns: vec!["192.168.6.10".parse().unwrap()],
             cluster_lan_allows: Vec::new(),
+            isolates_peers: false,
+            strict: None,
         };
         let op_rules = [
             FirewallRule {

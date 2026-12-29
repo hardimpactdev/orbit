@@ -11515,3 +11515,86 @@ async fn antigravity_reconcile_surfaces_child_model_and_idles_stop_noticed_child
     );
     let _ = std::fs::remove_dir_all(&profile);
 }
+
+/// A running turn shows tokens only once one of its prompts reported counters: the context size of
+/// a `usage_update` adds none. The end of the turn replaces them with the whole turn's.
+#[tokio::test(start_paused = true)]
+async fn antigravity_shows_a_prompts_tokens_while_a_steer_keeps_the_turn_running() {
+    let mut harness = MockAgyHarness::open("1.5.20").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("step 1", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    harness.emit_user_echo("step 1").await;
+    harness.drain().await;
+    let turn_id = harness.current_provider_turn_id();
+    let sid = harness.session_id.clone();
+    let turn_rows = |harness: &MockAgyHarness| -> Vec<Value> {
+        crate::lock(&harness.events)
+            .iter()
+            .filter(|e| e["type"] == "provider_turn.updated")
+            .map(|e| e["providerTurn"].clone())
+            .collect()
+    };
+
+    let context = json!({"sessionUpdate": "usage_update", "used": 9_000, "size": 200_000});
+    harness.emit(agy_update(&sid, context.clone())).await;
+    harness.drain().await;
+    let shown = crate::lock(&harness.events)
+        .iter()
+        .any(|e| e["providerThread"]["contextUsage"]["usedTokens"] == 9_000);
+    assert!(shown, "the context size reached the thread");
+    assert!(
+        turn_rows(&harness)
+            .iter()
+            .all(|row| row.get("turnTokenUsage").is_none())
+    );
+
+    let session = harness.session.clone();
+    let input = harness.steer_input(&turn_id, "s1", "step 2", Vec::new());
+    let steer = tokio::spawn(async move { session.steer_turn(input).await });
+    let p2 = harness.next_outbound().await;
+    harness.emit_user_echo("step 2").await;
+    steer.await.unwrap().expect("accept the steer");
+    // The first prompt answers with its counters; the steer still runs.
+    harness
+        .emit(
+            json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn",
+            "usage": {"inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 50}}}),
+        )
+        .await;
+    harness.emit(agy_update(&sid, context)).await;
+    harness.drain().await;
+    assert!(harness.session.has_turn().await);
+    let rows = turn_rows(&harness);
+    let counted: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row.get("turnTokenUsage").is_some())
+        .collect();
+    assert_eq!(counted.len(), 1, "one report, one row: {rows:?}");
+    assert_eq!(counted[0]["status"], "running");
+    assert_eq!(
+        counted[0]["turnTokenUsage"],
+        json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "partial",
+            "inputTokens": 150, "cachedInputTokens": 50, "outputTokens": 20})
+    );
+
+    harness
+        .emit(
+            json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn",
+            "usage": {"inputTokens": 40, "outputTokens": 15}}}),
+        )
+        .await;
+    harness.drain().await;
+    assert!(!harness.session.has_turn().await);
+    let rows = turn_rows(&harness);
+    let last = rows.last().unwrap();
+    assert_eq!(last["status"], "completed");
+    assert_eq!(
+        last["turnTokenUsage"],
+        json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": "complete",
+            "inputTokens": 190, "cachedInputTokens": 50, "outputTokens": 35})
+    );
+}

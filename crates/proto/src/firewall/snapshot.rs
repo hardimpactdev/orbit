@@ -2,13 +2,16 @@
 //!
 //! Roles, SSH ports and bridges are no part of it: the agent reads those facts on the node.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU16;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
+use super::exposure::{Access, Exposure};
 use super::{ClusterLanAllow, FirewallRule, TransportPorts};
 
 /// The member of an order that configures a node (`node.converge`, `role.add`, `role.remove`, `vpn.converge`) with the
@@ -31,6 +34,19 @@ pub struct Snapshot {
     pub transport_ports: TransportPorts,
     /// The peers a Cluster member admits over its private LAN, sorted.
     pub cluster_lan: Vec<ClusterLanAllow>,
+    /// None means [`Access::Legacy`]. The Hub sends this member and the ones below only to an agent that announces
+    /// [`crate::FIREWALL_STRICT_CAPABILITY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
+    /// The node's recorded LAN address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_address: Option<Ipv4Addr>,
+    /// The addresses of each named source set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_sets: BTreeMap<String, BTreeSet<IpAddr>>,
+    /// What a strict node opens, sorted by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposures: Vec<Exposure>,
 }
 
 /// [`TransportPorts`] without room for a member this build does not know. Orders that carry the ports on their own stay
@@ -51,26 +67,42 @@ struct KnownPorts {
 }
 
 impl Snapshot {
-    /// The snapshot `revision` with its content in canonical order.
+    /// The legacy snapshot `revision` with its content in canonical order.
     #[must_use]
     pub fn new(
         revision: u64,
-        mut rules: Vec<FirewallRule>,
+        rules: Vec<FirewallRule>,
         transport_ports: TransportPorts,
-        mut cluster_lan: Vec<ClusterLanAllow>,
+        cluster_lan: Vec<ClusterLanAllow>,
     ) -> Self {
-        rules.sort_by_key(|rule| rule.id);
-        cluster_lan.sort_unstable();
-        cluster_lan.dedup();
         Self {
             revision,
             rules,
             transport_ports,
             cluster_lan,
+            access: None,
+            lan_address: None,
+            source_sets: BTreeMap::new(),
+            exposures: Vec::new(),
         }
+        .canonical()
+    }
+
+    /// This snapshot with its content in canonical order.
+    #[must_use]
+    pub fn canonical(mut self) -> Self {
+        self.rules.sort_by_key(|rule| rule.id);
+        self.cluster_lan.sort_unstable();
+        self.cluster_lan.dedup();
+        self.exposures.sort_unstable();
+        self
     }
 
     /// The digest of the content. It leaves the revision out, so equal content has one digest whatever its number.
+    ///
+    /// What only a strict node uses counts only there. So a legacy snapshot has the digest that an agent without
+    /// [`crate::FIREWALL_STRICT_CAPABILITY`] gives it: one that an operator pins, or that comes back when an update rolls
+    /// back, forgets those members of the snapshot it finds stored, and must not seem to hold another one.
     #[must_use]
     pub fn digest(&self) -> Digest {
         let Self {
@@ -78,14 +110,17 @@ impl Snapshot {
             rules,
             transport_ports,
             cluster_lan,
-        } = Self::new(
-            self.revision,
-            self.rules.clone(),
-            self.transport_ports,
-            self.cluster_lan.clone(),
-        );
-        let bytes = serde_json::to_vec(&(rules, transport_ports, cluster_lan))
-            .expect("a firewall snapshot serializes");
+            access,
+            lan_address,
+            source_sets,
+            exposures,
+        } = self.clone().canonical();
+        let common = (rules, transport_ports, cluster_lan);
+        let bytes = match access.unwrap_or_default() {
+            Access::Legacy => serde_json::to_vec(&common),
+            Access::Strict => serde_json::to_vec(&(common, lan_address, source_sets, exposures)),
+        }
+        .expect("a firewall snapshot serializes");
         Digest(Sha256::digest(bytes).into())
     }
 
@@ -184,6 +219,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::firewall::exposure::{self, Destination, Source, Zone};
     use crate::firewall::{ClusterLanProtocol, Transport, Verdict};
 
     fn rule(id: u64) -> FirewallRule {
@@ -250,6 +286,95 @@ mod tests {
             later.pointer_mut(at).unwrap()["added_later"] = json!("eth0");
             assert!(serde_json::from_value::<Apply>(later).is_err(), "{at:?}");
         }
+    }
+
+    fn strict() -> Snapshot {
+        Snapshot {
+            access: Some(Access::Strict),
+            lan_address: Some([192, 168, 6, 10].into()),
+            source_sets: BTreeMap::from([(
+                "admin".into(),
+                BTreeSet::from([[10, 44, 0, 2].into(), "2001:db8::2".parse().unwrap()]),
+            )]),
+            exposures: vec![
+                Exposure {
+                    name: "web".into(),
+                    zone: Zone::Wan,
+                    source: Source::Any,
+                    destination: Destination::Any,
+                    port: NonZeroU16::new(443).unwrap(),
+                    protocol: exposure::Protocol::Tcp,
+                    path: exposure::Path::Host,
+                },
+                Exposure {
+                    name: "database".into(),
+                    zone: Zone::ClusterLan,
+                    source: Source::Set("admin".into()),
+                    destination: Destination::Address([192, 168, 6, 10].into()),
+                    port: NonZeroU16::new(5432).unwrap(),
+                    protocol: exposure::Protocol::Tcp,
+                    path: exposure::Path::Docker,
+                },
+            ],
+            ..snapshot()
+        }
+        .canonical()
+    }
+
+    #[test]
+    fn a_strict_snapshot_round_trips_and_refuses_an_unknown_or_missing_member() {
+        let sent = json!({"snapshot": strict()});
+        assert_eq!(
+            sent["snapshot"]["exposures"][0],
+            json!({
+                "name": "database", "zone": "cluster_lan", "source": {"set": "admin"},
+                "destination": {"address": "192.168.6.10"}, "port": 5432, "protocol": "tcp", "path": "docker",
+            })
+        );
+        assert_eq!(sent["snapshot"]["exposures"][1]["source"], "any");
+        let read: Apply = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(read.snapshot, strict());
+        let mut later = sent.clone();
+        later["snapshot"]["exposures"][0]["added_later"] = json!("eth0");
+        assert!(serde_json::from_value::<Apply>(later).is_err());
+        // Without it the exposure would open more than was asked for.
+        for member in ["zone", "source", "destination", "port", "protocol", "path"] {
+            let mut short = sent.clone();
+            let exposure = short["snapshot"]["exposures"][0].as_object_mut().unwrap();
+            exposure.remove(member).unwrap();
+            assert!(serde_json::from_value::<Apply>(short).is_err(), "{member}");
+        }
+    }
+
+    /// An agent from before strict access drops the members it does not know from a stored snapshot.
+    #[test]
+    fn only_a_strict_digest_covers_what_only_a_strict_node_uses() {
+        let mut legacy = strict();
+        for access in [None, Some(Access::Legacy)] {
+            legacy.access = access;
+            assert_eq!(legacy.digest(), snapshot().digest());
+        }
+        assert_eq!(
+            snapshot().digest().to_string(),
+            "a25a5be89a728736e2942d897da0581e8ff6f4ecd597c81ee3d1488b57d9e815",
+            "the digest of earlier releases"
+        );
+        let whole = strict().digest();
+        assert_ne!(whole, snapshot().digest());
+        let changes: [fn(&mut Snapshot); 4] = [
+            |s| s.lan_address = None,
+            |s| s.source_sets.clear(),
+            |s| s.exposures.truncate(1),
+            |s| s.rules.clear(),
+        ];
+        for change in changes {
+            let mut other = strict();
+            change(&mut other);
+            assert_ne!(other.digest(), whole);
+        }
+        let mut reordered = strict();
+        reordered.exposures.reverse();
+        assert_eq!(reordered.digest(), whole);
     }
 
     /// This build takes the message bus's port, should a later Hub send it, and leaves no trace of it when there is none.

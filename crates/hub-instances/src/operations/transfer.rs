@@ -1108,8 +1108,7 @@ async fn load_conn_revocations() -> Result<Option<Vec<cdb::Revocation>>, String>
 }
 
 async fn forget_revoked(revocations: &[cdb::Revocation]) -> Result<(), String> {
-    let ids: Vec<_> = revocations.iter().map(|r| r.id).collect();
-    db::transaction(async |_| cdb::delete_held(&ids).await)
+    db::transaction(async |_| cdb::delete_revocations(revocations).await)
         .await
         .map_err(db_err)
 }

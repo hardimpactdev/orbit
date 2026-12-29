@@ -3510,6 +3510,15 @@ impl Engine for SqliteEngine {
         Box::pin(async move { self.inner.line_diff(&thread_id).await })
     }
 
+    fn thread_workspace_line_diff(
+        &self,
+        thread_id: &str,
+        base: &str,
+    ) -> BoxFuture<'_, Result<crate::WorkspaceLineDiff, String>> {
+        let (thread_id, base) = (thread_id.to_owned(), base.to_owned());
+        Box::pin(async move { self.inner.workspace_line_diff(&thread_id, &base).await })
+    }
+
     fn task_history_export(
         &self,
         thread_id: &str,

@@ -662,6 +662,10 @@ pub struct TaskMetrics {
     /// The run whose own state the activity also answers. An older agent ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The full commit ID the line diff compares the thread's checkout with, as it is now. Without
+    /// it, and from an older agent or Conn Server, the line diff covers the completed turns only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
 }
 
 /// Each route can fail independently, for example when a checkpoint is unavailable.
@@ -1577,6 +1581,25 @@ mod tests {
     }
 
     #[test]
+    fn a_task_metrics_call_names_its_base_commit_only_when_it_has_one() {
+        // Exactly what an older agent and Hub exchange when no base is named.
+        let bare = json!({"instance_id": 7, "thread_id": "t1"});
+        let mut call: TaskMetrics = serde_json::from_value(bare.clone()).unwrap();
+        assert_eq!(call.base_commit, None);
+        assert_eq!(serde_json::to_value(&call).unwrap(), bare);
+
+        let base = "a".repeat(40);
+        call.base_commit = Some(base.clone());
+        let sent = serde_json::to_value(&call).unwrap();
+        assert_eq!(
+            sent,
+            json!({"instance_id": 7, "thread_id": "t1", "base_commit": base})
+        );
+        let read: TaskMetrics = serde_json::from_value(sent).unwrap();
+        assert_eq!(read.base_commit, Some(base));
+    }
+
+    #[test]
     fn a_task_metrics_reply_without_activity_still_decodes() {
         // An older agent sends no `activity`; a newer Hub reads it as absent.
         let old = json!({
@@ -1801,7 +1824,7 @@ mod tests {
         // An older caller names no run, and an older agent answers none.
         let call: TaskMetrics =
             serde_json::from_str(r#"{"instance_id":7,"thread_id":"t1"}"#).unwrap();
-        assert_eq!(call.run_id, None);
+        assert_eq!((call.run_id, call.base_commit), (None, None));
         let activity: ThreadActivity =
             serde_json::from_str(r#"{"status":"failed","workSettled":true}"#).unwrap();
         assert_eq!((activity.run, activity.latest_run_id), (None, None));

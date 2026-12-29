@@ -37,7 +37,9 @@ async fn signed_delivery(
     guid: Option<&str>,
 ) -> (StatusCode, Value) {
     let mut payload = payload.clone();
-    payload["repository"] = json!({"full_name": REPO});
+    if payload.get("repository").is_none() {
+        payload["repository"] = json!({"full_name": REPO});
+    }
     let body = payload.to_string();
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(if signed { body.as_bytes() } else { b"{}" });

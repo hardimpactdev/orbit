@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::Failure;
-use crate::nft::{self, Dumped, Element, Ruleset};
+use crate::nft::{self, Dumped, Element, Ruleset, SetKind};
 use crate::nl::{self, Socket};
 use crate::policy::observe::Observer;
 use crate::store::{Live, LiveRule, Netfilter};
@@ -110,9 +110,10 @@ impl NodeNetfilter {
                     && owner == table
                 {
                     // A set that rules fill can be large, and says nothing about the table.
-                    if !set.dynamic {
+                    if set.kind != SetKind::Dynamic {
+                        let elements = Self::set_elements(family, table, &set.name)?;
                         live.elements
-                            .extend(Self::set_elements(family, table, &set.name)?);
+                            .extend(elements.into_iter().map(|e| (set.name.clone(), e)));
                     }
                     live.sets.push(set);
                 }
@@ -206,6 +207,10 @@ mod observe_tests;
 #[cfg(test)]
 #[path = "kernel_emergency_tests.rs"]
 mod emergency_tests;
+
+#[cfg(test)]
+#[path = "kernel_strict_tests.rs"]
+mod strict_tests;
 
 #[cfg(test)]
 mod tests {
