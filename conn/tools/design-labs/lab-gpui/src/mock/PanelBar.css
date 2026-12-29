@@ -3,8 +3,6 @@
    it, its border included, with corners to match (`--control-inner*`). */
 .panel-bar {
   --bar-hover: color-mix(in oklab, var(--raised) 88%, var(--ink));
-  /* Over a row with underlined tabs. */
-  --tabs-top: calc(2 * var(--control-inset));
   display: flex;
   flex: none;
   box-sizing: border-box;
@@ -248,9 +246,10 @@
 }
 /* `underline`: the colours and the line of the tabs in Conn's pull request panel (`.detail-tabs`), in the size of
    what stands in a field. A tab is as wide as a filled one, so its line starts under the first container of the
-   bar above. The chosen one's 2px cover the bar's own line. The row has one more inset at its top than others. */
-.panel-bar:has(.panel-bar-tabs[data-underline]) {
-  padding-top: var(--tabs-top);
+   bar above. The chosen one's 2px cover the bar's own line. The row has one more inset at its top than others, except
+   a nested one, right under a line. */
+.panel-bar:has(.panel-bar-tabs[data-underline]):not([data-under-line]) {
+  padding-top: calc(2 * var(--control-inset));
 }
 .panel-bar-tabs[data-underline] {
   gap: 8px;

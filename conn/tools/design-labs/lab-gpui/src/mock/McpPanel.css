@@ -127,11 +127,6 @@
   min-height: 0;
   border-right: 1px solid var(--list-line);
 }
-/* This row's words are as far under the line as those of the sections are under the containers of the top bar:
-   that bar's own inset, then the space over a row of tabs. The search is level with them. */
-.mcp-catalog > :is(.mcp-items, .mcp-item) > .panel-bar:first-child {
-  padding-top: calc(var(--control-inset) + var(--tabs-top));
-}
 .mcp-items-list {
   display: grid;
   flex: 1;

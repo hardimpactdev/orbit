@@ -721,7 +721,7 @@ function Item({
   const refused = call === "refused" ? "MCP error -32602: The arguments do not match the tool's schema." : result?.error;
   return (
     <section className="mcp-item">
-      <PanelBar line label="Item toolbar">
+      <PanelBar line underLine label="Item toolbar">
         <PanelBarTabs
           underline
           label="Item detail"
