@@ -329,6 +329,63 @@ fn count_states(list: Option<&Value>) -> Option<PullRequestCheckCounts> {
     Some(counts)
 }
 
+/// Where a pull request stands in the merge queue of its base branch, as one GitHub answer tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeQueue {
+    /// The answer does not say. This never means that the pull request left the queue.
+    Missing,
+    /// It is in no queue.
+    Out,
+    /// It is queued, at the position GitHub gives it.
+    Queued(i64),
+}
+
+impl MergeQueue {
+    /// Whether it is queued, or `None` when unknown.
+    #[must_use]
+    pub const fn is_queued(self) -> Option<bool> {
+        match self {
+            Self::Missing => None,
+            Self::Out => Some(false),
+            Self::Queued(_) => Some(true),
+        }
+    }
+
+    /// GitHub's position while it is queued.
+    #[must_use]
+    pub const fn position(self) -> Option<i64> {
+        match self {
+            Self::Queued(position) => Some(position),
+            Self::Missing | Self::Out => None,
+        }
+    }
+}
+
+/// Reads the merge queue facts from a pull request node.
+///
+/// A closed or merged pull request is in no queue. For an open one, `withheld` says that GitHub could not resolve these
+/// fields, so neither a `false` nor a `null` proves an exit. Fields that contradict each other prove nothing either.
+#[must_use]
+pub fn merge_queue(raw: &Value, withheld: bool) -> MergeQueue {
+    if state(raw) != "open" {
+        return MergeQueue::Out;
+    }
+    if withheld {
+        return MergeQueue::Missing;
+    }
+    match (
+        raw.get("isInMergeQueue").and_then(Value::as_bool),
+        raw.get("mergeQueueEntry"),
+    ) {
+        (Some(false), Some(Value::Null)) => MergeQueue::Out,
+        (Some(true), Some(entry)) => entry
+            .get("position")
+            .and_then(Value::as_i64)
+            .map_or(MergeQueue::Missing, MergeQueue::Queued),
+        _ => MergeQueue::Missing,
+    }
+}
+
 /// Deduplicates, disambiguates workflow names, and sorts check runs/status contexts (failures first).
 #[must_use]
 pub fn checks(raw: &[Value]) -> Vec<Value> {
@@ -729,7 +786,7 @@ fn classify(path: &str) -> &'static str {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{HeadChecks, head_checks};
+    use super::{HeadChecks, MergeQueue, head_checks, merge_queue};
     use crate::wire::PullRequestCheckCounts;
 
     fn node(rollup: &Value) -> Value {
@@ -773,6 +830,51 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[test]
+    fn merge_queue_tells_an_exit_from_missing_queue_data() {
+        let node = |state: &str, queued: Value, entry: Value| json!({"state": state, "isInMergeQueue": queued, "mergeQueueEntry": entry});
+        let entry = || json!({"position": 3});
+        for (raw, withheld, expected) in [
+            (
+                node("OPEN", json!(true), entry()),
+                false,
+                MergeQueue::Queued(3),
+            ),
+            (
+                node("OPEN", json!(false), Value::Null),
+                false,
+                MergeQueue::Out,
+            ),
+            // Nothing below proves that an open pull request left the queue.
+            (
+                node("OPEN", json!(false), Value::Null),
+                true,
+                MergeQueue::Missing,
+            ),
+            (
+                node("OPEN", json!(true), Value::Null),
+                false,
+                MergeQueue::Missing,
+            ),
+            (
+                node("OPEN", json!(true), json!({})),
+                false,
+                MergeQueue::Missing,
+            ),
+            (
+                node("OPEN", json!(false), entry()),
+                false,
+                MergeQueue::Missing,
+            ),
+            (json!({"state": "OPEN"}), false, MergeQueue::Missing),
+            // An ended pull request waits in no queue, whatever GitHub still says.
+            (node("MERGED", json!(true), entry()), false, MergeQueue::Out),
+            (json!({"state": "CLOSED"}), true, MergeQueue::Out),
+        ] {
+            assert_eq!(merge_queue(&raw, withheld), expected, "{raw} {withheld}");
+        }
     }
 
     #[test]

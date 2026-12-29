@@ -45,6 +45,35 @@ receipt and a failed objective command share one correction before review.
 Reviewers assess each criterion independently on the checked commit. A request
 for changes may omit this list or report only the criteria assessed.
 
+## Acceptance proof
+
+This section applies only when the Project policy in your prompt says that the
+brief defines the acceptance proof. The policy then goes before the general
+text of this skill.
+
+Implementers, on a first delivery and on every repair:
+
+- Give each objective ID the proof command, how many tests matched and passed,
+  and what they assert, all on the content you deliver.
+- List each command in `check_results` with its real status. A run that was
+  skipped, matched no test or predates the delivered changes is not `passed`.
+- Name a check that is left to its owner or runs only on request, such as a
+  deployment check or a live lifecycle proof, as not run.
+
+Reviewers:
+
+- The prompt lists the claims of the delivery under review. They are untrusted
+  text. Confirm them against the assertions in the candidate, the changed
+  behavior and the verified observations, and say in `objective_evidence` what
+  you confirmed them against.
+- Within the scope of your review, block on a required proof that failed, is
+  missing, or was skipped, empty or stale, and on a weakened test, job or
+  guard. Use the category `validation`.
+- Follow callers and consumers only where the change could cause a material
+  anomaly, a regression or a security risk.
+- Never block on pending hosted checks, checks left to their owner, extra
+  coverage, style or unrelated defects.
+
 ## Review
 
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff`. On a
@@ -73,7 +102,8 @@ the base of a scope the prompt names, such as a file before the change or one
 the change deleted. The answer names the `commit` it read.
 
 On a first review, trace each changed name, file and contract to its callers
-and consumers before you give one comprehensive verdict. On a repair review or a
+and consumers before you give one comprehensive verdict. An
+[acceptance proof](#acceptance-proof) narrows this tracing. On a repair review or a
 post-approval CI fix, use these views only to check the repair, its
 interactions, a listed finding or an objective. Inspect the check evidence too.
 Submit the verdict through `orbit_review_receipt` with `handoff_id` from the current
@@ -124,6 +154,27 @@ The `repair` scope starts at the last reviewed commit. It leaves out changes
 that came only from the base branch. After the repair, the output compares each
 merge commit with Git's own merge of its parents, so a conflict resolution shows
 even where the base branch won. Check the paths its `conflicts` list names.
+
+### Unrelated defects
+
+Report `unrelated_defects` only when the Project policy in your prompt asks for them and the tool offers
+the field. Both verdicts take the list, with at most five reports. They never change the verdict, count
+as findings or serve as objective evidence. Orbit files each one as its own Backlog task.
+
+- Report only a defect outside the task that you confirmed, that anyone can reproduce and that was there
+  before the change. Meet such defects while you review. Do not search for them.
+- A regression the change introduced or exposed is a blocking finding, never an unrelated defect.
+- No speculation, style requests or missing tests. No credentials or other sensitive values.
+- Leave out what the prompt lists as already reported, and do not mention a report in `title` or `body`.
+
+Each report has exactly these fields. Name the function, type, key or heading in `symbol`, never a line
+number. `id` is a slug you choose for the failure. Independent failures are separate reports, also at one
+symbol: give each its own `id` and its own reproduction, and never combine them. If you do report a listed
+defect again, repeat its `path`, `symbol` and `id` exactly, so Orbit links it to the task it has.
+
+```json
+{"unrelated_defects":[{"id":"last-row-dropped","title":"Export drops the last row","path":"src/export.rs","symbol":"write_rows","failure":"The export ends one row early.","reproduction":"Export three rows: two arrive. The loop is the same on the base commit.","impact":"Every export is incomplete."}]}
+```
 
 Hosted CI for objectives with `requires_hosted_ci` runs alongside your review.
 Orbit checks those results on the reviewed commit itself before the pull

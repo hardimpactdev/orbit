@@ -18,7 +18,7 @@ const PAGE: usize = 12_000;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 const SCOPES: [&str; 3] = ["task", "round", "repair"];
 
-pub(crate) fn catalog() -> Value {
+fn catalog() -> Value {
     let text = json!({"type":"string","minLength":1});
     let finding = json!({"type":"string","pattern":"^F[1-9][0-9]{0,3}$"});
     json!({"tools":[{"name":"orbit_review_receipt","description":"Submit the verdict for the active handoff and checked commit.","inputSchema":{
@@ -27,7 +27,7 @@ pub(crate) fn catalog() -> Value {
             "handoff_id":text,"commit":text,
             "verdict":{"type":"string","enum":["approved","changes_requested"],
                 "description":"approved requires title, body and empty blocking_findings. changes_requested requires at least one new blocking finding or still_blocking outcome. Omit title and body unless approved."},
-            "objective_evidence":{"type":"array","description":"For tasks with objectives, independently assess every ID before approval. Negative verdicts may cover a subset.",
+            "objective_evidence":{"type":"array","description":"For tasks with objectives, give your own evidence for every ID before approval, assessed as the review prompt directs. An implementer's claim alone is not evidence. Negative verdicts may cover a subset.",
                 "items":{"type":"object","additionalProperties":false,"required":["id","evidence"],
                     "properties":{"id":{"type":"string","maxLength":64,"pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"evidence":{"type":"string","pattern":"\\S"}}}},
             "finding_outcomes":{"type":"array","description":"Required when the review lists unresolved findings: exactly one entry for each listed ID. resolved means its resolution condition holds on this commit. Orbit keeps a still_blocking finding with its original criteria.",
@@ -42,6 +42,15 @@ pub(crate) fn catalog() -> Value {
                             "cause":{"type":"string","pattern":"\\S","description":"How that change introduced or exposed the defect."},
                             "failure":{"type":"string","pattern":"\\S","description":"The material failure someone can observe."}}},
                     "category":{"type":"string","enum":["regression","destructive","failure_state","race","contract","validation","outcome_missing","docs","other"]},"description":text}}},
+            "unrelated_defects":{"type":"array","maxItems":5,"description":"Optional, beside either verdict, and only when the review policy in your prompt asks for it. Defects outside this task that you confirmed, that anyone can reproduce and that were there before the change. They never block and are no objective evidence. What the change introduced or exposed belongs in blocking_findings. No speculation, style, missing tests or credentials. Orbit files each one separately, so do not mention them in title or body.",
+                "items":{"type":"object","additionalProperties":false,"required":["id","title","path","symbol","failure","reproduction","impact"],
+                    "properties":{"id":{"type":"string","maxLength":64,"pattern":"^[a-z0-9]+(-[a-z0-9]+)*$","description":"A slug you choose that names the failure, such as empty-input-panic. Independent failures at one symbol are separate reports with their own id. For a defect the prompt lists as already reported, repeat its path, symbol and id."},
+                        "title":{"type":"string","pattern":"\\S","maxLength":120,"description":"The defect in one line."},
+                        "path":{"type":"string","pattern":"\\S","maxLength":300,"description":"The repository-relative file."},
+                        "symbol":{"type":"string","pattern":"\\S","maxLength":120,"description":"The function, type, key or heading in that file, never a line number."},
+                        "failure":{"type":"string","pattern":"\\S","maxLength":1000,"description":"The failure you confirmed."},
+                        "reproduction":{"type":"string","pattern":"\\S","maxLength":2000,"description":"The input or steps that show it, and the evidence that the base has it too."},
+                        "impact":{"type":"string","pattern":"\\S","maxLength":500,"description":"Who or what it affects."}}}},
             "title":text,"body":text
         },
             "if":{"properties":{"verdict":{"const":"approved"}}},
@@ -63,6 +72,42 @@ pub(crate) fn catalog() -> Value {
         "if":{"properties":{"view":{"enum":["paths","search"]}}},
         "then":{"required":["pattern"]}
     }}]})
+}
+
+/// Whether the installed validator takes `unrelated_defects`. Orbit installs the one of its own version before each turn,
+/// so an older Orbit, or a node that cannot refresh it, is never sent a field it refuses.
+fn takes_unrelated_defects(helper: &Path) -> bool {
+    let mut text = String::new();
+    std::fs::File::open(helper)
+        .and_then(|file| file.take(256 * 1024).read_to_string(&mut text))
+        .is_ok_and(|_| text.contains("\"unrelated_defects\""))
+}
+
+/// [`catalog`] without the fields the validator at `helper` does not take.
+fn offered(helper: Option<&Path>) -> Value {
+    let mut catalog = catalog();
+    if !helper.is_some_and(takes_unrelated_defects)
+        && let Some(fields) = catalog
+            .pointer_mut("/tools/0/inputSchema/properties")
+            .and_then(Value::as_object_mut)
+    {
+        fields.remove("unrelated_defects");
+    }
+    catalog
+}
+
+/// The tools of a bound reviewer.
+pub(crate) async fn list() -> Value {
+    tokio::task::spawn_blocking(|| offered(installed_helper().as_deref()))
+        .await
+        .unwrap_or_else(|_| offered(None))
+}
+
+fn installed_helper() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".orbit/orbit-receipt"))
 }
 
 pub(super) fn denied() -> ToolError {
@@ -897,6 +942,12 @@ fn inspect(root: &Path, helper: &Path, binding: &str, read: bool, mut args: Args
     {
         return Err(denied());
     }
+    if args.contains_key("unrelated_defects") && !takes_unrelated_defects(helper) {
+        return Err(fail(
+            "invalid_receipt",
+            "This Orbit does not take unrelated_defects yet. Submit the same verdict without it.",
+        ));
+    }
     // A missing verdict must never select the helper's implementer branch.
     args.entry("verdict").or_insert(Value::Null);
     let data = serde_json::to_vec(&args).map_err(|_| denied())?;
@@ -972,11 +1023,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, mut args: Args) -> ToolResult 
             return Err(denied());
         }
         let p = cx.projection(&t.thread_id).await?;
-        let helper = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|home| home.is_absolute())
-            .ok_or_else(denied)?
-            .join(".orbit/orbit-receipt");
+        let helper = installed_helper().ok_or_else(denied)?;
         let read = name == "orbit_review_read";
         return reviewer(&p, &t.provider_instance_id, helper, read, args).await;
     }
@@ -1110,7 +1157,7 @@ fn review_prompt(
     incoming: Option<&str>,
 ) -> String {
     let scope_guidance = if repair.is_empty() {
-        "Use orbit_review_read with view files then diff for each available scope through next_offset null. Then trace changed names and files to callers and consumers outside the diff, within the scope of this review"
+        "Use orbit_review_read with view files then diff for each available scope through next_offset null. Then trace changed names and files to callers and consumers outside the diff, as far as the review policy above asks"
     } else {
         "Start with orbit_review_read on the repair scope (view files then diff through next_offset null). It is what changed since the last reviewed commit; inspect the task or round scope, callers and base files only as needed to check the repair"
     };
@@ -1213,6 +1260,17 @@ mod tests {
         bad["handoff_id"] = json!("wrong");
         assert_eq!(error(&bad).0, "review_unavailable");
         let schema = &catalog()["tools"][0]["inputSchema"];
+        // How to assess them is the prompt's to say. The tool only keeps a claim from standing in for evidence.
+        let evidence = schema["properties"]["objective_evidence"]["description"]
+            .as_str()
+            .unwrap();
+        for expected in [
+            "your own evidence for every ID before approval",
+            "as the review prompt directs",
+            "claim alone is not evidence",
+        ] {
+            assert!(evidence.contains(expected), "{evidence}");
+        }
         assert_eq!(
             schema["properties"]["blocking_findings"]["items"]["properties"]["category"]["enum"]
                 .as_array()
@@ -1389,6 +1447,103 @@ mod tests {
         assert_eq!(
             schema["finding_outcomes"]["items"]["required"],
             json!(["id", "outcome", "evidence"])
+        );
+    }
+
+    /// Defects outside the task travel beside either verdict and change nothing else in the receipt. Only a validator that
+    /// takes them is offered or sent any.
+    #[test]
+    fn unrelated_defects_stay_beside_the_verdict_and_need_a_validator_that_takes_them() {
+        let repo = Repo::new();
+        repo.write("work", "candidate");
+        let sha = repo.commit();
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../../crates/ext-tasks/src/receipt/orbit-receipt");
+        let send = |helper: &Path, receipt: &Value, defects: Value| {
+            let mut args = receipt.as_object().unwrap().clone();
+            args.insert("handoff_id".into(), json!("round"));
+            args.insert("commit".into(), json!(sha));
+            if !defects.is_null() {
+                args.insert("unrelated_defects".into(), defects);
+            }
+            inspect(&repo.0, helper, &format!("review:round:{sha}"), false, args)
+        };
+        let file = repo.0.join(".git/orbit/receipts/round.json");
+        let stored =
+            || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+        let defect = json!({"id":"empty-name-panic","title":"Empty names crash","path":"src/name.rs","symbol":"parse","failure":"It panics.","reproduction":"parse(\"\")\nThe base does too.","impact":"Every import stops."});
+        let approved =
+            json!({"verdict":"approved","blocking_findings":[],"title":"Title","body":"Body"});
+        let changes = json!({"verdict":"changes_requested","blocking_findings":[{"id":"F1","category":"race","description":"Racy.","resolution_condition":"One writer."}]});
+        for receipt in [&approved, &changes] {
+            send(&helper, receipt, Value::Null).unwrap();
+            let plain = stored();
+            send(&helper, receipt, json!([defect])).unwrap();
+            let mut with = stored();
+            assert_eq!(
+                with.as_object_mut().unwrap().remove("unrelated_defects"),
+                Some(json!([defect]))
+            );
+            assert_eq!(with, plain);
+        }
+        // Independent failures at one symbol are separate reports.
+        let mut other = defect.clone();
+        other["id"] = json!("quoted-name-truncated");
+        other["failure"] = json!("It drops the rest of a quoted name.");
+        send(&helper, &approved, json!([defect, other])).unwrap();
+        assert_eq!(stored()["unrelated_defects"], json!([defect, other]));
+
+        // It takes no route, command or status, and is no way out of naming a blocker.
+        std::fs::remove_file(&file).unwrap();
+        for field in ["project_id", "status", "runner", "command", "instructions"] {
+            let mut bad = defect.clone();
+            bad[field] = json!("synthetic-secret");
+            let message = receipt_error(send(&helper, &approved, json!([bad])));
+            assert!(message.starts_with("Unknown field."), "{message}");
+            assert!(!message.contains("synthetic-secret"), "{message}");
+        }
+        let mut long = defect.clone();
+        long["failure"] = json!("synthetic-secret".repeat(100));
+        let mut blockless = changes;
+        blockless["blocking_findings"] = json!([]);
+        for (receipt, defects, expected) in [
+            (&approved, json!([long]), "failure: must be at most 1000"),
+            (
+                &approved,
+                json!([defect, defect]),
+                "repeats an id at this path and symbol",
+            ),
+            (&approved, json!(vec![&defect; 6]), "at most 5 reports"),
+            (&blockless, json!([defect]), "at least one blocking finding"),
+        ] {
+            let message = receipt_error(send(&helper, receipt, defects));
+            assert!(message.contains(expected), "{expected}: {message}");
+            assert!(!message.contains("synthetic-secret"), "{message}");
+        }
+        assert!(!file.exists());
+
+        // A validator from before the field: it is neither offered nor sent, and the verdict still goes through.
+        let old = repo.0.join(".git/old-receipt");
+        let text = std::fs::read_to_string(&helper).unwrap();
+        std::fs::write(&old, text.replace("unrelated_defects", "unknown_to_it")).unwrap();
+        let message = receipt_error(send(&old, &approved, json!([defect])));
+        assert!(message.contains("without it"), "{message}");
+        assert!(!file.exists());
+        send(&old, &approved, Value::Null).unwrap();
+        let field = "/tools/0/inputSchema/properties/unrelated_defects";
+        assert!(offered(None).pointer(field).is_none());
+        assert!(offered(Some(&old)).pointer(field).is_none());
+        let offer = offered(Some(&helper));
+        let schema = offer.pointer(field).unwrap();
+        assert_eq!(schema["maxItems"], 5);
+        assert_eq!(schema["items"]["additionalProperties"], false);
+        let required = schema["items"]["required"].as_array().unwrap();
+        assert_eq!(required.len(), defect.as_object().unwrap().len());
+        let all = &offer["tools"][0]["inputSchema"]["required"];
+        assert!(
+            !all.as_array()
+                .unwrap()
+                .contains(&json!("unrelated_defects"))
         );
     }
 

@@ -404,11 +404,13 @@ mod tests {
         })
     }
 
-    /// An older Hub sends neither field, and a newer one leaves out what it does not know.
+    /// An older Hub sends none of these fields, and a newer one leaves out what it does not know.
     #[tokio::test]
     async fn lists_entries_with_and_without_check_counts_and_task() {
         let mut full = sample_entry();
         full["checkCounts"] = json!({"passed": 4, "total": 7});
+        full["isInMergeQueue"] = json!(true);
+        full["mergeQueuePosition"] = json!(2);
         full["task"] = json!({"id": 1238, "number": 12, "projectCode": "OR", "tokens": 1237});
         let hub = MockHub::ok(json!({"data": {
             "entries": [sample_entry(), full],
@@ -424,6 +426,12 @@ mod tests {
             panic!("expected two entries: {:?}", list.entries);
         };
         assert_eq!((plain.check_counts, &plain.task), (None, &None));
+        let place =
+            |entry: &HubPullRequestEntry| (entry.is_in_merge_queue, entry.merge_queue_position);
+        assert_eq!(
+            (place(plain), place(full)),
+            ((None, None), (Some(true), Some(2)))
+        );
         assert_eq!(
             full.check_counts
                 .map(|counts| (counts.passed, counts.total)),

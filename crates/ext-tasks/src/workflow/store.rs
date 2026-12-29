@@ -404,12 +404,12 @@ fn encode(receipt: &impl Serialize) -> HostResult<String> {
     serde_json::to_string(receipt).map_err(invalid_record)
 }
 
-/// The assumptions of exactly delivery `handoff` of `commit`, as lines to show. None when that delivery recorded none.
-pub(super) async fn assumptions(
+/// Exactly delivery `handoff` of `commit` in `task`. `None` when no such delivery is kept or it cannot be read.
+pub(super) async fn delivery(
     task: i64,
     handoff: i64,
     commit: &Commit,
-) -> HostResult<Vec<String>> {
+) -> HostResult<Option<Delivery>> {
     Ok(sql("SELECT receipt FROM task_handoffs
          WHERE id = ?1 AND task_id = ?2 AND kind = 'delivery' AND commit_sha = ?3")?
     .bind(handoff)
@@ -418,8 +418,18 @@ pub(super) async fn assumptions(
     .scalar::<String>()
     .await
     .map_err(crate::database_error)?
-    .and_then(|text| serde_json::from_str::<Delivery>(&text).ok())
-    .map_or_default(|delivery| delivery.assumption_lines()))
+    .and_then(|text| serde_json::from_str(&text).ok()))
+}
+
+/// The assumptions of exactly delivery `handoff` of `commit`, as lines to show. None when that delivery recorded none.
+pub(super) async fn assumptions(
+    task: i64,
+    handoff: i64,
+    commit: &Commit,
+) -> HostResult<Vec<String>> {
+    Ok(delivery(task, handoff, commit)
+        .await?
+        .map_or_default(|delivery| delivery.assumption_lines()))
 }
 
 /// Whether `task` already has any recorded delivery or review handoff row.

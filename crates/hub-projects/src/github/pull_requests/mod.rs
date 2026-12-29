@@ -5,6 +5,8 @@ mod cache;
 pub mod observe;
 pub mod writes;
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use laravel::http::client::reqwest::{Method, StatusCode};
 use orbit_github_api::ApiError;
@@ -12,8 +14,8 @@ use orbit_github_pr::{
     diff::{contains_file, files_patch, is_sha, parse_diff_page_cursor},
     graphql::{GraphQlOperation, installation},
     normalize::{
-        self, array, cursor, encode_component, labels, nodes, reactions, state, summary, text,
-        trimmed,
+        self, MergeQueue, array, cursor, encode_component, labels, nodes, reactions, state,
+        summary, text, trimmed,
     },
     wire::{PullRequestActor, PullRequestLabel, PullRequestState},
 };
@@ -51,27 +53,34 @@ pub enum PrReadError {
     RateLimited(Option<DateTime<Utc>>),
     /// Upstream GitHub error or timeout.
     Unavailable(String),
+    /// GitHub answered, but not whether the pull request is in a merge queue or where. Never read as an exit.
+    MergeQueue(String),
 }
+
+/// Why nothing is known about the merge queue without the grant.
+const QUEUE_REFUSED: &str = "The GitHub App's installation does not grant `merge_queues: read`. Approve that permission on GitHub.";
 
 /// A token for a pull request read. GitHub refuses to mint a grant the installation did not accept, which looks the same
 /// as a repository it does not cover. The next narrower grant tells them apart: the pull requests stay readable, and
-/// what the token cannot see arrives as missing, never as "no checks".
+/// what the token cannot see arrives as missing, never as "no checks" or "not queued". Returns the grant it got.
 async fn read_token(
     read_cache: &ReadCache,
     api: &str,
     repository: &Repository,
     permission: Permission,
-) -> Result<(String, i64), PrReadError> {
+) -> Result<(String, i64, Permission), PrReadError> {
     let mut permission = permission;
     loop {
         let narrower = match read_cache
             .token_with_installation(api, repository, permission)
             .await
         {
-            Ok(pair) => return Ok(pair),
+            Ok((token, installation_id)) => return Ok((token, installation_id, permission)),
             Err(TokenError::Failed(GitHubError::NotInstalled)) => match permission {
                 Permission::PullRequestDetail => Permission::PullRequests,
-                Permission::PullRequests | Permission::PullRequestContents => {
+                Permission::PullRequests => Permission::PullRequestsQueued,
+                Permission::PullRequestsQueued => Permission::PullRequestsUnqueued,
+                Permission::PullRequestsUnqueued | Permission::PullRequestContents => {
                     Permission::PullRequestsMinimal
                 }
                 _ => return Err(map_token_error(GitHubError::NotInstalled.into())),
@@ -202,12 +211,82 @@ pub(crate) fn summarize_graphql_errors(errors: &[Value]) -> String {
     format!("{truncated}...")
 }
 
+/// What one GraphQL answer could not tell about the merge queue.
+#[derive(Default)]
+struct Withheld {
+    /// The token lacks the grant, which only the installation's owner can change.
+    refused: bool,
+    /// An error is about every pull request in the answer.
+    every: bool,
+    /// The places in a list page that an error is about.
+    rows: BTreeSet<u64>,
+    /// GitHub's own words, redacted.
+    reason: String,
+}
+
+impl Withheld {
+    fn by(permission: Permission, errors: &[Value]) -> Self {
+        let mut withheld = Self {
+            refused: !permission.reads_merge_queue(),
+            ..Self::default()
+        };
+        let mut about = Vec::new();
+        for error in errors {
+            let path = array(error.get("path"));
+            let named = if path.is_empty() {
+                let message = text(error, "message").to_lowercase();
+                ["mergequeue", "merge_queue", "merge queue"]
+                    .iter()
+                    .any(|name| message.contains(name))
+            } else {
+                path.iter()
+                    .any(|step| step == "isInMergeQueue" || step == "mergeQueueEntry")
+            };
+            if named {
+                match path.iter().find_map(Value::as_u64) {
+                    Some(row) => _ = withheld.rows.insert(row),
+                    None => withheld.every = true,
+                }
+                about.push(error.clone());
+            }
+        }
+        withheld.reason = summarize_graphql_errors(&about);
+        withheld
+    }
+
+    /// Whether an error names the merge queue.
+    fn failed(&self) -> bool {
+        self.every || !self.rows.is_empty()
+    }
+
+    /// The merge queue facts of the pull request node `raw`, which is at `row` of a list page, and why they are missing.
+    fn queue(&self, raw: &Value, row: Option<u64>) -> (MergeQueue, Option<String>) {
+        let withheld =
+            self.refused || self.every || row.is_some_and(|row| self.rows.contains(&row));
+        let queue = normalize::merge_queue(raw, withheld);
+        let error = (queue == MergeQueue::Missing).then(|| self.why());
+        (queue, error)
+    }
+
+    /// Why facts are missing.
+    fn why(&self) -> String {
+        if self.refused {
+            QUEUE_REFUSED.to_owned()
+        } else if self.reason.is_empty() {
+            "GitHub's answer left out the merge queue.".to_owned()
+        } else {
+            format!("GitHub withheld the merge queue: {}", self.reason)
+        }
+    }
+}
+
 /// GitHub's usable answer to one GraphQL operation.
 struct GraphQlAnswer {
     data: Value,
     installation_id: i64,
     /// GitHub also reported errors, so a `null` in `data` can be a value it could not resolve.
     partial: bool,
+    withheld: Withheld,
 }
 
 async fn execute_graphql(
@@ -222,7 +301,8 @@ async fn execute_graphql(
         installation::PULL_REQUEST_ACTIVITY => Permission::PullRequestContents,
         _ => Permission::PullRequests,
     };
-    let (token, installation_id) = read_token(read_cache, api, repository, permission).await?;
+    let (token, installation_id, permission) =
+        read_token(read_cache, api, repository, permission).await?;
     let body = json!({
         "operationName": operation.name,
         "query": operation.query,
@@ -255,6 +335,7 @@ async fn execute_graphql(
         .json()
         .map_err(|_| PrReadError::Unavailable("Invalid JSON from GitHub GraphQL.".into()))?;
     let mut partial = false;
+    let withheld = Withheld::by(permission, array(payload.get("errors")));
     if let Some(errors) = payload.get("errors").and_then(Value::as_array)
         && !errors.is_empty()
     {
@@ -301,6 +382,9 @@ async fn execute_graphql(
                 error_summary = %summary_msg,
                 "GitHub GraphQL returned errors without usable data"
             );
+            if withheld.failed() {
+                return Err(PrReadError::MergeQueue(withheld.why()));
+            }
             let message = if summary_msg.is_empty() {
                 "GitHub GraphQL returned errors without data.".into()
             } else {
@@ -325,17 +409,19 @@ async fn execute_graphql(
         data,
         installation_id,
         partial,
+        withheld,
     })
 }
 
 /// Converts a GitHub GraphQL pull request summary node into a [`UpsertPullRequest`]. `partial` says that its answer
-/// carried errors ([`normalize::head_checks`]).
-pub fn parse_summary_node(
+/// carried errors ([`normalize::head_checks`]), and `queue` what it told about the merge queue.
+fn parse_summary_node(
     project_id: i64,
     repository_id: i64,
     repository: &str,
     raw: &Value,
     partial: bool,
+    (queue, queue_error): (MergeQueue, Option<String>),
     synced_at: DateTime<Utc>,
 ) -> Option<UpsertPullRequest> {
     let number = raw.get("number").and_then(Value::as_i64)?;
@@ -417,6 +503,8 @@ pub fn parse_summary_node(
             .get("mergeability")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        queue,
+        queue_error,
         additions: raw.get("additions").and_then(Value::as_i64).unwrap_or(0),
         deletions: raw.get("deletions").and_then(Value::as_i64).unwrap_or(0),
         changed_files: raw.get("changedFiles").and_then(Value::as_i64).unwrap_or(0),
@@ -439,6 +527,10 @@ pub struct ListSyncPage {
     pub repository: String,
     pub items: Vec<UpsertPullRequest>,
     pub next_cursor: Option<String>,
+    /// The installation does not grant the merge queue, so asking again soon is pointless.
+    pub queue_refused: bool,
+    /// Why GitHub left pull requests out of `items`, when it did. One that is not on the page may still be open.
+    pub gap: Option<String>,
 }
 
 /// Parameters for fetching one page of viewer-free PR summaries.
@@ -469,6 +561,7 @@ pub async fn fetch_repository_list_page(
         data,
         installation_id,
         partial,
+        withheld,
     } = execute_graphql(
         read_cache,
         api,
@@ -496,17 +589,24 @@ pub async fn fetch_repository_list_page(
         .get("pullRequests")
         .filter(|v| !v.is_null())
         .ok_or_else(|| {
+            if withheld.failed() {
+                return PrReadError::MergeQueue(withheld.why());
+            }
             PrReadError::Unavailable("Missing pull requests in GitHub answer.".into())
         })?;
-    let items = nodes(prs)
-        .iter()
-        .filter_map(|node| {
+    // An error in a field that is never null takes the whole pull request with it. A page with such a gap must not look
+    // like one that the pull request left.
+    let gap = (withheld.failed() && nodes(prs).iter().any(Value::is_null)).then(|| withheld.why());
+    let items: Vec<UpsertPullRequest> = (0..)
+        .zip(nodes(prs))
+        .filter_map(|(row, node)| {
             parse_summary_node(
                 params.project_id,
                 repository_id,
                 &canonical_repo,
                 node,
                 partial,
+                withheld.queue(node, Some(row)),
                 params.now,
             )
         })
@@ -518,10 +618,13 @@ pub async fn fetch_repository_list_page(
         repository: canonical_repo,
         items,
         next_cursor,
+        queue_refused: withheld.refused,
+        gap,
     })
 }
 
-/// Fetches one authoritative pull request summary using the installation token.
+/// Fetches one authoritative pull request summary using the installation token. A merge queue that GitHub failed to tell
+/// fails the read, which can succeed later. One that the installation does not grant is only reported with the pull request.
 pub async fn fetch_pr_summary(
     read_cache: &ReadCache,
     api: &str,
@@ -539,6 +642,7 @@ pub async fn fetch_pr_summary(
         data,
         installation_id,
         partial,
+        withheld,
     } = execute_graphql(
         read_cache,
         api,
@@ -565,12 +669,19 @@ pub async fn fetch_pr_summary(
         .get("pullRequest")
         .filter(|v| !v.is_null())
         .ok_or_else(|| PrReadError::NotFound(format!("Pull request #{number} not found.")))?;
+    let queue = withheld.queue(pr_node, None);
+    if let (_, Some(error)) = &queue
+        && !withheld.refused
+    {
+        return Err(PrReadError::MergeQueue(error.clone()));
+    }
     let item = parse_summary_node(
         project_id,
         repository_id,
         &canonical_repo,
         pr_node,
         partial,
+        queue,
         now,
     )
     .ok_or_else(|| PrReadError::Unavailable("Incomplete pull request summary.".into()))?;
@@ -782,7 +893,8 @@ pub(crate) fn normalize_pr_detail(
     Ok(detail)
 }
 
-/// Fetches viewer-free pull request detail (cached in `DetailCache`).
+/// Fetches viewer-free pull request detail (cached in `DetailCache`). Without the merge queue facts of an open pull request
+/// it fails, so a reader never takes a refused field for "not queued".
 pub async fn fetch_pr_detail(
     read_cache: &ReadCache,
     detail_cache: &DetailCache,
@@ -797,7 +909,7 @@ pub async fn fetch_pr_detail(
             "name": repository.name,
             "number": number,
         });
-        let GraphQlAnswer { data, .. } = execute_graphql(
+        let GraphQlAnswer { data, withheld, .. } = execute_graphql(
             read_cache,
             api,
             repository,
@@ -805,7 +917,16 @@ pub async fn fetch_pr_detail(
             vars,
         )
         .await?;
-        normalize_pr_detail(project_id, repository, &data, number)
+        let mut detail = normalize_pr_detail(project_id, repository, &data, number)?;
+        let (queue, _) = withheld.queue(&data["repository"]["pullRequest"], None);
+        let Some(queued) = queue.is_queued() else {
+            return Err(PrReadError::MergeQueue(withheld.why()));
+        };
+        detail["isInMergeQueue"] = json!(queued);
+        if let Some(position) = queue.position() {
+            detail["mergeQueuePosition"] = json!(position);
+        }
+        Ok(detail)
     };
     detail_cache
         .read(project_id, number, View::Detail, fetch)
@@ -1154,7 +1275,7 @@ async fn read_pr_diff(
     } else {
         Permission::PullRequestsMinimal
     };
-    let (token, _) = read_token(read_cache, api, repository, permission).await?;
+    let (token, _, _) = read_token(read_cache, api, repository, permission).await?;
     let pr_path = format!(
         "/repos/{}/{}/pulls/{number}",
         repository.owner, repository.name

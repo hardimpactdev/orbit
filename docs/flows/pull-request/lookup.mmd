@@ -15,6 +15,10 @@ sequenceDiagram
   G->>D: Match Orbit Project by repository_identity & check projection
   alt Project not tracked by Orbit Hub
     G--xC: 404 not_found
+  else open PR in projection whose last read could not tell its merge queue facts
+    D-->>G: The recorded error
+    G--xC: 502 github.unavailable<br/>until a read succeeds
+    %%> - a row stored before these facts existed has no error and answers without them
   else PR found in projection
     D-->>G: Canonical projected PR entry
     G-->>C: 200 Pull request entry
@@ -24,7 +28,7 @@ sequenceDiagram
       GH-->>G: Summary
       G->>D: Upsert into pull_requests projection
       G-->>C: 200 Pull request entry
-    else PR not found or GitHub unavailable
+    else PR not found, GitHub unavailable, or the merge queue facts of an open PR withheld
       GH--xG: 404 · 502 · 503
       G--xC: Error reply
     end

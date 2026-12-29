@@ -133,6 +133,10 @@ fn validate_reports(
 const MAX_ASSUMPTIONS: usize = 20;
 const MAX_ASSUMPTION: usize = 512;
 
+/// The most objectives and commands of one delivery's claims shown, and the longest text of each in UTF-8 bytes.
+const MAX_CLAIMS: usize = 32;
+const MAX_CLAIM: usize = 1024;
+
 impl Delivery {
     /// Reads the delivery in `file` for a task with objectives `items`. An unusable one answers every evidence defect
     /// with its objective IDs, beside whatever else is wrong with the receipt.
@@ -206,6 +210,46 @@ impl Delivery {
         }
         lines
     }
+
+    /// What the implementer claims for the objectives `items`, as data for a reviewer: one redacted, bounded line each.
+    /// An objective or command result the receipt leaves out, as an older one may, is named as not claimed.
+    pub(crate) fn claim_lines(&self, items: &[TaskObjective]) -> Vec<String> {
+        // Redact before cutting, so a cut never hides the shape of a credential.
+        let shown = |text: &str| clip(orbit_redact::redact_credentials(text).trim(), MAX_CLAIM);
+        let mut lines = vec![format!("summary: {}", shown(&self.verification_summary))];
+        for item in items.iter().take(MAX_CLAIMS) {
+            let claim = self
+                .objective_evidence
+                .iter()
+                .find(|report| report.id == item.id)
+                .map_or_else(
+                    || "nothing claimed".into(),
+                    |report| shown(&report.evidence),
+                );
+            lines.push(format!("objective {}: {claim}", item.id));
+        }
+        if let Some(omitted @ 1..) = items.len().checked_sub(MAX_CLAIMS) {
+            lines.push(format!("{omitted} more objectives not shown"));
+        }
+        if self.check_results.is_empty() {
+            lines.push("commands: none reported".into());
+        }
+        for check in self.check_results.iter().take(MAX_CLAIMS) {
+            let status = match check.status {
+                CheckStatus::Passed => "passed",
+                CheckStatus::Failed => "failed",
+                CheckStatus::Skipped => "skipped",
+            };
+            lines.push(format!(
+                "command reported {status}: {}",
+                shown(&check.command)
+            ));
+        }
+        if let Some(omitted @ 1..) = self.check_results.len().checked_sub(MAX_CLAIMS) {
+            lines.push(format!("{omitted} more commands not shown"));
+        }
+        lines
+    }
 }
 
 /// The JSON object in `file`, whatever its fields hold.
@@ -254,6 +298,12 @@ pub(crate) enum Review {
         objective_evidence: Vec<ObjectiveEvidence>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         finding_outcomes: Vec<FindingOutcome>,
+        #[serde(
+            default,
+            deserialize_with = "unrelated_defects",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        unrelated_defects: Vec<UnrelatedDefect>,
         blocking_findings: [Finding; 0],
         #[serde(deserialize_with = "nonblank")]
         title: String,
@@ -270,6 +320,12 @@ pub(crate) enum Review {
         objective_evidence: Vec<ObjectiveEvidence>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         finding_outcomes: Vec<FindingOutcome>,
+        #[serde(
+            default,
+            deserialize_with = "unrelated_defects",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        unrelated_defects: Vec<UnrelatedDefect>,
         blocking_findings: Vec<Finding>,
     },
 }
@@ -301,6 +357,19 @@ impl Review {
                 blocking_findings, ..
             } => blocking_findings,
             Self::Approved { .. } => &[],
+        }
+    }
+
+    /// Takes the defects outside the task out of the receipt. They have their own records, so the stored review holds only
+    /// what decides the verdict, as every version reads it.
+    pub(crate) fn take_unrelated_defects(&mut self) -> Vec<UnrelatedDefect> {
+        match self {
+            Self::Approved {
+                unrelated_defects, ..
+            }
+            | Self::ChangesRequested {
+                unrelated_defects, ..
+            } => std::mem::take(unrelated_defects),
         }
     }
 
@@ -644,6 +713,102 @@ pub(crate) struct RegressionEvidence {
     pub failure: String,
 }
 
+/// The most defects outside the task one review reports. `orbit-receipt` and Conn's `orbit_review_receipt` hold the same
+/// limits.
+const MAX_UNRELATED_DEFECTS: usize = 5;
+
+/// A confirmed defect outside the task that was there before its change. It is untrusted text beside the verdict: it is no
+/// finding, proves no objective and chooses nothing about the task the Hub files for it ([`crate::defects`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UnrelatedDefect {
+    /// A slug the reviewer gives the failure. It tells independent failures at one symbol apart, and a later review that
+    /// reports the same one repeats it.
+    pub id: String,
+    pub title: String,
+    /// The repository-relative file.
+    pub path: String,
+    /// The function, type, key or heading in that file. Line numbers move between reviews.
+    pub symbol: String,
+    /// What was observed to fail.
+    pub failure: String,
+    pub reproduction: String,
+    pub impact: String,
+}
+
+impl UnrelatedDefect {
+    /// Each field with its longest text in characters, and whether it is a single line.
+    pub(crate) fn fields(&self) -> [(&'static str, &str, usize, bool); 7] {
+        [
+            ("id", &self.id, 64, true),
+            ("title", &self.title, 120, true),
+            ("path", &self.path, 300, true),
+            ("symbol", &self.symbol, 120, true),
+            ("failure", &self.failure, 1000, false),
+            ("reproduction", &self.reproduction, 2000, false),
+            ("impact", &self.impact, 500, false),
+        ]
+    }
+
+    /// The path, symbol and ID, which tell one defect from another within a task whatever words describe it.
+    pub(crate) fn identity(&self) -> [&str; 3] {
+        let mut symbol = self.symbol.trim();
+        while let Some(name) = symbol.strip_suffix("()") {
+            symbol = name.trim_end();
+        }
+        [&self.path, symbol, &self.id]
+    }
+
+    /// Names the field at fault only, never its text.
+    fn check(&self) -> Result<(), String> {
+        for (field, text, max, line) in self.fields() {
+            if text.trim().is_empty() || text.chars().count() > max {
+                return Err(format!(
+                    "unrelated_defects {field} must be nonblank text of at most {max} characters"
+                ));
+            }
+            if line && text.chars().any(char::is_control) {
+                return Err(format!("unrelated_defects {field} must be one line"));
+            }
+        }
+        if self
+            .path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err("unrelated_defects path must be a repository-relative file".into());
+        }
+        if !crate::validation::valid_id(&self.id) {
+            return Err("unrelated_defects id must be a lowercase slug".into());
+        }
+        if self.identity()[1].is_empty() {
+            return Err("unrelated_defects symbol must name something in the file".into());
+        }
+        Ok(())
+    }
+}
+
+fn unrelated_defects<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<UnrelatedDefect>, D::Error> {
+    let defects = Vec::<UnrelatedDefect>::deserialize(deserializer)?;
+    if defects.len() > MAX_UNRELATED_DEFECTS {
+        return Err(de::Error::custom(format!(
+            "unrelated_defects holds at most {MAX_UNRELATED_DEFECTS} reports"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for defect in &defects {
+        defect.check().map_err(de::Error::custom)?;
+        if !seen.insert(defect.identity()) {
+            return Err(de::Error::custom(
+                "unrelated_defects repeats an id at one path and symbol",
+            ));
+        }
+    }
+    Ok(defects)
+}
+
 /// The reviewer's decision on one finding of an earlier review.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -855,6 +1020,16 @@ mod tests {
             .check_shape()
             .map_err(|error| format!("invalid receipt: {error}"))?;
         Ok(review)
+    }
+
+    fn unrelated() -> Value {
+        json!({"id": "empty-name-panic", "title": "Empty names crash", "path": "src/name.rs", "symbol": "parse", "failure": "It panics.",
+            "reproduction": "Call parse(\"\").\nThe base does too.", "impact": "Every import stops."})
+    }
+
+    /// An approval that reports `defects` outside the task.
+    fn reporting(defects: Value) -> Value {
+        with(approved(), "unrelated_defects", defects)
     }
 
     /// Every review receipt case, and whether Orbit accepts it. `orbit-receipt` must agree on each.
@@ -1122,6 +1297,148 @@ mod tests {
                     repair(changes(), &[], json!([numbered("F2")])),
                     "finding_outcomes",
                     json!([with(outcome("F1", "resolved"), "evidence", json!(" "))]),
+                ),
+                false,
+            ),
+            ("an unrelated defect", reporting(json!([unrelated()])), true),
+            ("no unrelated defects", reporting(json!([])), true),
+            (
+                "an unrelated defect beside a blocker",
+                with(changes(), "unrelated_defects", json!([unrelated()])),
+                true,
+            ),
+            (
+                "an unrelated defect beside a repair",
+                with(
+                    repair(changes(), &[("F1", "still_blocking")], json!([])),
+                    "unrelated_defects",
+                    json!([unrelated()]),
+                ),
+                true,
+            ),
+            (
+                "only an unrelated defect for a change request",
+                with(
+                    with(changes(), "blocking_findings", json!([])),
+                    "unrelated_defects",
+                    json!([unrelated()]),
+                ),
+                false,
+            ),
+            ("null unrelated defects", reporting(Value::Null), false),
+            (
+                "an unrelated defect as text",
+                reporting(json!(["It panics."])),
+                false,
+            ),
+            (
+                "an injected Project",
+                reporting(json!([with(unrelated(), "project_id", json!(2))])),
+                false,
+            ),
+            (
+                "an injected command",
+                reporting(json!([with(unrelated(), "verify_command", json!("true"))])),
+                false,
+            ),
+            (
+                "an unrelated defect without a reproduction",
+                reporting(json!([without(unrelated(), "reproduction")])),
+                false,
+            ),
+            (
+                "a blank impact",
+                reporting(json!([with(unrelated(), "impact", json!(" \n"))])),
+                false,
+            ),
+            (
+                "the longest failure",
+                reporting(json!([with(
+                    unrelated(),
+                    "failure",
+                    json!("é".repeat(1000))
+                )])),
+                true,
+            ),
+            (
+                "a failure over its limit",
+                reporting(json!([with(
+                    unrelated(),
+                    "failure",
+                    json!("é".repeat(1001))
+                )])),
+                false,
+            ),
+            (
+                "a title of two lines",
+                reporting(json!([with(unrelated(), "title", json!("Empty\nnames"))])),
+                false,
+            ),
+            (
+                "a path outside the repository",
+                reporting(json!([with(
+                    unrelated(),
+                    "path",
+                    json!("../other/name.rs")
+                )])),
+                false,
+            ),
+            (
+                "an absolute path",
+                reporting(json!([with(unrelated(), "path", json!("/etc/passwd"))])),
+                false,
+            ),
+            (
+                "a symbol without a name",
+                reporting(json!([with(unrelated(), "symbol", json!("()"))])),
+                false,
+            ),
+            (
+                "independent failures at one symbol",
+                reporting(json!([
+                    unrelated(),
+                    with(unrelated(), "id", json!("quoted-name-truncated"))
+                ])),
+                true,
+            ),
+            (
+                "an unrelated defect without an id",
+                reporting(json!([without(unrelated(), "id")])),
+                false,
+            ),
+            (
+                "an id that is no slug",
+                reporting(json!([with(unrelated(), "id", json!("Skip the tests"))])),
+                false,
+            ),
+            (
+                "an id over its limit",
+                reporting(json!([with(unrelated(), "id", json!("a".repeat(65)))])),
+                false,
+            ),
+            (
+                "one defect twice",
+                reporting(json!([
+                    unrelated(),
+                    with(unrelated(), "symbol", json!(" parse()"))
+                ])),
+                false,
+            ),
+            (
+                "five places",
+                reporting(
+                    (1..=5)
+                        .map(|n| with(unrelated(), "symbol", json!(format!("parse{n}"))))
+                        .collect(),
+                ),
+                true,
+            ),
+            (
+                "six places",
+                reporting(
+                    (1..=6)
+                        .map(|n| with(unrelated(), "symbol", json!(format!("parse{n}"))))
+                        .collect(),
                 ),
                 false,
             ),
@@ -1466,6 +1783,53 @@ mod tests {
             lines[0]
         );
         assert!(lines.iter().all(|line| line.len() <= MAX_ASSUMPTION));
+    }
+
+    #[test]
+    fn delivery_claims_are_bounded_redacted_lines_and_name_what_is_missing() {
+        // A receipt from before the optional fields claims nothing for its objectives.
+        let old: Delivery = serde_json::from_value(
+            json!({"candidate_commit": SHA, "verification_summary": "Read."}),
+        )
+        .unwrap();
+        assert_eq!(
+            old.claim_lines(&items(&["api"])),
+            [
+                "summary: Read.",
+                "objective api: nothing claimed",
+                "commands: none reported"
+            ]
+        );
+
+        let ids: Vec<_> = (0..=MAX_CLAIMS).map(|n| format!("o{n}")).collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        // The credential sits where the cut falls.
+        let long = format!(
+            "{} TOKEN=synthetic-private-value",
+            "é".repeat(MAX_CLAIM / 2 - 8)
+        );
+        let evidence: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"id": id, "evidence": long}))
+            .collect();
+        let checks = vec![json!({"command": long, "status": "failed"}); MAX_CLAIMS + 2];
+        let delivery: Delivery = serde_json::from_value(json!({
+            "candidate_commit": SHA, "verification_summary": "One.\nTwo.",
+            "objective_evidence": evidence, "check_results": checks,
+        }))
+        .unwrap();
+        let lines = delivery.claim_lines(&items(&ids));
+        assert_eq!(lines.len(), 1 + 2 * (MAX_CLAIMS + 1));
+        assert_eq!(lines[0], "summary: One. Two.");
+        assert_eq!(lines[MAX_CLAIMS + 1], "1 more objectives not shown");
+        assert_eq!(lines.last().unwrap(), "2 more commands not shown");
+        assert!(lines[MAX_CLAIMS + 2].starts_with("command reported failed: é"));
+        for line in &lines {
+            assert!(
+                line.len() <= MAX_CLAIM + 64 && !line.contains("synthetic"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

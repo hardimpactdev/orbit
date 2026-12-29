@@ -429,6 +429,7 @@ fn manifest(r: &Registration) -> Value {
             "administration": "write",
             "checks": "read",
             "contents": "write",
+            "merge_queues": "read",
             "metadata": "read",
             "pull_requests": "write",
             "statuses": "read",
@@ -438,7 +439,6 @@ fn manifest(r: &Registration) -> Value {
     if let Some(url) = &r.webhook_url {
         manifest["hook_attributes"] = json!({"url": url, "active": true});
         manifest["default_permissions"]["issues"] = json!("read");
-        manifest["default_permissions"]["merge_queues"] = json!("read");
         manifest["default_events"] = json!(gdb::APP_EVENTS);
     }
     manifest
