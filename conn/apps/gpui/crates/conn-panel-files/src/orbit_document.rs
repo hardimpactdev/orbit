@@ -31,9 +31,13 @@ use gpui_kit::{
     RenderImage, Styled, div, img, px,
 };
 
+use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _};
+use conn_ui::icons::superhero_icon;
+
+use super::file_bar::{LOCK_PX, TEXT_PAD_PX, keep_focus, spinning_icon};
 use super::{
-    FilesEvent, FilesPanel, PreviewState, TOOLBAR_HEIGHT_PX, TOOLBAR_INNER_PAD_PX, UI_TEXT_PX,
-    decode_preview_image, image_format, muted_message, release_preview_image,
+    FilesEvent, FilesPanel, PreviewState, UI_LINE_HEIGHT_PX, UI_TEXT_PX, decode_preview_image,
+    image_format, muted_message, release_preview_image,
 };
 
 /// A future the panel awaits on its own thread.
@@ -108,6 +112,33 @@ pub(crate) struct OrbitDocumentState {
     pub(crate) inline: HashMap<String, InlineImage>,
 }
 
+/// The header of an open Orbit document: `project · path · rev N`.
+pub(crate) struct OrbitTitle {
+    /// All of it, for screen readers.
+    pub(crate) label: String,
+    project: String,
+    /// Its path, or `#entry` until it has been read.
+    path: String,
+    revision: Option<String>,
+}
+
+impl OrbitTitle {
+    fn project_words(&self) -> String {
+        format!("{} \u{b7}\u{a0}", self.project)
+    }
+
+    fn revision_words(revision: &str) -> String {
+        format!("\u{a0}\u{b7} {revision}")
+    }
+
+    /// The words as they are drawn, one after the other.
+    pub(crate) fn words(&self) -> Vec<String> {
+        let mut words = vec![self.project_words(), self.path.clone()];
+        words.extend(self.revision.as_deref().map(Self::revision_words));
+        words
+    }
+}
+
 /// One inline picture of a Markdown document.
 pub(crate) enum InlineImage {
     Loading,
@@ -118,6 +149,9 @@ pub(crate) enum InlineImage {
     },
     Failed(String),
 }
+
+/// Says that the document cannot be changed here.
+pub(crate) const READ_ONLY: &str = "Read-only";
 
 /// The preview path of every Orbit document starts with this, so it never matches a workspace
 /// file and never lands in `recent_text`.
@@ -511,114 +545,109 @@ impl FilesPanel {
         .detach();
     }
 
-    /// The read-only header of an Orbit document: `project · path · rev N`, a `Read-only` badge
-    /// and the refresh button.
-    pub(crate) fn render_orbit_header(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+    /// What the open Orbit document's header says.
+    pub(crate) fn orbit_title(&self) -> Option<OrbitTitle> {
         let state = self.orbit.as_ref()?;
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let control_bg = to_hsla(self.tokens.shell_card).blend(to_hsla(self.tokens.shell_control));
-        let control_border = to_hsla(self.tokens.shell_divider_header);
         let (path, revision) = match &state.shown {
             Some((path, revision)) => (Some(path.as_str()), u64::try_from(*revision).ok()),
             None => (None, None),
         };
-        let label = conn_state::orbit_document_header(&state.reference, path, revision);
-        // `project · path · rev N`, where only the path shrinks: a long path ends in an
-        // ellipsis while the project and the revision always stay visible.
-        let shown_path = path
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map_or_else(|| format!("#{}", state.reference.entry()), str::to_owned);
-        let fixed = |text: String| div().flex_shrink_0().whitespace_nowrap().child(text);
-        let mut title = h_flex()
+        Some(OrbitTitle {
+            label: conn_state::orbit_document_header(&state.reference, path, revision),
+            project: state.reference.project().to_string(),
+            path: path
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map_or_else(|| format!("#{}", state.reference.entry()), str::to_owned),
+            revision: revision.map(|revision| format!("rev {revision}")),
+        })
+    }
+
+    /// The read-only header of an Orbit document: `project · path · rev N` and "Read-only".
+    pub(crate) fn render_orbit_title(&self, narrow: bool) -> AnyElement {
+        let Some(title) = self.orbit_title() else {
+            return div().into_any_element();
+        };
+        let muted = to_hsla(self.tokens.muted_foreground);
+        let fixed = |text: String| div().flex_shrink_0().child(text);
+        // Only the path shrinks: a long one ends in an ellipsis while the project and the
+        // revision stay visible.
+        let words = h_flex()
             .id("files-orbit-title")
             .flex_1()
             .min_w_0()
             .items_center()
             .overflow_hidden()
-            .text_size(px(UI_TEXT_PX))
-            .text_color(fg)
-            .child(fixed(format!("{} \u{b7}\u{a0}", state.reference.project())))
+            .px(px(TEXT_PAD_PX))
+            .text_color(to_hsla(self.tokens.foreground))
+            .child(fixed(title.project_words()))
             .child(
                 div()
                     .id("files-orbit-path")
-                    .a11y_group("panel.files.orbit-document.path", shown_path.clone())
+                    .a11y_group("panel.files.orbit-document.path", title.path.clone())
                     .test_support()
                     .min_w_0()
                     .flex_shrink(1.0)
                     .overflow_hidden()
-                    .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(shown_path),
-            );
-        if let Some(revision) = revision {
-            let rev = format!("rev {revision}");
-            title = title.child(
-                fixed(format!("\u{a0}\u{b7} {rev}"))
+                    .child(title.path.clone()),
+            )
+            .children(title.revision.as_ref().map(|revision| {
+                fixed(OrbitTitle::revision_words(revision))
                     .id("files-orbit-revision")
-                    .a11y_group("panel.files.orbit-document.revision", rev)
-                    .test_support(),
-            );
-        }
-        let badge = div()
+                    .a11y_group("panel.files.orbit-document.revision", revision.clone())
+                    .test_support()
+            }));
+        let read_only = div()
             .id("files-orbit-readonly")
-            .a11y_group("panel.files.orbit-document.read-only", "Read-only")
+            .a11y_group("panel.files.orbit-document.read-only", READ_ONLY)
             .test_support()
+            .conn_tooltip(READ_ONLY, &self.tokens)
             .flex_shrink_0()
-            .px(px(8.0))
-            .h(px(20.0))
-            .flex()
-            .items_center()
-            .rounded(px(9999.0))
-            .border_1()
-            .border_color(control_border)
-            .bg(control_bg)
-            .text_size(px(11.0))
+            .px(px(TEXT_PAD_PX))
             .text_color(muted)
-            .child("Read-only");
-        let refresh_label = if state.loading {
+            .child(if narrow {
+                superhero_icon("superhero/lock.svg", LOCK_PX, muted).into_any_element()
+            } else {
+                READ_ONLY.into_any_element()
+            });
+        h_flex()
+            .id("files-orbit-header")
+            .a11y_group("panel.files.orbit-document.header", title.label)
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .whitespace_nowrap()
+            .text_size(px(UI_TEXT_PX))
+            .line_height(px(UI_LINE_HEIGHT_PX))
+            .child(words)
+            .child(read_only)
+            .into_any_element()
+    }
+
+    /// Reads the open Orbit document again; it turns while a read is on its way.
+    pub(crate) fn render_orbit_refresh(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+        let loading = self.orbit.as_ref()?.loading;
+        let label = if loading {
             "Refreshing from Orbit\u{2026}"
         } else {
             "Refresh from Orbit"
         };
-        let refresh = h_flex()
-            .flex_shrink_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PAD_PX))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(control_bg)
-            .border_1()
-            .border_color(control_border)
-            .child(
-                self.toolbar_button(
-                    "files-orbit-refresh",
-                    "panel.files.orbit-document.refresh",
-                    refresh_label,
-                    "superhero/refresh.svg",
-                    state.loading,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.refresh_orbit_document(cx);
-                    }),
-                )
-                .test_support(),
-            );
+        const ID: &str = "files-orbit-refresh";
+        let state = BarButtonState::Idle;
         Some(
-            h_flex()
-                .id("files-orbit-header")
-                .a11y_group("panel.files.orbit-document.header", label)
+            chrome::bar_button(ID, &self.tokens, state)
                 .test_support()
-                .flex_1()
-                .min_w_0()
-                .h(px(TOOLBAR_HEIGHT_PX))
-                .gap(px(8.0))
-                .items_center()
-                .px(px(4.0))
-                .child(title)
-                .child(badge)
-                .child(refresh)
+                .a11y_button("panel.files.orbit-document.refresh", label)
+                .conn_tooltip(label, &self.tokens)
+                .on_mouse_down(MouseButton::Left, keep_focus)
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_orbit_document(cx)))
+                .child(spinning_icon(
+                    "files-orbit-refresh-spin",
+                    chrome::bar_icon(ID, "superhero/refresh.svg", &self.tokens, state),
+                    loading,
+                ))
                 .into_any_element(),
         )
     }
@@ -1134,6 +1163,97 @@ mod panel_tests {
         files.update(cx, |files, cx| files.show_orbit_document(doc(341), cx));
         cx.run_until_parked();
         assert_eq!(*hub.reads.borrow(), [341, 341, 341, 341]);
+    }
+
+    /// Too narrow for its actions, a document has a menu with those alone: they switch the same
+    /// view, and nothing of a workspace file is among them. A refresh that answers after another
+    /// document opened changes neither that document nor its menu.
+    #[gpui_kit::test]
+    fn a_narrow_document_has_only_its_view_actions_and_a_late_refresh_changes_no_other(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Bounds, Point, WindowBounds, px, size};
+        let hub = Rc::new(Hub::default());
+        let path = "Orbit - Hub and Conn implementation plan/Guide.md";
+        hub.answers
+            .borrow_mut()
+            .insert(1, text("Guide.md", path, 1, "# Guide\n"));
+        hub.answers
+            .borrow_mut()
+            .insert(2, text("Other.md", path, 7, "# Other\n"));
+        let options = gpui_kit::WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(300.0), px(500.0)),
+            ))),
+            ..Default::default()
+        };
+        let (window, files) = open_with(cx, Some(hub.clone()), options);
+        files.update(cx, |files, cx| files.show_orbit_document(doc(1), cx));
+        cx.run_until_parked();
+        let menu_has_only_view_actions = |window: &gpui_kit::Window| {
+            for (id, shown) in [
+                ("render", true),
+                ("copy", true),
+                ("attach", false),
+                ("browser", false),
+                ("open", false),
+                ("reveal", false),
+                ("copy-relative", false),
+                ("copy-full", false),
+                ("copy-mention", false),
+                ("add-to-chat", false),
+            ] {
+                let row = gpui_kit::SharedString::from(format!("files-row-menu-{id}"));
+                assert_eq!(window.try_find(row).is_some(), shown, "{id}");
+            }
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("files.preview-render").is_none());
+            assert!(window.try_find_by_label("Read-only").is_some());
+            assert!(window.try_find_by_label("rev 1").is_some());
+            window.click("files-preview-more-btn", cx);
+            menu_has_only_view_actions(window);
+            window.click("files-row-menu-render", cx);
+            assert!(!files.read(cx).renders_preview_for_test());
+            window.render_frame(cx);
+        })
+        .expect("window");
+
+        // A refresh of the first document is on its way when the second opens.
+        let (release, gate) = tokio::sync::oneshot::channel();
+        hub.gates.borrow_mut().insert(1, gate);
+        hub.answers
+            .borrow_mut()
+            .insert(1, text("Guide.md", path, 2, "# Guide v2\n"));
+        cx.update_window(window, |_, window, cx| {
+            window.click("files-orbit-refresh", cx);
+            assert!(!files.read(cx).renders_preview_for_test(), "the view stays");
+        })
+        .expect("window");
+        files.update(cx, |files, cx| files.show_orbit_document(doc(2), cx));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files-preview-more-btn", cx);
+        })
+        .expect("window");
+        release.send(()).expect("the first read still waits");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(files.read(cx).orbit_document(), Some(&doc(2)));
+            assert_eq!(
+                files.read(cx).preview_for_test(),
+                ("text", "# Other\n".into())
+            );
+            assert!(files.read(cx).renders_preview_for_test());
+            assert!(window.try_find_by_label("rev 7").is_some());
+            assert!(files.read(cx).more_menu_open(), "its menu stays open");
+            menu_has_only_view_actions(window);
+        })
+        .expect("window");
     }
 
     #[gpui_kit::test]

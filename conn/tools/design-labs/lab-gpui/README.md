@@ -253,8 +253,6 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 **Narrow:** what the type offers moves into ⋯ and comes back, as described under [Panel bars](#panel-bars). Below 540px "Read-only" is its lock alone.
 
-**Unlike the app:** the path has a container; the round group that floats over the content (rendered or source, wrap, copy, more) stands in the bar, so the content starts at the top; a diagram's title is in the path; the tree's rows have 10px corners and 2px between them.
-
 ### Devices
 
 [The list](http://127.0.0.1:5800/?panel=devices), with invented Macs, simulators and virtual machines (`devicesFixture.ts`). A Mac has two switches: **Screen**, its desktop, and **Simulators**, its iOS simulators, connected iPhones and Android emulators. Orbit's Mac VMs always have both.

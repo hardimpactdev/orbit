@@ -430,8 +430,10 @@ const BAR_FIELD_PAD_PX: f32 = 10.0;
 const BAR_FIELD_ICON_PX: f32 = 15.0;
 const BAR_FIELD_GAP_PX: f32 = 6.0;
 const BAR_LINE_PX: f32 = 1.0;
+/// A docked bar without a line: its containers and the space around them.
+pub const BAR_ROW_HEIGHT_PX: f32 = BAR_CONTROL_PX + 2.0 * BAR_INSET_PX;
 /// A docked bar: its containers, the space around them, and its line.
-pub const BAR_HEIGHT_PX: f32 = BAR_CONTROL_PX + 2.0 * BAR_INSET_PX + BAR_LINE_PX;
+pub const BAR_HEIGHT_PX: f32 = BAR_ROW_HEIGHT_PX + BAR_LINE_PX;
 
 /// Where a docked bar stands. Its line is on the other side, between it and the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,6 +461,12 @@ fn bar_control_fill(tokens: &Tokens) -> conn_theme::Rgba {
     }
 }
 
+/// The ground of what stands in a docked bar's container, for a fade into it.
+#[must_use]
+pub fn bar_fill(tokens: &Tokens) -> Hsla {
+    to_hsla(tokens.shell_card).blend(to_hsla(bar_control_fill(tokens)))
+}
+
 /// The line around a docked bar's containers. A light surface needs more of it to show as much.
 fn bar_control_border(tokens: &Tokens) -> Hsla {
     to_hsla(match tokens.appearance {
@@ -480,15 +488,21 @@ pub fn bar_line(tokens: &Tokens) -> Hsla {
     ))
 }
 
-/// One row of [`bar_group`]s and [`bar_field`]s at `edge` of a panel, with its line.
-pub fn bar(tokens: &Tokens, edge: BarEdge) -> Div {
-    let row = h_flex()
+/// One row of [`bar_group`]s and [`bar_field`]s without a line, for a bar that is one part with
+/// what follows it: a list under its search, a file under its path.
+pub fn bar_row(tokens: &Tokens) -> Div {
+    h_flex()
         .w_full()
         .flex_shrink_0()
         .items_center()
         .gap(px(BAR_INSET_PX))
         .p(px(BAR_INSET_PX))
-        .border_color(bar_line(tokens));
+        .border_color(bar_line(tokens))
+}
+
+/// A [`bar_row`] at `edge` of a panel, with its line.
+pub fn bar(tokens: &Tokens, edge: BarEdge) -> Div {
+    let row = bar_row(tokens);
     match edge {
         BarEdge::Top => row.border_b(px(BAR_LINE_PX)),
         BarEdge::Bottom => row.border_t(px(BAR_LINE_PX)),
