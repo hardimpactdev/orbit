@@ -23,8 +23,9 @@ const KEY_LEN: usize = INTERFACE_LEN + 4 + 4 + 4;
 /// What one grant opens, and for how long.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Grant {
-    /// The interface that holds [`Self::destination`].
-    pub interface: String,
+    /// The interface that holds [`Self::destination`]. None when that could not be found out this time: then the grant
+    /// stays on the one the kernel has it on, and one that the kernel does not have waits.
+    pub interface: Option<String>,
     /// The peer.
     pub source: Ipv4Addr,
     /// The node's own address.
@@ -45,9 +46,32 @@ pub struct End {
 }
 
 impl Grant {
-    /// The element that opens the table for this grant. None once its time is over.
+    /// Everything of the key but the interface.
+    fn tuple(&self) -> Vec<u8> {
+        let mut key = Vec::from(self.source.octets());
+        key.extend(self.destination.octets());
+        key.extend(self.port.get().to_be_bytes());
+        key.resize(KEY_LEN - INTERFACE_LEN, 0);
+        key
+    }
+
+    /// The interface that one of these `elements` of a table has this grant on.
+    #[must_use]
+    pub fn interface_in(&self, elements: &[(String, Element)]) -> Option<String> {
+        let tuple = self.tuple();
+        elements.iter().find_map(|(set, element)| {
+            let (interface, rest) = element.key.split_at_checked(INTERFACE_LEN)?;
+            let live = set == SET && rest == tuple && element.expires_ms != Some(0);
+            live.then(|| super::interface_text(interface))
+        })
+    }
+
+    /// The element that opens the table for this grant. None once its time is over, or without an interface.
     pub(crate) fn element(&self) -> Result<Option<Element>, Failure> {
-        if !valid_interface(&self.interface) {
+        let Some(interface) = &self.interface else {
+            return Ok(None);
+        };
+        if !valid_interface(interface) {
             return Err("firewall.input_invalid".into());
         }
         let expires_ms = self
@@ -56,12 +80,9 @@ impl Grant {
         if expires_ms == Some(0) {
             return Ok(None);
         }
-        let mut key = self.interface.clone().into_bytes();
+        let mut key = interface.clone().into_bytes();
         key.resize(INTERFACE_LEN, 0);
-        key.extend(self.source.octets());
-        key.extend(self.destination.octets());
-        key.extend(self.port.get().to_be_bytes());
-        key.resize(KEY_LEN, 0);
+        key.extend(self.tuple());
         Ok(Some(Element {
             key,
             packets: None,
@@ -128,7 +149,7 @@ mod tests {
     fn grant_binds_interface_source_destination_and_port() {
         let end = |left| Some(End { at_ms: 7, left });
         let grant = Grant {
-            interface: "wg0".into(),
+            interface: Some("wg0".into()),
             source: [10, 44, 0, 2].into(),
             destination: [10, 44, 0, 1].into(),
             port: NonZeroU16::new(4460).unwrap(),
@@ -146,7 +167,7 @@ mod tests {
             other.element().unwrap()
         };
         for changed in [
-            other(|g| g.interface = "eth0".into()),
+            other(|g| g.interface = Some("eth0".into())),
             other(|g| g.source = [10, 44, 0, 3].into()),
             other(|g| g.destination = [192, 168, 6, 10].into()),
             other(|g| g.port = NonZeroU16::new(4461).unwrap()),
@@ -159,7 +180,7 @@ mod tests {
             None
         );
         let bad = Grant {
-            interface: "wg0*".into(),
+            interface: Some("wg0*".into()),
             ..grant
         };
         assert!(bad.element().is_err());

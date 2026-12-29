@@ -30,6 +30,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::facts::{Moved, Part};
+use super::revoke::loaded;
 use orbit_firewall::store::Live;
 
 use super::*;
@@ -450,7 +451,6 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         next: &Stored,
         tried: Facts,
     ) -> Result<Changed, String> {
-        let _pinned = self.pin_interfaces()?;
         if next.table() == confirmed.table() {
             let loaded = self
                 .load_exactly(next, confirmed, false, None)
@@ -484,7 +484,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         // Nothing but the kernel changed so far.
         let ended = match tried_out {
             Ok(changed) => self
-                .take_on(confirmed, next, changed, until + self.settle, &before)
+                .take_on(confirmed, next, changed, until + self.settle, before)
                 .map_err(|error| {
                     let mode = next.mode.unwrap_or_default();
                     let until = Instant::now() + self.settle;
@@ -517,7 +517,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         next: &Stored,
         changed: bool,
         until: Instant,
-        before: &Live,
+        before: Live,
     ) -> Result<Changed, String> {
         let mut added = ClusterLanSync::default();
         // A host that stopped being shared can still have rules left from then.
@@ -528,9 +528,9 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         if !added.stale.is_empty() {
             self.start_cleaning(confirmed)?;
         }
-        // The kernel holds `next`, so nobody comes in by the former table any more.
-        let after = self.live(next)?;
-        self.start_revoking(before.with_temporary_of(&after), after)?;
+        // The kernel holds `next`, as it was read back when it was loaded. So nobody comes in by the former table any more,
+        // and nothing that the kernel fails at from here on is a reason to go back to it.
+        self.start_replacing(before, loaded(&self.confirmed_firewall(next))?)?;
         self.keep(next)?;
         let mut changed = self.clean(added, confirmed, Some(until))?;
         // The new policy is saved. Connections that cannot be ended yet are no reason to give it up.

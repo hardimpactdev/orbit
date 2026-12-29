@@ -47,6 +47,12 @@ fn text(error: Failure) -> String {
     error.to_string()
 }
 
+/// The table the kernel holds once it took `firewall`. It was read back when it was loaded, so this needs no other look.
+pub(super) fn loaded<N>(firewall: &Firewall<N>) -> Result<Live, String> {
+    let (ruleset, _) = firewall.plan().map_err(text)?;
+    Ok(ruleset.as_ref().map(Live::from).unwrap_or_default())
+}
+
 impl<N: Copy> HostFirewall<'_, N> {
     fn revoking_path(&self) -> PathBuf {
         Path::new(&self.roles.state).join("firewall/revoking.json")
@@ -73,6 +79,13 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         write_json(&path, &pending)
     }
 
+    /// [`Self::start_revoking`] for a new table in place of `before`. It carries every temporary element along, so one that
+    /// is gone by now ended by itself.
+    pub(super) fn start_replacing(&self, before: Live, mut after: Live) -> Result<(), String> {
+        after.let_in(&before);
+        self.start_revoking(before, after)
+    }
+
     /// Ends the connections of every change on record, once `stored` is the confirmed policy and loaded. Answers why some
     /// may still run: the table is the new one all the same.
     pub(super) fn revoke(&self, stored: &Stored) -> Option<String> {
@@ -92,7 +105,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         if stored.mode == Some(PolicyMode::Enforce) {
             let firewall = self.confirmed_firewall(stored);
             if let Err(error) = self.identify(&firewall.policy, &mut pending) {
-                if let Ok((Some(loaded), _)) = firewall.plan() {
+                if let Ok(loaded) = loaded(&firewall) {
                     for change in &mut pending.changes {
                         change.after.let_in(&loaded);
                     }

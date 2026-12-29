@@ -104,7 +104,7 @@ fn closes_wireguard(wireguard: &str) {
         }],
         policy,
         emergency: None,
-        grants: Ok(Vec::new()),
+        grants: Vec::new(),
     };
     assert!(firewall.sync().unwrap());
     let everything = [

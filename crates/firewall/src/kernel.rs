@@ -320,7 +320,7 @@ mod tests {
             }],
             policy,
             emergency: None,
-            grants: Ok(Vec::new()),
+            grants: Vec::new(),
         };
         let (input, forward) = rules::table_rules(&firewall.rules);
         let mut changed =

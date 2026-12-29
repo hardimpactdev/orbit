@@ -295,7 +295,7 @@ mod tests {
             port: 443,
         });
         let grant = Grant {
-            interface: "eth0".into(),
+            interface: Some("eth0".into()),
             source: [192, 168, 6, 11].into(),
             destination: [192, 168, 6, 10].into(),
             port: 4460.try_into().unwrap(),

@@ -186,40 +186,222 @@ fn unreadable(_: Ipv4Addr) -> Result<Option<String>, orbit_firewall::Failure> {
     ))
 }
 
-/// Not to know which interface holds an address is not the same as that none does.
+/// A failed lookup is no answer. Live grants stay where the kernel has them, through a change of elements and a new table.
+/// Only a grant that would have to be placed is refused, and what is missing afterwards comes with a repair.
 #[test]
-fn a_failed_interface_lookup_changes_nothing() {
+fn a_failed_interface_lookup_withdraws_no_grant_and_acknowledges_none() {
     let dir = tempfile::tempdir().unwrap();
     let roles = settings(&dir);
     let kernel = TestKernel::default();
     let host = enforced(&kernel, &roles);
-    let [one, two] = [11, 12].map(|last| tuple([192, 168, 6, last], LAN, 4460));
-    host.grant("bulk:one", &[one], until(600)).unwrap();
-    let blind = HostFirewall {
+    let peer = |last| tuple([192, 168, 6, last], LAN, 4460);
+    let blind = || HostFirewall {
         holder: unreadable,
         ..kernel.host(&roles)
     };
-    let next = only(snapshot(2, vec![deny(9, "25")], Vec::new()));
+    host.grant("bulk:one", &[peer(11)], until(600)).unwrap();
+    host.grant("bulk:gone", &[peer(12)], until(600)).unwrap();
+    host.grant("split-svc:7:a:ssr", &[peer(13)], End::Settled)
+        .unwrap();
+    kernel
+        .flows
+        .set(vec![to_host("192.168.6.12:50000", "192.168.6.10:4460")]);
     let before = (kernel.ruleset(), fs::read(host.grants_path()).unwrap());
-    let unread = |error: String| assert!(error.contains("network.read_failed"), "{error}");
-    unread(blind.grant("bulk:two", &[two], until(600)).unwrap_err());
-    unread(blind.release_grants(|_| true).unwrap_err());
-    unread(blind.apply_snapshot(&next).unwrap_err().to_string());
-    unread(blind.reload().unwrap_err());
+
+    // An element change: a new grant is refused whole, and an owner that leaves takes only its own.
+    let error = blind()
+        .grant("bulk:two", &[peer(14)], until(600))
+        .unwrap_err();
+    assert!(error.starts_with("network.read_failed"), "{error}");
     assert_eq!(
         (kernel.ruleset(), fs::read(host.grants_path()).unwrap()),
         before
     );
-    assert_eq!(
-        blind.look(None).unwrap().unwrap().in_sync,
-        None,
-        "nobody can tell"
-    );
+    blind()
+        .release_grants(|owner| owner == "bulk:gone")
+        .unwrap();
+    let left = [(peer(11), Some(600)), (peer(13), None)];
+    assert_eq!(open(&kernel), left);
+    assert!(kernel.flows.borrow().is_empty() && !host.is_revoking());
+    // One that lives on may still get another end.
+    blind().grant("bulk:one", &[peer(11)], until(900)).unwrap();
+    let left = [(peer(11), Some(900)), left[1]];
+    assert_eq!(open(&kernel), left);
 
-    // The next try finds the address.
-    host.grant("bulk:two", &[two], until(600)).unwrap();
-    host.apply_snapshot(&next).unwrap();
-    assert_eq!(open(&kernel), [(one, Some(600)), (two, Some(600))]);
+    // A table replacement, and one that is put back.
+    let replaces = kernel.replaces.get();
+    let next = |revision| only(snapshot(revision, vec![deny(revision, "25")], Vec::new()));
+    blind().apply_snapshot(&next(2)).unwrap();
+    assert_eq!(
+        (open(&kernel), kernel.replaces.get()),
+        (left.to_vec(), replaces + 1)
+    );
+    let lost = |_, _| Err("no answer".into());
+    let unconfirmed = HostFirewall {
+        confirm: &lost,
+        ..blind()
+    };
+    assert!(unconfirmed.apply_snapshot(&next(3)).is_err());
+    assert_eq!(
+        (open(&kernel), kernel.replaces.get()),
+        (left.to_vec(), replaces + 3)
+    );
+    let state = blind().look(None).unwrap().unwrap();
+    assert_eq!(
+        (state.in_sync, state.unconfirmed.is_none()),
+        (Some(true), true)
+    );
+    assert!(!host.lacks_grants().unwrap());
+
+    // After a reboot the kernel holds none, and the node starts all the same.
+    kernel.reboot();
+    blind().restore(|| panic!("the mode is known")).unwrap();
+    assert!(open(&kernel).is_empty() && !blind().lacks_grants().unwrap());
+    assert!(host.lacks_grants().unwrap(), "the observer has it repaired");
+    let replaces = kernel.replaces.get();
+    host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+    assert_eq!(
+        (open(&kernel), kernel.replaces.get()),
+        (left.to_vec(), replaces)
+    );
+    assert!(!host.lacks_grants().unwrap());
+    host.grant("bulk:two", &[peer(14)], until(600)).unwrap();
+    assert_eq!(open(&kernel).len(), 3);
+}
+
+/// A transfer that was left behind at a former address still ends with its owner when no lookup answers by then.
+#[test]
+fn a_moved_transfer_is_released_without_a_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    let [former, new] = [LAN, OWN[2].into()].map(|own| tuple([192, 168, 6, 11], own, 4460));
+    host.grant("bulk:one", &[former], until(600)).unwrap();
+    kernel
+        .flows
+        .set(vec![to_host("192.168.6.11:50000", "192.168.6.10:4460")]);
+    host.grant("bulk:one", &[new], until(600)).unwrap();
+    assert_eq!(kernel.flows.borrow().len(), 1);
+    let blind = HostFirewall {
+        holder: unreadable,
+        ..kernel.host(&roles)
+    };
+    blind.release_grants(|_| true).unwrap();
+    assert!(kernel.flows.borrow().is_empty() && open(&kernel).is_empty());
+}
+
+/// The Hub sends a revision once per connection. The node takes one that only names other addresses, whatever its network
+/// answers at that moment, and its grants follow.
+#[test]
+fn new_peer_addresses_are_kept_when_the_lookup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    let peer = tuple([192, 168, 6, 11], LAN, 4460);
+    host.grant("bulk:one", &[peer], until(600)).unwrap();
+    let held = host.held().unwrap();
+    let mut next = Snapshot::new(
+        2,
+        held.rules,
+        held.transport_ports.unwrap(),
+        held.cluster_lan,
+    );
+    next.peer_addresses = BTreeSet::from([OWN[2].into()]);
+    let blind = HostFirewall {
+        holder: unreadable,
+        ..kernel.host(&roles)
+    };
+    let replaces = kernel.replaces.get();
+    blind.apply_snapshot(&only(next.clone())).unwrap();
+    let held = host.held().unwrap();
+    assert_eq!(
+        (held.revision, &held.peer_addresses),
+        (2, &next.peer_addresses)
+    );
+    assert_eq!(
+        host.look(None).unwrap().unwrap().applied,
+        Some(next.applied())
+    );
+    assert_eq!(
+        (open(&kernel), kernel.replaces.get()),
+        (vec![(peer, Some(600))], replaces)
+    );
+}
+
+/// The Hub confirmed the table and the kernel took it. A read that fails then takes nothing of that back.
+#[test]
+fn a_failed_read_after_the_confirmation_keeps_the_removal() {
+    for retry in ["repair", "change", "restart"] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let armed = Arc::new(AtomicBool::new(false));
+        let failing = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (hub, reads) = (Arc::clone(&armed), Arc::clone(&failing));
+        let mut kernel = TestKernel::confirmed_by(move |_| {
+            reads.store(usize::from(hub.load(Ordering::SeqCst)), Ordering::SeqCst);
+            Ok(())
+        });
+        kernel.failing_reads = Arc::clone(&failing);
+        let host = enforced(&kernel, &roles);
+        let allow = |id, port: &str| FirewallRule {
+            action: orbit_proto::firewall::Verdict::Allow,
+            ..deny(id, port)
+        };
+        let send = |revision, rules| {
+            let next = only(snapshot(revision, rules, Vec::new()));
+            host.apply_snapshot(&next).unwrap()
+        };
+        send(2, vec![allow(1, "8000"), allow(2, "8001")]);
+        let visit = |port: u16| to_host("198.51.100.9:50000", &format!("192.0.2.1:{port}"));
+        // Nothing admits this one, and it lost nothing by the change either.
+        let other = visit(9000);
+        kernel
+            .flows
+            .set(vec![visit(8000), visit(8001), other.clone()]);
+        armed.store(true, Ordering::SeqCst);
+        let answer = send(3, vec![allow(2, "8001")]);
+        armed.store(false, Ordering::SeqCst);
+        assert_eq!(failing.load(Ordering::SeqCst), 0, "the read failed");
+        assert_eq!(
+            (&answer["revision"], &answer["changed"]),
+            (&json!(3), &json!(true))
+        );
+        assert!(
+            answer["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains("firewall.read_failed")
+        );
+        let rules = || {
+            let mut rules = kernel.ruleset().rules;
+            rules.retain(|rule| rule.comment.starts_with("orbit:rule-") && rule.chain == "input");
+            rules
+                .into_iter()
+                .map(|rule| rule.comment)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (host.held().unwrap().revision, rules()),
+            (3, vec!["orbit:rule-2".to_owned()])
+        );
+        assert!(host.look(None).unwrap().unwrap().revoking && kernel.flows.borrow().len() == 3);
+
+        match retry {
+            "repair" => host.repair(|| Some(PolicyMode::Enforce)).unwrap(),
+            "change" => drop(send(4, vec![allow(2, "8001"), allow(5, "8005")])),
+            _ => drop(
+                kernel
+                    .host(&roles)
+                    .restore(|| panic!("the mode is known"))
+                    .unwrap(),
+            ),
+        }
+        assert_eq!(*kernel.flows.borrow(), [visit(8001), other], "{retry}");
+        assert!(!host.is_revoking() && rules().contains(&"orbit:rule-2".to_owned()));
+        assert!(!rules().contains(&"orbit:rule-1".to_owned()));
+    }
 }
 
 /// An address that no interface holds yet gets its grant once one does, and holds up no other meanwhile.

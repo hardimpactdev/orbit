@@ -1111,7 +1111,7 @@ fn denied(emergency: Option<emergency::Opening>) -> Ruleset {
         rules: vec![deny(1, "22"), deny(2, "8080"), deny(3, "2222")],
         policy,
         emergency,
-        grants: Ok(Vec::new()),
+        grants: Vec::new(),
     }
     .plan()
     .unwrap()

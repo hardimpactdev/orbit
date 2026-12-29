@@ -39,6 +39,21 @@ pub struct Live {
     pub packets: Vec<Option<u64>>,
 }
 
+impl From<&Ruleset> for Live {
+    /// What the kernel holds once it took `ruleset`.
+    fn from(ruleset: &Ruleset) -> Self {
+        Self {
+            present: true,
+            comment: Some(ruleset.comment.clone()),
+            sets: ruleset.sets.clone(),
+            elements: ruleset.elements.clone(),
+            chains: ruleset.chains.clone(),
+            rules: ruleset.rules.clone(),
+            packets: Vec::new(),
+        }
+    }
+}
+
 impl Live {
     fn is_timed(&self, set: &str) -> bool {
         let mut sets = self.sets.iter();
@@ -69,21 +84,9 @@ impl Live {
         Ok(out)
     }
 
-    /// This table with the temporary elements of `other`. A new table carries them all along, so one that is gone by then
-    /// ended by itself.
-    #[must_use]
-    pub fn with_temporary_of(&self, other: &Self) -> Self {
-        let mut out = self.clone();
-        out.elements.retain(|(set, _)| !self.is_timed(set));
-        let theirs = other.elements.iter();
-        out.elements
-            .extend(theirs.filter(|(set, _)| self.is_timed(set)).cloned());
-        out
-    }
-
-    /// Lets in whom a temporary element of `loaded` lets in, beside everyone else.
-    pub fn let_in(&mut self, loaded: &Ruleset) {
-        for (set, element) in &loaded.elements {
+    /// Lets in whom a temporary element of `other` lets in, beside everyone else.
+    pub fn let_in(&mut self, other: &Self) {
+        for (set, element) in &other.elements {
             let mut held = self.elements.iter();
             if self.is_timed(set) && !held.any(|(of, held)| of == set && held.key == element.key) {
                 self.elements.push((set.clone(), element.clone()));
@@ -140,9 +143,8 @@ pub struct Firewall<N> {
     pub policy: policy::HostPolicy,
     /// What is left of an emergency opening, which every load of the table takes along.
     pub emergency: Option<policy::emergency::Opening>,
-    /// The temporary grants with the time each has left, which every load of the table takes along. When they could not be
-    /// worked out, no table is loaded or compared: without them it would take away what they opened.
-    pub grants: Result<Vec<Grant>, Failure>,
+    /// The temporary grants with the time each has left, which every load of the table takes along.
+    pub grants: Vec<Grant>,
 }
 
 /// How the node's own policy answers a rule an operator adds.
@@ -203,16 +205,24 @@ impl<N> Firewall<N> {
         if !policy::table_name(&self.table) {
             return Err(Failure::from("firewall.input_invalid"));
         }
-        Ok((self.ruleset()?, rules::order(&self.rules)))
+        let nothing = Live::default();
+        Ok((self.ruleset(&nothing)?, rules::order(&self.rules)))
     }
 
-    fn granted(&self) -> Result<Vec<(String, Element)>, Failure> {
-        grants::elements(self.grants.as_ref().map_err(Clone::clone)?)
+    /// The elements of the grants. One whose interface is not known stays where `live` has it.
+    fn granted(&self, live: &Live) -> Result<Vec<(String, Element)>, Failure> {
+        let mut placed = self.grants.clone();
+        for grant in &mut placed {
+            if grant.interface.is_none() {
+                grant.interface = grant.interface_in(&live.elements);
+            }
+        }
+        grants::elements(&placed)
     }
 
     /// The table the policy and rules render as; `None` only in [`policy::PolicyMode::Coexist`] with no operator rules
-    /// and no Orbit Cluster LAN allow rules.
-    fn ruleset(&self) -> Result<Option<Ruleset>, Failure> {
+    /// and no Orbit Cluster LAN allow rules. It takes the place of the table `live`.
+    fn ruleset(&self, live: &Live) -> Result<Option<Ruleset>, Failure> {
         if self.policy.mode == policy::PolicyMode::Coexist
             && self.rules.is_empty()
             && !self.policy.has_coexist_rules()
@@ -225,7 +235,7 @@ impl<N> Firewall<N> {
             if let Some(emergency) = &self.emergency {
                 ruleset.elements.extend(emergency.elements()?);
             }
-            ruleset.elements.extend(self.granted()?);
+            ruleset.elements.extend(self.granted(live)?);
         }
         Ok(Some(ruleset))
     }
@@ -269,7 +279,7 @@ impl<N: Netfilter> Firewall<N> {
 
     /// Whether `live` is the table the policy and rules render as.
     fn is(&self, live: &Live) -> Result<bool, Failure> {
-        Ok(match &self.ruleset()? {
+        Ok(match &self.ruleset(live)? {
             None => !live.present,
             Some(ruleset) => matches(live, ruleset),
         })
@@ -296,7 +306,8 @@ impl<N: Netfilter> Firewall<N> {
     ///
     /// As [`Self::sync`].
     pub fn reload(&self) -> Result<(), Failure> {
-        match self.ruleset()? {
+        let live = self.netfilter.read(&self.table)?;
+        match self.ruleset(&live)? {
             Some(ruleset) => self.load(&ruleset),
             None => self.sync().map(drop),
         }
@@ -318,22 +329,22 @@ impl<N: Netfilter> Firewall<N> {
         }
     }
 
+    /// Whether a grant is not in the kernel although its interface is known: it came up after the table was loaded, or
+    /// could not be found out then. [`Self::observe`] says nothing about a grant that ends.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe`].
+    pub fn lacks_grants(&self) -> Result<bool, Failure> {
+        let live = self.netfilter.read(&self.table)?;
+        let has_set = live.sets.contains(&grants::set());
+        Ok(has_set && !missing(&live, &self.granted(&live)?).is_empty())
+    }
+
     fn place_grants(&self, live: &Live) -> Result<bool, Failure> {
-        let wanted = self.granted()?;
-        let held: Vec<&Element> = live
-            .elements
-            .iter()
-            .filter(|(set, element)| set == grants::SET && element.expires_ms != Some(0))
-            .map(|(_, element)| element)
-            .collect();
-        let add: Vec<Element> = wanted
-            .iter()
-            .map(|(_, element)| element)
-            .filter(|element| !held.iter().any(|held| is_same(held, element)))
-            .cloned()
-            .collect();
-        let remove: Vec<Element> = held
-            .into_iter()
+        let wanted = self.granted(live)?;
+        let add = missing(live, &wanted);
+        let remove: Vec<Element> = granted_in(live)
             .filter(|held| !wanted.iter().any(|(_, wanted)| wanted.key == held.key))
             .cloned()
             .collect();
@@ -367,8 +378,8 @@ impl<N: Netfilter> Firewall<N> {
         if !policy::table_name(&self.table) {
             return Err(Failure::from("firewall.input_invalid"));
         }
-        let ruleset = self.ruleset()?;
         let live = self.netfilter.read(&self.table)?;
+        let ruleset = self.ruleset(&live)?;
         match ruleset {
             None => {
                 if !live.present {
@@ -384,8 +395,8 @@ impl<N: Netfilter> Firewall<N> {
                 Ok(true)
             }
             Some(ruleset) => {
-                if matches(&live, &ruleset) {
-                    // A match says nothing about the grants that end.
+                if matches_apart_from_grants(&live, &ruleset) {
+                    // A grant comes or goes on its own, also one that stays and is missing.
                     return if ruleset.sets.contains(&grants::set()) {
                         self.place_grants(&live)
                     } else {
@@ -399,12 +410,38 @@ impl<N: Netfilter> Firewall<N> {
     }
 }
 
+/// The grants that `live` holds.
+fn granted_in(live: &Live) -> impl Iterator<Item = &Element> {
+    let elements = live.elements.iter();
+    elements
+        .filter(|(set, element)| set == grants::SET && element.expires_ms != Some(0))
+        .map(|(_, element)| element)
+}
+
+/// Those of the `wanted` grants that `live` does not hold, or with another end.
+fn missing(live: &Live, wanted: &[(String, Element)]) -> Vec<Element> {
+    let wanted = wanted.iter().map(|(_, element)| element);
+    wanted
+        .filter(|element| !granted_in(live).any(|held| is_same(held, element)))
+        .cloned()
+        .collect()
+}
+
 /// Whether the kernel's element `held` is `wanted`, with the same end. The time left says nothing about that: both count
 /// down, and are read a moment apart.
 fn is_same(held: &Element, wanted: &Element) -> bool {
     held.key == wanted.key
         && held.comment == wanted.comment
         && held.expires_ms.is_some() == wanted.expires_ms.is_some()
+}
+
+/// [`matches`], whatever grants either of them holds.
+fn matches_apart_from_grants(live: &Live, ruleset: &Ruleset) -> bool {
+    let (mut live, mut ruleset) = (live.clone(), ruleset.clone());
+    for elements in [&mut live.elements, &mut ruleset.elements] {
+        elements.retain(|(set, _)| set != grants::SET);
+    }
+    matches(&live, &ruleset)
 }
 
 /// Chain dump order is immaterial. Rule order within each chain affects packet verdicts.

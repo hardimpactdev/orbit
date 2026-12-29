@@ -278,7 +278,9 @@ pub async fn serve(lane: Arc<Lane>, settings: Settings) {
                 }
             }
         }
-        let pause = if listeners.complete() { LOOK } else { REOPEN };
+        // An offer that could not move along yet is tried again as soon as an address that is not up.
+        let done = listeners.complete() && addresses(&settings) == last;
+        let pause = if done { LOOK } else { REOPEN };
         let _ = tokio::time::timeout(pause, changed).await;
     }
 }
@@ -754,11 +756,12 @@ mod tests {
         let roles = &ctx.roles;
         std::fs::create_dir_all(&roles.state).unwrap();
         let lane = offered(Path::new(&roles.state), &["192.168.6.11", "192.168.7.11"]);
-        let send = |revision, own: &[Ipv4Addr]| {
+        let blindly = |blind, revision, own: &[Ipv4Addr]| {
             let mut next = snapshot(revision, Vec::new(), Vec::new());
             next.peer_addresses = own.iter().copied().collect();
-            send_for_real(roles, next);
+            send_for_real(roles, next, blind);
         };
+        let send = |revision, own: &[Ipv4Addr]| blindly(false, revision, own);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -776,6 +779,15 @@ mod tests {
                 connect(former).is_some(),
                 "the first address opens the port"
             );
+            // The address changes while the node cannot read its own network, and a grant is open. No other change follows.
+            blindly(true, 3, &[new]);
+            settle().await;
+            assert!(connect(new).is_some(), "it serves the new address");
+            assert!(connect(former).is_none());
+            drop(TcpListener::bind((former, 4460)).expect("the former listener is gone"));
+            send(4, &[former]);
+            settle().await;
+            assert!(connect(former).is_some() && connect(new).is_none());
             serving.abort();
             let _ = serving.await;
 
@@ -790,7 +802,7 @@ mod tests {
             running.set_nonblocking(true).unwrap();
             let mut running = tokio::net::TcpStream::from_std(running).unwrap();
             assert!(echoes(&mut running).await);
-            send(3, &[new]);
+            send(5, &[new]);
             follow();
             settle().await;
             // Somebody else listens there now. It is the firewall that keeps the peer out.
