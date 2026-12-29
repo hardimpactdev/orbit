@@ -82,8 +82,8 @@ async fn ready(project: i64, capture: &str, env: &str) -> i64 {
 }
 
 async fn advisory(state: &AppState, subject: &str, id: u64) {
-    let payload =
-        json!({"server":{"id":"S1"},"client":{"id":id,"user":"UKEY1","name":"orbit-agent n1"}});
+    let name = orbit_proto::identity::client(&testing::wire("n1").await);
+    let payload = json!({"server":{"id":"S1"},"client":{"id":id,"user":"UKEY1","name":name}});
     presence::apply_advisory(
         state,
         subject,

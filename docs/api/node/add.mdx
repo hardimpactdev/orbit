@@ -103,6 +103,7 @@ These codes appear at the start of a failed `node.add` Operation's `error`, read
 | `node.bootstrap_clock_skew` | The host clock differs from the Hub clock by more than 15 seconds. Establish trustworthy NTP synchronization on the host before enrolling. Nothing was changed. |
 | `node.bootstrap_failed` | A bootstrap stage failed, or the login user is unsafe (uid `0` or an unsafe home folder). The message names the stage. |
 | `node.bootstrap_unsafe` | A folder or file Orbit must write is a symlink or not a real folder or regular file. |
+| `node.bootstrap_identity_conflict` | The machine still has the agent of another node, as after an [offline removal](/api/node/remove#offline-removal). Its credentials, settings and stored identity stay as they are. Clean the machine up first. |
 | `node.bootstrap_invalid` | The setup order carried an invalid value. |
 | `node.bootstrap_dns_refused` | The machine could not resolve package names, and its DNS is not set up in a way Orbit can safely change. |
 | `node.bootstrap_dns_recovery_failed` | Orbit could not restore its own DNS link after installing packages. |

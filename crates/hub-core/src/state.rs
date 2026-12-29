@@ -491,6 +491,8 @@ pub struct AppState {
     pub nats_keys: Arc<nats_auth::Keys>,
     /// Each node's live presence (from NATS connection advisories and the message bus) and admitted agent facts (from `NodeState.agent`).
     pub presence: presence::Presence,
+    /// Who each node is on NATS, as far as the Hub holds it in memory.
+    pub wires: Arc<crate::node_wire::Wires>,
     pub catalog_ready: crate::conn_relay::catalog::Readiness,
     /// Hub's NATS connection transitions (`(generation, connected)`), bumped on every connect, disconnect, and slow consumer.
     pub nats_connection: Arc<tokio::sync::watch::Sender<(u64, bool)>>,
@@ -639,6 +641,7 @@ impl AppState {
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
             catalog_ready: Default::default(),
+            wires: Default::default(),
             nats_connection,
             egress_changed: Arc::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
@@ -717,6 +720,7 @@ impl AppState {
             ),
             presence: presence::Presence::default(),
             catalog_ready: Default::default(),
+            wires: Default::default(),
             nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
             egress_changed: Arc::default(),
             realtime_url: None,

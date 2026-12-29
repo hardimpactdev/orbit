@@ -1594,11 +1594,10 @@ impl Rollout {
             }
             settled = false;
             match operations::call(&self.state, &node.name, &rpc::NodeDoctor {}).await {
-                Ok(report) if report.node == node.name => {
+                Ok(report) => {
                     self.state.node_states.record_receipt(report, Utc::now());
                     confirmed.insert(node.name);
                 }
-                Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(node = node.name, %error, "a machine did not confirm its restored CLIs yet");
                 }

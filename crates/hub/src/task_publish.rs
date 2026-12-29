@@ -194,6 +194,10 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
         })?;
     let object = Uuid::new_v4();
     let name = object.to_string();
+    // Over NATS the bundle comes back in the bucket of who the node is now.
+    let _held = orbit_hub_core::node_wire::hold(state, &target.node)
+        .await
+        .map_err(node_failure)?;
     objects::expect_from_node(
         state,
         carrier,
@@ -227,12 +231,15 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
             Carrier::Nats => {
                 objects::take_node_object(state, &target.node, &name, MAX_BUNDLE_BYTES).await
             }
-            Carrier::Bulk => state
-                .artifacts
-                .take(&target.node, &name, MAX_BUNDLE_BYTES)
-                .await
-                .map(|(bytes, _)| bytes)
-                .map_err(|error| error.to_string()),
+            Carrier::Bulk => {
+                let id = orbit_hub_core::node_wire::identity(&target.node).await;
+                let id = id.map_err(|error| error.to_string())?;
+                let taken = state.artifacts.take(&id, &name, MAX_BUNDLE_BYTES);
+                taken
+                    .await
+                    .map(|(bytes, _)| bytes)
+                    .map_err(|error| error.to_string())
+            }
         }
     };
     if let Ok(Ok(bytes)) = tokio::time::timeout(UPLOAD_TIMEOUT, taken).await {
@@ -494,6 +501,7 @@ fn foreign(refusal: Refusal) -> Refusal {
 mod tests {
     use chrono::Utc;
     use laravel::Application;
+    use orbit_proto::ActionResult;
     use serde_json::{Value, json};
 
     use super::*;
@@ -508,14 +516,14 @@ mod tests {
     fn exporting_app() -> Application {
         crate::app::testing_with(|s| {
             let store = s.artifacts.clone();
-            let agent = Agent::new(move |kind, params| {
-                assert_eq!(kind, action::INSTANCE_TASK_EXPORT);
+            let agent = Agent::new_asked(move |asked, kind, params| {
+                assert_eq!((asked.node, kind), (NODE, action::INSTANCE_TASK_EXPORT));
                 let export: Export = serde_json::from_value(params.clone()).unwrap();
                 if export.carrier == Carrier::Nats {
-                    return Err("the bucket is gone".into());
+                    return ActionResult::failure(Uuid::nil(), "the bucket is gone");
                 }
-                store.uploaded(NODE, &export.object.to_string(), b"bundle");
-                Ok(Value::Null)
+                store.uploaded(asked.wire, &export.object.to_string(), b"bundle");
+                ActionResult::success(Uuid::nil(), Value::Null)
             });
             s.bus =
                 std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
@@ -558,12 +566,13 @@ mod tests {
     }
 
     /// The upload's place on the Hub's disk holds no bytes any more.
-    fn left(s: &TestState, run: usize) -> bool {
+    async fn left(s: &TestState, run: usize) -> bool {
         let name = s.bus.agent().unwrap().runs()[run].params["object"]
             .as_str()
             .unwrap()
             .to_owned();
-        s.artifacts.open(objects::Place::Out(NODE), &name).is_ok()
+        let node = orbit_hub_core::testing::wire(NODE).await;
+        s.artifacts.open(objects::Place::Out(&node), &name).is_ok()
     }
 
     #[laravel::test(app = exporting_app)]
@@ -576,7 +585,7 @@ mod tests {
         let bundle = export(&s, id, commit.clone()).await.unwrap();
         assert_eq!(bundle, b"bundle");
         assert_eq!(agent.runs()[0].params["carrier"], "bulk");
-        assert!(!left(&s, 0));
+        assert!(!left(&s, 0).await);
         assert!(agent.object_moves().is_empty());
 
         // Upgraded, but not converged since.
@@ -605,10 +614,11 @@ mod tests {
         bulk::test_ready(&s, &[NODE]).await;
         let error = export(&s, id, commit).await.unwrap_err();
         assert!(format!("{error:?}").contains("tasks.bundle_failed"));
-        assert!(!left(&s, 0));
+        assert!(!left(&s, 0).await);
         let run = &s.bus.agent().unwrap().runs()[0];
         let name = run.params["object"].as_str().unwrap();
-        let again = s.artifacts.expect(NODE, name, Kind::TaskBundle, 9, false);
+        let node = orbit_hub_core::testing::wire(NODE).await;
+        let again = s.artifacts.expect(&node, name, Kind::TaskBundle, 9, false);
         assert_eq!(again.unwrap_err().code(), Some("bulk.write_once"));
         assert!(s.bus.agent().unwrap().object_moves().is_empty());
         assert_eq!(run.params["carrier"], json!("bulk"));
@@ -640,7 +650,7 @@ mod tests {
         let error = export(&s, id, commit.clone()).await.unwrap_err();
         assert_eq!(error.code, "bulk.ticket_invalid", "{error:?}");
         assert!(error.message.contains("did not sign"), "{error:?}");
-        assert!(!left(&s, 0));
+        assert!(!left(&s, 0).await);
 
         let mut closed = (*s).clone();
         closed.bulk.endpoint = None;

@@ -181,6 +181,8 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         crate::db::record_seal_key("peer", &seal.public())
             .await
             .unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        crate::db::node_wire::test_legacy("peer", None).await;
         crate::db::conn::upsert_node_env(
             "peer",
             "host",

@@ -43,6 +43,7 @@ pub mod node_ids;
 pub mod node_removal;
 pub mod node_services;
 pub mod node_settings;
+pub mod node_wire;
 pub mod order_transports;
 pub mod pki;
 pub mod processes;
@@ -429,6 +430,11 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
             .and_then(|of| of.strip_prefix(&format!("{revision} ")).map(str::parse))
             .transpose()
             .map_err(|e: &str| invalid(&e))?,
+        ahead: r
+            .try_get::<Option<String>>(25)?
+            .map(|ahead| serde_json::from_str(&ahead))
+            .transpose()
+            .map_err(|e| invalid(&e))?,
     })
 }
 
@@ -456,7 +462,7 @@ fn node_row(r: &Row) -> Result<Node> {
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded, firewall_ahead FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -473,7 +479,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded, firewall_ahead FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -624,7 +630,7 @@ pub async fn return_node_to_agentless(name: &str) -> Result<bool> {
     crate::db::transaction(async |_| {
         let n = sql(
             "UPDATE nodes SET agent = 0, nats_key = NULL, seal_key = NULL, version = NULL,
-               offline_since = NULL
+               offline_since = NULL, legacy_wire_name = NULL, wire_cutover_phase = NULL
              WHERE name = ?1",
         )?
         .bind(name)

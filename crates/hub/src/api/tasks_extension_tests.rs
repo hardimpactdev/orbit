@@ -2625,6 +2625,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_and_receipt_bootstr
         db::record_seal_key(NODE, &agent.seal_key(NODE))
             .await
             .unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        db::node_wire::test_legacy(NODE, None).await;
         let seed = db::instances::insert(
             &db::instances::NewInstance {
                 project_id: project,
@@ -6799,6 +6801,8 @@ async fn live_nats_interrupted_start_replays_after_default_promotion() {
         db::record_seal_key(NODE, &agent.seal_key(NODE))
             .await
             .unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        db::node_wire::test_legacy(NODE, None).await;
         let branch = db::projects::get_project_by_id(project)
             .await
             .unwrap()

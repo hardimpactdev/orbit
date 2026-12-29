@@ -40,6 +40,7 @@ pub mod github_credentials;
 pub mod health_check;
 pub mod host_link;
 pub mod hub_switch;
+pub mod identity;
 pub mod instance;
 pub mod instance_check;
 pub mod instance_exec;

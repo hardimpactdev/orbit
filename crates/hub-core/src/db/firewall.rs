@@ -56,6 +56,29 @@ pub struct Numbered {
     pub exposures: Option<Digest>,
     /// What `wanted` held without the paths of running Operations.
     pub recorded: Option<Recorded>,
+    /// What the Hub that a restore stopped gave the node after the backup, until this one decided about it.
+    pub ahead: Option<Ahead>,
+}
+
+/// The number that a node got after the backup this database was restored from (`hub_release::backup`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Ahead {
+    #[serde(flatten)]
+    pub applied: Applied,
+    /// As [`Numbered::exposures`].
+    pub exposures: Option<Digest>,
+    /// As [`Numbered::peer_addresses`].
+    pub peer_addresses: Option<BTreeSet<Ipv4Addr>>,
+    pub recorded: Recorded,
+}
+
+/// Leaves the number of `node` from the backup as it is, and forgets the one it got since.
+pub async fn forget_ahead(node: &str) -> Result<()> {
+    sql("UPDATE nodes SET firewall_ahead = NULL WHERE name = ?1")?
+        .bind(node)
+        .update()
+        .await?;
+    Ok(())
 }
 
 /// The policy that a node's records alone give it. The paths that running Operations opened come and go with them, so two
@@ -74,6 +97,16 @@ impl std::fmt::Display for Recorded {
         self.strict
             .iter()
             .try_for_each(|strict| write!(f, " {strict}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Recorded {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -482,7 +515,7 @@ pub async fn number(
         sql(
             "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
                  firewall_conflict = 0, firewall_peer_addresses = ?5, firewall_exposures = ?6,
-                 firewall_recorded = ?7
+                 firewall_recorded = ?7, firewall_ahead = NULL
              WHERE name = ?1",
         )?
         .bind(node)

@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orbit_proto::firewall::{
-    Applied, Apply, ClusterLanAllow, ClusterLanProtocol, FirewallRule, Report, Snapshot, Transport,
-    TransportPorts, Verdict,
+    Applied, Apply, ClusterLanAllow, ClusterLanProtocol, Digest, FirewallRule, Report, Snapshot,
+    Transport, TransportPorts, Verdict,
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::rpc::{self, FirewallList};
@@ -414,16 +414,67 @@ pub(super) async fn deliver_when_free(
 /// operator's to bring on.
 pub(super) fn outdated(node: &db::Node, records: &Records) -> bool {
     let numbered = &node.firewall;
-    let digest = |derived| {
-        let mut wanted = Snapshot::new(0, Vec::new(), records.transport(), Vec::new());
-        fill(&mut wanted, node, &derived);
-        wanted.strict_digest()
-    };
     let recorded = numbered.recorded.and_then(|recorded| recorded.strict);
     numbered.change.is_none()
         && !numbered.conflict
-        && (numbered.exposures != digest(records.derive(node))
-            || recorded != digest(records.derive_recorded(node)))
+        && (numbered.exposures != strict_digest(node, records, &records.derive(node))
+            || recorded != strict_digest(node, records, &records.derive_recorded(node)))
+}
+
+/// The digest of what only a strict node uses, when the Hub `derived` this for `node`.
+fn strict_digest(node: &db::Node, records: &Records, derived: &Derived) -> Option<Digest> {
+    let mut wanted = Snapshot::new(0, Vec::new(), records.transport(), Vec::new());
+    fill(&mut wanted, node, derived);
+    wanted.strict_digest()
+}
+
+/// Decides about the numbers that nodes got after the backup this database was restored from, before anything else changes the
+/// records. Paths that Operations opened or closed since are no other policy, so the Hub takes such a number for its own and
+/// goes on from there. It does when both numbers have the same policy without those paths, and when its records still give just
+/// that one: a grant that the node never heard of can have been revoked since, and nothing here would say so. Any other node
+/// is ahead of this Hub, as one that somebody else numbered.
+///
+/// # Errors
+///
+/// When the records do not read or write.
+pub(crate) async fn take_up_restored(state: &AppState) -> db::Result<()> {
+    let nodes = db::list_nodes(None, usize::MAX >> 1).await?;
+    if nodes.iter().all(|node| node.firewall.ahead.is_none()) {
+        return Ok(());
+    }
+    let records = match Records::load(state, None).await {
+        Ok(records) => Some(records),
+        Err(error) => {
+            tracing::warn!(code = error.code(), %error, "nodes that got a firewall revision after the backup wait for an operator");
+            None
+        }
+    };
+    for node in &nodes {
+        let numbered = &node.firewall;
+        let Some(ahead) = &numbered.ahead else {
+            continue;
+        };
+        let same = !numbered.stale
+            && !numbered.conflict
+            && numbered.change.is_none()
+            && numbered.recorded == Some(ahead.recorded)
+            && numbered.peer_addresses == ahead.peer_addresses
+            && records.as_ref().is_some_and(|records| {
+                let now = strict_digest(node, records, &records.derive_recorded(node));
+                ahead.recorded.strict.is_none() || ahead.recorded.strict == now
+            });
+        if same {
+            let beside = fdb::Beside {
+                peer_addresses: ahead.peer_addresses.as_ref(),
+                exposures: ahead.exposures,
+                recorded: Some(ahead.recorded),
+            };
+            fdb::number(&node.name, ahead.applied, beside, None).await?;
+        } else {
+            fdb::forget_ahead(&node.name).await?;
+        }
+    }
+    Ok(())
 }
 
 /// What `node` holds, when it settled on the revision that `records` give: it said that it applied the snapshot the Hub numbered
@@ -700,6 +751,12 @@ impl<'a> Queue<'a> {
         planned: Option<Cluster>,
     ) -> Result<Option<Snapshot>, JobError> {
         let numbered = self.record().await?.firewall;
+        if numbered.ahead.is_some() {
+            return Err(JobError::coded(
+                REVISION_MISMATCH,
+                "the Hub was restored from a backup and has yet to look at the revisions since",
+            ));
+        }
         let mut rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
         let first = numbered.wanted.is_none() || rules.iter().any(|rule| rule.held.is_none());
         // A conflict stands until an operator converges the node, whatever the node says later.

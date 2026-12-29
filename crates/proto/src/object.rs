@@ -98,12 +98,12 @@ pub const MISSING: &str = "missing";
 /// The Hub could not read the object.
 pub const FAILED: &str = "failed";
 
-/// The answer to a [`ReadRequest`] over the message bus: one chunk and its stream sequence, or none past the last chunk. No
+/// The answer to a [`ReadRequest`] over the message bus: one chunk and its place, or none past the last chunk. No
 /// broker stands between the two ends there, so a request's `batch`, `max_bytes` and `inbox` change nothing. A read that
 /// fails is refused with [`BUS_MISSING`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct BusChunk {
-    /// The `after` of the next request.
+    /// The `after` of the next request, exactly as it is: the Hub alone knows what it stands for.
     pub seq: u64,
     pub bytes: Bytes,
 }

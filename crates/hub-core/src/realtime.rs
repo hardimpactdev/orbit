@@ -773,6 +773,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                     access: Default::default(),
                     exposures: None,
                     recorded: None,
+                    ahead: None,
                 },
             };
             let newest = state.node_states.newest(&n.name);
@@ -1112,7 +1113,7 @@ async fn tell_bus(state: &AppState, mut events: mpsc::UnboundedReceiver<Arc<Pend
             link.notify_all(fleet::Notice::Instances).await;
         }
         for node in managed_changed(&batch) {
-            link.notify(&node, fleet::Notice::Managed);
+            link.notify_node(&node, fleet::Notice::Managed).await;
         }
         let mut told = Vec::new();
         for event in &batch {
@@ -1143,10 +1144,19 @@ async fn tell_nats(state: &AppState, mut events: mpsc::UnboundedReceiver<Arc<Pen
             tracing::warn!(%error, "Conn inventory notification failed");
         }
         for node in managed_changed(&batch) {
+            // An agent that has no token right now asks for all of it when it is back.
+            let token = match crate::db::node_wire::token(&node).await {
+                Ok(Some(token)) => token,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, %node, "managed inventory notification failed");
+                    continue;
+                }
+            };
             if let Err(error) = state
                 .nats
                 .publish(
-                    orbit_proto::managed::changed_subject(&state.subject_prefix, &node),
+                    orbit_proto::managed::changed_subject(&state.subject_prefix, &token),
                     Default::default(),
                 )
                 .await
@@ -1311,7 +1321,7 @@ mod tests {
     use orbit_bus_client::{Client, Credentials};
     use orbit_bus_proto::{Id, ticket::Claims};
 
-    use crate::live_bus::{LiveBus, eventually};
+    use crate::live_bus::{LiveBus, eventually, identity};
 
     const LIMIT: Duration = Duration::from_secs(20);
 
@@ -1323,7 +1333,7 @@ mod tests {
         let now = Utc::now().timestamp();
         let claims = Claims {
             id: Id([7; 16]),
-            user: user.into(),
+            user: identity(user).await,
             generation: known.tickets(&at),
             issued_at: now,
             expires_at: now + 900,
@@ -1386,7 +1396,10 @@ mod tests {
             .await
             .unwrap();
         let node = bus.join(&state, "nick").await;
-        let mut notices = node.subscribe("node.nick.notice.*").await.unwrap();
+        let mut notices = node
+            .subscribe(&format!("node.{}.notice.*", identity("nick").await))
+            .await
+            .unwrap();
         let person = person(&state, &bus).await;
         let mut changes = person.subscribe(fleet::CONN_EVENTS).await.unwrap();
         drain(&state, async |_, _| true).await;

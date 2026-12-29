@@ -45,8 +45,6 @@ use orbit_ai_forwarder::{
 use orbit_ai_forwarder::{PermissionRefresh, connection_options, follow_access, node_proof};
 #[cfg(target_os = "macos")]
 use orbit_proto::seal::SealKey;
-#[cfg(target_os = "macos")]
-use orbit_proto::subject;
 use orbit_proto::{ActionError, action};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -580,6 +578,7 @@ pub(crate) struct Settings {
     /// Wakes the state report when [`direct_ready`] changed.
     #[cfg(target_os = "macos")]
     pub(crate) changed: Arc<tokio::sync::Notify>,
+    /// Who the agent is on NATS.
     pub(crate) node: String,
     pub(crate) nats_url: String,
     pub(crate) subject_prefix: String,
@@ -626,11 +625,8 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
         &settings.node,
     )?;
     let refresh = Arc::<PermissionRefresh>::default();
-    let (options, connection) = connection_options(
-        seed.to_owned(),
-        subject::inbox(&settings.node),
-        Arc::clone(&refresh),
-    );
+    let (options, connection) =
+        connection_options(seed.to_owned(), &settings.node, Arc::clone(&refresh));
     let client = options
         .connect(&settings.nats_url)
         .await

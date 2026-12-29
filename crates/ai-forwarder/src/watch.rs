@@ -15,16 +15,19 @@ use crate::{
 /// The state of the NATS connection. Generations preserve reconnects even when notifications coalesce.
 pub type Connection = watch::Receiver<(u64, bool)>;
 
-/// Connects the observer using the node's NATS user and its own inbox.
+/// Connects the observer using the node's NATS user and its own inbox. `node` is who the node is on NATS.
 pub fn connection_options(
     seed: String,
-    inbox: String,
+    node: &str,
     refresh: Arc<PermissionRefresh>,
 ) -> (ConnectOptions, Connection) {
     let (state, connection) = watch::channel((0, false));
     let options = ConnectOptions::with_nkey(seed)
-        .custom_inbox_prefix(inbox)
-        .name("orbit-agent model forwarder")
+        .custom_inbox_prefix(orbit_proto::subject::inbox(node))
+        .name(orbit_proto::identity::side_client(
+            node,
+            orbit_proto::identity::MODEL_FORWARDER,
+        ))
         .ping_interval(Duration::from_secs(5))
         .retry_on_initial_connect()
         .event_callback(move |event| {

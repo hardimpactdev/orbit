@@ -480,6 +480,7 @@ async fn report(state: &TestState, installed: &[&str]) {
                 unsettled: Default::default(),
                 revoking: false,
                 ssh_ports: None,
+                boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
                 wireguard_listen_port: None,
                 applied: None,
             }),
@@ -2627,11 +2628,13 @@ impl OnBus {
     ) -> (Client, [Serving; 2]) {
         let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
         let client = bus.enroll(state, "n").await;
+        let id = crate::live_bus::identity("n").await;
+        let calls = subjects::to_node(&id, subjects::RPC);
         let agent = self.clone();
-        let subject = subjects::to_node("n", subjects::ORDER);
+        let subject = subjects::to_node(&id, subjects::ORDER);
         let serving = client.serve_calls(&subject, move |request| {
             let now = Utc::now().timestamp();
-            let order = Order::verify(&request.payload, hub.as_bytes(), "n", now);
+            let order = Order::verify(&request.payload, hub.as_bytes(), &id, now);
             let agent = agent.clone();
             async move {
                 let order = order?;
@@ -2666,8 +2669,7 @@ impl OnBus {
         });
         let serving = tokio::time::timeout(LIMIT, serving).await.unwrap().unwrap();
         let agent = self.clone();
-        let subject = subjects::to_node("n", subjects::RPC);
-        let asked = client.serve_calls(&subject, move |request| {
+        let asked = client.serve_calls(&calls, move |request| {
             let agent = agent.clone();
             async move {
                 Ok(serde_json::to_vec(&agent.asked(&request.payload))

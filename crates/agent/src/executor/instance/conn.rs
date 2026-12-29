@@ -4156,6 +4156,16 @@ pub(super) mod tests {
             server.env("CONN_QUIC", value);
         }
         let mut server = server.spawn().unwrap();
+        // `spawn` returns while the kernel still sets the new program up, and its environment reads as empty until then.
+        let environment = format!("/proc/{}/environ", server.id());
+        let started = std::time::Instant::now();
+        while std::fs::read(&environment).unwrap().is_empty() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the process never got its environment"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         // A function, not a file on `PATH`: a parallel test's fork can hold a new file open for writing, and the shell
         // then skips it as busy and asks the host's own `systemctl`.
         let stub = format!("systemctl() {{ echo {}; }}", server.id());

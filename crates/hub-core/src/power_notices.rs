@@ -294,6 +294,7 @@ mod tests {
             .await
             .unwrap();
         let host = idb::get(id).await.unwrap().unwrap().node;
+        let host = crate::testing::wire(&host).await;
         let message = crate::node_requests::test_message(
             subject::power(&state.subject_prefix, &host),
             Some("_INBOX.other.abc"),

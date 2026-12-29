@@ -905,14 +905,19 @@ fn check_agent_rekey_eligible(node: &db::Node) -> ApiResult<()> {
 async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
     find_node(&node).await?;
     let _claim = claim_node_operation(&state, std::slice::from_ref(&node)).await?;
-    let (updated, nats_seed) = super::transaction(async || {
+    let (updated, nats_seed, wire) = super::transaction(async || {
         ensure_no_running_node_operation(&node).await?;
         let current = find_node(&node).await?;
         check_agent_rekey_eligible(&current)?;
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
         db::set_nats_key(&node, &nats_key).await?;
         let updated = find_node(&node).await?;
-        Ok((updated, nats_seed))
+        let wire = db::node_wire::of(&node).await?;
+        Ok((
+            updated,
+            nats_seed,
+            wire.ok_or_else(|| ApiError::not_found("Node not found."))?,
+        ))
     })
     .await?;
     // The node's seal key is gone; its next state put records the one its agent holds now.
@@ -920,11 +925,11 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     state.node_states.forget(&node);
     // Connections admitted with the old key keep their JWTs until they expire. End them now: the old key no longer
     // passes the auth callout, so only the agent holding the new seed reconnects.
-    if let Err(error) = nats_auth::disconnect_node(&state, &node).await {
+    if let Err(error) = nats_auth::disconnect_node(&state, &wire).await {
         tracing::warn!(%node, %error, "disconnecting the node's NATS connections after a key rotation failed");
     }
     bus_link::changed(&state, "a node's new key").await;
-    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
+    if let Err(error) = crate::presence::purge_node_state(&state, &wire.ever()).await {
         tracing::warn!(%node, %error, "purging the node's state key after a key rotation failed");
     }
     let tools = db::tools::list(&updated.name).await?;
@@ -969,6 +974,7 @@ async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller
     let n = find_node(&caller.node).await?;
     let ip = n.wireguard_ip.clone().unwrap_or_else(|| n.host.clone());
     Ok(data(json!({
+        "id": n.id.to_string(),
         "node": n.name,
         "ip": ip,
         "platform": n.platform,
@@ -1035,22 +1041,25 @@ async fn self_enroll(
     let reenroll = bool_flags(&body, &["reenroll"])?[0];
     let node_name = caller.node.clone();
     let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name)).await?;
-    let (updated, nats_seed, rotated_key) = super::transaction(async || {
+    let (updated, nats_seed, rotated) = super::transaction(async || {
         ensure_no_running_node_operation(&node_name).await?;
         let current = find_node(&node_name).await?;
         check_self_enroll_platform(&current)?;
         check_self_enrollment(&state, &caller, &current, reenroll).await?;
-        let rotated_key = current.nats_key.is_some();
+        let rotated = match current.nats_key {
+            Some(_) => db::node_wire::of(&node_name).await?,
+            None => None,
+        };
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
         db::enable_node_agent(&node_name, &nats_key).await?;
         let updated = find_node(&node_name).await?;
-        Ok((updated, nats_seed, rotated_key))
+        Ok((updated, nats_seed, rotated))
     })
     .await?;
     state.presence.forget(&node_name);
     state.node_states.forget(&node_name);
-    if rotated_key {
-        if let Err(error) = nats_auth::disconnect_node(&state, &node_name).await {
+    if let Some(wire) = rotated {
+        if let Err(error) = nats_auth::disconnect_node(&state, &wire).await {
             tracing::warn!(
                 node = %node_name,
                 %error,
@@ -1058,7 +1067,7 @@ async fn self_enroll(
             );
         }
         bus_link::changed(&state, "a node that enrolled again").await;
-        if let Err(error) = crate::presence::purge_node_state(&state, &node_name).await {
+        if let Err(error) = crate::presence::purge_node_state(&state, &wire.ever()).await {
             tracing::warn!(
                 node = %node_name,
                 %error,
@@ -1073,6 +1082,7 @@ async fn self_enroll(
     Ok(with_credentials(
         StatusCode::OK,
         json!({
+            "id": updated.id.to_string(),
             "node": updated.name,
             "ip": ip,
             "platform": updated.platform,
@@ -1104,7 +1114,7 @@ async fn bus_certificate(
     let unavailable = |why| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "bus.unavailable", why);
     let Extension(ConnectInfo(peer)) = peer.ok_or_else(refused)?;
     let Json(request) = body?;
-    if request.node != caller.node {
+    if request.node != db::node_ids::require(&caller.node).await?.to_string() {
         return Err(refused());
     }
     let certified = bus_link::certify(&state, &request, peer.ip(), Utc::now())
@@ -2146,6 +2156,8 @@ mod tests {
         who.assert_ok();
         let who_json: serde_json::Value = who.json();
         assert_eq!(who_json["data"]["node"], "mac-op");
+        let mac = crate::db::node_ids::require("mac-op").await.unwrap();
+        assert_eq!(who_json["data"]["id"], mac.to_string());
         assert_eq!(who_json["data"]["ip"], "10.44.0.42");
         assert_eq!(who_json["data"]["platform"], "macos");
         assert_eq!(who_json["data"]["agent"], false);
@@ -2177,6 +2189,12 @@ mod tests {
             enrolled.assert_ok();
             let enrolled_json: serde_json::Value = enrolled.json();
             assert_eq!(enrolled_json["data"]["node"], name);
+            let id = crate::db::node_ids::require(name)
+                .await
+                .unwrap()
+                .to_string();
+            assert_eq!(enrolled_json["data"]["id"], id);
+            assert_eq!(crate::db::node_wire::token(name).await.unwrap(), Some(id));
             assert_eq!(enrolled_json["data"]["agent"], true);
             assert_eq!(enrolled_json["data"]["nats_url"], "nats://127.0.0.1:4222");
             assert_eq!(enrolled_json["data"]["hub_public_key"], hub_key);
@@ -2221,7 +2239,15 @@ mod tests {
             (answer.status().as_u16(), answer.json(), kept)
         };
         let now = chrono::Utc::now().timestamp();
-        let own = Certify::sign(&key, "beast", TLS_KEY, now);
+        let id = async |name: &str| {
+            crate::db::node_ids::require(name)
+                .await
+                .unwrap()
+                .to_string()
+        };
+        let (beast, other) = (&*id("beast").await, &*id("other").await);
+        let nobody = &*orbit_hub_core::node_id::NodeId::new().to_string();
+        let own = Certify::sign(&key, beast, TLS_KEY, now);
 
         let (status, body, _) = ask(&own, 5).await;
         assert_eq!(
@@ -2244,30 +2270,32 @@ mod tests {
         let refused = [
             ("another node's address", own.clone(), 6),
             (
-                "another node's name",
-                Certify::sign(&key, "other", TLS_KEY, now),
+                "another node's identity",
+                Certify::sign(&key, other, TLS_KEY, now),
                 5,
             ),
             (
-                "another node's name and address",
-                Certify::sign(&key, "other", TLS_KEY, now),
+                "another node's identity and address",
+                Certify::sign(&key, other, TLS_KEY, now),
                 6,
             ),
             (
                 "another key",
-                Certify::sign(&stranger, "beast", TLS_KEY, now),
+                Certify::sign(&stranger, beast, TLS_KEY, now),
                 5,
             ),
             (
                 "an old request",
-                Certify::sign(&key, "beast", TLS_KEY, now - 3600),
+                Certify::sign(&key, beast, TLS_KEY, now - 3600),
                 5,
             ),
             (
                 "an unknown node",
-                Certify::sign(&key, "nobody", TLS_KEY, now),
+                Certify::sign(&key, nobody, TLS_KEY, now),
                 5,
             ),
+            // The bus knows no names, also of a node that still has one on NATS.
+            ("its name", Certify::sign(&key, "beast", TLS_KEY, now), 5),
             ("another TLS key", changed(|r| r.public_key.push('\n')), 5),
             ("another time", changed(|r| r.issued_at += 1), 5),
             ("no signature", changed(|r| r.signature.clear()), 5),
@@ -2282,7 +2310,7 @@ mod tests {
             (status, body["error"]["code"].as_str()),
             (403, Some("peer.identity_unknown"))
         );
-        let garbled = Certify::sign(&key, "beast", "no key", now);
+        let garbled = Certify::sign(&key, beast, "no key", now);
         let (status, body, _) = ask(&garbled, 5).await;
         assert_eq!(
             (status, body["error"]["code"].as_str()),
@@ -2296,7 +2324,7 @@ mod tests {
         let hub = orbit_proto::bulk::parse_hub_key(&hub).unwrap();
         let certified: Certified = serde_json::from_value(body["data"].clone()).unwrap();
         assert!(certified.verify(&hub, &own, now));
-        assert!(!certified.verify(&hub, &Certify::sign(&key, "other", TLS_KEY, now), now));
+        assert!(!certified.verify(&hub, &Certify::sign(&key, other, TLS_KEY, now), now));
         assert_eq!(certified.endpoints, ["quic://10.44.0.6:4470"]);
         assert!(
             crate::db::bus_access::certified_at("beast")

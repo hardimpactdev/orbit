@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use laravel::config::Env;
-use orbit_hub_core::db::{hub_names, node_ids::upgrade};
+use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire};
 use orbit_hub_core::node_id::NodeId;
 use rusqlite::{Connection, types::Value};
 
@@ -280,12 +280,15 @@ pub(super) fn undo(path: &Path) {
         connection
             .schema()
             .without_foreign_key_constraints(async |tx| {
+                node_wire::undo(tx).await?;
                 upgrade::undo(tx).await?;
-                tx.query("DELETE FROM migrations WHERE migration = ?1")
-                    .bind(upgrade::MIGRATION)
-                    .statement()
-                    .await
-                    .map(drop)
+                for migration in [node_wire::MIGRATION, upgrade::MIGRATION] {
+                    tx.query("DELETE FROM migrations WHERE migration = ?1")
+                        .bind(migration)
+                        .statement()
+                        .await?;
+                }
+                Ok(())
             })
             .await
             .unwrap();

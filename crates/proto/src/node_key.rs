@@ -110,7 +110,7 @@ pub fn verify(public: &str, message: &[u8], signature: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Certify {
-    /// The node's name.
+    /// The identity of the node.
     pub node: String,
     /// The key to certify, a PEM `PUBLIC KEY`.
     pub public_key: String,

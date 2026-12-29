@@ -245,11 +245,11 @@ pub struct OfflineCommand {
     pub run: fn(Connection, Vec<OsString>) -> BoxFuture<'static, laravel::Result<String>>,
 }
 
-/// A TCP port of a node that an extension's services answer on over `WireGuard`, and who uses it. A strict node opens it to
-/// them alone.
+/// A TCP port of a node that an extension's services answer on, and who uses it. A strict node opens it to them alone: over
+/// `WireGuard`, or on the network of the [host](Self::host) they dial.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeExposure {
-    /// The node that answers.
+    /// The node that answers: its name, or the [host](Self::host) its consumers dial.
     pub node: String,
     /// What answers there, such as `node-exporter`: 1 to 30 lowercase letters, digits and inner hyphens.
     pub service: &'static str,
@@ -259,6 +259,40 @@ pub struct NodeExposure {
     pub consumers: Vec<String>,
     /// Whether the Hub itself uses it.
     pub hub: bool,
+}
+
+impl NodeExposure {
+    /// The host its consumers dial, when [`node`](Self::node) is one: an IPv4 address, or a DNS name with its final dot.
+    /// A node's name has no dot. The Hub opens the port on the node that each consumer reaches at that host, as the
+    /// private DNS answers it, and nowhere for a host outside the fleet. A name that a Route serves on that port opens
+    /// nothing: the Route has its web access.
+    #[must_use]
+    pub fn host(&self) -> Option<&str> {
+        self.node.contains('.').then_some(&*self.node)
+    }
+}
+
+/// A TCP port that an extension still has to reach from the Hub to clean up. It admits nobody but the Hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupExposure {
+    /// The node that answers, as in [`NodeExposure::node`].
+    pub node: String,
+    /// What answers there, as in [`NodeExposure::service`].
+    pub service: &'static str,
+    /// The port the Hub dials.
+    pub port: u16,
+}
+
+impl From<CleanupExposure> for NodeExposure {
+    fn from(cleanup: CleanupExposure) -> Self {
+        Self {
+            node: cleanup.node,
+            service: cleanup.service,
+            port: cleanup.port,
+            consumers: Vec::new(),
+            hub: true,
+        }
+    }
 }
 
 /// A Hub-local job scheduled by an extension.
@@ -392,6 +426,13 @@ pub trait Extension: Send + Sync + 'static {
         &'a self,
         _nodes: &'a [NodeFacts],
     ) -> BoxFuture<'a, HostResult<Vec<NodeExposure>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// The node ports the Hub still has to reach to finish this extension's cleanup, from its own records. The Hub asks
+    /// whether the switch is on or off, as often as for [`Self::node_exposures`]. An answer leaves out what is cleaned
+    /// up. After an error the nodes keep what they have.
+    fn cleanup_exposures(&self) -> BoxFuture<'_, HostResult<Vec<CleanupExposure>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 

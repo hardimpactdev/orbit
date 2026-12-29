@@ -275,7 +275,7 @@ pub struct Records {
     unresolved: Vec<UnresolvedListener>,
     conn_servers: BTreeSet<String>,
     ports: HubPorts,
-    extensions: Vec<(&'static str, orbit_extension::NodeExposure)>,
+    extensions: Vec<(Reason, orbit_extension::NodeExposure)>,
     /// What the private DNS answers. None while the fleet has no VPN.
     names: Option<Names>,
     held: Vec<Held>,
@@ -293,8 +293,8 @@ impl Records {
     ///
     /// # Errors
     ///
-    /// When a record does not read, or an enabled extension cannot say what it uses: an incomplete answer would close what
-    /// it leaves out.
+    /// When a record does not read, or an extension cannot say what it uses: an incomplete answer would close what it leaves
+    /// out.
     pub async fn load(state: &AppState, planned: Option<Cluster>) -> Result<Self, JobError> {
         // One transaction, so that the records fit each other. The extensions answer about the same nodes, once.
         let read = db::transaction(async |_| Self::read(state, Fleet::load(planned).await?).await);
@@ -679,14 +679,10 @@ impl Records {
         })
     }
 
-    /// How a connection to `port` of `node` over WireGuard ends: at a container that publishes it there, or at the node. A
-    /// container that publishes it on another address leaves this one to a listener of the node.
-    fn path(&self, node: &str, port: u16) -> Path {
-        let published = self.node(node).and_then(|node| {
-            let at = node.wireguard_ip.as_deref()?;
-            self.publishes(node, at, port)
-        });
-        match published {
+    /// How a connection to `port` of `node` at its address `at` ends: at a container that publishes it there, or at the
+    /// node. A container that publishes it on another address leaves this one to a listener of the node.
+    fn path(&self, node: &Node, at: &str, port: u16) -> Path {
+        match self.publishes(node, at, port) {
             Some(_) => Path::Docker,
             None => Path::Host,
         }
@@ -706,24 +702,32 @@ impl Records {
         }
     }
 
-    /// The connection from the node of a Route to its `upstream`, when a Process of a node publishes that port at that
-    /// address, and the name of the Process.
-    fn proxied(&self, route_node: &str, upstream: &str) -> Option<(Opening, &str)> {
-        let url: url::Url = upstream.parse().ok()?;
-        let host = self.resolve(route_node, url.host_str()?)?;
-        // The proxy's own host, whatever a record calls its address.
-        if host.is_loopback() {
+    /// The node that `consumer` reaches at `host`, an address or a name, and its address there. None for a host outside the
+    /// fleet.
+    fn reached(&self, consumer: &str, host: &str) -> Option<(&Node, Ipv4Addr)> {
+        let address = self.resolve(consumer, host)?;
+        // The consumer's own host, whatever a record calls its address.
+        if address.is_loopback() {
             return None;
         }
-        let port = url.port_or_known_default()?;
-        let at = host.to_string();
+        let at = address.to_string();
         let mut there = self
             .at(&at)
-            .filter(|node| self.reaches(route_node, node, &at));
+            .filter(|node| self.reaches(consumer, node, &at));
         // Two nodes at one address on one LAN: no record says which of them answers.
         let (node, None) = (there.next()?, there.next()) else {
             return None;
         };
+        Some((node, address))
+    }
+
+    /// The connection from the node of a Route to its `upstream`, when a Process of a node publishes that port at that
+    /// address, and the name of the Process.
+    fn proxied(&self, route_node: &str, upstream: &str) -> Option<(Opening, &str)> {
+        let url: url::Url = upstream.parse().ok()?;
+        let port = url.port_or_known_default()?;
+        let (node, address) = self.reached(route_node, url.host_str()?)?;
+        let at = address.to_string();
         let published = self.publishes(node, &at, port)?;
         let opening = self.way(route_node, node, (PROCESS, &at, port), Path::Docker)?;
         Some((opening, &published.process))
@@ -1181,17 +1185,16 @@ fn conn_server(records: &Records, node: &Node) -> Vec<Entry> {
         .collect()
 }
 
-/// What the enabled extensions declare.
+/// What the extensions declare: the enabled ones for their services, and all of them for their cleanup.
 fn extensions(records: &Records, node: &Node) -> Vec<Entry> {
     records
         .extensions
         .iter()
-        .filter(|(_, declared)| declared.node == node.name)
-        .flat_map(|(slug, declared)| {
-            let reason = record(format!("extension {slug}"));
+        .flat_map(|(reason, declared)| {
             records
                 .extension_openings(declared)
                 .into_iter()
+                .filter(|opening| opening.node == node.name)
                 .map(move |opening| (opening, reason.clone()))
         })
         .collect()
@@ -1201,15 +1204,24 @@ impl Records {
     /// One opening for each consumer that an extension names, the Hub's own node included when it asks for it.
     fn extension_openings(&self, declared: &orbit_extension::NodeExposure) -> Vec<Opening> {
         let hub = self.hub.as_ref().filter(|_| declared.hub);
-        declared
-            .consumers
-            .iter()
-            .chain(hub)
+        let consumers = declared.consumers.iter().chain(hub);
+        if let Some(host) = declared.host() {
+            let endpoint = (declared.service, host, declared.port);
+            return consumers
+                .filter_map(|consumer| self.endpoint(consumer, endpoint))
+                .collect();
+        }
+        let Some(node) = self.node(&declared.node) else {
+            return Vec::new();
+        };
+        let at = node.wireguard_ip.as_deref();
+        let path = at.map_or(Path::Host, |at| self.path(node, at, declared.port));
+        consumers
             .map(|consumer| Opening {
                 consumer: Some(consumer.clone()),
-                path: self.path(&declared.node, declared.port),
+                path,
                 ..everyone(
-                    &declared.node,
+                    &node.name,
                     declared.service,
                     Zone::Wireguard,
                     declared.port,
@@ -1217,6 +1229,50 @@ impl Records {
                 )
             })
             .collect()
+    }
+
+    /// The way of `consumer` to the service it dials at `host`. None where a Route serves that name on `port`: that is the
+    /// web access of its node.
+    fn endpoint(
+        &self,
+        consumer: &str,
+        (service, host, port): (&str, &str, u16),
+    ) -> Option<Opening> {
+        let (node, address) = self.reached(consumer, host)?;
+        if self.serves_route(node, host, port) {
+            return None;
+        }
+        let at = address.to_string();
+        let path = self.path(node, &at, port);
+        self.way(consumer, node, (service, &at, port), path)
+    }
+
+    /// Whether the Caddy of `node` serves a Route for `host` on `port`: one of its own, or one it passes on to the node of
+    /// the Route.
+    fn serves_route(&self, node: &Node, host: &str, port: u16) -> bool {
+        let host = crate::vpn_zone::normalize(host);
+        let named = |route: &&Served| {
+            let domain = crate::vpn_zone::normalize(&route.domain);
+            match domain.strip_prefix("*.") {
+                Some(suffix) => host
+                    .split_once('.')
+                    .is_some_and(|(_, parent)| parent == suffix),
+                None => domain == host,
+            }
+        };
+        let passes_on = |to: &str| {
+            self.node(to).is_some_and(|to| {
+                web_peers(self, to)
+                    .iter()
+                    .any(|(from, _)| *from == node.name)
+            })
+        };
+        web_ports(self, node).contains(&(port, Protocol::Tcp))
+            && self
+                .routes
+                .iter()
+                .filter(named)
+                .any(|route| route.node == node.name || passes_on(&route.node))
     }
 }
 
@@ -1236,32 +1292,37 @@ fn held(records: &Records, node: &Node) -> Vec<Entry> {
         .collect()
 }
 
-/// Asks every enabled extension what its services use.
+/// Asks every enabled extension what its services use, and then every extension what its cleanup still has to reach: what a
+/// change takes out of the first answer meanwhile is in the second.
 async fn declared(
     state: &AppState,
     nodes: &[Node],
-) -> Result<Vec<(&'static str, orbit_extension::NodeExposure)>, JobError> {
-    let enabled = db::extensions::enabled().await.map_err(db_err)?;
-    if enabled.is_empty() {
-        return Ok(Vec::new());
-    }
-    let facts = crate::extension_host::node_facts(state, nodes.to_vec())
-        .await
-        .map_err(|e| JobError::coded(e.code, e.message))?;
+) -> Result<Vec<(Reason, orbit_extension::NodeExposure)>, JobError> {
     let registry = crate::extensions::registry();
+    let silent = |slug: &str, e: orbit_extension::Refusal| {
+        let message = format_args!("{slug} did not say what it uses: {}", e.message);
+        JobError::coded(e.code, message)
+    };
     let mut out = Vec::new();
-    for extension in enabled.iter().filter_map(|slug| registry.find(slug)) {
-        let declared = extension.node_exposures(&facts).await.map_err(|e| {
-            JobError::coded(
-                e.code,
-                format_args!(
-                    "{} did not say what it uses: {}",
-                    extension.slug(),
-                    e.message
-                ),
-            )
-        })?;
-        out.extend(declared.into_iter().map(|d| (extension.slug(), d)));
+    let enabled = db::extensions::enabled().await.map_err(db_err)?;
+    if !enabled.is_empty() {
+        let facts = crate::extension_host::node_facts(state, nodes.to_vec())
+            .await
+            .map_err(|e| JobError::coded(e.code, e.message))?;
+        for extension in enabled.iter().filter_map(|slug| registry.find(slug)) {
+            let slug = extension.slug();
+            let declared = extension.node_exposures(&facts).await;
+            let declared = declared.map_err(|e| silent(slug, e))?.into_iter();
+            let reason = record(format!("extension {slug}"));
+            out.extend(declared.map(|declared| (reason.clone(), declared)));
+        }
+    }
+    for extension in registry.iter() {
+        let slug = extension.slug();
+        let cleanup = extension.cleanup_exposures().await;
+        let cleanup = cleanup.map_err(|e| silent(slug, e))?.into_iter();
+        let reason = record(format!("cleanup of extension {slug}"));
+        out.extend(cleanup.map(|cleanup| (reason.clone(), cleanup.into())));
     }
     Ok(out)
 }

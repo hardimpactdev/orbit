@@ -18,7 +18,7 @@ use orbit_ai_forwarder::{
     AccessChange, AccessState, AccessUpdate, AccessVersion, HeldCredential, SealedRouter,
     access_changed, access_subject, access_updates,
 };
-use orbit_extension::{Host, HostResult, NodeFacts, Notice, Refusal};
+use orbit_extension::{Host, HostResult, NodeExposure, NodeFacts, Notice, Refusal};
 use orbit_hub_core::AppState;
 use orbit_hub_core::asks::Failure;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
@@ -27,9 +27,9 @@ use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
 use crate::{
-    collector::router_origin,
+    collector::{router_endpoint, router_origin},
     credentials::{InstanceCredentials, lock_key},
-    forwarding::{configured, linux_app_dev},
+    forwarding::{configured, forwards_models, linux_app_dev},
     lifecycle::database_error,
     router_keys::{self, Settled},
 };
@@ -127,9 +127,19 @@ impl NodeAccess {
             let payload = serde_json::to_vec(&update).map_err(|_| unavailable())?;
             let nats = host.nats()?;
             host.notify(Some(node), Notice::ModelAccess).await;
-            nats.publish(access_updates(host.subject_prefix(), node), payload.into())
+            // An agent that is moving to the node's identity asks for the complete state when it is back.
+            let Some(token) = orbit_hub_core::db::node_wire::token(node)
                 .await
-                .map_err(|_| unavailable())
+                .map_err(database_error)?
+            else {
+                return Ok(());
+            };
+            nats.publish(
+                access_updates(host.subject_prefix(), &token),
+                payload.into(),
+            )
+            .await
+            .map_err(|_| unavailable())
         };
         if let Err(error) = published.await {
             tracing::warn!(node, code = error.code, "model access update not sent");
@@ -464,6 +474,42 @@ pub(crate) fn holds_key(node: &NodeFacts) -> bool {
     linux_app_dev(node) || node.platform == "macos"
 }
 
+/// The router's port, for the Hub, which collects from it, and for the nodes that send model requests there: none before the
+/// setup has a client key. The keys beside the URL are never read.
+pub(crate) async fn exposures(
+    host: &dyn Host,
+    nodes: &[NodeFacts],
+) -> HostResult<Vec<NodeExposure>> {
+    let row = host
+        .database()?
+        .query("SELECT router_url, client_key IS NOT NULL FROM ai_router_setups WHERE id = 1")
+        .select_one()
+        .await
+        .map_err(database_error)?;
+    let Some(row) = row else {
+        return Ok(Vec::new());
+    };
+    let url: String = row.try_get(0).map_err(database_error)?;
+    let serves_models: bool = row.try_get(1).map_err(database_error)?;
+    let senders = if serves_models { nodes } else { &[] };
+    Ok(exposure(&url, senders).into_iter().collect())
+}
+
+fn exposure(url: &str, nodes: &[NodeFacts]) -> Option<NodeExposure> {
+    let (node, port) = router_endpoint(url)?;
+    Some(NodeExposure {
+        node,
+        service: crate::SLUG,
+        port,
+        consumers: nodes
+            .iter()
+            .filter(|sender| forwards_models(sender))
+            .map(|sender| sender.name.clone())
+            .collect(),
+        hub: true,
+    })
+}
+
 fn unavailable() -> Refusal {
     Refusal::new(
         503,
@@ -495,6 +541,43 @@ mod tests {
             max_concurrent_vms: 2,
             task_instances: None,
             task_slots: None,
+        }
+    }
+
+    #[test]
+    fn the_router_port_opens_to_the_nodes_that_forward_models_and_the_hub() {
+        let named = |name: &str, platform: &str, roles: &[&str]| {
+            let mut node = node(platform, roles);
+            node.name = name.into();
+            node
+        };
+        let nodes = [
+            named("router", "linux", &["app-prod"]),
+            named("dev", "linux", &["app-dev"]),
+            named("mac", "macos", &[]),
+        ];
+        let open = |node: &str, port| {
+            Some(NodeExposure {
+                node: node.into(),
+                service: "ai-router",
+                port,
+                consumers: vec!["dev".into(), "mac".into()],
+                hub: true,
+            })
+        };
+        // Only the host and the port of the URL. The Hub finds the node there.
+        for (url, expected) in [
+            ("http://10.44.0.9:8317", open("10.44.0.9", 8317)),
+            (
+                "http://Router.fleet.test:8317/v8/management",
+                open("router.fleet.test.", 8317),
+            ),
+            ("https://ai.example.test", open("ai.example.test.", 443)),
+            // Not the name of a node.
+            ("http://router:8317", open("router.", 8317)),
+            ("http://[2001:db8::9]:8317", None),
+        ] {
+            assert_eq!(exposure(url, &nodes), expected, "{url}");
         }
     }
 

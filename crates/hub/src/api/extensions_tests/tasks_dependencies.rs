@@ -556,6 +556,8 @@ async fn live_nats_tasks_instance_dependencies_round_trip_through_the_agent_rpc(
         db::insert_node(NODE, "10.44.0.42", &["app-dev".to_owned()], now).await.unwrap();
         let seal = Arc::new(orbit_proto::seal::SealKey::generate());
         db::record_seal_key(NODE, &seal.public()).await.unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        db::node_wire::test_legacy(NODE, None).await;
         let instance = instances::insert(&instances::NewInstance {
             project_id: project, node: NODE.into(), worker_node: None, name: "work".into(), branch: Some("work".into()),
             root: None, domain: None, source_instance_id: None, environment: Default::default(),

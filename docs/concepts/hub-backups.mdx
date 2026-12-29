@@ -53,6 +53,8 @@ A restored Hub knows only the access that existed when the backup was taken. A n
 
 Before you reopen normal access to a restored Hub, reapply by hand every revocation, grant change and credential rotation made after the restored backup's time. Until you do, a revoked identity can reach the Hub again. Keep a record of these changes outside the Hub so you can replay them.
 
+A backup from before nodes had identities gives every node a new one. An agent that moved to its former identity since is then refused (`nats.identity_refused` in the Hub's log): enroll that node again. A later backup keeps the identities, and an agent that moved after it was made moves again by itself.
+
 ## Keys to keep off the Hub
 
 A backup is useless without the keys that decrypt it and the secrets the restored Hub needs to start. Keep each of these in escrow, independent of the Hub host and of each other's storage:

@@ -96,6 +96,12 @@ impl IpcState {
         self.saved.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    /// The agent stored the node's identity `id`.
+    pub(super) fn moved(&self, id: &str) {
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        saved.node_id = Some(id.to_owned());
+    }
+
     fn nats_clone(&self) -> Option<NatsHandle> {
         self.nats_handle.read().ok().and_then(|g| g.clone())
     }
@@ -657,11 +663,34 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, Ip
             .await
             .map_err(|e| format!("panic: {e}"))?
         }
+        "enroll" => {
+            let mut req = req;
+            name_identity(&state, &mut req).await?;
+            tokio::task::spawn_blocking(move || handle_sync(&state, &req))
+                .await
+                .map_err(|e| format!("panic: {e}"))?
+                .map_err(IpcError::from)
+        }
         _ => tokio::task::spawn_blocking(move || handle_sync(&state, &req))
             .await
             .map_err(|e| format!("panic: {e}"))?
             .map_err(IpcError::from),
     }
+}
+
+/// Adds the node's identity to an enrollment that names none, as an earlier Orbit.app asks for it: the Hub says it to the
+/// node's own address. A Hub from before identities knows none, and the agent then is its name.
+async fn name_identity(state: &IpcState, req: &mut IpcRequest) -> Result<(), String> {
+    let asks = req.params["node_id"].is_null() && state.saved_clone().node.is_none();
+    let Some(node) = req.params["node"].as_str().filter(|_| asks) else {
+        return Ok(());
+    };
+    let address = super::nats::wireguard_ip(&state.wireguard).map(std::net::IpAddr::V4);
+    let hub = orbit_agent::conn_guest::register::HUB_URL;
+    if let Some(id) = orbit_agent::identity::whoami(hub, address, node).await? {
+        req.params["node_id"] = json!(id);
+    }
+    Ok(())
 }
 
 fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
@@ -700,6 +729,15 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                         .ok_or("params.hub_public_key must be the Hub's public key")?,
                 ),
             };
+            let node_id = match &req.params["node_id"] {
+                Value::Null => None,
+                id => Some(
+                    id.as_str()
+                        .filter(|id| orbit_proto::identity::is_node_id(id))
+                        .ok_or("params.node_id must be the node's UUID")?
+                        .to_owned(),
+                ),
+            };
             let account = host::resolve_unprivileged_user(user)?;
             let updated = {
                 let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
@@ -708,6 +746,7 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 }
                 let updated = SavedConfig {
                     node: Some(node.clone()),
+                    node_id,
                     nats_url: Some(nats_url),
                     subject_prefix: Some(subject_prefix),
                     primary_user: Some(account.name),
@@ -734,6 +773,7 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 auto_maintain: enabled,
                 // The config file has the last word on it.
                 hub_public_key: None,
+                node_id: None,
                 ..saved.clone()
             };
             *saved = config::save_settings(&state.state_dir, updated, || Ok(()))?;
@@ -1039,6 +1079,36 @@ mod tests {
             assert_eq!(after.nats_url.as_deref(), Some("nats://hub.orbit"));
             assert_eq!(after.hub_public_key.as_ref(), key, "{held:?} {named:?}");
             assert_eq!(*enrolled.borrow(), Some(after));
+        }
+    }
+
+    /// An enrollment stores the identity it names, and nothing for one that is none.
+    #[test]
+    fn an_enrollment_stores_the_nodes_identity() {
+        let id = "7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11";
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        for (named, stored) in [
+            (Value::Null, Some(None)),
+            (json!(id), Some(Some(id))),
+            (json!("mac"), None),
+            (json!(7), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = state(dir.path());
+            let params = json!({"node": "mac", "node_id": named, "nats_url": "nats://hub.orbit",
+                "nats_seed": seed, "primary_user": "daemon"});
+            let method = "enroll".into();
+            let answer = handle_sync(&state, &IpcRequest { method, params });
+            let after = config::load(&state.state_dir).unwrap();
+            let Some(expected) = stored else {
+                assert!(!answer.unwrap_err().contains(&seed));
+                assert_eq!(after, SavedConfig::default());
+                assert!(!config::nats_key_path(&state.state_dir).exists());
+                continue;
+            };
+            answer.unwrap();
+            assert_eq!(after.node_id.as_deref(), expected);
+            assert_eq!(after.node.as_deref(), Some("mac"));
         }
     }
 

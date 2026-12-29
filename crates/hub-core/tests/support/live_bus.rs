@@ -133,7 +133,8 @@ impl LiveBus {
             db::record_seal_key(node, &sealed).await.unwrap();
         }
         let now = Utc::now();
-        let request = Certify::sign(&key, node, &own.public_key_pem(), now.timestamp());
+        let id = identity(node).await;
+        let request = Certify::sign(&key, &id, &own.public_key_pem(), now.timestamp());
         let record = db::get_node(node).await.unwrap().unwrap();
         let peer = record.wireguard_ip.unwrap().parse().unwrap();
         let certified = bus_link::certify(state, &request, peer, now).await.unwrap();
@@ -162,6 +163,11 @@ impl LiveBus {
         })
         .unwrap()
     }
+}
+
+/// Who the node called `node` is on the bus.
+pub async fn identity(node: &str) -> String {
+    db::node_ids::require(node).await.unwrap().to_string()
 }
 
 /// Waits until `reached`, for at most 20 seconds.

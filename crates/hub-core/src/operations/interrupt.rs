@@ -12,6 +12,7 @@ use super::{
     conn, instances, kind,
     kinds::{self, firewall, schedules, tools},
 };
+use crate::AppState;
 use crate::db::{
     self, Operation, conn as cdb, databases as ddb, firewall as fdb, routes as rdb,
     schedules as sdb, tools as tdb,
@@ -45,8 +46,10 @@ pub const RESTORE_CODE: &str = "operation.interrupted_by_database_restore";
 
 /// After a Hub database restore: the records each Operation the restore ended had captured (a Route `removing`, a
 /// role `pending`) take the state its failure path leaves, as after a restart, so none stays busy. Runs once per
-/// Operation: the restore leaves its `finished_at` empty, and this records it.
-pub async fn release_restored() -> db::Result<()> {
+/// Operation: the restore leaves its `finished_at` empty, and this records it. The nodes' firewalls come first: whether one is
+/// ahead of the backup depends on the records as that has them.
+pub async fn release_restored(state: &AppState) -> db::Result<()> {
+    crate::firewall::snapshot::take_up_restored(state).await?;
     for op in db::unreleased_restored_operations(RESTORE_CODE).await? {
         tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "releasing an Operation the database restore ended");
         release(&op).await?;
@@ -419,7 +422,10 @@ mod tests {
     /// gives the Route back its previous status, so a retry is admitted, and records the release so no later
     /// startup touches the Route again.
     #[laravel::test(app = crate::testing::testing)]
-    async fn a_startup_releases_the_routes_a_database_restore_left_removing() {
+    async fn a_startup_releases_the_routes_a_database_restore_left_removing(
+        app: laravel::Application,
+    ) {
+        let state = crate::testing::state(&app).await;
         let now = Utc::now();
         db::insert_node("prod", "10.0.0.7", &[], now).await.unwrap();
         let id = rdb::insert(
@@ -455,7 +461,7 @@ mod tests {
         .await
         .unwrap();
 
-        release_restored().await.unwrap();
+        release_restored(&state).await.unwrap();
 
         assert_eq!(rdb::get(id).await.unwrap().unwrap().status, "active");
         assert!(
@@ -471,7 +477,7 @@ mod tests {
 
         // A later removal is not the restored Operation's: another startup leaves it alone.
         rdb::set_status(id, "removing", now).await.unwrap();
-        release_restored().await.unwrap();
+        release_restored(&state).await.unwrap();
         assert_eq!(rdb::get(id).await.unwrap().unwrap().status, "removing");
     }
 

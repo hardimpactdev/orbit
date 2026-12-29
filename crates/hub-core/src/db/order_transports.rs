@@ -234,6 +234,20 @@ pub async fn open(operation: Uuid) -> Result<Vec<Open>> {
     .collect()
 }
 
+/// Whether an Operation that has not ended sent an order to `node` over NATS. It may send it again, or go on with what it left.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn open_on_nats(node: crate::node_id::NodeId) -> Result<bool> {
+    let open = sql("SELECT EXISTS (SELECT 1 FROM order_transports t
+             JOIN operations o ON o.id = substr(t.order_id, 1, instr(t.order_id, '.') - 1)
+             WHERE t.node = ?1 AND t.transport = 'nats' AND o.status IN ('queued', 'running'))")?
+    .bind(node.to_string())
+    .scalar::<bool>()
+    .await?;
+    Ok(open.unwrap_or(false))
+}
+
 /// How many of [`unfinished`] are for `node`.
 ///
 /// # Errors

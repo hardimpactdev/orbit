@@ -265,37 +265,31 @@ fn copy_nats_user(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// A restore does not turn the nodes' firewalls back. Paths that Operations opened or closed since the backup gave a node higher
-/// numbers, which the Hub would take for somebody else's. So it keeps the numbers of each node whose policy is otherwise the one
-/// in the backup, and sends the next one without those paths. After any other change, such as a revoked rule, the node stays
-/// ahead: the backup must not undo that.
+/// A restore does not turn the nodes' firewalls back. Notes for each node the higher number that the stopped Hub gave it. The
+/// restored one decides at its start whether it goes on from there or leaves the node to an operator
+/// (`firewall::snapshot::take_up_restored`).
 fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let has = |schema: &str| {
         tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('nodes', ?1) WHERE name = 'firewall_recorded')",
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('nodes', ?1) WHERE name = 'firewall_ahead')",
             [schema],
             |row| row.get::<_, bool>(0),
         )
     };
     if has("live")? && has("main")? {
-        // A digest that is not of the row's own revision says nothing: an earlier release gave that number.
+        // A policy that is not of the row's own revision says nothing: an earlier release gave that number. Nor does a node
+        // that waits for a rule change, or holds something its Hub never sent it.
         tx.execute_batch(
-            "UPDATE main.nodes SET firewall_revision = l.firewall_revision, firewall_digest = l.firewall_digest,
-                 firewall_exposures = l.firewall_exposures, firewall_recorded = l.firewall_recorded
+            "UPDATE main.nodes SET firewall_ahead = NULL;
+             UPDATE main.nodes SET firewall_ahead = json_object(
+                 'revision', l.firewall_revision, 'digest', l.firewall_digest,
+                 'exposures', substr(l.firewall_exposures, instr(l.firewall_exposures, ' ') + 1),
+                 'peer_addresses', json(l.firewall_peer_addresses),
+                 'recorded', substr(l.firewall_recorded, instr(l.firewall_recorded, ' ') + 1))
              FROM live.nodes l
              WHERE l.id = nodes.id AND l.firewall_revision > nodes.firewall_revision
-               AND nodes.firewall_change IS NULL AND l.firewall_change IS NULL
-               AND nodes.firewall_conflict = 0 AND l.firewall_conflict = 0
-               AND nodes.firewall_peer_addresses IS l.firewall_peer_addresses
-               AND nodes.firewall_recorded GLOB nodes.firewall_revision || ' *'
-               AND l.firewall_recorded GLOB l.firewall_revision || ' *'
-               AND substr(nodes.firewall_recorded, instr(nodes.firewall_recorded, ' '))
-                 = substr(l.firewall_recorded, instr(l.firewall_recorded, ' '));
-             INSERT INTO main.firewall_revisions (node, revision, digest)
-             SELECT r.node, r.revision, r.digest FROM live.firewall_revisions r
-             JOIN live.nodes l ON l.id = r.node JOIN main.nodes n ON n.id = r.node
-             WHERE n.firewall_revision = l.firewall_revision AND n.firewall_digest = l.firewall_digest
-             ON CONFLICT (node, revision) DO NOTHING;",
+               AND l.firewall_change IS NULL AND l.firewall_conflict = 0
+               AND l.firewall_recorded GLOB l.firewall_revision || ' *';",
         )?;
     }
     Ok(())
@@ -620,6 +614,12 @@ mod tests {
         Opened,
         /// It closes one, and a grant is revoked as well.
         Revoked,
+        /// It closes one, and a grant is revoked that the backup has and the node had yet to hear of.
+        Withdrawn,
+        /// The first Operation opens its paths: the backup has none.
+        First,
+        /// It closes one while it installs a role, which the backup has under way.
+        Installing,
     }
 
     /// The backup is taken while the Hub serves, so it holds the paths of the Operations that run then. None of them runs again.
@@ -633,12 +633,15 @@ mod tests {
     async fn a_restore_ends_the_paths_of_a_node_that_went_on_since() {
         restored(Since::Closed).await;
         restored(Since::Opened).await;
+        restored(Since::First).await;
+        restored(Since::Installing).await;
     }
 
     /// A policy that somebody decided since the backup is not the backup's to undo: an operator has to.
     #[tokio::test]
     async fn a_restore_leaves_a_node_with_another_policy_as_it_is() {
         restored(Since::Revoked).await;
+        restored(Since::Withdrawn).await;
     }
 
     async fn restored(since: Since) {
@@ -646,7 +649,7 @@ mod tests {
         use orbit_hub_core::firewall::exposures::{Opening, Records, refresh};
         use orbit_hub_core::firewall::fake;
         use orbit_hub_core::operations::interrupt;
-        use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
+        use orbit_proto::firewall::exposure::{Path, Protocol, Source, Zone};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live.db");
@@ -656,7 +659,12 @@ mod tests {
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
         let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
         let held = || agent.firewall("data", |f| f.held.clone()).unwrap();
-        let ports = || -> Vec<u16> { held().exposures.iter().map(|e| e.port.get()).collect() };
+        // The ways of `dev`; what a role opens is for everyone.
+        let ports = || -> Vec<u16> {
+            let exposures = held().exposures.into_iter();
+            let named = exposures.filter(|e| e.source != Source::Any);
+            named.map(|e| e.port.get()).collect()
+        };
         let reports = async |state: &crate::AppState| {
             let report = fake::report(state, "data");
             let now = chrono::Utc::now();
@@ -695,29 +703,49 @@ mod tests {
                 db::record_seal_key("data", &agent.seal_key("data")).await?;
                 agent.keep_firewall("data", fake::Node::default());
                 let serving = orbit_hub_core::testing::SERVING_NODE;
-                db::access::add_grant("dev", serving, now).await?;
+                if since == Since::Revoked {
+                    db::access::add_grant("dev", serving, now).await?;
+                }
+                if since == Since::Installing {
+                    db::set_role("data", "ingress", "pending", now).await?;
+                }
                 starts(&state).await;
-                let op = operations::record("dev", "proof.path", serde_json::json!({})).await?;
-                let both = [opening("cache", 5432), opening("database", 5433)];
-                held_paths::hold(op.id, &both).await?;
                 refresh(&state).await;
-                assert_eq!(ports(), [5432, 5433]);
+                let installs = orbit_hub_core::operations::kind::ROLE_ADD;
+                let role = serde_json::json!({"role": "ingress"});
+                let op = match since {
+                    Since::Installing => operations::record("data", installs, role).await?,
+                    _ => operations::record("dev", "proof.path", serde_json::json!({})).await?,
+                };
+                let both = [opening("cache", 5432), opening("database", 5433)];
+                if since != Since::First {
+                    held_paths::hold(op.id, &both).await?;
+                    refresh(&state).await;
+                    assert_eq!(ports(), [5432, 5433]);
+                }
+                if since == Since::Withdrawn {
+                    db::access::add_grant("dev", serving, now).await?;
+                }
                 snapshot_with_keys(&target, ["test app key", "test seed"])
                     .await
                     .unwrap();
                 let backup = held().revision;
                 let left = match since {
                     Since::Nothing => vec![5432, 5433],
-                    Since::Closed | Since::Revoked => {
-                        held_paths::close(op.id, "cache").await?;
-                        vec![5433]
+                    Since::First => {
+                        held_paths::hold(op.id, &both).await?;
+                        vec![5432, 5433]
                     }
                     Since::Opened => {
                         held_paths::hold(op.id, &[opening("later", 5434)]).await?;
                         vec![5432, 5433, 5434]
                     }
+                    _ => {
+                        held_paths::close(op.id, "cache").await?;
+                        vec![5433]
+                    }
                 };
-                if since == Since::Revoked {
+                if matches!(since, Since::Revoked | Since::Withdrawn) {
                     db::access::remove_grant("dev", serving).await?;
                 }
                 refresh(&state).await;
@@ -742,7 +770,8 @@ mod tests {
         let count = "SELECT count(*) FROM firewall_held_paths";
         let database = open_database(&path).unwrap();
         let count: i64 = database.query_row(count, [], |row| row.get(0)).unwrap();
-        assert_eq!(count, 2, "the backup holds them");
+        let backed_up = if since == Since::First { 0 } else { 2 };
+        assert_eq!(count, backed_up, "what the backup holds");
         database.close().unwrap();
 
         for start in 1..=2 {
@@ -750,7 +779,9 @@ mod tests {
             app.scope(async || {
                 let state = app.resolve::<crate::AppState>().await;
                 starts(&state).await;
-                interrupt::release_restored().await?;
+                // The node reports before the Hub looked at what it got since.
+                reports(&state).await;
+                interrupt::release_restored(&state).await?;
                 assert_eq!(held_paths::list().await?, [], "{since:?} {start}");
                 operations::resume(&state).await?;
                 let records = Records::load(&state, None).await.unwrap();
@@ -760,11 +791,11 @@ mod tests {
                 refresh(&state).await;
                 reports(&state).await;
                 let node = db::get_node("data").await?.unwrap();
-                if since == Since::Revoked {
+                if matches!(since, Since::Revoked | Since::Withdrawn) {
                     assert_eq!(held(), before, "{start}");
                     assert!(node.firewall.conflict, "{start}");
                 } else {
-                    assert_eq!(ports(), Vec::<u16>::new(), "{since:?} {start}");
+                    assert_eq!(held().exposures, [], "{since:?} {start}");
                     assert!(held().revision > before.revision);
                     assert!(!node.firewall.conflict, "{since:?} {start}");
                 }

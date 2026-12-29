@@ -1027,7 +1027,8 @@ async fn update_node(
         reconcile(state.clone(), renamed.clone());
     }
     if name.is_some()
-        && let Err(error) = crate::nats_auth::disconnect_node(state, &current.name).await
+        && let Some(wire) = db::node_wire::of(&renamed).await?
+        && let Err(error) = crate::nats_auth::disconnect_node(state, &wire).await
     {
         tracing::warn!(
             node = %current.name,
