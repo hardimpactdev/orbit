@@ -42125,6 +42125,8 @@
               "url",
               "commit",
               "state",
+              "is_draft",
+              "in_merge_queue",
               "checks"
             ],
             "properties": {
@@ -42150,6 +42152,20 @@
                 ],
                 "description": "The pull request's state at the Hub's last observation; always `merged` for a task with `merged_at`. Null while the Hub has not observed this pull request in the Project's current repository."
               },
+              "is_draft": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether the pull request was a draft at the Hub's last observation. Always false for a closed or merged pull request and for a task with `merged_at`. Null while `state` is null."
+              },
+              "in_merge_queue": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether the pull request was in GitHub's merge queue at the Hub's last observation: false only when GitHub said that it is not. Always false for a closed or merged pull request and for a task with `merged_at`. Null while `state` is null, and for an open pull request whose membership was never read or the last read could not tell. Never derived from `checks`."
+              },
               "checks": {
                 "type": [
                   "string",
@@ -42164,7 +42180,7 @@
                 "description": "The combined result of the pull request's checks at the Hub's last observation; null when unknown or when it has none."
               }
             },
-            "description": "The task's published pull request, or null. Reads never ask GitHub, so `state` and `checks` can be as old as the Hub's last observation."
+            "description": "The task's published pull request, or null. Reads never ask GitHub, so `state`, `is_draft`, `in_merge_queue` and `checks` can be as old as the Hub's last observation."
           },
           "objectives": {
             "type": "array",
@@ -46925,6 +46941,8 @@
               "url",
               "commit",
               "state",
+              "is_draft",
+              "in_merge_queue",
               "checks"
             ],
             "properties": {
@@ -46950,6 +46968,20 @@
                 ],
                 "description": "The pull request's state at the Hub's last observation; always `merged` for a task with `merged_at`. Null while the Hub has not observed this pull request in the Project's current repository."
               },
+              "is_draft": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether the pull request was a draft at the Hub's last observation. Always false for a closed or merged pull request and for a task with `merged_at`. Null while `state` is null."
+              },
+              "in_merge_queue": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether the pull request was in GitHub's merge queue at the Hub's last observation: false only when GitHub said that it is not. Always false for a closed or merged pull request and for a task with `merged_at`. Null while `state` is null, and for an open pull request whose membership was never read or the last read could not tell. Never derived from `checks`."
+              },
               "checks": {
                 "type": [
                   "string",
@@ -46964,7 +46996,7 @@
                 "description": "The combined result of the pull request's checks at the Hub's last observation; null when unknown or when it has none."
               }
             },
-            "description": "The task's published pull request, or null. Reads never ask GitHub, so `state` and `checks` can be as old as the Hub's last observation."
+            "description": "The task's published pull request, or null. Reads never ask GitHub, so `state`, `is_draft`, `in_merge_queue` and `checks` can be as old as the Hub's last observation."
           },
           "last_admission_refusal": {
             "type": [

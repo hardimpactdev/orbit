@@ -258,10 +258,22 @@ async fn the_linked_pull_request_shows_only_its_own_observation(_app: Applicatio
                 .unwrap();
         }
         let shown = show(id).await.unwrap();
+        let draft = if state.is_null() {
+            Value::Null
+        } else {
+            json!(false)
+        };
+        // Nothing read the merge queue here, so it is known only for an ended pull request.
+        let queued = if state == "open" {
+            Value::Null
+        } else {
+            draft.clone()
+        };
         assert_eq!(
             shown["pull_request"],
             json!({"number": pull, "url": format!("https://github.com/acme/shop/pull/{pull}"),
-                   "commit": HEAD, "state": state, "checks": checks})
+                   "commit": HEAD, "state": state, "checks": checks,
+                   "is_draft": draft, "in_merge_queue": queued})
         );
         assert_eq!(shown["line_diff"], lines, "#{pull}");
     }
@@ -307,14 +319,124 @@ async fn a_switched_repository_hides_the_old_observation_at_once(_app: Applicati
         let show = read(reader, tasks[index]).await.unwrap();
         for shown in [&show, &full["data"][1 - index], &summary["data"][1 - index]] {
             let number = index + 1;
+            let ended = if state.is_null() {
+                Value::Null
+            } else {
+                json!(false)
+            };
             assert_eq!(
                 shown["pull_request"],
                 json!({"number": number, "url": format!("https://github.com/acme/shop/pull/{number}"),
-                       "commit": HEAD, "state": state, "checks": null})
+                       "commit": HEAD, "state": state, "checks": null,
+                       "is_draft": ended, "in_merge_queue": ended})
             );
             assert_eq!(shown["line_diff"], Value::Null);
         }
     }
+}
+
+/// `state`, `is_draft` and `in_merge_queue` of each task, which the list, the summary and the task read must agree on.
+async fn flags(reader: Reader<'_>, tasks: &[i64]) -> Vec<Value> {
+    let full = page(reader, json!({})).await;
+    let summary = page(reader, json!({"view": "summary"})).await;
+    let mut all = Vec::new();
+    for id in tasks {
+        let shown = read(reader, *id).await.unwrap()["pull_request"].clone();
+        for list in [&full, &summary] {
+            let rows = list["data"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["id"] == *id).unwrap();
+            assert_eq!(row["pull_request"], shown, "task {id}");
+        }
+        let fields = shown.as_object().unwrap();
+        assert!(fields.contains_key("is_draft") && fields.contains_key("in_merge_queue"));
+        all.push(json!([
+            shown["state"],
+            shown["is_draft"],
+            shown["in_merge_queue"]
+        ]));
+    }
+    all
+}
+
+#[laravel::test(app = app)]
+async fn every_read_shows_the_observed_draft_and_merge_queue_state(_app: Application) {
+    projects().await;
+    run("INSERT INTO pr_sources (project_id, repository_id, repository) VALUES (1, 500, 'acme/shop')").await;
+    // #3 was never read, #4 and #5 keep what was known before a failed read. The rows of #6 to #8 are behind.
+    run("INSERT INTO pull_requests (project_id, repository_id, number, url, state, checks_state, is_draft, in_merge_queue, merge_queue_error, synced_at) VALUES
+        (1, 500, 1, 'https://github.com/acme/shop/pull/1', 'open', 'passing', 1, 0, NULL, '2026-12-02'),
+        (1, 500, 2, 'https://github.com/acme/shop/pull/2', 'open', 'pending', 0, 1, NULL, '2026-12-04'),
+        (1, 500, 3, 'https://github.com/acme/shop/pull/3', 'open', 'pending', 0, NULL, NULL, '2026-12-02'),
+        (1, 500, 4, 'https://github.com/acme/shop/pull/4', 'open', 'passing', 0, 1, 'refused', '2026-12-02'),
+        (1, 500, 5, 'https://github.com/acme/shop/pull/5', 'open', 'passing', 1, 0, 'refused', '2026-12-02'),
+        (1, 500, 6, 'https://github.com/acme/shop/pull/6', 'merged', 'passing', 1, 1, NULL, '2026-12-02'),
+        (1, 500, 7, 'https://github.com/acme/shop/pull/7', 'closed', 'passing', 1, NULL, 'refused', '2026-12-02'),
+        (1, 500, 8, 'https://github.com/acme/shop/pull/8', 'open', 'passing', 1, 1, NULL, '2026-12-02')").await;
+    let mut tasks = Vec::new();
+    // Nothing observed #9 and #10.
+    for pull in 1..=10 {
+        let id = created(1).await;
+        publication(id, "acme/shop", pull).await;
+        tasks.push(id);
+    }
+    run("UPDATE tasks SET merged_at = '2026-12-01 10:00:00+00:00' WHERE number IN (8, 10)").await;
+    let host = fake("awake").await;
+    let reader = Reader {
+        host: &*host,
+        caller: &orbit_extension::testing::caller("operator"),
+    };
+    let mut expected = vec![
+        json!(["open", true, false]),
+        json!(["open", false, true]),
+        json!(["open", false, null]),
+        json!(["open", false, null]),
+        json!(["open", true, null]),
+        json!(["merged", false, false]),
+        json!(["closed", false, false]),
+        json!(["merged", false, false]),
+        json!([null, null, null]),
+        json!(["merged", false, false]),
+    ];
+    assert_eq!(flags(reader, &tasks).await, expected);
+
+    // An error about other pull requests makes no row unknown. A list refused as a whole does, for the rows read before it.
+    run("UPDATE pr_sources SET merge_queue_error = 'left out'").await;
+    assert_eq!(flags(reader, &tasks).await, expected);
+    run("UPDATE pr_sources SET merge_queue_refused_at = '2026-12-03'").await;
+    expected[0] = json!(["open", true, null]);
+    assert_eq!(flags(reader, &tasks).await, expected);
+}
+
+#[laravel::test(app = app)]
+async fn a_switched_repository_shares_no_draft_or_merge_queue_state(_app: Application) {
+    projects().await;
+    run("INSERT INTO pr_sources (project_id, repository_id, repository) VALUES (1, 500, 'acme/shop')").await;
+    run("INSERT INTO pull_requests (project_id, repository_id, number, url, state, is_draft, in_merge_queue) VALUES
+        (1, 500, 1, 'https://github.com/acme/shop/pull/1', 'open', 1, 1)").await;
+    let old = created(1).await;
+    publication(old, "acme/shop", 1).await;
+    let new = created(1).await;
+    publication(new, "acme/new", 1).await;
+    let host = fake("awake").await;
+    let reader = Reader {
+        host: &*host,
+        caller: &orbit_extension::testing::caller("operator"),
+    };
+    let unknown = json!([null, null, null]);
+    let read = async || flags(reader, &[old, new]).await;
+    assert_eq!(read().await, [json!(["open", true, true]), unknown.clone()]);
+
+    // The source still names the old repository.
+    run("UPDATE projects SET repository_identity = 'github.com/acme/new' WHERE id = 1").await;
+    assert_eq!(read().await, [unknown.clone(), unknown.clone()]);
+
+    // The new repository's own #1 is observed, and the old row is still there.
+    run("UPDATE pr_sources SET repository_id = 600, repository = 'acme/new' WHERE project_id = 1")
+        .await;
+    assert_eq!(read().await, [unknown.clone(), unknown.clone()]);
+    run("INSERT INTO pull_requests (project_id, repository_id, number, url, state, is_draft, in_merge_queue) VALUES
+        (1, 600, 1, 'https://github.com/acme/new/pull/1', 'open', 0, 0)").await;
+    assert_eq!(read().await, [unknown, json!(["open", false, false])]);
 }
 
 /// 1237 tokens, with 600 cached input tokens inside the 1000.
