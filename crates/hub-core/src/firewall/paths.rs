@@ -17,6 +17,7 @@ use super::exposures::{EndpointNode, Opening, Records};
 use super::snapshot;
 use crate::AppState;
 use crate::db::held_paths;
+use crate::db::routes::Route;
 use crate::operations::{self, JobError, db_err};
 
 /// A strict node does not let a connection through that an Operation is about to use, or did not say so.
@@ -116,28 +117,25 @@ pub async fn open_access(
     open_by(state, records, openings, Vec::new()).await
 }
 
-/// Opens what the Caddy of `node` needs before it gets a new or changed Route: its way to the `upstream` and, for a `public`
-/// Route, its own web ports from everywhere. An upstream on the node itself, or outside the fleet, needs nothing.
+/// Opens what the Caddy of a Route's node needs before it gets the new or changed `route`: its way to the upstream and, for a
+/// public Route, its own web ports from everywhere. An upstream on the node itself, or outside the fleet, needs nothing.
 ///
 /// # Errors
 ///
-/// As [`open`]. An upstream port that no Process publishes is not opened, so a strict node has to admit `node` there already.
-pub async fn open_route(
-    state: &AppState,
-    node: &str,
-    public: bool,
-    upstream: Option<&str>,
-) -> Result<(), JobError> {
+/// As [`open`]. An upstream port that no Process publishes is not opened, so a strict node has to admit the Route's node there
+/// already.
+pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let (mut openings, unopened) = proxy(&records, node, upstream);
-    if public {
-        openings.extend(records.public_web(node));
+    let (mut openings, unopened) = proxy(&records, &route.node, [route]);
+    if route.publication == "public" {
+        openings.extend(records.public_web(&route.node));
     }
     open_by(state, records, openings, unopened).await
 }
 
-/// [`open_route`] on `to` for the public Routes to `upstreams` that move there from `from`, all at once. Until the relocation
-/// ended `from` keeps its way to them: it serves them until the switch, and withdraws them after it.
+/// [`open_route`] on `to` for the public `routes` that move there from `from`, all at once. The web ports of `to` count without a
+/// Route too: it is about to be the way in. Until the relocation ended `from` keeps its way to the upstreams: it serves the
+/// Routes until the switch, and withdraws them after it.
 ///
 /// # Errors
 ///
@@ -146,25 +144,37 @@ pub async fn open_moving_routes(
     state: &AppState,
     from: &str,
     to: &str,
-    upstreams: &[&str],
+    routes: &[Route],
 ) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let (used, _) = proxy(&records, from, upstreams.iter().copied());
+    let (used, _) = proxy(&records, from, routes);
     keep(state, used).await?;
-    let (mut openings, unopened) = proxy(&records, to, upstreams.iter().copied());
+    let (mut openings, unopened) = proxy(&records, to, routes);
     openings.extend(records.public_web(to));
     open_by(state, records, openings, unopened).await
 }
 
-/// The ways of the proxy on `node` to `upstreams`: those that the records of its Routes give, and those that something else has
-/// to give.
+/// The ways of the proxy on `node` to the upstreams of `routes`: those that the records of the Routes give, and those that
+/// something else has to give.
 fn proxy<'a>(
     records: &Records,
     node: &str,
-    upstreams: impl IntoIterator<Item = &'a str>,
+    routes: impl IntoIterator<Item = &'a Route>,
 ) -> (Vec<Opening>, Vec<Opening>) {
     let (mut openings, mut unopened) = (Vec::new(), Vec::new());
-    for upstream in upstreams {
+    for route in routes {
+        let Some(upstream) = route.upstream.as_deref() else {
+            continue;
+        };
+        // A restricted proxy has a TLS name of its own and dials its upstream as it is.
+        let member = match route.restricted_proxy {
+            None => records.member_behind(node, upstream),
+            Some(_) => None,
+        };
+        if let Some(member) = member {
+            unopened.push(member);
+            continue;
+        }
         openings.extend(records.upstream(node, upstream));
         unopened.extend(records.unrecorded_upstream(node, upstream));
     }

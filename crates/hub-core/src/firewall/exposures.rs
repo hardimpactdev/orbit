@@ -17,6 +17,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
+use orbit_proto::cluster::is_production_host;
 use orbit_proto::firewall::exposure::{
     ADMIN_SET, Destination, Exposure, Path, Protocol, Source, Zone,
 };
@@ -32,6 +33,7 @@ use crate::db::held_paths::{self, Held};
 use crate::db::websockets::{NodeRecord, UnresolvedListener};
 use crate::db::{self, Node, sql};
 use crate::operations::attach::REVERB_PORT;
+use crate::operations::cluster_routes::member_upstream;
 use crate::operations::{JobError, db_err};
 use crate::vpn_zone::{Answer, Zone as Names};
 
@@ -275,6 +277,8 @@ pub struct Records {
     unresolved: Vec<UnresolvedListener>,
     conn_servers: BTreeSet<String>,
     ports: HubPorts,
+    /// Where the Routers still dial the members whose changed addresses they did not take yet, by member.
+    applied_upstreams: BTreeMap<String, String>,
     extensions: Vec<(Reason, orbit_extension::NodeExposure)>,
     /// What the private DNS answers. None while the fleet has no VPN.
     names: Option<Names>,
@@ -446,6 +450,10 @@ impl Records {
                 .map(|server| server.node)
                 .collect(),
             ports: state.firewall_ports,
+            applied_upstreams: db::clusters::applied_lan_upstreams(None)
+                .await?
+                .into_iter()
+                .collect(),
             extensions: Vec::new(),
             names,
             held: held_paths::list().await?,
@@ -737,6 +745,32 @@ impl Records {
         let published = self.publishes(node, &at, port)?;
         let opening = self.way(route_node, node, (PROCESS, &at, port), Path::Docker)?;
         Some((opening, &published.process))
+    }
+
+    /// The way of a Cluster's Router to the member that serves the private production name in `upstream`. The private DNS
+    /// answers the Router its own address there, but its Caddy dials the member itself ([`orbit_proto::cluster::Proxy`]). None
+    /// for any other proxy or name.
+    pub(super) fn member_behind(&self, route_node: &str, upstream: &str) -> Option<Opening> {
+        let url: url::Url = upstream.parse().ok()?;
+        let host = url.host_str()?;
+        if !is_production_host(url.scheme() == "https", host) {
+            return None;
+        }
+        // As the Router's own configuration, a wildcard does not count.
+        let mut named = self.routes.iter().filter(|route| !route.public);
+        let owner = &named.find(|route| route.domain == host)?.node;
+        let routes = |cluster: &&Cluster| {
+            let mut routers = cluster.router.iter().chain(&cluster.retiring_router);
+            cluster.nodes.contains(owner) && routers.any(|router| router == route_node)
+        };
+        self.fleet.clusters.iter().find(routes)?;
+        let member = self.node(owner).filter(|_| owner != route_node)?;
+        let dialled = match self.applied_upstreams.get(owner) {
+            Some(applied) => applied.clone(),
+            None => member_upstream(self.node(route_node)?, member)?,
+        };
+        let (at, port) = dialled.rsplit_once(':')?;
+        Some(self.dials(route_node, member, at, port.parse().ok()?))
     }
 
     /// The way from the node of a Route to its `upstream` that the record of the Route gives: to the port of a Process.

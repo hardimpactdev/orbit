@@ -293,11 +293,8 @@ pub(super) async fn publish_routes(
     i: &Instance,
 ) -> Result<Option<String>, JobError> {
     let routes = rdb::for_instance(i.id).await.map_err(db_err)?;
-    let ids: Vec<i64> = routes
-        .iter()
-        .filter(|r| r.status == "pending")
-        .map(|r| r.id)
-        .collect();
+    let pending: Vec<&rdb::Route> = routes.iter().filter(|r| r.status == "pending").collect();
+    let ids: Vec<i64> = pending.iter().map(|r| r.id).collect();
     let member = routes
         .iter()
         .any(|r| r.publication == "private" && matches!(r.status.as_str(), "pending" | "active"))
@@ -306,6 +303,9 @@ pub(super) async fn publish_routes(
     if ids.is_empty() {
         cluster.refresh().await?;
         return Ok(None);
+    }
+    for route in pending {
+        orbit_hub_core::firewall::paths::open_route(state, route).await?;
     }
     crate::api::routes::converge_step(state, &i.node, &ids, None, "publish")
         .await

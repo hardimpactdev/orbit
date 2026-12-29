@@ -2,9 +2,10 @@
 use super::JobError;
 use crate::{
     AppState,
-    db::clusters,
+    db::{Node, clusters},
     locks::{Claim, Key, ResourceKind},
 };
+use orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT;
 use std::collections::BTreeMap;
 
 fn db_error(err: laravel::Error) -> JobError {
@@ -14,6 +15,19 @@ fn db_error(err: laravel::Error) -> JobError {
         "Could not read or record Cluster routing.",
     )
 }
+/// Where a Cluster's Router reaches the sites of `member`: at its LAN address when both have one, else at its WireGuard address,
+/// on the member's own HTTPS port, a `caddy_https_port` override included. None when it has no such address.
+#[must_use]
+pub fn member_upstream(router: &Node, member: &Node) -> Option<String> {
+    let lan = member.lan_ip.as_deref().filter(|_| router.lan_ip.is_some());
+    let host = lan.or(member.wireguard_ip.as_deref())?;
+    let port = member.settings.caddy_https_port;
+    Some(format!(
+        "{host}:{}",
+        port.unwrap_or(DEFAULT_CADDY_HTTPS_PORT)
+    ))
+}
+
 /// Serializes private Route publication with other Route changes and Router cutovers.
 pub struct RouteChanges<'a> {
     state: &'a AppState,

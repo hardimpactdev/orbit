@@ -66,6 +66,10 @@ sequenceDiagram
     %%> What it does:
     %%> - journals the result, publishes the receipt on `orbit.agent.{node}.receipts`, then acknowledges the order
     N-->>G: Deliver receipt
+    Note over G: Open the web ports of the node for a public Route<br/>to everyone, over TCP and UDP
+    %%> What it does:
+    %%> - a node with strict access has to report that they are open, otherwise the clone fails with `firewall.path_not_open` and goes to the rollback below: Caddy never gets the Route
+    %%> - a private Route opens nothing to the internet
     G->>N: Publish the Route<br/>route.caddy_converge · orbit.agent.{node}.orders
     %%> What it does:
     %%> - sends the node's Routes (`<op>.route.caddy-converge.0`); the agent loads Caddy's whole configuration through its admin socket, and the production Route answers 503 until the first release, with TLS per the Route rules

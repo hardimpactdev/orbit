@@ -1137,12 +1137,6 @@ async fn start_update_with_cache(
     Ok(op)
 }
 
-/// Opens the way of the Route's node to its upstream, and a public Route's web ports, before Caddy gets the Route.
-async fn open_way(state: &AppState, route: &Route) -> Result<(), JobError> {
-    let public = route.publication == "public";
-    paths::open_route(state, &route.node, public, route.upstream.as_deref()).await
-}
-
 enum Change {
     Create,
     Update {
@@ -1200,7 +1194,7 @@ impl Change {
 
     /// Sends the in-flight candidate while SQLite still holds the previous Route and Instance values.
     async fn publish(self, state: &AppState, route: Route) -> Result<PublishedRoute, JobError> {
-        if let Err(error) = open_way(state, &route).await {
+        if let Err(error) = paths::open_route(state, &route).await {
             self.fail_create(&route).await?;
             return Err(error);
         }
@@ -1710,6 +1704,7 @@ async fn cache_token_rotate(
         move |s| async move {
             let mut candidate = route.clone();
             candidate.edge_cache_purge_token = Some(encrypted.clone());
+            paths::open_route(&s, &candidate).await?;
             let caddy =
                 converge_step(&s, &candidate.node, &[], Some(&candidate), "forward").await?;
             Ok((candidate.id, candidate.domain, encrypted, caddy))

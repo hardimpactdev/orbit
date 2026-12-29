@@ -55,7 +55,7 @@ impl Dial {
     /// The private production hostname to use for both Host and TLS SNI.
     pub fn production_host(&self) -> Option<&str> {
         let (host, _) = self.address.rsplit_once(':')?;
-        (self.tls && host.ends_with(".prod")).then_some(host)
+        orbit_proto::cluster::is_production_host(self.tls, host).then_some(host)
     }
 
     /// Whether this TLS dial targets an IP literal (which cannot carry a DNS name for SNI).

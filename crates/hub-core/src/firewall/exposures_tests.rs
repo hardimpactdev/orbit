@@ -2156,3 +2156,100 @@ async fn a_number_from_an_earlier_release_carries_no_exposures(app: Application)
     let held = agent.firewall("data", |f| f.held.clone()).unwrap();
     assert!(!held.source_sets.is_empty());
 }
+
+/// Which member a Cluster's Router dials for a private production name, as its configuration says: at the LAN address when both have
+/// one, on the member's own port, and at the former address until the Router took the new one.
+#[laravel::test(app = app)]
+async fn a_router_dials_the_member_behind_a_production_name(app: Application) {
+    let state = crate::testing::state(&app).await;
+    let now = Utc::now();
+    let fields = Fields {
+        name: "production".into(),
+        tld: None,
+    };
+    let cluster = db::clusters::insert(&fields, now).await.unwrap();
+    for (name, last) in [("router", 10), ("shops", 11), ("former", 12)] {
+        node(name, last, &["app-prod"]).await;
+        db::clusters::add_member(cluster, name, now).await.unwrap();
+    }
+    let settings = orbit_proto::RoleSettings {
+        caddy_https_port: Some(8443),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("shops", &settings)
+        .await
+        .unwrap();
+    let router = async |name: Option<&str>, retiring: Option<&str>| {
+        let status = name.map(|_| "active");
+        db::clusters::set_router(cluster, name, status, retiring, State::Active, now)
+            .await
+            .unwrap();
+    };
+    router(Some("router"), None).await;
+    for (domain, node, publication) in [
+        ("shop.prod", "shops", "private"),
+        ("*.wild.prod", "shops", "private"),
+        ("shop.test", "shops", "private"),
+        ("public.prod", "shops", "public"),
+        ("own.prod", "router", "private"),
+    ] {
+        route(domain, node, publication, Some("http://127.0.0.1:9000")).await;
+    }
+    let dials = async |from: &str, upstream: &str| {
+        let records = Records::load(&state, None).await.unwrap();
+        let opening = records.member_behind(from, upstream)?;
+        let from = records.sources(&opening).map_err(|_| ());
+        assert!(from.is_err() || records.opens(&opening));
+        let at = opening.at.unwrap().to_string();
+        Some((opening.node, at, opening.port, from.is_ok()))
+    };
+    let shops = |at: &str, there: bool| Some(("shops".to_owned(), at.to_owned(), 8443, there));
+    assert_eq!(
+        dials("router", "https://shop.prod").await,
+        shops("10.44.0.11", true)
+    );
+    // The Router replaces the whole dial, so the port in the URL does not count.
+    let ported = dials("router", "https://shop.prod:9443").await;
+    assert_eq!(ported, shops("10.44.0.11", true));
+    for other in [
+        "http://shop.prod",
+        "https://a.wild.prod",
+        "https://shop.test",
+        "https://public.prod",
+        "https://own.prod",
+        "https://unknown.prod",
+        "https://10.44.0.11",
+    ] {
+        assert_eq!(dials("router", other).await, None, "{other}");
+    }
+    assert_eq!(dials("former", "https://shop.prod").await, None);
+    // A retiring Router keeps its configuration until it is withdrawn.
+    router(Some("router"), Some("former")).await;
+    let retiring = dials("former", "https://shop.prod").await;
+    assert_eq!(retiring, shops("10.44.0.11", true));
+
+    lan("shops", 40).await;
+    assert_eq!(
+        dials("router", "https://shop.prod").await,
+        shops("10.44.0.11", true)
+    );
+    lan("router", 30).await;
+    assert_eq!(
+        dials("router", "https://shop.prod").await,
+        shops("192.168.6.40", true)
+    );
+    let former = Some("192.168.6.41:8443");
+    let (old, new) = (Some("192.168.6.41"), Some("192.168.6.40"));
+    db::clusters::record_lan_refresh(cluster, "shops", old, new, former, now)
+        .await
+        .unwrap();
+    // The member no longer has the address that the Router still dials.
+    assert_eq!(
+        dials("router", "https://shop.prod").await,
+        shops("192.168.6.41", false)
+    );
+
+    // Without a Router each name answers its member itself.
+    router(None, None).await;
+    assert_eq!(dials("router", "https://shop.prod").await, None);
+}

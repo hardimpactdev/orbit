@@ -39,6 +39,7 @@ sequenceDiagram
     Note over GW: Open the proxy's way to the upstream<br/>and a public Route's web ports
     %%> What it does:
     %%> - finds the upstream's node by its address in the serving node's own Cluster, or by the address the private DNS answers the serving node for a name; an upstream on the serving node itself, an external host and a name the private DNS does not know need nothing
+    %%> - a private production name (`https://<name>.prod`) on the Router of the Cluster that serves it: its Caddy dials the member behind the name, so that member has to admit the Router on its own HTTPS port, a `caddy_https_port` override included
     %%> - opens the port of a Node Process to the serving node and, for a `public` Route only, the serving node's web ports to everyone, over TCP and UDP
     %%> - each of these nodes with strict access has to report the firewall revision that lets the connection through, and an operator's deny comes first
     %%> - a port that no Node Process publishes is never opened: a node with strict access needs an operator's allow or another exposure for it

@@ -1,6 +1,7 @@
 //! Publishes the GitHub App webhook as a managed public Route.
 
 use chrono::Utc;
+use orbit_hub_core::firewall::paths;
 use orbit_hub_core::state::{GitHubWebhookCleanup, GitHubWebhookRoute};
 use orbit_proto::action;
 use serde_json::json;
@@ -8,7 +9,7 @@ use serde_json::json;
 use super::{
     ApiError, ApiResult, CreateBody, DestroyBody, ExtensionRoute, Route, RouteOwner,
     create_operation, db_err, destroy_operation, ensure_route_free, find,
-    guard_ingress_route_addition, kind, open_way, require_active, serving_node, site,
+    guard_ingress_route_addition, kind, require_active, serving_node, site,
 };
 use crate::{
     AppState,
@@ -137,7 +138,7 @@ async fn apply_github_webhook_route(
     previous: &Route,
     candidate: &Route,
 ) -> JobResult {
-    open_way(state, candidate).await?;
+    paths::open_route(state, candidate).await?;
     let moved = previous.node != candidate.node;
     let _send = state
         .locks

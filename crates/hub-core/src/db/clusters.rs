@@ -564,12 +564,13 @@ pub async fn applied_lan_refresh_upstream(node: &str, upstream: Option<&str>) ->
     Ok(())
 }
 
-/// The upstreams the Router last applied for the Cluster's current members whose refresh is unfinished, by member.
-pub async fn applied_lan_upstreams(id: i64) -> Result<Vec<(String, String)>> {
+/// The upstreams the Router last applied for the current members of the Cluster, or of every one, whose refresh is unfinished, by
+/// member.
+pub async fn applied_lan_upstreams(id: Option<i64>) -> Result<Vec<(String, String)>> {
     sql(
         "SELECT (SELECT name FROM nodes WHERE id = r.node), r.applied_upstream FROM cluster_lan_refreshes r
          JOIN cluster_nodes m ON m.node = r.node AND m.cluster_id = r.cluster_id
-         WHERE r.cluster_id = ?1 AND r.applied_upstream IS NOT NULL ORDER BY (SELECT name FROM nodes WHERE id = r.node)",
+         WHERE (?1 IS NULL OR r.cluster_id = ?1) AND r.applied_upstream IS NOT NULL ORDER BY (SELECT name FROM nodes WHERE id = r.node)",
     )?
     .bind(id)
     .select()

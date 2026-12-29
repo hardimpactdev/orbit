@@ -80,6 +80,13 @@ pub struct Proxy {
     pub upstream: String,
 }
 
+/// Whether a site that proxies to `host` goes to a private production name. Its Caddy then sends that name as Host and TLS
+/// server name, and on the Router of the Cluster that serves the name it dials [`Proxy::upstream`] in place of the name's address.
+#[must_use]
+pub fn is_production_host(tls: bool, host: &str) -> bool {
+    tls && host.ends_with(".prod")
+}
+
 impl Proxy {
     /// The Host and TLS server name the Router sends the member.
     pub fn upstream_name(&self) -> String {

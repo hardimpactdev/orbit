@@ -1219,6 +1219,45 @@ async fn ingress_relocate_opens_the_web_ports_of_a_strict_target_first(app: Appl
     }
 }
 
+/// A role that moves before it has a Route still makes the target the way in, so its web ports have to be open.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_relocate_without_a_route_still_waits_for_the_web_ports(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    for (name, address, role) in [
+        ("source", "10.44.0.10", "ingress"),
+        ("target", "10.44.0.11", ""),
+    ] {
+        relocation_node(agent, name, address, role).await;
+        db::access::set_address(name, Some(address)).await.unwrap();
+    }
+    strict_node(&state, "target", "10.44.0.11").await;
+    refresh(&state).await;
+    let holds = async |node: &str| {
+        let role = db::get_role(node, "ingress").await.unwrap();
+        role.map(|role| role.status)
+    };
+    for protocol in ["tcp", "udp"] {
+        let deny = held_rule("target", "deny", ("443", protocol), "any").await;
+        let done = move_ingress(&state).await;
+        assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+        let error = done["error"].as_str().unwrap();
+        assert!(error.contains(&format!("denies 443/{protocol}")), "{error}");
+        assert_eq!(holds("source").await.as_deref(), Some("active"));
+        assert_eq!(holds("target").await, None);
+        db::firewall::delete(deny).await.unwrap();
+    }
+    let done = move_ingress(&state).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(holds("source").await, None);
+    assert_eq!(holds("target").await.as_deref(), Some("active"));
+    let mut runs = agent.runs().into_iter();
+    assert!(runs.all(|r| r.kind != action::ROUTE_CADDY_CHANGE));
+}
+
 /// The target already published the Routes when the relocation fails, in the same Hub or in the one that goes on with it. The
 /// source has its way to the upstream throughout, the target until it withdrew them.
 #[laravel::test(app = relocation_app::<false, false>)]
