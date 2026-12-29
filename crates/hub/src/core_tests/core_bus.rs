@@ -727,17 +727,33 @@ async fn a_live_log_ends_with_its_reader_its_node_or_the_bus(app: Application) {
     let _a = quiet_logs(&a, "a", "from a", &running).await;
     let _b = quiet_logs(&b, "b", "from b", &running).await;
 
-    let over_nats = async || {
+    // Each list of streams that a node got over NATS.
+    let over_nats = || {
         let runs = fake.runs().into_iter();
         let applied = runs.filter(|run| run.kind == orbit_proto::action::LOG_STREAMS_APPLY);
-        applied.map(|run| run.node).collect::<Vec<_>>()
+        let lists = applied.map(|mut run| (run.node, run.params["streams"].take()));
+        lists.collect::<Vec<_>>()
     };
+    let old = identity("old").await;
     let nats_log = open(&s, "old", json!({})).await;
-    assert_eq!(over_nats().await, ["old"]);
-    assert_eq!(s.log_streams.list(&identity("old").await).len(), 1);
-    drop(nats_log);
-    eventually(async || s.log_streams.list(&identity("old").await).is_empty()).await;
-    let nats_calls = over_nats().await;
+    let listed = s.log_streams.list(&old);
+    assert_eq!(listed.len(), 1);
+    let opened = ("old".to_owned(), json!(listed));
+    assert_eq!(over_nats(), std::slice::from_ref(&opened));
+    // The Hub forgets the stream first, and then tells the node. That order needs the Hub's one connection to its records, which is
+    // taken here, so it is still to come when the stream is gone.
+    db::transaction(async |_| {
+        drop(nats_log);
+        eventually(async || s.log_streams.list(&old).is_empty()).await;
+        assert_eq!(over_nats(), std::slice::from_ref(&opened));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let closed = ("old".to_owned(), json!([]));
+    eventually(async || over_nats().last() == Some(&closed)).await;
+    let nats_calls = over_nats();
+    assert_eq!(nats_calls, [opened, closed]);
 
     let mut left = open(&s, "a", json!({})).await;
     let mut stays = open(&s, "b", json!({})).await;
@@ -803,7 +819,7 @@ async fn a_live_log_ends_with_its_reader_its_node_or_the_bus(app: Application) {
         stays = open(&s, "b", json!({})).await;
         frame(&mut stays).await.unwrap();
     }
-    assert_eq!(over_nats().await, nats_calls);
+    assert_eq!(over_nats(), nats_calls);
 }
 
 /// How much each log of [`full_logs`] sent, by the number its source has.
