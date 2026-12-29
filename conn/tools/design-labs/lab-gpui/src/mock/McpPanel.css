@@ -65,14 +65,13 @@
   background: var(--native-successForeground, #54ae83);
   content: "";
 }
-.panel-bar .mcp-call-status {
-  display: flex;
-  flex: none;
-  gap: 8px;
-  font-variant-numeric: tabular-nums;
-}
-.mcp-call-status > span {
-  color: var(--native-errorForeground);
+/* Read, not shown: the tab's badge shows it. */
+.mcp-said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 /* A form's own button, as high and round as the bars' containers. */
 .mcp-action {
@@ -125,6 +124,10 @@
   min-width: 0;
   min-height: 0;
   border-right: 1px solid var(--list-line);
+}
+/* As far down as the containers on the row of tabs beside it. */
+.mcp-items > .panel-bar {
+  padding-top: calc(2 * var(--control-inset));
 }
 .mcp-items-list {
   display: grid;
@@ -192,7 +195,7 @@
 }
 .mcp-item > .mcp-info {
   /* Its first line is level with the name in the first row beside it. */
-  padding-top: calc(var(--side-list-space) - var(--control-inset) + 3px);
+  padding-top: calc(var(--side-list-space) - var(--control-inset) + 2px);
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -300,6 +303,8 @@
   flex-direction: column;
   min-height: 0;
   max-height: 50%;
+  /* The result's tabs start 12px under the last argument, without a line. */
+  padding-bottom: 8px;
 }
 .mcp-call-body {
   display: flex;
@@ -311,25 +316,7 @@
 .mcp-call-body p {
   margin: 0;
 }
-/* The first line stands beside the floating button, what follows starts under it. */
-.mcp-call[data-float] > .mcp-call-body > :first-child {
-  padding-inline-end: calc(var(--float-room) - 12px);
-}
-.mcp-call[data-float] > .mcp-call-body > .mcp-json-editor {
-  padding: 0;
-}
-/* The result starts at a line. */
-.mcp-call {
-  border-bottom: 1px solid var(--list-line);
-}
-.mcp-result {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-}
 .mcp-output {
-  --flow-pad: 12px;
   flex: 1;
 }
 .mcp-json-editor {
@@ -444,10 +431,6 @@
 }
 .mcp-item > .mcp-notice {
   padding-block: 12px;
-}
-/* Between the panel's bars it is a part of its own. */
-.mcp-lab > .mcp-notice {
-  border-bottom: 1px solid var(--list-line);
 }
 .mcp-notice[data-quiet] {
   color: var(--muted);

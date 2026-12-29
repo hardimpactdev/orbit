@@ -29,14 +29,13 @@ import {
   PanelBarButton,
   PanelBarField,
   PanelBarDivider,
-  PanelBarFloat,
+  PanelBarFigures,
   PanelBarGroup,
   PanelBarPlay,
   PanelBarSearch,
   PanelBarSpacer,
   PanelBarTabs,
   PanelBarText,
-  panelBarView,
 } from "./PanelBar";
 import {
   catalog,
@@ -275,11 +274,12 @@ const isJson = (text: string) => {
     return false;
   }
 };
-function Result({ result, failed }: { result: Exchange; failed: boolean }) {
+/** What came back, under its own row of tabs, which is there before too. */
+function Result({ result, failed, children }: { result: Exchange | undefined; failed: boolean; children?: ReactNode }) {
   const [view, setView] = useState<"Result" | "JSON">("Result");
   const [raw, setRaw] = useState(false);
   const [copied, setCopied] = useState(false);
-  const payload = result.result as
+  const payload = result?.result as
     | {
         content?: { text: string }[];
         contents?: { text: string; uri: string; mimeType: string }[];
@@ -292,69 +292,77 @@ function Result({ result, failed }: { result: Exchange; failed: boolean }) {
     payload?.messages?.[0]?.content.text ??
     "";
   const showJson = view === "JSON";
-  const text = showJson ? json(failed ? { ...result.result, isError: true } : result.result) : content;
+  const text = showJson ? json(failed ? { ...result?.result, isError: true } : result?.result) : content;
   const formats = !!content && !isJson(content);
   const role = payload?.messages?.[0]?.role;
   const resource = payload?.contents?.[0];
-  const tools = [
-    formats && !showJson && (
-      <PanelBarButton
-        key="raw"
-        label={raw ? "Show formatted" : "Show raw Markdown"}
-        aria-pressed={raw}
-        icon={raw ? "list" : "file-code"}
-        onClick={() => setRaw(!raw)}
-      />
-    ),
-    <PanelBarButton
-      key="copy"
-      label={copied ? "Copied" : showJson ? "Copy JSON" : "Copy raw text"}
-      icon={copied ? "check" : "copy"}
-      onClick={async () => setCopied(await copyFeedText(text))}
-    />,
-  ].filter((button) => !!button);
   return (
     <>
-      <PanelBar label="Response toolbar">
+      <PanelBar line label="Response toolbar">
         <PanelBarTabs
+          underline
           label="Response"
-          tabs={[{ id: "Result" }, { id: "JSON" }]}
+          tabs={[
+            failed ? { id: "Result", count: "Error", tone: "error", label: "Result, error" } : { id: "Result" },
+            { id: "JSON" },
+          ]}
           active={view}
           onPick={(next) => {
             setView(next);
             setCopied(false);
           }}
         />
-        <PanelBarSpacer />
-        <PanelBarText className="mcp-call-status">
-          {failed && <span role="alert">Error</span>}
-          {result.durationMs !== undefined && formatMs(result.durationMs)}
-        </PanelBarText>
+        {payload && (
+          <>
+            <PanelBarFigures>{result?.durationMs === undefined ? [] : [formatMs(result.durationMs)]}</PanelBarFigures>
+            <PanelBarGroup role="group" aria-label="Response content">
+              {formats && !showJson && (
+                <PanelBarButton
+                  label={raw ? "Show formatted" : "Show raw Markdown"}
+                  aria-pressed={raw}
+                  icon={raw ? "list" : "file-code"}
+                  onClick={() => setRaw(!raw)}
+                />
+              )}
+              <PanelBarButton
+                label={copied ? "Copied" : showJson ? "Copy JSON" : "Copy raw text"}
+                icon={copied ? "check" : "copy"}
+                onClick={async () => setCopied(await copyFeedText(text))}
+              />
+            </PanelBarGroup>
+          </>
+        )}
       </PanelBar>
-      <div {...panelBarView(tools, "mcp-result")}>
-      <PanelBarFloat label="Response content toolbar">{tools}</PanelBarFloat>
-      <div className="mcp-output data-syntax panel-bar-flow panel-bar-scroller">
-        {!showJson && resource && (
-          <p>
-            {resource.uri} · {resource.mimeType}
-          </p>
-        )}
-        {!showJson && role && <span className="mcp-message-role">{role}</span>}
-        {!showJson && !text ? (
-          <p>The server returned no content.</p>
-        ) : !showJson && formats ? (
-          raw ? (
-            <pre>{text}</pre>
+      {!payload ? (
+        children
+      ) : (
+        <div className="mcp-output data-syntax panel-bar-scroller">
+          {failed && (
+            <span role="alert" className="mcp-said">
+              The call returned an error.
+            </span>
+          )}
+          {!showJson && resource && (
+            <p>
+              {resource.uri} · {resource.mimeType}
+            </p>
+          )}
+          {!showJson && role && <span className="mcp-message-role">{role}</span>}
+          {!showJson && !text ? (
+            <p>The server returned no content.</p>
+          ) : !showJson && formats ? (
+            raw ? (
+              <pre>{text}</pre>
+            ) : (
+              <MarkdownText markdown={text} />
+            )
           ) : (
-            <MarkdownText markdown={text} />
-          )
-        ) : (
-          <pre>
-            <HighlightedCode code={text} language="json" />
-          </pre>
-        )}
-      </div>
-      </div>
+            <pre>
+              <HighlightedCode code={text} language="json" />
+            </pre>
+          )}
+        </div>
+      )}
     </>
   );
 }
@@ -553,39 +561,29 @@ function fromJson(text: string): Record<string, unknown> | undefined {
 }
 const NOT_AN_OBJECT = "Arguments must be a JSON object.";
 
-/** The form and the result. The call's own button stands in the bar above, with the tabs: it submits `id`. */
-function Playground({
-  id,
+/** One tool, resource or prompt under its own bar: what it is, or its arguments and what came back. */
+function Item({
   item,
   kind,
-  fields,
   server,
   change,
-  calling,
-  setCalling,
 }: {
-  id: string;
   item: Entry;
   kind: Catalog;
-  fields: readonly McpField[];
   server: Draft;
   change: (patch: Partial<Draft>) => void;
-  calling: boolean;
-  setCalling: (calling: boolean) => void;
 }) {
+  const detail = useChoice(detailChoice);
   const call = useChoice(callChoice);
+  const form = useId();
+  const fields = fieldsFromSchema(schemaOf(item));
+  const [calling, setCalling] = useState(false);
   const editor = useId();
   const [error, setError] = useState("");
   const [text, setText] = useState<string | null>(null);
   const [held, setHeld] = useState<Record<string, string>>({});
   const timer = useRef(0);
-  useEffect(
-    () => () => {
-      clearTimeout(timer.current);
-      setCalling(false);
-    },
-    [setCalling],
-  );
+  useEffect(() => () => clearTimeout(timer.current), []);
   const key = kind + ":" + item.name;
   const values = server.values[key] ?? {};
   const running = calling || call === "running";
@@ -647,101 +645,123 @@ function Playground({
   const sample = () => invoke(kind, item, item.inputSchema?.examples ? JSON.stringify(item.inputSchema.examples[0]) : "476");
   const result = call === "tool error" ? (server.calls[key]?.result ? server.calls[key] : sample()) : server.calls[key];
   const refused = call === "refused" ? "MCP error -32602: The arguments do not match the tool's schema." : result?.error;
-  const tools =
-    kind === "Tools"
-      ? [
-          <PanelBarButton
-            key="editor"
-            icon="code"
-            label={text === null ? "Edit arguments as JSON" : "Edit arguments as a form"}
-            aria-pressed={text !== null}
-            onClick={toggleEditor}
-          />,
-        ]
-      : [];
   return (
-    <>
-      <form
-        id={id}
-        {...panelBarView(tools, "mcp-call")}
-        data-mcp-call
-        onSubmit={run}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) run(event);
-        }}
-      >
-        {tools.length > 0 && <PanelBarFloat label="Arguments toolbar">{tools}</PanelBarFloat>}
-        <div className="mcp-call-body panel-bar-scroller">
-          {text !== null ? (
-            <div className="mcp-json-editor">
-              <label htmlFor={editor}>Arguments (JSON object)</label>
-              <textarea
-                id={editor}
-                rows={8}
-                spellCheck={false}
-                value={text}
-                onChange={(event) => {
-                  setText(event.target.value);
-                  setError("");
-                }}
-              />
-              {item.inputSchema && (
-                <details className="mcp-input-examples">
-                  <summary>Input schema</summary>
-                  <pre>
-                    <HighlightedCode code={json(item.inputSchema)} language="json" />
-                  </pre>
-                </details>
-              )}
-            </div>
-          ) : fields.length > 0 ? (
-            <>
-              <span className="mcp-form-title">Arguments</span>
-              <FieldsForm fields={fields} values={values} onChange={setValues} />
-            </>
-          ) : (
-            <p>This {nouns[kind]} takes no arguments.</p>
-          )}
-          {Object.keys(held).length > 0 && (
-            <p role="status" className="mcp-field-warning">
-              Unfinished values are kept aside as typed ({Object.keys(held).join(", ")}): fix them or discard them
-              before calling.
-            </p>
-          )}
-          {Object.entries(held).map(([name, typed]) => (
-            <div key={name} className="mcp-held">
-              <span>
-                Unfinished <code>{name}</code>, kept aside as typed (enter a valid value or discard it):
-              </span>
-              <pre>{typed}</pre>
-              <button
-                type="button"
-                className="mcp-action"
-                onClick={() => setHeld(Object.fromEntries(Object.entries(held).filter(([other]) => other !== name)))}
-              >
-                Discard {name}
-              </button>
-            </div>
-          ))}
-          {error && <Notice>{error}</Notice>}
-        </div>
-      </form>
-      {running ? (
-        <Empty>Running…</Empty>
-      ) : refused ? (
-        <Notice>{refused}</Notice>
-      ) : result ? (
-        <Result key={key + server.seq} result={result} failed={call === "tool error"} />
+    <section className="mcp-item">
+      <PanelBar line label="Item toolbar">
+        <PanelBarTabs
+          underline
+          label="Item detail"
+          tabs={[{ id: "Overview" }, { id: "Playground" }]}
+          active={detail as "Overview" | "Playground"}
+          onPick={(next) => writeChoice(detailChoice, next)}
+        />
+        {detail === "Playground" && (
+          <>
+            <PanelBarSpacer />
+            {kind === "Tools" && (
+              <PanelBarGroup>
+                <PanelBarButton
+                  icon="code"
+                  label={text === null ? "Edit arguments as JSON" : "Edit arguments as a form"}
+                  aria-pressed={text !== null}
+                  onClick={toggleEditor}
+                />
+              </PanelBarGroup>
+            )}
+            <PanelBarPlay
+              type="submit"
+              form={form}
+              label={action[kind]}
+              running={running && (kind === "Tools" ? "Calling…" : action[kind])}
+            />
+          </>
+        )}
+      </PanelBar>
+      {detail === "Overview" ? (
+        <Overview item={item} kind={kind} fields={fields} />
       ) : (
-        <Empty>
-          {kind === "Tools"
-            ? "Call the tool to see its result."
-            : kind === "Resources"
-              ? "Read the resource to see its contents."
-              : "Get the prompt to see its messages."}
-        </Empty>
+        <>
+          <form
+            id={form}
+            className="mcp-call"
+            onSubmit={run}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) run(event);
+            }}
+          >
+            <div className="mcp-call-body panel-bar-scroller">
+              {text !== null ? (
+                <div className="mcp-json-editor">
+                  <label htmlFor={editor}>Arguments (JSON object)</label>
+                  <textarea
+                    id={editor}
+                    rows={8}
+                    spellCheck={false}
+                    value={text}
+                    onChange={(event) => {
+                      setText(event.target.value);
+                      setError("");
+                    }}
+                  />
+                  {item.inputSchema && (
+                    <details className="mcp-input-examples">
+                      <summary>Input schema</summary>
+                      <pre>
+                        <HighlightedCode code={json(item.inputSchema)} language="json" />
+                      </pre>
+                    </details>
+                  )}
+                </div>
+              ) : fields.length > 0 ? (
+                <>
+                  <span className="mcp-form-title">Arguments</span>
+                  <FieldsForm fields={fields} values={values} onChange={setValues} />
+                </>
+              ) : (
+                <p>This {nouns[kind]} takes no arguments.</p>
+              )}
+              {Object.keys(held).length > 0 && (
+                <p role="status" className="mcp-field-warning">
+                  Unfinished values are kept aside as typed ({Object.keys(held).join(", ")}): fix them or discard them
+                  before calling.
+                </p>
+              )}
+              {Object.entries(held).map(([name, typed]) => (
+                <div key={name} className="mcp-held">
+                  <span>
+                    Unfinished <code>{name}</code>, kept aside as typed (enter a valid value or discard it):
+                  </span>
+                  <pre>{typed}</pre>
+                  <button
+                    type="button"
+                    className="mcp-action"
+                    onClick={() => setHeld(Object.fromEntries(Object.entries(held).filter(([other]) => other !== name)))}
+                  >
+                    Discard {name}
+                  </button>
+                </div>
+              ))}
+              {error && <Notice>{error}</Notice>}
+            </div>
+          </form>
+          <Result key={key + server.seq} result={running || refused ? undefined : result} failed={!running && (!!refused || (!!result && call === "tool error"))}>
+            {running ? (
+              <Empty>Running…</Empty>
+            ) : refused ? (
+              <Notice>{refused}</Notice>
+            ) : (
+              <Empty>
+                {kind === "Tools"
+                  ? "Call the tool to see its result."
+                  : kind === "Resources"
+                    ? "Read the resource to see its contents."
+                    : "Get the prompt to see its messages."}
+              </Empty>
+            )}
+          </Result>
+        </>
       )}
-    </>
+    </section>
   );
 }
 
@@ -760,18 +780,12 @@ function CatalogView({
   server: Draft;
   change: (patch: Partial<Draft>) => void;
 }) {
-  const detail = useChoice(detailChoice);
-  const call = useChoice(callChoice);
-  const form = useId();
-  const [calling, setCalling] = useState(false);
-  const running = calling || call === "running";
   const [search, setSearch] = useState("");
   const listed = lists === "filled" || lists === "tools only" ? catalog[kind] : [];
   const needle = search.trim().toLowerCase();
   const items = listed.filter((x) => `${x.title ?? ""} ${x.name} ${x.description}`.toLowerCase().includes(needle));
   const item = listed.length ? (chosen ?? listed[0]) : undefined;
   const lower = kind.toLowerCase();
-  const fields = item ? fieldsFromSchema(schemaOf(item)) : [];
   return (
     <div className="mcp-catalog">
       <aside className="mcp-items">
@@ -797,42 +811,7 @@ function CatalogView({
         </div>
       </aside>
       {item ? (
-        <section className="mcp-item">
-          <PanelBar label="Item toolbar">
-            <PanelBarTabs
-              label="Item detail"
-              tabs={[{ id: "Overview" }, { id: "Playground" }]}
-              active={detail as "Overview" | "Playground"}
-              onPick={(next) => writeChoice(detailChoice, next)}
-            />
-            {detail === "Playground" && (
-              <>
-                <PanelBarSpacer />
-                <PanelBarPlay
-                  type="submit"
-                  form={form}
-                  label={action[kind]}
-                  running={running && (kind === "Tools" ? "Calling…" : action[kind])}
-                />
-              </>
-            )}
-          </PanelBar>
-          {detail === "Overview" ? (
-            <Overview item={item} kind={kind} fields={fields} />
-          ) : (
-            <Playground
-              key={item.name}
-              id={form}
-              item={item}
-              kind={kind}
-              fields={fields}
-              server={server}
-              change={change}
-              calling={calling}
-              setCalling={setCalling}
-            />
-          )}
-        </section>
+        <Item key={item.name} item={item} kind={kind} server={server} change={change} />
       ) : (
         <Empty>
           {lists === "loading"
@@ -1031,7 +1010,7 @@ function WorkspacePanel({ project }: { project: string }) {
         }
       }}
     >
-      <PanelBar line label="MCP toolbar">
+      <PanelBar label="MCP toolbar">
         <PanelBarGroup>
           <Menu label="Servers" align="start" entries={serverEntries}>
             {(opener) => <PanelBarButton icon="list" label="Servers" {...opener} />}
@@ -1083,7 +1062,7 @@ function WorkspacePanel({ project }: { project: string }) {
         </div>
       )}
       <PanelBar line label="Section toolbar">
-        <PanelBarTabs label="MCP sections" tabs={tabs} active={tab} onPick={(next) => writeChoice(sectionChoice, next)} />
+        <PanelBarTabs underline label="MCP sections" tabs={tabs} active={tab} onPick={(next) => writeChoice(sectionChoice, next)} />
         <PanelBarSpacer />
         {tab === "Log" && server.log.length > 0 ? (
           <PanelBarGroup>
