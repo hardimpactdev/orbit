@@ -59,14 +59,19 @@ export const PanelBarGroup = ({ className, wide, ...props }: HTMLAttributes<HTML
 /** A short line in a container, between a selector and the text it stands beside. */
 export const PanelBarDivider = () => <i className="panel-bar-divider" aria-hidden="true" />;
 
-/** Tabs: loose in the bar, without a container, the chosen one filled. The arrow keys move between them. */
+/**
+ * Tabs: loose in the bar, without a container, the chosen one filled. With `underline` it has a line under it
+ * instead, on the bar's own `line`. The arrow keys move between them.
+ */
 export function PanelBarTabs<T extends string>({
   label,
+  underline,
   tabs,
   active,
   onPick,
 }: {
   label: string;
+  underline?: boolean;
   /** `name` is what a tab shows where that is not its `id`. */
   tabs: readonly { id: T; name?: string; count?: number | string | undefined }[];
   active: T;
@@ -83,6 +88,7 @@ export function PanelBarTabs<T extends string>({
     <span
       ref={strip}
       className="panel-bar-tabs"
+      data-underline={underline || undefined}
       role="tablist"
       aria-label={label}
       onKeyDown={(event) => {

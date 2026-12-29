@@ -244,6 +244,41 @@
 .panel-bar :is(.panel-bar-tabs, .panel-bar-box) > .panel-bar-button:hover:not([aria-pressed="true"], [aria-expanded="true"]) {
   --bar-hover: color-mix(in oklab, var(--side) 94%, var(--ink));
 }
+/* `underline`: text, colours and line of the tabs in Conn's pull request panel (`.detail-tabs`). A tab is as
+   wide as a filled one, so its line starts under the first container of the bar above. The chosen one's 2px
+   cover the bar's own line. The bar has one more inset over them. */
+.panel-bar:has(.panel-bar-tabs[data-underline]) {
+  padding-top: calc(2 * var(--control-inset));
+}
+.panel-bar-tabs[data-underline] {
+  gap: 8px;
+  margin-block: calc(-1 * var(--control-inset)) calc(-1 * var(--control-inset) - 1px);
+}
+.panel-bar .panel-bar-tabs[data-underline] > .panel-bar-button[aria-selected] {
+  position: relative;
+  flex: none;
+  min-width: 0;
+  height: calc(var(--bar-control) + 2 * var(--control-inset) + 1px);
+  padding: 0 8px 1px;
+  border-radius: 0;
+  background: none;
+  font-size: 14px;
+}
+.panel-bar .panel-bar-tabs[data-underline] > .panel-bar-button[aria-selected]:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
+}
+.panel-bar-tabs[data-underline] > [aria-selected="true"]::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  background: color-mix(in srgb, var(--ink) 80%, transparent);
+  content: "";
+}
+.panel-bar-tabs[data-underline] small {
+  font-size: inherit;
+  font-weight: 400;
+}
 .panel-bar .panel-bar-box > .panel-bar-button[data-primary] {
   background: var(--native-messageAction);
   color: var(--native-messageActionForeground);

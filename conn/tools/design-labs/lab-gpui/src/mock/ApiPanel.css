@@ -60,7 +60,8 @@
   flex: none;
   max-height: 45%;
   min-height: 0;
-  border-bottom: 1px solid var(--list-line);
+  /* Space, not a line, sets the response apart, also where long rows are cut off. */
+  padding-bottom: 8px;
 }
 .la-editor-body {
   min-height: 0;
@@ -68,6 +69,10 @@
   /* As far under its bar as a page is. */
   padding-top: calc(var(--list-space) - var(--control-inset));
   padding-bottom: 8px;
+}
+/* Rows start at the line under their tabs, so the first is as high as the others. */
+.la-editor-body:has(> .la-rows) {
+  padding-top: 0;
 }
 .la-rows {
   display: flex;
@@ -185,10 +190,6 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-}
-/* The response's headers start as far under their bar as the request's do. */
-.la-response-body:has(> .la-header-row) {
-  padding-top: calc(var(--list-space) - var(--control-inset));
 }
 /* "Show raw" is wider than the icon buttons the shared room counts. */
 .la-response-view:has(.la-raw) {

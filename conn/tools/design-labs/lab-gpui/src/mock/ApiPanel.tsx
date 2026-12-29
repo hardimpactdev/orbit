@@ -222,6 +222,7 @@ function RequestEditor({
     <div className="la-editor">
       <PanelBar line label="Request sections">
         <PanelBarTabs
+          underline
           label="Request sections"
           tabs={tabs}
           active={TAB_NAMES[tab]}
@@ -345,6 +346,7 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
     <div className="la-response">
       <PanelBar line label="Response sections">
         <PanelBarTabs
+          underline
           label="Response sections"
           tabs={[{ id: "Response" }, { id: "Headers", count: response.headers.length || undefined }]}
           active={tab === "body" ? "Response" : "Headers"}
@@ -569,7 +571,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
         }
       }}
     >
-      <PanelBar line label="Request toolbar">
+      <PanelBar label="Request toolbar">
         <PanelBarGroup>
           <Menu label="Saved requests" align="start" entries={saved}>
             {(opener) => <PanelBarButton icon="list" label="Saved requests" {...opener} />}
@@ -621,7 +623,6 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
       {/* The toolbar appears once a response brought toolbar data. */}
       {state !== "empty" && history.length > 0 && (
         <WebToolbar
-          line
           pageRef={page}
           pinned={pinned}
           onPin={setPinned}
