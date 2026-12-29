@@ -12,7 +12,7 @@ use super::super::exposures::tests::{
     app, connected, database, lan, node, private_names, process, reports,
 };
 use super::*;
-use crate::db::{self, Operation, Status, databases as ddb};
+use crate::db::{Operation, Status, databases as ddb};
 use crate::operations::{JobResult, Resumed, kind};
 use crate::testing::{TestState, instance_on, record_serving};
 

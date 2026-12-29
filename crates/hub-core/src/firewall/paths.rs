@@ -16,8 +16,8 @@ use super::admission::{self, Table};
 use super::exposures::{EndpointNode, Opening, Records};
 use super::snapshot;
 use crate::AppState;
-use crate::db::held_paths;
 use crate::db::routes::Route;
+use crate::db::{self, held_paths};
 use crate::operations::{self, JobError, db_err};
 
 /// A strict node does not let a connection through that an Operation is about to use, or did not say so.
@@ -126,7 +126,7 @@ pub async fn open_access(
 /// already.
 pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let (mut openings, unopened) = proxy(&records, &route.node, [route]);
+    let (mut openings, unopened) = proxy(&records, &route.node, [route])?;
     if route.publication == "public" {
         openings.extend(records.public_web(&route.node));
     }
@@ -147,20 +147,40 @@ pub async fn open_moving_routes(
     routes: &[Route],
 ) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let (used, _) = proxy(&records, from, routes);
-    keep(state, used).await?;
-    let (mut openings, unopened) = proxy(&records, to, routes);
+    let upstreams = routes.iter().filter_map(|route| route.upstream.as_deref());
+    let used = upstreams.filter_map(|upstream| records.upstream(from, upstream));
+    keep(state, used.collect()).await?;
+    let (mut openings, unopened) = proxy(&records, to, routes)?;
     openings.extend(records.public_web(to));
     open_by(state, records, openings, unopened).await
 }
 
+/// What a failed order that carries the firewall of `node` beside its own work means for an Operation that opens it: a strict
+/// node that did not take its firewall did not open the path. Any other failure stays as it is.
+///
+/// # Errors
+///
+/// When the record of the node does not read.
+pub async fn refused_beside(node: &str, error: JobError) -> Result<JobError, JobError> {
+    let record = db::get_node(node).await.map_err(db_err)?;
+    let strict = record.is_some_and(|node| node.firewall.access == Access::Strict);
+    if strict && error.code() != NOT_OPEN && error.code().starts_with("firewall.") {
+        return Ok(not_open(node, &format!("{} ({error})", error.code())));
+    }
+    Ok(error)
+}
+
 /// The ways of the proxy on `node` to the upstreams of `routes`: those that the records of the Routes give, and those that
 /// something else has to give.
+///
+/// # Errors
+///
+/// [`NOT_OPEN`] when a Cluster's Router dials a strict member and no record says how.
 fn proxy<'a>(
     records: &Records,
     node: &str,
     routes: impl IntoIterator<Item = &'a Route>,
-) -> (Vec<Opening>, Vec<Opening>) {
+) -> Result<(Vec<Opening>, Vec<Opening>), JobError> {
     let (mut openings, mut unopened) = (Vec::new(), Vec::new());
     for route in routes {
         let Some(upstream) = route.upstream.as_deref() else {
@@ -171,14 +191,20 @@ fn proxy<'a>(
             None => records.member_behind(node, upstream),
             Some(_) => None,
         };
-        if let Some(member) = member {
-            unopened.push(member);
+        if let Some((member, way)) = member {
+            match way {
+                Ok(way) => unopened.push(way),
+                Err(why) if member.firewall.access == Access::Strict => {
+                    return Err(not_open(&member.name, &why));
+                }
+                Err(_) => {}
+            }
             continue;
         }
         openings.extend(records.upstream(node, upstream));
         unopened.extend(records.unrecorded_upstream(node, upstream));
     }
-    (openings, unopened)
+    Ok((openings, unopened))
 }
 
 /// Closes the running Operation's paths to `service` before it ends. Their nodes close them with the next derivation, or, when

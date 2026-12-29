@@ -151,7 +151,7 @@ impl Plan {
             .map_err(db_error)?
             .into_iter()
             .collect();
-        plan.applied = clusters::applied_lan_upstreams(Some(id))
+        plan.applied = clusters::applied_lan_upstreams(id)
             .await
             .map_err(db_error)?
             .into_iter()

@@ -2374,6 +2374,28 @@ fn a_production_name_on_its_router_waits_for_the_strict_member_behind_it() {
         succeeded(&proxy(&s, "plain.orbit", "edge", "http://shop-alt.prod").await);
         db::firewall::delete(deny).await.unwrap();
 
+        // A cleared LAN address that the Router did not take yet: its Caddy still dials over the LAN, whatever its record says.
+        let lan = |last: Option<u8>| last.map(|last| [192, 168, 6, last].into());
+        db::node_settings::set_lan_ip("edge", lan(None))
+            .await
+            .unwrap();
+        let former = Some("192.168.6.30");
+        db::clusters::record_router_lan_change(cluster, "edge", former, None, now)
+            .await
+            .unwrap();
+        let why = "did not take the changed address of node edge";
+        refused(&create("changing.example.test", shop).await, why);
+        refused(&switch().await, why);
+        assert_eq!(caddy_orders(&agent), before + 2);
+        let route = rdb::get(live).await.unwrap().unwrap();
+        assert_eq!(route.upstream.as_deref(), Some("http://203.0.113.20:8080"));
+        db::node_settings::set_lan_ip("edge", lan(Some(30)))
+            .await
+            .unwrap();
+        db::clusters::finish_router_lan_change(cluster)
+            .await
+            .unwrap();
+
         rule("shops", "deny", "443", "192.168.6.30").await;
         succeeded(&switch().await);
         succeeded(&create("shop.example.test", shop).await);

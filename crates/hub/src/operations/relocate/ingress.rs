@@ -47,6 +47,16 @@ impl Playbook for Ingress {
         })
     }
 
+    /// `role.add` brings the target its firewall as an ingress node. A strict target that refuses it does not open its web ports.
+    fn install<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
+        Box::pin(async move {
+            match m.add_role().await {
+                Ok(installed) => Ok(installed),
+                Err(error) => Err(paths::refused_beside(&m.to, error).await?),
+            }
+        })
+    }
+
     fn transfer<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(async move {
             let routes = moving(m, &m.from).await?;

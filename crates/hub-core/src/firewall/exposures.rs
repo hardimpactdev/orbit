@@ -277,8 +277,8 @@ pub struct Records {
     unresolved: Vec<UnresolvedListener>,
     conn_servers: BTreeSet<String>,
     ports: HubPorts,
-    /// Where the Routers still dial the members whose changed addresses they did not take yet, by member.
-    applied_upstreams: BTreeMap<String, String>,
+    /// The nodes whose changed addresses their Cluster has not converged on yet.
+    unfinished_addresses: BTreeSet<String>,
     extensions: Vec<(Reason, orbit_extension::NodeExposure)>,
     /// What the private DNS answers. None while the fleet has no VPN.
     names: Option<Names>,
@@ -450,7 +450,7 @@ impl Records {
                 .map(|server| server.node)
                 .collect(),
             ports: state.firewall_ports,
-            applied_upstreams: db::clusters::applied_lan_upstreams(None)
+            unfinished_addresses: db::clusters::unfinished_address_changes()
                 .await?
                 .into_iter()
                 .collect(),
@@ -747,10 +747,15 @@ impl Records {
         Some((opening, &published.process))
     }
 
-    /// The way of a Cluster's Router to the member that serves the private production name in `upstream`. The private DNS
-    /// answers the Router its own address there, but its Caddy dials the member itself ([`orbit_proto::cluster::Proxy`]). None
-    /// for any other proxy or name.
-    pub(super) fn member_behind(&self, route_node: &str, upstream: &str) -> Option<Opening> {
+    /// The member that the Caddy of a Cluster's Router dials for the private production name in `upstream`, and its way there. The
+    /// private DNS answers the Router its own address for that name ([`orbit_proto::cluster::Proxy`]). None for any other proxy or
+    /// name. An error is why no record says how the Router dials the member now: it can have its earlier configuration still, or
+    /// the next one already.
+    pub(super) fn member_behind(
+        &self,
+        route_node: &str,
+        upstream: &str,
+    ) -> Option<(&Node, Result<Opening, String>)> {
         let url: url::Url = upstream.parse().ok()?;
         let host = url.host_str()?;
         if !is_production_host(url.scheme() == "https", host) {
@@ -759,18 +764,41 @@ impl Records {
         // As the Router's own configuration, a wildcard does not count.
         let mut named = self.routes.iter().filter(|route| !route.public);
         let owner = &named.find(|route| route.domain == host)?.node;
-        let routes = |cluster: &&Cluster| {
-            let mut routers = cluster.router.iter().chain(&cluster.retiring_router);
-            cluster.nodes.contains(owner) && routers.any(|router| router == route_node)
-        };
-        self.fleet.clusters.iter().find(routes)?;
+        let mut clusters = self.fleet.clusters.iter();
+        let cluster = clusters.find(|cluster| cluster.nodes.contains(owner))?;
         let member = self.node(owner).filter(|_| owner != route_node)?;
-        let dialled = match self.applied_upstreams.get(owner) {
-            Some(applied) => applied.clone(),
-            None => member_upstream(self.node(route_node)?, member)?,
+        let routers = [&cluster.router, &cluster.retiring_router];
+        if !routers
+            .into_iter()
+            .flatten()
+            .any(|router| router == route_node)
+        {
+            return None;
+        }
+        if cluster.retiring_router.is_some() || cluster.router_status.as_deref() != Some("active") {
+            let name = &cluster.name;
+            return Some((
+                member,
+                Err(format!("the Cluster {name} is changing its Router")),
+            ));
+        }
+        // The Router of an inactive Cluster stays on record without its configuration.
+        cluster.active_router()?;
+        for changed in [route_node, owner] {
+            if self.unfinished_addresses.contains(changed) {
+                let why = format!(
+                    "the Cluster's Router did not take the changed address of node {changed} yet"
+                );
+                return Some((member, Err(why)));
+            }
+        }
+        let way = || {
+            let dialled = member_upstream(self.node(route_node)?, member)?;
+            let (at, port) = dialled.rsplit_once(':')?;
+            Some(self.dials(route_node, member, at, port.parse().ok()?))
         };
-        let (at, port) = dialled.rsplit_once(':')?;
-        Some(self.dials(route_node, member, at, port.parse().ok()?))
+        let way = way().ok_or_else(|| "it has no address the Router could dial".to_owned());
+        Some((member, way))
     }
 
     /// The way from the node of a Route to its `upstream` that the record of the Route gives: to the port of a Process.

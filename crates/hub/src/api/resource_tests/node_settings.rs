@@ -1240,6 +1240,25 @@ async fn ingress_relocate_without_a_route_still_waits_for_the_web_ports(app: App
         let role = db::get_role(node, "ingress").await.unwrap();
         role.map(|role| role.status)
     };
+    // The target refuses the firewall that `role.add` brings, before anything asks for its web ports.
+    agent.firewall("target", |f| f.fails = Some("firewall.unconfirmed"));
+    let done = move_ingress(&state).await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let error = done["error"].as_str().unwrap();
+    assert!(
+        error.contains("target") && error.contains("firewall.unconfirmed"),
+        "{error}"
+    );
+    assert_eq!(holds("source").await.as_deref(), Some("active"));
+    let runs = agent.runs();
+    let sent = |kind| runs.iter().any(|r| r.kind == kind);
+    assert!(sent(action::ROLE_ADD) && !sent(action::ROUTE_CADDY_CHANGE));
+    // Its rollback was refused too, so an operator removes the role before the next try.
+    assert_eq!(holds("target").await.as_deref(), Some("failed"));
+    agent.firewall("target", |f| f.fails = None);
+    db::delete_role("target", "ingress").await.unwrap();
+    refresh(&state).await;
+
     for protocol in ["tcp", "udp"] {
         let deny = held_rule("target", "deny", ("443", protocol), "any").await;
         let done = move_ingress(&state).await;
@@ -1256,6 +1275,21 @@ async fn ingress_relocate_without_a_route_still_waits_for_the_web_ports(app: App
     assert_eq!(holds("target").await.as_deref(), Some("active"));
     let mut runs = agent.runs().into_iter();
     assert!(runs.all(|r| r.kind != action::ROUTE_CADDY_CHANGE));
+}
+
+/// A target with legacy access keeps the code of its own failure: nobody waits for it to open anything.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn a_legacy_ingress_target_keeps_the_code_of_a_failed_installation(app: Application) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.44.0.10", "ingress").await;
+    relocation_node(agent, "target", "10.44.0.11", "").await;
+    strict_node(&state, "target", "10.44.0.11").await;
+    let legacy = orbit_proto::firewall::exposure::Access::Legacy;
+    db::firewall::set_access("target", legacy).await.unwrap();
+    agent.firewall("target", |f| f.fails = Some("firewall.unconfirmed"));
+    let done = move_ingress(&state).await;
+    assert_eq!(done["error_code"], "firewall.unconfirmed", "{done}");
 }
 
 /// The target already published the Routes when the relocation fails, in the same Hub or in the one that goes on with it. The

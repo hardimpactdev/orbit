@@ -65,7 +65,7 @@ sequenceDiagram
       T-->>G: Listener ready
       G->>G: Update affected Instance connections
     else ingress
-      G->>G: Open every moving Route's upstream to the destination, and the destination's web ports to everyone, also when no Route moves (firewall.path_not_open)
+      G->>G: Open every moving Route's upstream to the destination, and the destination's web ports to everyone, also when no Route moves (firewall.path_not_open, also when a destination with strict access refuses the firewall that came with the role)
       Note over G,T: A node with strict access has to report that it lets the connection through, otherwise Caddy gets nothing. An upstream port that no Node Process publishes needs an operator's allow or another exposure
       Note over S: The source keeps its way to the upstreams until the relocation ends
       T->>T: Stage public proxy Routes in Caddy

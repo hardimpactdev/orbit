@@ -2158,7 +2158,7 @@ async fn a_number_from_an_earlier_release_carries_no_exposures(app: Application)
 }
 
 /// Which member a Cluster's Router dials for a private production name, as its configuration says: at the LAN address when both have
-/// one, on the member's own port, and at the former address until the Router took the new one.
+/// one, on the member's own port. While the Router or an address changes, no record says how.
 #[laravel::test(app = app)]
 async fn a_router_dials_the_member_behind_a_production_name(app: Application) {
     let state = crate::testing::state(&app).await;
@@ -2197,20 +2197,24 @@ async fn a_router_dials_the_member_behind_a_production_name(app: Application) {
     }
     let dials = async |from: &str, upstream: &str| {
         let records = Records::load(&state, None).await.unwrap();
-        let opening = records.member_behind(from, upstream)?;
-        let from = records.sources(&opening).map_err(|_| ());
-        assert!(from.is_err() || records.opens(&opening));
-        let at = opening.at.unwrap().to_string();
-        Some((opening.node, at, opening.port, from.is_ok()))
+        let (member, way) = records.member_behind(from, upstream)?;
+        assert_eq!(member.name, "shops");
+        Some(way.map(|way| {
+            assert_eq!(way.node, "shops");
+            assert!(records.sources(&way).is_ok() && records.opens(&way));
+            format!("{}:{}", way.at.unwrap(), way.port)
+        }))
     };
-    let shops = |at: &str, there: bool| Some(("shops".to_owned(), at.to_owned(), 8443, there));
-    assert_eq!(
-        dials("router", "https://shop.prod").await,
-        shops("10.44.0.11", true)
-    );
+    let shop = "https://shop.prod";
+    let at = |address: &str| Some(Ok(address.to_owned()));
+    let unknown = |found: Option<Result<String, String>>, why: &str| {
+        let refused = found.unwrap().unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    };
+    assert_eq!(dials("router", shop).await, at("10.44.0.11:8443"));
     // The Router replaces the whole dial, so the port in the URL does not count.
     let ported = dials("router", "https://shop.prod:9443").await;
-    assert_eq!(ported, shops("10.44.0.11", true));
+    assert_eq!(ported, at("10.44.0.11:8443"));
     for other in [
         "http://shop.prod",
         "https://a.wild.prod",
@@ -2222,34 +2226,52 @@ async fn a_router_dials_the_member_behind_a_production_name(app: Application) {
     ] {
         assert_eq!(dials("router", other).await, None, "{other}");
     }
-    assert_eq!(dials("former", "https://shop.prod").await, None);
-    // A retiring Router keeps its configuration until it is withdrawn.
-    router(Some("router"), Some("former")).await;
-    let retiring = dials("former", "https://shop.prod").await;
-    assert_eq!(retiring, shops("10.44.0.11", true));
+    assert_eq!(dials("former", shop).await, None);
 
     lan("shops", 40).await;
-    assert_eq!(
-        dials("router", "https://shop.prod").await,
-        shops("10.44.0.11", true)
-    );
+    assert_eq!(dials("router", shop).await, at("10.44.0.11:8443"));
     lan("router", 30).await;
-    assert_eq!(
-        dials("router", "https://shop.prod").await,
-        shops("192.168.6.40", true)
-    );
-    let former = Some("192.168.6.41:8443");
-    let (old, new) = (Some("192.168.6.41"), Some("192.168.6.40"));
-    db::clusters::record_lan_refresh(cluster, "shops", old, new, former, now)
+    assert_eq!(dials("router", shop).await, at("192.168.6.40:8443"));
+
+    // The member's changed address, then the Router's: set, replaced or cleared.
+    let new = Some("192.168.6.40");
+    db::clusters::record_lan_refresh(cluster, "shops", None, new, None, now)
         .await
         .unwrap();
-    // The member no longer has the address that the Router still dials.
-    assert_eq!(
-        dials("router", "https://shop.prod").await,
-        shops("192.168.6.41", false)
-    );
+    unknown(dials("router", shop).await, "address of node shops");
+    db::clusters::finish_lan_refresh("shops").await.unwrap();
+    for (old, new) in [
+        (None, Some("192.168.6.30")),
+        (Some("192.168.6.31"), Some("192.168.6.30")),
+        (Some("192.168.6.30"), None),
+    ] {
+        db::clusters::record_router_lan_change(cluster, "router", old, new, now)
+            .await
+            .unwrap();
+        unknown(dials("router", shop).await, "address of node router");
+        db::clusters::finish_router_lan_change(cluster)
+            .await
+            .unwrap();
+        assert_eq!(dials("router", shop).await, at("192.168.6.40:8443"));
+    }
 
-    // Without a Router each name answers its member itself.
+    // Both Routers of a change, and one that only starts.
+    router(Some("router"), Some("former")).await;
+    for from in ["router", "former"] {
+        unknown(dials(from, shop).await, "changing its Router");
+    }
+    let staging = Some("staging");
+    let active = State::Active;
+    db::clusters::set_router(cluster, Some("router"), staging, None, active, now)
+        .await
+        .unwrap();
+    unknown(dials("router", shop).await, "changing its Router");
+    // The Router of an inactive Cluster has no configuration, and without one each name answers its member itself.
+    let inactive = State::Inactive;
+    db::clusters::set_router(cluster, Some("router"), Some("active"), None, inactive, now)
+        .await
+        .unwrap();
+    assert_eq!(dials("router", shop).await, None);
     router(None, None).await;
-    assert_eq!(dials("router", "https://shop.prod").await, None);
+    assert_eq!(dials("router", shop).await, None);
 }
