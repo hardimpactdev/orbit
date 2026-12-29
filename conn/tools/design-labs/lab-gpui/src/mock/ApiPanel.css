@@ -3,8 +3,6 @@
   --la-muted: var(--muted, var(--color-foreground-muted));
   --la-surface: var(--bg, var(--color-sheet-solid));
   --la-mono: "SF Mono", ui-monospace, Menlo, monospace;
-  --la-success: light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978));
-  --la-info: light-dark(oklch(48.8% 0.217 264.376), oklch(80.9% 0.105 251.813));
   --la-warning: var(--native-warning, light-dark(#a16207, #fbbf24));
   --la-error: var(--native-error, light-dark(#b91c1c, #f87171));
   /* Where tab labels, form fields and response text start. */
@@ -70,45 +68,14 @@
 }
 /* Containers are as far from the line as from each other. The response's tabs start 12px under the last one.
    No scrollbar: it would take the containers out of line with the bar's. */
-.la-editor-body:has(> .name-value-rows, > .name-value-empty, > .la-body-text) {
+.la-editor-body:has(> .name-value-rows, > .name-value-empty, > .text-box) {
   display: flex;
   flex-direction: column;
   padding: var(--control-inset) var(--control-inset) 1px;
   scrollbar-width: none;
 }
-.la-editor-body > * {
+.la-editor-body > :not(.text-box) {
   flex: none;
-}
-/* The body's text in a container: 3 rows high, up to 12 with its text, fewer in a low panel. */
-.la-editor-body > .la-body-text {
-  display: flex;
-  box-sizing: border-box;
-  flex: 0 1 auto;
-  min-height: calc(3 * 18px + 16px);
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: var(--control-corner);
-  background: var(--raised);
-}
-.la-body-text:focus-within {
-  outline: 1px solid var(--native-focus);
-}
-.la-body-text > textarea {
-  box-sizing: border-box;
-  field-sizing: content;
-  width: 100%;
-  min-height: 0;
-  max-height: calc(12 * 18px + 14px);
-  padding: 7px calc(var(--field-pad) - 1px);
-  outline: 0;
-  resize: none;
-  font-family: var(--la-mono);
-  font-size: 12px;
-  line-height: 18px;
-}
-/* Within the corners. */
-.la-body-text > textarea::-webkit-scrollbar-track {
-  margin-block: 6px;
 }
 .la-note {
   margin: 0;
@@ -184,30 +151,6 @@
   color: var(--la-warning);
 }
 /* Badges */
-/* The status in its tab: a badge in the place of a count, in its colour also while the other tab is open. */
-.la-response .panel-bar-tabs small[data-tone] {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  height: 18px;
-  padding-inline: 6px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--la-status) 14%, transparent);
-  color: var(--la-status);
-  font: 600 11px/18px var(--la-mono);
-}
-.la-response small[data-tone="success"] {
-  --la-status: var(--la-success);
-}
-.la-response small[data-tone="info"] {
-  --la-status: var(--la-info);
-}
-.la-response small[data-tone="warning"] {
-  --la-status: var(--la-warning);
-}
-.la-response small[data-tone="error"] {
-  --la-status: var(--la-error);
-}
 
 .la-notice .icon {
   width: 14px;
@@ -237,27 +180,4 @@
   background: var(--raised);
   color: var(--la-text);
   font: 12px/16px var(--la-mono);
-}
-.la-body-text > textarea::placeholder {
-  color: var(--la-muted);
-  opacity: 0.7;
-}
-/* One line before the containers at the end of a row, 8px from them. What has no room wraps out of sight. */
-.panel-bar .la-figures {
-  display: flex;
-  flex: 1;
-  flex-wrap: wrap;
-  align-content: flex-start;
-  justify-content: flex-end;
-  gap: 8px;
-  height: 20px;
-  padding-right: 4px;
-  font-variant-numeric: tabular-nums;
-}
-/* The line's first item, without a width: a figure can only wrap away behind another. */
-.la-figures::before {
-  width: 0;
-  height: 20px;
-  margin-right: -8px;
-  content: "";
 }

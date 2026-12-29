@@ -1,0 +1,36 @@
+/* A bar's container, 3 rows high, up to 12 with its text, fewer where it is in a low place that shrinks it. */
+.text-box {
+  display: flex;
+  box-sizing: border-box;
+  flex: 0 1 auto;
+  min-height: calc(3 * 18px + 16px);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  background: var(--raised);
+}
+.text-box:focus-within {
+  outline: 1px solid var(--native-focus);
+}
+.text-box > textarea[class] {
+  box-sizing: border-box;
+  field-sizing: content;
+  width: 100%;
+  min-height: 0;
+  max-height: calc(12 * 18px + 14px);
+  padding: 7px calc(var(--field-pad) - 1px);
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: none;
+  color: var(--ink);
+  font: 12px/18px "SF Mono", ui-monospace, Menlo, monospace;
+}
+.text-box > textarea::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+/* Within the corners. */
+.text-box > textarea::-webkit-scrollbar-track {
+  margin-block: 6px;
+}

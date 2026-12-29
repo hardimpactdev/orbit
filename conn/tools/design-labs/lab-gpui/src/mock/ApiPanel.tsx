@@ -11,12 +11,12 @@ import {
   PanelBar,
   PanelBarButton,
   PanelBarField,
+  PanelBarFigures,
   PanelBarDivider,
   PanelBarGroup,
   PanelBarPlay,
   PanelBarSpacer,
   PanelBarTabs,
-  PanelBarText,
 } from "./PanelBar";
 import {
   API_METHODS,
@@ -35,6 +35,7 @@ import {
   respond,
 } from "./apiFixture";
 import type { Request } from "./browserFixture";
+import { TextBox } from "./TextBox";
 import { initialProcesses, WebToolbar, type PanelId } from "./WebToolbar";
 import "./DataSyntax.css";
 import "./ApiPanel.css";
@@ -104,15 +105,6 @@ function sentBody({ method, bodyMode = "json", body, form = [] }: ApiRequestDraf
 }
 
 /* ─── The request editor ───────────────────────────────────────────────── */
-
-/** Quiet figures before what stands at the end of a row of tabs. Where there is no room the last goes first. */
-const Figures = ({ children }: { children: readonly string[] }) => (
-  <PanelBarText className="la-figures">
-    {children.map((figure, index) => (
-      <span key={index}>{figure}</span>
-    ))}
-  </PanelBarText>
-);
 
 function AuthEditor({ auth, onChange }: { auth: ApiAuth; onChange: (auth: ApiAuth) => void }) {
   const field = (key: "token" | "username" | "password" | "apiKeyName" | "apiKeyValue", label: string, placeholder = "") => (
@@ -204,7 +196,7 @@ function RequestEditor({
           active={TAB_NAMES[tab]}
           onPick={(name) => onTab(name.toLowerCase() as EditorTab)}
         />
-        {tab === "body" && bytes > 0 ? <Figures>{[formatBytes(bytes)]}</Figures> : <PanelBarSpacer />}
+        {tab === "body" && bytes > 0 ? <PanelBarFigures>{[formatBytes(bytes)]}</PanelBarFigures> : <PanelBarSpacer />}
         {noun && (
           <PanelBarGroup>
             <PanelBarButton icon="add" label={`Add ${noun}`} onClick={() => list.current?.add()} />
@@ -269,16 +261,12 @@ function RequestEditor({
             onChange={(form) => onChange({ form })}
           />
         ) : (
-          <div className="la-body-text">
-            <textarea
-              className="panel-bar-scroller"
-              value={request.body}
-              placeholder={'{\n  "name": "value"\n}'}
-              aria-label="Request body"
-              spellCheck={false}
-              onChange={(event) => onChange({ body: event.target.value })}
-            />
-          </div>
+          <TextBox
+            value={request.body}
+            placeholder={'{\n  "name": "value"\n}'}
+            aria-label="Request body"
+            onChange={(event) => onChange({ body: event.target.value })}
+          />
         )}
       </div>
     </div>
@@ -358,7 +346,7 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
       <PanelBar line label="Response sections">
         {tabs}
         {tab === "body" && !response.error && (
-          <Figures>{[formatMs(response.durationMs), formatBytes(response.size)]}</Figures>
+          <PanelBarFigures>{[formatMs(response.durationMs), formatBytes(response.size)]}</PanelBarFigures>
         )}
         {tab === "body" && !empty && formatted && (
           <PanelBarGroup role="group" aria-label="Response body">

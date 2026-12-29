@@ -279,6 +279,47 @@
   font-size: inherit;
   font-weight: 400;
 }
+/* A state in the place of a count: a badge that keeps its colour while another tab is open. */
+.panel-bar-tabs small[data-tone] {
+  --tone: light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978));
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 18px;
+  padding-inline: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: var(--tone);
+  font: 600 11px/18px "SF Mono", ui-monospace, Menlo, monospace;
+}
+.panel-bar-tabs small[data-tone="info"] {
+  --tone: light-dark(oklch(48.8% 0.217 264.376), oklch(80.9% 0.105 251.813));
+}
+.panel-bar-tabs small[data-tone="warning"] {
+  --tone: var(--native-warning);
+}
+.panel-bar-tabs small[data-tone="error"] {
+  --tone: var(--native-error);
+}
+/* One line, 8px before the containers. What has no room wraps out of sight. */
+.panel-bar .panel-bar-figures {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  justify-content: flex-end;
+  gap: 8px;
+  height: 20px;
+  padding-right: 4px;
+  font-variant-numeric: tabular-nums;
+}
+/* The line's first item, without a width: a figure can only wrap away behind another. */
+.panel-bar-figures::before {
+  width: 0;
+  height: 20px;
+  margin-right: -8px;
+  content: "";
+}
 .panel-bar .panel-bar-box > .panel-bar-button[data-primary] {
   background: var(--native-messageAction);
   color: var(--native-messageActionForeground);

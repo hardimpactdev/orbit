@@ -71,8 +71,8 @@ export function PanelBarTabs<T extends string>({
 }: {
   label: string;
   underline?: boolean;
-  /** `name` is what a tab shows where that is not its `id`, `tone` marks its count for a colour, and `label`
-   *  says both in full where the count alone does not. */
+  /** `name` is what a tab shows where that is not its `id`, `tone` makes its count a badge in the colour of a
+   *  state, and `label` says both in full where the count alone does not. */
   tabs: readonly { id: T; name?: string; count?: number | string | undefined; tone?: string | undefined; label?: string | undefined }[];
   active: T;
   onPick: (tab: T) => void;
@@ -151,6 +151,16 @@ export const PanelBarSpacer = () => <i className="panel-bar-spacer" />;
 /** Plain text in the bar: a name, a status. It shortens before the controls do. */
 export const PanelBarText = ({ className, ...props }: HTMLAttributes<HTMLSpanElement>) => (
   <span {...props} className={classes("panel-bar-text", className)} />
+);
+
+/** Quiet figures before the containers at the end of a row of tabs: a time, a size. It takes the width that is
+ *  left; where there is no room, the last figure goes first. */
+export const PanelBarFigures = ({ children }: { children: readonly string[] }) => (
+  <PanelBarText className="panel-bar-figures">
+    {children.map((figure, index) => (
+      <span key={index}>{figure}</span>
+    ))}
+  </PanelBarText>
 );
 
 /**
