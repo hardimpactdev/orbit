@@ -159,6 +159,48 @@
   color: var(--ink);
 }
 
+/* A selector as wide as a field. Its text starts where a field's does. */
+.panel-bar-selector {
+  position: relative;
+}
+.panel-bar .panel-bar-selector > .panel-bar-button {
+  flex: 1;
+  justify-content: flex-start;
+  min-width: 0;
+  color: var(--ink);
+}
+/* It is pressed on the container's line and padding too. */
+.panel-bar-selector > .panel-bar-button::after {
+  position: absolute;
+  inset: -1px;
+  content: "";
+}
+.panel-bar-selector > .panel-bar-button > :is(.icon, img) {
+  flex: none;
+}
+.panel-bar-selector-text {
+  display: flex;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+}
+.panel-bar-selector-text > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.panel-bar-selector-text > span {
+  flex: none;
+  max-width: 100%;
+}
+.panel-bar-selector-text > small {
+  min-width: 0;
+  color: var(--muted);
+  font-size: inherit;
+  font-weight: 400;
+}
+
 /* Tabs and single buttons stand on the bar itself, as high as the containers. The chosen one is a soft
    grey, a hovered one half of that. */
 .panel-bar-tabs {

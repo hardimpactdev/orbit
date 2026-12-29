@@ -5,6 +5,7 @@ import {
   useLayoutEffect,
   useRef,
   type ButtonHTMLAttributes,
+  type ComponentProps,
   type CSSProperties,
   type HTMLAttributes,
   type InputHTMLAttributes,
@@ -19,7 +20,7 @@ const classes = (...names: (string | false | undefined)[]) => names.filter(Boole
 
 /**
  * One row of controls, `--control-inset` from the edges and from each other. One part takes the width that
- * is left: a field, a `wide` group or a `PanelBarSpacer`. Under a top bar, what follows is one surface with
+ * is left: a field, a selector, a `wide` group or a `PanelBarSpacer`. Under a top bar, what follows is one surface with
  * it. `line` draws a line to the content, under a top bar and over a bottom one: for a panel of several
  * parts, or where the content would run into the bar.
  */
@@ -191,6 +192,31 @@ export function PanelBarButton({
       {children}
       {caret && <Icon name="chevron-down" />}
     </button>
+  );
+}
+
+/**
+ * A selector that takes the width that is left, as an address does: the icon, the name and a quiet `detail` at
+ * the start, the chevron at the end. The detail shortens before the name. All of the container opens the menu,
+ * its `children`, which it is the positioned parent of.
+ */
+export function PanelBarSelector({
+  name,
+  detail,
+  className,
+  children,
+  ...props
+}: ComponentProps<typeof PanelBarButton> & { name: string; detail?: string | undefined }) {
+  return (
+    <PanelBarGroup wide className={classes("panel-bar-selector", className)}>
+      <PanelBarButton caret {...props}>
+        <span className="panel-bar-selector-text">
+          <span>{name}</span>
+          {detail && <small>{detail}</small>}
+        </span>
+      </PanelBarButton>
+      {children}
+    </PanelBarGroup>
   );
 }
 

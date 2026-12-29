@@ -86,7 +86,7 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 | --- | --- |
 | Browser | back, forward, reload; address; device, DevTools, open outside. Below the page the Orbit toolbar: request, measurements, Orbit |
 | Files | tree: search; refresh, expand. Opened file: path; rendered or source, word wrap, copy, on a diagram also annotations; more, file tree. In a narrow bar the second group is in more. A diagram's zoom floats at its bottom right |
-| Database | connection; refresh, disconnect; Run. Tables: search. Results: Rows, Structure |
+| Database | connection, as wide as fits; refresh, disconnect; Run. Tables: search. Results: Rows, Structure |
 | Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
 | Terminal | no bar: the remote machine's name, clear and restart float over the first row |
 | MCP | servers; transport and address; reload, connect. Then the sections; the list's search beside Overview, Playground and Call; Result, JSON |
@@ -104,6 +104,7 @@ Every page is built from this list and nothing else, empty and error states incl
 | --- | --- |
 | **Bar** (`PanelBar`) | a row of controls, see [Panel bars](#panel-bars) |
 | **Container** (`PanelBarGroup`, `PanelBarField`) | 28px, 10px corners, 1px line, control fill: a group of controls, a selector or a search |
+| **Wide selector** (`PanelBarSelector`) | a container that takes the width that is left: icon, name and muted detail at the start, chevron at the end. The detail shortens before the name, and all of it opens the menu, from its left edge |
 | **Bar button** (`PanelBarButton`) | 24px in a container and 28px on the bar itself, 8px corners, 16px icon, 13/20 medium; a fill only while hovered, pressed, open or on |
 | **Main action** (`PanelBarButton primary`) | its own 28px button with 10px corners, accent fill, never in a container |
 | **Tabs** (`PanelBarTabs`) | 28px, 8px corners, 8px at the sides of the word, 4px apart, the chosen one filled; a count 11px muted |

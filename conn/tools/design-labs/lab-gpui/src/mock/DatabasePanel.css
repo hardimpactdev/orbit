@@ -11,37 +11,17 @@
   /* Where the editor's text, the first tab's label and the results' first column start. */
   --db-text-x: calc(var(--control-inset) + 8px);
 }
-/* The bars are `PanelBar`'s; the connection's container shortens first. */
-.panel-bar .lab-db-source {
-  flex: 0 1 auto;
-}
-.panel-bar .lab-db-picker {
+/* The bars are `PanelBar`'s. */
+.lab-db-picker {
   anchor-name: --lab-db-picker;
-  flex: 0 1 auto;
-  min-width: 0;
-  color: var(--ink);
 }
-.lab-db-picker strong,
-.lab-db-picker > span:not(.icon),
 .lab-db-menu small {
-  text-overflow: ellipsis;
+  min-width: 0;
   overflow: hidden;
-  white-space: nowrap;
-  min-width: 0;
-}
-/* The name stays whole while there is room; the target gives way. */
-.lab-db-picker strong {
-  flex-shrink: 0;
-  max-width: 14em;
-  font-weight: 500;
-}
-.lab-db-picker > span:not(.icon),
-.lab-db-menu small {
   color: var(--muted);
   font-weight: 400;
-}
-.lab-db-picker .icon {
-  flex: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .lab-db-form-actions button {
   display: inline-flex;
@@ -65,7 +45,7 @@
   inset: auto;
   left: anchor(left);
   top: anchor(bottom);
-  margin: 6px 0 0;
+  margin: 4px 0 0;
   padding: 5px;
   width: max-content;
   max-width: min(350px, 90vw);

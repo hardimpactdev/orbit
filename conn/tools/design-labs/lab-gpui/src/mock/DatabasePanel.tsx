@@ -18,7 +18,7 @@ import {
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
 import { Icon } from "./Icon";
-import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch, PanelBarSpacer, PanelBarTabs } from "./PanelBar";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
 import { EmptyState, EmptyStateList } from "./EmptyState";
 import { useLabAction, useLabChoice } from "./labState";
 import "./DatabasePanel.css";
@@ -232,22 +232,15 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
       </button>
     );
   }
-  const connectionTools = (
-    <>
-      <PanelBarButton
-        className="lab-db-picker"
-        popoverTarget="lab-db-connections"
-        label="Database connection"
-        caret
-        icon={
-          connection?.source === "vault" ? <img src={vaultIcon} alt="Vault" /> : "database"
-        }
-      >
-        <strong>{connection?.name ?? "Choose a connection"}</strong>
-        {connection && connection.source !== "vault" && (
-          <span>{connectionTarget(connection)}</span>
-        )}
-      </PanelBarButton>
+  const selector = (
+    <PanelBarSelector
+      className="lab-db-picker"
+      popoverTarget="lab-db-connections"
+      label="Database connection"
+      icon={connection?.source === "vault" ? <img src={vaultIcon} alt="Vault" /> : "database"}
+      name={connection?.name ?? "Choose a connection"}
+      detail={connection && connection.source !== "vault" ? connectionTarget(connection) : undefined}
+    >
       <div
         popover="auto"
         ref={menu}
@@ -319,7 +312,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
           )}
         </div>
       </div>
-    </>
+    </PanelBarSelector>
   );
   // With nothing open there is nothing to reload: the same slot adds a connection.
   const reload = connection ? (
@@ -329,8 +322,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
   );
   const toolbar = (
     <PanelBar label="Database toolbar">
-      <PanelBarGroup className="lab-db-source">{connectionTools}</PanelBarGroup>
-      <PanelBarSpacer />
+      {selector}
       {reload}
     </PanelBar>
   );
@@ -366,7 +358,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
       ) : (
         <DatabaseWorkspace
           key={connection.id}
-          connectionTools={connectionTools}
+          selector={selector}
           reload={reload}
           onDisconnect={() => select("")}
           tableList={tables}
@@ -417,7 +409,7 @@ function NoConnection({
   );
 }
 function DatabaseWorkspace({
-  connectionTools,
+  selector,
   reload,
   onDisconnect,
   tableList,
@@ -426,7 +418,7 @@ function DatabaseWorkspace({
   setSql,
 }: {
   connection: DatabaseConnection;
-  connectionTools: ReactNode;
+  selector: ReactNode;
   reload: ReactNode;
   onDisconnect: () => void;
   tableList: readonly string[];
@@ -488,8 +480,7 @@ function DatabaseWorkspace({
   return (
     <>
       <PanelBar line label="Database toolbar">
-        <PanelBarGroup className="lab-db-source">{connectionTools}</PanelBarGroup>
-        <PanelBarSpacer />
+        {selector}
         <PanelBarGroup>
           {reload}
           <PanelBarButton icon="unplug" label="Disconnect" onClick={onDisconnect} />
