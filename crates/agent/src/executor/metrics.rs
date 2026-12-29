@@ -15,6 +15,15 @@ use super::{Context, roles};
 const PACKAGE: &str = "prometheus-node-exporter";
 const UNIT: &str = "prometheus-node-exporter.service";
 static EXPORTER: Mutex<()> = Mutex::new(());
+/// The first line of the drop-in on a unit that already ran when Orbit took it over: somebody else set it up.
+const TAKEN_OVER: &str = "# This unit ran before Orbit took it over.\n";
+
+#[derive(Deserialize)]
+struct Remove {
+    /// Lets a unit that Orbit took over run as it did before. Otherwise it stops, as one that Orbit set up does.
+    #[serde(default)]
+    give_back: bool,
+}
 
 #[derive(Deserialize)]
 struct ConfigureCaddy {
@@ -42,6 +51,10 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
     let docker_available = docker_available();
     check_docker(&input, docker_available)?;
     let dropin = dropin(&settings);
+    let taken_over = match read_dropin(&dropin)? {
+        Some(content) => content.starts_with(TAKEN_OVER),
+        None => unit_runs()?,
+    };
     // Write the binding first so the Debian package's post-install start also uses it.
     let steps = [
         roles::Step::Dir(roles::Owned::root(
@@ -50,7 +63,7 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
         )),
         roles::Step::File {
             owned: roles::Owned::root(dropin.clone(), 0o644),
-            content: dropin_content(&input, iface),
+            content: dropin_content(&input, iface, taken_over),
             check: None,
         },
         roles::Step::Packages(vec![PACKAGE.into()]),
@@ -113,27 +126,76 @@ pub(super) fn docker_available() -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn remove(ctx: &Context) -> Result<Value, String> {
+/// The drop-in of Orbit; none on a unit that Orbit does not run.
+fn read_dropin(path: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read the exporter's drop-in: {error}")),
+    }
+}
+
+/// Whether the exporter's unit runs, whoever set it up.
+fn unit_runs() -> Result<bool, String> {
+    let state = roles::runner::command(&[
+        "systemctl",
+        "show",
+        "--property=ActiveState",
+        "--value",
+        "--",
+        UNIT,
+    ])?;
+    Ok(matches!(
+        state.trim(),
+        "active" | "reloading" | "activating"
+    ))
+}
+
+/// What the removal does with the exporter's unit.
+#[derive(Debug, PartialEq, Eq)]
+enum Unit {
+    /// Without a drop-in it is not Orbit's.
+    Leave,
+    /// Runs again without the drop-in, as it did before Orbit took it over.
+    GiveBack,
+    Stop,
+}
+
+fn unit_after(dropin: Option<&str>, give_back: bool) -> Unit {
+    match dropin {
+        None => Unit::Leave,
+        Some(content) if give_back && content.starts_with(TAKEN_OVER) => Unit::GiveBack,
+        Some(_) => Unit::Stop,
+    }
+}
+
+pub(super) fn remove(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let input = Remove::deserialize(params).map_err(invalid)?;
     let settings = ctx.roles.effective();
     let _guard = EXPORTER.lock().expect("metrics exporter lock");
     // First, while the exporter still serves: when Caddy does not take the change, everything stays as it was.
     set_caddy(&settings, None)?;
     let path = dropin(&settings);
-    if Path::new(&path)
-        .try_exists()
-        .map_err(|error| error.to_string())?
-    {
-        orbit_host::unit_ensure(
-            &NodeSystem::new(),
-            &UnitEnsure {
-                unit: UNIT.into(),
-                enabled: false,
-                state: UnitState::Stopped,
-                budget_ms: 60_000,
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        roles::run(&[roles::Step::Remove { path }])?;
+    match unit_after(read_dropin(&path)?.as_deref(), input.give_back) {
+        Unit::Leave => {}
+        Unit::GiveBack => {
+            // It keeps running until the restart, so nothing is lost when that does not come.
+            roles::run(&[roles::Step::Remove { path }])?;
+            roles::runner::command(&["systemctl", "restart", "--", UNIT])?;
+        }
+        Unit::Stop => {
+            orbit_host::unit_ensure(
+                &NodeSystem::new(),
+                &UnitEnsure {
+                    unit: UNIT.into(),
+                    enabled: false,
+                    state: UnitState::Stopped,
+                    budget_ms: 60_000,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            roles::run(&[roles::Step::Remove { path }])?;
+        }
     }
     Ok(json!({}))
 }
@@ -199,12 +261,13 @@ fn dropin(settings: &roles::Settings) -> String {
     format!("/etc/systemd/system/{UNIT}.d/{}.conf", settings.prefix)
 }
 
-fn dropin_content(input: &ExporterConverge, iface: &str) -> String {
+fn dropin_content(input: &ExporterConverge, iface: &str, taken_over: bool) -> String {
     let ExporterConverge {
         wireguard_ip, port, ..
     } = input;
+    let origin = if taken_over { TAKEN_OVER } else { "" };
     format!(
-        "[Unit]\nAfter=orbit-vpn@{iface}.service\nWants=orbit-vpn@{iface}.service\nStartLimitIntervalSec=0\n\n\
+        "{origin}[Unit]\nAfter=orbit-vpn@{iface}.service\nWants=orbit-vpn@{iface}.service\nStartLimitIntervalSec=0\n\n\
          [Service]\nRestart=on-failure\nRestartSec=2\nExecStart=\n\
          ExecStart=/usr/bin/{PACKAGE} --web.listen-address={wireguard_ip}:{port}\n"
     )
@@ -226,13 +289,32 @@ mod tests {
             "/etc/systemd/system/prometheus-node-exporter.service.d/alt.conf"
         );
         assert_eq!(
-            dropin_content(&input, settings.wireguard_interface()),
+            dropin_content(&input, settings.wireguard_interface(), false),
             concat!(
                 "[Unit]\nAfter=orbit-vpn@wg-test.service\nWants=orbit-vpn@wg-test.service\nStartLimitIntervalSec=0\n\n",
                 "[Service]\nRestart=on-failure\nRestartSec=2\nExecStart=\n",
                 "ExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=10.6.0.8:9100\n"
             )
         );
+    }
+
+    #[test]
+    fn only_a_unit_that_ran_before_is_given_back() {
+        let input = ExporterConverge::deserialize(json!({"wireguard_ip": "10.6.0.8"})).unwrap();
+        let [own, theirs] = [false, true].map(|taken| dropin_content(&input, "wg-test", taken));
+        // systemd reads the same settings in both.
+        assert_eq!(theirs.strip_prefix(TAKEN_OVER), Some(own.as_str()));
+        assert!(TAKEN_OVER.starts_with('#') && TAKEN_OVER.ends_with('\n'));
+        for (dropin, give_back, unit) in [
+            (None, true, Unit::Leave),
+            (None, false, Unit::Leave),
+            (Some(&own), true, Unit::Stop),
+            (Some(&own), false, Unit::Stop),
+            (Some(&theirs), true, Unit::GiveBack),
+            (Some(&theirs), false, Unit::Stop),
+        ] {
+            assert_eq!(unit_after(dropin.map(String::as_str), give_back), unit);
+        }
     }
 
     /// A package that does not install leaves Caddy as it was, and a Caddy that refuses leaves the unit as it was.

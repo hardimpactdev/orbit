@@ -1485,7 +1485,11 @@ impl Host for Fake {
         unreachable!("metrics_exporter_converge")
     }
 
-    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+    fn metrics_exporter_remove<'a>(
+        &'a self,
+        node: &'a str,
+        unit: orbit_extension::ExporterUnit,
+    ) -> BoxFuture<'a, HostResult<()>> {
         unreachable!("metrics_exporter_remove")
     }
 

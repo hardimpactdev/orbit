@@ -1542,14 +1542,24 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
-    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+    fn metrics_exporter_remove<'a>(
+        &'a self,
+        node: &'a str,
+        unit: orbit_extension::ExporterUnit,
+    ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
-            self.metrics_order(
-                node,
-                orbit_proto::action::METRICS_EXPORTER_REMOVE,
-                serde_json::json!({}),
-            )
-            .await?;
+            // On macOS Orbit runs a job of its own beside whatever ran before, so there is nothing to give back.
+            let linux = db::get_node(node)
+                .await
+                .map_err(db_error)?
+                .is_some_and(|node| node.platform == "linux");
+            let params = if unit == orbit_extension::ExporterUnit::GiveBack && linux {
+                serde_json::json!({"give_back": true})
+            } else {
+                serde_json::json!({})
+            };
+            self.metrics_order(node, orbit_proto::action::METRICS_EXPORTER_REMOVE, params)
+                .await?;
             Ok(())
         })
     }

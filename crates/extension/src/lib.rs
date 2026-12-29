@@ -118,12 +118,12 @@ pub use host::{
     AcceptedTaskTurn, ActionCheck, AdmitCopy, AdmitOperation, CheckCommands, ConnEnvironmentAccess,
     CreateFailure, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Elsewhere,
-    GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock, HostResult,
-    InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OperationFacts, OperationOutput,
-    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, PublishedPullRequest,
-    RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget,
-    Secret, StartProcess, TaskBranchBundle, TaskPageAsk, TaskPageFacts, TaskPullRequest,
-    TaskTurnStatus, Transactions,
+    ExporterUnit, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
+    HostResult, InstanceFacts, LinuxTaskNode, MacRunner, NodeFacts, OperationFacts,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
+    PublishedPullRequest, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
+    RoutePublication, RouteTarget, Secret, StartProcess, TaskBranchBundle, TaskPageAsk,
+    TaskPageFacts, TaskPullRequest, TaskTurnStatus, Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]

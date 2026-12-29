@@ -37,8 +37,8 @@ pub(super) struct Exporters {
     pub enabled: bool,
     pub mode: ExporterMode,
     pub port: u16,
-    /// In host mode, whether Docker answered on the node. In the other modes, whether a native exporter from before the switch
-    /// is still to be removed ([`Self::native`]).
+    /// In host mode, whether Docker answered on the node. In the other modes, whether Orbit gave the node's exporter unit an
+    /// order that is still to be undone ([`Self::native`]).
     pub docker_available: bool,
     pub caddy_metrics_port: Option<u16>,
 }
