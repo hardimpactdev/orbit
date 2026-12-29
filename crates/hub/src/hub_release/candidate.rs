@@ -78,10 +78,11 @@ pub(crate) async fn stand_by(
     Ok(Some(candidate))
 }
 
-/// Runs `start`, which begins with the upgrade. A provisional one is confirmed once this Hub serves, or undone.
+/// Runs `start`, which begins with the upgrade. A provisional one is confirmed once this Hub serves, which `stays` hears of, or undone.
 pub(crate) async fn start(
     provisional: Option<Provisional>,
     start: impl Future<Output = laravel::Result<()>>,
+    stays: impl FnOnce() + Send + 'static,
 ) -> laravel::Result<()> {
     let Some(candidate) = provisional else {
         return start.await;
@@ -92,7 +93,7 @@ pub(crate) async fn start(
         .map_err(|err| laravel::Error::msg(format!("{err:#}")))
         .map(|candidate| {
             laravel::task::spawn(async move {
-                if let Err(err) = candidate.confirm(swap::serves, swap::recover).await {
+                if let Err(err) = candidate.confirm(swap::serves, swap::recover, stays).await {
                     // Its database is the previous Hub's again, so this one must not go on.
                     tracing::error!(err = %format!("{err:#}"), "the release did not stay");
                     std::process::exit(1);
@@ -187,9 +188,14 @@ impl Provisional {
         self,
         serves: impl AsyncFnOnce(&Plan) -> Result<()>,
         recover: impl AsyncFnOnce(&Plan) -> Result<ResultRecord>,
+        stays: impl FnOnce(),
     ) -> Result<()> {
         match serves(&self.plan).await {
-            Ok(()) => self.plan.record_upgrade(&Upgrade::Confirmed),
+            Ok(()) => {
+                self.plan.record_upgrade(&Upgrade::Confirmed)?;
+                stays();
+                Ok(())
+            }
             Err(err) => Err(self.give_way(format!("{err:#}"), recover).await),
         }
     }
@@ -738,15 +744,31 @@ mod tests {
                         }
                         "unhealthy" => {
                             candidate
-                                .confirm(async |_| bail!("no /health"), recover)
+                                .confirm(
+                                    async |_| bail!("no /health"),
+                                    recover,
+                                    || panic!("it gives way"),
+                                )
                                 .await
                                 .unwrap_err();
                         }
                         _ => {
+                            let journal = swap::journal(&candidate.plan.root, operation);
+                            let upgrade =
+                                || fs::read_to_string(journal.join("target-upgrade.json"));
+                            let mut told = None;
                             candidate
-                                .confirm(async |_| Ok(()), async |_| panic!("it serves"))
+                                .confirm(
+                                    async |_| Ok(()),
+                                    async |_| panic!("it serves"),
+                                    || {
+                                        told = Some(upgrade());
+                                    },
+                                )
                                 .await
                                 .unwrap();
+                            let told = told.expect("the Hub hears that it stays").unwrap();
+                            assert_eq!(told, upgrade().unwrap(), "once that is recorded");
                             let plan = open_release(layouts).await.unwrap().unwrap();
                             assert_eq!(plan.upgrade().unwrap(), Some(Upgrade::Confirmed));
                             assert!(waiting(layouts, database, TARGET).await.unwrap().is_none());
@@ -761,6 +783,162 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// The Hub before stored an archive and a dump for a node and has not sent their orders yet. The next one starts in full on the same
+    /// broker and disk, meets the node's agent under its name and as its identity, and then does not serve. The Hub that comes back
+    /// finds both where it looks, whole, and an agent that is still itself. The release after that stays: the agent moves, reads both as
+    /// its identity, and nothing is left under its name.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_switch_back_finds_what_was_stored_for_the_nodes() {
+        use orbit_hub_core::bulk::Kind;
+        use orbit_hub_core::objects::{self, Place, artifacts::Store};
+        use orbit_hub_core::{db::node_wire, nats_auth, node_wire as moves};
+        use orbit_proto::{identity, object, subject};
+        use tokio::io::AsyncReadExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = &dir.path().join(backup::DATABASE);
+        let layouts = &install::layouts(dir.path(), "orbit");
+        let live = nats_auth::tests::Live::boot().await;
+        let key = nkeys::KeyPair::new_user();
+        let archive: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let js = async_nats::jetstream::new(live.hub.clone());
+        let as_whom = async |token: &str| {
+            async_nats::ConnectOptions::with_nkey(key.seed().unwrap())
+                .custom_inbox_prefix(subject::inbox(token))
+                .name(identity::client(token))
+                .connect(&live.url)
+                .await
+        };
+        let read = async |agent: &async_nats::Client, token: &str| {
+            let mut object = object::Reader::new(agent.clone(), "alt", token, "transfer-0001");
+            let mut all = Vec::new();
+            while let Some(chunk) = object.next().await.unwrap() {
+                all.extend_from_slice(&chunk);
+            }
+            all
+        };
+        // This Hub on the broker and the disk of the one before.
+        let started = async || {
+            let mut state = crate::AppState::offline().await;
+            state.nats = live.hub.clone();
+            state.subject_prefix = "alt".into();
+            state.nats_keys = std::sync::Arc::new(nats_auth::tests::keys());
+            state.bus = std::sync::Arc::new(crate::bus::Bus::new(live.hub.clone(), "alt"));
+            state.artifacts = Store::beside(database);
+            state
+        };
+        let serves = async |state: &crate::AppState| {
+            state.bus.setup().await.unwrap();
+            orbit_hub_core::bulk::know_names(state).await.unwrap();
+            let callout = nats_auth::subscribe(&state.nats).await.unwrap();
+            let movers = moves::start(state).await.unwrap();
+            [
+                laravel::task::spawn({
+                    let state = state.clone();
+                    async move { drop(nats_auth::serve(state, callout).await) }
+                }),
+                laravel::task::spawn(moves::serve(state.clone(), movers)),
+                laravel::task::spawn({
+                    let hub = live.hub.clone();
+                    async move { drop(objects::serve(hub, "alt".into()).await) }
+                }),
+                laravel::task::spawn(moves::resume(state.clone())),
+            ]
+        };
+        let operation = Uuid::new_v4();
+        hub(database)
+            .scope(async || {
+                released(layouts, database, operation).await?;
+                let public = key.public_key();
+                write(
+                    database,
+                    &format!("UPDATE nodes SET agent = 1, nats_key = '{public}', seal_key = 'seal' WHERE name = 'n1'"),
+                );
+                let former = schema(database);
+                let bucket = object::in_bucket("alt", "n1");
+                objects::put_in(&live.hub, bucket.clone(), "transfer-0001", &mut &archive[..]).await.unwrap();
+                let disk = Store::beside(database);
+                let dump = &mut &b"dump"[..];
+                disk.put(Place::In("n1"), "dump-0001", Kind::DatabaseDump, dump, 9).await.unwrap();
+                // As the Hub before reads them.
+                let kept = async || {
+                    let mut all = Vec::new();
+                    let store = js.get_object_store(&bucket).await.unwrap();
+                    store.get("transfer-0001").await.unwrap().read_to_end(&mut all).await.unwrap();
+                    assert!(all == archive, "{} of {} bytes", all.len(), archive.len());
+                    let (_, stored) = Store::beside(database).open(Place::In("n1"), "dump-0001").unwrap();
+                    assert_eq!(stored.bytes, 4);
+                };
+
+                let candidate = waiting(layouts, database, TARGET).await.unwrap().unwrap();
+                verified(&candidate.plan);
+                candidate.begin().unwrap();
+                let state = started().await;
+                state.wires.stand_by();
+                let candidate = candidate
+                    .finish(
+                        async {
+                            app::migrate().await?;
+                            let tasks = serves(&state).await;
+                            let id = crate::db::node_ids::require("n1").await?.to_string();
+                            let agent = as_whom("n1").await.unwrap();
+                            assert!(read(&agent, "n1").await == archive, "its orders go on");
+                            assert!(as_whom(&id).await.is_err(), "nobody moves yet");
+                            assert_eq!(node_wire::token("n1").await?.as_deref(), Some("n1"));
+                            for task in tasks {
+                                task.abort();
+                            }
+                            Ok(())
+                        },
+                        async |_| panic!("the start ended"),
+                    )
+                    .await
+                    .unwrap();
+                candidate
+                    .confirm(
+                        async |_| bail!("no /health"),
+                        async |plan| {
+                            kept().await;
+                            Ok(put_back(plan))
+                        },
+                        || panic!("it gives way"),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(returned(database), former);
+                kept().await;
+
+                // The next release's Hub stays.
+                app::migrate().await?;
+                let state = started().await;
+                let _tasks = serves(&state).await;
+                let id = crate::db::node_ids::require("n1").await?.to_string();
+                let agent = as_whom("n1").await.unwrap();
+                assert!(read(&agent, "n1").await == archive);
+                drop(agent);
+                let moved = async {
+                    // A long way takes more than one try.
+                    loop {
+                        if let Ok(agent) = as_whom(&id).await {
+                            break agent;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                let agent = tokio::time::timeout(Duration::from_secs(20), moved).await.unwrap();
+                assert!(read(&agent, &id).await == archive);
+                assert!(js.get_object_store(&bucket).await.is_err());
+                assert!(state.artifacts.open(Place::In(&id), "dump-0001").is_ok());
+                assert!(Store::beside(database).open(Place::In("n1"), "dump-0001").is_err());
+                assert_eq!(node_wire::token("n1").await?, Some(id));
+                assert!(as_whom("n1").await.is_err(), "the name is worth nothing");
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+            .unwrap();
     }
 
     /// The helper switches back from a target whose build stamp is not the commit it was installed as. That target must

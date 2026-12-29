@@ -355,23 +355,29 @@ impl Bus {
         }
     }
 
-    /// Whether an object that `node` wrote, or a part of one, waits in its out-bucket to be taken. One that nobody takes expires in a
-    /// day.
+    /// Whether an object, or a part of one, is in a bucket under the token `node`: one that the node wrote and the Hub has yet to take,
+    /// or one that a Hub from before the identities stored for the node. One that nobody takes expires in a day.
     pub async fn holds_objects(&self, node: &str) -> Result<bool, String> {
         use futures::TryStreamExt as _;
 
-        let bucket = orbit_proto::object::out_bucket(&self.prefix, node);
-        if !self.has_bucket(&bucket).await? {
-            return Ok(false);
+        for bucket in [
+            orbit_proto::object::in_bucket(&self.prefix, node),
+            orbit_proto::object::out_bucket(&self.prefix, node),
+        ] {
+            if !self.has_bucket(&bucket).await? {
+                continue;
+            }
+            let failed = |e: &dyn std::fmt::Display| format!("object bucket {bucket}: {e}");
+            let objects = self.js.get_stream(format!("OBJ_{bucket}")).await;
+            let objects = objects.map_err(|e| failed(&e))?;
+            // The mark of a deleted object stays, its chunks do not.
+            let chunks = objects.info_with_subjects(format!("$O.{bucket}.C.>")).await;
+            let mut chunks = chunks.map_err(|e| failed(&e))?;
+            if chunks.try_next().await.map_err(|e| failed(&e))?.is_some() {
+                return Ok(true);
+            }
         }
-        let failed = |e: &dyn std::fmt::Display| format!("object bucket {bucket}: {e}");
-        let objects = self.js.get_stream(format!("OBJ_{bucket}")).await;
-        let objects = objects.map_err(|e| failed(&e))?;
-        // The mark of a deleted object stays, its chunks do not.
-        let chunks = objects.info_with_subjects(format!("$O.{bucket}.C.>")).await;
-        let mut chunks = chunks.map_err(|e| failed(&e))?;
-        let chunk = chunks.try_next().await.map_err(|e| failed(&e))?;
-        Ok(chunk.is_some())
+        Ok(false)
     }
 
     /// Deletes the stored orders of `node`, so that no agent takes them any more.
@@ -388,8 +394,8 @@ impl Bus {
         Ok(())
     }
 
-    /// Deletes what the broker keeps under a token that is no node's any more: its orders and their consumer, its two object
-    /// buckets and its reported state. Whoever still waits for a receipt from it gives up. What is not there is skipped; any
+    /// Deletes what the broker keeps under a token that is no node's any more: its orders and their consumer, the bucket it wrote into
+    /// and its reported state. What the Hub stored for it is not among that ([`crate::objects`]). Whoever still waits for a receipt from it gives up. What is not there is skipped; any
     /// other failure is reported, so that a repeat finishes the rest.
     pub async fn forget_node(&self, client: &async_nats::Client, node: &str) -> Result<(), String> {
         let name = stream::node_consumer(node);
@@ -408,16 +414,12 @@ impl Bus {
             Err(e) if missing_consumer(&e) => {}
             Err(e) => return Err(format!("consumer {name}: {e}")),
         }
-        for bucket in [
-            orbit_proto::object::in_bucket(&self.prefix, node),
-            orbit_proto::object::out_bucket(&self.prefix, node),
-        ] {
-            if self.has_bucket(&bucket).await? {
-                self.js
-                    .delete_object_store(&bucket)
-                    .await
-                    .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
-            }
+        let bucket = orbit_proto::object::out_bucket(&self.prefix, node);
+        if self.has_bucket(&bucket).await? {
+            self.js
+                .delete_object_store(&bucket)
+                .await
+                .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
         }
         self.drop_orders(node).await?;
         self.consumers.lock().expect("consumers").remove(node);
@@ -946,7 +948,7 @@ where
 /// resumed job sends its step again after a restart, gets a new one: with the order id alone
 /// JetStream would drop that send as a duplicate of the order the agent already took and
 /// acknowledged, and the agent's journal would never answer it.
-fn missing_stream(error: &jetstream::context::GetStreamError) -> bool {
+pub(crate) fn missing_stream(error: &jetstream::context::GetStreamError) -> bool {
     matches!(
         error.kind(),
         jetstream::context::GetStreamErrorKind::JetStream(e)

@@ -282,6 +282,19 @@ pub fn serve(
             )
             .await
             .map_err(|err| laravel::Error::msg(format!("release candidate: {err:#}")))?;
+            // Until the release is confirmed, nothing changes that the Hub before this one needs to go on.
+            let wires = match &provisional {
+                Some(_) => Some(Arc::clone(&app.resolve::<AppState>().await?.wires)),
+                None => None,
+            };
+            if let Some(wires) = &wires {
+                wires.stand_by();
+            }
+            let stays = move || {
+                if let Some(wires) = wires {
+                    wires.stay();
+                }
+            };
             let start = async {
                 migrate().await?;
                 orbit_hub_core::release_pipelines::import_configured_file_on_startup().await;
@@ -391,7 +404,7 @@ pub fn serve(
                     .setup()
                     .await
                     .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
-                orbit_hub_core::node_wire::adopt(&state).await?;
+                orbit_hub_core::bulk::know_names(&state).await?;
                 let router = (*state).clone();
                 // Without receipts no Operation can finish.
                 ready.listen("receipt consumer", async move {
@@ -540,6 +553,7 @@ pub fn serve(
                     .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
                 // The bulk lane beside the NATS object buckets; it stays its own concern when it cannot open.
                 laravel::task::spawn(orbit_hub_core::bulk::serve((*state).clone()));
+                laravel::task::spawn(orbit_hub_core::node_wire::resume((*state).clone()));
                 // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
                 laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
                 let progress = (*state).clone();
@@ -558,7 +572,7 @@ pub fn serve(
                 tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
                 Ok(())
             };
-            crate::hub_release::candidate::start(provisional, Box::pin(start)).await
+            crate::hub_release::candidate::start(provisional, Box::pin(start), stays).await
         });
     with_mcp(builder)
 }

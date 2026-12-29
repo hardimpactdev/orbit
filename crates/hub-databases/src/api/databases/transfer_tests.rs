@@ -715,3 +715,71 @@ async fn a_resumed_transfer_without_a_path_stops_no_server(app: Application) {
     assert!(moves(&s).is_empty(), "{:?}", moves(&s));
     assert_eq!(server().await.status, "active");
 }
+
+/// The Hub before the identities had copied the archive for the destination, recorded that and not yet sent the import when this Hub
+/// took over. The archive is under the name that the destination still has. It is neither exported nor copied again, and leaves with
+/// the import's receipt.
+#[laravel::test(app = moving_app)]
+async fn a_copy_that_an_earlier_hub_recorded_is_the_one_that_is_imported(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let server = server().await;
+    let plan = super::transfer::Plan {
+        server_id: server.id,
+        slug: "pg".into(),
+        driver: "pgsql".into(),
+        source: "db".into(),
+        destination: "db2".into(),
+        address: "10.0.0.6".into(),
+        transfer: "former-transfer-9".into(),
+        previous: "active".into(),
+        instance_ids: Vec::new(),
+    };
+    for node in ["db", "db2"] {
+        db::node_wire::test_legacy(node, None).await;
+    }
+    let bucket = orbit_proto::object::in_bucket(&s.subject_prefix, "db2");
+    agent.put_object(&bucket, &plan.transfer, b"archive".to_vec());
+    let op = operations::record(&plan.source, super::kind::SERVER_TRANSFER, plan.input())
+        .await
+        .unwrap();
+    let answer = json!({"transfer": plan.transfer, "sha256": SHA256, "bytes": 4096});
+    for (step, result) in [
+        ("forward.export_started", json!({})),
+        ("forward.export", answer),
+        ("forward.copy", json!({})),
+    ] {
+        db::put_operation_step(op.id, step, &result, Utc::now())
+            .await
+            .unwrap();
+    }
+    agent.hold_kind(action::DATABASE_SERVER_TRANSFER_IMPORT);
+    operations::resume(&s, |s, op| super::transfer::resume(s, op).map(Into::into))
+        .await
+        .unwrap();
+    agent.wait_for_held_receipt().await;
+    let sent = agent.get_object(&bucket, &plan.transfer);
+    assert_eq!(
+        sent.as_deref(),
+        Some(&b"archive"[..]),
+        "it waits for the import"
+    );
+    s.bus.release_held();
+    let done = finished(&s, &op.id.to_string()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let kinds: Vec<_> = agent.runs().into_iter().map(|run| run.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            action::DATABASE_SERVER_TRANSFER_IMPORT,
+            action::DATABASE_SERVER_TRANSFER_RETIRE
+        ]
+    );
+    assert_eq!(agent.stored_object_count(), 0);
+    let moves = agent.object_moves();
+    assert!(
+        moves.iter().all(|moved| moved.contains("deleted")),
+        "{moves:?}"
+    );
+}

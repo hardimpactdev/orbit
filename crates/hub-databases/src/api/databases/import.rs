@@ -273,10 +273,11 @@ async fn store(
     match carrier {
         Carrier::Nats => crate::objects::put_for_node(state, node, object, upload).await,
         Carrier::Bulk => {
-            let place = crate::objects::Place::In(node).on_disk().await?;
+            let id = orbit_hub_core::node_wire::stores_under(state, node).await;
+            let place = crate::objects::Place::In(&id.map_err(|e| e.to_string())?);
             state
                 .artifacts
-                .put(place.borrow(), object, Kind::DatabaseDump, upload, DUMP_MAX)
+                .put(place, object, Kind::DatabaseDump, upload, DUMP_MAX)
                 .await
                 .map(drop)
                 .map_err(|e| e.to_string())
@@ -760,8 +761,15 @@ mod tests {
             agent.hold_kind(action::DATABASE_IMPORT);
             let before = agent.runs().len();
             let (parts, body) = tokio::sync::mpsc::unbounded_channel::<io::Result<Bytes>>();
-            let body =
-                futures::stream::unfold(body, async |mut body| Some((body.recv().await?, body)));
+            // The upload has its first part once it asks for the second.
+            let begun = std::sync::Arc::new(tokio::sync::Notify::new());
+            let begins = std::sync::Arc::clone(&begun);
+            let body = futures::stream::unfold((body, 0), move |(mut body, asked)| {
+                if asked == 1 {
+                    begins.notify_one();
+                }
+                async move { Some((body.recv().await?, (body, asked + 1))) }
+            });
             parts.send(Ok(Bytes::from_static(b"SELECT 1;\n"))).unwrap();
             let state: Inject<AppState> = std::sync::Arc::new((*s).clone()).into();
             let request = import(
@@ -769,8 +777,10 @@ mod tests {
                 Path("shop".into()),
                 Body::from_stream(Box::pin(body)),
             );
+            let limit = std::time::Duration::from_secs(10);
             let moves = async {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let begun = tokio::time::timeout(limit, begun.notified());
+                begun.await.expect("the upload begins");
                 node_wire::begin_cutover(id).await.unwrap();
                 parts.send(Ok(Bytes::from_static(b"SELECT 2;\n"))).unwrap();
                 drop(parts);
@@ -779,7 +789,10 @@ mod tests {
                 assert!(node_wire::finish_cutover(id, "db").await.unwrap());
             };
             let (response, ()) = tokio::join!(request, moves);
-            assert_eq!(response.unwrap().status(), StatusCode::ACCEPTED);
+            let response = response.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let accepted = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+            let accepted: Value = serde_json::from_slice(&accepted.unwrap()).unwrap();
             agent.wait_for_held_receipt().await;
             let dump = agent.runs()[before].params["dump"].clone();
             let name = dump["name"].as_str().unwrap();
@@ -791,6 +804,9 @@ mod tests {
                 assert_eq!(agent.sent(name).unwrap(), b"SELECT 1;\nSELECT 2;\n");
             }
             s.bus.release_held();
+            // The database takes the next import once this one ended.
+            let done = finished(&s, accepted["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
         }
     }
 

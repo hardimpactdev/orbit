@@ -620,15 +620,59 @@ async fn live_nats_what_is_stored_for_an_order_outlives_the_move(app: laravel::A
     }
 }
 
-/// What a Hub from before the identities stored for a node under its name is under the identity before this Hub answers anybody. The
-/// agent, which still has its name, reads it as before.
+/// The object `name` with `text`, stored for the node as a Hub from before the identities did it.
+async fn stored_by_the_hub_before(rig: &Rig, name: &str, text: &[u8]) {
+    let bucket = object::in_bucket(PREFIX, NODE);
+    crate::objects::put_in(&rig.live.hub, bucket, name, &mut &text[..])
+        .await
+        .unwrap();
+}
+
+/// What the Hub before finds of that when it comes back: it looks nowhere else.
+async fn found_by_the_hub_before(rig: &Rig, name: &str) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let js = async_nats::jetstream::new(rig.live.hub.clone());
+    let store = js
+        .get_object_store(object::in_bucket(PREFIX, NODE))
+        .await
+        .ok()?;
+    let mut text = Vec::new();
+    store
+        .get(name)
+        .await
+        .ok()?
+        .read_to_end(&mut text)
+        .await
+        .unwrap();
+    Some(text)
+}
+
+/// More than one window of the relay.
+fn large() -> Vec<u8> {
+    (0..6_000_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+async fn eventually(what: &str, mut reached: impl AsyncFnMut() -> bool) {
+    let wait = async {
+        while !reached().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    ended.unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// What a Hub from before the identities stored for a node stays where it is while the node has its name. The agent reads it whole over
+/// NATS and over the message bus, and the Hub finds its files, also when the broker cannot say at first what it has: nobody hears that
+/// an object is missing because of that. Once the node is its identity, everything is there, and nothing under the name.
 #[laravel::test(app = crate::testing::testing)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_what_an_earlier_hub_stored_goes_on_under_the_identity(
+async fn live_nats_what_an_earlier_hub_stored_is_found_before_and_after_the_move(
     app: laravel::Application,
 ) {
     use crate::bulk::Kind;
-    use crate::objects::{Place, put_in};
+    use crate::objects::Place;
 
     let rig = Rig::start(&app).await;
     let store = &rig.state.artifacts;
@@ -639,42 +683,240 @@ async fn live_nats_what_an_earlier_hub_stored_goes_on_under_the_identity(
     store
         .expect(NODE, "bundle-1", Kind::TaskBundle, 9, false)
         .unwrap();
-    // The present Hub stored something already.
-    let data = &mut &b"new"[..];
-    let put = store.put(Place::In(&id), "dump-2", Kind::DatabaseDump, data, 9);
-    put.await.unwrap();
-    let former = object::in_bucket(PREFIX, NODE);
-    for (name, text) in [
-        ("copy-0001", &b"one"[..]),
-        ("copy-0002", b"two"),
-        ("gone-0001", b"x"),
-    ] {
-        put_in(&rig.live.hub, former.clone(), name, &mut &text[..])
-            .await
-            .unwrap();
-    }
-    let js = async_nats::jetstream::new(rig.live.hub.clone());
-    let bucket = js.get_object_store(&former).await.unwrap();
-    bucket.delete("gone-0001").await.unwrap();
+    crate::bulk::know_names(&rig.state).await.unwrap();
+    let large = large();
+    stored_by_the_hub_before(&rig, "copy-0001", &large).await;
+    stored_by_the_hub_before(&rig, "gone-0001", b"x").await;
+    crate::objects::delete(&rig.state, Place::In(NODE), "gone-0001").await;
+    assert_eq!(found_by_the_hub_before(&rig, "gone-0001").await, None);
 
-    for _ in 0..2 {
-        adopt(&rig.state).await.unwrap();
-        assert!(js.get_object_store(&former).await.is_err());
-        for name in ["dump-1", "dump-2"] {
-            assert!(store.open(Place::In(&id), name).is_ok(), "{name}");
-        }
-        assert!(store.expected(&id, "bundle-1").is_ok());
-    }
     laravel::task::spawn(crate::objects::serve(rig.live.hub.clone(), PREFIX.into()));
-    let agent = rig.as_name().await.unwrap();
-    assert_eq!(rig.wire().await, moving_back());
-    for (name, text) in [("copy-0001", b"one"), ("copy-0002", b"two")] {
-        assert_eq!(read(&agent, NODE, name).await, text);
+    let former = rig.as_name().await.unwrap();
+    // Metadata that the relay cannot read, for less than a second.
+    let js = async_nats::jetstream::new(rig.live.hub.clone());
+    let bucket = object::in_bucket(PREFIX, NODE);
+    let garbled = js.publish(
+        object::meta_subject(&bucket, "copy-0001"),
+        "no metadata".into(),
+    );
+    let garbled = garbled.await.unwrap().await.unwrap().sequence;
+    let recovers = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stream = js.get_stream(format!("OBJ_{bucket}")).await.unwrap();
+        stream.delete_message(garbled).await.unwrap();
+    };
+    let (whole, ()) = tokio::join!(read(&former, NODE, "copy-0001"), recovers);
+    assert!(whole == large, "{} of {} bytes", whole.len(), large.len());
+
+    // On the bus the node is its identity already, and asks chunk by chunk.
+    let mut over_bus = Vec::new();
+    crate::objects::answer_nodes(&rig.state, |_, _, _| {
+        Box::pin(async { orbit_proto::github_credentials::Reply::Unavailable })
+    });
+    let mut after = 0;
+    loop {
+        let request = json!({"name": "copy-0001", "after": after}).to_string();
+        let asked = rig
+            .state
+            .asks
+            .test_ask(orbit_proto::ask::OBJECT, NODE, request);
+        let chunk = object::BusChunk::decode(&asked.await.unwrap()).unwrap();
+        let Some(chunk) = chunk else { break };
+        after = chunk.seq;
+        over_bus.extend_from_slice(&chunk.bytes);
     }
     assert!(
-        rig.ask(&agent).await.is_ok(),
-        "none of it is work under way"
+        over_bus == large,
+        "{} of {} bytes",
+        over_bus.len(),
+        large.len()
     );
+    assert!(store.open(Place::In(&id), "dump-1").is_ok());
+    assert!(store.expected(&id, "bundle-1").is_ok());
+    let used = store.expect(&id, "bundle-1", Kind::TaskBundle, 9, false);
+    assert!(used.is_err(), "the name of that upload is taken");
+    assert_eq!(
+        found_by_the_hub_before(&rig, "copy-0001").await.unwrap(),
+        large
+    );
+
+    // An order may still come for it, so the agent stays. One that has its identity from before moves, and nothing gets lost.
+    assert_eq!(rig.ask(&former).await, Err(identity::BUSY.to_owned()));
+    let agent = rig.as_identity().await.unwrap();
+    assert_eq!(rig.wire().await, MOVED);
+    assert!(read(&agent, &id, "copy-0001").await == large);
+    assert!(js.get_object_store(&bucket).await.is_err());
+    assert!(store.open(Place::In(&id), "dump-1").is_ok());
+    assert!(store.expected(&id, "bundle-1").is_ok());
+    for side in ["in", "out"] {
+        assert!(!store.test_root().join(side).join(NODE).exists());
+    }
+}
+
+/// The objects under the name take as long as they take: longer than an agent waits for its admission, than a start of the Hub may
+/// take, and through a restart of the Hub. Nobody is the node meanwhile. The one task goes on whoever gives up, and copies nothing twice.
+#[laravel::test(app = crate::testing::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_long_way_to_the_identity_goes_on_between_the_tries(app: laravel::Application) {
+    let mut rig = Rig::start(&app).await;
+    laravel::task::spawn(crate::objects::serve(rig.live.hub.clone(), PREFIX.into()));
+    let (id, large) = (rig.id.to_string(), large());
+    stored_by_the_hub_before(&rig, "copy-0001", &large).await;
+    stored_by_the_hub_before(&rig, "copy-0002", b"two").await;
+    let js = async_nats::jetstream::new(rig.live.hub.clone());
+    let (from, to) = (
+        object::in_bucket(PREFIX, NODE),
+        object::in_bucket(PREFIX, &id),
+    );
+    // One that arrived whole before, and must not go again.
+    crate::objects::put_in(&rig.live.hub, to.clone(), "copy-0002", &mut &b"two"[..])
+        .await
+        .unwrap();
+    let before = js
+        .get_object_store(&to)
+        .await
+        .unwrap()
+        .info("copy-0002")
+        .await
+        .unwrap();
+
+    let pending = (Some(NODE.into()), Some(Phase::CuttingOver));
+    for restarted in [false, true] {
+        if restarted {
+            rig.restart(&app).await;
+            rig.state.wires.test_slow.send_replace(true);
+            laravel::task::spawn(resume(rig.state.clone()));
+            let state = rig.state.clone();
+            eventually("the start goes on with it", async || {
+                !state.wires.carried().is_empty()
+            })
+            .await;
+        }
+        rig.state.wires.test_slow.send_replace(true);
+        for _ in 0..2 {
+            let began = Instant::now();
+            assert!(refused(rig.as_identity().await), "it is still on its way");
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the broker waits no longer"
+            );
+            assert_eq!(rig.wire().await, pending);
+            assert!(refused(rig.as_name().await));
+            assert_eq!(rig.users().await, [""; 0]);
+            assert_eq!(rig.state.wires.carried().len(), 1);
+        }
+        assert!(found_by_the_hub_before(&rig, "copy-0001").await.unwrap() == large);
+    }
+    // An order for the node waits longer than it does for a move.
+    let state = rig.state.clone();
+    let order = laravel::task::spawn(async move {
+        let held = hold(&state, NODE).await;
+        held.map(|held| held.token.clone())
+    });
+    tokio::time::sleep(MOVE + Duration::from_secs(1)).await;
+    assert!(!order.is_finished(), "what it is about is on its way");
+    // Nobody asks while that arrives.
+    rig.state.wires.test_slow.send_replace(false);
+    let gone = async || js.get_object_store(&from).await.is_err();
+    eventually("the task ends by itself", gone).await;
+    assert_eq!(rig.wire().await, pending);
+    let agent = rig.as_identity().await.unwrap();
+    assert_eq!(rig.wire().await, MOVED);
+    assert_eq!(order.await.unwrap().unwrap(), id);
+    assert!(read(&agent, &id, "copy-0001").await == large);
+    let after = js
+        .get_object_store(&to)
+        .await
+        .unwrap()
+        .info("copy-0002")
+        .await
+        .unwrap();
+    assert_eq!(
+        (after.nuid, after.modified),
+        (before.nuid, before.modified),
+        "it was not copied again"
+    );
+}
+
+/// While the release can still switch back, this Hub leaves everything as the one before needs it: no agent moves, nothing leaves the
+/// place where the other looks, and nothing is stored where it would not. Once the release stays, all of that goes on.
+#[laravel::test(app = crate::testing::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_hub_that_may_give_way_takes_nothing_from_the_one_before(
+    app: laravel::Application,
+) {
+    use crate::bulk::{Carrier, Kind};
+    use crate::objects::{Place, stage_for_node};
+
+    let rig = Rig::start(&app).await;
+    laravel::task::spawn(crate::objects::serve(rig.live.hub.clone(), PREFIX.into()));
+    let (state, id) = (&rig.state, rig.id.to_string());
+    let store = &state.artifacts;
+    state.wires.stand_by();
+    laravel::task::spawn(resume(state.clone()));
+    let large = large();
+    stored_by_the_hub_before(&rig, "copy-0001", &large).await;
+    let data = &mut &b"dump"[..];
+    let put = store.put(Place::In(NODE), "dump-1", Kind::DatabaseDump, data, 9);
+    put.await.unwrap();
+    crate::bulk::know_names(state).await.unwrap();
+
+    let former = rig.as_name().await.unwrap();
+    assert_eq!(rig.ask(&former).await, Err(identity::BUSY.to_owned()));
+    assert!(
+        refused(rig.as_identity().await),
+        "also an agent that has its identity from before"
+    );
+    assert_eq!(rig.wire().await, moving_back(), "nothing began");
+    // Its orders go on, and find what they are about.
+    assert!(read(&former, NODE, "copy-0001").await == large);
+    assert!(store.open(Place::In(&id), "dump-1").is_ok());
+    let (mut nats, mut disk) = (&b"new"[..], &b"new"[..]);
+    let kind = Kind::DatabaseDump;
+    let mut stages = Box::pin(async {
+        tokio::join!(
+            stage_for_node(state, Carrier::Nats, NODE, "later-0001", kind, &mut nats, 9),
+            stage_for_node(state, Carrier::Bulk, NODE, "later-0002", kind, &mut disk, 9),
+        )
+    });
+    let waits = tokio::time::timeout(Duration::from_millis(500), &mut stages).await;
+    assert!(waits.is_err(), "the other Hub would not find it");
+
+    // What the Hub before this one finds if it comes back now.
+    let root = store.test_root();
+    assert!(found_by_the_hub_before(&rig, "copy-0001").await.unwrap() == large);
+    assert_eq!(
+        std::fs::read(root.join("in").join(NODE).join("dump-1/data")).unwrap(),
+        b"dump"
+    );
+    assert!(!root.join("in").join(&id).exists());
+    let js = async_nats::jetstream::new(rig.live.hub.clone());
+    assert!(
+        js.get_object_store(object::in_bucket(PREFIX, &id))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rig.users().await,
+        ["node-beast"],
+        "its agent is still itself"
+    );
+
+    state.wires.stay();
+    let (nats, disk) = stages.await;
+    assert_eq!((nats.unwrap().bytes, disk.unwrap().bytes), (3, 3));
+    let agent = rig.as_identity().await.unwrap();
+    assert_eq!(
+        (rig.wire().await, rig.users().await),
+        (MOVED, vec![rig.user()])
+    );
+    assert!(read(&agent, &id, "copy-0001").await == large);
+    assert_eq!(read(&agent, &id, "later-0001").await, b"new");
+    for name in ["dump-1", "later-0002"] {
+        assert!(store.open(Place::In(&id), name).is_ok(), "{name}");
+    }
+    assert!(!root.join("in").join(NODE).exists());
+    assert_eq!(found_by_the_hub_before(&rig, "copy-0001").await, None);
 }
 
 /// What cannot be taken from the name keeps the move back: neither the name nor the identity gets in, whoever asks and however often the
@@ -699,8 +941,6 @@ async fn live_nats_an_artifact_that_stays_under_the_name_keeps_the_move_back(
     // A file where the uploads of the identity belong: the downloads move, and the uploads cannot.
     let root = store.test_root().to_owned();
     std::fs::write(root.join("out").join(&id), b"in the way").unwrap();
-    // The Hub's start goes on without it.
-    adopt(&rig.state).await.unwrap();
     let former = rig.as_name().await.unwrap();
     rig.ask(&former).await.unwrap();
 
@@ -716,6 +956,10 @@ async fn live_nats_an_artifact_that_stays_under_the_name_keeps_the_move_back(
         assert!(refused(rig.as_name().await));
         assert_eq!(rig.users().await, [""; 0], "nobody holds a JWT");
         assert!(root.join("out").join(NODE).exists());
+        assert!(
+            store.open(Place::In(&id), "dump-1").is_ok(),
+            "it is found meanwhile"
+        );
     }
 
     std::fs::remove_file(root.join("out").join(&id)).unwrap();

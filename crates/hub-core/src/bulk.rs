@@ -564,21 +564,27 @@ pub(crate) fn malformed() -> Reply {
     }
 }
 
-/// Lets the lane find the artifacts of the node `id` for tickets that name it as `name`, while it has that name on NATS. Answers
-/// whether it has. The node does not move meanwhile, and its move ends this first ([`crate::node_wire`]).
+/// Tells the artifact store that the node `id` has `name` on NATS. Answers whether its tickets may name it so: not any more while it
+/// gives the name up. The node does not move meanwhile, and its move ends this first ([`crate::node_wire`]).
 async fn know_name(state: &AppState, name: &str, id: NodeId) -> db::Result<bool> {
     let _held = state.wires.admission(id).await;
-    let wire = db::node_wire::of_id(id).await?;
-    let has = wire.and_then(|wire| wire.token()).as_deref() == Some(name);
-    if has {
-        state.artifacts.know_name(name, &id.to_string());
+    let Some(wire) = db::node_wire::of_id(id).await? else {
+        return Ok(false);
+    };
+    if wire.legacy.as_deref() != Some(name) {
+        return Ok(false);
     }
-    Ok(has)
+    let open = wire.token().is_some();
+    state.artifacts.know_name(name, &id.to_string(), open);
+    Ok(open)
 }
 
-/// Tells the lane, which reads no records, of every node that has a name on NATS: the tickets from before the Hub started name them
-/// so.
-async fn know_names(state: &AppState) -> db::Result<()> {
+/// Tells the artifact store of every node that has a name on NATS, before anything looks for an artifact: a Hub from before the
+/// identities kept them under those names, and its tickets name the nodes so.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn know_names(state: &AppState) -> db::Result<()> {
     for wire in db::node_wire::all().await?.into_values() {
         if let Some(name) = &wire.legacy {
             know_name(state, name, wire.id).await?;
@@ -761,11 +767,8 @@ impl HubIdentity {
 /// runtime; only what the caller polls here reads the database, for the Hub's identity.
 ///
 /// # Errors
-/// The address is taken, or the nodes' names or the Hub's signing key cannot be read.
+/// The address is taken, or the Hub's signing key cannot be read.
 async fn open(state: &AppState) -> anyhow::Result<impl Future<Output = String> + Send + 'static> {
-    know_names(state)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let hub_key = db::hub_key::signing_key()
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?

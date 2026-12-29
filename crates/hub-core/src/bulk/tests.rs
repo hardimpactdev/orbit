@@ -675,7 +675,7 @@ async fn a_node_with_a_name_on_nats_moves_artifacts_as_its_identity_on_the_bus(
             tickets.push(ticket);
         }
         if run == "restarted" {
-            state.artifacts.forget_name("a");
+            state.artifacts.close_name("a", &id);
             know_names(&state).await.unwrap();
         }
         let [download, upload] = &tickets[..] else {
