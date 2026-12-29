@@ -1397,12 +1397,21 @@ pub async fn wait_settled(
 /// A job that runs right after a start of the Hub is ahead of the bus: NATS said at the start who is there, and the bus does only
 /// once the Hub found it. So for a node that is known from the bus the job waits until it shows up, for a short time after the start
 /// ([`crate::bus_link::Link::first_look`]), instead of taking it for offline. Everybody else gets the answer at once.
-pub async fn online(state: &AppState, node: &str) -> Result<Option<bool>, String> {
-    let online = async || Ok(node_liveness(state, node).await?.map(Liveness::is_online));
+///
+/// A cancellation ends that wait at once only when no order of the job may still run. Otherwise it goes to those orders as soon as
+/// their node is back ([`cancel::stop_open`]), and until then the job keeps what it holds.
+///
+/// # Errors
+/// The records cannot be read, or a cancellation meanwhile: `operation.cancelled` once nothing runs, or why nobody can tell.
+pub async fn online(state: &AppState, node: &str) -> Result<Option<bool>, JobError> {
+    let online = async || {
+        let liveness = node_liveness(state, node).await?;
+        Ok::<_, JobError>(liveness.map(Liveness::is_online))
+    };
     let now = online().await?;
-    if now != Some(false) || current_operation().is_none() {
+    let Some(operation) = current_operation().filter(|_| now == Some(false)) else {
         return Ok(now);
-    }
+    };
     if !crate::bus_link::may_show_up(state, node)
         .await
         .map_err(db_err)?
@@ -1410,30 +1419,40 @@ pub async fn online(state: &AppState, node: &str) -> Result<Option<bool>, String
         return Ok(now);
     }
     tracing::info!(%node, "waiting for a node of the message bus after the start");
-    let shows_up = async {
-        crate::bus_link::shows_up(state, node).await;
-        Ok(())
-    };
-    // A job that is cancelled meanwhile ends as one whose node is offline.
-    let _ = cancel::wait(shows_up).await;
-    online().await
+    let open = db::order_transports::open(operation).await;
+    let mut open = open.map_err(db_err)?;
+    // Whoever waits for one already takes the cancellation to it.
+    open.retain(|order| !state.bus_link.waits(&order.id, &order.node));
+    let shows_up = crate::bus_link::shows_up(state, node);
+    if open.is_empty() {
+        cancel::wait(async {
+            shows_up.await;
+            Ok(())
+        })
+        .await?;
+        return online().await;
+    }
+    shows_up.await;
+    let now = online().await?;
+    if now == Some(true) && cancel::pending() {
+        cancel::stop_open(state, &open).await?;
+    }
+    Ok(now)
 }
 
 pub async fn require_online(
     state: &AppState,
     node: &str,
 ) -> Result<(), crate::operations::JobError> {
-    let online = online(state, node).await?;
-    if cancel::stopped() && online != Some(true) {
-        return Err(rpc::cancelled());
-    }
-    match online {
+    match online(state, node).await? {
         None => Err(JobError::from(format!("node {node} not found")).with_code("node.not_found")),
-        Some(false) => {
-            Err(JobError::from(format!("node {node} is offline")).with_code("node.offline"))
-        }
+        Some(false) => Err(offline(node)),
         Some(true) => Ok(()),
     }
+}
+
+fn offline(node: &str) -> JobError {
+    JobError::from(format!("node {node} is offline")).with_code("node.offline")
 }
 
 /// Sends one action to a node over NATS and returns its output.
@@ -1450,10 +1469,15 @@ pub async fn ensure_runtimes_for(
     node: &str,
     arriving: Option<&orbit_proto::runtimes::Selection>,
 ) -> Result<(), JobError> {
-    match state.hooks.converge_runtimes {
-        Some(converge) => converge(state, node, arriving).await.map(drop),
-        None => Ok(()),
+    let Some(converge) = state.hooks.converge_runtimes else {
+        return Ok(());
+    };
+    let converge = converge(state, node, arriving);
+    // The order this prepares may run since before the Hub restarted. A cancellation is for that one, and it takes it next.
+    if resumed() {
+        return cancel::settling(converge).await.map(drop);
     }
+    converge.await.map(drop)
 }
 
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {

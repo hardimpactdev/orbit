@@ -15,6 +15,7 @@ use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
 use orbit_bus_client::{Client, client::Serving};
 use orbit_bus_proto::{fleet as subjects, order::Order};
+use orbit_proto::rpc::{self, Call as _};
 use orbit_proto::{ActionResult, action};
 use serde_json::{Map, Value, json};
 
@@ -2478,6 +2479,11 @@ struct OnBus {
     journal: Arc<Mutex<HashMap<String, ActionResult>>>,
     /// Each order that came, also again: its id and action.
     came: Arc<Mutex<Vec<(String, String)>>>,
+    /// The `instance.create` that runs until [`OnBus::ends`]; without `long` it ends at once.
+    runs: Arc<Mutex<Option<String>>>,
+    long: bool,
+    /// What the Hub asked about an `instance.create` since its restart, and each time it sent that again, in this order.
+    heard: Arc<Mutex<Vec<&'static str>>>,
 }
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -2489,7 +2495,12 @@ impl OnBus {
     }
 
     /// The agent comes to `bus`. With `answers` it says how its orders ended; without, the Hub never hears of `instance.create`.
-    async fn joins(&self, state: &TestState, bus: &LiveBus, answers: bool) -> (Client, Serving) {
+    async fn joins(
+        &self,
+        state: &TestState,
+        bus: &LiveBus,
+        answers: bool,
+    ) -> (Client, [Serving; 2]) {
         let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
         let client = bus.enroll(state, "n").await;
         let agent = self.clone();
@@ -2504,6 +2515,15 @@ impl OnBus {
                 agent.came.lock().unwrap().push((id.clone(), kind.clone()));
                 let params = serde_json::from_slice(&order.params).unwrap();
                 let nil = uuid::Uuid::nil();
+                if kind == action::INSTANCE_CREATE {
+                    agent.heard.lock().unwrap().push("order");
+                    if agent.long && !agent.journal.lock().unwrap().contains_key(&id) {
+                        *agent.runs.lock().unwrap() = Some(id.clone());
+                        while !agent.journal.lock().unwrap().contains_key(&id) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                }
                 let done = agent
                     .journal
                     .lock()
@@ -2521,7 +2541,55 @@ impl OnBus {
             }
         });
         let serving = tokio::time::timeout(LIMIT, serving).await.unwrap().unwrap();
-        (client, serving)
+        let agent = self.clone();
+        let subject = subjects::to_node("n", subjects::RPC);
+        let asked = client.serve_calls(&subject, move |request| {
+            let agent = agent.clone();
+            async move {
+                Ok(serde_json::to_vec(&agent.asked(&request.payload))
+                    .unwrap()
+                    .into())
+            }
+        });
+        let asked = tokio::time::timeout(LIMIT, asked).await.unwrap().unwrap();
+        (client, [serving, asked])
+    }
+
+    /// Answers a call about an order as the agent does. What runs goes on after a cancellation, until [`OnBus::ends`].
+    fn asked(&self, call: &[u8]) -> Value {
+        let call: rpc::Request = serde_json::from_slice(call).unwrap();
+        let id = call.params["id"].as_str().unwrap().to_owned();
+        let create = id.contains(".instance.create.");
+        let runs = self.runs.lock().unwrap().as_ref() == Some(&id);
+        let mut journal = self.journal.lock().unwrap();
+        let ended = journal.get(&id).cloned();
+        if call.kind == rpc::OrderOutcome::KIND {
+            return json!(rpc::Answer::Ok(match (ended, runs) {
+                (Some(result), _) => rpc::OrderOutcomeReply::Ended(result),
+                (None, true) => rpc::OrderOutcomeReply::Running,
+                (None, false) => rpc::OrderOutcomeReply::Unknown,
+            }));
+        }
+        assert_eq!(call.kind, rpc::CancelOrder::KIND);
+        if create {
+            self.heard.lock().unwrap().push("cancel");
+        }
+        json!(rpc::Answer::Ok(match (ended, runs) {
+            (Some(_), _) => rpc::CancelOrderReply::Finished,
+            (None, true) => rpc::CancelOrderReply::Signaled,
+            (None, false) => {
+                let fence = ActionResult::failure(uuid::Uuid::nil(), rpc::cancelled());
+                journal.insert(id, fence);
+                rpc::CancelOrderReply::Fenced
+            }
+        }))
+    }
+
+    /// The `instance.create` that runs ends with `result`.
+    fn ends(&self, result: ActionResult) {
+        let mut runs = self.runs.lock().unwrap();
+        let id = runs.take().unwrap();
+        self.journal.lock().unwrap().insert(id, result);
     }
 
     fn creates(&self) -> Vec<String> {
@@ -2534,11 +2602,22 @@ impl OnBus {
 }
 
 /// The first Hub sends `instance.create` to `n` over the bus and stops once the agent carried it out, before it hears of that. The
-/// next one starts with nothing in memory. Hands `then` that Hub, the agent, the Operation and the Instance.
-fn create_cut_off(then: impl AsyncFnOnce(&TestState, &Arc<Agent>, OnBus, uuid::Uuid, i64)) {
+/// next one starts with nothing in memory. With `long` the agent is still at it. Hands `then` that Hub, the agent, the Operation and
+/// the Instance.
+fn create_cut_off(
+    long: bool,
+    then: impl AsyncFnOnce(&TestState, &Arc<Agent>, OnBus, uuid::Uuid, i64),
+) {
     let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let (nats, node) = (Agent::new(answer), OnBus::default());
+    let nats = Agent::new(|kind, params| {
+        assert_ne!(kind, rpc::CancelOrder::KIND, "a cancellation over NATS");
+        answer(kind, params)
+    });
+    let node = OnBus {
+        long,
+        ..OnBus::default()
+    };
     let first = crate::app::testing_on(&path, &key, Arc::clone(&nats));
     let (operation, instance) = laravel::testing::__run(first.scope(async || {
         let state = state(&first).await;
@@ -2576,6 +2655,7 @@ fn create_cut_off(then: impl AsyncFnOnce(&TestState, &Arc<Agent>, OnBus, uuid::U
     laravel::testing::__run(second.scope(async || {
         let state = state(&second).await;
         assert!(!state.presence.is_online("n"));
+        node.heard.lock().unwrap().clear();
         then(&state, &nats, node, operation, instance).await;
     }));
 }
@@ -2601,7 +2681,7 @@ fn over_nats(nats: &Agent, operation: uuid::Uuid) -> bool {
 /// The job resumes before the Hub is on the bus. It waits for the node, sends its order again there, and the journal answers.
 #[test]
 fn instance_create_on_the_bus_recovers_its_result_after_a_hub_restart() {
-    create_cut_off(async |state, nats, node, operation, instance| {
+    create_cut_off(false, async |state, nats, node, operation, instance| {
         let sent = node.creates();
         // The Hub's start gets to the bus only after the jobs.
         operations::resume(state).await.unwrap();
@@ -2641,7 +2721,7 @@ fn instance_create_on_the_bus_recovers_its_result_after_a_hub_restart() {
 /// wait at all.
 #[test]
 fn instance_create_gives_up_on_a_bus_that_stays_away_and_nats_goes_on() {
-    create_cut_off(async |state, nats, node, operation, instance| {
+    create_cut_off(false, async |state, nats, node, operation, instance| {
         let _bus = OnBus::bus(state).await;
         crate::presence::test_seen("db2", "0.1.0", Utc::now())
             .await
@@ -2703,6 +2783,165 @@ fn instance_create_gives_up_on_a_bus_that_stays_away_and_nats_goes_on() {
             Some("node.offline")
         );
         assert!(again.elapsed() < Duration::from_secs(2));
+    });
+}
+
+/// The second Hub resumes the create, and somebody cancels it before that Hub finds the bus.
+async fn cancelled_early(state: &TestState, node: &OnBus, operation: uuid::Uuid, instance: i64) {
+    laravel::task::spawn(crate::bus_link::follow((**state).clone()));
+    operations::resume(state).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancel = format!("/api/v1/operations/{operation}/cancel");
+    let (st, res) = call(state, Method::POST, &cancel, None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    under_way(state, operation, instance).await;
+    assert!(node.heard.lock().unwrap().is_empty());
+}
+
+/// Nobody took the create for over yet: not the Operation, not what it holds, not the Instance.
+async fn under_way(state: &TestState, operation: uuid::Uuid, instance: i64) {
+    let op = db::get_operation(operation).await.unwrap().unwrap();
+    assert!(op.status.is_open(), "{op:?}");
+    assert!(state.locks.has_operation(operation));
+    let i = idb::get(instance).await.unwrap().unwrap();
+    assert_eq!(i.status, idb::status::CREATING);
+}
+
+/// The agent still creates the Instance when somebody cancels it before the bus is back. The cancellation reaches the order once
+/// the agent is there, and the create is over only when the agent stopped.
+#[test]
+fn a_cancel_before_the_bus_is_back_waits_until_the_agent_stopped_the_create() {
+    create_cut_off(true, async |state, nats, node, operation, instance| {
+        let sent = node.creates();
+        let mut bus = OnBus::bus(state).await;
+        cancelled_early(state, &node, operation, instance).await;
+        bus.start().await;
+        let _agent = node.joins(state, &bus, true).await;
+        within("the cancellation", async || {
+            !node.heard.lock().unwrap().is_empty()
+        })
+        .await;
+        // The action takes a while to stop.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        under_way(state, operation, instance).await;
+        node.ends(ActionResult::failure(uuid::Uuid::nil(), rpc::cancelled()));
+
+        let done = operations::wait_settled(state, operation, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(done.status, db::Status::Cancelled, "{done:?}");
+        let i = idb::get(instance).await.unwrap().unwrap();
+        assert_eq!(i.status, idb::status::FAILED);
+        assert_eq!(*node.heard.lock().unwrap(), ["cancel"]);
+        assert_eq!(node.creates(), sent, "the order did not come again");
+        assert!(!over_nats(nats, operation));
+        let open = db::order_transports::open(operation).await.unwrap();
+        assert!(open.is_empty(), "{open:?}");
+    });
+}
+
+/// The agent finished before the cancellation came, or while it ran its last step. That result counts, and the Hub asks for it only
+/// after the cancellation. The job then stops before its next order, as it does without a restart. What it does before it sends the
+/// create again, here a converge as the node lacks a runtime, is no reason to stop earlier.
+#[test]
+fn a_cancel_before_the_bus_is_back_takes_the_result_of_a_create_that_ended() {
+    for long in [false, true] {
+        create_cut_off(long, async |state, nats, node, operation, instance| {
+            let sent = node.creates();
+            let mut bus = OnBus::bus(state).await;
+            cancelled_early(state, &node, operation, instance).await;
+            let now = Utc::now();
+            let stale = json!({
+                "node": "n", "observed_at": now, "roles": {}, "tools": {}, "settings": "", "runtimes": "stale",
+            });
+            let stale = serde_json::from_value(stale).unwrap();
+            state.node_states.record_receipt(stale, now);
+            bus.start().await;
+            let _agent = node.joins(state, &bus, true).await;
+            within("the cancellation", async || {
+                !node.heard.lock().unwrap().is_empty()
+            })
+            .await;
+            if long {
+                let made = answer(action::INSTANCE_CREATE, &json!({"instance_id": instance}));
+                node.ends(ActionResult::success(uuid::Uuid::nil(), made.unwrap()));
+            }
+
+            let done = operations::wait_settled(state, operation, LIMIT)
+                .await
+                .unwrap();
+            assert_eq!(done.status, db::Status::Cancelled, "{done:?}");
+            // The records have what the agent made.
+            let i = idb::get(instance).await.unwrap().unwrap();
+            assert!(i.container.is_some() && i.address.is_some(), "{i:?}");
+            {
+                let journal = node.journal.lock().unwrap();
+                assert!(journal[&sent[0]].ok);
+                let fenced = journal.iter().filter(|(_, result)| !result.ok);
+                let fenced: Vec<_> = fenced.map(|(id, _)| id).collect();
+                assert!(
+                    matches!(*fenced, [id] if id.ends_with(".create.schedules")),
+                    "{fenced:?}"
+                );
+            }
+            let came = node.came.lock().unwrap().clone();
+            let converges = came
+                .iter()
+                .filter(|(_, kind)| kind == action::NODE_CONVERGE);
+            assert_eq!(converges.count(), 1, "{came:?}");
+            let heard = node.heard.lock().unwrap().clone();
+            let again = heard.iter().position(|what| *what == "order").unwrap();
+            assert!(again > 0, "the cancellation comes first: {heard:?}");
+            assert!(node.creates().iter().all(|id| *id == sent[0]));
+            assert!(!over_nats(nats, operation));
+        });
+    }
+}
+
+/// The order never reached the agent. The cancellation keeps it from ever starting, so the create is over at once.
+#[test]
+fn a_cancel_before_the_bus_is_back_fences_a_create_that_never_began() {
+    create_cut_off(true, async |state, nats, node, operation, instance| {
+        let sent = node.creates();
+        *node.runs.lock().unwrap() = None;
+        let mut bus = OnBus::bus(state).await;
+        cancelled_early(state, &node, operation, instance).await;
+        bus.start().await;
+        let _agent = node.joins(state, &bus, true).await;
+        let done = operations::wait_settled(state, operation, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(done.status, db::Status::Cancelled, "{done:?}");
+        assert_eq!(*node.heard.lock().unwrap(), ["cancel"]);
+        assert_eq!(node.creates(), sent);
+        assert!(!over_nats(nats, operation));
+    });
+}
+
+/// The bus stays away, so nobody knows whether the agent stopped. The create ends as one whose node is offline, not as cancelled,
+/// and the records keep the order as one that may run.
+#[test]
+fn a_cancel_without_the_bus_never_says_that_the_create_was_cancelled() {
+    create_cut_off(true, async |state, nats, node, operation, instance| {
+        let sent = node.creates();
+        let _bus = OnBus::bus(state).await;
+        let began = tokio::time::Instant::now();
+        cancelled_early(state, &node, operation, instance).await;
+        let done = operations::wait_settled(state, operation, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(done.status, db::Status::Failed, "{done:?}");
+        assert_eq!(done.error_code.as_deref(), Some("node.offline"));
+        assert!(began.elapsed() < Duration::from_secs(12));
+        assert!(node.heard.lock().unwrap().is_empty());
+        assert!(!over_nats(nats, operation));
+        let open = db::order_transports::open(operation).await.unwrap();
+        let open: Vec<_> = open
+            .iter()
+            .map(|order| (&order.id, order.transport))
+            .collect();
+        assert_eq!(open, [(&sent[0], Transport::Bus)]);
     });
 }
 

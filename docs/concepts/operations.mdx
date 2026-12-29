@@ -30,6 +30,8 @@ Call `POST /api/v1/operations/{operation}/cancel` or the `operation-cancel` MCP 
 
 Orbit stops at a safe point and releases the Operation's locks after cleanup. When cancellation succeeds, the Operation and any progress phases still running become `cancelled`. The work can finish before the stop takes effect. If the Operation has already finished when you request cancellation, Orbit returns `409 operation.already_finished`.
 
+After a Hub restart, an order that the Hub sent earlier may still run on its node. The Operation then stays open, with its locks, until that node says what became of the order. If the node does not come back in time, the Operation becomes `failed`, not `cancelled`.
+
 ## Concurrency and holds
 
 The Hub keeps one in-process lock map for everything an admission or a running job holds: Hub FIFO shared/exclusive node ownership, one send of a node's Routes, a database server, a database import, the production capacity check, and an `Idempotency-Key` while its request is admitted. Per-resource holds refuse conflicting admissions with the target's `409` code (for example `operation.target_busy`). A send of a node's Routes is the exception: a second send waits for the first, then runs.

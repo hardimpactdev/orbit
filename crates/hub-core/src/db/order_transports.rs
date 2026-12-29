@@ -190,6 +190,50 @@ pub async fn unfinished(now: DateTime<Utc>) -> Result<Vec<Unfinished>> {
     .collect()
 }
 
+/// An order of an Operation that may still run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Open {
+    pub id: String,
+    pub node: String,
+    pub transport: Transport,
+    /// Its action.
+    pub kind: String,
+    /// On the bus, when the node must not begin it any more, in Unix seconds.
+    pub until: i64,
+}
+
+/// The orders of `operation` of which the records do not know that they ended. NATS tells them of none, so each one there
+/// counts.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn open(operation: Uuid) -> Result<Vec<Open>> {
+    // The ids that start with the Operation and a dot: '/' comes right after '.'.
+    sql(
+        "SELECT order_id, (SELECT name FROM nodes WHERE id = node), transport, coalesce(kind, ''), coalesce(unfinished_until, 0)
+         FROM order_transports
+         WHERE order_id > ?1 || '.' AND order_id < ?1 || '/' AND (transport = 'nats' OR unfinished_until IS NOT NULL)
+         ORDER BY rowid",
+    )?
+    .bind(operation.to_string())
+    .select()
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(Open {
+            id: row.try_get(0)?,
+            node: row.try_get(1)?,
+            transport: match row.try_get::<String>(2)?.as_str() {
+                BUS => Transport::Bus,
+                _ => Transport::Nats,
+            },
+            kind: row.try_get(3)?,
+            until: row.try_get(4)?,
+        })
+    })
+    .collect()
+}
+
 /// How many of [`unfinished`] are for `node`.
 ///
 /// # Errors
@@ -381,6 +425,39 @@ mod tests {
         assert_eq!(unfinished_on("n1", now).await.unwrap(), 0);
         assert!(begin(&id, "n1", "ping", now, false).await.unwrap());
         assert_eq!(unfinished_on("n1", now).await.unwrap(), 1);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_operation_knows_its_own_orders_that_may_still_run(_app: laravel::Application) {
+        node("n1").await;
+        node("n2").await;
+        let (id, other) = (order().await, order().await);
+        let operation = operation(&id).unwrap();
+        assert!(open(operation).await.unwrap().is_empty());
+        let until = Utc::now() + TimeDelta::minutes(5);
+        for id in [&id, &other] {
+            pin(id, "n1", ON_BUS).await.unwrap();
+        }
+        assert!(open(operation).await.unwrap().is_empty(), "never sent");
+        for id in [&id, &other] {
+            begin(id, "n1", "ping", until, false).await.unwrap();
+        }
+        let on_bus = Open {
+            id: id.clone(),
+            node: "n1".into(),
+            transport: Transport::Bus,
+            kind: "ping".into(),
+            until: until.timestamp(),
+        };
+        assert_eq!(open(operation).await.unwrap(), [on_bus]);
+        ended(&id, "n1", None).await.unwrap();
+        assert!(open(operation).await.unwrap().is_empty());
+        // Nobody tells the records how an order on NATS ends.
+        pin(&id, "n2", ON_NATS).await.unwrap();
+        let on_nats = open(operation).await.unwrap();
+        assert!(
+            matches!(&*on_nats, [order] if order.node == "n2" && order.transport == Transport::Nats)
+        );
     }
 
     #[laravel::test(app = crate::testing::testing)]

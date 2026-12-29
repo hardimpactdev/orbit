@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use super::{JobError, STEPS};
 use crate::AppState;
-use crate::bus_orders;
+use crate::bus_orders::{self, Stopped};
+use crate::db::order_transports::Open;
+use crate::presence::Transport;
 
 tokio::task_local! {
     static SETTLING: ();
@@ -119,6 +121,54 @@ pub async fn wait<T>(future: impl Future<Output = Result<T, JobError>>) -> Resul
         }
         result = future => result,
     }
+}
+
+/// Whether somebody asked to cancel the job and nothing heeded it yet. Inside [`settling`] nothing does.
+pub(super) fn pending() -> bool {
+    !is_settling()
+        && STEPS
+            .try_with(|s| *s.run.requested.borrow() && !s.run.stopped.load(Ordering::Acquire))
+            .unwrap_or(false)
+}
+
+/// Takes a cancellation to the orders `open` that the job sent before the Hub restarted, each over the transport it is pinned to,
+/// before the job sends anything. The job only counts as cancelled once their nodes said that none of them runs. When one
+/// ended otherwise, or the agent has to settle it, the job goes on: it sends the order again and gets that result. So does one
+/// with an order on NATS, which takes the cancellation when the job sends it again.
+///
+/// # Errors
+/// `operation.cancelled`, or that a node could not be asked: then its action may still run, and the job is not cancelled.
+pub(super) async fn stop_open(state: &AppState, open: &[Open]) -> Result<(), JobError> {
+    let stops = open.iter().map(async |order| {
+        let node = &order.node;
+        if order.transport == Transport::Nats {
+            return Ok(Stopped::Interrupted);
+        }
+        crate::bus_link::shows_up(state, node).await;
+        if !state.presence.is_online(node) {
+            return Err(super::offline(node));
+        }
+        let call = rpc::CancelOrder {
+            id: order.id.clone(),
+            kind: order.kind.clone(),
+        };
+        // As long as the job would wait for the order.
+        let left = order.until.saturating_sub(chrono::Utc::now().timestamp());
+        let left = Duration::from_secs(u64::try_from(left).unwrap_or_default());
+        let give_up = Instant::now() + left.max(crate::bus::NO_RESPONDERS_RETRY_BUDGET);
+        bus_orders::stop(&state.bus_link, node, &call, CANCEL_CALL, give_up)
+            .await
+            .map_err(|why| JobError::coded("operation.timed_out", why))
+    });
+    let mut cancelled = true;
+    for stopped in futures::future::join_all(stops).await {
+        cancelled &= stopped? == Stopped::Cancelled;
+    }
+    if !cancelled {
+        return Ok(());
+    }
+    let _ = STEPS.try_with(|s| s.run.stopped.store(true, Ordering::Release));
+    Err(rpc::cancelled())
 }
 
 /// Outcome of sending an order with cancellation coordination, distinguishing an Orbit Agent-proven

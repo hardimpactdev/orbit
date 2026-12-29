@@ -375,6 +375,56 @@ pub async fn cancel(
     Ok(reply)
 }
 
+/// What became of an order that was to be cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// It never begins, or its action stopped for the cancellation.
+    Cancelled,
+    /// It ended with another result, which the node keeps for the order when it comes again.
+    Ended,
+    /// The agent restarted during the action. Only the order itself settles it.
+    Interrupted,
+}
+
+/// Cancels the order that the Hub sent `node` before its restart, and waits until the action ended. Sends no order, so nothing
+/// starts. Each question is asked again until `give_up` while nobody answers.
+///
+/// # Errors
+/// As [`call`]. Nobody knows then whether the action still runs.
+pub async fn stop(
+    link: &Link,
+    node: &str,
+    order: &rpc::CancelOrder,
+    wait: Duration,
+    give_up: Instant,
+) -> Result<Stopped, String> {
+    let left = || give_up.saturating_duration_since(Instant::now());
+    match cancel(link, node, order, wait, left()).await? {
+        rpc::CancelOrderReply::Fenced => return Ok(Stopped::Cancelled),
+        rpc::CancelOrderReply::Recovering => return Ok(Stopped::Interrupted),
+        rpc::CancelOrderReply::Signaled | rpc::CancelOrderReply::Finished => {}
+    }
+    let outcome = rpc::OrderOutcome {
+        id: order.id.clone(),
+        wait_seconds: OUTCOME_WAIT.as_secs() - 5,
+    };
+    loop {
+        match call(link, node, &outcome, OUTCOME_WAIT, left()).await? {
+            rpc::OrderOutcomeReply::Ended(result) => {
+                ended(&order.id, node, None).await;
+                return Ok(match result.error_code.as_deref() {
+                    Some(rpc::CANCELLED) => Stopped::Cancelled,
+                    _ => Stopped::Ended,
+                });
+            }
+            rpc::OrderOutcomeReply::Running => tokio::time::sleep(RETRY).await,
+            rpc::OrderOutcomeReply::Interrupted | rpc::OrderOutcomeReply::Unknown => {
+                return Ok(Stopped::Interrupted);
+            }
+        }
+    }
+}
+
 /// The result of the order `id` from the journal of `node`; none when it has none. A failure is
 /// kept as [`send`] keeps it.
 ///
