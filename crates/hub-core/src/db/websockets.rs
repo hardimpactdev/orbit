@@ -366,7 +366,8 @@ impl Binding {
     }
 }
 
-/// Records which listener the `side` of an Instance has now, for certain: whatever was in doubt about it is settled. While the
+/// Records which listener the `side` of an Instance has now, for certain: whatever was in doubt about it is settled. One that is
+/// [unresolved](Binding::Unresolved) leaves the last certain one on record beside the doubt. While the
 /// Instance has no attachment on record, as during its first one, the listener is kept beside
 /// (`websocket_unattached_listeners`).
 pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
@@ -378,6 +379,9 @@ pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()>
             "UPDATE websocket_app_targets SET worker_listener_node = (SELECT id FROM nodes WHERE name = ?2) WHERE instance_id = ?1"
         }
     };
+    if *binding == Binding::Unresolved {
+        return unresolve(instance_id, side).await;
+    }
     crate::db::transaction(async |_| {
         let attached = sql(update)?
             .bind(instance_id)
@@ -405,8 +409,7 @@ pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()>
             .statement()
             .await
             .map(drop),
-            Binding::Unresolved => unresolve(instance_id, side).await,
-            Binding::To(_) | Binding::None => Ok(()),
+            _ => Ok(()),
         }
     })
     .await
@@ -494,41 +497,37 @@ pub async fn unresolved_listeners() -> Result<Vec<UnresolvedListener>> {
         .collect()
 }
 
-/// A node that runs a side of an Instance with a websocket app, and what is known of its listener.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ListenerUse {
-    pub consumer: String,
-    /// The node of the listener it was given last.
-    pub given: Option<String>,
-    /// Its next change gives it the listener it picks ([`crate::operations::attach::listener_for`]). Not known of a side that
-    /// is unresolved, nor of an Instance without an attachment on record.
-    pub picks: bool,
-}
-
-pub async fn listener_uses() -> Result<std::collections::BTreeSet<ListenerUse>> {
-    sql("WITH sides (instance_id, side, consumer, given, attached) AS (
-             SELECT i.id, 'web', i.node, t.listener_node, 1 FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id
-             UNION ALL
-             SELECT i.id, 'worker', i.worker_node, t.worker_listener_node, 1
+/// Every node that runs a side of an Instance, with the node of the listener that the side was given last for certain. What a side
+/// would get with its next change is no use of a listener, and neither is what it may have got.
+pub async fn listener_uses() -> Result<std::collections::BTreeSet<(String, String)>> {
+    sql("SELECT n.name, l.name FROM (
+             SELECT i.node AS consumer, t.listener_node AS listener
              FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id
              UNION ALL
-             SELECT i.id, u.side, CASE u.side WHEN 'web' THEN i.node ELSE i.worker_node END, u.listener_node, 0
+             SELECT i.worker_node, t.worker_listener_node
+             FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id
+             UNION ALL
+             SELECT CASE u.side WHEN 'web' THEN i.node ELSE i.worker_node END, u.listener_node
              FROM websocket_unattached_listeners u JOIN instances i ON i.id = u.instance_id
-         )
-         SELECT n.name, l.name, s.attached AND NOT EXISTS (
-             SELECT 1 FROM websocket_unresolved_listeners u WHERE u.instance_id = s.instance_id AND u.side = s.side)
-         FROM sides s JOIN nodes n ON n.id = s.consumer LEFT JOIN nodes l ON l.id = s.given")?
-        .select()
-        .await?
-        .iter()
-        .map(|r| {
-            Ok(ListenerUse {
-                consumer: r.try_get(0)?,
-                given: r.try_get(1)?,
-                picks: r.try_get::<i64>(2)? != 0,
-            })
-        })
-        .collect()
+         ) s JOIN nodes n ON n.id = s.consumer JOIN nodes l ON l.id = s.listener")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
+/// Whether the Instance may have a listener that its attachments on record do not account for: a side is unresolved, or took one
+/// with a first attachment that failed.
+pub async fn unsettled(instance_id: i64) -> Result<bool> {
+    Ok(sql(
+        "SELECT EXISTS (SELECT 1 FROM websocket_unresolved_listeners WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM websocket_unattached_listeners WHERE instance_id = ?1)",
+    )?
+    .bind(instance_id)
+    .scalar()
+    .await?
+    .unwrap_or(false))
 }
 
 /// Removes the Instance's attachment of `app`. Returns false when it held another app or none.

@@ -463,18 +463,26 @@ async fn reverb_admits_the_nodes_whose_instances_use_that_listener(app: Applicat
             .await
             .unwrap();
     }
-    // `live` has its own listener, and `dev` takes the first one.
     let to = |node: &str| pairs(&[("reverb-8443-tcp-wireguard", node)]);
     let reverb = async |node: &str| only(open(&state, node).await, "reverb");
+    // Attached, and no container was given a listener yet: which one it would pick opens nothing.
+    assert_eq!(
+        (reverb("aws").await, reverb("live").await),
+        (vec![], vec![])
+    );
+    // `live` has its own listener, and `dev` was given the first one.
+    for (node, listener) in [("dev", "aws"), ("live", "live")] {
+        let given = Binding::To(listener.into());
+        db::websockets::bind(instances[node], db::websockets::Side::Web, &given)
+            .await
+            .unwrap();
+    }
     assert_eq!(reverb("aws").await, to("dev"));
     assert_eq!(reverb("live").await, []);
 
     // The role of `aws` cannot be removed, so Reverb may still run. An Instance that was given it keeps it. One that comes
     // later picks the other listener and never had this one, whatever their order.
     let web = db::websockets::Side::Web;
-    db::websockets::bind(instances["dev"], web, &Binding::To("aws".into()))
-        .await
-        .unwrap();
     let host = "UPDATE nodes SET host = '10.44.0.10' WHERE name = 'aws'";
     sql(host).unwrap().statement().await.unwrap();
     db::set_role("aws", "websocket", "removing", now)
@@ -491,7 +499,7 @@ async fn reverb_admits_the_nodes_whose_instances_use_that_listener(app: Applicat
         .await
         .unwrap();
     assert_eq!(reverb("aws").await, to("dev"));
-    assert_eq!(reverb("live").await, to("dev,other"));
+    assert_eq!(reverb("live").await, to("other"));
     // A worker side counts for its own node.
     let worker = db::websockets::Side::Worker;
     db::instances::set_worker_node(instances["other"], Some("spare"), now)
@@ -1195,9 +1203,14 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
     bind(&Binding::To("reverb".into())).await;
     assert_eq!(unresolved("reverb").await, []);
     let admitted = pairs(&[("reverb-8443-tcp-wireguard", "dev")]);
-    // It keeps the one it was given, and its next change gives it the active one.
-    assert_eq!(admits("reverb").await, admitted);
-    assert_eq!(admits("next").await, admitted);
+    // It keeps the one it was given. That its next change would give it the active one opens nothing there.
+    let former = (admitted.clone(), vec![]);
+    assert_eq!((admits("reverb").await, admits("next").await), former);
+    // Also when it has another one for certain and no record tells which.
+    bind(&Binding::Unresolved).await;
+    assert_eq!(unresolved("reverb").await.len(), 1);
+    assert_eq!((admits("reverb").await, admits("next").await), former);
+    bind(&Binding::To("reverb".into())).await;
     // An order that failed may have given it another one. The one on record keeps its consumer meanwhile.
     let doubt = async |binding: &Binding| {
         db::websockets::doubt(instance, web, binding).await.unwrap();
@@ -1438,6 +1451,24 @@ async fn one_turn_asks_each_extension_once_for_all_nodes(app: Application) {
     refresh(&state).await;
     assert_eq!((asked(), revisions().await), (1, vec![2; 3]));
 
+    // A node that a LAN change marked is that change's own: a number from these records would hide the mark.
+    let mark = async |stale: i64| {
+        let row = "UPDATE nodes SET firewall_stale = ?1 WHERE name = 'a'";
+        let row = sql(row).unwrap().bind(stale);
+        row.statement().await.unwrap();
+    };
+    mark(1).await;
+    db::access::add_grant("b", SERVING_NODE, now).await.unwrap();
+    answers(1);
+    refresh(&state).await;
+    assert_eq!((asked(), revisions().await), (1, vec![2, 2, 3]));
+    assert!(db::get_node("a").await.unwrap().unwrap().firewall.stale);
+    mark(0).await;
+    db::access::remove_grant("b", SERVING_NODE).await.unwrap();
+    answers(1);
+    refresh(&state).await;
+    assert_eq!((asked(), revisions().await), (1, vec![2, 2, 4]));
+
     // What a turn read before another sender numbered the node never comes after that.
     let agent = state.bus.agent().unwrap();
     let held = || agent.firewall("a", |f| f.held.clone());
@@ -1445,7 +1476,7 @@ async fn one_turn_asks_each_extension_once_for_all_nodes(app: Application) {
     super::super::snapshot::deliver_when_free(&state, "a", &former)
         .await
         .unwrap();
-    assert_eq!((revisions().await, held()), (vec![2; 3], before));
+    assert_eq!((revisions().await, held()), (vec![2, 2, 4], before));
 
     // Without its answer no node is numbered.
     db::access::remove_grant("laptop", SERVING_NODE)
@@ -1453,8 +1484,8 @@ async fn one_turn_asks_each_extension_once_for_all_nodes(app: Application) {
         .unwrap();
     answers(0);
     refresh(&state).await;
-    assert_eq!((asked(), revisions().await), (1, vec![2; 3]));
+    assert_eq!((asked(), revisions().await), (1, vec![2, 2, 4]));
     answers(1);
     refresh(&state).await;
-    assert_eq!((asked(), revisions().await), (1, vec![3; 3]));
+    assert_eq!((asked(), revisions().await), (1, vec![3, 3, 5]));
 }

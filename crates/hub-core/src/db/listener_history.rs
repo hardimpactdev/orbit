@@ -175,6 +175,8 @@ struct Did {
     span: Span,
     /// The environment's status in the answer of the web node and of the worker.
     environment: [Option<String>; 2],
+    /// It is a deploy of a development Instance that gave the container the access of its attachments.
+    attached: bool,
 }
 
 impl Did {
@@ -340,7 +342,7 @@ impl Evidence {
                 return out;
             }
         }
-        // A change of an Instance without an attachment gave it none, except for the attachment itself.
+        // A change that carried the access of an Instance without an attachment gave it none, except for the attachment itself.
         let picks = |did: &Did, consumer: &str| {
             if attached.recorded || did.kind == attach::kind::WEBSOCKET_ADD {
                 self.picks(consumer, &self.roles(did.span))
@@ -369,6 +371,12 @@ impl Evidence {
                         continue;
                     }
                     out.extend(picks(did, consumer));
+                }
+                // Without an attachment on record it carries no access, and the container keeps what it has.
+                kinds::instances::DEPLOY
+                    if !attached.recorded && !attached.production && !did.attached =>
+                {
+                    continue;
                 }
                 kinds::instances::DEPLOY => {
                     out.extend(picks(did, consumer));
@@ -525,7 +533,8 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
         .query(
             "SELECT id, node, kind, params, status, created_at, finished_at,
                     CASE WHEN json_valid(result) THEN json_extract(result, '$.node.environment.status') END,
-                    CASE WHEN json_valid(result) THEN json_extract(result, '$.worker.environment.status') END
+                    CASE WHEN json_valid(result) THEN json_extract(result, '$.worker.environment.status') END,
+                    CASE WHEN json_valid(result) THEN json_extract(result, '$.phases.attach.state') = 'done' END
              FROM operations
              WHERE status <> 'queued' AND json_valid(params) AND (
                  kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
@@ -548,6 +557,7 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
             succeeded: row.try_get::<String>(4)? == "succeeded",
             span: span(row, 5, 6)?,
             environment: [row.try_get(7)?, row.try_get(8)?],
+            attached: row.try_get::<Option<i64>>(9)? == Some(1),
         });
     }
     let mut names = BTreeMap::new();

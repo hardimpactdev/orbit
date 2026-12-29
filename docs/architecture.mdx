@@ -158,7 +158,7 @@ The Hub derives each Linux node's source sets and exposures from its own records
 | Database servers | The nodes whose Instances attach one, worker nodes included | The network of the attachment |
 | Node Processes | The nodes whose Instances attach one, and those whose Routes proxy to one | The network of the address they use |
 | Mailpit | The `app-dev` nodes | WireGuard |
-| Reverb | The nodes whose Instances were given that listener, and those that take it with their next change | The network of its address |
+| Reverb | The nodes whose Instances were given that listener | The network of its address |
 | Conn Server, port 3773 over TCP and UDP | The nodes in its host's `accessible_by` | WireGuard |
 | The services of an enabled extension | The nodes the extension names | WireGuard |
 
@@ -167,7 +167,7 @@ The Hub derives each Linux node's source sets and exposures from its own records
 - **Addresses and names.** An address on record only counts while its node still has it. When a node loses its LAN address, what was attached over the LAN opens nothing, on WireGuard neither. Two Clusters can use the same LAN address, so an address in a Route's upstream only means a node on the proxy's own LAN. A name counts as the address that the private DNS answers the proxy. A name it does not know opens nothing.
 - **Containers.** A port that a Docker container publishes on the address its consumers dial, or on every address, is a `docker` path. A container that publishes the same port on another address of the node leaves this one to the node's own listener.
 - **Roles.** A role opens its ports from the start of its installation. When the installation fails they close, unless the role was active before. A role that was active keeps its ports until its removal succeeds.
-- **Reverb.** The Hub records which listener the web side and the worker side of an Instance were given. A listener whose removal failed admits only the nodes that still have it. Before the Hub sends an order that can change a side's listener, it marks the side as unresolved. The node's confirmation settles it. After a lost answer the mark stays: the listener on record keeps its consumer, no other one lets it in, and the Hub logs the Instance. The next deploy or attachment change that succeeds settles it. A node with such a listener must not get strict access before that.
+- **Reverb.** The Hub records which listener the web side and the worker side of an Instance were given. A listener whose removal failed admits only the nodes that still have it. Before the Hub sends an order that can change a side's listener, it marks the side as unresolved. The node's confirmation settles it. After a lost answer the mark stays: only the last confirmed listener lets the side in, and the Hub logs the Instance. The next deploy or attachment change that succeeds settles it. A node with such a listener must not get strict access before that.
 - **Extensions.** The Hub asks only the enabled ones. When one does not answer, every node keeps the revision it has.
 
 #### Temporary grants

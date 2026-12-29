@@ -1351,3 +1351,27 @@ fn a_node_that_takes_nothing_is_tried_after_ten_seconds_and_at_most_five_minutes
         [10, 20, 40, 80, 160, 300, 300, 300]
     );
 }
+
+/// A number from records that were read before a LAN change would hide its mark, and with it the change.
+#[laravel::test(app = app)]
+async fn a_number_from_older_records_never_takes_a_mark_away(app: Application) {
+    let state = crate::testing::state(&app).await;
+    let now = chrono::Utc::now();
+    db::insert_node("n1", "10.0.0.5", &[], now).await.unwrap();
+    let ports = state.firewall_ports.transport();
+    let revision = |revision| Snapshot::new(revision, Vec::new(), ports, Vec::new()).applied();
+    fdb::number("n1", revision(1), Default::default(), None)
+        .await
+        .unwrap();
+    let read = numbered("n1").await;
+    let mark = "UPDATE nodes SET firewall_stale = 1 WHERE name = 'n1'";
+    db::sql(mark).unwrap().statement().await.unwrap();
+    let marked = numbered("n1").await;
+    let late = fdb::number_unless_changed("n1", &read, revision(2), Default::default(), None);
+    assert!(!late.await.unwrap());
+    assert_eq!(numbered("n1").await, marked);
+    let current = fdb::number_unless_changed("n1", &marked, revision(2), Default::default(), None);
+    assert!(current.await.unwrap());
+    let after = numbered("n1").await;
+    assert_eq!((after.wanted, after.stale), (Some(revision(2)), false));
+}

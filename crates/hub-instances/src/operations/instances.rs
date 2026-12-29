@@ -1140,12 +1140,14 @@ async fn plan_attachments(
 }
 
 /// The default's attachment keys and network access. The agent removes them for the seed and restores them before
-/// the units start. Null for an Instance without attachments. Secrets.
+/// the units start. Null for an Instance without attachments, which leaves the container's access as it is: one that may still
+/// have a websocket listener gets the access of no attachments, which takes that away. Secrets.
 async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, JobError> {
     let targets = ddb::targets(i.id).await.map_err(db_err)?;
     let websocket = wdb::target(i.id).await.map_err(db_err)?.is_some();
     let services = nsdb::list(i.id).await.map_err(db_err)?;
-    if targets.is_empty() && !websocket && services.is_empty() {
+    let unsettled = wdb::unsettled(i.id).await.map_err(db_err)?;
+    if targets.is_empty() && !websocket && services.is_empty() && !unsettled {
         return Ok(Value::Null);
     }
     let mut keys: Vec<String> = targets
@@ -2236,6 +2238,35 @@ mod tests {
                 .get("fleet")
                 .is_none()
         );
+    }
+
+    /// Without attachments a deploy leaves the container's access alone, unless a first attachment that failed may have left a
+    /// listener there: then it carries the access of none, which takes that away and settles it.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_deploy_takes_away_what_a_failed_first_attachment_left(app: laravel::Application) {
+        use crate::db::websockets::{self as wdb, Binding, Side};
+
+        let s = crate::api::tests::state(&app).await;
+        let now = Utc::now();
+        for node in ["dev", "reverb"] {
+            db::insert_node(node, "h", &[], now).await.unwrap();
+        }
+        let id =
+            crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", status::ACTIVE)
+                .await;
+        let i = idb::get(id).await.unwrap().unwrap();
+        assert_eq!(deploy_attachments(&s, &i).await.unwrap(), Value::Null);
+        let none = json!({"environment": [], "access": {"endpoints": [], "hosts": []}});
+        for left in [Binding::Unresolved, Binding::To("reverb".into())] {
+            wdb::bind(id, Side::Web, &left).await.unwrap();
+            let carried = deploy_attachments(&s, &i).await.unwrap();
+            assert_eq!(carried, none, "{left:?}");
+            attach::bind_listener(id, Side::Web, "dev", &carried["access"])
+                .await
+                .unwrap();
+            assert!(!wdb::unsettled(id).await.unwrap());
+        }
+        assert_eq!(deploy_attachments(&s, &i).await.unwrap(), Value::Null);
     }
 
     #[laravel::test(app = crate::app::testing)]

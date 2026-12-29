@@ -384,6 +384,26 @@ pub struct Beside<'a> {
     pub exposures: Option<Digest>,
 }
 
+/// [`number`], unless the row of `node` is no longer as it was `read`: a change of the LAN records can have marked it since, and a
+/// number built from older records would take that mark away. Answers whether it gave the number.
+pub async fn number_unless_changed(
+    node: &str,
+    read: &Numbered,
+    wanted: Applied,
+    beside: Beside<'_>,
+    change: Option<&Change>,
+) -> Result<bool> {
+    super::transaction(async |_| {
+        let now = super::get_node(node).await?;
+        if now.is_none_or(|now| now.firewall != *read) {
+            return Ok(false);
+        }
+        number(node, wanted, beside, change).await?;
+        Ok(true)
+    })
+    .await
+}
+
 /// Gives `node` the number `wanted`, with what lies `beside` its digest, and saves the rule change it carries out.
 pub async fn number(
     node: &str,

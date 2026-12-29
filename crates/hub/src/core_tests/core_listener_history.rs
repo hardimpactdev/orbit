@@ -325,44 +325,121 @@ fn an_upgrade_after_a_failed_removal_keeps_its_consumers_and_admits_nobody_new()
             t = at(9),
         ))
         .unwrap();
+    // The new one is given the active listener for certain.
+    let b = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.11"}]});
+    assert_eq!(
+        admitted(&path, Some((2, "new", &b))),
+        sets("web worker", "new", "")
+    );
+    // Then an address that no listener on record has. It is not taken for the retired one, and what was certain stays.
+    let unknown = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.10"}]});
+    let known = sets("web worker", "new", "2 web");
+    assert_eq!(admitted(&path, Some((2, "new", &unknown))), known);
+    assert_eq!(
+        admitted(&path, Some((2, "new", &b))),
+        sets("web worker", "new", "")
+    );
+}
+
+/// An upgrade that leaves both sides open, with a listener that failed to go and another one active: neither lets anyone in
+/// until a change gives a side one for certain. That counts for this side alone.
+#[test]
+fn an_ambiguous_upgrade_opens_no_listener_until_it_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let roles = [("a", "failed", 1), ("b", "active", 1)];
+    let history = [
+        added("a", 1),
+        added("b", 1),
+        attached(2),
+        removed("a", 5, "failed"),
+        change("instance.database_add", 7, "failed"),
+    ];
+    before(&path, &roles, &history);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), sets("", "", "1 web,1 worker"));
+    let b = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.11"}]});
+    assert_eq!(
+        admitted(&path, Some((1, "web", &b))),
+        sets("", "web", "1 worker")
+    );
+}
+
+fn sets(a: &str, b: &str, unresolved: &str) -> [String; 3] {
+    [a, b, unresolved].map(str::to_owned)
+}
+
+/// Who the listeners on `a` and `b` let in, and the unresolved sides, as a Hub finds them that starts on the database. First it
+/// takes the access that a change just gave the web side of an Instance on a node.
+fn admitted(path: &Path, given: Option<(i64, &str, &Value)>) -> [String; 3] {
     let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
-    let app = app::testing_on(&path, KEY, agent);
+    let app = app::testing_on(path, KEY, agent);
     laravel::testing::__run(app.scope(async || {
         let state = crate::api::tests::state(&app).await;
-        let access = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.11"}]});
-        let web = wdb::Side::Web;
-        attach::bind_listener(2, web, "new", &access).await.unwrap();
-        let records = async || Records::load(&state, None).await.unwrap();
-        let admits = |records: &Records, node: &str| {
+        if let Some((instance, node, access)) = given {
+            attach::bind_listener(instance, wdb::Side::Web, node, access)
+                .await
+                .unwrap();
+        }
+        let records = Records::load(&state, None).await.unwrap();
+        let admits = |node: &str| {
             let derived = records.derive(records.node(node).unwrap());
-            let reverb = derived.exposures.into_iter();
-            let mut reverb = reverb.filter(|declared| declared.exposure.name.starts_with("reverb"));
-            let consumers = reverb.next().and_then(|declared| declared.consumers);
-            consumers
-                .unwrap_or_default()
-                .into_keys()
-                .collect::<Vec<_>>()
+            let mut reverb = derived.exposures.into_iter();
+            let reverb = reverb.find(|declared| declared.exposure.name.starts_with("reverb"));
+            let consumers = reverb.and_then(|declared| declared.consumers);
+            let names = consumers.unwrap_or_default().into_keys();
+            names.collect::<Vec<_>>().join(" ")
         };
-        let now = records().await;
-        assert_eq!(admits(&now, "a"), ["web", "worker"]);
-        // Everyone's next change takes the active one.
-        assert_eq!(admits(&now, "b"), ["new", "web", "worker"]);
-        assert_eq!(now.derive(now.node("a").unwrap()).unresolved, []);
-
-        // An address that no listener on record has is not taken for the retired one.
-        let access = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.10"}]});
-        attach::bind_listener(2, web, "new", &access).await.unwrap();
-        let now = records().await;
-        assert_eq!(admits(&now, "a"), ["web", "worker"]);
-        // Nor does it get in to the active one, until a change gives it that for certain.
-        assert_eq!(admits(&now, "b"), ["web", "worker"]);
-        let unresolved = now.derive(now.node("a").unwrap()).unresolved;
-        assert_eq!((unresolved.len(), unresolved[0].instance_id), (1, 2));
-        let access = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.11"}]});
-        attach::bind_listener(2, web, "new", &access).await.unwrap();
-        let now = records().await;
-        assert_eq!(admits(&now, "a"), ["web", "worker"]);
-        assert_eq!(admits(&now, "b"), ["new", "web", "worker"]);
+        let unresolved = records.derive(records.node("b").unwrap()).unresolved;
+        let sides = unresolved
+            .iter()
+            .map(|side| format!("{} {}", side.instance_id, side.side));
+        let all = [
+            admits("a"),
+            admits("b"),
+            sides.collect::<Vec<_>>().join(","),
+        ];
         laravel::db::default_connection().unwrap().close().await;
-    }));
+        all
+    }))
+}
+
+/// The development default 1 without an attachment: its first websocket one failed, maybe after its container took the access.
+/// A deploy without attachments carried no access, so it proves nothing. One that did, and any change that always does, took
+/// the listener away.
+#[test]
+fn a_deploy_without_attachments_leaves_a_failed_first_attachment_open() {
+    let upgraded = |last: Did| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let history = [
+            added("b", 1),
+            change("instance.websocket_add", 4, "failed"),
+            last,
+        ];
+        before(&path, &[("b", "active", 1)], &history);
+        open(&path)
+            .execute_batch(
+                "DELETE FROM websocket_app_targets;
+                 UPDATE instances SET kind = 'development', name = 'default', worker_node = NULL, release_live = NULL;",
+            )
+            .unwrap();
+        start(&path).unwrap();
+        admitted(&path, None)
+    };
+    let deployed = |phases: Value| Did {
+        result: json!({"instance_id": 1, "deployed": true, "phases": phases}),
+        ..change("instance.deploy", 6, "succeeded")
+    };
+    let open = sets("", "", "1 web");
+    let without = json!({"checkout": {"state": "done"}, "seed": {"state": "done"}});
+    assert_eq!(upgraded(deployed(without)), open);
+    assert_eq!(upgraded(change("instance.deploy", 6, "failed")), open);
+    let settled = sets("", "", "");
+    let with = json!({"checkout": {"state": "skipped"}, "attach": {"state": "done"}});
+    assert_eq!(upgraded(deployed(with)), settled);
+    assert_eq!(
+        upgraded(change("instance.database_add", 6, "succeeded")),
+        settled
+    );
 }

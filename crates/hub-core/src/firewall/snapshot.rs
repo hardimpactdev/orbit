@@ -369,11 +369,14 @@ pub async fn deliver(state: &AppState, node: &str) -> JobResult {
 }
 
 /// Whether `node` needs a delivery by `records`: its agent takes exposures and has others, or it did not take a revision, of
-/// which every agent that takes snapshots is told again.
+/// which every agent that takes snapshots is told again. A node that a change of the LAN records marked is not: that change sends
+/// by the records it left ([`renumber`]), or the next report does.
 pub(super) fn due(state: &AppState, node: &db::Node, records: &Records) -> bool {
     let known = state.node_states.known_roles(&node.name);
     let exposes = known.supports(FIREWALL_STRICT_CAPABILITY);
-    takes(state, node) && (exposes && outdated(node, records) || outstanding(state, node))
+    takes(state, node)
+        && !node.firewall.stale
+        && (exposes && outdated(node, records) || outstanding(state, node))
 }
 
 /// [`deliver`] by `records`, which one turn read for all nodes, unless another sender is at work on `node`, or was since they were
@@ -396,8 +399,11 @@ pub(super) async fn deliver_when_free(
     let same = records
         .node(node)
         .is_some_and(|read| read.firewall == record.firewall);
-    if same && due(state, &record, records) {
-        queue.deliver(None).await?;
+    if same
+        && due(state, &record, records)
+        && let Some(snapshot) = queue.prepare(None, false, None).await?
+    {
+        queue.send_unless_held(snapshot).await?;
     }
     Ok(())
 }
@@ -612,7 +618,8 @@ impl<'a> Queue<'a> {
     }
 
     /// Settles what an earlier sender left open, then builds and numbers the next snapshot, saved with `change` before
-    /// anything is sent. None while the node holds something this Hub never sent it, unless an `operator` goes past it.
+    /// anything is sent. None while the node holds something this Hub never sent it, unless an `operator` goes past it, and when
+    /// something changed the node's row since its caller read the [`Self::records`].
     async fn prepare(
         &self,
         change: Option<&Change>,
@@ -716,9 +723,18 @@ impl<'a> Queue<'a> {
                 peer_addresses: addresses,
                 exposures,
             };
-            fdb::number(self.node, next, beside, change)
-                .await
-                .map_err(db_err)?;
+            if self.records.is_some() {
+                // The node was asked meanwhile, and what changed since is not in these records.
+                let numbering =
+                    fdb::number_unless_changed(self.node, &numbered, next, beside, change);
+                if !numbering.await.map_err(db_err)? {
+                    return Ok(None);
+                }
+            } else {
+                fdb::number(self.node, next, beside, change)
+                    .await
+                    .map_err(db_err)?;
+            }
         }
         Ok(Some(snapshot))
     }
@@ -764,6 +780,10 @@ impl<'a> Queue<'a> {
         let Some(snapshot) = self.prepare(None, false, planned).await? else {
             return Ok(json!({"skipped": REVISION_CONFLICT}));
         };
+        self.send_unless_held(snapshot).await
+    }
+
+    async fn send_unless_held(&self, snapshot: Snapshot) -> JobResult {
         if self.applied() == Some(snapshot.applied()) {
             return Ok(json!({"skipped": "firewall.unchanged"}));
         }

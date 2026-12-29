@@ -2042,10 +2042,7 @@ async fn a_lost_readback_leaves_no_listener_stale(app: Application) {
         "{done}"
     );
     listening.retire_old().await;
-    assert_eq!(
-        listening.known().await,
-        known("web worker", "web worker", "")
-    );
+    assert_eq!(listening.known().await, known("web worker", "", ""));
 
     assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
     assert_eq!(
@@ -2069,8 +2066,5 @@ async fn a_release_that_never_served_changes_no_listener(app: Application) {
     assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
     listening.retire_old().await;
     assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
-    assert_eq!(
-        listening.known().await,
-        known("web worker", "web worker", "")
-    );
+    assert_eq!(listening.known().await, known("web worker", "", ""));
 }

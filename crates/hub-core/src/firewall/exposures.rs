@@ -26,9 +26,9 @@ use super::HubPorts;
 use crate::AppState;
 use crate::db::clusters::Cluster;
 use crate::db::databases::Network;
-use crate::db::websockets::{ListenerUse, NodeRecord, UnresolvedListener};
+use crate::db::websockets::{NodeRecord, UnresolvedListener};
 use crate::db::{self, Node, sql};
-use crate::operations::attach::{REVERB_PORT, listener_for};
+use crate::operations::attach::REVERB_PORT;
 use crate::operations::{JobError, db_err};
 use crate::vpn_zone::{Answer, Zone as Names};
 
@@ -248,13 +248,12 @@ pub struct Records {
     database_uses: Vec<DatabaseUse>,
     service_uses: Vec<ServiceUse>,
     published: Vec<Published>,
+    /// Those whose role is not active, too.
     listeners: Vec<NodeRecord>,
-    /// Those whose role is not active yet, too.
-    every_listener: Vec<NodeRecord>,
     /// The roles that were active on a node once ([`Self::holds`]).
     served: BTreeSet<(String, String)>,
-    /// The nodes that run a side of an Instance with a websocket app.
-    listener_uses: BTreeSet<ListenerUse>,
+    /// Each node that runs a side of an Instance, and the node of the listener that side was given.
+    listener_uses: BTreeSet<(String, String)>,
     unresolved: Vec<UnresolvedListener>,
     conn_servers: BTreeSet<String>,
     ports: HubPorts,
@@ -278,17 +277,14 @@ impl Records {
     /// When a record does not read, or an enabled extension cannot say what it uses: an incomplete answer would close what
     /// it leaves out.
     pub async fn load(state: &AppState, planned: Option<Cluster>) -> Result<Self, JobError> {
-        let extensions = declared(state).await?;
-        let fleet = Fleet::load(planned).await.map_err(db_err)?;
-        let read = Self::read(state, fleet, extensions).await;
-        Ok(read.map_err(db_err)?)
+        // One transaction, so that the records fit each other. The extensions answer about the same nodes, once.
+        let read = db::transaction(async |_| Self::read(state, Fleet::load(planned).await?).await);
+        let mut records = read.await.map_err(db_err)?;
+        records.extensions = declared(state, &records.fleet.nodes).await?;
+        Ok(records)
     }
 
-    async fn read(
-        state: &AppState,
-        fleet: Fleet,
-        extensions: Vec<(&'static str, orbit_extension::NodeExposure)>,
-    ) -> db::Result<Self> {
+    async fn read(state: &AppState, fleet: Fleet) -> db::Result<Self> {
         let names = match &fleet.vpn {
             Some(vpn) => {
                 let serving = crate::vpn_zone::serving(
@@ -421,8 +417,7 @@ impl Records {
             database_uses,
             service_uses,
             published,
-            listeners: db::websockets::node_records().await?,
-            every_listener: db::websockets::every_node_record().await?,
+            listeners: db::websockets::every_node_record().await?,
             served,
             listener_uses: db::websockets::listener_uses().await?,
             unresolved: db::websockets::unresolved_listeners().await?,
@@ -432,7 +427,7 @@ impl Records {
                 .map(|server| server.node)
                 .collect(),
             ports: state.firewall_ports,
-            extensions,
+            extensions: Vec::new(),
             names,
         })
     }
@@ -944,25 +939,25 @@ fn mail(holder: &str, sender: &str) -> Opening {
     }
 }
 
-/// Reverb's private listener: for the nodes whose Instances were given it, as long as it may run, and for those whose Instances
-/// pick it with their next change. No Instance picks a listener whose role is being removed or failed to go, and nobody knows
-/// what a side picks whose listener is unresolved.
+/// Reverb's private listener, for the nodes whose Instances were given it, as long as it may run. A listener that an Instance would
+/// get with its next change is not one it uses, and one that it may have got is no proof ([`Derived::unresolved`]).
 fn reverb(records: &Records, node: &Node) -> Vec<Entry> {
-    let given = records.holds(node, "websocket");
-    let recorded = records.every_listener.iter().find(|l| l.node == node.name);
+    if !records.holds(node, "websocket") {
+        return Vec::new();
+    }
+    let recorded = records.listeners.iter().find(|l| l.node == node.name);
     // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
     let address = recorded.map_or(node.host.as_str(), |listener| listener.address.as_str());
     let Some(zone) = Records::zone(node, address) else {
         return Vec::new();
     };
-    let has = |used: &&ListenerUse| {
-        let picks = || listener_for(&used.consumer, &records.listeners);
-        given && used.given.as_ref() == Some(&node.name)
-            || used.picks && picks().is_some_and(|listener| listener.node == node.name)
-    };
-    let uses = records.listener_uses.iter().filter(has).map(|used| {
+    let given = records
+        .listener_uses
+        .iter()
+        .filter(|(_, listener)| *listener == node.name);
+    let uses = given.map(|(consumer, _)| {
         let opening = Opening {
-            consumer: Some(used.consumer.clone()),
+            consumer: Some(consumer.clone()),
             ..everyone(&node.name, REVERB, zone, REVERB_PORT, Protocol::Tcp)
         };
         (opening, record("websocket listener"))
@@ -1031,15 +1026,13 @@ impl Records {
 /// Asks every enabled extension what its services use.
 async fn declared(
     state: &AppState,
+    nodes: &[Node],
 ) -> Result<Vec<(&'static str, orbit_extension::NodeExposure)>, JobError> {
     let enabled = db::extensions::enabled().await.map_err(db_err)?;
     if enabled.is_empty() {
         return Ok(Vec::new());
     }
-    let nodes = db::list_nodes(None, usize::MAX >> 1)
-        .await
-        .map_err(db_err)?;
-    let facts = crate::extension_host::node_facts(state, nodes)
+    let facts = crate::extension_host::node_facts(state, nodes.to_vec())
         .await
         .map_err(|e| JobError::coded(e.code, e.message))?;
     let registry = crate::extensions::registry();
