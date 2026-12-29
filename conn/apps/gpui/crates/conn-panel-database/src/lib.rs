@@ -105,17 +105,20 @@ struct KeyedLoad<T> {
 #[derive(Debug, Clone)]
 struct QueryState {
     key: String,
-    running: bool,
     result: Option<Rc<DatabaseQueryResult>>,
     error: Option<String>,
 }
 
-/// A query handed to the runner: where its answer belongs.
-#[derive(Debug, Clone)]
+/// A query the runner has not answered yet, and where its answer belongs. It outlives what the
+/// panel shows: a visit to another project neither ends it nor lets it start twice.
+#[derive(Debug)]
 struct QueryRun {
     id: u64,
     project_key: Option<String>,
     key: String,
+    statement: String,
+    /// A newer query on the same project and connection took over its results.
+    superseded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -171,7 +174,7 @@ pub struct DatabasePanel {
     run_id: u64,
     /// Queries started (by the user or an agent) whose runner has not answered yet, superseded
     /// ones included: each still holds a connection.
-    queries_in_flight: usize,
+    runs: Vec<QueryRun>,
     /// The editor holds SQL the store has not taken (no project or connection to file it under).
     sql_dirty: bool,
     /// The last write of the store failed: SQL on screen lives only in this process.
@@ -296,7 +299,7 @@ impl DatabasePanel {
             query: None,
             grid,
             run_id: 0,
-            queries_in_flight: 0,
+            runs: Vec::new(),
             sql_dirty: false,
             persist_failed: false,
             _subscriptions: vec![filter_sub, menu_sub, sql_sub, grid_sub],
@@ -315,6 +318,18 @@ impl DatabasePanel {
         let query = self.query.as_ref()?;
         let connection = self.selected_connection()?;
         (query.key == connection_key(&connection)).then_some(query)
+    }
+
+    /// The unanswered query of the open connection in this project: while there is one, the
+    /// panel is busy.
+    fn active_run(&self) -> Option<&QueryRun> {
+        if self.runs.is_empty() {
+            return None;
+        }
+        let key = connection_key(&self.selected_connection()?);
+        self.runs
+            .iter()
+            .find(|run| !run.superseded && run.key == key && run.project_key == self.project_key)
     }
 
     /// Hands the rows to show to their view.
@@ -383,10 +398,7 @@ impl DatabasePanel {
     /// while this holds.
     #[must_use]
     pub fn has_active_or_unsaved_query(&self) -> bool {
-        self.queries_in_flight > 0
-            || self.sql_dirty
-            || self.persist_failed
-            || !self.pending.is_empty()
+        !self.runs.is_empty() || self.sql_dirty || self.persist_failed || !self.pending.is_empty()
     }
 
     /// Writes the store and remembers whether that worked.
@@ -402,16 +414,6 @@ impl DatabasePanel {
     #[doc(hidden)]
     pub fn note_persisted_for_test(&mut self, saved: bool) {
         self.note_persisted(saved);
-    }
-
-    /// A query was handed to the runner.
-    fn begin_query(&mut self) {
-        self.queries_in_flight += 1;
-    }
-
-    /// The runner answered a query (current or superseded).
-    fn end_query(&mut self) {
-        self.queries_in_flight = self.queries_in_flight.saturating_sub(1);
     }
 
     /// Drops a deleted thread's waiting query.
@@ -835,7 +837,7 @@ impl DatabasePanel {
         self.synced_sql = None;
         self.tab = "rows";
 
-        let run = self.begin_run(&connection, cx);
+        let run = self.begin_run(&connection, sql.clone(), cx);
         let options = self.take_call_options();
         let runner = self.runner.clone();
         let db_conn = connection.connection.clone();
@@ -872,53 +874,73 @@ impl DatabasePanel {
     }
 
     /// A query on `connection` starts: it takes over the results, which keep the rows they show
-    /// until the answer.
-    fn begin_run(&mut self, connection: &PanelConnection, cx: &mut Context<'_, Self>) -> QueryRun {
+    /// until the answer. Returns the id its answer comes back under.
+    fn begin_run(
+        &mut self,
+        connection: &PanelConnection,
+        statement: String,
+        cx: &mut Context<'_, Self>,
+    ) -> u64 {
+        let key = connection_key(connection);
+        for run in &mut self.runs {
+            if run.key == key && run.project_key == self.project_key {
+                run.superseded = true;
+            }
+        }
         self.run_id = self.run_id.wrapping_add(1);
-        let run = QueryRun {
+        self.runs.push(QueryRun {
             id: self.run_id,
             project_key: self.project_key.clone(),
-            key: connection_key(connection),
-        };
+            key: key.clone(),
+            statement,
+            superseded: false,
+        });
         let previous_result = self
             .query
             .as_ref()
-            .filter(|q| q.key == run.key)
+            .filter(|q| q.key == key)
             .and_then(|q| q.result.clone());
         self.query = Some(QueryState {
-            key: run.key.clone(),
-            running: true,
+            key,
             result: previous_result,
             error: None,
         });
-        self.begin_query();
         cx.notify();
-        run
+        self.run_id
     }
 
-    /// The runner answered `run`. The answer counts only while no newer run or other project has
-    /// taken the results: a late one, such as after a Vault unlock, never shows in another
-    /// thread's panel.
+    /// The runner answered the run `id`. The answer shows only in the project it was asked in,
+    /// and not once a newer query or another connection has taken the results: a late one, such
+    /// as after a Vault unlock, never shows in another thread's panel.
     fn finish_run(
         &mut self,
-        run: QueryRun,
+        id: u64,
         outcome: Result<DatabaseQueryResult, String>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.end_query();
-        if self.run_id == run.id && self.project_key == run.project_key {
+        let Some(index) = self.runs.iter().position(|run| run.id == id) else {
+            return;
+        };
+        let run = self.runs.remove(index);
+        cx.notify();
+        if run.superseded || run.project_key != self.project_key {
+            return;
+        }
+        let holds_results = self.query.as_ref().is_some_and(|q| q.key == run.key);
+        let is_open = self
+            .selected_connection()
+            .is_some_and(|connection| connection_key(&connection) == run.key);
+        if holds_results || is_open {
             let (result, error) = match outcome {
                 Ok(result) => (Some(Rc::new(result)), None),
                 Err(error) => (None, Some(error)),
             };
             self.query = Some(QueryState {
                 key: run.key,
-                running: false,
                 result,
                 error,
             });
         }
-        cx.notify();
     }
 
     fn run_sql(&mut self, statement: String, cx: &mut Context<'_, Self>) {
@@ -929,7 +951,15 @@ impl DatabasePanel {
             return;
         };
         self.tab = "rows";
-        let run = self.begin_run(&connection, cx);
+        // A second click on a table asks for what is already on its way.
+        if self
+            .active_run()
+            .is_some_and(|run| run.statement == statement)
+        {
+            cx.notify();
+            return;
+        }
+        let run = self.begin_run(&connection, statement.clone(), cx);
         let options = self.take_call_options();
         // A test never reaches a database: it answers the run itself.
         if cfg!(test) || conn_ui::in_test() {
@@ -954,7 +984,7 @@ impl DatabasePanel {
     /// Runs the open connection's SQL, from the play button or ⌘↵. While its query runs, neither
     /// starts another.
     fn run_current_sql(&mut self, cx: &mut Context<'_, Self>) {
-        if self.shown_query().is_some_and(|query| query.running) {
+        if self.active_run().is_some() {
             return;
         }
         let Some(connection) = self.selected_connection() else {
@@ -1072,7 +1102,6 @@ impl DatabasePanel {
         self.tables_load = None;
         self.columns_load = None;
         self.synced_sql = None;
-        self.run_id = self.run_id.wrapping_add(1);
         cx.notify();
     }
 
@@ -1393,7 +1422,7 @@ impl DatabasePanel {
                 .on_click(cx.listener(|panel, _, _, cx| panel.disconnect(cx))),
             );
 
-        let play = if self.shown_query().is_some_and(|query| query.running) {
+        let play = if self.active_run().is_some() {
             BarPlayState::Running
         } else if self.current_sql(&connection.id).trim().is_empty() {
             BarPlayState::Off
@@ -1641,7 +1670,7 @@ impl DatabasePanel {
 
         let current_query = self.shown_query();
         let result = current_query.and_then(|q| q.result.as_ref());
-        let running = current_query.is_some_and(|q| q.running);
+        let running = self.active_run().is_some();
         let query_error = current_query.and_then(|q| q.error.as_deref());
         let muted = to_hsla(tokens.muted_foreground);
 
@@ -1671,6 +1700,7 @@ impl DatabasePanel {
         let hint = |id: &'static str, text: &'static str| {
             div()
                 .id(id)
+                .test_support()
                 .a11y_group(format!("panel.database.{id}"), text)
                 .p(px(RESULT_TEXT_X_PX))
                 .text_size(px(UI_TEXT_PX))

@@ -624,11 +624,7 @@ fn answer(
 ) {
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            let run = super::QueryRun {
-                id: panel.run_id,
-                project_key: panel.project_key.clone(),
-                key: panel.query.as_ref().expect("a query").key.clone(),
-            };
+            let run = panel.runs.last().expect("a running query").id;
             panel.finish_run(run, outcome, cx);
         });
     });
@@ -878,7 +874,7 @@ fn a_blank_or_busy_editor_runs_nothing(cx: &mut TestAppContext) {
     let runs = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             let panel = panel.read(cx);
-            (panel.run_id, panel.queries_in_flight)
+            (panel.run_id, panel.runs.len())
         })
     };
     click(cx, window, "db-sql-box");
@@ -1655,7 +1651,6 @@ fn show_lab_workspace(
     panel.query = Some(match reply {
         Ok((columns, rows)) => super::QueryState {
             key,
-            running: false,
             result: Some(std::rc::Rc::new(DatabaseQueryResult {
                 row_count: rows.len(),
                 columns,
@@ -1667,7 +1662,6 @@ fn show_lab_workspace(
         },
         Err(error) => super::QueryState {
             key,
-            running: false,
             result: None,
             error: Some(error.to_owned()),
         },
@@ -2061,11 +2055,7 @@ fn a_late_vault_reply_leaves_another_threads_draft_alone(cx: &mut TestAppContext
     press(cx, window, "cmd-enter");
     let (run, load) = cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            let run = super::QueryRun {
-                id: panel.run_id,
-                project_key: panel.project_key.clone(),
-                key: panel.query.as_ref().expect("a query").key.clone(),
-            };
+            let run = panel.runs.last().expect("a running query").id;
             let load = panel.begin_vault_load_for_test();
             panel
                 .queue_sql(&first, "select 'queued'".to_owned(), cx)
@@ -2089,7 +2079,7 @@ fn a_late_vault_reply_leaves_another_threads_draft_alone(cx: &mut TestAppContext
         assert_eq!(panel.sql_for_test().as_deref(), Some("select 'b'"));
         assert_eq!(panel.sql_input.read(cx).value().as_ref(), "select 'b'");
         assert!(panel.query.is_none(), "the first thread's rows stay away");
-        assert_eq!((panel.run_id, panel.queries_in_flight), (1, 0));
+        assert_eq!((panel.run_id, panel.runs.len()), (1, 0));
         assert_eq!(
             panel.pending_sql_for_test(&first).as_deref(),
             Some("select 'queued'")
@@ -2125,31 +2115,168 @@ fn a_failed_save_of_the_sql_counts_as_unsaved(cx: &mut TestAppContext) {
     assert!(!busy(cx, &panel));
 }
 
-/// The in-flight count `run_sql` and `run_agent_query` keep around each runner call. A real
-/// runner call is not started here: its answer comes on the shared Tokio runtime, which the
-/// deterministic test scheduler refuses (and aborts on once the test has ended).
+/// The runs `run_sql` and `run_agent_query` keep until the runner answers. A real runner call is
+/// not started here: its answer comes on the shared Tokio runtime, which the deterministic test
+/// scheduler refuses (and aborts on once the test has ended).
 #[gpui_kit::test]
 fn a_running_query_counts_as_busy(cx: &mut TestAppContext) {
-    let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
-    cx.update(|cx| {
-        panel.update(cx, |panel, _| {
-            panel.begin_query();
-            panel.begin_query();
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (_window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    let (first, second) = cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            let connection = panel.selected_connection().expect("a connection");
+            let first = panel.begin_run(&connection, "select 1".to_owned(), cx);
+            (
+                first,
+                panel.begin_run(&connection, "select 2".to_owned(), cx),
+            )
         })
     });
+    let finish = |cx: &mut TestAppContext, id: u64| {
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.finish_run(id, Ok(wide_result(1, id as usize, false)), cx);
+            });
+        });
+    };
     assert!(busy(cx, &panel), "two runs have not answered yet");
-    cx.update(|cx| panel.update(cx, |panel, _| panel.end_query()));
+    finish(cx, second);
     assert!(
         busy(cx, &panel),
         "a superseded run still holds its connection"
     );
-    cx.update(|cx| {
-        panel.update(cx, |panel, _| {
-            panel.end_query();
-            panel.end_query();
-        })
+    cx.update(|cx| assert!(panel.read(cx).active_run().is_none(), "but blocks no other"));
+    finish(cx, first);
+    finish(cx, first);
+    assert!(!busy(cx, &panel));
+    let rows = cx.update(|cx| {
+        let query = panel.read(cx).query.as_ref().expect("a query");
+        query.result.as_ref().map(|result| result.row_count)
     });
-    assert!(!busy(cx, &panel), "the count never goes below zero");
+    assert_eq!(rows, Some(second as usize), "the newer answer stays");
+}
+
+/// A query still runs after a visit to another project, or after a disconnect: back on its
+/// connection the panel is busy until the answer, which it shows.
+#[gpui_kit::test]
+fn a_query_stays_busy_through_a_visit_to_another_project(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (window, panel, folder) = open_panel(cx, scenario, "dark-ocean");
+    let root = folder.path().to_string_lossy().into_owned();
+    let go = |cx: &mut TestAppContext, project: &str| {
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_project(Some(project.to_owned()), Some(root.clone()), cx);
+            });
+        });
+        frames(cx, window);
+    };
+    let started = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let panel = panel.read(cx);
+            (panel.run_id, panel.runs.len())
+        })
+    };
+    // Every way to run what the editor holds.
+    let try_to_run = |cx: &mut TestAppContext| {
+        click(cx, window, "db-run-btn");
+        click(cx, window, "db-sql-box");
+        press(cx, window, "cmd-enter");
+        press(cx, window, "ctrl-enter");
+    };
+    click(cx, window, "db-sql-box");
+    cx.simulate_input(window, "select pg_sleep(60)");
+    press(cx, window, "cmd-enter");
+    assert_eq!(started(cx), (1, 1));
+
+    // The other project has the same `.env` database: it is not busy with this one's query.
+    go(cx, "project-2");
+    cx.update(|cx| assert!(panel.read(cx).active_run().is_none()));
+    go(cx, PROJECT);
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).sql_for_test()).as_deref(),
+        Some("select pg_sleep(60)")
+    );
+    assert!(labelled(cx, window, "Running…"));
+    try_to_run(cx);
+    assert_eq!(started(cx), (1, 1), "still the one request");
+
+    click(cx, window, "db-disconnect-btn");
+    click(cx, window, "db-pick-row-env");
+    try_to_run(cx);
+    assert_eq!(started(cx), (1, 1), "nor after a disconnect");
+
+    answer(cx, &panel, Ok(wide_result(2, 3, false)));
+    frames(cx, window);
+    assert!(!labelled(cx, window, "Running…"));
+    assert!(shown(cx, window, "db-results-header"), "its answer shows");
+    press(cx, window, "cmd-enter");
+    assert_eq!(started(cx), (2, 1), "a fresh run is possible");
+}
+
+/// A double click on a table browses it once. Another table is a choice of its own and takes
+/// over the results.
+#[gpui_kit::test]
+fn a_table_clicked_twice_is_browsed_once(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    let fixture = lab_fixture();
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            show_lab_workspace(panel, &fixture, "", Ok((Vec::new(), Vec::new())));
+            cx.notify();
+        });
+    });
+    frames(cx, window);
+    const USERS: &str = "panel.database.table.users";
+    let submitted = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let panel = panel.read(cx);
+            let statements = panel.runs.iter().map(|run| run.statement.clone());
+            (panel.run_id, statements.collect::<Vec<_>>())
+        })
+    };
+    cx.update_window(window, |_, w, cx| w.double_click(USERS, cx))
+        .expect("a window");
+    frames(cx, window);
+    click(cx, window, USERS);
+    let (count, statements) = submitted(cx);
+    assert_eq!((count, statements.len()), (1, 1), "{statements:?}");
+    assert!(statements[0].contains("users"));
+
+    answer(cx, &panel, Ok(wide_result(2, 7, false)));
+    frames(cx, window);
+    let rows = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let query = panel.read(cx).query.as_ref().expect("a query");
+            query.result.as_ref().map(|result| result.row_count)
+        })
+    };
+    assert_eq!(rows(cx), Some(7), "the first request's answer shows");
+
+    click(cx, window, USERS);
+    assert_eq!(submitted(cx).0, 2, "it can be browsed again");
+    click(cx, window, "panel.database.table.tasks");
+    let (count, statements) = submitted(cx);
+    assert_eq!(count, 3, "another table is not held back");
+    assert!(statements[1].contains("tasks"));
+    answer(cx, &panel, Ok(wide_result(2, 9, false)));
+    let late = cx.update(|cx| panel.read(cx).runs[0].id);
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.finish_run(late, Ok(wide_result(2, 1, false)), cx);
+        });
+    });
+    assert_eq!(rows(cx), Some(9), "the chosen table's rows stay");
 }
 
 #[gpui_kit::test]
