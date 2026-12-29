@@ -2,7 +2,6 @@
 // Conn docks under it. Sends are answered by `apiFixture.ts`.
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
-import { CodeField } from "./CodeField";
 import { Icon } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
@@ -36,7 +35,7 @@ import {
   respond,
 } from "./apiFixture";
 import type { Request } from "./browserFixture";
-import { TextLine } from "./TextBox";
+import { TextBox, TextLine } from "./TextBox";
 import { initialProcesses, WebToolbar, type PanelId } from "./WebToolbar";
 import "./DataSyntax.css";
 import "./ApiPanel.css";
@@ -106,9 +105,6 @@ function textLanguage(type: string, text: string): string {
   if (/html|xml/.test(type)) return "xml";
   return type.includes("json") ? "json" : "";
 }
-/** The open tab is the text of a body, which is a block of its own, with a line under it. */
-const isText = ({ method, bodyMode = "json" }: ApiRequestDraft, tab: EditorTab) =>
-  tab === "body" && !sendsNoBody(method) && (bodyMode === "json" || bodyMode === "raw");
 /** The body as it goes out, as Conn decides it (`bridge.ts`); a form's fields are encoded. */
 function sentBody({ method, bodyMode = "json", body, form = [] }: ApiRequestDraft): string {
   if (sendsNoBody(method) || bodyMode === "none") return "";
@@ -198,7 +194,7 @@ function RequestEditor({
     </PanelBarGroup>
   );
   return (
-    <div className="la-editor" data-text={isText(request, tab) || undefined}>
+    <div className="la-editor">
       <PanelBar line label="Request sections">
         <PanelBarTabs
           underline
@@ -272,7 +268,7 @@ function RequestEditor({
             onChange={(form) => onChange({ form })}
           />
         ) : (
-          <CodeField
+          <TextBox
             language={textLanguage(mode === "json" ? "json" : contentType(request.headers.filter((row) => row.enabled)), request.body)}
             value={request.body}
             placeholder={'{\n  "name": "value"\n}'}
@@ -308,15 +304,7 @@ function bodyLanguage({ headers, body, bodyEncoding }: ApiResponse): string {
 const statusTone = (status: number) =>
   status >= 500 ? "error" : status >= 400 ? "warning" : status >= 300 ? "info" : "success";
 
-function ResponseView({
-  response,
-  sending,
-  underLine,
-}: {
-  response: ApiResponse | null;
-  sending: boolean;
-  underLine: boolean;
-}) {
+function ResponseView({ response, sending }: { response: ApiResponse | null; sending: boolean }) {
   const [tab, setTab] = useState<"body" | "headers">("body");
   const [raw, setRaw] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -343,7 +331,7 @@ function ResponseView({
   if (!response)
     return (
       <div className="la-response">
-        <PanelBar line underLine={underLine} label="Response sections">
+        <PanelBar line label="Response sections">
           {tabs}
         </PanelBar>
         <div className="la-empty" role="status">
@@ -360,7 +348,7 @@ function ResponseView({
   ];
   return (
     <div className="la-response">
-      <PanelBar line underLine={underLine} label="Response sections">
+      <PanelBar line label="Response sections">
         {tabs}
         {tab === "body" && !response.error && (
           <PanelBarFigures>{[formatMs(response.durationMs), formatBytes(response.size)]}</PanelBarFigures>
@@ -642,12 +630,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
       </PanelBar>
       <div className="la-page" ref={page}>
         <RequestEditor key={selected.id} request={selected} tab={tab} onTab={setTab} onChange={change} />
-        <ResponseView
-          key={`response:${selected.id}`}
-          response={response}
-          sending={sending}
-          underLine={isText(selected, tab)}
-        />
+        <ResponseView key={`response:${selected.id}`} response={response} sending={sending} />
       </div>
       {/* The toolbar appears once a response brought toolbar data. */}
       {state !== "empty" && history.length > 0 && (

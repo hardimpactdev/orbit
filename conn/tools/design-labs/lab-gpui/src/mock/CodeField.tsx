@@ -5,8 +5,8 @@ import "./CodeField.css";
 /** Up to here a text is coloured with every key; a longer one when the typing pauses. */
 const AT_ONCE = 8_000;
 
-/** Text that is a block of its panel, without a container: a query, a body. It is 3 rows high and grows with its
- *  text, and then the block scrolls. `language` colours it as it is typed; without one it is plain. */
+/** Text of more than one line: a query as a block of its panel, or what is in a `TextBox`. It is 3 rows high and
+ *  grows with its text, and then scrolls. `language` colours it as it is typed; without one it is plain. */
 export function CodeField({
   language,
   value,

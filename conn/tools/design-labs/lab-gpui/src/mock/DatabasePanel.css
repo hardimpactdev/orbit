@@ -136,6 +136,7 @@
    with the tables' search. It draws no scrollbar. */
 .lab-db-main > .code-field {
   --code-font: "JetBrains Mono", ui-monospace, monospace;
+  tab-size: 4;
   min-height: calc(3 * var(--row) + 2 * var(--row-inset) + 1px);
   max-height: min(45%, 12 * var(--row) + 2 * var(--row-inset) + 1px);
   border-bottom: 1px solid var(--list-line);

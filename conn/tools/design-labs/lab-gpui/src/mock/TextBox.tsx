@@ -1,11 +1,11 @@
-import type { InputHTMLAttributes, TextareaHTMLAttributes } from "react";
+import type { ComponentProps, InputHTMLAttributes } from "react";
+import { CodeField } from "./CodeField";
 import "./TextBox.css";
 
-/** Text of more than one line in a container of its own, as wide as its place: a JSON object. It is 3
- *  rows high and grows with its text. */
-export const TextBox = (props: TextareaHTMLAttributes<HTMLTextAreaElement>) => (
+/** Text of more than one line in a container of its own, as wide as its place: a body, a JSON object. */
+export const TextBox = (props: ComponentProps<typeof CodeField>) => (
   <div className="text-box">
-    <textarea className="panel-bar-scroller" spellCheck={false} {...props} />
+    <CodeField {...props} />
   </div>
 );
 

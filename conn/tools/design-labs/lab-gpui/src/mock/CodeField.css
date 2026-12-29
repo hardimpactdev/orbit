@@ -7,6 +7,8 @@
   /* 1px lower than centred: so a search beside it shares its baseline in the Mac's system font, which stands that
      much lower than a stand-in font measures. */
   --row-drop: 1px;
+  /* The text starts where the words of the tabs over and under it do. */
+  --text-x: calc(var(--control-inset) + 8px);
   display: grid;
   /* As high as the text, also where the block is lower. */
   grid-auto-rows: minmax(max-content, 1fr);
@@ -25,19 +27,17 @@
   min-width: 0;
   min-height: calc(3 * var(--row) + 2 * var(--row-inset));
   margin: 0;
-  /* The text starts where the words of the tabs over and under it do. */
-  padding: calc(var(--row-inset) + var(--row-drop)) calc(var(--control-inset) + 8px) calc(var(--row-inset) - var(--row-drop));
+  padding: calc(var(--row-inset) + var(--row-drop)) var(--text-x) calc(var(--row-inset) - var(--row-drop));
   overflow: hidden;
   color: var(--ink);
   font: 12px/var(--row) var(--code-font, "SF Mono", ui-monospace, Menlo, monospace);
-  tab-size: 4;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .code-field > pre {
   pointer-events: none;
 }
-/* Only the cursor shows that it has the focus. */
+/* The cursor shows that it has the focus, or the container it is in does. */
 .code-field > textarea[spellcheck] {
   position: relative;
   field-sizing: content;
@@ -54,6 +54,6 @@
 .code-field > textarea::placeholder {
   color: var(--muted);
 }
-.code-field > textarea::selection {
+.code-field[data-coloured] > textarea::selection {
   background: color-mix(in srgb, var(--native-focus) 25%, transparent);
 }

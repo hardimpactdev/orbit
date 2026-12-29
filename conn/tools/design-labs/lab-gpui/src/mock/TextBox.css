@@ -12,26 +12,17 @@
 .text-box:focus-within {
   outline: 1px solid var(--native-focus);
 }
-.text-box > textarea[class] {
-  box-sizing: border-box;
-  field-sizing: content;
-  width: 100%;
-  min-height: 0;
-  max-height: calc(12 * 18px + 14px);
-  padding: 7px calc(var(--field-pad) - 1px);
-  border: 0;
-  outline: 0;
-  resize: none;
-  background: none;
-  color: var(--ink);
-  font: 12px/18px "SF Mono", ui-monospace, Menlo, monospace;
+.text-box > .code-field {
+  --row-inset: 7px;
+  --row-drop: 0px;
+  --text-x: calc(var(--field-pad) - 1px);
+  flex: 1;
 }
-.text-box > textarea::placeholder {
-  color: var(--muted);
+.text-box textarea::placeholder {
   opacity: 0.7;
 }
 /* Within the corners. */
-.text-box > textarea::-webkit-scrollbar-track {
+.text-box > .code-field::-webkit-scrollbar-track {
   margin-block: 6px;
 }
 /* A bar's container with one line. `[class]` and `[type]` are there for the panels that style all their inputs. */
