@@ -13,6 +13,7 @@ import { createRoot } from "react-dom/client";
 import { LabInspector } from "./LabInspector";
 import { observeResize } from "../../../lab-shared/observeResize";
 import { Settings } from "./Settings";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch } from "./PanelBar";
 import { ShellDivider } from "./ShellDivider";
 import "./ThreadTools.css";
 import { RowStatusBadge, goalBadge, rowStatus } from "./RowStatusBadge";
@@ -394,16 +395,16 @@ function DesktopLab() {
   const narrowGap =
     useLabChoice("Shell", "panelGap", "Panel gap", ["4px", "2px"], "4px", shellPanels === "separate") === "2px" &&
     shellPanels === "separate";
-  // Lab: the separate panels' bottom radius: concentric with the window (14px) or equal to the top (24px).
-  const rawBottomCorners = useLabChoice(
+  // Lab: the separate panels' radius on all four corners: concentric with the window (14px), or 24px.
+  const rawPanelCorners = useLabChoice(
     "Shell",
-    "bottomCorners",
-    "Bottom corners",
+    "panelCorners",
+    "Panel corners",
     ["14px", "24px"],
     "14px",
     shellPanels === "separate",
   );
-  const equalCorners = shellPanels === "separate" && rawBottomCorners === "24px";
+  const wideCorners = shellPanels === "separate" && rawPanelCorners === "24px";
   // Lab: the thread list's search and tools on the outer shell above its card, or in the card's top.
   const threadTools =
     useLabChoice("Shell", "threadTools", "Thread tools", ["outside", "inside"], "outside", shellPanels === "separate") ===
@@ -446,6 +447,23 @@ function DesktopLab() {
       (!activeProject || t.project === activeProject) &&
       (t.title + " " + t.project + " " + t.branch).toLowerCase().includes(query.toLowerCase()),
   );
+  const projectMenu = filter && (
+    <div className="menu">
+      {["", "conn", "apps", "orbit"].map((p) => (
+        <button
+          key={p}
+          onClick={() => {
+            setProject(p);
+            setProjectFromRail(false);
+            setFilter(false);
+          }}
+        >
+          {p || "All projects"}
+          {p === activeProject && <Icon name="check" />}
+        </button>
+      ))}
+    </div>
+  );
   return (
     <div className="lab-shell" data-frame={windowFrame} data-theme={theme.appearance} style={style}>
     <div className="lab-stage">
@@ -464,7 +482,7 @@ function DesktopLab() {
         {
           "--hover-card-radius": hoverCardRadius,
           ...(narrowGap && { "--panel-gap": "2px" }),
-          ...(equalCorners && { "--shell-bottom-radius": "24px" }),
+          ...(wideCorners && { "--shell-radius": "24px" }),
         } as CSSProperties
       }
     >
@@ -553,43 +571,45 @@ function DesktopLab() {
               />
             )}
           </header>
-          <div className="search-row">
-            <label className="search">
-              <Icon name="search" />
-              <input
-                aria-label="Search threads"
-                placeholder="Search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </label>
-            <span className="search-actions">
-              <Tool
-                icon="filter"
-                label="Filter by project"
-                aria-expanded={filter}
-                onClick={() => setFilter(!filter)}
-              />
-              <Tool icon="compose" label="New thread" />
-            </span>
-            {filter && (
-              <div className="menu">
-                {["", "conn", "apps", "orbit"].map((p) => (
-                  <button
-                    key={p}
-                    onClick={() => {
-                      setProject(p);
-                      setProjectFromRail(false);
-                      setFilter(false);
-                    }}
-                  >
-                    {p || "All projects"}
-                    {p === activeProject && <Icon name="check" />}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          {threadTools === "outside" ? (
+            <PanelBar label="Thread tools" className="thread-bar">
+              <PanelBarSearch label="Search threads" placeholder="Search" value={query} onChange={setQuery} />
+              <PanelBarGroup>
+                <span className="thread-filter">
+                  <PanelBarButton
+                    icon="filter"
+                    label="Filter by project"
+                    aria-expanded={filter}
+                    onClick={() => setFilter(!filter)}
+                  />
+                  {projectMenu}
+                </span>
+                <PanelBarButton icon="compose" label="New thread" />
+              </PanelBarGroup>
+            </PanelBar>
+          ) : (
+            <div className="search-row">
+              <label className="search">
+                <Icon name="search" />
+                <input
+                  aria-label="Search threads"
+                  placeholder="Search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </label>
+              <span className="search-actions">
+                <Tool
+                  icon="filter"
+                  label="Filter by project"
+                  aria-expanded={filter}
+                  onClick={() => setFilter(!filter)}
+                />
+                <Tool icon="compose" label="New thread" />
+              </span>
+              {projectMenu}
+            </div>
+          )}
           <div className="thread-list" ref={threadListRef}>
             {matched.map((t, index) => {
               // Idle subagents stay out of the list: only working or waiting ones show.

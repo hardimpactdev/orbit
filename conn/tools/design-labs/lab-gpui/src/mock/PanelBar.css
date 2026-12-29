@@ -1,0 +1,233 @@
+/* A bar of controls (`PanelBar.tsx`). The containers stand `--control-inset` from the card's edges and from
+   each other, with `--control-corner` corners, parallel to the card's. What reacts in one stands 2px inside
+   it, its border included, with corners to match (`--control-inner*`). */
+.panel-bar {
+  --bar-hover: color-mix(in oklab, var(--raised) 88%, var(--ink));
+  display: flex;
+  flex: none;
+  box-sizing: border-box;
+  align-items: center;
+  min-width: 0;
+  padding: var(--control-inset);
+  color: var(--ink);
+}
+.panel-bar[data-line][data-edge="top"] {
+  border-bottom: 1px solid var(--list-line);
+}
+.panel-bar[data-line][data-edge="bottom"] {
+  border-top: 1px solid var(--list-line);
+}
+
+/* Separate panels: a card with a bar has no edge around it, and its bars stand on the thread list's
+   surface. What follows a top bar is one surface with it. */
+.desktop[data-panels="separate"] .panel-body:has(.panel-bar:not([hidden] *)) {
+  border: 0;
+  background: var(--side);
+}
+:where(.desktop[data-panels="separate"]) .panel-bar {
+  background: var(--side);
+}
+.desktop[data-panels="separate"] .panel-bar[data-edge="top"] + * {
+  background: var(--side);
+}
+/* Mission Control and Tasks have two surfaces, the same on every page of theirs. The sidebar and the
+   page's own top bar are on the bars' surface. What is below that bar (`page-content`) is on the darker
+   one, which lanes, cards and rows stand out from; a bar or a tab in it is on that one too.
+   `--page-bar` is for a top bar that scrolls with its page. */
+.desktop[data-panels="separate"] .panel > .panel-body:has(.mc, .task-board, .td) {
+  border: var(--shell-edge);
+  background: var(--side) border-box;
+}
+.desktop[data-panels="separate"] .panel-body {
+  --page-bar: var(--side);
+}
+.desktop[data-panels="separate"] .panel-body .page-content {
+  --side: var(--bg);
+  background: var(--bg);
+}
+
+.panel-bar-box {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--control-inset);
+  min-width: 0;
+}
+.panel-bar-spacer {
+  flex: 1;
+  margin-left: calc(-1 * var(--control-inset));
+}
+.panel-bar-text {
+  min-width: 0;
+  padding: 0 8px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The containers. */
+.panel-bar-group,
+.panel-bar-field {
+  display: flex;
+  box-sizing: border-box;
+  align-items: center;
+  min-width: 0;
+  height: var(--bar-control);
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  background: var(--raised);
+}
+.panel-bar-group {
+  flex: none;
+  gap: 2px;
+  padding: 0 1px;
+}
+.panel-bar-group[data-wide] {
+  flex: 1;
+}
+.panel-bar-field {
+  flex: 1;
+  gap: 6px;
+  padding: 0 9px;
+  cursor: text;
+}
+.panel-bar .panel-bar-field > .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+.panel-bar .panel-bar-field input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  text-overflow: ellipsis;
+}
+.panel-bar .panel-bar-field input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.panel-bar-field:focus-within,
+.panel-bar-group:has(> .panel-bar-field:focus-within) {
+  outline: 1px solid var(--native-focus);
+}
+/* A field in a group shares its container. */
+.panel-bar-group > .panel-bar-field {
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: none;
+}
+
+/* The controls. */
+.panel-bar .panel-bar-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: var(--control-inner);
+  height: var(--control-inner);
+  padding: 0;
+  border-radius: var(--control-inner-corner);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.panel-bar .panel-bar-button[data-text] {
+  padding: 0 8px;
+}
+.panel-bar .panel-bar-button:enabled:is(:hover, :active, [aria-expanded="true"], [aria-pressed="true"]) {
+  background: var(--bar-hover);
+  color: var(--ink);
+}
+/* A setting that is changed from its default. */
+.panel-bar .panel-bar-button[data-on="true"] {
+  background: color-mix(in srgb, var(--native-messageAction) 16%, transparent);
+  color: var(--ink);
+}
+
+/* Tabs and single buttons stand on the bar itself, as high as the containers. The chosen one is a soft
+   grey, a hovered one half of that. */
+.panel-bar-tabs {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--control-inset);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.panel-bar-tabs small {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.panel-bar :is(.panel-bar-tabs, .panel-bar-box) > .panel-bar-button {
+  --bar-hover: color-mix(in oklab, var(--side) 88%, var(--ink));
+  min-width: var(--bar-control);
+  height: var(--bar-control);
+  border-radius: var(--bar-radius);
+}
+.panel-bar :is(.panel-bar-tabs, .panel-bar-box) > .panel-bar-button:hover:not([aria-pressed="true"], [aria-expanded="true"]) {
+  --bar-hover: color-mix(in oklab, var(--side) 94%, var(--ink));
+}
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary] {
+  padding: 0 11px 0 9px;
+  border-radius: var(--control-corner);
+  background: var(--native-messageAction);
+  color: var(--native-messageActionForeground);
+}
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary]:enabled:is(:hover, :active):not([aria-disabled="true"]) {
+  background: color-mix(in oklab, var(--native-messageAction) 88%, var(--ink));
+  color: var(--native-messageActionForeground);
+}
+/* On hold it still says why, so it is not disabled. */
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary][aria-disabled="true"] {
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: color-mix(in srgb, var(--muted) 75%, transparent);
+  cursor: default;
+}
+
+/* A container that floats over content (`PanelBarFloat`). `--float-end` is where the content is clear of
+   it, `--float-room` what it takes of the content's right side. */
+.panel-bar-view {
+  --float-inset: calc(2 * var(--control-inset));
+  --float-end: calc(2 * var(--float-inset) + var(--bar-control));
+  --float-room: calc(var(--float-tools) * 26px + 2px + var(--float-inset) + 12px);
+  position: relative;
+}
+.desktop .panel-bar-view > .panel-bar-float {
+  position: absolute;
+  z-index: 1;
+  right: calc(var(--float-inset) + var(--float-scrollbar, 0px));
+  padding: 0;
+  background: none;
+}
+.panel-bar-float[data-at="top"] {
+  top: var(--float-inset);
+}
+.panel-bar-float[data-at="bottom"] {
+  bottom: var(--float-inset);
+}
+/* Text whose first lines go around it. `--flow-pad` is the text's own space at the right; at the top it is 12px. */
+.panel-bar-view[data-float] .panel-bar-flow::before {
+  float: right;
+  width: calc(var(--float-room) - var(--flow-pad));
+  height: calc(var(--float-end) - var(--float-inset) - 8px);
+  content: "";
+}

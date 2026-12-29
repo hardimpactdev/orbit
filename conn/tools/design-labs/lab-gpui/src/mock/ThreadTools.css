@@ -1,38 +1,20 @@
-/* The thread list's search field and tools on the outer shell, and the list's card under them:
-   `state.shell.threadTools=outside`, the default. The Mac app draws them in the card's top. */
-.desktop[data-thread-tools="outside"] .search-row {
-  height: 32px;
-  /* As much as between the top bar's 28px buttons and the tools. */
-  margin-bottom: 8px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: none;
-}
-/* What stands first under the tools is the top of the card. */
-.desktop[data-thread-tools="outside"] .search-row + * {
-  border-top: var(--shell-edge);
-  border-top-left-radius: var(--shell-bottom-radius);
-  border-top-right-radius: var(--shell-bottom-radius);
-}
-.desktop[data-thread-tools="outside"] .search-row > .menu {
-  top: calc(100% + 4px);
-  left: 0;
+/* The thread list's search and tools in a `PanelBar`, as over the file tree, and one surface with
+   the list: `state.shell.threadTools=outside`, the default. The bar is the top of the list's card. */
+.thread-bar {
+  position: relative;
+  margin-left: var(--shell-inset);
+  border-radius: var(--shell-radius) var(--shell-radius) 0 0;
 }
 .desktop[data-thread-tools="outside"] .thread-list {
-  /* Keyboard focus scrolls a row clear of the fade. */
-  scroll-padding-top: 8px;
+  padding-top: calc(var(--list-space) - var(--control-inset));
 }
-/* Rows that scroll out fade into the card, or a filled row would take the colour of its top edge
-   away. It is as high as the list's padding, so it covers nothing while the list is at its top. */
-.desktop[data-thread-tools="outside"] .thread-list::before {
-  content: "";
-  position: sticky;
-  z-index: 1;
-  top: -8px;
-  display: block;
-  height: 8px;
-  margin: -8px -8px 0;
-  background: linear-gradient(var(--side), transparent);
-  pointer-events: none;
+/* The filter's menu hangs from its button, 4px under the box. */
+.thread-filter {
+  display: flex;
+  position: relative;
+}
+.thread-filter > .menu {
+  top: calc(100% + 6px);
+  right: 0;
+  left: auto;
 }

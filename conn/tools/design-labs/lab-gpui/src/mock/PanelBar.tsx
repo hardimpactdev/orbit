@@ -1,0 +1,239 @@
+// The bar at the top or bottom of a panel: every group of controls, selector and search in a rounded
+// container of its own, tabs and the main action loose beside them. The same parts float over content.
+import {
+  Children,
+  useLayoutEffect,
+  useRef,
+  type ButtonHTMLAttributes,
+  type CSSProperties,
+  type HTMLAttributes,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type Ref,
+  type RefObject,
+} from "react";
+import { Icon } from "./Icon";
+import "./PanelBar.css";
+
+const classes = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
+
+/**
+ * One row of controls, `--control-inset` from the edges and from each other. One part takes the width that
+ * is left: a field, a `wide` group or a `PanelBarSpacer`. Under a top bar, what follows is one surface with
+ * it. `line` draws a line to the content, under a top bar and over a bottom one: for a panel of several
+ * parts, or where the content would run into the bar.
+ */
+export function PanelBar({
+  edge = "top",
+  line,
+  label,
+  className,
+  children,
+  ...props
+}: HTMLAttributes<HTMLDivElement> & {
+  edge?: "top" | "bottom";
+  line?: boolean;
+  label: string;
+  ref?: Ref<HTMLDivElement>;
+}) {
+  return (
+    <div
+      role="toolbar"
+      aria-label={label}
+      {...props}
+      className={classes("panel-bar", className)}
+      data-edge={edge}
+      data-line={line || undefined}
+    >
+      <div className="panel-bar-box">{children}</div>
+    </div>
+  );
+}
+
+/** Controls that belong together. `wide` takes the width that is left: a choice and its field. */
+export const PanelBarGroup = ({ className, wide, ...props }: HTMLAttributes<HTMLSpanElement> & { wide?: boolean }) => (
+  <span {...props} className={classes("panel-bar-group", className)} data-wide={wide || undefined} />
+);
+
+/** Tabs: loose in the bar, without a container, the chosen one filled. The arrow keys move between them. */
+export function PanelBarTabs<T extends string>({
+  label,
+  tabs,
+  active,
+  onPick,
+}: {
+  label: string;
+  /** `name` is what a tab shows where that is not its `id`. */
+  tabs: readonly { id: T; name?: string; count?: number | string | undefined }[];
+  active: T;
+  onPick: (tab: T) => void;
+}) {
+  const strip = useRef<HTMLSpanElement>(null);
+  // Too many for a narrow panel, the tabs scroll; the chosen one is always in full view
+  useLayoutEffect(() => {
+    const bounds = strip.current!.getBoundingClientRect();
+    const tab = strip.current!.querySelector('[aria-selected="true"]')?.getBoundingClientRect();
+    if (tab) strip.current!.scrollLeft += Math.min(0, tab.left - bounds.left) + Math.max(0, tab.right - bounds.right);
+  }, [active]);
+  return (
+    <span
+      ref={strip}
+      className="panel-bar-tabs"
+      role="tablist"
+      aria-label={label}
+      onKeyDown={(event) => {
+        const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+        if (!step) return;
+        event.preventDefault();
+        const at = tabs.findIndex((tab) => tab.id === active);
+        const next = (at + step + tabs.length) % tabs.length;
+        onPick(tabs[next]!.id);
+        event.currentTarget.querySelectorAll("button")[next]?.focus();
+      }}
+    >
+      {tabs.map(({ id, name = id, count }) => (
+        <PanelBarButton
+          key={id}
+          role="tab"
+          label={count === undefined ? name : `${name} ${count}`}
+          aria-selected={id === active}
+          aria-pressed={id === active}
+          tabIndex={id === active ? 0 : -1}
+          onClick={() => onPick(id)}
+        >
+          {name}
+          {count !== undefined && <small>{count}</small>}
+        </PanelBarButton>
+      ))}
+    </span>
+  );
+}
+
+/**
+ * A container that floats over content and stays while it scrolls: what changes or takes the content at
+ * its top right, or `at="bottom"`. It stands first in an element with `panelBarView`.
+ */
+export const PanelBarFloat = ({
+  label,
+  at = "top",
+  children,
+}: {
+  label: string;
+  at?: "top" | "bottom";
+  children: ReactNode;
+}) => (
+  <PanelBar edge="bottom" label={label} className="panel-bar-float" data-at={at}>
+    <PanelBarGroup>{children}</PanelBarGroup>
+  </PanelBar>
+);
+
+/** What a `PanelBarFloat` with these buttons needs on the element it floats in, beside its own props. */
+export const panelBarView = (tools: ReactNode[], className: string) => ({
+  className: classes("panel-bar-view", className),
+  "data-float": tools.length > 0 || undefined,
+  style: { "--float-tools": Children.count(tools) } as CSSProperties,
+});
+
+/** Keeps what floats over a scrolling element clear of a scrollbar that takes room. */
+export function useFloatClearOfScrollbar(scroller: RefObject<HTMLElement | null>, key?: unknown) {
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() =>
+      element.parentElement!.style.setProperty("--float-scrollbar", `${element.offsetWidth - element.clientWidth}px`),
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [scroller, key]);
+}
+
+/** Pushes what follows to the far end. */
+export const PanelBarSpacer = () => <i className="panel-bar-spacer" />;
+
+/** Plain text in the bar: a name, a status. It shortens before the controls do. */
+export const PanelBarText = ({ className, ...props }: HTMLAttributes<HTMLSpanElement>) => (
+  <span {...props} className={classes("panel-bar-text", className)} />
+);
+
+/**
+ * A control: 24px in a container, 28px on the bar itself. With only an icon it is square and `label` is its
+ * tooltip; with children it shows them beside the icon. A selector adds `caret` and `aria-expanded`, a
+ * toggle `aria-pressed`.
+ */
+export function PanelBarButton({
+  icon,
+  label,
+  caret,
+  primary,
+  children,
+  className,
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  /** An icon's name, or a drawing the icon set does not have. */
+  icon?: string | ReactNode;
+  label: string;
+  caret?: boolean;
+  /** The bar's main action, a button of its own beside the containers. */
+  primary?: boolean;
+  ref?: Ref<HTMLButtonElement>;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      data-tip={children ? undefined : label}
+      {...props}
+      className={classes("panel-bar-button", className)}
+      data-text={children ? true : undefined}
+      data-primary={primary || undefined}
+    >
+      {typeof icon === "string" ? <Icon name={icon} /> : icon}
+      {children}
+      {caret && <Icon name="chevron-down" />}
+    </button>
+  );
+}
+
+/** A text field, in a container of its own or in the group it stands in. A click anywhere on it lands in the input. */
+export function PanelBarField({
+  icon,
+  children,
+  className,
+  ...props
+}: InputHTMLAttributes<HTMLInputElement> & { icon?: string; children?: ReactNode; ref?: Ref<HTMLInputElement> }) {
+  return (
+    <label className={classes("panel-bar-field", className)}>
+      {icon && <Icon name={icon} />}
+      <input spellCheck={false} {...props} />
+      {children}
+    </label>
+  );
+}
+
+/** The search over a list, in a bar of its own or beside the list's buttons. Escape empties and leaves it. */
+export function PanelBarSearch({
+  label,
+  placeholder = label,
+  value,
+  onChange,
+}: {
+  label: string;
+  placeholder?: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <PanelBarField
+      icon="search"
+      aria-label={label}
+      placeholder={placeholder}
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        onChange("");
+        event.currentTarget.blur();
+      }}
+    />
+  );
+}

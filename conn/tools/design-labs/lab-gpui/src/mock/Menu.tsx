@@ -18,6 +18,7 @@ export type MenuEntry =
   | { readonly heading: string }
   | {
       readonly label: string;
+      readonly icon?: string;
       /** Quiet words at the row's end. */
       readonly hint?: string;
       readonly danger?: boolean;
@@ -111,7 +112,7 @@ export function Menu({
               <h4 key={entry.heading}>{entry.heading}</h4>
             ) : (
               <button
-                key={entry.label}
+                key={`${entry.label}\u0000${index}`}
                 type="button"
                 role={entry.checked === undefined ? "menuitem" : "menuitemcheckbox"}
                 aria-checked={entry.checked}
@@ -122,6 +123,7 @@ export function Menu({
                   entry.run?.();
                 }}
               >
+                {entry.icon && <Icon name={entry.icon} />}
                 <span>{entry.label}</span>
                 {entry.checked && <Icon name="check" />}
                 {entry.hint && <small>{entry.hint}</small>}

@@ -55,14 +55,36 @@ textarea:focus-visible {
   --rail: 54px;
   --header-control-radius: 8px;
   /* The inner shell: separate cards on the outer shell, `--shell-inset` from the window's edge and
-     the same distance (`--panel-gap`) apart. Top corners are concentric with the pill search field
-     (16px + 8px inset), bottom corners with the 18px window corner (18px - 4px inset). */
+     the same distance (`--panel-gap`) apart. All their corners are concentric with the 18px window
+     corner (18px - 4px inset). */
   --shell-inset: 4px;
   --panel-gap: 4px;
-  --shell-radius: 24px;
-  --shell-bottom-radius: 14px;
-  --shell-overlay-radius: calc(var(--shell-bottom-radius) + var(--shell-inset));
-  --shell-edge: 0.5px solid var(--line);
+  --shell-radius: 14px;
+  --shell-overlay-radius: calc(var(--shell-radius) + var(--shell-inset));
+  /* Panels have no line around them: their fill and corners set them apart from the outer shell. The
+     half pixel of their former edge stays, filled, so that nothing in them moves. */
+  --shell-edge: 0.5px solid transparent;
+  --card-edge: 0.5px;
+  /* The containers in a bar (`PanelBar.css`) and the rows under them: their distance from the card's edge
+     and from each other. A container's corners run parallel to the card's, and what is in it stands 2px
+     further in. */
+  --control-inset: 4px;
+  --bar-control: 28px;
+  --control-corner: calc(var(--shell-radius) - var(--control-inset));
+  --control-inner: calc(var(--bar-control) - 4px);
+  --control-inner-corner: calc(var(--control-corner) - 2px);
+  /* Rows, tabs and single buttons. */
+  --bar-radius: 8px;
+  /* From the containers to the first row's shape, and from a row's shape to the line between two groups.
+     A list under a bar has it as its own space, less the bar's inset, so rows scroll up to the bar. */
+  --list-space: 16px;
+  /* The top bar of every page in Mission Control, Tasks and Pull requests, its line included. */
+  --page-bar-height: 49px;
+  /* The right panel's buttons in the window's top bar, from the card's outer edge. */
+  --panel-tools-end: 11px;
+  --panel-tools-gap: 4px;
+  /* Every line inside the thread list's card. Opaque, so it looks the same on a border. */
+  --list-line: color-mix(in srgb, var(--native-sidebarBorder) 20%, var(--side));
   --side-col: clamp(
     153px,
     min(var(--sidebar-width), calc(var(--lab-vw, 100vw) - 694px - var(--panel-gap))),
@@ -89,14 +111,24 @@ textarea:focus-visible {
   color-scheme: dark;
   overflow: hidden;
 }
+/* A 1x screen draws the half pixel as a whole one. */
+@media (resolution < 2dppx) {
+  .desktop {
+    --card-edge: 1px;
+  }
+}
 .desktop[data-theme="light"] {
   --bg: color-mix(in oklab, var(--native-sidebar) 40%, var(--native-canvas));
   --chrome: var(--native-sidebar);
   --side: color-mix(in srgb, var(--bg) 76%, var(--native-sidebar));
-  --line: rgb(0 0 0/0.08);
+  /* Lines, borders and rows are about as visible here as in dark: as far from their ground in lightness.
+     On #fbfbfb a line in a panel is 6 steps of lightness (L*) away, a container's border 10, a chosen row 8
+     and a hovered one 5. */
+  --list-line: color-mix(in srgb, var(--native-sidebarBorder) 80%, var(--side));
+  --line: rgb(0 0 0/0.13);
   --raised: var(--native-surface);
-  --selected: rgb(0 0 0/0.05);
-  --hover: rgb(0 0 0/0.03);
+  --selected: rgb(0 0 0/0.09);
+  --hover: rgb(0 0 0/0.06);
   color-scheme: light;
 }
 /* Separate cards need an outer shell that is seen between them: #eeeeee behind #fbfbfb cards. Muted
@@ -224,7 +256,7 @@ header {
   padding: 8px;
   height: 50px;
   flex: none;
-  background: var(--side) padding-box;
+  background: var(--side) border-box;
   border: var(--shell-edge);
   border-bottom: 0;
   border-radius: var(--shell-radius) var(--shell-radius) 0 0;
@@ -252,16 +284,22 @@ textarea {
 }
 .thread-list {
   margin: 0 0 var(--shell-inset) var(--shell-inset);
-  /* 8px under the search row's own 8px padding: 16px between the search field and the first row. */
-  padding: 8px 8px 8px;
+  /* A row's shape lines up with the containers above it, and stands as far from the card's bottom when
+     the list is scrolled to its end. What is in the row starts 18.5px from the card's edge. */
+  --row-inset: calc(var(--control-inset) - var(--card-edge));
+  --row-pad: calc(18.5px - var(--control-inset));
+  /* What stands at a row's end has its centre under that of the last button in the containers, which is
+     half a container from the container's end, as the row's shape is. */
+  --row-end: calc(var(--bar-control) / 2);
+  padding: 8px var(--row-inset) var(--row-inset);
   flex: 1;
   min-height: 0;
   overflow: auto;
   isolation: isolate;
-  background: var(--side) padding-box;
+  background: var(--side) border-box;
   border: var(--shell-edge);
   border-top: 0;
-  border-radius: 0 0 var(--shell-bottom-radius) var(--shell-bottom-radius);
+  border-radius: 0 0 var(--shell-radius) var(--shell-radius);
 }
 .thread-row {
   min-height: 36px;
@@ -271,8 +309,8 @@ textarea {
   text-align: left;
   gap: 8px;
   align-items: flex-start;
-  padding: 8px 10px;
-  border-radius: 999px;
+  padding: 8px var(--row-pad);
+  border-radius: var(--bar-radius);
   color: color-mix(in srgb, var(--ink) 68%, var(--side));
 }
 .thread-row:hover {
@@ -391,10 +429,9 @@ dt {
 .panel-body {
   min-height: 0;
   isolation: isolate;
-  background: var(--bg) padding-box;
+  background: var(--bg) border-box;
   border: var(--shell-edge);
-  border-radius: var(--shell-radius) var(--shell-radius) var(--shell-bottom-radius)
-    var(--shell-bottom-radius);
+  border-radius: var(--shell-radius);
   overflow: hidden;
   flex: 1;
   display: flex;
@@ -402,6 +439,8 @@ dt {
 }
 .chat-card {
   container-type: inline-size;
+  /* The thread and the thread list are one surface; the right panel is `--bg`. */
+  background-color: var(--side);
 }
 .chat-thread {
   flex: 1;
@@ -936,12 +975,9 @@ dt {
   justify-content: flex-end;
 }
 .panel {
-  --panel-list-inline-inset: 8px;
-  --panel-search-list-gap: 6px;
-  --panel-list-row-inset: 14px;
+  /* A side list's rows: their words start under the search's icon, optically centred in the shape. */
   --panel-list-row-gap: 2px;
-  /* Keep the label optically centered inside the selection. */
-  --panel-list-row-padding: 5px var(--panel-list-row-inset) 7px;
+  --panel-list-row-padding: 5px 10px 7px;
   padding: 0 var(--shell-inset) var(--shell-inset) 0;
 }
 .panel-tab,
@@ -1221,9 +1257,16 @@ dt {
   position: absolute;
   inset: 0 4px;
 }
-.seam:hover::after,
+.desktop[data-panels="current"] .seam:hover::after,
 .seam:focus-visible::after {
   background: var(--muted);
+}
+/* Between separate panels the pointer's shape is enough; the keyboard's focus is a 2px line. */
+.desktop[data-panels="separate"] .seam:focus-visible {
+  outline: 0;
+}
+.desktop[data-panels="separate"] .seam::after {
+  inset-inline: calc(50% - 1px);
 }
 .seam.left {
   right: auto;
@@ -1668,7 +1711,6 @@ dt {
   touch-action: none;
 }
 .terminal-actions,
-.pr-timeline-order,
 .panel-tools {
   display: flex;
   align-items: center;
@@ -1679,8 +1721,7 @@ dt {
   background: var(--raised);
   border: 1px solid var(--line);
 }
-.terminal-actions,
-.pr-timeline-order {
+.terminal-actions {
   position: absolute;
   top: 8px;
   right: 8px;
@@ -1697,8 +1738,8 @@ dt {
 }
 .panel > header {
   padding-left: 8px;
-  padding-right: 11px;
-  gap: 4px;
+  padding-right: var(--panel-tools-end);
+  gap: var(--panel-tools-gap);
 }
 .panel-tabs {
   display: flex;
@@ -1994,6 +2035,7 @@ dt {
   flex: none;
   width: 12px;
   height: 12px;
+  margin-right: calc(var(--row-end) - 6px - var(--row-pad));
   color: color-mix(in srgb, var(--muted) 65%, transparent);
 }
 .pin-indicator .icon {
@@ -2012,16 +2054,18 @@ dt {
 .pin-indicator:hover .icon + .icon {
   visibility: visible;
 }
-/* Pinned divider: a 1px line in the sidebar border colour, inset 10px (GPUI `pinned-divider`). */
-/* Solid 1px line at 20%, with 16px above and below. */
+/* Pinned divider: a 1px line, as wide as what is in the rows. */
 .pinned-divider {
   height: 1px;
-  margin: 16px 10px;
-  background: color-mix(in srgb, var(--native-sidebarBorder) 20%, transparent);
+  margin: var(--list-space) var(--row-pad);
+  background: var(--list-line);
 }
 /* A thread and its listed subagents. Each is its own button with its own hover and selection. */
 .thread-group {
   margin-bottom: 6px;
+}
+.thread-group:last-child {
+  margin-bottom: 0;
 }
 .thread-group > .thread-row {
   margin-bottom: 0;
@@ -2032,7 +2076,7 @@ dt {
 .subagent + .subagent {
   margin-top: 2px;
 }
-/* Subagent rows: 36px tall; the title column starts 34px in (10px inset + 16px mark + 8px gap). */
+/* Subagent rows: 36px tall; the mark starts under the thread's title (16px mark + 8px gap). */
 .subagent {
   position: relative;
   width: 100%;
@@ -2041,8 +2085,8 @@ dt {
   align-items: center;
   gap: 8px;
   height: 36px;
-  padding: 0 10px 0 34px;
-  border-radius: 999px;
+  padding: 0 var(--row-pad) 0 calc(var(--row-pad) + 24px);
+  border-radius: var(--bar-radius);
   text-align: left;
   font-size: 14px;
   line-height: 20px;
@@ -2058,12 +2102,12 @@ dt {
 .subagent[aria-current] .subagent-title {
   font-weight: 500;
 }
-/* Tree guides sit under the thread mark (18px from the row edge). Each elbow ends at its row's
+/* Tree guides sit under the middle of the thread mark. Each elbow ends at its row's
    middle and overlaps the one above past its 6px corner, so the trunk stays unbroken. */
 .subagent::after {
   content: "";
   position: absolute;
-  left: 18px;
+  left: calc(var(--row-pad) + 8px);
   top: -26px;
   width: 10px;
   height: 44px;
@@ -2172,18 +2216,43 @@ dt {
   color: var(--muted);
 }
 .task-board {
+  --board-pad: 8px;
+  --lane-pad: 6px;
+  /* The left edge of the first lane's cards. */
+  --board-start: calc(var(--board-pad) + var(--lane-pad));
   display: flex;
   flex-direction: column;
   height: 100%;
 }
-.task-board > header {
-  padding: 8px;
-  gap: 8px;
-  height: 49px;
-  flex: none;
-  border-bottom: 1px solid var(--line);
+/* As high as the bars of Mission Control's other pages. Its buttons stand under the panel's own in the
+   window's top bar, and their container goes around them there. */
+.desktop .task-board > .board-bar {
+  height: var(--page-bar-height);
+  padding: 0 calc(var(--panel-tools-end) - var(--card-edge)) 0 var(--board-start);
 }
-.board-scroll {
+.panel .board-bar h2 {
+  flex: 1;
+  min-width: 0;
+  /* The ink of the T starts on the cards' edge, as the search's container does in its place. */
+  margin-left: -0.5px;
+  padding: 0;
+  border: 0;
+}
+.panel-bar .board-tools {
+  gap: calc(var(--bar-control) + var(--panel-tools-gap) - var(--control-inner));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .board-bar :is(h2, .panel-bar-field) {
+    animation: board-bar-in 100ms ease-out;
+  }
+}
+@keyframes board-bar-in {
+  from {
+    opacity: 0;
+  }
+}
+.board-scroll,
+.board-notice {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -2200,7 +2269,7 @@ dt {
   min-height: 256px;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 8px;
+  padding: var(--board-pad);
   gap: 8px;
 }
 /* Nothing on the board draws a scrollbar or reserves a gutter, whatever the system setting. */
@@ -2221,7 +2290,7 @@ dt {
   min-height: 0;
   background: color-mix(in srgb, var(--raised) 40%, var(--bg));
   border-radius: 12px;
-  padding: 6px 6px 0;
+  padding: var(--lane-pad) var(--lane-pad) 0;
 }
 /* The lane's cards scroll under its fixed header and fade out where there is more to show. The
    last card scrolls clear of the fade with the lane's 6px padding below it; keyboard focus
@@ -2765,13 +2834,19 @@ dt {
 }
 
 /* What the Mac app draws today, to compare (`state.shell.panels=current`): `inset_card` joins the
-   columns, so only exposed sides have an edge and corners, and `two_tone_divider` runs the full
-   height between them. */
+   columns, so only exposed sides have an edge and corners (24px at the top), and `two_tone_divider`
+   runs the full height between them. */
 .desktop[data-panels="current"] {
   --panel-gap: 1px;
+  --control-inset: 6px;
+  --shell-edge: 0.5px solid var(--line);
 }
-.desktop[data-panels="current"] :is(.search-row, .thread-list, .chat-card, .panel-body) {
-  background-clip: border-box;
+.desktop[data-panels="current"] .chat-card {
+  background-color: var(--bg);
+}
+.desktop[data-panels="current"] :is(.search-row, .chat-card, .panel-body) {
+  border-top-left-radius: 24px;
+  border-top-right-radius: 24px;
 }
 .desktop[data-panels="current"] :is(.search-row, .thread-list),
 .desktop[data-panels="current"][data-panel="true"] .chat-card {
@@ -2847,4 +2922,3 @@ dt {
 .panel > header .tool {
   border-radius: var(--header-control-radius);
 }
-
