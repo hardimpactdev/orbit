@@ -159,6 +159,24 @@
   color: var(--ink);
 }
 
+/* The line between a selector and the text beside it: 8px from the drawn chevron, which leaves 4px of its box
+   free, and 8px from the text. What reacts on either side ends 2px before it. */
+.panel-bar-divider {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  background: var(--line);
+}
+.panel-bar .panel-bar-button[data-text]:has(~ .panel-bar-divider) {
+  padding-right: 2px;
+}
+.panel-bar .panel-bar-text:has(~ .panel-bar-divider) {
+  padding-right: 6px;
+}
+.panel-bar .panel-bar-divider + :is(.panel-bar-field, .panel-bar-button) {
+  padding-left: 6px;
+}
+
 /* A selector as wide as a field. Its text starts where a field's does. */
 .panel-bar-selector {
   position: relative;

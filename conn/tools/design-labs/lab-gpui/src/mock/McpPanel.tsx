@@ -27,6 +27,7 @@ import {
   PanelBar,
   PanelBarButton,
   PanelBarField,
+  PanelBarDivider,
   PanelBarFloat,
   PanelBarGroup,
   PanelBarSearch,
@@ -1054,6 +1055,7 @@ function WorkspacePanel({ project }: { project: string }) {
             </PanelBarButton>
           )}
         </Menu>
+        <PanelBarDivider />
         <Address key={server.id + server.transport} server={server} disabled={opening} change={change} />
         </PanelBarGroup>
         <PanelBarGroup>

@@ -8,7 +8,7 @@ import type { DiffFile, DiffHunk, DiffLine } from "./diffFixture";
 import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
 import { Menu, type MenuEntry } from "./Menu";
-import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSpacer, PanelBarText } from "./PanelBar";
+import { PanelBar, PanelBarButton, PanelBarDivider, PanelBarGroup, PanelBarSpacer, PanelBarText } from "./PanelBar";
 import { ZedFileIcon } from "./ZedIcon";
 import "./DiffPanel.css";
 
@@ -215,6 +215,7 @@ export function DiffPanel() {
           ) : (
             <PanelBarText className="diff-scope">{scopeLabel(scope)}</PanelBarText>
           )}
+          {hasGit && scope === "branch" && <PanelBarDivider />}
           {hasGit && scope === "branch" && (
             <Menu
               label="Base branch"

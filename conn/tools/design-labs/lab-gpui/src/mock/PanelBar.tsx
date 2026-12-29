@@ -56,6 +56,9 @@ export const PanelBarGroup = ({ className, wide, ...props }: HTMLAttributes<HTML
   <span {...props} className={classes("panel-bar-group", className)} data-wide={wide || undefined} />
 );
 
+/** A short line in a container, between a selector and the text it stands beside. */
+export const PanelBarDivider = () => <i className="panel-bar-divider" aria-hidden="true" />;
+
 /** Tabs: loose in the bar, without a container, the chosen one filled. The arrow keys move between them. */
 export function PanelBarTabs<T extends string>({
   label,

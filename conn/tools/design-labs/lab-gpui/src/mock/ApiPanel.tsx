@@ -9,6 +9,7 @@ import {
   PanelBar,
   PanelBarButton,
   PanelBarField,
+  PanelBarDivider,
   PanelBarFloat,
   PanelBarGroup,
   PanelBarSpacer,
@@ -589,6 +590,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
               </PanelBarButton>
             )}
           </Menu>
+          <PanelBarDivider />
           <PanelBarField
             aria-label="Request URL"
             placeholder="https://app.test/api/users"
