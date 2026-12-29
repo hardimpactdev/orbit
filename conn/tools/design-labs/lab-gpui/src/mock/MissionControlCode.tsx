@@ -40,7 +40,7 @@ export function Code({
   const threads = threadsOn(open.path);
   return (
     <section aria-label="Code">
-      <PanelBar line label="Code toolbar" className="mc-tab-bar">
+      <PanelBar line label="Code toolbar">
         <PanelBarText>
           {listed ? (
             `${files.length} changed ${files.length === 1 ? "file" : "files"} · ${viewed.length} of ${files.length} viewed`

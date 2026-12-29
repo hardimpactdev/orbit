@@ -1,10 +1,8 @@
 /* The files, then the review of the open one under them; beside them when the page has room for both.
    The file rows and the open file's head are the Diff panel's. */
-/* Every tab's toolbar: the shared bar, on the page's inset at both ends. */
-.desktop .mc-tab-bar {
-  padding-inline: calc(var(--page-pad) - 8px) var(--page-pad);
-}
 .mc-code nav .mc-rows {
+  /* The row's 6px before the slot are in its column, so the names start where a property's label does. */
+  grid-template-columns: 22px minmax(0, 1fr) auto;
   margin: 0;
   padding: var(--side-list-space) calc(var(--page-pad) - 8px) var(--control-inset);
 }
@@ -34,6 +32,10 @@
   border-bottom: 1px solid var(--list-line);
   background: var(--bg);
   font-size: 13px;
+}
+/* Its slot too starts 2px early, and ends 2px late. */
+.mc-file-head > :first-child {
+  margin-inline: -2px;
 }
 .mc-file-head strong {
   flex: 1;

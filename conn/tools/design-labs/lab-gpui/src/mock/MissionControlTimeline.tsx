@@ -123,7 +123,7 @@ export function Timeline({
   const said = commentCount(pr);
   return (
     <section aria-label="Timeline">
-      <PanelBar line label="Timeline toolbar" className="mc-tab-bar">
+      <PanelBar line label="Timeline toolbar">
         <PanelBarText>
           {[
             plural(said, "comment"),

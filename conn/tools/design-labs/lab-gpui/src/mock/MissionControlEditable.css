@@ -8,9 +8,9 @@
   cursor: text;
 }
 .mc-editable-prose {
-  max-width: 784px;
-  margin: -8px -12px;
-  padding: 8px 12px;
+  max-width: 776px;
+  margin: -8px;
+  padding: 8px;
   border-radius: 12px;
   cursor: text;
 }
@@ -28,15 +28,17 @@
 .mc-editable-form {
   display: grid;
   gap: 12px;
-  max-width: 784px;
-  margin: -8px -12px 0;
+  max-width: 776px;
+  margin: -8px -8px 0;
 }
-.mc-editable-form > textarea {
+/* Its words stay where they were read. */
+.panel .mc-editable-form > textarea {
+  padding-inline: 7px;
   min-height: 78px;
   max-height: 60vh;
   field-sizing: content;
 }
 /* What stands under the field is on the page's inset again. */
 .mc-editable-form > :not(textarea) {
-  margin-inline: 12px;
+  margin-inline: 8px;
 }

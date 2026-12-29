@@ -586,7 +586,9 @@ function audit(view, tones) {
   if (view.kind === "detail" && tabs) {
     const strip = tabs.getBoundingClientRect();
     const detail = page.querySelector(".mc-detail");
-    const right = detail.getBoundingClientRect().right - parseFloat(getComputedStyle(detail).getPropertyValue("--page-pad"));
+    const edges = detail.getBoundingClientRect();
+    // Words end 12px from the page's edge, containers 4px, as in every bar.
+    const right = edges.right - 12;
     const content = page.querySelector(".mc-detail-content");
     const tool = [...content.querySelectorAll("button")].find((button) => /^(filter|show changed file)/i.test(button.ariaLabel ?? "") && visible(button));
     if (tool) {
@@ -618,8 +620,18 @@ function audit(view, tones) {
       words.selectNodeContents(end);
       // A button in a container ends where its container does.
       const shape = end.closest(".panel-bar-group") ?? (end.matches("button") ? end : words);
-      const off = shape.getBoundingClientRect().right - right;
-      if (Math.abs(off) > 0.5 && Math.abs(off) < 48) fail("right edge", `${round(off)}px from the page's inset`, end);
+      const off = shape.getBoundingClientRect().right - (shape === words ? right : edges.right - 4);
+      if (Math.abs(off) > 0.5 && Math.abs(off) < 48) fail("right edge", `${round(off)}px from where ${shape === words ? "words" : "containers"} end`, end);
+    }
+    // One left line: the breadcrumb, the title, the properties' icons, the tabs' words and a toolbar's, 12px in.
+    const starts = [page.querySelector(".mc-crumbs a"), page.querySelector("h2"), ...page.querySelectorAll("dl dt [data-glyph]"), tabs.querySelector("[role=tab]"), content.querySelector("[role=toolbar] .panel-bar-text")];
+    for (const start of starts) {
+      if (!start || !visible(start)) continue;
+      // The letters: a title that can be edited has a box around them. An icon has none, and a wider box.
+      const words = document.createRange();
+      words.selectNodeContents(document.createTreeWalker(start, NodeFilter.SHOW_TEXT).nextNode() ?? start);
+      const at = start.matches("[data-glyph]") ? start.getBoundingClientRect().left + (start.getBoundingClientRect().width - 12) / 2 : words.getBoundingClientRect().left;
+      if (Math.abs(at - edges.left - 12) > 0.75) fail("left edge", `starts ${round(at - edges.left)}px from the page's edge, not 12px`, start);
     }
     // Words that do not fit end in an ellipsis on the inset, they do not run past it.
     for (const element of page.querySelectorAll("dd span, .mc-row span, [aria-label=Delivery] li")) {

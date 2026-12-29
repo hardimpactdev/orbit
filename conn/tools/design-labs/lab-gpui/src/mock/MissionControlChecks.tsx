@@ -33,7 +33,7 @@ export function CheckList({ pr }: { pr: PullRequestRecord }) {
   const skipped = having("Skipped").length;
   return (
     <section aria-label="Checks">
-      <PanelBar line label="Checks toolbar" className="mc-tab-bar">
+      <PanelBar line label="Checks toolbar">
         <PanelBarText>
           {filter === "All"
             ? `${summary.passed} of ${summary.total} passed${skipped ? `, ${skipped} skipped` : ""}`

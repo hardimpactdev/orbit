@@ -132,7 +132,7 @@ Every page is built from this list and nothing else, empty and error states incl
 - **Text:** title 18/24 medium; property text, rows and written text 14/20; controls, tabs, breadcrumbs and secondary words 13/20; small print, counts and code 12/20. Regular and medium only.
 - **Corners:** pills and circles for badges and controls outside bars, except the buttons in Devices, which have the corners of a bar's; 10px for containers, rows, tabs, buttons on a bar and a detail page's buttons; 8px for what is inside a container or a menu, and for small boxes; 12px for cards, menus and text areas.
 - **Spacing** goes in steps of 4. Controls in a bar stand 4px apart, a form's buttons 8px. Two menu buttons never stand beside each other.
-- **One right edge:** "⋯", toolbar buttons, times, durations and agents' states end on the page's inset. Pages draw no scrollbar, so nothing moves from one tab to the next.
+- **One edge on each side:** words start and end 12px from the page's edge, as in every bar: breadcrumbs, title, properties' icons, tabs, rows, times, durations and agents' states. Containers ("⋯", the title's and the toolbars' buttons) and the shapes around words end 4px from it. Pages draw no scrollbar, so nothing moves from one tab to the next.
 
 ### States
 
@@ -180,7 +180,7 @@ Every page is built from this list and nothing else, empty and error states incl
 
 ### Detail pages
 
-From top to bottom: breadcrumbs; title with its actions; what needs saying (a problem in red, a question in amber, a prompt or its result); properties; on a task the delivery line; tabs. One inset for everything, 20px, or 16px below 560px of page width. 16px above the title, then 20px from block to block. Breadcrumbs and tabs stay in sight while the page scrolls.
+From top to bottom: breadcrumbs; title with its actions; what needs saying (a problem in red, a question in amber, a prompt or its result); properties; on a task the delivery line; tabs. One inset for everything, 12px at every width. 16px above the title, then 20px from block to block. Breadcrumbs and tabs stay in sight while the page scrolls.
 
 #### Header actions
 
@@ -274,7 +274,7 @@ A reaction is its emoji and count, 24px high, muted, or in the text colour when 
 
 #### Editing in place
 
-A click on the title or the description turns it into its source where it stands: same place, size and weight, nothing moves. Tab reaches both. On hover they have the hover fill and a text cursor; the fill reaches 8px (title) or 12px (description) past the words.
+A click on the title or the description turns it into its source where it stands: same place, size and weight, nothing moves. Tab reaches both. On hover they have the hover fill and a text cursor; the fill reaches 8px past the words, so it ends where a bar's containers do.
 
 | | Title | Description |
 | --- | --- | --- |
@@ -292,7 +292,7 @@ Links, checkboxes and a text selection keep their own clicks. The new text shows
 | 720px panel | the bar replaces the sidebar and the page's breadcrumbs |
 | 720px page | delivery line: 4px instead of 8px around its lines |
 | 640px page | delivery line: 12/20, 4px gaps |
-| 560px page | the inset is 16px; Open in browser, Mark as viewed and Open in Code become Icon buttons |
+| 560px page | Open in browser, Mark as viewed and Open in Code become Icon buttons |
 | 480px page | the Branch row leaves out `→ main` |
 
 The overview's own steps are in [Overview](#overview). The title keeps 140px beside its actions; when they need more they go under it, to the right. Tabs that do not fit scroll sideways, with the open one in view. In the breadcrumbs the list's name shortens before the item's.

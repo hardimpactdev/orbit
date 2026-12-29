@@ -1,7 +1,8 @@
-/* Mission Control's detail pages. The breadcrumbs, the title, the properties, the tabs and their
-   content share one inset (`--page-pad`) and one distance from block to block (`--page-gap`). */
+/* Mission Control's detail pages. The breadcrumbs, the title, the properties, the tabs and their content
+   share one inset (`--page-pad`), at which the words of every bar start, and one distance from block to
+   block (`--page-gap`). Containers and the shapes around words reach past it, to `--control-inset`. */
 .mc-detail {
-  --page-pad: 20px;
+  --page-pad: calc(var(--control-inset) + 8px);
   --page-gap: 20px;
   display: flex;
   flex-direction: column;
@@ -12,11 +13,6 @@
   font-size: 14px;
   line-height: 20px;
 }
-@container mc-page (max-width: 559.98px) {
-  .mc-detail {
-    --page-pad: 16px;
-  }
-}
 /* The breadcrumbs stay on top. They scroll in the same box as the page, so both end at one edge. */
 .mc-detail > .mc-crumbs {
   position: sticky;
@@ -25,7 +21,7 @@
   background: var(--page-bar, var(--bg));
 }
 
-/* The title wraps beside its actions, which are centred on its first line and end on the inset. */
+/* The title wraps beside its actions, which are centred on its first line and end where a bar's containers do. */
 .mc-detail-head {
   flex: none;
   padding: 16px var(--page-pad) var(--page-gap);
@@ -51,7 +47,7 @@
 }
 .desktop .mc-title-bar {
   margin-block: -2px;
-  margin-inline-start: auto;
+  margin-inline: auto calc(var(--control-inset) - var(--page-pad));
   padding: 0;
   background: none;
 }
