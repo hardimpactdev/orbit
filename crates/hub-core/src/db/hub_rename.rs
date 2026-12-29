@@ -1,9 +1,9 @@
 //! The records `orbit-hub hub-rename` reads and writes: what stands in the way of the Hub's serving node taking another
 //! name, the rename itself, and what holds while it can still be undone.
 //!
-//! The node's name is a NATS subject and the agent's identity until the agent moved to `nodes.id` ([`super::node_wire`]), so
-//! `node:update` refuses it for a node whose agent has connected (`node.rename_managed`). This is the one way around that, for the serving node alone and only while the Hub
-//! is stopped.
+//! `node:update` refuses the serving node (`node.serving_host`): the Hub's own environment names it. This is the one way to
+//! rename it, and only while the Hub is stopped. What claims a name ([`name_claims`]) and what a rename has to wait for
+//! ([`open_operations`]) are the same for both.
 //!
 //! From [`begin`] to [`finish`] one row of `hub_rename` reserves the name the node does not have: a rollback needs it
 //! back, and the broker may still keep state under it. While the row says so, no Operation that involves the node is
@@ -121,33 +121,56 @@ pub async fn name_at(address: &str) -> Result<Option<String>> {
         .await
 }
 
-/// Everything that already claims the name `to`, or holds the Hub's role beside `from`. The Hub's own private names are
-/// no claim where they answer with `address`, the serving host.
-pub async fn conflicts(from: &str, to: &str, address: &str) -> Result<Vec<String>> {
-    let found: Vec<String> = sql("WITH names (name) AS (
-             SELECT lower(?2) UNION SELECT lower(?2 || '.' || domain) FROM vpn
-             UNION SELECT ?4 UNION SELECT ?5)
-         SELECT 'node ' || name FROM nodes WHERE lower(name) = lower(?2)
-         UNION ALL
-         SELECT 'the VPN peer ' || name FROM vpn_peers WHERE lower(name) = lower(?2)
+/// Whether `name` is one the Hub's serving node has or takes, whatever node asks for it: `<name>.orbit` answers the Hub alone.
+#[must_use]
+pub fn is_hub_name(name: &str) -> bool {
+    [HUB_ROLE, LEGACY_HUB_ROLE]
+        .iter()
+        .any(|hub| hub.eq_ignore_ascii_case(name))
+}
+
+/// The VPN peers, Routes and private DNS records that already claim the node name `to`: as it is, under the VPN's domain, or
+/// as one of the domains in `also`. A private DNS record that answers with `address`, where the node is, is no claim.
+pub async fn name_claims(to: &str, also: &[&str], address: Option<&str>) -> Result<Vec<String>> {
+    sql("WITH names (name) AS (
+             SELECT lower(?1) UNION SELECT lower(?1 || '.' || domain) FROM vpn
+             UNION SELECT lower(value) FROM json_each(?2))
+         SELECT 'the VPN peer ' || name FROM vpn_peers WHERE lower(name) = lower(?1)
          UNION ALL
          SELECT 'the Route ' || domain FROM routes WHERE lower(domain) IN (SELECT name FROM names)
          UNION ALL
          SELECT 'the private DNS ' || kind || ' ' || name FROM private_dns_records
-         WHERE lower(rtrim(name, '.')) IN (SELECT name FROM names) AND address <> ?3
-         UNION ALL
-         SELECT 'the ' || role || ' role of node ' || (SELECT name FROM nodes WHERE id = node) FROM node_roles
-         WHERE role IN (?6, ?7) AND node IS NOT (SELECT id FROM nodes WHERE name = ?1)
+         WHERE lower(rtrim(name, '.')) IN (SELECT name FROM names) AND address IS NOT ?3")?
+    .bind(to)
+    .bind(super::json_list(also)?)
+    .bind(address)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+/// Everything that already claims the name `to`, or holds the Hub's role beside `from`. The Hub's own private names are
+/// no claim where they answer with `address`, the serving host.
+pub async fn conflicts(from: &str, to: &str, address: &str) -> Result<Vec<String>> {
+    let mut found: Vec<String> =
+        sql("SELECT 'node ' || name FROM nodes WHERE lower(name) = lower(?1)")?
+            .bind(to)
+            .select()
+            .await?
+            .iter()
+            .map(|r| r.try_get(0))
+            .collect::<Result<_>>()?;
+    found.extend(name_claims(to, &HUB_NAMES, Some(address)).await?);
+    let roles: Vec<String> = sql("SELECT 'the ' || role || ' role of node ' || (SELECT name FROM nodes WHERE id = node) FROM node_roles
+         WHERE role IN (?2, ?3) AND node IS NOT (SELECT id FROM nodes WHERE name = ?1)
          UNION ALL
          SELECT 'the unfinished rename of the role on node ' || ?1
-         WHERE (SELECT COUNT(*) FROM node_roles WHERE role IN (?6, ?7) AND node = (SELECT id FROM nodes WHERE name = ?1)) > 1
+         WHERE (SELECT COUNT(*) FROM node_roles WHERE role IN (?2, ?3) AND node = (SELECT id FROM nodes WHERE name = ?1)) > 1
          UNION ALL
          SELECT 'the pending removal of node ' || ?1 FROM node_removals WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
     .bind(from)
-    .bind(to)
-    .bind(address)
-    .bind(HUB_NAMES[0])
-    .bind(HUB_NAMES[1])
     .bind(HUB_ROLE)
     .bind(LEGACY_HUB_ROLE)
     .select()
@@ -155,6 +178,7 @@ pub async fn conflicts(from: &str, to: &str, address: &str) -> Result<Vec<String
     .iter()
     .map(|r| r.try_get(0))
     .collect::<Result<_>>()?;
+    found.extend(roles);
     Ok(found)
 }
 

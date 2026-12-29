@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use laravel::config::Env;
-use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire};
+use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire, replicas};
 use orbit_hub_core::node_id::NodeId;
 use rusqlite::{Connection, types::Value};
 
@@ -191,7 +191,9 @@ fn former(path: &Path) {
         // These tests are about the identities alone. What builds on them has its own
         // (`what_builds_on_the_identities_survives_the_way_back`).
         let done = "INSERT INTO migrations (migration, batch) VALUES (?1, 0)";
-        for migration in app::ON_IDENTITIES {
+        // The labels go with the identities on the way back, so that release has none.
+        let kept = |migration: &&str| *migration != replicas::LABELS_MIGRATION;
+        for migration in app::ON_IDENTITIES.into_iter().filter(kept) {
             db.execute(done, [migration]).unwrap();
         }
         db.execute_batch(&format!(
@@ -762,6 +764,10 @@ fn every_record_moves_to_the_identity_of_its_node_and_back() {
         [&n1],
     )
     .unwrap();
+    // The stages the nodes keep have their names of now.
+    let labels = "SELECT l.label || ' ' || n.name FROM replica_node_labels l JOIN nodes n ON n.id = l.node ORDER BY 1";
+    let named = ["again again", "n1 n1", "n2 n2"];
+    assert_eq!(texts(&db, labels), named);
     let upgraded = contents(&db);
     start(&path).unwrap();
     assert_eq!(contents(&db), upgraded, "a restart changes nothing");
@@ -791,6 +797,7 @@ fn every_record_moves_to_the_identity_of_its_node_and_back() {
     let db = open(&path);
     let n1 = texts(&db, "SELECT id FROM nodes WHERE name = 'n1'").remove(0);
     assert_eq!(texts(&db, order), [format!("order {n1} bus")]);
+    assert_eq!(texts(&db, labels), named, "of the new identities");
 }
 
 /// What still decides something and can mean no single node of today stops the upgrade before it changes anything.

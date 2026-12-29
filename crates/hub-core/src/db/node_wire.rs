@@ -119,6 +119,12 @@ impl Wire {
         self.token().filter(|_| self.phase.is_none())
     }
 
+    /// What the node's agent knows itself as, on whichever transport.
+    #[must_use]
+    pub fn agent(&self) -> String {
+        self.legacy.clone().unwrap_or_else(|| self.id.to_string())
+    }
+
     /// Every token the node has or may get. For what ends connections, never for what admits one.
     #[must_use]
     pub fn ever(&self) -> Vec<String> {
@@ -136,12 +142,13 @@ async fn one(query: Query<'_>) -> Result<Option<Wire>> {
         .transpose()
 }
 
-/// The node called `name` now.
+/// The node called `name` now, as [`super::node_ids::find`] finds it.
 ///
 /// # Errors
 /// The records cannot be read.
 pub async fn of(name: &str) -> Result<Option<Wire>> {
-    one(sql(select!(" WHERE name = ?1"))?.bind(name)).await
+    let found = one(sql(select!(" WHERE name = ?1"))?.bind(name)).await?;
+    Ok(found.filter(|_| !crate::node_rename::outdated(name)))
 }
 
 /// The node `id`.

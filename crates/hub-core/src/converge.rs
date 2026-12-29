@@ -240,6 +240,26 @@ impl NodeStates {
         nodes
     }
 
+    /// Keeps under `new` what the node called `old` said, as the node has that name now.
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        fn move_key<T>(map: &RwLock<HashMap<String, T>>, old: &str, new: &str) {
+            let mut map = map.write().expect("node state write lock is not poisoned");
+            map.remove(new);
+            if let Some(value) = map.remove(old) {
+                map.insert(new.to_owned(), value);
+            }
+        }
+        move_key(&self.known_roles, old, new);
+        move_key(&self.order, old, new);
+        for map in [&self.reports, &self.reported] {
+            move_key(map, old, new);
+            let mut map = map.write().expect("node state write lock is not poisoned");
+            if let Some(received) = map.get_mut(new) {
+                new.clone_into(&mut Arc::make_mut(&mut received.state).node);
+            }
+        }
+    }
+
     pub fn forget(&self, node: &str) {
         self.known_roles
             .write()

@@ -402,14 +402,14 @@ pub(super) async fn publish(
     let requested = requested(&body)?;
     let state = (*state).clone();
     // Runs to its end when the caller hangs up, so that a push is recorded and its token revoked.
-    let run = laravel::task::spawn(async move {
+    let run = laravel::task::spawn(orbit_hub_core::node_rename::carried(async move {
         // On its own, as for a completion.
         let now = Utc::now();
         if db::transaction(async |_| wdb::enforce_deadline(&id, now).await).await? {
             clean(&state, &id);
         }
         publish_requested(&state, &id, &requested).await
-    })
+    }))
     .await
     .map_err(|error| ApiError::from(laravel::Error::msg(error.to_string())))??;
     Ok(data(run))

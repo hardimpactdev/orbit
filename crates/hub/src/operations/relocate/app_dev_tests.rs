@@ -1,15 +1,19 @@
 //! `app-dev` relocation against the fake agent: admission, the ordered per-Instance moves, a partial failure and its
 //! continuation, a failed target preparation, and the placement freeze.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
+use laravel::crypt::{Cipher, Encrypter};
+use orbit_hub_core::firewall::{fake, paths};
 use orbit_proto::action;
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, finished, instance_on, state};
+use crate::bus::fake::Agent;
 use crate::db::{self, instances as idb};
 
 /// A fake agent. `FAIL` names the Instance whose first import fails on the target; -1 fails the target's `role.add`.
@@ -356,4 +360,117 @@ async fn a_failed_target_preparation_moves_no_instance(app: Application) {
         runs.iter()
             .all(|r| r.kind != action::INSTANCE_TRANSFER_EXPORT)
     );
+    // The target answered the install, so what it left there goes.
+    assert_eq!(
+        role_orders(s.bus.agent().unwrap()),
+        [on("dst", action::ROLE_ADD), on("dst", action::ROLE_REMOVE)]
+    );
+}
+
+fn on(node: &str, kind: &str) -> (String, String) {
+    (node.to_owned(), kind.to_owned())
+}
+
+/// Every order about a role, with its node.
+fn role_orders(agent: &Agent) -> Vec<(String, String)> {
+    let runs = agent.runs().into_iter();
+    runs.filter(|r| [action::ROLE_ADD, action::ROLE_REMOVE].contains(&r.kind.as_str()))
+        .map(|r| (r.node, r.kind))
+        .collect()
+}
+
+/// `far` runs the fleet's Mailpit with strict access and takes no snapshot.
+async fn refusing_mailpit(s: &TestState) {
+    for (node, address) in [("dst", "10.44.0.11"), ("far", "10.44.0.12")] {
+        db::access::set_address(node, Some(address)).await.unwrap();
+    }
+    db::set_role("far", "mail-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    agent.keep_firewall("far", fake::Node::default());
+    agent.firewall("far", |f| f.fails = Some("firewall.apply_failed"));
+    fake::announce_strict(s, "far").await;
+}
+
+/// The strict Mailpit node does not admit the target: nothing was installed there, so nothing is taken off either.
+#[laravel::test(app = app::<0>)]
+async fn a_refusing_mailpit_node_leaves_the_target_untouched(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, &["app-dev"]).await;
+    refusing_mailpit(&s).await;
+    let (status, reply) = relocate(&s).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["input"]["instance_ids"], json!([]));
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    let agent = s.bus.agent().unwrap();
+    assert_eq!(role_orders(agent), []);
+    assert!(agent.runs().iter().all(|r| r.node != "dst"));
+    assert_eq!(role("src").await.as_deref(), Some("active"));
+    assert_eq!(role("dst").await, None);
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+
+    // Once the node admits it, the same request moves the role.
+    agent.firewall("far", |f| f.fails = None);
+    let (status, reply) = relocate(&s).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        role_orders(agent),
+        [on("dst", action::ROLE_ADD), on("src", action::ROLE_REMOVE)]
+    );
+}
+
+/// The Hub stops while the target installs the role. The next one is refused by the Mailpit node before it can ask for the
+/// install again, and still takes off what the first order may have left.
+#[test]
+fn a_resumed_relocation_takes_off_what_an_earlier_install_left() {
+    let dir = std::env::temp_dir().join(format!("orbit-relocate-app-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|_, _| Ok(json!({})));
+    let hub = || crate::app::testing_on(&dir.join("hub.db"), &key, Arc::clone(&agent));
+    agent.hold_kind(action::ROLE_ADD);
+    let app = hub();
+    let id = laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        fleet(&s, &["app-dev"]).await;
+        refusing_mailpit(&s).await;
+        agent.firewall("far", |f| f.fails = None);
+        let (status, reply) = relocate(&s).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        agent.wait_for_held_receipt().await;
+        reply["data"]["id"].as_str().unwrap().to_owned()
+    }));
+    assert_eq!(role_orders(&agent), [on("dst", action::ROLE_ADD)]);
+    agent.hold(false);
+    agent.firewall("far", |f| f.fails = Some("firewall.apply_failed"));
+    // Not even the snapshot it took before is there to go by.
+    agent.firewall("far", |f| f.held = None);
+    let app = hub();
+    laravel::testing::__run(app.scope(async || {
+        let s = state(&app).await;
+        for node in ["src", "dst", "far"] {
+            crate::presence::test_seen(node, "0.1.0", Utc::now())
+                .await
+                .unwrap();
+        }
+        fake::announce_strict(&s, "far").await;
+        crate::operations::resume(&s).await.unwrap();
+        let done = finished(&s, &id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert_eq!(
+            role_orders(&agent),
+            [on("dst", action::ROLE_ADD), on("dst", action::ROLE_REMOVE)]
+        );
+        assert_eq!(role("src").await.as_deref(), Some("active"));
+        assert_eq!(role("dst").await, None);
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
 }
