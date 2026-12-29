@@ -122,12 +122,27 @@ confirm.ask({ title: "Delete route", body: "The domain stops answering.", confir
 // and in the page: {confirm.view}
 ```
 
+**Dialog with a form.** It is open while you render it.
+
+```tsx
+{creating && (
+  <Dialog title="New folder" confirm="Create folder" disabled={!name.trim()} busy={saving} error={error}
+    onSubmit={create} onClose={() => setCreating(false)}>
+    <Field label="Name"><TextLine aria-label="Name" value={name} onChange={…} /></Field>
+  </Dialog>
+)}
+```
+
+`wide` for a long text, `destructive` for removing, `actions={<>…</>}` for your own buttons in place
+of Cancel and the confirm. `onClose` only asks: to check first, keep the
+dialog and `confirm.ask` over it. Enter in a field sends; Escape closes a menu first.
+
 **Form.** `<Field label="Domain" hint="…" error={error}><TextLine aria-label="Domain" … /></Field>`,
 `TextBox` for several lines, `<Select label="Node" value={node} options={…} onChange={…} />`,
 `<Switch label="Publish" checked={on} onChange={setOn} />`, `Checkbox`.
 
 **Sample data.** `NODES`, `PROJECTS`, `INSTANCES`, `nodeById`, `projectById`, `instanceById`,
-`instanceName`: one fleet for all pages (4 nodes, 9 projects, 16 instances). Point your records at
+`instanceName`: one fleet for all pages (4 nodes, 9 projects, 20 instances). Point your records at
 these ids. Everything is invented: `example.com` or `example.test` domains, no real names, hosts or
 addresses.
 

@@ -1,7 +1,6 @@
 // Asks before something that cannot be undone, over the page.
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Button } from "../../Button";
-import "./shared.css";
+import { useState, type ReactNode } from "react";
+import { Dialog } from "./dialog";
 
 export interface Question {
   readonly title: string;
@@ -14,30 +13,22 @@ export interface Question {
 
 export function useConfirm() {
   const [question, setQuestion] = useState<Question | null>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    if (question && !dialog.current!.open) dialog.current!.showModal();
-  }, [question]);
   const close = () => setQuestion(null);
   return {
     ask: setQuestion,
     view: question && (
-      <dialog ref={dialog} className="mcx-dialog" aria-label={question.title} onClose={close}>
-        <h3>{question.title}</h3>
-        <div>{question.body}</div>
-        <div className="mcx-dialog-actions">
-          <Button onClick={close}>Cancel</Button>
-          <Button
-            variant={question.destructive ? "destructive" : "primary"}
-            onClick={() => {
-              close();
-              question.run();
-            }}
-          >
-            {question.confirm}
-          </Button>
-        </div>
-      </dialog>
+      <Dialog
+        title={question.title}
+        confirm={question.confirm}
+        destructive={question.destructive ?? false}
+        onClose={close}
+        onSubmit={() => {
+          close();
+          question.run();
+        }}
+      >
+        {question.body}
+      </Dialog>
     ),
   };
 }

@@ -5,6 +5,7 @@ import { IconButton } from "./Button";
 import { Icon } from "./Icon";
 import "./Menu.css";
 import { BreadcrumbTrail, type Trail } from "./MissionControlBreadcrumb";
+import { INSTANCES } from "./mission-control/shared/fleet";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { PULL_REQUESTS } from "./pullRequestFixture";
 import { BOARD_TASKS } from "./tasksFixture";
@@ -46,7 +47,7 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
         count: PULL_REQUESTS.filter((pr) => pr.state === "open" || pr.state === "draft").length,
       },
       { id: "projects", label: "Projects", icon: "folder-git", count: 9 },
-      { id: "instances", label: "Instances", icon: "package", count: 16 },
+      { id: "instances", label: "Instances", icon: "package", count: INSTANCES.length, problem: "error" },
       { id: "processes", label: "Processes", icon: "cpu" },
       { id: "schedules", label: "Schedules", icon: "scheduled" },
       { id: "databases", label: "Databases", icon: "database", count: 6 },

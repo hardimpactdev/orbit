@@ -1,5 +1,6 @@
 // The invented fleet every page shares, so that a name on one page is the same thing on the next. Pages add
 // their own records in their `fixture.ts` and point at these by `id`.
+import { generatedName } from "../../generatedName";
 
 export interface FleetNode {
   readonly id: string;
@@ -26,7 +27,7 @@ export interface FleetInstance {
 }
 
 export const NODES: readonly FleetNode[] = [
-  { id: "node-1", name: "node-1", platform: "linux", roles: ["hub", "app-prod", "database"], online: true },
+  { id: "node-1", name: "node-1", platform: "linux", roles: ["hub", "app-prod", "app-dev", "database"], online: true },
   { id: "node-2", name: "node-2", platform: "macos", roles: ["app-dev", "runner"], online: true },
   { id: "node-3", name: "node-3", platform: "linux", roles: ["app-dev", "runner"], online: true },
   { id: "node-4", name: "node-4", platform: "macos", roles: ["app-dev"], online: false },
@@ -47,7 +48,8 @@ export const PROJECTS: readonly FleetProject[] = [
   return { id: slug, slug, name, repository: `example-org/${slug}` };
 });
 
-/** Sixteen: each project's production instance, and a development one for the first seven. */
+/** Twenty: each project's production instance, a development one for the first seven, two feature instances and
+ *  those of the board's tasks 482 and 489. */
 export const INSTANCES: readonly FleetInstance[] = [
   ...PROJECTS.map((project) => ({
     id: `${project.slug}-production`,
@@ -64,6 +66,17 @@ export const INSTANCES: readonly FleetInstance[] = [
     name: "dev",
     kind: "development" as const,
     domain: `${project.slug}.example.test`,
+  })),
+  ...[
+    { id: "orbit-instance-filters", projectId: "orbit", nodeId: "node-3", name: "instance-filters" },
+    { id: "ledger-invoice-export", projectId: "ledger", nodeId: "node-2", name: "invoice-export" },
+    { id: "task-482", projectId: "orbit", nodeId: "node-1", name: generatedName(482) },
+    { id: "task-489", projectId: "orbit", nodeId: "node-2", name: generatedName(489) },
+  ].map((instance) => ({
+    ...instance,
+    kind: "development" as const,
+    // A task's instance answers at its task, not at its long generated name.
+    domain: `${instance.id.startsWith("task-") ? instance.id : instance.name}.${instance.projectId}.example.test`,
   })),
 ];
 

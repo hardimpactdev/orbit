@@ -7,6 +7,7 @@ export * from "./status";
 export * from "./states";
 export * from "./log";
 export * from "./confirm";
+export * from "./dialog";
 export * from "./form";
 export * from "./fleet";
 export type { PageProps, Place } from "../types";

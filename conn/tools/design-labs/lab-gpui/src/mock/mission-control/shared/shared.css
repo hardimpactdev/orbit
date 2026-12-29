@@ -282,7 +282,10 @@
 
 /* The confirmation over the page. */
 .mcx-dialog {
+  box-sizing: border-box;
   width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
   padding: 16px;
   border: 1px solid var(--line);
   border-radius: calc(var(--control-corner) + 6px);
@@ -290,6 +293,9 @@
   color: var(--ink);
   font-size: 13px;
   line-height: 20px;
+}
+.mcx-dialog[data-wide] {
+  width: min(720px, calc(100vw - 32px));
 }
 .mcx-dialog::backdrop {
   background: rgb(0 0 0 / 0.4);
@@ -300,6 +306,28 @@
   border: 0;
   font-size: 14px;
   font-weight: 600;
+}
+.panel .mcx-dialog .mcx-dialog-error {
+  margin: 8px 0 0;
+  padding: 0;
+  color: var(--state-bad, var(--native-errorForeground));
+}
+.mcx-dialog .mcx-field > span,
+.mcx-dialog .mcx-field > small {
+  padding-inline: 0;
+}
+.mcx-dialog-busy {
+  display: inline-flex;
+}
+.mcx-dialog-busy .icon {
+  width: 14px;
+  height: 14px;
+  animation: mcx-spin 1s linear infinite;
+}
+@keyframes mcx-spin {
+  to {
+    rotate: 360deg;
+  }
 }
 .mcx-dialog-actions {
   display: flex;
