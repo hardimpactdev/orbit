@@ -1084,7 +1084,7 @@ fn wake_container_with_ready(
                 )?;
                 refresh_resumed(how, instance_id, || {
                     phases.run("runtime_env", || {
-                        super::rebind::refresh_running_runtime_env(ctx, &project, &name)
+                        super::rebind::refresh_runtime_env(ctx, &project, &name, true)
                     })
                 });
                 if how == "resumed"

@@ -1329,6 +1329,10 @@ impl Machine for Container<'_> {
         let root_copy_ms = copy.elapsed().as_millis();
         let runtime = Instant::now();
         let (s, project, name) = (&self.ctx.roles, &self.project, &self.name);
+        // The mark decides which environment the clone gets.
+        if self.agent_home_files.is_some() {
+            super::github::mark_restricted(project, name)?;
+        }
         self.record_create_runtime(
             |sel| super::record_selection_config(s, project, name, sel).map(|(_, running)| running),
             |sel, running| super::publish_selection(s, FLAVOR, project, name, sel, running),
@@ -1405,6 +1409,16 @@ impl Machine for Container<'_> {
                 )?;
                 if self.agent_home_files.is_some() {
                     super::github::restrict(&self.project, &self.name)?;
+                    // A create that stopped after the copy left the default's environment in it. A replica's copy gets
+                    // its own from the rebind.
+                    if !self.is_replica_copy() {
+                        super::rebind::refresh_runtime_env(
+                            self.ctx,
+                            &self.project,
+                            &self.name,
+                            false,
+                        )?;
+                    }
                     // A restricted clone serves another user: it keeps none of the default's personal state, as a
                     // replica from another node does not.
                     copy::scrub_home_state(&mut copy::Container {
@@ -2418,6 +2432,8 @@ mod tests {
         use crate::executor::roles::egress;
         use orbit_proto::replica::{Identity, Verified};
 
+        const TOOLSET: instances::Toolset = instances::Toolset::Development { sccache: true };
+
         let ctx = crate::executor::tests::ctx();
         let s = &ctx.roles;
         let selection = instances::Selection {
@@ -2447,7 +2463,7 @@ mod tests {
                 &instances::Runtime::Selected(sel.clone()),
                 &egress::origin(gateway),
                 true,
-                FLAVOR,
+                TOOLSET,
             )
         };
         let expected = render(&selection);
@@ -2482,7 +2498,8 @@ mod tests {
             m = request();
         }
         m.rebind_before_start(true, || {
-            let files = super::super::rebind::files(s, &recorded, gateway, None, None, true)?;
+            let files =
+                super::super::rebind::files(s, &recorded, gateway, None, None, true, TOOLSET)?;
             writes.extend(
                 files
                     .into_iter()

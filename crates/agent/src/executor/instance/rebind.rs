@@ -1237,7 +1237,7 @@ pub struct File {
 /// Every node-bound file of a container that runs `selection` on the node whose bridge gateway is `gateway` and whose
 /// development mail goes to `smtp`; without a target the mail proxies keep the one they have. `web` is the Instance's web
 /// server, when it serves web pages. `pkg_cache` controls whether shared package cache variables are emitted (true only
-/// on idmapped-capable development hosts).
+/// on idmapped-capable development hosts), and `toolset` the development variables.
 pub fn files(
     s: &Settings,
     rt: &instances::Runtime,
@@ -1245,9 +1245,10 @@ pub fn files(
     smtp: Option<MailTarget>,
     web: Option<&Web>,
     pkg_cache: bool,
+    toolset: instances::Toolset,
 ) -> Result<Vec<File>, String> {
     let mut files: Vec<File> =
-        instances::node_bound_files(s, rt, &egress::origin(gateway), pkg_cache, super::FLAVOR)
+        instances::node_bound_files(s, rt, &egress::origin(gateway), pkg_cache, toolset)
             .into_iter()
             .map(|(path, content)| File {
                 path,
@@ -1296,22 +1297,22 @@ fn stale_runtime_files(prefix: &str) -> &'static [&'static str] {
     }
 }
 
-/// Brings running container `name`'s runtime environment and apt proxy ([`instances::node_bound_files`]) up to this
+/// Brings container `name`'s runtime environment and apt proxy ([`instances::node_bound_files`]) up to this
 /// node's, as `node.converge` does for every running development container. A wake that resumes a frozen container
 /// runs it: the converge skipped that container, so its files may predate the node's runtime folder (such as
 /// `ORBIT_TEST_NATS_SERVER`). Restarts nothing. Answers whether a file changed.
-pub(super) fn refresh_running_runtime_env(
+pub(super) fn refresh_runtime_env(
     ctx: &Context,
     project: &str,
     name: &str,
+    running: bool,
 ) -> Result<bool, String> {
     let s = ctx.roles.effective();
     let gateway = bridge_gateway(&s)?;
     let pkg_cache = super::dev_pkg_cache(&s, &orbit_incus::Local::default(), project)?;
-    let rt = super::runtime(project, name)?;
-    let files =
-        instances::node_bound_files(&s, &rt, &egress::origin(&gateway), pkg_cache, super::FLAVOR);
-    instances::push_runtime_env(project, name, files, true)
+    let (rt, toolset) = super::recorded_environment(&s, project, name)?;
+    let files = instances::node_bound_files(&s, &rt, &egress::origin(&gateway), pkg_cache, toolset);
+    instances::push_runtime_env(project, name, files, running)
 }
 
 /// Writes this node's [`files`] into container `name`.
@@ -1336,11 +1337,11 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
         }
     }
     let pkg_cache = super::dev_pkg_cache(&s, &client, project)?;
-    let rt = super::runtime(project, name)?;
+    let (rt, toolset) = super::recorded_environment(&s, project, name)?;
     // This node's target for the container, never one it brought from another node. A container without proxies gets
     // them once it runs ([`super::mail_target::after_wake`]).
     let smtp = mailpit::Files::of(&s).target_for(mail::installed(project, name, &s.prefix)?);
-    for file in files(&s, &rt, &gateway, smtp, web, pkg_cache)? {
+    for file in files(&s, &rt, &gateway, smtp, web, pkg_cache, toolset)? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?
                 .is_some_and(|(bytes, _)| bytes.starts_with(marker.as_bytes()));
@@ -1371,6 +1372,7 @@ mod tests {
     /// none still names A.
     #[test]
     fn every_node_bound_file_names_the_destination() {
+        const CACHED: instances::Toolset = instances::Toolset::Development { sccache: true };
         let s = settings("orbit-alt");
         let web = Web {
             root: Some("/srv/workspace/public".into()),
@@ -1386,9 +1388,10 @@ mod tests {
             Some(target("10.10.0.1", 1025)),
             Some(&web),
             true,
+            CACHED,
         )
         .unwrap();
-        let b = files(&s, &sel, "10.20.0.1", Some(fleet), Some(&web), true).unwrap();
+        let b = files(&s, &sel, "10.20.0.1", Some(fleet), Some(&web), true, CACHED).unwrap();
         let paths = |f: &[File]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&a), paths(&b));
         for want in [
@@ -1443,25 +1446,25 @@ mod tests {
         assert!(caddy.contains("remote_ip 10.20.0.1/32"));
         // Without a target the proxies keep the one they have: nothing is written over them.
         assert!(
-            files(&s, &sel, "10.20.0.1", None, Some(&web), true)
+            files(&s, &sel, "10.20.0.1", None, Some(&web), true, CACHED)
                 .unwrap()
                 .iter()
                 .all(|f| f.only_over.is_none())
         );
         // An Instance without web pages has no FrankenPHP configuration to write.
         assert!(
-            !paths(&files(&s, &sel, "10.20.0.1", Some(fleet), None, true).unwrap())
+            !paths(&files(&s, &sel, "10.20.0.1", Some(fleet), None, true, CACHED).unwrap())
                 .iter()
                 .any(|p| p.ends_with("Caddyfile"))
         );
         // Nested / non-idmapped nodes emit no package cache env vars in runtime files.
-        let nested = files(&s, &sel, "10.20.0.1", Some(fleet), None, false).unwrap();
+        let nested = files(&s, &sel, "10.20.0.1", Some(fleet), None, false, CACHED).unwrap();
         // The runtime environment names the container's own minors.
         let bun = instances::Runtime::Selected(instances::Selection {
             php: None,
             bun: Some("1.4".into()),
         });
-        let shell = files(&s, &bun, "10.20.0.1", Some(fleet), None, false)
+        let shell = files(&s, &bun, "10.20.0.1", Some(fleet), None, false, CACHED)
             .unwrap()
             .into_iter()
             .find(|f| f.path.ends_with("90-orbit-alt-runtime.sh"))

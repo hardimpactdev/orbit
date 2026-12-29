@@ -4,7 +4,7 @@
 //! Every container NIC carries `security.port_isolation=true`, `security.ipv4_filtering=true`,
 //! `security.mac_filtering=true`, and two network ACLs with default `reject` both ways:
 //!
-//! - the guard ACL [`guard_acl`], in the default profile: egress ONLY to the node's bridge gateway
+//! - the guard ACL [`guard_acl`] of the container's flavor, in its project's default profile: egress ONLY to the node's bridge gateway
 //!   on the explicit bridge service ports (the `orbit-proxy` egress proxy on port 3128, and on `app-dev`
 //!   the services door), on `app-dev` to exactly the SMTP listener its mail goes to ([`mailpit::Files::open`]: the
 //!   fleet Mailpit's WireGuard address), and ingress ONLY from the node over the bridge (Caddy and the agent).
@@ -30,9 +30,14 @@ use super::{Settings, egress, mailpit, runtime::Flavor};
 /// The port of Reverb's listener for Instances (Orbit's `WebSocketFootprint::InstancePort`).
 pub const INSTANCE_REVERB_PORT: u16 = 8443;
 
-/// The ACL every container NIC carries: the proxy boundary on the Instance bridge.
-pub fn guard_acl(s: &Settings) -> String {
-    format!("{}-instances", s.prefix)
+/// The ACL every container NIC of `flavor` carries: the proxy boundary on the Instance bridge. Each flavor has its own:
+/// on a node with both app roles, one shared ACL would open the services door to production, or close it to
+/// development, by whichever role converged last.
+pub fn guard_acl(prefix: &str, flavor: Flavor) -> String {
+    match flavor {
+        Flavor::Development => format!("{prefix}-instances"),
+        Flavor::Production => format!("{prefix}-releases"),
+    }
 }
 
 /// The ACL of one Instance container: the servers it attached.
@@ -40,9 +45,13 @@ pub fn instance_acl(s: &Settings, instance_id: u64) -> String {
     format!("{}-instance-{instance_id}", s.prefix)
 }
 
-/// The NIC of every container of one Instance: the guard and the Instance's own ACL ([`nic`]).
-pub fn instance_nic(s: &Settings, instance_id: u64) -> BTreeMap<String, String> {
-    let acls = format!("{},{}", guard_acl(s), instance_acl(s, instance_id));
+/// The NIC of every container of one Instance: its flavor's guard and the Instance's own ACL ([`nic`]).
+pub fn instance_nic(s: &Settings, flavor: Flavor, instance_id: u64) -> BTreeMap<String, String> {
+    let acls = format!(
+        "{},{}",
+        guard_acl(&s.prefix, flavor),
+        instance_acl(s, instance_id)
+    );
     nic(&super::instances::bridge(s), &acls)
 }
 
@@ -164,10 +173,15 @@ pub fn valid_hostname(name: &str) -> bool {
         })
 }
 
-/// Ensures the node's guard ACL for containers of `flavor` on the bridge at `gateway`.
+/// Ensures the guard ACL for containers of `flavor` on the bridge at `gateway`.
 pub fn guard_converge(s: &Settings, flavor: Flavor, gateway: Ipv4Addr) -> Result<u32, String> {
     let mail = mail_files(s, flavor);
-    guard_ensure(&guard_acl(s), &bridge_ports(flavor), mail.as_ref(), gateway)
+    guard_ensure(
+        &guard_acl(&s.prefix, flavor),
+        &bridge_ports(flavor),
+        mail.as_ref(),
+        gateway,
+    )
 }
 
 /// Ensures the guard ACL `name` for `gateway`, `bridge_ports` and the mail listeners `mail` opens now.
@@ -353,6 +367,34 @@ mod tests {
         );
         assert_eq!(egress.len(), 1);
         assert_eq!(egress[0].destination_port, "3128");
+    }
+
+    /// A node with both app roles converges them in either order, and the roles' other steps (a mail switch, an attached
+    /// server) write a guard on their own. No order opens the services door to production or closes it to development.
+    #[test]
+    fn co_located_flavors_keep_their_own_guard_in_every_order() {
+        let s = settings("orbit");
+        let bridge = Ipv4Addr::new(10, 253, 2, 1);
+        let (dev, prod) = (Flavor::Development, Flavor::Production);
+        for order in [[dev, prod], [prod, dev]] {
+            let mut acls = BTreeMap::new();
+            let mut converge = |flavor| {
+                let rules = guard_rules(bridge, &bridge_ports(flavor), &[]).0;
+                let before = acls.insert(guard_acl(&s.prefix, flavor), rules.clone());
+                before != Some(rules)
+            };
+            assert_eq!(order.map(&mut converge), [true, true]);
+            assert_eq!(order.map(&mut converge), [false, false], "no drift");
+            let opens = |flavor| {
+                let nic = instance_nic(&s, flavor, 7);
+                let guard = nic["security.acls"].split(',').next().unwrap().to_owned();
+                acls[&guard]
+                    .iter()
+                    .any(|rule| rule.destination_port == orbit_ai_forwarder::PORT.to_string())
+            };
+            assert!(opens(dev));
+            assert!(!opens(prod));
+        }
     }
 
     #[test]

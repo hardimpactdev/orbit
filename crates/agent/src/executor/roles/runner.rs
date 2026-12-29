@@ -75,6 +75,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Caddy(c) => c.describe(),
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
         Step::Remove { path } => format!("remove {path}"),
+        Step::ClearFolder { path } => format!("clear {path}"),
         Step::RemoveUser { name } => format!("remove user {name}"),
         Step::NatsBroker(b) => b.describe(),
     }
@@ -488,6 +489,9 @@ impl Run {
                     self.mark(path, changed);
                 }
                 Ok(changed)
+            }
+            Step::ClearFolder { path } => {
+                clear_folder(Path::new(path)).map_err(|error| format!("clear {path}: {error}"))
             }
             // Reloads systemd itself when its unit file changes, and never restarts a running broker.
             Step::NatsBroker(broker) => return super::nats::apply(broker, &super::nats::System),
@@ -1007,6 +1011,32 @@ pub(super) fn user(name: &str, home: &str) -> Result<bool, String> {
         name,
     ])?;
     Ok(true)
+}
+
+/// Removes what is in the folder at `path`, never the folder and never through a link in its place. Answers whether
+/// anything went.
+fn clear_folder(path: &Path) -> std::io::Result<bool> {
+    let gone = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(std::io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let mut changed = false;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        changed = true;
+        gone(if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())
+        } else {
+            fs::remove_file(entry.path())
+        })?;
+    }
+    Ok(changed)
 }
 
 fn remove_user(system: &impl System, name: &str, uid: u32) -> Result<(), String> {
@@ -1626,6 +1656,36 @@ mod tests {
             std::env::var("ORBIT_TEST_STOCK_UNIT").expect("ORBIT_TEST_STOCK_UNIT names the unit");
         let changed = disable_stock_unit(&NodeSystem::new(), &unit);
         println!("ORBIT_STOCK_UNIT {unit} changed={changed}");
+    }
+
+    #[test]
+    fn clearing_a_folder_keeps_it_and_follows_no_link() {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cache");
+        let outside = dir.path().join("outside");
+        for made in ["cache/.tmp", "cache/a/b", "outside"] {
+            fs::create_dir_all(dir.path().join(made)).unwrap();
+        }
+        for file in ["cache/.quota.lock", "cache/a/b/entry", "outside/kept"] {
+            fs::write(dir.path().join(file), "x").unwrap();
+        }
+        symlink(&outside, folder.join("link")).unwrap();
+        let before = fs::metadata(&folder).unwrap().ino();
+        let step = Step::ClearFolder {
+            path: folder.to_str().unwrap().into(),
+        };
+        let mut run = Run::default();
+        assert_eq!(run.step(&step), Ok(true));
+        assert_eq!(run.step(&step), Ok(false));
+        assert_eq!(fs::metadata(&folder).unwrap().ino(), before);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        assert!(outside.join("kept").exists());
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(run.step(&step), Ok(false));
+        symlink(&outside, &folder).unwrap();
+        assert!(run.step(&step).is_err());
+        assert!(outside.join("kept").exists());
     }
 
     #[test]

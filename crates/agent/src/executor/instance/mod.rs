@@ -851,8 +851,10 @@ fn copy_order(
     from: &CopyFrom<'_>,
     inner: Option<nested::Own<'_>>,
 ) -> InstanceRequest {
-    let mut devices =
-        std::collections::BTreeMap::from([("eth0".into(), access::instance_nic(s, instance_id))]);
+    let mut devices = std::collections::BTreeMap::from([(
+        "eth0".into(),
+        access::instance_nic(s, FLAVOR, instance_id),
+    )]);
     let mut config = settings();
     if let Some(nested::Own { pool, memory, cpus }) = inner {
         config.insert("limits.memory".into(), memory);
@@ -1311,6 +1313,22 @@ pub(crate) fn runtime(project: &str, name: &str) -> Result<instances::Runtime, S
     Ok(instances::Runtime::of(&present.config))
 }
 
+/// The runtime development container `name` runs and the development variables it gets, both as its own Incus
+/// configuration records them.
+fn recorded_environment(
+    s: &Settings,
+    project: &str,
+    name: &str,
+) -> Result<(instances::Runtime, instances::Toolset), String> {
+    let present =
+        incus::instance(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    let root = super::roles::runtime::root(s);
+    Ok((
+        instances::Runtime::of(&present.config),
+        instances::Toolset::of(&root, FLAVOR, &present.config),
+    ))
+}
+
 /// Refuses a selection with a minor that is not pinned or that the node does not serve yet: the Hub converges the
 /// node's runtimes before it sends an Instance a new minor.
 fn check_selection(s: &Settings, selection: &instances::Selection) -> Result<(), ActionError> {
@@ -1392,13 +1410,17 @@ fn publish_selection(
     let gateway = bridge_gateway(s)?;
     let pkg_cache =
         flavor == Flavor::Development && dev_pkg_cache(s, &orbit_incus::Local::default(), project)?;
+    let toolset = match flavor {
+        Flavor::Development => recorded_environment(s, project, name)?.1,
+        Flavor::Production => instances::Toolset::Production,
+    };
     let mut systemd = false;
     for (path, content) in instances::node_bound_files(
         s,
         &instances::Runtime::Selected(selection.clone()),
         &super::roles::egress::origin(&gateway),
         pkg_cache,
-        flavor,
+        toolset,
     ) {
         if incus::push_file_changed(project, name, &path, 0, 0, "0644", content.as_bytes())? {
             changed = true;
@@ -2249,7 +2271,7 @@ mod tests {
         let nic = &devices["eth0"];
         assert_eq!(
             nic["security.acls"],
-            format!("{},{}", access::guard_acl(s), access::instance_acl(s, 9))
+            format!("{}-instances,{}", s.prefix, access::instance_acl(s, 9))
         );
         assert_eq!(nic["security.acls.default.egress.action"], "reject");
         assert_eq!(nic["network"], instances::bridge(s));

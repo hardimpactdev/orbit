@@ -26,6 +26,9 @@ const GUEST_DIRECTORY: &str = "/opt/orbit-github-credentials";
 pub(crate) const SOCKET_NAME: &str = "credentials.sock";
 const DEVICE_NAME: &str = "orbit-github";
 pub(super) const RESTRICTED: &str = "user.orbit.restricted_guest";
+/// The mark of a restricted clone that keeps it out of the node's compiler cache. Clones from before it carry only
+/// [`RESTRICTED`], so [`restricted_config`] reads both.
+pub(crate) const RESTRICTED_CLONE: &str = "user.orbit.restricted";
 
 fn socket_request(socket: &str, operation: &str) -> String {
     format!(
@@ -104,20 +107,39 @@ fn has_device(project: &str, name: &str) -> Result<bool, String> {
         .contains_key(DEVICE_NAME))
 }
 
-/// Keeps the seed's GitHub credential socket out of a restricted clone.
+/// Whether a container's own configuration marks it as a restricted clone.
+pub(crate) fn restricted_config<'a>(get: impl Fn(&str) -> Option<&'a str>) -> bool {
+    [RESTRICTED, RESTRICTED_CLONE]
+        .into_iter()
+        .any(|key| get(key) == Some("true"))
+}
+
+/// Marks a restricted clone and keeps the seed's GitHub credential socket out of it.
 pub(super) fn restrict(project: &str, name: &str) -> Result<(), String> {
     restrict_at(project, name, None)
 }
 
-fn restrict_at(project: &str, name: &str, socket: Option<String>) -> Result<(), String> {
+/// Marks a restricted clone. The create does it as soon as the container exists, before anything is written into it.
+pub(super) fn mark_restricted(project: &str, name: &str) -> Result<(), String> {
+    mark_restricted_at(project, name, None)
+}
+
+fn mark_restricted_at(project: &str, name: &str, socket: Option<String>) -> Result<(), String> {
     orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
         project: project.into(),
         instance: name.into(),
-        config: BTreeMap::from([(RESTRICTED.into(), "true".into())]),
+        config: [RESTRICTED, RESTRICTED_CLONE]
+            .map(|key| (key.to_owned(), "true".to_owned()))
+            .into(),
         timeout_ms: 60_000,
-        socket: socket.clone(),
+        socket,
     })
-    .map_err(incus_error)?;
+    .map(drop)
+    .map_err(incus_error)
+}
+
+fn restrict_at(project: &str, name: &str, socket: Option<String>) -> Result<(), String> {
+    mark_restricted_at(project, name, socket.clone())?;
     orbit_incus::device_ensure(&DeviceRequest {
         project: project.into(),
         instance: name.into(),

@@ -53,7 +53,7 @@ impl RealProxyHost {
         // The simulated agent keeps a current inventory across proxy handovers.
         fs::write(
             plan.state.join("owners.json"),
-            r#"{"revision":1,"owners":{"127.0.0.1":7}}"#,
+            r#"{"revision":1,"owners":{"127.0.0.1":7,"127.0.0.2":8,"127.0.0.3":9},"sccache_peers":["127.0.0.2"]}"#,
         )
         .unwrap();
         let marker = plan.state.join("owners.revision");
@@ -129,6 +129,7 @@ impl RealProxyHost {
                 format!("http://{}", self.parent.local_addr().unwrap()),
             )
             .env("ORBIT_PROXY_SERVICES", self.services.to_string())
+            .env("ORBIT_PROXY_SCCACHE_DIR", self.plan.state.join("sccache"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -362,6 +363,33 @@ fn assert_services_respond(addr: SocketAddr) {
         .unwrap()
         .parse::<u32>()
         .unwrap();
+}
+
+/// A connection to the compiler cache from the guest address `peer`. The door's own address may only probe readiness.
+fn cache_request(door: SocketAddr, peer: &str, request: &[u8]) -> TcpStream {
+    let connect = async {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind(format!("{peer}:0").parse().unwrap())?;
+        socket.connect(door).await?.into_std()
+    };
+    let mut stream = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(connect)
+        .unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request).unwrap();
+    stream
+}
+
+fn cache_answer(mut stream: TcpStream) -> String {
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
 }
 
 fn begin_download(host: &RealProxyHost) -> (TcpStream, TcpStream) {
@@ -673,6 +701,74 @@ fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
     assert!(!root.join("v0").exists(), "superseded v0 folder pruned");
     assert!(root.join("v1").is_dir(), "rollback target v1 preserved");
     assert!(root.join("v2").is_dir(), "active version v2 preserved");
+}
+
+/// An upload that began before a handover ends in the old proxy, while the new one serves the same folder.
+#[test]
+#[ignore = "starts real proxy processes on loopback and uses wall-clock time"]
+fn compiler_cache_uploads_span_a_proxy_handover() {
+    let (_dir, mut host, plan) = running_proxy();
+    let door = host.services;
+    let cache = plan.state.join("sccache");
+    let request = |method: &str, key: &str, body: &str| {
+        format!(
+            "{method} /sccache/{key} HTTP/1.1\r\nHost: bridge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let send = |peer: &str, method: &str, key: &str, body: &str| {
+        cache_answer(cache_request(
+            door,
+            peer,
+            request(method, key, body).as_bytes(),
+        ))
+    };
+    let refused = send("127.0.0.3", "PUT", "a/entry", "x");
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    let whole = request("PUT", "a/b/old", "first-last");
+    let (begun, rest) = whole.split_at(whole.len() - 5);
+    let mut upload = cache_request(door, "127.0.0.2", begun.as_bytes());
+    let staging = cache.join(".tmp");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_dir(&staging).map_or(0, Iterator::count) == 0 {
+        assert!(Instant::now() < deadline, "the upload never began");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let old = host.proxy_alive_pid().unwrap();
+    assert_eq!(
+        swap::run(&plan, &mut host).unwrap().outcome,
+        InstallOutcome::Installed
+    );
+    assert_ne!(host.proxy_alive_pid(), Some(old));
+    assert!(
+        host.proxy_child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none(),
+        "the old proxy still has the upload"
+    );
+    let created = send("127.0.0.2", "PUT", "a/b/new", "second");
+    assert!(created.starts_with("HTTP/1.1 201"), "{created}");
+    upload.write_all(rest.as_bytes()).unwrap();
+    let created = cache_answer(upload);
+    assert!(created.starts_with("HTTP/1.1 201"), "{created}");
+    assert!(host.proxy_child.as_mut().unwrap().wait().unwrap().success());
+    for (key, body) in [("a/b/old", "first-last"), ("a/b/new", "second")] {
+        let found = send("127.0.0.2", "GET", key, "");
+        assert!(
+            found.starts_with("HTTP/1.1 200") && found.ends_with(body),
+            "{found}"
+        );
+    }
+    // Both processes counted into one limit: two entries of one block.
+    assert_eq!(
+        fs::read_to_string(cache.join(".quota.lock")).unwrap(),
+        format!("{:020}", 2 * 4096)
+    );
+    assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
 }
 
 #[test]
