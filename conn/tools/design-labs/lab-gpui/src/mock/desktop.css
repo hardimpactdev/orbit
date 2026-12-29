@@ -91,6 +91,13 @@ textarea:focus-visible {
   --side-list-space: 8px;
   /* And from one row of it to the next. */
   --side-list-gap: 2px;
+  /* A file's head over its diff, its line included. Its middle is that of the first row in the list of files
+     beside it, which starts `--control-inset` under the same line: the padding is what that takes. */
+  --file-head: 34px;
+  --file-head-pad: calc(2 * var(--control-inset) + var(--bar-control) - var(--file-head) + 1px);
+  /* A checkbox. Its empty box has a line halfway between muted text and a container's own. */
+  --checkbox: 14px;
+  --checkbox-line: color-mix(in srgb, var(--muted), var(--line));
   /* The top bar of every page in Mission Control, Tasks and Pull requests: a panel's bar with its line. */
   --page-bar-height: calc(var(--bar-control) + 2 * var(--control-inset) + 1px);
   /* The right panel's buttons in the window's top bar, from the card's outer edge. */
