@@ -11,7 +11,6 @@ import {
   type InputHTMLAttributes,
   type ReactNode,
   type Ref,
-  type RefObject,
 } from "react";
 import { Icon } from "./Icon";
 import "./PanelBar.css";
@@ -121,7 +120,8 @@ export function PanelBarTabs<T extends string>({
 
 /**
  * A container that floats over content and stays while it scrolls: what changes or takes the content at
- * its top right, or `at="bottom"`. It stands first in an element with `panelBarView`.
+ * its top right, or `at="bottom"`. It stands first in an element with `panelBarView`; what scrolls beside it
+ * is a `panel-bar-scroller`.
  */
 export const PanelBarFloat = ({
   label,
@@ -143,19 +143,6 @@ export const panelBarView = (tools: ReactNode[], className: string) => ({
   "data-float": tools.length > 0 || undefined,
   style: { "--float-tools": Children.count(tools) } as CSSProperties,
 });
-
-/** Keeps what floats over a scrolling element clear of a scrollbar that takes room. */
-export function useFloatClearOfScrollbar(scroller: RefObject<HTMLElement | null>, key?: unknown) {
-  useLayoutEffect(() => {
-    const element = scroller.current;
-    if (!element) return;
-    const observer = new ResizeObserver(() =>
-      element.parentElement!.style.setProperty("--float-scrollbar", `${element.offsetWidth - element.clientWidth}px`),
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [scroller, key]);
-}
 
 /** Pushes what follows to the far end. */
 export const PanelBarSpacer = () => <i className="panel-bar-spacer" />;

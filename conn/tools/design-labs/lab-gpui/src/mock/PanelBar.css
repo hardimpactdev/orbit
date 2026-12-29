@@ -321,7 +321,7 @@
 /* A container that floats over content (`PanelBarFloat`). `--float-end` is where the content is clear of
    it, `--float-room` what it takes of the content's right side. */
 .panel-bar-view {
-  --float-inset: calc(2 * var(--control-inset));
+  --float-inset: var(--control-inset);
   --float-end: calc(2 * var(--float-inset) + var(--bar-control));
   --float-room: calc(var(--float-tools) * 26px + 2px + var(--float-inset) + 12px);
   position: relative;
@@ -329,9 +329,25 @@
 .desktop .panel-bar-view > .panel-bar-float {
   position: absolute;
   z-index: 1;
-  right: calc(var(--float-inset) + var(--float-scrollbar, 0px));
+  right: var(--float-inset);
   padding: 0;
   background: none;
+}
+/* What scrolls under it has Conn's thin scrollbar, which starts below the container. */
+.panel-bar-scroller::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.panel-bar-scroller::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--muted) 28%, transparent) content-box;
+}
+.panel-bar-scroller::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted) 48%, transparent) content-box;
+}
+.panel-bar-view[data-float] > .panel-bar-scroller::-webkit-scrollbar-track {
+  margin-top: var(--float-end);
 }
 .panel-bar-float[data-at="top"] {
   top: var(--float-inset);

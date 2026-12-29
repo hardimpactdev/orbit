@@ -37,7 +37,6 @@ import {
   PanelBarTabs,
   PanelBarText,
   panelBarView,
-  useFloatClearOfScrollbar,
 } from "./PanelBar";
 import {
   catalog,
@@ -279,8 +278,6 @@ function Result({ result, failed }: { result: Exchange; failed: boolean }) {
   const [view, setView] = useState<"Result" | "JSON">("Result");
   const [raw, setRaw] = useState(false);
   const [copied, setCopied] = useState(false);
-  const output = useRef<HTMLDivElement>(null);
-  useFloatClearOfScrollbar(output);
   const payload = result.result as
     | {
         content?: { text: string }[];
@@ -335,7 +332,7 @@ function Result({ result, failed }: { result: Exchange; failed: boolean }) {
       </PanelBar>
       <div {...panelBarView(tools, "mcp-result")}>
       <PanelBarFloat label="Response content toolbar">{tools}</PanelBarFloat>
-      <div className="mcp-output panel-bar-flow" ref={output}>
+      <div className="mcp-output panel-bar-flow panel-bar-scroller">
         {!showJson && resource && (
           <p>
             {resource.uri} · {resource.mimeType}
@@ -581,8 +578,6 @@ function Playground({
   const [text, setText] = useState<string | null>(null);
   const [held, setHeld] = useState<Record<string, string>>({});
   const timer = useRef(0);
-  const body = useRef<HTMLDivElement>(null);
-  useFloatClearOfScrollbar(body);
   useEffect(
     () => () => {
       clearTimeout(timer.current);
@@ -675,7 +670,7 @@ function Playground({
         }}
       >
         {tools.length > 0 && <PanelBarFloat label="Arguments toolbar">{tools}</PanelBarFloat>}
-        <div className="mcp-call-body" ref={body}>
+        <div className="mcp-call-body panel-bar-scroller">
           {text !== null ? (
             <div className="mcp-json-editor">
               <label htmlFor={editor}>Arguments (JSON object)</label>

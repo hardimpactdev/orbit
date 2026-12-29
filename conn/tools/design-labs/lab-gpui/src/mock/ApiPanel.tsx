@@ -18,7 +18,6 @@ import {
   PanelBarTabs,
   PanelBarText,
   panelBarView,
-  useFloatClearOfScrollbar,
 } from "./PanelBar";
 import {
   API_METHODS,
@@ -253,7 +252,7 @@ function RequestEditor({
               : []),
           ])}
       </PanelBar>
-      <div className="la-editor-body">
+      <div className="la-editor-body panel-bar-scroller">
         {tab === "headers" ? (
           <KeyValueRows rows={request.headers} noun="header" onChange={(headers) => onChange({ headers })} />
         ) : tab === "params" ? (
@@ -304,8 +303,6 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
   const [tab, setTab] = useState<"body" | "headers">("body");
   const [raw, setRaw] = useState(false);
   const [copied, setCopied] = useState(false);
-  const scroller = useRef<HTMLDivElement>(null);
-  useFloatClearOfScrollbar(scroller, Boolean(response));
   if (!response)
     return (
       <div className="la-empty" role="status">
@@ -372,7 +369,7 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
         ))}
         <div {...panelBarView(tools, "la-response-view")}>
           {tools.length > 0 && <PanelBarFloat label="Response actions">{tools}</PanelBarFloat>}
-          <div className="la-response-body" ref={scroller}>
+          <div className="la-response-body panel-bar-scroller">
             {tab === "headers" ? (
               response.headers.map((header, index) => (
                 <div key={`${header.name}-${index}`} className="la-header-row">
