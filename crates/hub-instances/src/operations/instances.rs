@@ -621,7 +621,8 @@ async fn create_phases(
             let attachments = plan_attachments(state, &i, databases).await?;
             // The node serves the Instance's PHP and Bun minors before the container records them.
             let runtime = runtime_selection(&i).await?;
-            crate::operations::ensure_runtimes(state, &i.node).await?;
+            let order = crate::operations::next_order_id(action::INSTANCE_CREATE);
+            crate::operations::ensure_runtimes(state, &[&i.node], (&i.node, &order)).await?;
             let membership = crate::db::nested_fleets::instance(i.id)
                 .await
                 .map_err(db_err)?;
@@ -1376,7 +1377,8 @@ async fn deploy_default(
                         .map(|t| t.token);
                 // A changed PHP or Bun minor takes effect with the deploy, once the node serves it.
                 let runtime = runtime_selection(&i).await?;
-                crate::operations::ensure_runtimes(state, &i.node).await?;
+                let order = crate::operations::next_order_id(action::INSTANCE_DEPLOY);
+                crate::operations::ensure_runtimes(state, &[&i.node], (&i.node, &order)).await?;
                 let plan =
                     jobs::plan_instance_processes(&process_target(&i, &p, false).await?).await?;
                 let boot_autostart = if i.is_default() {

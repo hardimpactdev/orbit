@@ -578,6 +578,7 @@ pub fn role_remove_unchanged_refusal(error: &str) -> bool {
         "params.role is required",
         "unknown role:",
         "params.purge must be a boolean",
+        "runs the message bus and is not on NATS",
     ];
     CODES.iter().any(|code| {
         error.starts_with(code)

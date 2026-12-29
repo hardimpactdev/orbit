@@ -13,7 +13,9 @@ use orbit_bus_client::{Client, Credentials, link::Tuning};
 use orbit_bus_proto::{Endpoint, Principal};
 use tokio::net::UdpSocket;
 
-use crate::{AppState, pki};
+use orbit_proto::node_key::{Certify, NodeKey};
+
+use crate::{AppState, bus_link, db, pki};
 
 fn endpoint(address: SocketAddr) -> Endpoint {
     Endpoint {
@@ -100,6 +102,31 @@ impl LiveBus {
     /// Cuts the network between the Hub and the bus, or mends it. The bus runs on, with everybody else on it.
     pub fn reachable(&self, hub: bool) {
         self.hub.store(hub, Ordering::SeqCst);
+    }
+
+    /// The agent of `node`, on the bus with a new key and a certificate from the Hub. It comes back by itself, and serves nothing
+    /// yet.
+    pub async fn enroll(&self, state: &AppState, node: &str) -> Client {
+        let (key, own) = (
+            NodeKey::generate().unwrap(),
+            rcgen::KeyPair::generate().unwrap(),
+        );
+        // A new key takes the seal key along, and the agent's next report brings it back.
+        let sealed = db::node_seal_key(node).await.unwrap().flatten();
+        db::set_nats_key(node, &key.public()).await.unwrap();
+        if let Some(sealed) = sealed {
+            db::record_seal_key(node, &sealed).await.unwrap();
+        }
+        let now = Utc::now();
+        let request = Certify::sign(&key, node, &own.public_key_pem(), now.timestamp());
+        let record = db::get_node(node).await.unwrap().unwrap();
+        let peer = record.wireguard_ip.unwrap().parse().unwrap();
+        let certified = bus_link::certify(state, &request, peer, now).await.unwrap();
+        bus_link::sync(state).await.unwrap();
+        self.dial(Credentials::Certificate {
+            certificate: certified.certificate,
+            key: own.serialize_pem(),
+        })
     }
 
     /// A client that reaches the bus without the Hub's network.

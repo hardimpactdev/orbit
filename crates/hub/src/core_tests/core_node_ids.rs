@@ -344,7 +344,18 @@ fn every_record_moves_to_the_identity_of_its_node_and_back() {
     });
     assert_ne!(n1, n2);
     assert!(keys(&db, "name").is_empty(), "nothing is keyed by a name");
-    assert_eq!(keys(&db, "id"), keyed, "each key keeps what a delete does");
+    // The upgrade adds the transports of the orders, which are keyed by the identity from the start.
+    let mut with_orders = keyed.clone();
+    with_orders.insert(
+        ["order_transports", "node", "CASCADE"]
+            .map(str::to_owned)
+            .into(),
+    );
+    assert_eq!(
+        keys(&db, "id"),
+        with_orders,
+        "each key keeps what a delete does"
+    );
     assert!(texts(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
     for (table, column) in keyed
         .iter()
@@ -429,18 +440,40 @@ fn every_record_moves_to_the_identity_of_its_node_and_back() {
         "no Tool gets an ID a deleted one had"
     );
 
+    db.execute(
+        "INSERT INTO order_transports (order_id, node, transport) VALUES ('order', ?1, 'bus')",
+        [&n1],
+    )
+    .unwrap();
     let upgraded = contents(&db);
     start(&path).unwrap();
     assert_eq!(contents(&db), upgraded, "a restart changes nothing");
     drop(db);
 
     undo(&path);
-    let returned = contents(&open(&path));
+    // The release before ignores the transports of the orders. They stay, for the next upgrade.
+    assert_eq!(keys(&open(&path), "name"), with_orders);
+    let order = "SELECT order_id || ' ' || node || ' ' || transport FROM order_transports";
+    assert_eq!(texts(&open(&path), order), ["order n1 bus"]);
+    let copy = dir.path().join("returned.db");
+    std::fs::copy(&path, &copy).unwrap();
+    let returned = open(&copy);
+    returned
+        .execute_batch(
+            "DROP TABLE order_transports;
+             ALTER TABLE operations DROP COLUMN orders_pinned;
+             DELETE FROM migrations WHERE migration = '2026_12_28_990000_order_transports';",
+        )
+        .unwrap();
+    let returned = contents(&returned);
     for (table, rows) in &before {
         assert_eq!(&returned[table], rows, "{table}");
     }
     assert_eq!(returned.len(), before.len());
     start(&path).unwrap();
+    let db = open(&path);
+    let n1 = texts(&db, "SELECT id FROM nodes WHERE name = 'n1'").remove(0);
+    assert_eq!(texts(&db, order), [format!("order {n1} bus")]);
 }
 
 /// What still decides something and can mean no single node of today stops the upgrade before it changes anything.

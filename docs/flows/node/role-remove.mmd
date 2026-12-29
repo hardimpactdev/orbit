@@ -63,6 +63,7 @@ sequenceDiagram
       GW->>B: Publish role.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a sealed JetStream `Order` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; order ID `<operation>.role.remove.0`, 30-minute timeout)
+      %%> - for `bus`: goes over NATS also when the node is on the message bus, as the node could not answer over the bus that it stops; a node that is not on NATS is refused with `bus.node_not_on_nats` before anything changes, and keeps the role's previous status
       B->>N: Pull role.remove order
       Note over N: Remove the role<br/>keep shared parts · clear mark
       %%> What it does:

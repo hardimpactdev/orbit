@@ -40,6 +40,7 @@ pub mod bulk;
 pub mod bus;
 pub mod bus_access;
 pub mod bus_link;
+pub mod bus_orders;
 pub mod bus_role;
 pub mod conn_relay;
 pub mod converge;

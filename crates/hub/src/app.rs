@@ -831,8 +831,8 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
     migrate_without(&PRESENT_NAMES).await
 }
 
-/// Migrates as a release without the migrations `names` did, which had not given nodes their identities either. Until [`to_present_names`], another [`migrate`] still leaves
-/// them out.
+/// Migrates as a release without the migrations `names` did, which had not given nodes their identities either, nor kept
+/// the transport of an order under them. Until [`to_present_names`], another [`migrate`] still leaves them out.
 #[cfg(test)]
 pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<()> {
     // Makes the `migrations` table and runs nothing.
@@ -843,7 +843,8 @@ pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<(
     .migrate(|_| {})
     .await?;
     let identities = orbit_hub_core::db::node_ids::upgrade::MIGRATION;
-    let names: std::collections::BTreeSet<_> = names.iter().copied().chain([identities]).collect();
+    let left_out = [identities, "2026_12_28_990000_order_transports"];
+    let names: std::collections::BTreeSet<_> = names.iter().copied().chain(left_out).collect();
     for name in names {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?
             .bind(name)

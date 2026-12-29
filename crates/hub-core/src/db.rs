@@ -40,6 +40,7 @@ pub mod node_ids;
 pub mod node_removal;
 pub mod node_services;
 pub mod node_settings;
+pub mod order_transports;
 pub mod pki;
 pub mod processes;
 pub mod projects;
@@ -975,6 +976,30 @@ pub async fn last_role_relocation(
     named_operation(row).await
 }
 
+/// The relocation of `role` from `source` to `target` that the last ones only continued, as the first of them sent the source its
+/// orders. None without one before the Operation `but`.
+pub async fn continued_role_relocation(
+    source: &str,
+    target: &str,
+    role: &str,
+    but: Uuid,
+) -> Result<Option<Uuid>> {
+    let id = sql(
+        "SELECT id FROM operations WHERE kind = 'node.role_relocate' AND node = (SELECT id FROM nodes WHERE name = ?1)
+           AND json_extract(params, '$.from') = (SELECT id FROM nodes WHERE name = ?2) AND json_extract(params, '$.role') = ?3
+           AND coalesce(json_extract(params, '$.continued'), 0) = 0 AND id <> ?4
+         ORDER BY rowid DESC LIMIT 1",
+    )?
+    .bind(target)
+    .bind(source)
+    .bind(role)
+    .bind(but.to_string())
+    .scalar::<String>()
+    .await?;
+    id.map(|id| id.parse().map_err(laravel::Error::from))
+        .transpose()
+}
+
 /// Marks a role whose removal failed after the agent may have changed the host as `failed` and
 /// drops its routing record (`websocket_nodes` for `websocket`) in one transaction (ported from
 /// Orbit's `NodeRoleRemovalProjection`).
@@ -1130,13 +1155,15 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     insert_operation_admitted(&mut copy).await
 }
 
-/// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]).
+/// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]). `orders_pinned` says
+/// that this Hub saves the transport of each of its orders ([`order_transports`]).
 /// Returns the SQLite `rowid` assigned to this Operation (its stable Hub acceptance sequence).
 async fn store_operation(op: &Operation) -> Result<i64> {
     let (node, input) = node_ids::store(op).await?;
     let rowid = sql(
-        "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code,
+                                 orders_pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
          RETURNING rowid",
     )?
     .bind(op.id.to_string())

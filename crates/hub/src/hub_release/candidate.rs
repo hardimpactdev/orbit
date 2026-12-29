@@ -465,6 +465,16 @@ mod tests {
         Ok(waits.then_some(candidate))
     }
 
+    /// [`schema`] after a switch back, without what the upgrade only added: the previous Hub ignores the transports of the
+    /// orders, and the next upgrade still finds them.
+    fn returned(database: &Path) -> Vec<String> {
+        let (added, known): (Vec<_>, Vec<_>) = schema(database).into_iter().partition(|line| {
+            line.contains("order_transports") || line.starts_with("operations.orders_pinned ")
+        });
+        assert_eq!(added.len(), 10, "{added:?}");
+        known
+    }
+
     /// Every column, index and trigger.
     fn schema(database: &Path) -> Vec<String> {
         rows(
@@ -652,7 +662,7 @@ mod tests {
                                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))
                         },
                         async |plan| {
-                            assert_eq!(schema(database), former, "the database first");
+                            assert_eq!(returned(database), former, "the database first");
                             Ok(put_back(plan))
                         },
                     )
@@ -739,7 +749,7 @@ mod tests {
                             return Ok(());
                         }
                     }
-                    assert_eq!(schema(database), former);
+                    assert_eq!(returned(database), former);
                     assert_eq!(previous_reads(database), reads);
                     Ok::<_, laravel::Error>(())
                 })

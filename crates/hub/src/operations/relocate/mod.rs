@@ -452,7 +452,7 @@ impl Movement {
         // goes: a `failed` row left behind would block `node:converge` and a retry. Only a rollback that may have
         // left the role on the host keeps it, `failed`, for an operator to remove.
         match rollback {
-            // A moved row never reached the target: the source keeps it.
+            // The source keeps a moved row, or has it again.
             Ok(()) if self.playbook.moves_row() => {}
             Ok(()) => db::delete_role(&self.to, self.role).await.map_err(db_err)?,
             Err(cleanup) if self.playbook.moves_row() => {
