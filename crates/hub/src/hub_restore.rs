@@ -557,9 +557,8 @@ async fn rewrite_serving(
     };
     let (from, to) = (from.clone(), to.clone());
     app.scope(async move || {
-        if upgrades {
-            app::migrate().await?;
-        }
+        // The records below are read and written as this release keeps them. A later backup needs no network for that.
+        app::migrate().await?;
         let result = db::transaction(async |_| {
             let old = db::get_node(&from.node).await?;
             let Some(old) = old else {
@@ -590,6 +589,7 @@ async fn rewrite_serving(
                     to.address, holder.name
                 )));
             }
+            db::address_waits::refuse_held(&to.address, &from.node).await?;
             if to.node != from.node {
                 db::node_settings::rename(old.id, &to.node).await?;
             }

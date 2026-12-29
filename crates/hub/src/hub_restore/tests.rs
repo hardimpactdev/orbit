@@ -552,6 +552,46 @@ async fn rewrites_the_serving_identity_of_a_backup_that_holds_node_names() {
     );
 }
 
+/// The release before kept no waits. A strict node may admit the address of a node that is gone, so the new serving host gets
+/// another one.
+#[tokio::test]
+async fn rewrites_a_backup_of_the_release_before_and_refuses_a_held_address() {
+    let serving = Some(identity(OLD_NODE, OLD_ADDRESS));
+    let with = async |change: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        fs::write(&path, hub_database(false).await).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        bucket_of(&fs::read(&path).unwrap(), 1, serving.clone())
+            .await
+            .0
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("orbit.db");
+    let named = args("latest", &database, Some((NEW_NODE, NEW_ADDRESS)));
+    let host = HostIdentity(Some(identity(NEW_NODE, NEW_ADDRESS)));
+
+    let held = with(&format!(
+        "UPDATE nodes SET firewall_access = 'strict' WHERE name = 'nick';
+         INSERT INTO wireguard_address_waits (address, node) SELECT '{NEW_ADDRESS}', id FROM nodes WHERE name = 'nick'"
+    ))
+    .await;
+    let err = restore(&held, &named, &host).await.unwrap_err();
+    assert!(err.to_string().contains("the firewall of nick"), "{err}");
+    assert!(entries(dir.path()).is_empty());
+
+    let before = with(
+        "DROP TABLE wireguard_address_waits; ALTER TABLE nodes DROP COLUMN firewall_sources;
+         DELETE FROM migrations WHERE migration = '2026_12_29_110000_wireguard_address_waits'",
+    )
+    .await;
+    restore(&before, &named, &host).await.unwrap();
+    let address = "SELECT wireguard_ip FROM nodes WHERE name = 'hub-2'";
+    assert_eq!(query(&database, address), [NEW_ADDRESS]);
+}
+
 async fn access_ok(serving: &orbit_hub_core::Serving) {
     orbit_hub_core::access::record_serving(serving)
         .await
