@@ -1057,14 +1057,298 @@ async fn a_listener_that_failed_to_retire_admits_nobody_new(app: Application) {
     }
 }
 
+/// An operator's rule that its node takes with the next snapshot.
+async fn held_rule(node: &str, action: &str, (port, protocol): (&str, &str), source: &str) -> i64 {
+    let rule = db::firewall::NewRule {
+        node,
+        action,
+        port,
+        protocol,
+        source,
+        label: None,
+    };
+    let id = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    id
+}
+
+async fn move_ingress(state: &TestState) -> Value {
+    let (status, reply) = relocate(state, "target", "ingress", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    finished(state, reply["data"]["id"].as_str().unwrap()).await
+}
+
+const SHOP: &str = "process-8080-tcp-wireguard-docker";
+
+/// `source` with the role `ingress` and one public Route to a Process on the strict node `services`, and `target`.
+async fn ingress_fleet(state: &TestState, domain: &str) -> i64 {
+    let agent = state.bus.agent().unwrap();
+    for (name, address, role) in [
+        ("source", "10.44.0.10", "ingress"),
+        ("target", "10.44.0.11", ""),
+        ("services", "10.44.0.20", ""),
+    ] {
+        relocation_node(agent, name, address, role).await;
+        db::access::set_address(name, Some(address)).await.unwrap();
+    }
+    strict_node(state, "services", "10.44.0.20").await;
+    let spec = json!({"image": "example.test/a:1", "ports": ["10.44.0.20:8080:80"]});
+    let process = db::processes::NewProcess {
+        node: "services".into(),
+        instance_id: None,
+        project_process_id: None,
+        name: "shop".into(),
+        runtime: "docker".into(),
+        spec: spec.as_object().unwrap().clone(),
+        desired_state: "running".into(),
+    };
+    db::processes::insert_process(&process, Utc::now())
+        .await
+        .unwrap();
+    let route = proxied_site("source", domain, "public", "http://10.44.0.20:8080").await;
+    orbit_hub_core::firewall::exposures::refresh(state).await;
+    assert_eq!(shop_admits(state), ["10.44.0.10"]);
+    route
+}
+
+/// The addresses that `services` lets in to its Process.
+fn shop_admits(state: &TestState) -> Vec<String> {
+    let agent = state.bus.agent().unwrap();
+    let held = agent.firewall("services", |f| f.held.clone()).unwrap();
+    let shop = held.exposures.iter().find(|e| e.name == SHOP);
+    let Some(orbit_proto::firewall::exposure::Source::Set(set)) = shop.map(|e| &e.source) else {
+        return Vec::new();
+    };
+    held.source_sets[set]
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// The new ingress node proxies to a Process on a strict node, which admitted only the former one. Both have their way until
+/// the relocation ended.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_relocate_opens_strict_backends_for_the_new_proxy(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    ingress_fleet(&state, "shop.example.test").await;
+    let caddy = || {
+        let runs = agent.runs().into_iter();
+        runs.filter(|run| run.kind == action::ROUTE_CADDY_CHANGE)
+            .count()
+    };
+    agent.firewall("services", |f| f.fails = Some("firewall.apply_failed"));
+    let done = move_ingress(&state).await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    assert_eq!(caddy(), 0);
+    agent.firewall("services", |f| f.fails = None);
+    refresh(&state).await;
+    assert_eq!(shop_admits(&state), ["10.44.0.10"]);
+    let target = db::get_role("target", "ingress").await.unwrap();
+    assert!(target.is_none());
+
+    // The first publication on the target, and the source at the end.
+    let both = ["10.44.0.10", "10.44.0.11"];
+    agent.hold_kind(action::ROUTE_CADDY_CHANGE);
+    agent.hold_kind(action::ROLE_REMOVE);
+    let (status, reply) = relocate(&state, "target", "ingress", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    for (kind, node, count) in [
+        (action::ROUTE_CADDY_CHANGE, "target", 1),
+        (action::ROUTE_CADDY_CHANGE, "target", 2),
+        (action::ROUTE_CADDY_CHANGE, "source", 3),
+        (action::ROLE_REMOVE, "source", 3),
+    ] {
+        agent.wait_for_held_receipt().await;
+        let run = agent.runs().pop().unwrap();
+        assert_eq!((&*run.kind, &*run.node, caddy()), (kind, node, count));
+        assert_eq!(shop_admits(&state), both, "{kind} {node}");
+        refresh(&state).await;
+        assert_eq!(shop_admits(&state), both, "{kind} {node}");
+        for (node, receipt) in agent.drain_pending() {
+            assert!(state.bus.deliver_receipt(&node, receipt));
+        }
+    }
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&state).await;
+    assert_eq!(shop_admits(&state), ["10.44.0.11"]);
+}
+
+/// The target serves the public Routes itself, so its web ports have to be open to everyone before it gets one.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_relocate_opens_the_web_ports_of_a_strict_target_first(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    ingress_fleet(&state, "shop.example.test").await;
+    strict_node(&state, "target", "10.44.0.11").await;
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let deny = held_rule("target", "deny", ("443", "udp"), "any").await;
+    let done = move_ingress(&state).await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let error = done["error"].as_str().unwrap();
+    assert!(error.contains("denies 443/udp"), "{error}");
+    let runs = agent.runs();
+    assert!(runs.iter().all(|r| r.kind != action::ROUTE_CADDY_CHANGE));
+    db::firewall::delete(deny).await.unwrap();
+
+    let done = move_ingress(&state).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let runs = agent.runs();
+    let published = runs
+        .iter()
+        .position(|r| r.kind == action::ROUTE_CADDY_CHANGE);
+    let applied = runs[..published.unwrap()]
+        .iter()
+        .rfind(|r| r.node == "target" && r.kind == action::FIREWALL_APPLY);
+    let exposures = &applied.unwrap().params["snapshot"]["exposures"];
+    let exposures = exposures.as_array().unwrap().iter();
+    let names: Vec<_> = exposures.filter_map(|e| e["name"].as_str()).collect();
+    for name in ["web-80-tcp-wan", "web-443-tcp-wan", "web-443-udp-wan"] {
+        assert!(names.contains(&name), "{names:?}");
+    }
+}
+
+/// The target already published the Routes when the relocation fails, in the same Hub or in the one that goes on with it. The
+/// source has its way to the upstream throughout, the target until it withdrew them.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn a_failed_ingress_relocation_never_closes_the_way_of_the_former_proxy(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let route = ingress_fleet(&state, "unmoved.example.test").await;
+    let both = ["10.44.0.10", "10.44.0.11"];
+    for restarts in [false, true] {
+        let before = agent.runs().len();
+        let id = if restarts {
+            // What the Hub that stopped after the publication left.
+            let op = crate::operations::record(
+                "target",
+                crate::operations::relocate::KIND,
+                json!({"role": "ingress", "from": "source", "route_ids": [route]}),
+            );
+            let op = op.await.unwrap();
+            let now = Utc::now();
+            db::set_role("target", "ingress", "pending", now)
+                .await
+                .unwrap();
+            for step in ["target.preparing", "target.publishing"] {
+                db::put_operation_step(op.id, step, &json!({}), now)
+                    .await
+                    .unwrap();
+            }
+            let records = orbit_hub_core::firewall::exposures::Records::load(&state, None);
+            let access = json!({"endpoints": [{"address": "10.44.0.20", "port": 8080}]});
+            let records = records.await.unwrap();
+            for proxy in ["source", "target"] {
+                let ways = records.endpoints(proxy, &access, &[]);
+                db::held_paths::hold(op.id, &ways).await.unwrap();
+            }
+            refresh(&state).await;
+            assert_eq!(shop_admits(&state), both);
+            agent.hold_nth_kind(action::ROUTE_CADDY_CHANGE, 4);
+            crate::operations::resume(&state).await.unwrap();
+            op.id.to_string()
+        } else {
+            agent.hold_nth_kind(action::ROUTE_CADDY_CHANGE, 2);
+            let body = json!({"force": true});
+            let (status, reply) = relocate(&state, "target", "ingress", body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            reply["data"]["id"].as_str().unwrap().to_owned()
+        };
+        agent.wait_for_held_receipt().await;
+        let withdrawal = agent.runs().pop().unwrap();
+        assert_eq!(withdrawal.node, "target");
+        assert_eq!(withdrawal.params["remove"], json!([route]));
+        refresh(&state).await;
+        assert_eq!(shop_admits(&state), both, "{restarts}");
+        state.bus.release_held();
+        let done = finished(&state, &id).await;
+        assert_eq!(done["error_code"], "ingress.dns_unchanged", "{done}");
+        let runs = agent.runs();
+        assert!(runs[before..].iter().all(|run| run.node != "source"));
+        refresh(&state).await;
+        assert_eq!(shop_admits(&state), ["10.44.0.10"], "{restarts}");
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+    }
+}
+
+/// The backend of a moving Route is the one in the new ingress node's Cluster. Another Cluster has a strict node with the same
+/// LAN address, first by name, that admits nobody.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_relocate_asks_the_backend_of_its_own_cluster(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let now = Utc::now();
+    let mut clusters = Vec::new();
+    for name in ["home", "away"] {
+        let fields = db::clusters::Fields {
+            name: name.into(),
+            tld: Some(name.into()),
+        };
+        clusters.push(db::clusters::insert(&fields, now).await.unwrap());
+    }
+    for (name, last, lan, cluster, role) in [
+        ("source", 10, 10, 0, "ingress"),
+        ("target", 11, 11, 0, ""),
+        ("z-backend", 20, 40, 0, ""),
+        ("a-backend", 21, 40, 1, ""),
+    ] {
+        let address = format!("10.44.0.{last}");
+        relocation_node(agent, name, &address, role).await;
+        db::access::set_address(name, Some(&address)).await.unwrap();
+        db::node_settings::set_lan_ip(name, Some([192, 168, 6, lan].into()))
+            .await
+            .unwrap();
+        db::clusters::add_member(clusters[cluster], name, now)
+            .await
+            .unwrap();
+        if name.ends_with("backend") {
+            strict_node(&state, name, &address).await;
+        }
+    }
+    let upstream = "http://192.168.6.40:9000";
+    proxied_site("source", "shop.example.test", "public", upstream).await;
+    refresh(&state).await;
+    let done = move_ingress(&state).await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let error = done["error"].as_str().unwrap();
+    assert!(
+        error.contains("z-backend") && error.contains("nothing opens 9000/tcp"),
+        "{error}"
+    );
+    held_rule("z-backend", "allow", ("9000", "tcp"), "192.168.6.11").await;
+    let done = move_ingress(&state).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
 async fn ingress_site(node: &str, domain: &str, publication: &str) -> i64 {
+    proxied_site(node, domain, publication, "http://10.0.0.20:8080").await
+}
+
+/// An active Route of `node` to `upstream`.
+async fn proxied_site(node: &str, domain: &str, publication: &str, upstream: &str) -> i64 {
     let now = Utc::now();
     let id = db::routes::insert(
         &db::routes::NewRoute {
             domain: domain.into(),
             node: node.into(),
             publication: publication.into(),
-            upstream: Some("http://10.0.0.20:8080".into()),
+            upstream: Some(upstream.into()),
             instance_id: None,
             web_root: None,
         },

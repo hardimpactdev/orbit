@@ -499,7 +499,8 @@ pub(crate) async fn take_up_restored(state: &AppState) -> db::Result<()> {
 }
 
 /// What `node` holds, when it settled on the revision that `records` give: it said that it applied the snapshot the Hub numbered
-/// last, and nothing would change that one. The node can be away. None when it may have yet to hear of something.
+/// last, and nothing would change that one. The node can be away. None when it may have yet to hear of something, or has not
+/// reported since this Hub started: only a report says which ports are SSH's.
 ///
 /// # Errors
 ///
@@ -511,8 +512,10 @@ pub(super) async fn held_by(
 ) -> Result<Option<Table>, JobError> {
     let numbered = &node.firewall;
     let reported = state.node_states.latest(&node.name);
-    let reported = reported.and_then(|report| report.firewall);
-    let applied = reported.as_ref().and_then(|firewall| firewall.applied);
+    let Some(reported) = reported.and_then(|report| report.firewall) else {
+        return Ok(None);
+    };
+    let applied = reported.applied;
     let took = state.firewall_attempts.took(&node.name);
     let holds = numbered.wanted.is_some() && [applied, took].contains(&numbered.wanted);
     if !holds || numbered.stale || numbered.conflict || numbered.change.is_some() {
@@ -522,7 +525,7 @@ pub(super) async fn held_by(
     let (snapshot, _) = content(state, &node.name, &rules, None, None, Some(records)).await?;
     let table = Table {
         snapshot,
-        ssh_ports: reported.and_then(|firewall| firewall.ssh_ports),
+        ssh_ports: reported.ssh_ports,
     };
     Ok(numbered.names(&table.snapshot).then_some(table))
 }

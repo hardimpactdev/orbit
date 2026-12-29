@@ -264,6 +264,76 @@ fn managed_webhook_targets_the_agentless_hub_serving_node() {
     }));
 }
 
+/// The webhook Route moves to a strict ingress node only once everyone gets in there. Refused, it stays where it was.
+#[test]
+fn a_moving_webhook_route_waits_for_the_firewall_of_its_new_node() {
+    use crate::bus::fake::Agent;
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_hub_core::firewall::fake;
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|_, _| Ok(json!({})));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, agent.clone());
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        store_app_with_secret(TEST_KEY, None).await;
+        webhook_ingress().await;
+        let now = chrono::Utc::now();
+        db::insert_node("next", "192.0.2.3", &[], now)
+            .await
+            .unwrap();
+        db::set_role("next", "ingress", "active", now)
+            .await
+            .unwrap();
+        crate::presence::test_seen("next", "0.1.0", now)
+            .await
+            .unwrap();
+        db::set_nats_key("next", "synthetic-next").await.unwrap();
+        for node in ["edge", "next"] {
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+        }
+        agent.keep_firewall("next", fake::Node::default());
+        fake::announce_strict(&s, "next").await;
+        let publish = async |node: &str| {
+            let body = json!({"domain": "hooks.example.com", "node": node, "sync_github": false,
+                "webhook_secret": WEBHOOK_SECRET});
+            call(&s, Method::PUT, WEBHOOK_CONFIG, Some(body)).await
+        };
+        let caddy = |node: &str| {
+            let runs = agent.runs().into_iter();
+            runs.filter(|r| r.node == node && r.kind.starts_with("route."))
+                .count()
+        };
+        let owner = async || {
+            let route = db::routes::by_domain("hooks.example.com").await.unwrap();
+            route.unwrap().node
+        };
+        let (status, body) = publish("edge").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        agent.firewall("next", |f| f.fails = Some("firewall.apply_failed"));
+        let (status, body) = publish("next").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let last = db::list_operations(&db::OperationFilter::default(), 1).await;
+        let (_, last) = last.unwrap().remove(0);
+        assert_eq!(last.error_code.as_deref(), Some("firewall.path_not_open"));
+        let error = last.error.unwrap();
+        assert!(error.contains("firewall.apply_failed"), "{error}");
+        assert_eq!((caddy("edge"), caddy("next")), (1, 0));
+        assert_eq!(owner().await, "edge");
+
+        agent.firewall("next", |f| f.fails = None);
+        let (status, body) = publish("next").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(caddy("next"), 1);
+        assert_eq!(owner().await, "next");
+    }));
+}
+
 const HUB_WITHOUT_ADDRESS: &str = "hub";
 
 fn hub_without_address() -> Application {

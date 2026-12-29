@@ -31,6 +31,8 @@ The MCP tool is `node-role-relocate`. Set `force` to `true`. Give the source Nod
 
 Use a destination that serves no public Route and runs no Instance targeted by a public Route. Each public Route on the source must proxy to an upstream the destination can reach. If the source keeps other Routes, it needs another active Caddy role, and for a public one a role other than `mail-dev`.
 
+Before the destination gets a Route, every upstream on a Node with [strict firewall access](/architecture#legacy-and-strict-access) must let the destination in. Orbit opens the port of a Node Process for it. For any other port on such a Node, add a [firewall rule](/api/firewall-rule/create) that allows the destination. If one of them does not let it in, or a strict destination does not open its web ports, the Operation fails with `firewall.path_not_open` and the source keeps serving. The source keeps its own way to the upstreams until the relocation ends.
+
 Start the Operation, then update your public DNS or load balancer to send HTTPS to the destination while both Nodes can serve. Orbit waits up to 10 minutes for each public hostname to answer from the destination before it transfers Route ownership and withdraws those Routes from the source. Orbit leaves your public DNS and load balancer settings under your control.
 
 ## Move app-dev

@@ -8,7 +8,9 @@ use tokio::sync::Notify;
 
 use super::super::exposures::Reason;
 use super::super::exposures::refresh;
-use super::super::exposures::tests::{app, connected, database, node, reports};
+use super::super::exposures::tests::{
+    app, connected, database, lan, node, private_names, process, reports,
+};
 use super::*;
 use crate::db::{self, Operation, Status, databases as ddb};
 use crate::operations::{JobResult, Resumed, kind};
@@ -514,4 +516,71 @@ async fn a_restart_ends_the_paths_of_the_operations_that_do_not_go_on(app: Appli
     let ended = operations::wait_settled(&hub, ops[1], Duration::from_secs(10)).await;
     assert_eq!(ended.unwrap().status, Status::Succeeded);
     assert_eq!(paths().await, []);
+}
+
+/// However an upstream names a strict node, its Route never goes on without a word from it.
+#[laravel::test(app = app)]
+async fn a_route_asks_the_strict_node_whatever_its_upstream_looks_like(app: Application) {
+    let state = fleet(&app).await;
+    private_names().await;
+    process("strict", "panel", &["10.44.0.10:3000:80"]).await;
+    let bare = db::insert_node("bare", "h", &[], chrono::Utc::now()).await;
+    bare.unwrap();
+    let publishes = async |node: &'static str, upstream: &'static str| {
+        run(&state, move |state| async move {
+            open_route(&state, node, false, Some(upstream)).await?;
+            Ok(json!({}))
+        })
+        .await
+    };
+    for upstream in [
+        "http://10.44.0.10:3000",
+        "http://[::ffff:10.44.0.10]:3000",
+        "http://Strict.fleet.test:3000",
+    ] {
+        let op = publishes("dev", upstream).await;
+        assert_eq!(op.status, Status::Succeeded, "{upstream}: {op:?}");
+        assert_eq!(admitted(&state, "strict", DEV), [3000]);
+        // It has no address that the node could admit, also where only the private DNS leads there.
+        let op = publishes("bare", upstream).await;
+        failed(&op, NOT_OPEN, "node bare has no address");
+    }
+    let unpublished = publishes("dev", "http://strict.fleet.test:9000").await;
+    failed(&unpublished, NOT_OPEN, "nothing opens 9000/tcp");
+    // Nothing there is a strict node's.
+    for upstream in [
+        "http://[::1]:3000",
+        "http://[2001:db8::7]:3000",
+        "http://legacy.fleet.test:9000",
+        "http://unknown.fleet.test:9000",
+        "http://198.51.100.7:9000",
+    ] {
+        let op = publishes("dev", upstream).await;
+        assert_eq!(op.status, Status::Succeeded, "{upstream}: {op:?}");
+    }
+    assert_eq!(paths().await, []);
+}
+
+/// No record tells two nodes at one LAN address apart, so the Route that leads there opens neither and needs both.
+#[laravel::test(app = app)]
+async fn a_route_to_an_address_of_two_nodes_needs_a_rule_on_both(app: Application) {
+    let state = fleet(&app).await;
+    connected(&state, "twin", 14, Access::Strict).await;
+    for (name, last) in [("strict", 40), ("twin", 40), ("dev", 30)] {
+        lan(name, last).await;
+    }
+    let publishes = async || {
+        run(&state, |state| async move {
+            let upstream = "http://192.168.6.40:3000";
+            open_route(&state, "dev", false, Some(upstream)).await?;
+            Ok(json!({}))
+        })
+        .await
+    };
+    rule("strict", "allow", "3000", "192.168.6.30").await;
+    let op = publishes().await;
+    assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
+    rule("twin", "allow", "3000", "192.168.6.30").await;
+    let op = publishes().await;
+    assert_eq!(op.status, Status::Succeeded, "{op:?}");
 }

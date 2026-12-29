@@ -25,6 +25,7 @@ use axum::{
 use chrono::Utc;
 use laravel::container::Inject;
 use orbit_extension::{RouteCreate, RoutePublication, RouteTarget};
+use orbit_hub_core::firewall::paths;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1136,6 +1137,12 @@ async fn start_update_with_cache(
     Ok(op)
 }
 
+/// Opens the way of the Route's node to its upstream, and a public Route's web ports, before Caddy gets the Route.
+async fn open_way(state: &AppState, route: &Route) -> Result<(), JobError> {
+    let public = route.publication == "public";
+    paths::open_route(state, &route.node, public, route.upstream.as_deref()).await
+}
+
 enum Change {
     Create,
     Update {
@@ -1193,6 +1200,10 @@ impl Change {
 
     /// Sends the in-flight candidate while SQLite still holds the previous Route and Instance values.
     async fn publish(self, state: &AppState, route: Route) -> Result<PublishedRoute, JobError> {
+        if let Err(error) = open_way(state, &route).await {
+            self.fail_create(&route).await?;
+            return Err(error);
+        }
         let creating = matches!(self, Self::Create);
         let publishing = [route.id];
         let publishing = if creating { publishing.as_slice() } else { &[] };

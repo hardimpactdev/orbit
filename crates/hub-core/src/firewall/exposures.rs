@@ -691,11 +691,18 @@ impl Records {
     /// The IPv4 address that the node `consumer` reaches `host` at: the one it is, or the one the private DNS answers that
     /// node for the name.
     fn resolve(&self, consumer: &str, host: &str) -> Option<Ipv4Addr> {
-        if let Ok(address) = host.parse() {
-            return Some(address);
+        if let Ok(address) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            // An IPv4 address in IPv6 form is dialled as the address it is.
+            return match address.to_canonical() {
+                IpAddr::V4(address) => Some(address),
+                IpAddr::V6(_) => None,
+            };
         }
+        // A node without an address on record gets the answer for everyone: only an address can have one of its own.
         let asks = self.node(consumer)?;
-        let asks = address(asks, Zone::Wireguard).or_else(|| address(asks, Zone::ClusterLan))?;
+        let asks = address(asks, Zone::Wireguard)
+            .or_else(|| address(asks, Zone::ClusterLan))
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         match self.names.as_ref()?.answer(host, true, asks) {
             Answer::Address(address) => Some(address),
             Answer::NoData | Answer::Forward => None,
@@ -724,13 +731,64 @@ impl Records {
     /// The connection from the node of a Route to its `upstream`, when a Process of a node publishes that port at that
     /// address, and the name of the Process.
     fn proxied(&self, route_node: &str, upstream: &str) -> Option<(Opening, &str)> {
-        let url: url::Url = upstream.parse().ok()?;
-        let port = url.port_or_known_default()?;
-        let (node, address) = self.reached(route_node, url.host_str()?)?;
+        let (host, port) = dialled(upstream)?;
+        let (node, address) = self.reached(route_node, &host)?;
         let at = address.to_string();
         let published = self.publishes(node, &at, port)?;
         let opening = self.way(route_node, node, (PROCESS, &at, port), Path::Docker)?;
         Some((opening, &published.process))
+    }
+
+    /// The way from the node of a Route to its `upstream` that the record of the Route gives: to the port of a Process.
+    pub(super) fn upstream(&self, route_node: &str, upstream: &str) -> Option<Opening> {
+        self.proxied(route_node, upstream)
+            .map(|(opening, _)| opening)
+    }
+
+    /// The ways to an `upstream` on another node that the record of the Route does not give: no Process publishes the port, or
+    /// no record says that the node of the Route gets there. Something else has to let it in, an operator's rule or another
+    /// record. More than one when no record tells the nodes at the address apart.
+    pub(super) fn unrecorded_upstream(&self, route_node: &str, upstream: &str) -> Vec<Opening> {
+        if self.proxied(route_node, upstream).is_some() {
+            return Vec::new();
+        }
+        let Some((host, port)) = dialled(upstream) else {
+            return Vec::new();
+        };
+        // The proxy's own host, whatever a record calls its address.
+        let address = self.resolve(route_node, &host);
+        let Some(address) = address.filter(|address| !address.is_loopback()) else {
+            return Vec::new();
+        };
+        let at = address.to_string();
+        self.nearest(route_node, &at, port)
+            .into_iter()
+            .filter(|node| node.name != route_node)
+            .map(|node| self.dials(route_node, node, &at, port))
+            .collect()
+    }
+
+    /// The web ports of `node` from everywhere, for a public Route that it is about to serve.
+    pub(super) fn public_web(&self, node: &str) -> Vec<Opening> {
+        let ports = self.node(node).map(|node| web_ports(self, node));
+        let ports = ports.into_iter().flatten();
+        ports
+            .map(|(port, protocol)| everyone(node, WEB, Zone::Wan, port, protocol))
+            .collect()
+    }
+
+    /// The connection of `consumer` to TCP `port` of `node` at the address `at`, whether or not anything lets it in.
+    fn dials(&self, consumer: &str, node: &Node, at: &str, port: u16) -> Opening {
+        let answers = self.answers(node, at, port);
+        let (service, path) = answers.unwrap_or((PROCESS, Path::Host));
+        // At an address that the node does not have, nobody gets in anywhere ([`Self::sources`]).
+        let zone = Self::zone(node, at).unwrap_or(Zone::Wireguard);
+        Opening {
+            consumer: Some(consumer.to_owned()),
+            path,
+            at: at.parse().ok(),
+            ..everyone(&node.name, service, zone, port, Protocol::Tcp)
+        }
     }
 
     /// The openings that a container on `consumer` needs for its whole `access` (`operations::attach::access`). An endpoint is an
@@ -758,19 +816,7 @@ impl Records {
                 None => self.nearest(consumer, at, port),
             };
             let others = nodes.into_iter().filter(|node| node.name != consumer);
-            out.extend(others.map(|node| {
-                let (service, path) = self
-                    .answers(node, at, port)
-                    .unwrap_or((PROCESS, Path::Host));
-                // At an address that the node does not have, nobody gets in anywhere ([`Self::sources`]).
-                let zone = Self::zone(node, at).unwrap_or(Zone::Wireguard);
-                Opening {
-                    consumer: Some(consumer.to_owned()),
-                    path,
-                    at: at.parse().ok(),
-                    ..everyone(&node.name, service, zone, port, Protocol::Tcp)
-                }
-            }));
+            out.extend(others.map(|node| self.dials(consumer, node, at, port)));
         }
         out
     }
@@ -919,6 +965,12 @@ fn listens(spec: &str) -> Option<(Ipv4Addr, u16)> {
     let (ip, port) = listen.split_once(':').unwrap_or(("127.0.0.1", listen));
     let ip: Ipv4Addr = ip.parse().ok()?;
     (!ip.is_loopback()).then_some((ip, port.parse().ok()?))
+}
+
+/// The host and port that a proxy to `upstream` dials.
+fn dialled(upstream: &str) -> Option<(String, u16)> {
+    let url: url::Url = upstream.parse().ok()?;
+    Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
 }
 
 /// The address of `node` in `zone`.

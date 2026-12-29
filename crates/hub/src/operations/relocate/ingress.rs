@@ -1,9 +1,10 @@
-//! The `ingress` playbook. The target publishes the moving public Routes and watches their DNS before the cutover moves
-//! the Routes to it; after the cutover the target drops its marks and the source withdraws the moved sites while its
+//! The `ingress` playbook. The target gets its way to the upstreams, publishes the moving public Routes and watches their
+//! DNS before the cutover moves the Routes to it; after the cutover the target drops its marks and the source withdraws the moved sites while its
 //! role is still active, so a failed withdrawal leaves a removable source.
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use orbit_hub_core::firewall::paths;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
@@ -52,6 +53,10 @@ impl Playbook for Ingress {
                 return Ok(Value::Null);
             }
             let (sites, _) = sites(m, &m.from).await?;
+            // The target is about to proxy, and to be visited from everywhere.
+            let upstreams = sites.iter().filter_map(|site| site["upstream"].as_str());
+            let upstreams: Vec<&str> = upstreams.collect();
+            paths::open_moving_routes(&m.state, &m.from, &m.to, &upstreams).await?;
             let check = current_operation().ok_or("ingress relocation has no Operation")?;
             // A previously computed full projection must reach Caddy before we stage new sites.
             let _send = route_api::claim_send(&m.state, &m.to).await?;

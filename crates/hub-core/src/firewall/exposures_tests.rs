@@ -1249,7 +1249,7 @@ async fn a_refused_revision_goes_out_again_over_the_same_connection(app: Applica
 }
 
 /// A VPN, and with it the private DNS: each node answers as `<node>.fleet.test`.
-async fn private_names() {
+pub(in crate::firewall) async fn private_names() {
     let vpn = db::vpn::Settings {
         address: "10.44.0.1/24".into(),
         listen_port: 51820,

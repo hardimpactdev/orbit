@@ -37,18 +37,29 @@ pub const NO_OPERATION: &str = "firewall.path_without_operation";
 /// [`NO_OPERATION`] outside an Operation, when one of the nodes is strict.
 pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    open_by(state, records, openings).await
+    open_by(state, records, openings, Vec::new()).await
 }
 
+/// [`open`], and checks as well the paths in `unopened`, which the Operation uses and does not open: something else has to let
+/// them through, a record or an operator's rule.
 async fn open_by(
     state: &AppState,
     records: Records,
     openings: Vec<Opening>,
+    unopened: Vec<Opening>,
 ) -> Result<(), JobError> {
-    let operation = operation_for(&records, &openings)?;
-    let (recorded, new): (Vec<_>, Vec<_>) = openings
+    let operation = operation_for(&records, openings.iter().chain(&unopened))?;
+    let (mut recorded, new): (Vec<_>, Vec<_>) = openings
         .into_iter()
         .partition(|opening| records.opens(opening));
+    // Nothing is opened, or waited for, when nobody could come through.
+    for opening in new.iter().chain(&unopened) {
+        if is_strict(&records, opening) {
+            let sources = records.sources(opening);
+            sources.map_err(|why| not_open(&opening.node, &why))?;
+        }
+    }
+    recorded.extend(unopened);
     let mut needed = Vec::new();
     for name in strict(&records, &recorded) {
         let node = records.node(&name).ok_or("a strict node is on record")?;
@@ -56,11 +67,6 @@ async fn open_by(
             Some(table) => judge(&records, &name, &table, &recorded)?,
             None => needed.extend(recorded.iter().filter(|o| o.node == name).cloned()),
         }
-    }
-    // Nothing is opened, or waited for, when nobody could come through.
-    for opening in new.iter().filter(|o| is_strict(&records, o)) {
-        let sources = records.sources(opening);
-        sources.map_err(|why| not_open(&opening.node, &why))?;
     }
     hold(&records, operation, &new).await?;
     needed.extend(new);
@@ -107,7 +113,62 @@ pub async fn open_access(
 ) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
     let openings = records.endpoints(consumer, access, known);
-    open_by(state, records, openings).await
+    open_by(state, records, openings, Vec::new()).await
+}
+
+/// Opens what the Caddy of `node` needs before it gets a new or changed Route: its way to the `upstream` and, for a `public`
+/// Route, its own web ports from everywhere. An upstream on the node itself, or outside the fleet, needs nothing.
+///
+/// # Errors
+///
+/// As [`open`]. An upstream port that no Process publishes is not opened, so a strict node has to admit `node` there already.
+pub async fn open_route(
+    state: &AppState,
+    node: &str,
+    public: bool,
+    upstream: Option<&str>,
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let (mut openings, unopened) = proxy(&records, node, upstream);
+    if public {
+        openings.extend(records.public_web(node));
+    }
+    open_by(state, records, openings, unopened).await
+}
+
+/// [`open_route`] on `to` for the public Routes to `upstreams` that move there from `from`, all at once. Until the relocation
+/// ended `from` keeps its way to them: it serves them until the switch, and withdraws them after it.
+///
+/// # Errors
+///
+/// As [`open_route`].
+pub async fn open_moving_routes(
+    state: &AppState,
+    from: &str,
+    to: &str,
+    upstreams: &[&str],
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let (used, _) = proxy(&records, from, upstreams.iter().copied());
+    keep(state, used).await?;
+    let (mut openings, unopened) = proxy(&records, to, upstreams.iter().copied());
+    openings.extend(records.public_web(to));
+    open_by(state, records, openings, unopened).await
+}
+
+/// The ways of the proxy on `node` to `upstreams`: those that the records of its Routes give, and those that something else has
+/// to give.
+fn proxy<'a>(
+    records: &Records,
+    node: &str,
+    upstreams: impl IntoIterator<Item = &'a str>,
+) -> (Vec<Opening>, Vec<Opening>) {
+    let (mut openings, mut unopened) = (Vec::new(), Vec::new());
+    for upstream in upstreams {
+        openings.extend(records.upstream(node, upstream));
+        unopened.extend(records.unrecorded_upstream(node, upstream));
+    }
+    (openings, unopened)
 }
 
 /// Closes the running Operation's paths to `service` before it ends. Their nodes close them with the next derivation, or, when
@@ -137,9 +198,12 @@ fn strict(records: &Records, openings: &[Opening]) -> BTreeSet<String> {
 }
 
 /// The running Operation, which `openings` end with. Without one only legacy nodes are fine: they need none.
-fn operation_for(records: &Records, openings: &[Opening]) -> Result<Option<Uuid>, JobError> {
+fn operation_for<'a>(
+    records: &Records,
+    openings: impl IntoIterator<Item = &'a Opening>,
+) -> Result<Option<Uuid>, JobError> {
     let operation = operations::running_operation();
-    if operation.is_none() && openings.iter().any(|o| is_strict(records, o)) {
+    if operation.is_none() && openings.into_iter().any(|o| is_strict(records, o)) {
         return Err(JobError::coded(
             NO_OPERATION,
             "only an Operation opens a path to a strict node",
