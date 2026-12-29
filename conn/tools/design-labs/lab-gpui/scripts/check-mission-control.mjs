@@ -462,6 +462,23 @@ function audit(view, tones) {
     const lanes = [...board.querySelectorAll("section")].map((lane) => lane.getBoundingClientRect());
     const gaps = [lanes[0].left - edge.left + board.scrollLeft, lanes[0].top - edge.top, edge.bottom - lanes[0].bottom, ...lanes.slice(1).map((lane, i) => lane.left - lanes[i].right)];
     if (gaps.some((gap) => round(gap) !== 4)) fail("board", `gaps around the lanes: ${gaps.map(round).join(", ")}px, not 4px`, board);
+    // One left line per column: the lane's title and its tasks', and the insights' over them. With as many of those
+    // in a row as there are lanes, and room for all lanes, that is every column; otherwise the first.
+    const start = (element) => {
+      const words = document.createRange();
+      words.selectNodeContents(element);
+      return words.getBoundingClientRect().left;
+    };
+    const cells = [...root.querySelectorAll(".board-insights-grid > button")];
+    const inRow = cells.filter((cell) => cell.offsetTop === cells[0].offsetTop).length;
+    const all = inRow === lanes.length && board.scrollWidth <= board.clientWidth;
+    for (const [i, lane] of [...board.querySelectorAll("section")].entries()) {
+      const card = lane.querySelector(".board-card");
+      const line = card ? card.getBoundingClientRect().left + parseFloat(getComputedStyle(card).paddingLeft) : lanes[i].left + 16;
+      const over = i === 0 || all ? cells.filter((_, at) => at % inRow === i).flatMap((cell) => [cell.querySelector(".board-metric-label"), cell.querySelector("strong")]) : [];
+      for (const words of [lane.querySelector("header").firstChild, ...over])
+        if (Math.abs(start(words) - line) > 0.5) fail("board", `starts ${round(start(words) - line)}px from its column's line`, words.parentElement);
+    }
   }
 
   // Radii: pills and circles, 8px, 12px; 10px for a bar's containers, what is as high as they are, rows,

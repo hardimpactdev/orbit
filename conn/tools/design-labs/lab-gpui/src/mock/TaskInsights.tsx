@@ -166,7 +166,7 @@ export function TaskInsights({ period, hidden }: { period: Period; hidden: reado
           className="board-insights-grid"
           style={
             {
-              gridTemplateColumns: `repeat(${columns}, minmax(130px,1fr))`,
+              gridTemplateColumns: `repeat(${columns}, minmax(136px,1fr))`,
               // A lone row stretches to 210px, so its sparklines take 42px more.
               "--spark-height": cards.length <= 2 ? "70px" : "53.75px",
             } as CSSProperties
@@ -177,6 +177,7 @@ export function TaskInsights({ period, hidden }: { period: Period; hidden: reado
               key={card.id}
               type="button"
               data-column-divider={i % columns !== 0 || undefined}
+              data-column-end={i % columns === columns - 1 || i === cards.length - 1 || undefined}
               data-row-divider={i >= columns || undefined}
               data-tip={[periods[period], ...card.providers].join(" · ")}
               aria-label={card.label + ", " + card.value + " · " + periods[period]}

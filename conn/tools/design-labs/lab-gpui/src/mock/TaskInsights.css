@@ -14,6 +14,9 @@
 .board-insights-grid {
   display: grid;
   min-width: min-content;
+  /* From here on a column is as wide as a lane with the gap after it. So with as many columns as lanes each
+     divider stands in the middle of the gap under it, and the words over those of the lane's cards. */
+  padding-inline: calc(var(--board-pad) / 2);
   /* GPUI #384: the cards are 25% taller (103 → 128.75px); a lone row is 168 × 1.25. */
   min-height: 210px;
 }
@@ -32,20 +35,33 @@
   min-height: 128.75px;
   border-radius: 0;
 }
-/* The left column's ink starts on the left edge of the cards under it: a letter's is up to 1px into its box. */
-.board-insights-grid > button:not([data-column-divider]),
 .board-insight-expanded {
-  padding-left: calc(var(--board-start) - 0.75px);
+  padding-left: var(--board-start);
 }
 .board-insights-grid > button {
-  padding-bottom: var(--control-inset);
+  --cell-start: calc(var(--board-start) - var(--board-pad) / 2);
+  padding-block-end: var(--control-inset);
+  padding-inline-start: var(--cell-start);
 }
-/* The line and its fill run from 4px after the cell's left line to 4px before its right one. */
+/* The outer cells reach the edges. */
+.board-insights-grid > button:not([data-column-divider]) {
+  --cell-start: var(--board-start);
+  margin-inline-start: calc(var(--board-pad) / -2);
+}
+.board-insights-grid > [data-column-end] {
+  margin-inline-end: calc(var(--board-pad) / -2);
+}
+/* The line and its fill run from 4px after the cell's left line, which is drawn on its edge, to 4px before its
+   right one. */
 .board-insights-grid > button > .board-insight-spark {
-  margin-inline: calc(var(--control-inset) + 1px - 12px) calc(var(--control-inset) - 12px);
+  --line-half: 0.5px;
+  margin-inline: calc(var(--control-inset) + var(--line-half) - var(--cell-start)) calc(var(--control-inset) + var(--line-half) - 12px);
 }
 .board-insights-grid > button:not([data-column-divider]) > .board-insight-spark {
-  margin-inline-start: calc(var(--control-inset) - var(--board-start) + 0.75px);
+  margin-inline-start: calc(var(--control-inset) - var(--cell-start));
+}
+.board-insights-grid > [data-column-end] > .board-insight-spark {
+  margin-inline-end: calc(var(--control-inset) - 12px);
 }
 .board-insights-grid > button::before {
   content: "";
@@ -54,6 +70,7 @@
   pointer-events: none;
 }
 .board-insights-grid > [data-column-divider]::before {
+  inset-inline-start: -0.5px;
   border-inline-start: 1px solid var(--list-line);
 }
 .board-insights-grid > [data-row-divider]::before {

@@ -2271,8 +2271,9 @@ dt {
 .task-board {
   --board-pad: var(--control-inset);
   --lane-pad: 6px;
-  /* The left edge of the first lane's cards. */
-  --board-start: calc(var(--board-pad) + var(--lane-pad));
+  --card-pad: 10px;
+  /* The words of the first lane: its title and its tasks', and the insights' over them. */
+  --board-start: calc(var(--board-pad) + var(--lane-pad) + var(--card-pad));
   /* A card is as far from the page as a container is from the darkest surface, a lane 40% of that way. */
   --board-card: color-mix(in oklab, var(--bg) 92%, var(--ink));
   --board-lane: color-mix(in srgb, var(--board-card) 40%, var(--bg));
@@ -2384,13 +2385,14 @@ dt {
   height: 28px;
   min-height: 28px;
   color: var(--muted);
-  padding: 0 8px;
+  /* Its title starts and its count ends where the cards' words do. */
+  padding: 0 var(--card-pad);
 }
 .board-card {
   display: grid;
   text-align: left;
   width: 100%;
-  padding: 8px 10px;
+  padding: 8px var(--card-pad);
   gap: 6px;
   background: var(--board-card);
   border-radius: 8px;
