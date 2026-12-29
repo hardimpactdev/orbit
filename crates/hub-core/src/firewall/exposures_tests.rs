@@ -2199,25 +2199,23 @@ pub(in crate::firewall) async fn active_route(domain: &str, node: &str, publicat
     id
 }
 
-/// Each node, address and port that `from` dials, or whose strict nodes an unknown dial asks and why.
+/// Each node, address and port that `from` may dial, or the nodes that an unknown dial can lead to and why.
 fn dialled(records: &Records, from: &str, upstream: &str, restricted: bool) -> Vec<String> {
-    match records.dial(from, upstream, restricted) {
-        Dial::Free => Vec::new(),
-        Dial::Recorded(way) => vec![format!(
+    let dials = records.dial(from, upstream, restricted).into_iter();
+    let dials = dials.map(|dial| match dial {
+        Dial::Recorded(way) => format!(
             "opens {} {}:{}",
             way.node,
             records.own_address(&way).unwrap(),
             way.port
-        )],
-        Dial::Existing(ways) => {
-            let ways = ways.into_iter().map(|way| {
-                let at = way.at.map_or("public".into(), |at| at.to_string());
-                format!("{} {at}:{}", way.node, way.port)
-            });
-            ways.collect()
+        ),
+        Dial::Existing(way) if way.consumer.is_none() => {
+            format!("{} public:{}", way.node, way.port)
         }
-        Dial::Unknown { nodes, why } => vec![format!("unknown {}: {why}", nodes.join(","))],
-    }
+        Dial::Existing(way) => format!("{} {}:{}", way.node, way.at.unwrap(), way.port),
+        Dial::Unknown { nodes, why } => format!("unknown {}: {why}", nodes.join(",")),
+    });
+    dials.collect()
 }
 
 /// The Router replaces the whole dial of a private production name: the member's address and own port, not what the private DNS or
@@ -2293,10 +2291,11 @@ async fn a_router_dials_the_member_behind_a_production_name(app: Application) {
         ["shops 192.168.6.40:8443"]
     );
     // The record of the member's Cluster admits that dial, and none of the Router on a port of the URL.
-    let Dial::Existing(ways) = both.dial("router", ported, false) else {
-        panic!("no routed dial")
+    let dials = both.dial("router", ported, false);
+    let [Dial::Existing(way)] = dials.as_slice() else {
+        panic!("no routed dial: {dials:?}")
     };
-    assert!(both.opens(&ways[0]) && both.sources(&ways[0]).is_ok());
+    assert!(both.opens(way) && both.sources(way).is_ok());
 }
 
 /// While a record cannot say what the Router's Caddy holds, every node it can name counts.

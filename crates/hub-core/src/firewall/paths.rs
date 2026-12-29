@@ -171,7 +171,7 @@ pub async fn open_moving_routes(
     ways.opened.extend(records.public_web(to, true));
     let used = dials(&records, from, routes).filter_map(|dial| match dial {
         Dial::Recorded(opening) => Some(opening),
-        _ => None,
+        Dial::Existing(_) | Dial::Unknown { .. } => None,
     });
     keep(state, used.collect()).await?;
     open_by(state, records, ways.opened, ways.existing).await
@@ -202,15 +202,18 @@ struct Ways {
     existing: Vec<Opening>,
 }
 
-/// Where the Caddy of `node` dials the upstreams of `routes`.
+/// Everywhere that the Caddy of `node` may dial for the upstreams of `routes`.
 fn dials<'a>(
     records: &'a Records,
     node: &'a str,
     routes: &'a [Route],
 ) -> impl Iterator<Item = Dial> + 'a {
-    routes.iter().filter_map(move |route| {
-        let upstream = route.upstream.as_deref()?;
-        Some(records.dial(node, upstream, route.restricted_proxy.is_some()))
+    routes.iter().flat_map(move |route| {
+        let upstream = route.upstream.as_deref();
+        let restricted = route.restricted_proxy.is_some();
+        upstream.map_or_else(Vec::new, |upstream| {
+            records.dial(node, upstream, restricted)
+        })
     })
 }
 
@@ -223,9 +226,8 @@ fn proxy(records: &Records, node: &str, routes: &[Route]) -> Result<Ways, JobErr
     let mut ways = Ways::default();
     for dial in dials(records, node, routes) {
         match dial {
-            Dial::Free => {}
             Dial::Recorded(opening) => ways.opened.push(opening),
-            Dial::Existing(openings) => ways.existing.extend(openings),
+            Dial::Existing(opening) => ways.existing.push(opening),
             Dial::Unknown { nodes, why } => {
                 let strict = |name: &&String| {
                     let node = records.node(name);
@@ -378,21 +380,28 @@ fn judge(records: &Records, node: &str, table: &Table, needed: &[Opening]) -> Re
 }
 
 /// [`judge`] for connections that nothing opens for the Operation. What another one holds open ends with that one, so only a record
-/// or an operator's rule counts.
+/// or an operator's rule counts. One without a consumer has to be let through from wherever it comes.
 fn judge_existing(
     records: &Records,
     node: &str,
     table: &Table,
     existing: &[Opening],
 ) -> Result<(), JobError> {
-    let (recorded, ruled): (Vec<_>, Vec<_>) = existing
-        .iter()
-        .cloned()
-        .partition(|opening| records.opens(opening));
-    judge(records, node, table, &recorded)?;
     let mut rules = table.clone();
     rules.snapshot.exposures.clear();
-    judge(records, node, &rules, &ruled)
+    for opening in existing {
+        let table = if records.opens(opening) {
+            table
+        } else {
+            &rules
+        };
+        if opening.consumer.is_some() {
+            judge(records, node, table, std::slice::from_ref(opening))?;
+        } else {
+            admission::admits_any_source(table, opening).map_err(|why| not_open(node, &why))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

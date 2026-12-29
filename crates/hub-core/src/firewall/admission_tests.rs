@@ -142,6 +142,60 @@ fn a_public_port_is_open_until_a_rule_denies_it_to_everyone() {
     assert!(admits(&table(snapshot(vec![])), &web, &[], None).is_err());
 }
 
+/// A caller whose address nobody knows gets in only where nobody is denied first, in the family it can come from.
+#[test]
+fn an_unknown_source_is_admitted_only_when_every_source_is() {
+    use Verdict::{Allow, Deny};
+
+    let judged = |rules, at: Option<&str>, public: bool| {
+        let mut snapshot = snapshot(rules);
+        let exposure = &mut snapshot.exposures[0];
+        (exposure.zone, exposure.path) = (Zone::Wan, Path::Host);
+        if public {
+            (exposure.source, exposure.destination) = (Source::Any, Destination::Any);
+        }
+        let mut way = opening();
+        (way.consumer, way.zone, way.path) = (None, Zone::Wan, Path::Host);
+        way.at = at.map(|at| at.parse().unwrap());
+        admits_any_source(&table(snapshot), &way)
+    };
+    let (v4, v6) = (Some("203.0.113.9"), Some("2001:db8::9"));
+    let allow = |source| rule(1, Allow, "3000", source);
+    let deny = |source| rule(2, Deny, "2000:4000", source);
+    for at in [v4, v6, None] {
+        assert!(judged(vec![], at, false).is_err());
+        assert_eq!(judged(vec![], at, true), Ok(()));
+        assert_eq!(judged(vec![allow("any")], at, false), Ok(()));
+        assert!(judged(vec![allow("any"), deny("any")], at, false).is_ok());
+        assert!(judged(vec![deny("any")], at, true).is_err());
+        // One allow for some is none for all.
+        assert!(judged(vec![allow("198.51.100.0/24")], at, false).is_err());
+    }
+    for (family, narrow, inside, outside) in [
+        ("0.0.0.0/0", "198.51.100.7", v4, v6),
+        ("::/0", "2001:db8:1::/48", v6, v4),
+    ] {
+        assert_eq!(judged(vec![allow(family)], inside, false), Ok(()));
+        for other in [outside, None] {
+            assert!(judged(vec![allow(family)], other, false).is_err());
+        }
+        for at in [inside, None] {
+            for public in [false, true] {
+                let denied = judged(vec![allow("any"), deny(narrow)], at, public);
+                assert!(denied.unwrap_err().contains(narrow), "{at:?}");
+            }
+        }
+        assert_eq!(
+            judged(vec![allow("any"), deny(narrow)], outside, false),
+            Ok(())
+        );
+    }
+    let ssh = vec![rule(1, Allow, "22", "any")];
+    let mut way = opening();
+    (way.consumer, way.port, way.path) = (None, 22, Path::Host);
+    assert!(admits_any_source(&table(snapshot(ssh)), &way).is_err());
+}
+
 /// The node drops SSH for everyone but the `admin` set before it looks at a rule or an exposure, on each port `sshd` has.
 #[test]
 fn every_ssh_port_is_the_admin_sets_alone() {

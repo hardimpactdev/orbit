@@ -930,3 +930,226 @@ async fn a_private_local_or_legacy_proxy_asks_for_nothing(app: Application) {
     open_served_routes(&state, "strict").await.unwrap();
     assert_eq!((paths().await, orders(&state)), (vec![], sent));
 }
+
+async fn statement(statement: &'static str) {
+    db::sql(statement).unwrap().statement().await.unwrap();
+}
+
+/// The private DNS answers `name` with the address, everyone or only the node `requester`.
+async fn imported(name: &str, address: &str, requester: &str) {
+    db::sql("INSERT INTO private_dns_records (kind, name, address, requester) VALUES ('record', ?1, ?2, ?3)")
+        .unwrap()
+        .bind(name)
+        .bind(address)
+        .bind(requester)
+        .statement()
+        .await
+        .unwrap();
+}
+
+async fn answers(cluster: i64, name: &str, router: [u8; 4]) {
+    let answer = crate::vpn_zone::ClusterAnswer {
+        cluster_id: cluster,
+        tld: None,
+        names: vec![name.into()],
+        router_address: router.into(),
+    };
+    db::vpn::set_cluster_answer(&answer, chrono::Utc::now())
+        .await
+        .unwrap();
+}
+
+/// While its Cluster changes a Router may have no proxy for a name. Then it dials what the private DNS says, wherever that is.
+#[laravel::test(app = app)]
+async fn a_changing_router_is_asked_for_the_private_dns_way_too(app: Application) {
+    let state = fleet(&app).await;
+    private_names().await;
+    let now = chrono::Utc::now();
+    db::set_role("strict", "app-prod", "active", now)
+        .await
+        .unwrap();
+    let near = cluster_of("near", &["dev", "legacy"]).await;
+    let far = cluster_of("far", &["strict"]).await;
+    routes_through(near, "dev", "activating", None, State::Active).await;
+    routes_through(far, "strict", "active", None, State::Active).await;
+    active_route("near.prod", "legacy", "private").await;
+    active_route("far.prod", "strict", "private").await;
+    answers(near, "near.prod", DEV).await;
+    answers(far, "far.prod", [10, 44, 0, 10]).await;
+    rule("strict", "deny", "443", "10.44.0.12").await;
+    let op = publishes(&state, "dev", "https://far.prod").await;
+    failed(&op, NOT_OPEN, "denies 443/tcp");
+    succeeded(
+        &publishes(&state, "dev", "https://near.prod").await,
+        "legacy",
+    );
+    // The name of a legacy member that is still answered with a strict node leads there without the member's proxy.
+    answers(near, "near.prod", [10, 44, 0, 10]).await;
+    let op = publishes(&state, "dev", "https://near.prod").await;
+    failed(&op, NOT_OPEN, "denies 443/tcp");
+    statement("DELETE FROM firewall_rules").await;
+    for admitted in ["https://far.prod", "https://near.prod"] {
+        succeeded(&publishes(&state, "dev", admitted).await, admitted);
+    }
+    assert_eq!(paths().await, []);
+}
+
+/// A node can be on record with a private address as its host and none on the LAN. No record says in which zone it has that.
+#[laravel::test(app = app)]
+async fn a_private_host_address_is_the_node_that_has_it(app: Application) {
+    let state = fleet(&app).await;
+    statement("UPDATE nodes SET host = '192.168.6.40' WHERE name = 'strict'").await;
+    process("strict", "panel", &["192.168.6.40:3000:80"]).await;
+    lan("dev", 30).await;
+    lan("other", 31).await;
+    refresh(&state).await;
+    let sent = orders(&state);
+    let refused = async || {
+        for upstream in ["http://192.168.6.40:9000", "http://192.168.6.40:3000"] {
+            let op = publishes(&state, "dev", upstream).await;
+            failed(&op, NOT_OPEN, "192.168.6.40");
+        }
+        assert_eq!(paths().await, []);
+        assert_eq!(admitted(&state, "strict", DEV), NONE);
+    };
+    refused().await;
+    // Later the Hub also tells the nodes of their new LAN.
+    assert_eq!(orders(&state), sent);
+    cluster_of("one", &["dev", "strict"]).await;
+    refused().await;
+    // The same address in another Cluster is another node's: it neither stands in for this one nor is refused for it.
+    lan("legacy", 40).await;
+    cluster_of("two", &["other", "legacy"]).await;
+    refused().await;
+    let elsewhere = publishes(&state, "other", "http://192.168.6.40:9000").await;
+    succeeded(&elsewhere, "the other Cluster");
+    succeeded(
+        &publishes(&state, "strict", "http://192.168.6.40:9000").await,
+        "itself",
+    );
+}
+
+/// Nobody knows from which address a proxy comes to a public one, so no deny may be in front of what admits it.
+#[laravel::test(app = app)]
+async fn a_public_address_has_to_admit_every_possible_source(app: Application) {
+    let state = fleet(&app).await;
+    let at = async |host: &str| {
+        db::sql("UPDATE nodes SET host = ?1 WHERE name = 'strict'")
+            .unwrap()
+            .bind(host)
+            .statement()
+            .await
+            .unwrap();
+    };
+    at("203.0.113.9").await;
+    let v4 = "http://203.0.113.9:9000";
+    let op = publishes(&state, "dev", v4).await;
+    failed(&op, NOT_OPEN, "9000/tcp");
+    rule("strict", "allow", "9000", "any").await;
+    succeeded(&publishes(&state, "dev", v4).await, "open to all");
+    rule("strict", "deny", "9000", "198.51.100.7").await;
+    let op = publishes(&state, "dev", v4).await;
+    failed(&op, NOT_OPEN, "denies 9000/tcp");
+
+    // An allow for all of IPv4 says nothing about IPv6, nor about a name that can have an address of either.
+    statement("DELETE FROM firewall_rules").await;
+    rule("strict", "allow", "9000", "0.0.0.0/0").await;
+    succeeded(&publishes(&state, "dev", v4).await, "all of IPv4");
+    at("2001:db8::9").await;
+    let v6 = "http://[2001:db8::9]:9000";
+    failed(&publishes(&state, "dev", v6).await, NOT_OPEN, "9000/tcp");
+    at("strict.example.test").await;
+    let name = "http://strict.example.test:9000";
+    failed(&publishes(&state, "dev", name).await, NOT_OPEN, "9000/tcp");
+    rule("strict", "allow", "9000", "::/0").await;
+    succeeded(&publishes(&state, "dev", name).await, "both families");
+    // A deny for IPv6 is none for IPv4.
+    rule("strict", "deny", "9000", "2001:db8:1::/48").await;
+    failed(&publishes(&state, "dev", name).await, NOT_OPEN, "denies");
+    at("203.0.113.9").await;
+    succeeded(&publishes(&state, "dev", v4).await, "IPv4 alone");
+
+    // The ports of a public listener count as they are. A deny for some stays the operator's choice where it is opened.
+    let now = chrono::Utc::now();
+    db::set_role("strict", "ingress", "active", now)
+        .await
+        .unwrap();
+    let web = "https://203.0.113.9";
+    succeeded(&publishes(&state, "dev", web).await, "a public listener");
+    rule("strict", "deny", "443", "198.51.100.7").await;
+    failed(&publishes(&state, "dev", web).await, NOT_OPEN, "denies");
+    let served = run(&state, |state| async move {
+        let route = draft("strict", "public", "http://127.0.0.1:9000").await;
+        open_route(&state, &route).await?;
+        Ok(json!({}))
+    })
+    .await;
+    succeeded(&served, "its own public Route");
+}
+
+/// A resolver on the LAN sees the proxy's LAN address, for which the private DNS has no answer of its own. Whichever answer it
+/// gives has to be admitted, and neither is opened.
+#[laravel::test(app = app)]
+async fn a_lan_resolver_can_give_another_answer(app: Application) {
+    let state = fleet(&app).await;
+    private_names().await;
+    node("names", 14, &["dns"]).await;
+    lan("names", 53).await;
+    lan("dev", 30).await;
+    imported("default.internal.test", "10.44.0.10", "").await;
+    imported("default.internal.test", "10.44.0.11", "dev").await;
+    imported("own.internal.test", "10.44.0.11", "").await;
+    imported("own.internal.test", "10.44.0.10", "dev").await;
+    imported("same.internal.test", "10.44.0.10", "").await;
+    for (node, publishes) in [
+        ("strict", "10.44.0.10:3000:80"),
+        ("legacy", "10.44.0.11:3000:80"),
+    ] {
+        process(node, "panel", &[publishes]).await;
+    }
+    let default = "http://default.internal.test:3000";
+    let own = "http://own.internal.test:3000";
+    let same = "http://same.internal.test:3000";
+    let opens = async |upstream: &'static str| {
+        let op = run(&state, move |state| async move {
+            open_route(&state, &draft("dev", "private", upstream).await).await?;
+            let held = paths().await.len();
+            Ok(json!({"held": held, "strict": admitted(&state, "strict", DEV)}))
+        })
+        .await;
+        refresh(&state).await;
+        op
+    };
+    let resolver = async |server: Option<[u8; 4]>| {
+        db::node_settings::set_dns_server_override("dev", server.map(Into::into))
+            .await
+            .unwrap();
+    };
+    // Over WireGuard the answer for this node counts, by default and when its resolver is named.
+    for server in [None, Some([10, 44, 0, 14])] {
+        resolver(server).await;
+        let op = opens(default).await;
+        assert_eq!(op.result, Some(json!({"held": 1, "strict": []})), "{op:?}");
+        for upstream in [own, same] {
+            let op = opens(upstream).await;
+            assert_eq!(op.result, Some(json!({"held": 1, "strict": [3000]})));
+        }
+    }
+    resolver(Some([192, 168, 6, 53])).await;
+    let sent = orders(&state);
+    for upstream in [default, own] {
+        let op = opens(upstream).await;
+        failed(&op, NOT_OPEN, "nothing opens 3000/tcp");
+    }
+    assert_eq!((paths().await, orders(&state)), (vec![], sent));
+    let op = opens(same).await;
+    assert_eq!(op.result, Some(json!({"held": 1, "strict": [3000]})));
+    // Nor does the record of such a Route open the port to it.
+    route("split.example.test", "dev", "private", Some(own)).await;
+    refresh(&state).await;
+    assert_eq!(admitted(&state, "strict", DEV), NONE);
+    rule("strict", "allow", "3000", "10.44.0.12").await;
+    for upstream in [default, own] {
+        succeeded(&opens(upstream).await, upstream);
+    }
+}
