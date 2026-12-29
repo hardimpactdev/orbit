@@ -944,8 +944,11 @@ async fn release_split(
     commit: &str,
     routes: Vec<Value>,
 ) -> Result<(jobs::InstancePlan, SplitSettled), JobError> {
-    crate::operations::ensure_runtimes(state, worker_node).await?;
-    crate::operations::ensure_runtimes(state, &i.node).await?;
+    // The worker's preparation is the first order that needs either node ready.
+    let nodes = [worker_node, &i.node];
+    let kind = action::INSTANCE_SPLIT_WORKER_PREPARE;
+    let order = crate::operations::step_order_id(kind, "worker-prepare");
+    crate::operations::ensure_runtimes(state, &nodes, (worker_node, &order)).await?;
 
     let source_token =
         crate::github::source_token(&state.github_api, p, crate::github::Access::Read)
@@ -1196,7 +1199,8 @@ async fn release(
     routes: Vec<Value>,
 ) -> Result<(jobs::InstancePlan, JobResult), JobError> {
     // The node serves the release's PHP and Bun minors before its preparation container records them.
-    crate::operations::ensure_runtimes(state, &i.node).await?;
+    let order = crate::operations::next_order_id(action::INSTANCE_DEPLOY);
+    crate::operations::ensure_runtimes(state, &[&i.node], (&i.node, &order)).await?;
     // Only a deploy fetches, so only a deploy mints: a rollback never asks GitHub. Before the Processes are prepared, so
     // a failed mint leaves none behind.
     let source_token =

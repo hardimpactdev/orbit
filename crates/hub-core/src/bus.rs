@@ -835,6 +835,8 @@ pub mod fake {
         receipt_held: Notify,
         /// Each object the Hub moved between buckets, as `<from> -> <to>: <name>` ([`crate::objects`]).
         objects: Mutex<Vec<String>>,
+        /// Whether a copy of an export takes until this is false again ([`Agent::hold_copies`]).
+        copies_held: tokio::sync::watch::Sender<bool>,
         /// In-memory object bytes keyed by `(bucket, name)` for offline transfer tests.
         object_store: Mutex<HashMap<(String, String), Vec<u8>>>,
         /// Remaining RPC calls to answer with `CallError::NoResponders` before replying normally.
@@ -919,6 +921,7 @@ pub mod fake {
                 pending: Mutex::default(),
                 receipt_held: Notify::new(),
                 objects: Mutex::default(),
+                copies_held: tokio::sync::watch::Sender::new(false),
                 object_store: Mutex::default(),
                 call_no_responders: AtomicUsize::new(0),
                 checkouts: Mutex::default(),
@@ -1020,6 +1023,16 @@ pub mod fake {
                 .lock()
                 .expect("fake agent lock poisoned")
                 .push(entry);
+        }
+
+        /// Makes each copy of an export take until `held` is false again.
+        pub fn hold_copies(&self, held: bool) {
+            self.copies_held.send_replace(held);
+        }
+
+        pub(crate) async fn copied(&self) {
+            let mut held = self.copies_held.subscribe();
+            let _ = held.wait_for(|held| !held).await;
         }
 
         /// The object moves so far, as [`Self::object_moved`] recorded them.

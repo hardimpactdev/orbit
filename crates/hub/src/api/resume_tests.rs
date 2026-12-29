@@ -1415,6 +1415,129 @@ fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
     }));
 }
 
+/// The last report of `node` names other PHP and Bun minors than its Instances run.
+fn lacks_runtimes(state: &TestState, node: &str) {
+    let now = Utc::now();
+    let report = json!({
+        "node": node, "observed_at": now, "roles": {}, "tools": {}, "settings": "", "runtimes": "stale",
+    });
+    let report = serde_json::from_value(report).unwrap();
+    state.node_states.record_receipt(report, now);
+}
+
+/// A Hub restart while the export of a development Instance is copied to a node that lacks its runtimes. A cancellation during
+/// the copy keeps the destination as it is: no converge and no import runs there, and the source serves again. Without the
+/// cancellation the same transfer converges it.
+#[test]
+fn instance_transfer_cancelled_during_the_resumed_copy_leaves_the_destination_alone() {
+    fn transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+        Ok(match kind {
+            action::INSTANCE_TRANSFER_EXPORT => json!({"sha256": "a".repeat(64), "bytes": 4096}),
+            action::INSTANCE_TRANSFER_IMPORT => {
+                json!({"container": "orbit-dst-copy", "address": "10.253.0.99"})
+            }
+            // No order runs when it comes.
+            rpc::CancelOrder::KIND => json!(rpc::CancelOrderReply::Fenced),
+            _ => answer(kind, params)?,
+        })
+    }
+
+    for cancel in [true, false] {
+        let (_dir, path) = crate::app::test_database();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(transfer_answer);
+        let copies = || {
+            let moves = agent.object_moves();
+            moves.iter().filter(|at| at.contains("(kept)")).count()
+        };
+        agent.hold_copies(true);
+        let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+        let (operation, instance) = laravel::testing::__run(first.scope(async || {
+            let state = state(&first).await;
+            let now = Utc::now();
+            for (node, host) in [("src", "10.0.0.11"), ("dst", "10.0.0.12")] {
+                db::insert_node(node, host, &[], now).await.unwrap();
+                db::set_role(node, "app-dev", "active", now).await.unwrap();
+                let key = agent.seal_key(node);
+                db::record_seal_key(node, &key).await.unwrap();
+                crate::presence::test_seen(node, "0.1.0", now)
+                    .await
+                    .unwrap();
+            }
+            let active = idb::status::ACTIVE;
+            let instance =
+                orbit_hub_test_support::instance_on("src", "shop", "laravel-app", active).await;
+            let (container, address) = ("orbit-src-orig", "10.253.0.20");
+            idb::set_container(instance, container, address, "main", "deadbeef", now)
+                .await
+                .unwrap();
+            let plan = operations::transfer::Plan {
+                instance_id: instance,
+                source: "src".into(),
+                destination: "dst".into(),
+                transfer: uuid::Uuid::new_v4().to_string(),
+                container: container.into(),
+                address: address.into(),
+                conn_from: None,
+                conn_to: None,
+                production: None,
+            };
+            let (kind, input) = (operations::transfer::TRANSFER, plan.input());
+            let job = move |s| operations::transfer::transfer(s, plan);
+            let op = operations::start(&state, "src", kind, input, job).await;
+            within("the copy", async || copies() == 1).await;
+            (op.unwrap().id, instance)
+        }));
+
+        let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+        laravel::testing::__run(second.scope(async || {
+            let state = state(&second).await;
+            lacks_runtimes(&state, "dst");
+            operations::resume(&state).await.unwrap();
+            within("the resumed copy", async || copies() == 2).await;
+            let step = async |step| db::operation_step(operation, step).await.unwrap();
+            assert!(step("forward.export").await.is_some());
+            assert!(
+                step("forward.copy").await.is_none()
+                    && step("forward.import_started").await.is_none()
+            );
+            if cancel {
+                let path = format!("/api/v1/operations/{operation}/cancel");
+                let (st, res) = call(&state, Method::POST, &path, None).await;
+                assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+            }
+            agent.hold_copies(false);
+
+            let ran = |node: &str, kind: &str| {
+                let runs = agent.runs();
+                runs.iter().any(|r| r.node == node && r.kind == kind)
+            };
+            if !cancel {
+                within("the converge", async || ran("dst", action::NODE_CONVERGE)).await;
+                return;
+            }
+            let done = operations::wait_settled(&state, operation, LIMIT)
+                .await
+                .unwrap();
+            assert_eq!(done.status, db::Status::Cancelled, "{done:?}");
+            for kind in [
+                action::NODE_CONVERGE,
+                action::INSTANCE_TRANSFER_IMPORT,
+                action::INSTANCE_DESTROY,
+            ] {
+                assert!(!ran("dst", kind), "{kind}: {:?}", agent.runs());
+            }
+            assert!(ran("src", action::INSTANCE_TRANSFER_RESTORE));
+            assert!(ran("src", action::INSTANCE_WAKE));
+            let i = idb::get(instance).await.unwrap().unwrap();
+            assert_eq!(i.node, "src");
+            assert_eq!(i.status, idb::status::ACTIVE);
+            assert_eq!(i.power, idb::power::AWAKE);
+            assert_eq!(i.container.as_deref(), Some("orbit-src-orig"));
+        }));
+    }
+}
+
 /// Finding 2 regression test: an `instance.transfer` whose rollback is cut short by a Hub
 /// restart finishes the rollback, keeps the Instance on the source node (never sending
 /// `instance.destroy` to the source), and reports `failed` — even when the transient failure that
@@ -2842,8 +2965,8 @@ fn a_cancel_before_the_bus_is_back_waits_until_the_agent_stopped_the_create() {
 }
 
 /// The agent finished before the cancellation came, or while it ran its last step. That result counts, and the Hub asks for it only
-/// after the cancellation. The job then stops before its next order, as it does without a restart. What it does before it sends the
-/// create again, here a converge as the node lacks a runtime, is no reason to stop earlier.
+/// after the cancellation. The job then stops before its next order, as it does without a restart. The node
+/// was prepared before the create went out first, so a runtime that it lacks by now sends no converge ahead of that result.
 #[test]
 fn a_cancel_before_the_bus_is_back_takes_the_result_of_a_create_that_ended() {
     for long in [false, true] {
@@ -2851,12 +2974,7 @@ fn a_cancel_before_the_bus_is_back_takes_the_result_of_a_create_that_ended() {
             let sent = node.creates();
             let mut bus = OnBus::bus(state).await;
             cancelled_early(state, &node, operation, instance).await;
-            let now = Utc::now();
-            let stale = json!({
-                "node": "n", "observed_at": now, "roles": {}, "tools": {}, "settings": "", "runtimes": "stale",
-            });
-            let stale = serde_json::from_value(stale).unwrap();
-            state.node_states.record_receipt(stale, now);
+            lacks_runtimes(state, "n");
             bus.start().await;
             let _agent = node.joins(state, &bus, true).await;
             within("the cancellation", async || {
@@ -2889,7 +3007,7 @@ fn a_cancel_before_the_bus_is_back_takes_the_result_of_a_create_that_ended() {
             let converges = came
                 .iter()
                 .filter(|(_, kind)| kind == action::NODE_CONVERGE);
-            assert_eq!(converges.count(), 1, "{came:?}");
+            assert_eq!(converges.count(), 0, "{came:?}");
             let heard = node.heard.lock().unwrap().clone();
             let again = heard.iter().position(|what| *what == "order").unwrap();
             assert!(again > 0, "the cancellation comes first: {heard:?}");

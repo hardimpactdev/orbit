@@ -444,9 +444,7 @@ pub async fn in_step_scope<F: Future>(scope: &str, job: F) -> F::Output {
 
 /// The key `step` takes in the current step scope: `step` itself outside any scope.
 pub fn scoped_step(step: &str) -> String {
-    STEP_SCOPE
-        .try_with(|scope| format!("{scope}.{step}"))
-        .unwrap_or_else(|_| step.to_owned())
+    scoped_with('.', step)
 }
 
 /// Whether the current job ran before the Hub restarted: the Hub that ran it, of this or an earlier release, may have
@@ -491,31 +489,44 @@ pub async fn record_step(step: &str, result: &Value) -> Result<(), String> {
 /// The order id of `kind`'s send named `step`, or of its next counted send; a random one outside an Operation.
 /// In a step scope both take the scope as a prefix, and the count is the scope's own.
 fn order_id(kind: &str, step: Option<&str>) -> String {
-    let scope = STEP_SCOPE.try_with(Clone::clone).ok();
-    STEPS
-        .try_with(|s| {
-            let step = step.map_or_else(
-                || {
-                    let mut sent = s.sent.lock().expect("sent orders");
-                    let counter = match &scope {
-                        Some(scope) => format!("{scope} {kind}"),
-                        None => kind.to_owned(),
-                    };
-                    let n = sent.entry(counter).or_default();
-                    *n += 1;
-                    (*n - 1).to_string()
-                },
-                str::to_owned,
-            );
-            let step = match &scope {
-                Some(scope) => format!("{scope}-{step}"),
-                None => step,
-            };
-            let id = format!("{}.{}.{step}", s.operation, kind.replace('_', "-"));
-            debug_assert!(orbit_proto::is_order_id(&id), "invalid order id {id}");
-            id
-        })
-        .unwrap_or_else(|_| Uuid::new_v4().to_string())
+    step.map_or_else(
+        || counted_order_id(kind, 1),
+        |step| job_order_id(kind, step),
+    )
+}
+
+/// The id that the job's next [`send_action`] of `kind` takes. Unlike the send itself this does not count.
+pub fn next_order_id(kind: &str) -> String {
+    counted_order_id(kind, 0)
+}
+
+/// The id of `kind`'s next counted send, of which `sends` are made now.
+fn counted_order_id(kind: &str, sends: u32) -> String {
+    let counter = scoped_with(' ', kind);
+    let n = STEPS.try_with(|s| {
+        let mut sent = s.sent.lock().expect("sent orders");
+        let n = sent.entry(counter).or_default();
+        *n += sends;
+        *n - sends
+    });
+    job_order_id(kind, &n.unwrap_or_default().to_string())
+}
+
+fn job_order_id(kind: &str, step: &str) -> String {
+    let Some(operation) = current_operation() else {
+        return Uuid::new_v4().to_string();
+    };
+    let step = scoped_with('-', step);
+    let id = format!("{operation}.{}.{step}", kind.replace('_', "-"));
+    debug_assert!(orbit_proto::is_order_id(&id), "invalid order id {id}");
+    id
+}
+
+/// `name` after the current step scope and `separator`; `name` itself outside any scope.
+fn scoped_with(separator: char, name: &str) -> String {
+    STEP_SCOPE
+        .try_with(|scope| format!("{scope}{separator}{name}"))
+        .unwrap_or_else(|_| name.to_owned())
 }
 
 /// The id of the first order of `kind` that Operation `operation` sends with [`send_action`] outside a step scope: the
@@ -1455,31 +1466,42 @@ fn offline(node: &str) -> JobError {
     JobError::from(format!("node {node} is offline")).with_code("node.offline")
 }
 
-/// Sends one action to a node over NATS and returns its output.
-/// Makes `node` serve the PHP and Bun minors its Instances run before an Instance create or deploy sends a selection:
-/// converges the node's app roles when the runtime set it reports differs ([`crate::state::ConvergeRuntimes`]).
-pub async fn ensure_runtimes(state: &AppState, node: &str) -> Result<(), JobError> {
-    ensure_runtimes_for(state, node, None).await
+/// Makes `nodes` serve the PHP and Bun minors their Instances run before the job sends the order `before` (its node and its id)
+/// with a selection: converges the app roles of a node when the runtime set it reports differs
+/// ([`crate::state::ConvergeRuntimes`]).
+///
+/// An order that went out already, before the Hub restarted, had its nodes prepared then. It may run, so the job goes on to it
+/// with nothing in between: a cancellation is for that order, and a new converge would take it instead.
+pub async fn ensure_runtimes(
+    state: &AppState,
+    nodes: &[&str],
+    before: (&str, &str),
+) -> Result<(), JobError> {
+    let (node, id) = before;
+    let sent = db::order_transports::pinned(id, node).await;
+    if sent.map_err(db_err)?.is_some() {
+        return Ok(());
+    }
+    for node in nodes {
+        ensure_runtimes_for(state, node, None).await?;
+    }
+    Ok(())
 }
 
-/// [`ensure_runtimes`], also serving `arriving`: the selection of an Instance whose records move to `node` only after
-/// the node holds its container (a transfer's destination).
+/// Makes `node` serve them now, and `arriving`: the selection of an Instance whose records move to `node` only after the node
+/// holds its container (a transfer's destination).
 pub async fn ensure_runtimes_for(
     state: &AppState,
     node: &str,
     arriving: Option<&orbit_proto::runtimes::Selection>,
 ) -> Result<(), JobError> {
-    let Some(converge) = state.hooks.converge_runtimes else {
-        return Ok(());
-    };
-    let converge = converge(state, node, arriving);
-    // The order this prepares may run since before the Hub restarted. A cancellation is for that one, and it takes it next.
-    if resumed() {
-        return cancel::settling(converge).await.map(drop);
+    match state.hooks.converge_runtimes {
+        Some(converge) => converge(state, node, arriving).await.map(drop),
+        None => Ok(()),
     }
-    converge.await.map(drop)
 }
 
+/// Sends one action to a node and returns its output.
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
     send_order(state, node, kind, params, order_id(kind, None)).await
 }
@@ -2705,10 +2727,21 @@ mod order_id_tests {
                     run: Default::default(),
                 },
                 async {
-                    (
-                        order_id(action::INSTANCE_CHECK, None),
-                        order_id(action::INSTANCE_CHECK, None),
-                    )
+                    let next = next_order_id(action::INSTANCE_CHECK);
+                    assert_eq!(next, next_order_id(action::INSTANCE_CHECK));
+                    let first = order_id(action::INSTANCE_CHECK, None);
+                    assert_eq!(next, first, "to look does not count");
+                    let next = next_order_id(action::INSTANCE_CHECK);
+                    let second = order_id(action::INSTANCE_CHECK, None);
+                    assert_eq!(next, second);
+                    let scoped = in_step_scope("one", async {
+                        let next = next_order_id(action::INSTANCE_CHECK);
+                        (next, order_id(action::INSTANCE_CHECK, None))
+                    });
+                    let scoped = scoped.await;
+                    assert_eq!(scoped.0, scoped.1);
+                    assert!(scoped.0.ends_with(".instance.check.one-0"));
+                    (first, second)
                 },
             )
             .await;

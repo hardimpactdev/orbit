@@ -856,3 +856,46 @@ async fn no_log_or_error_shows_an_orders_parameters(app: Application) {
         assert!(!log.contains(words), "{words}");
     }
 }
+
+/// The nodes of an order are prepared before it goes out for the first time, and never again: it may run then, on either
+/// transport.
+#[test]
+fn runtimes_are_prepared_only_before_the_first_send() {
+    static PREPARED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn prepare<'a>(
+        _: &'a AppState,
+        node: &'a str,
+        _: Option<&'a orbit_proto::runtimes::Selection>,
+    ) -> futures::future::BoxFuture<'a, JobResult> {
+        PREPARED.lock().unwrap().push(node.to_owned());
+        Box::pin(async { Ok(json!({})) })
+    }
+    let app = crate::testing::testing_with(|state| state.hooks.converge_runtimes = Some(prepare));
+    laravel::testing::__run(app.scope(async || {
+        let state = &*crate::testing::state(&app).await;
+        for name in ["n1", "n2"] {
+            db::insert_node(name, name, &[], Utc::now()).await.unwrap();
+        }
+        let prepared = || std::mem::take(&mut *PREPARED.lock().unwrap());
+        for transport in [Transport::Nats, Transport::Bus] {
+            let (first, other) = (new_order("n1").await, new_order("n1").await);
+            db::order_transports::pin(&other, "n1", Some(transport))
+                .await
+                .unwrap();
+            db::order_transports::pin(&first, "n2", Some(transport))
+                .await
+                .unwrap();
+            ensure_runtimes(state, &["n1", "n2"], ("n1", &first))
+                .await
+                .unwrap();
+            assert_eq!(prepared(), ["n1", "n2"], "neither is this order");
+            db::order_transports::pin(&first, "n1", Some(transport))
+                .await
+                .unwrap();
+            ensure_runtimes(state, &["n1", "n2"], ("n1", &first))
+                .await
+                .unwrap();
+            assert!(prepared().is_empty());
+        }
+    }));
+}
