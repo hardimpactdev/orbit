@@ -13,19 +13,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU16;
+use std::sync::Arc;
 use std::time::Duration;
 
 use orbit_proto::firewall::exposure::{
     ADMIN_SET, Destination, Exposure, Path, Protocol, Source, Zone,
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
-use orbit_proto::{BUS_ROLE, FIREWALL_STRICT_CAPABILITY, HUB_ROLE, MAILPIT_SMTP_PORT, is_hub_role};
+use orbit_proto::{BUS_ROLE, HUB_ROLE, MAILPIT_SMTP_PORT, is_hub_role};
 
 use super::HubPorts;
 use crate::AppState;
 use crate::db::clusters::Cluster;
 use crate::db::databases::Network;
-use crate::db::websockets::{NodeRecord, UnresolvedListener};
+use crate::db::websockets::{ListenerUse, NodeRecord, UnresolvedListener};
 use crate::db::{self, Node, sql};
 use crate::operations::attach::{REVERB_PORT, listener_for};
 use crate::operations::{JobError, db_err};
@@ -214,6 +215,7 @@ pub(super) struct Fleet {
     pub removing: BTreeSet<String>,
     pub clusters: Vec<Cluster>,
     pub departing: Vec<(String, i64)>,
+    pub vpn: Option<db::vpn::Settings>,
 }
 
 impl Fleet {
@@ -229,6 +231,7 @@ impl Fleet {
             removing: db::vpn::removing_nodes().await?,
             clusters,
             departing: db::clusters::departing_nodes().await?,
+            vpn: db::vpn::settings().await?,
         })
     }
 }
@@ -250,8 +253,8 @@ pub struct Records {
     every_listener: Vec<NodeRecord>,
     /// The roles that were active on a node once ([`Self::holds`]).
     served: BTreeSet<(String, String)>,
-    /// The nodes that run an Instance, or its workers, with a websocket app, and the listener each was given last.
-    reverb_uses: BTreeSet<(String, Option<String>)>,
+    /// The nodes that run a side of an Instance with a websocket app.
+    listener_uses: BTreeSet<ListenerUse>,
     unresolved: Vec<UnresolvedListener>,
     conn_servers: BTreeSet<String>,
     ports: HubPorts,
@@ -286,7 +289,7 @@ impl Records {
         fleet: Fleet,
         extensions: Vec<(&'static str, orbit_extension::NodeExposure)>,
     ) -> db::Result<Self> {
-        let names = match db::vpn::settings().await? {
+        let names = match &fleet.vpn {
             Some(vpn) => {
                 let serving = crate::vpn_zone::serving(
                     state.serving_node.as_deref(),
@@ -409,18 +412,6 @@ impl Records {
                 .iter()
                 .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
                 .collect::<db::Result<_>>()?;
-        let reverb_uses = sql(
-            "SELECT n.name, l.name FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id
-                 JOIN nodes n ON n.id = i.node LEFT JOIN nodes l ON l.id = t.listener_node
-             UNION
-             SELECT n.name, l.name FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id
-                 JOIN nodes n ON n.id = i.worker_node LEFT JOIN nodes l ON l.id = t.worker_listener_node",
-        )?
-        .select()
-        .await?
-        .iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
-        .collect::<db::Result<_>>()?;
         Ok(Self {
             fleet,
             hub: crate::access::hub_node(state).await?,
@@ -433,7 +424,7 @@ impl Records {
             listeners: db::websockets::node_records().await?,
             every_listener: db::websockets::every_node_record().await?,
             served,
-            reverb_uses,
+            listener_uses: db::websockets::listener_uses().await?,
             unresolved: db::websockets::unresolved_listeners().await?,
             conn_servers: db::conn::list_node_env_summaries()
                 .await?
@@ -564,13 +555,16 @@ impl Records {
         }
     }
 
-    /// The zone in which `node` answers at `address`.
-    fn zone(node: &Node, address: &str) -> Zone {
-        if node.lan_ip.as_deref() == Some(address) && node.wireguard_ip.as_deref() != Some(address)
-        {
-            Zone::ClusterLan
+    /// The zone in which `node` answers at `address` now. None when it is no address of the node, or no longer: a record can
+    /// keep the one from before the node got another, and that opens nothing anywhere else.
+    fn zone(node: &Node, address: &str) -> Option<Zone> {
+        let is = |own: Option<&str>| own == Some(address);
+        if is(node.wireguard_ip.as_deref()) {
+            Some(Zone::Wireguard)
+        } else if is(node.lan_ip.as_deref()) {
+            Some(Zone::ClusterLan)
         } else {
-            Zone::Wireguard
+            None
         }
     }
 
@@ -664,7 +658,7 @@ impl Records {
             node: node.name.clone(),
             consumer: Some(route_node.to_owned()),
             service: PROCESS.into(),
-            zone: Self::zone(node, &at),
+            zone: Self::zone(node, &at)?,
             port,
             protocol: Protocol::Tcp,
             path: Path::Docker,
@@ -867,12 +861,18 @@ fn databases(records: &Records, node: &Node) -> Vec<Entry> {
                 Network::Wireguard => &server.address,
                 Network::Lan => &server.lan_address,
             };
-            let Some(address) = address else { continue };
+            let zone = address.as_deref().and_then(|at| Records::zone(node, at));
+            // Attached over the LAN is never a way in over WireGuard.
+            let Some(zone) =
+                zone.filter(|zone| used.network == Network::Wireguard || *zone == Zone::ClusterLan)
+            else {
+                continue;
+            };
             let opening = Opening {
                 node: node.name.clone(),
                 consumer: Some(used.consumer.clone()),
                 service: DATABASE.into(),
-                zone: Records::zone(node, address),
+                zone,
                 port: server.port,
                 protocol: Protocol::Tcp,
                 path: Path::Docker,
@@ -888,11 +888,14 @@ fn databases(records: &Records, node: &Node) -> Vec<Entry> {
 fn processes(records: &Records, node: &Node) -> Vec<Entry> {
     let mut out = Vec::new();
     for used in records.service_uses.iter().filter(|u| u.node == node.name) {
+        let Some(zone) = Records::zone(node, &used.address) else {
+            continue;
+        };
         let opening = Opening {
             node: node.name.clone(),
             consumer: Some(used.consumer.clone()),
             service: PROCESS.into(),
-            zone: Records::zone(node, &used.address),
+            zone,
             port: used.port,
             protocol: Protocol::Tcp,
             path: Path::Docker,
@@ -941,31 +944,28 @@ fn mail(holder: &str, sender: &str) -> Opening {
     }
 }
 
-/// Reverb's private listener: for the nodes whose Instances attach a websocket app and pick this one, and for those whose
-/// Instances were given it, as long as it may run. No Instance picks a listener whose role is being removed or failed to go.
+/// Reverb's private listener: for the nodes whose Instances were given it, as long as it may run, and for those whose Instances
+/// pick it with their next change. No Instance picks a listener whose role is being removed or failed to go, and nobody knows
+/// what a side picks whose listener is unresolved.
 fn reverb(records: &Records, node: &Node) -> Vec<Entry> {
-    let uses = records.reverb_uses.iter().filter_map(|(consumer, bound)| {
-        let picked = listener_for(consumer, &records.listeners)
-            .filter(|listener| listener.node == node.name)
-            .map(|listener| listener.address.as_str());
-        let address = picked.or_else(|| {
-            let bound = bound.as_ref() == Some(&node.name) && records.holds(node, "websocket");
-            let of = |listener: &&NodeRecord| listener.node == node.name;
-            let recorded = records.every_listener.iter().find(of);
-            // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
-            bound.then(|| recorded.map_or(node.host.as_str(), |listener| listener.address.as_str()))
-        })?;
+    let given = records.holds(node, "websocket");
+    let recorded = records.every_listener.iter().find(|l| l.node == node.name);
+    // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
+    let address = recorded.map_or(node.host.as_str(), |listener| listener.address.as_str());
+    let Some(zone) = Records::zone(node, address) else {
+        return Vec::new();
+    };
+    let has = |used: &&ListenerUse| {
+        let picks = || listener_for(&used.consumer, &records.listeners);
+        given && used.given.as_ref() == Some(&node.name)
+            || used.picks && picks().is_some_and(|listener| listener.node == node.name)
+    };
+    let uses = records.listener_uses.iter().filter(has).map(|used| {
         let opening = Opening {
-            consumer: Some(consumer.clone()),
-            ..everyone(
-                &node.name,
-                REVERB,
-                Records::zone(node, address),
-                REVERB_PORT,
-                Protocol::Tcp,
-            )
+            consumer: Some(used.consumer.clone()),
+            ..everyone(&node.name, REVERB, zone, REVERB_PORT, Protocol::Tcp)
         };
-        Some((opening, record("websocket listener")))
+        (opening, record("websocket listener"))
     });
     uses.collect()
 }
@@ -1070,15 +1070,19 @@ pub async fn supervise(state: AppState) {
         match changed(&state).await {
             Ok((records, nodes)) => {
                 failed = None;
-                if records.unresolved != unresolved {
-                    unresolved = records.unresolved;
+                // A running Operation may still settle the side it put in doubt.
+                let lasting = |side: &&UnresolvedListener| !side.running;
+                let now: Vec<_> = records.unresolved.iter().filter(lasting).cloned().collect();
+                if now != unresolved {
+                    unresolved = now;
                     for side in &unresolved {
                         tracing::warn!(instance = side.instance_id, side = side.side, node = %side.consumer, "no record tells which websocket listener the Instance was given: deploy it before a node gets strict access");
                     }
                 }
+                let records = Arc::new(records);
                 for node in nodes {
-                    let state = state.clone();
-                    laravel::task::spawn(async move { bring(&state, &node).await });
+                    let (state, records) = (state.clone(), Arc::clone(&records));
+                    laravel::task::spawn(async move { bring(&state, &node, &records).await });
                 }
             }
             Err(error) => {
@@ -1094,32 +1098,27 @@ pub async fn supervise(state: AppState) {
 /// One turn of [`supervise`], which waits for every node.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn refresh(state: &AppState) {
-    if let Ok((_, nodes)) = changed(state).await {
-        futures::future::join_all(nodes.iter().map(|node| bring(state, node))).await;
+    if let Ok((records, nodes)) = changed(state).await {
+        let brought = nodes.iter().map(|node| bring(state, node, &records));
+        futures::future::join_all(brought).await;
     }
 }
 
-/// The records, and the connected nodes whose content differs from what the Hub numbered last, or that did not take that. A
-/// node that is away gets it with its next report.
+/// The records, read once for the whole turn, and the connected nodes that need another delivery by them. A node that is away
+/// gets it with its next report.
 async fn changed(state: &AppState) -> Result<(Records, Vec<String>), JobError> {
     let records = Records::load(state, None).await?;
     let nodes = records.fleet.nodes.iter().filter(|node| {
         state.presence.is_online(&node.name)
-            && super::snapshot::takes(state, node)
-            && state
-                .node_states
-                .known_roles(&node.name)
-                .supports(FIREWALL_STRICT_CAPABILITY)
             && !records.fleet.removing.contains(&node.name)
-            && (super::snapshot::outdated(node, &records)
-                || super::snapshot::outstanding(state, node))
+            && super::snapshot::due(state, node, &records)
     });
     let nodes = nodes.map(|node| node.name.clone()).collect();
     Ok((records, nodes))
 }
 
-async fn bring(state: &AppState, node: &str) {
-    if let Err(error) = super::snapshot::deliver_when_free(state, node).await {
+async fn bring(state: &AppState, node: &str, records: &Records) {
+    if let Err(error) = super::snapshot::deliver_when_free(state, node, records).await {
         tracing::warn!(%node, code = error.code(), %error, "the node's changed firewall waits for another try");
     }
 }

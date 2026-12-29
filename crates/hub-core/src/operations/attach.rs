@@ -25,7 +25,7 @@ use orbit_proto::production::ReleaseRole;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{JobResult, db_err, require_online, send_step};
+use super::{JobResult, db_err, require_online};
 use crate::{
     AppState,
     db::{
@@ -504,7 +504,8 @@ pub async fn bind_listener(
     wdb::bind(instance_id, side, &listener_in(node, access).await?).await
 }
 
-/// Records that the container of `side` on `node` may have taken `access`: its order failed, which can be before or after that.
+/// Records, before the order that carries it, that the container of `side` on `node` may take `access`. The order can be lost
+/// after the node carried it out, and this Hub can stop before it knows.
 pub async fn doubt_listener(
     instance_id: i64,
     side: wdb::Side,
@@ -514,12 +515,8 @@ pub async fn doubt_listener(
     wdb::doubt(instance_id, side, &listener_in(node, access).await?).await
 }
 
-/// Whether the node's answer says that a container took the access. A production Instance without a release has none yet.
-fn took_access(answer: &Value) -> bool {
-    answer["environment"]["status"] != "deferred"
-}
-
-/// [`bind_listener`], for a node's `answer` to an order that carried `access`.
+/// [`bind_listener`], for a node's `answer` to an order that carried `access`. A production Instance without a release has no
+/// container yet, and so no listener.
 async fn bind_answered(
     instance_id: i64,
     side: wdb::Side,
@@ -527,13 +524,14 @@ async fn bind_answered(
     access: &Value,
     answer: &Value,
 ) -> crate::db::Result<()> {
-    if took_access(answer) {
-        bind_listener(instance_id, side, node, access).await?;
+    if answer["environment"]["status"] == "deferred" {
+        return wdb::bind(instance_id, side, &wdb::Binding::None).await;
     }
-    Ok(())
+    bind_listener(instance_id, side, node, access).await
 }
 
-/// Sends `instance.connection_environment` with `access` as the step `step`, for the container of `side` on `node`.
+/// Sends `instance.connection_environment` with `access` as the step `step`, for the container of `side` on `node`, and records
+/// the listener it has then.
 async fn send_access(
     state: &AppState,
     (instance_id, side): (i64, wdb::Side),
@@ -543,13 +541,61 @@ async fn send_access(
     params: Value,
 ) -> JobResult {
     let kind = action::INSTANCE_CONNECTION_ENVIRONMENT;
-    let answer = send_step(state, node, kind, step, params).await;
-    if answer.is_err() {
-        doubt_listener(instance_id, side, node, access)
-            .await
-            .map_err(db_err)?;
+    let id = super::step_order_id(kind, step);
+    doubt_listener(instance_id, side, node, access)
+        .await
+        .map_err(db_err)?;
+    match super::send_order_receipt_outcome(state, node, kind, params, id).await? {
+        super::OrderReceiptOutcome::Receipt(receipt) => {
+            let answer = receipt.into_result()?;
+            bind_answered(instance_id, side, node, access, &answer)
+                .await
+                .map_err(db_err)?;
+            Ok(answer)
+        }
+        // The node says that it never started.
+        super::OrderReceiptOutcome::FencedPreStart => {
+            wdb::keep(instance_id, side).await.map_err(db_err)?;
+            Err(orbit_proto::rpc::cancelled())
+        }
     }
-    answer
+}
+
+/// Gives the worker's live release the access that the Instance has now, and records its listener. For a release that comes back
+/// with the access of its own time.
+pub async fn refresh_worker(
+    state: &AppState,
+    i: &Instance,
+    worker_node: &str,
+    step: &str,
+) -> Result<(), super::JobError> {
+    let access = current_access_for_node(i, worker_node, &state.domain_suffix)
+        .await
+        .map_err(db_err)?;
+    let change = access_only(i, access).await?;
+    let params = change.params_for(&i.environment, &change.access, Some(ReleaseRole::Worker));
+    let worker = (i.id, wdb::Side::Worker);
+    send_access(state, worker, worker_node, &change.access, step, params)
+        .await
+        .map(drop)
+}
+
+/// A change of the Instance that sets its `access` and leaves its environment alone.
+async fn access_only(i: &Instance, access: Value) -> Result<Change, super::JobError> {
+    let application = super::instances::application_of(i.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
+    Ok(Change {
+        instance_id: i.id,
+        node: i.node.clone(),
+        production: i.is_production(),
+        application,
+        set: Map::new(),
+        forget: Vec::new(),
+        access,
+        restore_autostart: false,
+    })
 }
 
 impl Change {
@@ -699,10 +745,6 @@ pub async fn rebind_websocket(
     step: &str,
 ) -> JobResult {
     require_online(state, &i.node).await?;
-    let application = super::instances::application_of(i.id)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
     let prefixes: Vec<_> = ddb::targets(i.id)
         .await
         .map_err(db_err)?
@@ -720,16 +762,7 @@ pub async fn rebind_websocket(
             &services,
         )
     };
-    let change = Change {
-        instance_id: i.id,
-        node: i.node.clone(),
-        production: i.is_production(),
-        application,
-        set: Map::new(),
-        forget: Vec::new(),
-        access: access_on(&i.node),
-        restore_autostart: false,
-    };
+    let change = access_only(i, access_on(&i.node)).await?;
     let (web, worker) = ((i.id, wdb::Side::Web), (i.id, wdb::Side::Worker));
     if let Some(worker_node) = i.worker_node.as_deref() {
         require_online(state, worker_node).await?;
@@ -746,13 +779,10 @@ pub async fn rebind_websocket(
         let web_params = change.params_for(&i.environment, &web_access, Some(ReleaseRole::Web));
         let web_step = format!("{step}-web");
         let web_out = send_access(state, web, &i.node, &web_access, &web_step, web_params).await?;
-        bind_answered(i.id, wdb::Side::Web, &i.node, &web_access, &web_out)
-            .await
-            .map_err(db_err)?;
         let worker_params =
             change.params_for(&i.environment, &worker_access, Some(ReleaseRole::Worker));
         let worker_step = format!("{step}-worker");
-        let worker_out = send_access(
+        send_access(
             state,
             worker,
             worker_node,
@@ -761,23 +791,10 @@ pub async fn rebind_websocket(
             worker_params,
         )
         .await?;
-        bind_answered(
-            i.id,
-            wdb::Side::Worker,
-            worker_node,
-            &worker_access,
-            &worker_out,
-        )
-        .await
-        .map_err(db_err)?;
         return Ok(web_out);
     }
     let params = change.params(&i.environment);
-    let out = send_access(state, web, &i.node, &change.access, step, params).await?;
-    bind_answered(i.id, wdb::Side::Web, &i.node, &change.access, &out)
-        .await
-        .map_err(db_err)?;
-    Ok(out)
+    send_access(state, web, &i.node, &change.access, step, params).await
 }
 
 /// Runs the change on the node, then records it with `record` and stores the keys in one transaction. Answers the node's
@@ -871,10 +888,6 @@ where
             change.params_for(&current.environment, &web_access, Some(ReleaseRole::Web)),
         )
         .await?;
-        // The worker's order can fail when the web side already has its new access.
-        bind_answered(id, wdb::Side::Web, &web_node, &web_access, &web_out)
-            .await
-            .map_err(db_err)?;
         let worker_out = send_access(
             &state,
             (id, wdb::Side::Worker),

@@ -10,8 +10,11 @@ use laravel::db::Transaction;
 ///   are not `active` when this runs, the Operations tell: the last one that says whether the role ran decides.
 /// - `websocket_app_targets.listener_node` and `worker_listener_node`: the listener that the Instance's web and worker side
 ///   were last given. It can be one that no new attachment chooses any more. NULL before a container got one.
-/// - `websocket_unresolved_listeners`: the sides whose listener nothing on record tells (`db::listener_history`). The next
-///   change that gives the side its access settles it. No node may get strict access before that.
+/// - `websocket_unresolved_listeners`: the sides whose listener nothing on record tells for certain (`db::listener_history`), or
+///   that an order may have changed, with the Operation that sent it. The next change that surely gives the side its access
+///   settles it. No node may get strict access before that.
+/// - `websocket_unattached_listeners`: the listener that a side surely has while no attachment is on record, because the first
+///   one failed after that side took it.
 ///
 /// Additive only: a Hub rolled back to the previous release ignores all of it.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
@@ -25,20 +28,27 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             PRIMARY KEY (node, role),
             FOREIGN KEY (node, role) REFERENCES node_roles (node, role) ON DELETE CASCADE ON UPDATE CASCADE
         )",
-        // An install or a converge that succeeded, a removal that says the role was `active` before it, and a relocation to
-        // the node leave it there. A removal that succeeded and a relocation from the node take it away. A role that is being
-        // removed ran before, unless all that is on record is an install that failed.
+        // An install that succeeded, a converge that left the role in order on this node, a removal that says the role was
+        // `active` before it, and a relocation to the node leave it there. A removal that succeeded and a relocation from the
+        // node take it away. A role that is being removed ran before, unless all that is on record is an install that failed.
+        //
+        // A converge of one node or of many names each node's outcome in `nodes`, by the name it had, also when another node
+        // failed. A role is in `roles` when it was converged, and in `unchanged` when it was in order already.
         "INSERT INTO node_roles_served (node, role)
          SELECT r.node, r.role FROM node_roles r JOIN nodes n ON n.id = r.node
          WHERE r.status = 'active' OR COALESCE((
              SELECT CASE o.kind
                  WHEN 'node.role_remove' THEN o.status <> 'succeeded'
+                 WHEN 'node.converge' THEN 1
                  ELSE o.node = r.node END
              FROM operations o
              WHERE o.status = 'succeeded' AND o.kind = 'node.add' AND o.node = r.node
                    AND EXISTS (SELECT 1 FROM json_each(o.params, '$.roles') j WHERE j.value = r.role)
-                OR o.status = 'succeeded' AND o.kind = 'node.converge' AND o.node = r.node AND json_valid(o.result)
-                   AND json_extract(o.result, '$.roles.\"' || r.role || '\".status') IN ('converged', 'unchanged')
+                OR o.kind = 'node.converge' AND julianday(o.created_at) >= julianday(n.created_at) AND EXISTS (
+                   SELECT 1 FROM json_each(CASE WHEN json_valid(o.result) THEN o.result ELSE '{}' END, '$.nodes') e
+                   WHERE e.key = n.name AND e.type = 'object' AND (
+                       json_extract(e.value, '$.roles.\"' || r.role || '\".status') IN ('converged', 'unchanged')
+                       OR EXISTS (SELECT 1 FROM json_each(e.value, '$.unchanged') u WHERE u.value = 'role:' || r.role)))
                 OR json_extract(o.params, '$.role') = r.role AND (
                    o.status = 'succeeded' AND o.kind = 'node.role_add' AND o.node = r.node
                    OR o.status = 'succeeded' AND o.kind = 'node.role_relocate'
@@ -54,8 +64,15 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "ALTER TABLE websocket_app_targets ADD COLUMN listener_node TEXT REFERENCES nodes (id) ON DELETE SET NULL",
         "ALTER TABLE websocket_app_targets ADD COLUMN worker_listener_node TEXT REFERENCES nodes (id) ON DELETE SET NULL",
         "CREATE TABLE websocket_unresolved_listeners (
-            instance_id INTEGER NOT NULL REFERENCES websocket_app_targets (instance_id) ON DELETE CASCADE,
+            instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
             side TEXT NOT NULL CHECK (side IN ('web', 'worker')),
+            operation_id TEXT,
+            PRIMARY KEY (instance_id, side)
+        )",
+        "CREATE TABLE websocket_unattached_listeners (
+            instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
+            side TEXT NOT NULL CHECK (side IN ('web', 'worker')),
+            listener_node TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
             PRIMARY KEY (instance_id, side)
         )",
     ] {

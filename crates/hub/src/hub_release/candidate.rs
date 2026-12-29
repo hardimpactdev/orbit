@@ -481,7 +481,7 @@ mod tests {
     /// [`schema`] after a switch back, without what the upgrade only added on top of the identities: the previous Hub ignores
     /// the transports of the orders and what strict access needs, and the next upgrade still finds them.
     fn returned(database: &Path) -> Vec<String> {
-        const ACCESS: [&str; 8] = [
+        const ACCESS: [&str; 10] = [
             "node_roles_served.",
             "index sqlite_autoindex_node_roles_served_1 ",
             "nodes.firewall_access ",
@@ -490,6 +490,8 @@ mod tests {
             "websocket_app_targets.worker_listener_node ",
             "websocket_unresolved_listeners.",
             "index sqlite_autoindex_websocket_unresolved_listeners_1 ",
+            "websocket_unattached_listeners.",
+            "index sqlite_autoindex_websocket_unattached_listeners_1 ",
         ];
         let (transports, known): (Vec<_>, Vec<_>) =
             schema(database).into_iter().partition(|line| {

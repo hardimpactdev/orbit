@@ -71,6 +71,22 @@ pub struct Attempts {
     took: Arc<Mutex<HashMap<String, Applied>>>,
     /// Counts the settled rule changes; a job whose answer was lost watches it.
     settled: Arc<watch::Sender<u64>>,
+    /// How long a node that did not take a revision is left alone the first time.
+    pub(super) first_wait: Duration,
+}
+
+/// The wait after the first try, unless a test says otherwise.
+const FIRST_WAIT: Duration = if cfg!(any(test, feature = "test-fixtures")) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(10)
+};
+
+/// How long to leave a node alone after `tries` deliveries of one revision that it did not take: `first`, then twice as long each
+/// time, up to five minutes.
+fn wait(first: Duration, tries: u32) -> Duration {
+    let longer = 2u32.pow(tries.saturating_sub(1).min(5));
+    (first * longer).min(Duration::from_mins(5))
 }
 
 #[derive(Clone)]
@@ -82,23 +98,13 @@ struct Attempt {
     tries: u32,
 }
 
-impl Attempt {
-    /// How long to leave the node alone after this one.
-    fn wait(&self) -> Duration {
-        #[cfg(any(test, feature = "test-fixtures"))]
-        let first = Duration::ZERO;
-        #[cfg(not(any(test, feature = "test-fixtures")))]
-        let first = Duration::from_secs(10);
-        (first * 2u32.pow(self.tries.saturating_sub(1).min(5))).min(Duration::from_mins(5))
-    }
-}
-
 impl Default for Attempts {
     fn default() -> Self {
         Self {
             tried: Arc::default(),
             took: Arc::default(),
             settled: Arc::new(watch::Sender::new(0)),
+            first_wait: FIRST_WAIT,
         }
     }
 }
@@ -362,19 +368,35 @@ pub async fn deliver(state: &AppState, node: &str) -> JobResult {
     queue.deliver(None).await
 }
 
-/// [`deliver`], unless another sender is at work on `node`, a rule change waits for its answer, or the node holds something this
-/// Hub never sent it: those are not this caller's, which tries again soon.
-pub(super) async fn deliver_when_free(state: &AppState, node: &str) -> Result<(), JobError> {
+/// Whether `node` needs a delivery by `records`: its agent takes exposures and has others, or it did not take a revision, of
+/// which every agent that takes snapshots is told again.
+pub(super) fn due(state: &AppState, node: &db::Node, records: &Records) -> bool {
+    let known = state.node_states.known_roles(&node.name);
+    let exposes = known.supports(FIREWALL_STRICT_CAPABILITY);
+    takes(state, node) && (exposes && outdated(node, records) || outstanding(state, node))
+}
+
+/// [`deliver`] by `records`, which one turn read for all nodes, unless another sender is at work on `node`, or was since they were
+/// read: what it numbered can be from later records, and these must not come after it. The next turn looks again.
+pub(super) async fn deliver_when_free(
+    state: &AppState,
+    node: &str,
+    records: &Records,
+) -> Result<(), JobError> {
     let Ok(claim) = state.locks.try_claim([Queue::key(node)]) else {
         return Ok(());
     };
     let queue = Queue {
         state,
         node,
+        records: Some(records),
         _claim: claim,
     };
     let record = queue.record().await?;
-    if takes(state, &record) && record.firewall.change.is_none() && !record.firewall.conflict {
+    let same = records
+        .node(node)
+        .is_some_and(|read| read.firewall == record.firewall);
+    if same && due(state, &record, records) {
         queue.deliver(None).await?;
     }
     Ok(())
@@ -400,9 +422,10 @@ pub(super) fn outstanding(state: &AppState, node: &db::Node) -> bool {
     let reported = state.node_states.latest(&node.name);
     let reported = reported.and_then(|report| report.firewall?.applied);
     let holds = reported == Some(wanted) || attempts.took(&node.name) == Some(wanted);
-    let due = attempts
-        .last(&node.name)
-        .is_some_and(|last| last.revision == wanted.revision && last.at.elapsed() >= last.wait());
+    let due = attempts.last(&node.name).is_some_and(|last| {
+        last.revision == wanted.revision
+            && last.at.elapsed() >= wait(attempts.first_wait, last.tries)
+    });
     numbered.change.is_none() && !numbered.conflict && !holds && due
 }
 
@@ -489,7 +512,7 @@ pub async fn current(state: &AppState, node: &db::Node) -> Result<bool, JobError
     if node.firewall.change.is_some() || rules.iter().any(|rule| rule.held.is_none()) {
         return Ok(false);
     }
-    let content = content(state, &node.name, &rules, None, None).await?;
+    let content = content(state, &node.name, &rules, None, None, None).await?;
     Ok(node.firewall.names(&content))
 }
 
@@ -519,6 +542,7 @@ pub(crate) fn reported(state: &AppState, node: &db::Node) {
         let queue = Queue {
             state: &state,
             node: &node,
+            records: None,
             _claim: claim,
         };
         let done = if rolled_back {
@@ -536,6 +560,8 @@ pub(crate) fn reported(state: &AppState, node: &db::Node) {
 pub struct Queue<'a> {
     state: &'a AppState,
     node: &'a str,
+    /// What the snapshot is built from. None reads the records as they are then.
+    records: Option<&'a Records>,
     _claim: Claim,
 }
 
@@ -556,6 +582,7 @@ impl<'a> Queue<'a> {
         Ok(Self {
             state,
             node,
+            records: None,
             _claim: claim,
         })
     }
@@ -664,7 +691,7 @@ impl<'a> Queue<'a> {
             ..change.clone()
         });
         let change = change.as_ref();
-        let mut snapshot = content(self.state, self.node, &rules, change, planned).await?;
+        let mut snapshot = self.content(&rules, change, planned).await?;
         snapshot.revision = match numbered.wanted {
             Some(wanted) if !conflict && numbered.names(&snapshot) => wanted.revision,
             wanted => {
@@ -696,6 +723,15 @@ impl<'a> Queue<'a> {
         Ok(Some(snapshot))
     }
 
+    async fn content(
+        &self,
+        rules: &[fdb::Rule],
+        change: Option<&Change>,
+        planned: Option<Cluster>,
+    ) -> Result<Snapshot, JobError> {
+        content(self.state, self.node, rules, change, planned, self.records).await
+    }
+
     /// Whether the Hub wants other content than what it numbered last, so that it needs a new number.
     async fn differs(
         &self,
@@ -704,7 +740,7 @@ impl<'a> Queue<'a> {
         change: Option<&Change>,
         planned: Option<Cluster>,
     ) -> Result<bool, JobError> {
-        let content = content(self.state, self.node, rules, change, planned).await?;
+        let content = self.content(rules, change, planned).await?;
         Ok(!numbered.names(&content))
     }
 
@@ -993,13 +1029,14 @@ fn wire(rule: &fdb::Rule) -> Result<FirewallRule, JobError> {
 /// What the Hub decides about `node`, not numbered yet: the rules the last acknowledged snapshot held, with `change`
 /// carried out, the transport ports and the node's Cluster LAN peers, with `planned` in place of that Cluster's record. An
 /// agent that can render strict access is told which access the node has, its LAN address, and the source sets and exposures
-/// that a legacy node ignores. One that keeps grants is told the addresses its peers dial.
+/// that a legacy node ignores. One that keeps grants is told the addresses its peers dial. `read` is what a caller read already.
 async fn content(
     state: &AppState,
     node: &str,
     rules: &[fdb::Rule],
     change: Option<&Change>,
     planned: Option<Cluster>,
+    read: Option<&Records>,
 ) -> Result<Snapshot, JobError> {
     let rules = rules
         .iter()
@@ -1010,23 +1047,29 @@ async fn content(
         .map(wire)
         .collect::<Result<Vec<_>, _>>()?;
     let ports = state.firewall_ports.transport();
-    let listen_port = match db::vpn::settings().await.map_err(db_err)? {
+    let known = state.node_states.known_roles(node);
+    // Any other agent refuses a member it does not know, so its table waits for none of the records that give one.
+    let strict = known.supports(FIREWALL_STRICT_CAPABILITY);
+    let (records, fleet);
+    let (records, fleet) = match read {
+        Some(read) => (strict.then_some(read), &read.fleet),
+        None if strict => {
+            records = Records::load(state, planned).await?;
+            (Some(&records), &records.fleet)
+        }
+        None => {
+            fleet = Fleet::load(planned).await.map_err(db_err)?;
+            (None, &fleet)
+        }
+    };
+    let listen_port = match &fleet.vpn {
         Some(settings) => settings.listen_port,
         None => ports
             .wireguard
             .map_or(super::DEFAULT_WIREGUARD_PORT, NonZeroU16::get),
     };
-    let known = state.node_states.known_roles(node);
-    // Any other agent refuses a member it does not know, so its table waits for none of the records that give one.
-    let strict = known.supports(FIREWALL_STRICT_CAPABILITY);
-    let (fleet, records) = if strict {
-        let records = Records::load(state, planned).await?;
-        (records.fleet.clone(), Some(records))
-    } else {
-        (Fleet::load(planned).await.map_err(db_err)?, None)
-    };
     // The others no longer admit a node that is leaving; its own firewall stays as it is until it is gone.
-    let mut nodes = fleet.nodes;
+    let mut nodes = fleet.nodes.clone();
     nodes.retain(|n| n.name == node || !fleet.removing.contains(&n.name));
     let cluster_lan = cluster_lan_allows(&nodes, &fleet.clusters, &fleet.departing, listen_port)
         .remove(node)
@@ -1035,7 +1078,7 @@ async fn content(
     // forgets it and reports another digest for the same revision. The port is fixed, so the `bus` node knows it anyway.
     let ports = TransportPorts { bus: None, ..ports };
     let mut snapshot = Snapshot::new(0, rules, ports, cluster_lan);
-    if let Some(records) = &records
+    if let Some(records) = records
         && let Some(record) = records.node(node)
     {
         derive(&mut snapshot, record, records);

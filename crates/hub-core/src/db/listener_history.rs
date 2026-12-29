@@ -257,14 +257,16 @@ impl Did {
     }
 }
 
-/// An attached Instance.
+/// An Instance that attaches an app, or whose first attachment failed on the way.
 #[derive(Debug)]
 struct Attached {
     instance: i64,
+    /// The attachment is on record.
+    recorded: bool,
     since: DateTime<Utc>,
     node: String,
     worker: Option<String>,
-    /// A production Instance whose first release has yet to serve: it has no container.
+    /// A production Instance without a release on record.
     unreleased: bool,
     production: bool,
 }
@@ -322,23 +324,39 @@ impl Evidence {
     fn given(&self, attached: &Attached, side: Side) -> BTreeSet<Listener> {
         let id = attached.instance;
         let mut consumer = match (side, &attached.worker) {
-            _ if attached.unreleased => return BTreeSet::from([None]),
             (Side::Web, _) => attached.node.as_str(),
             (Side::Worker, Some(worker)) => worker,
             (Side::Worker, None) => return BTreeSet::from([None]),
         };
+        let ours = |did: &&Did| did.span.1 >= attached.since && did.names_instance(id);
         let mut out = BTreeSet::new();
+        if attached.unreleased {
+            // Without a release there is no container. One that ran may serve all the same, when its readback was lost.
+            out.insert(None);
+            let released = |did: &Did| {
+                [kinds::instances::DEPLOY, kinds::INSTANCE_ROLLBACK].contains(&did.kind.as_str())
+            };
+            if !self.did.iter().filter(ours).any(released) {
+                return out;
+            }
+        }
+        // A change of an Instance without an attachment gave it none, except for the attachment itself.
+        let picks = |did: &Did, consumer: &str| {
+            if attached.recorded || did.kind == attach::kind::WEBSOCKET_ADD {
+                self.picks(consumer, &self.roles(did.span))
+            } else {
+                BTreeSet::from([None])
+            }
+        };
         // The worker releases that a rollback took out of service. What came before them counts again.
         let mut rolled_back = 0;
-        let ours = |did: &&Did| did.span.1 >= attached.since && did.names_instance(id);
         for did in self.did.iter().filter(ours) {
-            let roles = self.roles(did.span);
             let mut surely = did.succeeded;
             match did.kind.as_str() {
                 attach::kind::WEBSOCKET_REMOVE => {
-                    // The Instance is still attached, so this one failed, or came before the attachment.
                     out.insert(None);
-                    surely = false;
+                    // The Instance is still attached, so this one failed, or came before the attachment.
+                    surely &= !attached.recorded;
                 }
                 attach::kind::WEBSOCKET_ADD
                 | attach::kind::DATABASE_ADD
@@ -350,17 +368,17 @@ impl Evidence {
                     if environment.as_deref() == Some("deferred") {
                         continue;
                     }
-                    out.extend(self.picks(consumer, &roles));
+                    out.extend(picks(did, consumer));
                 }
                 kinds::instances::DEPLOY => {
-                    out.extend(self.picks(consumer, &roles));
+                    out.extend(picks(did, consumer));
                     if surely && rolled_back > 0 {
                         rolled_back -= 1;
                         surely = false;
                     }
                 }
                 kinds::INSTANCE_ROLLBACK if side == Side::Web => {
-                    out.extend(self.picks(consumer, &roles));
+                    out.extend(picks(did, consumer));
                 }
                 // The worker it wakes keeps the listener it had.
                 kinds::INSTANCE_ROLLBACK => {
@@ -368,11 +386,13 @@ impl Evidence {
                     surely = false;
                 }
                 kinds::INSTANCE_TRANSFER if side == Side::Web => {
-                    out.extend(self.picks(consumer, &roles));
+                    out.extend(picks(did, consumer));
                     if !surely {
                         consumer = &did.node;
                     }
                 }
+                // It moves only what is attached.
+                kinds::ROLE_RELOCATE if did.is_for(ROLE) && !attached.recorded => continue,
                 kinds::ROLE_RELOCATE if did.is_for(ROLE) => {
                     let Some((listeners, all)) = self.relocated(attached, side, consumer, did)
                     else {
@@ -383,18 +403,18 @@ impl Evidence {
                 }
                 // A node's Instances that move with their role.
                 kinds::ROLE_RELOCATE if side == Side::Web && !did.is_for("database") => {
-                    out.extend(self.picks(consumer, &roles));
+                    out.extend(picks(did, consumer));
                     if !surely && did.node == consumer {
                         consumer = did.from().unwrap_or(consumer);
                     }
                 }
                 // Not every Instance they name is certain to have taken its access again.
                 kinds::ROLE_RELOCATE | kinds::databases::SERVER_TRANSFER => {
-                    out.extend(self.picks(consumer, &roles));
+                    out.extend(picks(did, consumer));
                     surely = false;
                 }
                 kinds::WEBSOCKET_APP_ROTATE if attached.production => {
-                    out.extend(self.picks(consumer, &roles));
+                    out.extend(picks(did, consumer));
                     surely = false;
                 }
                 _ => continue,
@@ -402,6 +422,11 @@ impl Evidence {
             if surely && rolled_back == 0 {
                 return out;
             }
+        }
+        if !attached.recorded {
+            // Before its first attachment it had none.
+            out.insert(None);
+            return out;
         }
         // No Operation says when it got the one it has, only that it was attached since.
         let since = (attached.since, DateTime::<Utc>::MAX_UTC);
@@ -468,21 +493,27 @@ fn span(row: &Row, started: usize, finished: usize) -> Result<Span> {
 
 async fn attached(tx: &mut Transaction<'_>) -> Result<Vec<Attached>> {
     tx.query(
-        "SELECT t.instance_id, t.created_at, i.node, i.worker_node, i.kind = 'production', i.release_live IS NULL
-         FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id ORDER BY t.instance_id",
+        "SELECT i.id, t.instance_id IS NOT NULL, t.created_at, i.node, i.worker_node, i.kind = 'production', i.release_live IS NULL
+         FROM instances i LEFT JOIN websocket_app_targets t ON t.instance_id = i.id
+         WHERE t.instance_id IS NOT NULL OR EXISTS (
+             SELECT 1 FROM operations o WHERE o.kind = 'instance.websocket_add' AND o.status NOT IN ('succeeded', 'queued')
+                 AND json_valid(o.params) AND json_extract(o.params, '$.instance_id') = i.id)
+         ORDER BY i.id",
     )
     .select()
     .await?
     .iter()
     .map(|row| {
-        let production = row.try_get::<i64>(4)? != 0;
-        let since = super::parse_time(&row.try_get::<String>(1)?);
+        let production = row.try_get::<i64>(5)? != 0;
+        let since = row.try_get::<Option<String>>(2)?;
+        let since = since.and_then(|since| super::parse_time(&since).ok());
         Ok(Attached {
             instance: row.try_get(0)?,
+            recorded: row.try_get::<i64>(1)? != 0,
             since: since.unwrap_or(DateTime::<Utc>::MIN_UTC),
-            node: row.try_get(2)?,
-            worker: row.try_get(3)?,
-            unreleased: production && row.try_get::<i64>(5)? != 0,
+            node: row.try_get(3)?,
+            worker: row.try_get(4)?,
+            unreleased: production && row.try_get::<i64>(6)? != 0,
             production,
         })
     })
@@ -499,8 +530,10 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
              WHERE status <> 'queued' AND json_valid(params) AND (
                  kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
                  OR (kind LIKE 'instance.%' OR kind IN ('websocket.app_rotate', 'database_server.transfer'))
-                    AND (json_type(params, '$.instance_ids') = 'array' OR json_extract(params, '$.instance_id') IN
-                         (SELECT instance_id FROM websocket_app_targets)))
+                    AND (json_type(params, '$.instance_ids') = 'array' OR json_extract(params, '$.instance_id') IN (
+                         SELECT instance_id FROM websocket_app_targets
+                         UNION SELECT json_extract(a.params, '$.instance_id') FROM operations a
+                         WHERE a.kind = 'instance.websocket_add' AND json_valid(a.params))))
              ORDER BY julianday(created_at) DESC, rowid DESC",
         )
         .select()
@@ -612,7 +645,8 @@ fn begin(changes: &mut Vec<Change>, since: DateTime<Utc>) {
     );
 }
 
-/// Records the listener each side of every attached Instance was given, or that nothing on record tells which.
+/// Records the listener each side of every attached Instance was given, or that nothing on record tells which. A side that a
+/// failed first attachment may have left with one is unresolved too.
 pub(crate) async fn recover(tx: &mut Transaction<'_>) -> Result<()> {
     let attached = attached(tx).await?;
     if attached.is_empty() {

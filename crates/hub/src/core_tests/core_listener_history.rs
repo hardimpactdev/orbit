@@ -257,6 +257,41 @@ fn what_no_record_tells_is_unresolved() {
         .execute("UPDATE instances SET release_live = NULL", [])
         .unwrap();
     assert_eq!(given(&path), "- -");
+    // Unless one ran and nobody read back what became of it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let history = [
+        added("b", 1),
+        attached(2),
+        change("instance.deploy", 4, "failed"),
+    ];
+    before(&path, &[("b", "active", 1)], &history);
+    open(&path)
+        .execute("UPDATE instances SET release_live = NULL", [])
+        .unwrap();
+    assert_eq!(given(&path), "? ?");
+}
+
+/// A first attachment that failed left none on record, and maybe a listener on either side. A later change that succeeded took
+/// that away.
+#[test]
+fn a_failed_first_attachment_is_unresolved_until_a_later_change() {
+    let unresolved = |last: Option<Did>| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let mut history = vec![added("b", 1), change("instance.websocket_add", 4, "failed")];
+        history.extend(last);
+        before(&path, &[("b", "active", 1)], &history);
+        open(&path)
+            .execute("DELETE FROM websocket_app_targets", [])
+            .unwrap();
+        start(&path).unwrap();
+        let sides = "SELECT side FROM websocket_unresolved_listeners ORDER BY side";
+        texts(&open(&path), sides).join(" ")
+    };
+    assert_eq!(unresolved(None), "web worker");
+    let deployed = change("instance.deploy", 6, "succeeded");
+    assert_eq!(unresolved(Some(deployed)), "");
 }
 
 /// The whole way: an upgrade after a failed removal, and what the Hub then declares for the retired listener. It keeps the
@@ -319,8 +354,15 @@ fn an_upgrade_after_a_failed_removal_keeps_its_consumers_and_admits_nobody_new()
         attach::bind_listener(2, web, "new", &access).await.unwrap();
         let now = records().await;
         assert_eq!(admits(&now, "a"), ["web", "worker"]);
+        // Nor does it get in to the active one, until a change gives it that for certain.
+        assert_eq!(admits(&now, "b"), ["web", "worker"]);
         let unresolved = now.derive(now.node("a").unwrap()).unresolved;
         assert_eq!((unresolved.len(), unresolved[0].instance_id), (1, 2));
+        let access = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.11"}]});
+        attach::bind_listener(2, web, "new", &access).await.unwrap();
+        let now = records().await;
+        assert_eq!(admits(&now, "a"), ["web", "worker"]);
+        assert_eq!(admits(&now, "b"), ["new", "web", "worker"]);
         laravel::db::default_connection().unwrap().close().await;
     }));
 }

@@ -312,7 +312,9 @@ fn what_builds_on_the_identities_survives_the_way_back() {
          UPDATE websocket_app_targets SET listener_node = (SELECT id FROM nodes WHERE name = 'n1'),
              worker_listener_node = (SELECT id FROM nodes WHERE name = 'n2');
          INSERT INTO websocket_unresolved_listeners (instance_id, side)
-             SELECT instance_id, 'web' FROM websocket_app_targets;",
+             SELECT instance_id, 'web' FROM websocket_app_targets;
+         INSERT INTO websocket_unattached_listeners (instance_id, side, listener_node)
+             SELECT instance_id, 'worker', listener_node FROM websocket_app_targets;",
     )
     .unwrap();
     let rows = |db: &Connection| {
@@ -320,7 +322,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
             db,
             "SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
              UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets
-             UNION ALL SELECT side FROM websocket_unresolved_listeners",
+             UNION ALL SELECT side FROM websocket_unresolved_listeners
+             UNION ALL SELECT listener_node || ' ' || side FROM websocket_unattached_listeners",
         )
     };
     let sound = |db: &Connection| {
@@ -330,7 +333,7 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     drop(db);
     undo(&path);
     let db = open(&path);
-    assert_eq!(rows(&db), ["n1 proof", "n1 n2", "web"]);
+    assert_eq!(rows(&db), ["n1 proof", "n1 n2", "web", "n1 worker"]);
     sound(&db);
     drop(db);
     start(&path).unwrap();
@@ -358,7 +361,7 @@ fn a_failed_role_counts_as_served_only_when_an_operation_shows_that_it_ran() {
     let add = |status| ("node.role_add", "n1", status, "{}");
     let node: Did = ("node.add", "n1", "succeeded", r#"{"roles":["at-start"]}"#);
     let removal = r#"{"previous":"active"}"#;
-    let roles: [(&str, &str, bool, Vec<Did>); 11] = [
+    let roles: [(&str, &str, bool, Vec<Did>); 10] = [
         ("runs", "active", true, vec![]),
         // The node's own enrollment succeeded, and says nothing of a role that came later.
         ("later", "failed", false, vec![node, add("failed")]),
@@ -411,12 +414,6 @@ fn a_failed_role_counts_as_served_only_when_an_operation_shows_that_it_ran() {
                 ),
             ],
         ),
-        (
-            "converged",
-            "failed",
-            true,
-            vec![add("failed"), ("node.converge", "n1", "succeeded", "{}")],
-        ),
         ("never", "failed", false, vec![]),
     ];
     let mut count = 0;
@@ -431,7 +428,7 @@ fn a_failed_role_counts_as_served_only_when_an_operation_shows_that_it_ran() {
                 params["role"] = serde_json::json!(role);
             }
             db.execute(
-                "INSERT INTO operations (id, node, kind, params, status, created_at, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO operations (id, node, kind, params, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 [
                     format!("op-{count}"),
                     (*on).to_owned(),
@@ -439,7 +436,6 @@ fn a_failed_role_counts_as_served_only_when_an_operation_shows_that_it_ran() {
                     params.to_string(),
                     (*status).to_owned(),
                     format!("2026-12-19 00:00:{count:02}+00:00"),
-                    serde_json::json!({"roles": {*role: {"status": "converged"}}}).to_string(),
                 ],
             )
             .unwrap();
@@ -454,6 +450,138 @@ fn a_failed_role_counts_as_served_only_when_an_operation_shows_that_it_ran() {
     let mut expected: Vec<&str> = roles.iter().filter(|r| r.2).map(|r| r.0).collect();
     expected.sort_unstable();
     assert_eq!(served, expected);
+}
+
+/// A converge names each node's outcome in `nodes`, as `operations::converge::finish` stores it: for one node as for many, and
+/// also when another node failed. A role is in `roles` when its node converged it, and in `unchanged` when it was in order.
+#[test]
+fn a_converge_shows_that_a_role_ran_on_its_own_node_alone() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    former(&path);
+    let db = open(&path);
+    let forget = "DELETE FROM migrations WHERE migration = ?1";
+    db.execute(forget, [app::ON_IDENTITIES]).unwrap();
+    db.execute("DELETE FROM node_roles", []).unwrap();
+    let converged = |roles: serde_json::Value, unchanged: serde_json::Value| {
+        json!({"status": "converged", "unchanged": unchanged, "observed_at": null, "roles": roles,
+            "duration_ms": 5})
+    };
+    let role = |role: &str, status: &str| json!({role: {"status": status, "steps": []}});
+    let one = json!({"nodes": {"n1": converged(role("single", "converged"), json!(["role:in-order"]))}, "duration_ms": 6});
+    let many = json!({"nodes": {
+        "n1": converged(role("batch", "unchanged"), json!(["role:batch-order", "tool:apt/jq"])),
+        "n2": converged(role("elsewhere", "converged"), json!(["role:elsewhere-order"])),
+    }, "duration_ms": 6});
+    // The batch failed for the other node.
+    let partly = json!({"nodes": {
+        "n1": converged(role("partly", "converged"), json!([])),
+        "n2": {"status": "failed", "error_code": "action.failed"},
+    }, "duration_ms": 6});
+    let lost = json!({"nodes": {"n1": {"status": "failed", "error_code": "action.failed"}}, "duration_ms": 6});
+    // An earlier node had the name `again`.
+    let earlier = json!({"nodes": {"again": converged(role("former", "converged"), json!([]))}, "duration_ms": 6});
+    let removed = json!({"role": "removed", "previous": "active"});
+    let batch = json!({"nodes": ["n1", "n2"], "full": true});
+    let single = json!({"roles": null, "full": false});
+    for (count, (kind, node, params, status, result, at)) in [
+        (
+            "node.converge",
+            "n1",
+            &single,
+            "succeeded",
+            &one,
+            "2026-12-19 00:00:01+00:00",
+        ),
+        (
+            "node.converge",
+            "*",
+            &batch,
+            "succeeded",
+            &many,
+            "2026-12-19 00:00:02+00:00",
+        ),
+        (
+            "node.converge",
+            "*",
+            &batch,
+            "failed",
+            &partly,
+            "2026-12-19 00:00:03+00:00",
+        ),
+        (
+            "node.converge",
+            "n1",
+            &single,
+            "failed",
+            &lost,
+            "2026-12-19 00:00:04+00:00",
+        ),
+        (
+            "node.converge",
+            "again",
+            &single,
+            "succeeded",
+            &earlier,
+            BEFORE,
+        ),
+        (
+            "node.converge",
+            "n1",
+            &single,
+            "succeeded",
+            &json!({"nodes": {"n1": converged(role("removed", "converged"), json!([]))}}),
+            "2026-12-19 00:00:05+00:00",
+        ),
+        (
+            "node.role_remove",
+            "n1",
+            &removed,
+            "succeeded",
+            &json!({}),
+            "2026-12-19 00:00:06+00:00",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = "INSERT INTO operations (id, node, kind, params, status, created_at, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+        let values = [
+            &format!("op-{count}"),
+            node,
+            kind,
+            &params.to_string(),
+            status,
+            at,
+            &result.to_string(),
+        ];
+        db.execute(row, values).unwrap();
+    }
+    let ran = ["batch", "batch-order", "in-order", "partly", "single"];
+    let never = [
+        "elsewhere",
+        "elsewhere-order",
+        "former",
+        "removed",
+        "unheard",
+    ];
+    for role in ran.iter().chain(&never) {
+        let row =
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES (?1, ?2, 'failed', ?3)";
+        let node = if *role == "former" { "again" } else { "n1" };
+        db.execute(row, [node, role, AT]).unwrap();
+    }
+    db.execute(
+        "UPDATE node_roles SET status = 'removing' WHERE role IN ('single', 'in-order')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    start(&path).unwrap();
+    let served = "SELECT role FROM node_roles_served ORDER BY role";
+    assert_eq!(texts(&open(&path), served), ran);
 }
 
 /// Every row of every table, and every index, view and trigger.

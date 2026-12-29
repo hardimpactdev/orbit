@@ -353,11 +353,22 @@ pub enum Binding {
     /// The one on this node.
     To(String),
     None,
-    /// It has one, and no record tells which. Nobody is let in for it ([`unresolved_listeners`]).
+    /// It has one, and no record tells which ([`unresolved_listeners`]).
     Unresolved,
 }
 
-/// Records which listener the `side` of an attached Instance has now. Nothing for an Instance that attaches no app.
+impl Binding {
+    fn node(&self) -> Option<&str> {
+        match self {
+            Self::To(node) => Some(node),
+            Self::None | Self::Unresolved => None,
+        }
+    }
+}
+
+/// Records which listener the `side` of an Instance has now, for certain: whatever was in doubt about it is settled. While the
+/// Instance has no attachment on record, as during its first one, the listener is kept beside
+/// (`websocket_unattached_listeners`).
 pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
     let update = match side {
         Side::Web => {
@@ -367,54 +378,87 @@ pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()>
             "UPDATE websocket_app_targets SET worker_listener_node = (SELECT id FROM nodes WHERE name = ?2) WHERE instance_id = ?1"
         }
     };
-    let listener = match binding {
-        Binding::To(node) => Some(node.as_str()),
-        Binding::None | Binding::Unresolved => None,
-    };
     crate::db::transaction(async |_| {
         let attached = sql(update)?
             .bind(instance_id)
-            .bind(listener)
+            .bind(binding.node())
             .update()
             .await?;
-        sql("DELETE FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2")?
+        for settled in [
+            "DELETE FROM websocket_unattached_listeners WHERE instance_id = ?1 AND side = ?2",
+            "DELETE FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2",
+        ] {
+            sql(settled)?
+                .bind(instance_id)
+                .bind(side.as_str())
+                .delete()
+                .await?;
+        }
+        match binding {
+            Binding::To(node) if attached == 0 => sql(
+                "INSERT INTO websocket_unattached_listeners (instance_id, side, listener_node)
+                     SELECT ?1, ?2, id FROM nodes WHERE name = ?3",
+            )?
             .bind(instance_id)
             .bind(side.as_str())
-            .delete()
-            .await?;
-        if attached > 0 && *binding == Binding::Unresolved {
-            unresolve(instance_id, side).await?;
+            .bind(node)
+            .statement()
+            .await
+            .map(drop),
+            Binding::Unresolved => unresolve(instance_id, side).await,
+            Binding::To(_) | Binding::None => Ok(()),
         }
-        Ok(())
     })
     .await
 }
 
+/// Notes the Operation that put the side in doubt, unless it was in doubt before.
 async fn unresolve(instance_id: i64, side: Side) -> Result<()> {
-    sql("INSERT INTO websocket_unresolved_listeners (instance_id, side) VALUES (?1, ?2) ON CONFLICT DO NOTHING")?
+    let operation = crate::operations::current_operation().map(|id| id.to_string());
+    sql("INSERT INTO websocket_unresolved_listeners (instance_id, side, operation_id) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING")?
         .bind(instance_id)
         .bind(side.as_str())
+        .bind(operation)
         .statement()
         .await
         .map(drop)
 }
 
-/// Records that the `side` of an Instance may have `binding` by now, or still the one it had: that one stays on record, and the
-/// side is unresolved unless they are the same.
+/// Records, before an order is sent, that the `side` of an Instance may have `binding` from now on. What it had stays on
+/// record, and the side is unresolved unless they are the same. So whatever becomes of the order or of this Hub, nobody takes
+/// the former listener for certain. [`bind`] settles it, or [`keep`].
 pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
+    let recorded = match side {
+        Side::Web => "SELECT n.name FROM nodes n WHERE n.id = COALESCE(
+                          (SELECT listener_node FROM websocket_app_targets WHERE instance_id = ?1),
+                          (SELECT listener_node FROM websocket_unattached_listeners WHERE instance_id = ?1 AND side = 'web'))",
+        Side::Worker => "SELECT n.name FROM nodes n WHERE n.id = COALESCE(
+                             (SELECT worker_listener_node FROM websocket_app_targets WHERE instance_id = ?1),
+                             (SELECT listener_node FROM websocket_unattached_listeners WHERE instance_id = ?1 AND side = 'worker'))",
+    };
     crate::db::transaction(async |_| {
-        let recorded = match side {
-            Side::Web => "SELECT n.name FROM websocket_app_targets t LEFT JOIN nodes n ON n.id = t.listener_node WHERE t.instance_id = ?1",
-            Side::Worker => "SELECT n.name FROM websocket_app_targets t LEFT JOIN nodes n ON n.id = t.worker_listener_node WHERE t.instance_id = ?1",
-        };
-        let recorded = sql(recorded)?.bind(instance_id).scalar::<Option<String>>().await?;
-        let recorded = recorded.map(|node| node.map_or(Binding::None, Binding::To));
-        if recorded.is_some_and(|recorded| recorded != *binding) {
+        let recorded = sql(recorded)?.bind(instance_id).scalar::<String>().await?;
+        if recorded.map_or(Binding::None, Binding::To) != *binding {
             unresolve(instance_id, side).await?;
         }
         Ok(())
     })
     .await
+}
+
+/// Takes back the doubt that the current Operation raised about `side` ([`doubt`]), once it is certain that the container did not
+/// take the other listener. An earlier doubt stays.
+pub async fn keep(instance_id: i64, side: Side) -> Result<()> {
+    let Some(operation) = crate::operations::current_operation() else {
+        return Ok(());
+    };
+    sql("DELETE FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2 AND operation_id = ?3")?
+        .bind(instance_id)
+        .bind(side.as_str())
+        .bind(operation.to_string())
+        .delete()
+        .await
+        .map(drop)
 }
 
 /// One side of an Instance that has a listener nobody knows.
@@ -425,12 +469,16 @@ pub struct UnresolvedListener {
     pub side: String,
     /// The node the side runs on.
     pub consumer: String,
+    /// The Operation that raised the doubt still runs, and ends it when it succeeds.
+    pub running: bool,
 }
 
 /// Every side whose listener is unresolved. The next deploy of the Instance, or change of its attachments, that succeeds settles
 /// it. Until then a listener whose removal failed may have a consumer that its node would close out under strict access.
 pub async fn unresolved_listeners() -> Result<Vec<UnresolvedListener>> {
-    sql("SELECT u.instance_id, u.side, n.name FROM websocket_unresolved_listeners u JOIN instances i ON i.id = u.instance_id
+    sql("SELECT u.instance_id, u.side, n.name,
+                EXISTS (SELECT 1 FROM operations o WHERE o.id = u.operation_id AND o.status = 'running')
+         FROM websocket_unresolved_listeners u JOIN instances i ON i.id = u.instance_id
          JOIN nodes n ON n.id = CASE u.side WHEN 'web' THEN i.node ELSE i.worker_node END ORDER BY 1, 2")?
         .select()
         .await?
@@ -440,6 +488,44 @@ pub async fn unresolved_listeners() -> Result<Vec<UnresolvedListener>> {
                 instance_id: r.try_get(0)?,
                 side: r.try_get(1)?,
                 consumer: r.try_get(2)?,
+                running: r.try_get::<i64>(3)? != 0,
+            })
+        })
+        .collect()
+}
+
+/// A node that runs a side of an Instance with a websocket app, and what is known of its listener.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ListenerUse {
+    pub consumer: String,
+    /// The node of the listener it was given last.
+    pub given: Option<String>,
+    /// Its next change gives it the listener it picks ([`crate::operations::attach::listener_for`]). Not known of a side that
+    /// is unresolved, nor of an Instance without an attachment on record.
+    pub picks: bool,
+}
+
+pub async fn listener_uses() -> Result<std::collections::BTreeSet<ListenerUse>> {
+    sql("WITH sides (instance_id, side, consumer, given, attached) AS (
+             SELECT i.id, 'web', i.node, t.listener_node, 1 FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id
+             UNION ALL
+             SELECT i.id, 'worker', i.worker_node, t.worker_listener_node, 1
+             FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id
+             UNION ALL
+             SELECT i.id, u.side, CASE u.side WHEN 'web' THEN i.node ELSE i.worker_node END, u.listener_node, 0
+             FROM websocket_unattached_listeners u JOIN instances i ON i.id = u.instance_id
+         )
+         SELECT n.name, l.name, s.attached AND NOT EXISTS (
+             SELECT 1 FROM websocket_unresolved_listeners u WHERE u.instance_id = s.instance_id AND u.side = s.side)
+         FROM sides s JOIN nodes n ON n.id = s.consumer LEFT JOIN nodes l ON l.id = s.given")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(ListenerUse {
+                consumer: r.try_get(0)?,
+                given: r.try_get(1)?,
+                picks: r.try_get::<i64>(2)? != 0,
             })
         })
         .collect()

@@ -50,7 +50,7 @@ use crate::{
         capacity::{self as cdb, Held},
         instances::{self as idb, Instance, status},
         projects::Project,
-        routes as rdb,
+        routes as rdb, websockets as wdb,
     },
 };
 
@@ -1027,6 +1027,7 @@ async fn release_split(
         web: web_access.clone(),
         worker: Some(worker_access.clone()),
     };
+    given.doubt(i).await.map_err(db_err)?;
 
     let worker_prepare_params = json!({
         "flavor": "production",
@@ -1223,6 +1224,7 @@ async fn release(
     };
     params["source_token"] = json!(source_token);
     let given = Given::web(&params["access"]);
+    given.doubt(i).await.map_err(db_err)?;
     let res = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await;
     Ok((prepared, res, given))
 }
@@ -1315,6 +1317,7 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     params["steps"] = json!([]);
     params["after_steps"] = json!([]);
     let given = Given::web(&params["access"]);
+    given.doubt(&i).await.map_err(db_err)?;
     let res = send_action(state, &i.node, action::INSTANCE_ROLLBACK, params).await;
     finish(
         state,
@@ -1365,6 +1368,16 @@ async fn roll_back_split(
             return Err(e);
         }
     };
+
+    // The retained worker comes back with the listener of its own time, which no record tells.
+    let attached = wdb::target(i.id).await.map_err(db_err)?.is_some();
+    let given = Given::web(&web_base_access);
+    given.doubt(i).await.map_err(db_err)?;
+    if attached {
+        wdb::doubt(i.id, wdb::Side::Worker, &wdb::Binding::Unresolved)
+            .await
+            .map_err(db_err)?;
+    }
 
     // Stage 1: wake retained old worker, ensure its proxy devices + LAN rules, pre-warm its
     // SSR/Nightwatch, and quiesce current live worker's non-exposed work.
@@ -1417,7 +1430,7 @@ async fn roll_back_split(
                     is_rollback: true,
                     prefetched_read: None,
                     worker_activated: Some(false),
-                    given: Given::web(&web_base_access),
+                    given,
                 },
                 Err(combined),
             )
@@ -1452,9 +1465,6 @@ async fn roll_back_split(
         peers.worker_peer_v4,
         &old_exposed,
     );
-
-    // The worker it wakes keeps the access it had.
-    let given = Given::web(&web_access);
 
     // Stage 2: wake & switch retained old web container with zero volume transfer.
     let web_params = json!({
@@ -1515,6 +1525,16 @@ async fn roll_back_split(
     )
     .await;
 
+    // Stage 4: the woken worker gets the access of today, as the web side did with its switch.
+    if attached && settled.worker_activated == Some(true) {
+        let step = "worker-rollback-access";
+        let refreshed = super::attach::refresh_worker(state, i, worker_node, step);
+        if let Err(error) = super::cancel::settling(refreshed).await {
+            // The release serves all the same. The side stays unresolved until a later change reaches the worker.
+            tracing::warn!(instance = i.id, node = %worker_node, code = error.code(), %error, "the worker that a rollback woke did not confirm its access");
+        }
+    }
+
     finish(
         state,
         ReleaseFinish {
@@ -1553,10 +1573,10 @@ struct ReleaseFinish<'a> {
     given: Given,
 }
 
-/// The access a release gave to its new containers.
+/// The access a release gives to its new containers.
 struct Given {
     web: Value,
-    /// None for an Instance without a worker node, and for a worker that a rollback wakes with the access it had.
+    /// None for an Instance without a worker node, and for a worker that a rollback wakes ([`super::attach::refresh_worker`]).
     worker: Option<Value>,
 }
 
@@ -1567,23 +1587,46 @@ impl Given {
             worker: None,
         }
     }
+
+    fn sides<'a>(
+        &'a self,
+        i: &'a Instance,
+    ) -> impl Iterator<Item = (wdb::Side, &'a str, &'a Value)> {
+        let worker = i.worker_node.as_deref().zip(self.worker.as_ref());
+        std::iter::once((wdb::Side::Web, i.node.as_str(), &self.web))
+            .chain(worker.map(|(node, access)| (wdb::Side::Worker, node, access)))
+    }
+
+    /// Records, before the first order of the release, which websocket listener each side may have from then on.
+    async fn doubt(&self, i: &Instance) -> crate::db::Result<()> {
+        for (side, node, access) in self.sides(i) {
+            super::attach::doubt_listener(i.id, side, node, access).await?;
+        }
+        Ok(())
+    }
 }
 
-/// Records the websocket listener that the release, which serves now, got with its access.
-async fn bind_release(ctx: &ReleaseFinish<'_>) -> crate::db::Result<()> {
-    use super::attach::{bind_listener, doubt_listener};
-    use crate::db::websockets::Side;
-
+/// Records the websocket listener that each side of the release has, which `serves` now or surely does not. While neither is
+/// known, and for a worker whose activation failed on the way, the doubt from before the release stays.
+async fn settle_listeners(ctx: &ReleaseFinish<'_>, serves: Option<bool>) -> crate::db::Result<()> {
     let i = ctx.instance;
-    bind_listener(i.id, Side::Web, &i.node, &ctx.given.web).await?;
-    match (&i.worker_node, &ctx.given.worker, ctx.worker_activated) {
-        (Some(node), Some(access), Some(true)) => {
-            bind_listener(i.id, Side::Worker, node, access).await
+    match serves {
+        Some(true) => {
+            for (side, node, access) in ctx.given.sides(i) {
+                if side == wdb::Side::Web || ctx.worker_activated == Some(true) {
+                    super::attach::bind_listener(i.id, side, node, access).await?;
+                }
+            }
         }
-        // Its activation failed on the way, so either of its releases can be the one that runs.
-        (Some(node), Some(access), _) => doubt_listener(i.id, Side::Worker, node, access).await,
-        _ => Ok(()),
+        // The release before it still serves on both sides, with what it had.
+        Some(false) => {
+            for side in [wdb::Side::Web, wdb::Side::Worker] {
+                wdb::keep(i.id, side).await?;
+            }
+        }
+        None => {}
     }
+    Ok(())
 }
 
 async fn record_readback(
@@ -1642,13 +1685,16 @@ async fn finish(state: &AppState, mut ctx: ReleaseFinish<'_>, res: JobResult) ->
     };
     let instance_id = ctx.instance.id;
     let read_ok = read.as_ref().ok();
+    // Without the readback, a release that says it succeeded serves too.
+    let serves = match read_ok {
+        Some(read) => Some(read["live"].as_str() == Some(ctx.commit)),
+        None => res.is_ok().then_some(true),
+    };
     let removed = crate::db::transaction(async |_| {
         if let Some(r) = read_ok {
             record_readback(instance_id, r, Utc::now()).await?;
-            if r["live"].as_str() == Some(ctx.commit) {
-                bind_release(&ctx).await?;
-            }
         }
+        settle_listeners(&ctx, serves).await?;
         jobs::record_result(ctx.prepared, outcome).await
     })
     .await

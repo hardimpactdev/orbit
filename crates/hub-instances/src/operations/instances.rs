@@ -1408,6 +1408,13 @@ async fn deploy_default(
                     "attachments": attachments,
                     "nested": nested_fleet(&i, &p).await?,
                 });
+                // The container takes the attachments before the steps, which may fail.
+                let web = crate::db::websockets::Side::Web;
+                if !access.is_null() {
+                    attach::doubt_listener(i.id, web, &i.node, &access)
+                        .await
+                        .map_err(db_err)?;
+                }
                 let answer = async {
                     let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
                     let commit = out["commit"]
@@ -1425,13 +1432,6 @@ async fn deploy_default(
                     Ok(answer) => answer,
                     Err(e) => {
                         jobs::abandon_instance_plan(&plan).await?;
-                        // The container takes the attachments before the steps, which may have failed.
-                        if !access.is_null() {
-                            let web = crate::db::websockets::Side::Web;
-                            attach::doubt_listener(i.id, web, &i.node, &access)
-                                .await
-                                .map_err(db_err)?;
-                        }
                         return Err(e);
                     }
                 };
@@ -1455,7 +1455,6 @@ async fn deploy_default(
                         idb::set_seed(id, &seed, &commit, now).await?;
                     }
                     if !access.is_null() {
-                        let web = crate::db::websockets::Side::Web;
                         attach::bind_listener(i.id, web, &i.node, &access).await?;
                     }
                     let removed =

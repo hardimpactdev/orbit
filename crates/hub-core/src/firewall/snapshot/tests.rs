@@ -1342,3 +1342,12 @@ async fn a_node_nobody_could_reach_is_told_its_first_address(app: Application) {
         json!(after.wanted.unwrap().revision)
     );
 }
+
+#[test]
+fn a_node_that_takes_nothing_is_tried_after_ten_seconds_and_at_most_five_minutes_apart() {
+    let seconds = |tries| wait(Duration::from_secs(10), tries).as_secs();
+    assert_eq!(
+        [1, 2, 3, 4, 5, 6, 7, 100].map(seconds),
+        [10, 20, 40, 80, 160, 300, 300, 300]
+    );
+}

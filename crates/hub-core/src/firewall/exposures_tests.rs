@@ -1001,16 +1001,33 @@ async fn a_node_has_no_exposure_to_itself(app: Application) {
     assert_eq!(derived(&state, SERVING_NODE).await.admin, BTreeMap::new());
 }
 
-/// What the extension below declares, or None when it cannot say.
-static DECLARED: std::sync::Mutex<Option<Vec<orbit_extension::NodeExposure>>> =
-    std::sync::Mutex::new(None);
-const EXPORTER: u16 = 9100;
+/// What a fixture extension declares, and how often it can still say so before it fails.
+struct Declares {
+    exposures: Vec<orbit_extension::NodeExposure>,
+    answers: usize,
+    asked: usize,
+}
 
-struct Exporter;
+type Declaring = std::sync::Mutex<Declares>;
 
-impl orbit_extension::Extension for Exporter {
+const fn declares() -> Declaring {
+    std::sync::Mutex::new(Declares {
+        exposures: Vec::new(),
+        answers: 0,
+        asked: 0,
+    })
+}
+
+/// Each belongs to one test: tests run beside each other, and the registry is the process's.
+static EXPORTER: Declaring = declares();
+static COUNTER: Declaring = declares();
+const EXPORTER_PORT: u16 = 9100;
+
+struct Fixture(&'static str, &'static Declaring);
+
+impl orbit_extension::Extension for Fixture {
     fn slug(&self) -> &'static str {
-        "exporter"
+        self.0
     }
 
     fn description(&self) -> &'static str {
@@ -1025,22 +1042,34 @@ impl orbit_extension::Extension for Exporter {
         orbit_extension::HostResult<Vec<orbit_extension::NodeExposure>>,
     > {
         Box::pin(async {
-            let declared = DECLARED.lock().unwrap().clone();
-            declared.ok_or_else(|| {
-                orbit_extension::Refusal::conflict("exporter.unavailable", "synthetic failure")
-            })
+            let mut declares = self.1.lock().unwrap();
+            declares.asked += 1;
+            let Some(left) = declares.answers.checked_sub(1) else {
+                let failure = "synthetic failure";
+                return Err(orbit_extension::Refusal::conflict(
+                    "exporter.unavailable",
+                    failure,
+                ));
+            };
+            declares.answers = left;
+            Ok(declares.exposures.clone())
         })
     }
+}
+
+fn register_fixtures() {
+    crate::extensions::register(|| {
+        let mut registry = orbit_extension::Registry::new();
+        registry.register(Fixture("exporter", &EXPORTER));
+        registry.register(Fixture("counter", &COUNTER));
+        registry
+    });
 }
 
 /// An extension that cannot answer changes nothing anywhere: leaving out what it did not say would close it.
 #[laravel::test(app = app)]
 async fn an_enabled_extension_declares_the_ports_of_its_services(app: Application) {
-    crate::extensions::register(|| {
-        let mut registry = orbit_extension::Registry::new();
-        registry.register(Exporter);
-        registry
-    });
+    register_fixtures();
     let state = crate::testing::state(&app).await;
     record_serving().await;
     connected(&state, "watched", 10, Access::Legacy).await;
@@ -1049,15 +1078,19 @@ async fn an_enabled_extension_declares_the_ports_of_its_services(app: Applicatio
         node(name, last, &[]).await;
     }
     let declare = |consumers: Option<&[&str]>| {
-        *DECLARED.lock().unwrap() = consumers.map(|consumers| {
-            vec![orbit_extension::NodeExposure {
-                node: "watched".into(),
-                service: "exporter",
-                port: EXPORTER,
-                consumers: consumers.iter().map(|&name| name.to_owned()).collect(),
-                hub: true,
-            }]
-        });
+        let mut declares = EXPORTER.lock().unwrap();
+        declares.answers = consumers.map_or(0, |_| usize::MAX);
+        declares.exposures = vec![orbit_extension::NodeExposure {
+            node: "watched".into(),
+            service: "exporter",
+            port: EXPORTER_PORT,
+            consumers: consumers
+                .unwrap_or_default()
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect(),
+            hub: true,
+        }];
     };
     let exporter = async || only(open(&state, "watched").await, "exporter");
     declare(Some(&["scraper"]));
@@ -1117,7 +1150,20 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
     let state = crate::testing::state(&app).await;
     node("reverb", 10, &["websocket"]).await;
     node("dev", 11, &[]).await;
+    node("next", 12, &["websocket"]).await;
+    let host = "UPDATE nodes SET host = wireguard_ip WHERE wireguard_ip IS NOT NULL";
+    sql(host).unwrap().statement().await.unwrap();
     let now = Utc::now();
+    // Another listener, active and free to pick.
+    let listener = NodeRecord {
+        node: "next".into(),
+        epoch: "e".into(),
+        revision: 1,
+        address: "10.44.0.12".into(),
+        bridge_address: None,
+        applied_at: now,
+    };
+    db::websockets::record_node(&listener).await.unwrap();
     let secret = db::encrypt("synthetic".to_owned()).await.unwrap();
     let app_row = "INSERT INTO websocket_apps (id, name, app_id, key, secret, credential_generation, created_at, revision)
                    VALUES (1, 'chat', '1', 'k', ?1, 1, ?2, 1)";
@@ -1137,27 +1183,50 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
         instance_id: instance,
         side: "web".into(),
         consumer: "dev".into(),
+        running: false,
     };
     assert_eq!(unresolved("reverb").await, [side]);
     assert_eq!(unresolved("dev").await, []);
-    assert_eq!(only(open(&state, "reverb").await, "reverb"), []);
+    let admits = async |name: &str| only(open(&state, name).await, "reverb");
+    assert_eq!(
+        (admits("reverb").await, admits("next").await),
+        (vec![], vec![])
+    );
     bind(&Binding::To("reverb".into())).await;
     assert_eq!(unresolved("reverb").await, []);
     let admitted = pairs(&[("reverb-8443-tcp-wireguard", "dev")]);
-    // The test nodes' host is no address, so it answers on WireGuard.
-    assert_eq!(only(open(&state, "reverb").await, "reverb"), admitted);
+    // It keeps the one it was given, and its next change gives it the active one.
+    assert_eq!(admits("reverb").await, admitted);
+    assert_eq!(admits("next").await, admitted);
     // An order that failed may have given it another one. The one on record keeps its consumer meanwhile.
     let doubt = async |binding: &Binding| {
         db::websockets::doubt(instance, web, binding).await.unwrap();
         unresolved("reverb").await.len()
     };
     assert_eq!(doubt(&Binding::To("reverb".into())).await, 0);
-    assert_eq!(doubt(&Binding::To("dev".into())).await, 1);
-    assert_eq!(only(open(&state, "reverb").await, "reverb"), admitted);
-    // Without an attachment there is no side to settle.
-    bind(&Binding::Unresolved).await;
-    db::websockets::delete_target(instance, 1).await.unwrap();
-    bind(&Binding::Unresolved).await;
+    assert_eq!(doubt(&Binding::To("next".into())).await, 1);
+    assert_eq!(
+        (admits("reverb").await, admits("next").await),
+        (admitted.clone(), vec![])
+    );
+    // Another Instance on that node uses the active one for certain, so the node gets in there.
+    let second = instance_on("dev", "blog", "laravel-app", "active").await;
+    db::websockets::set_target(second, 1, now).await.unwrap();
+    db::websockets::bind(second, web, &Binding::To("next".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (admits("reverb").await, admits("next").await),
+        (admitted.clone(), admitted.clone())
+    );
+    db::websockets::delete_target(second, 1).await.unwrap();
+    assert_eq!(admits("next").await, []);
+    // The change that surely gave it the active one settles it, and lets go of the former.
+    bind(&Binding::To("next".into())).await;
+    assert_eq!(
+        (admits("reverb").await, admits("next").await),
+        (vec![], admitted)
+    );
     assert_eq!(unresolved("reverb").await, []);
 }
 
@@ -1215,4 +1284,177 @@ async fn a_side_whose_order_failed_is_unresolved(app: Application) {
         .iter()
         .map(|u| (u.side.as_str(), u.consumer.as_str()));
     assert_eq!(sides.collect::<Vec<_>>(), [("worker", "worker")]);
+}
+
+/// The LAN address of a server or a Process is only one while its node has it. Without it, or with another one, the nodes that
+/// attached it over the LAN get in nowhere, and never over WireGuard, where something else may answer on that port.
+#[laravel::test(app = app)]
+async fn a_lan_attachment_opens_nothing_once_its_address_is_gone(app: Application) {
+    let state = crate::testing::state(&app).await;
+    for (name, last) in [("data", 10), ("dev", 11), ("other", 12)] {
+        node(name, last, &[]).await;
+        lan(name, last).await;
+    }
+    let shared = database("data", 5432, "10.44.0.10", Some("192.168.6.10")).await;
+    let instance = instance_on("dev", "shop", "laravel-app", "active").await;
+    let now = Utc::now();
+    let over_lan = ddb::Network::Lan;
+    ddb::set_target_network(instance, "DB", shared, over_lan, now)
+        .await
+        .unwrap();
+    let search = process("data", "search", &["192.168.6.10:7700:80"]).await;
+    let target = db::node_services::Target {
+        id: 0,
+        instance_id: instance,
+        process_id: search,
+        node: "data".into(),
+        address: [192, 168, 6, 10].into(),
+        port: 7700,
+        host_env_key: "SEARCH_HOST".into(),
+        port_env_key: "SEARCH_PORT".into(),
+    };
+    db::node_services::insert(&target).await.unwrap();
+    // Something of the node's own on the same port of its other address.
+    process("data", "unrelated", &["10.44.0.10:7700:80"]).await;
+    let opened = async || open(&state, "data").await.into_iter().collect::<Vec<_>>();
+    let on_lan = pairs(&[
+        ("database-5432-tcp-lan-docker", "dev"),
+        ("process-7700-tcp-lan-docker", "dev"),
+    ]);
+    assert_eq!(opened().await, on_lan);
+    let moves = async |address: Option<[u8; 4]>| {
+        let address = address.map(Into::into);
+        db::node_settings::set_lan_ip("data", address)
+            .await
+            .unwrap();
+    };
+    for gone in [None, Some([192, 168, 6, 20])] {
+        moves(gone).await;
+        assert_eq!(opened().await, [], "{gone:?}");
+    }
+    moves(Some([192, 168, 6, 10])).await;
+    assert_eq!(opened().await, on_lan);
+    // One attached over WireGuard stays as it is without a LAN.
+    let blog = instance_on("other", "blog", "laravel-app", "active").await;
+    ddb::set_target(blog, "DB", shared, now).await.unwrap();
+    moves(None).await;
+    let over_wireguard = [("database-5432-tcp-wireguard-docker", "other")];
+    assert_eq!(opened().await, pairs(&over_wireguard));
+}
+
+/// An agent that takes snapshots and no exposures is told a revision again like any other, without what it would refuse.
+#[laravel::test(app = app)]
+async fn an_agent_without_exposures_gets_a_refused_revision_again(app: Application) {
+    use orbit_proto::action::FIREWALL_APPLY;
+
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    connected(&state, "older", 10, Access::Legacy).await;
+    fake::announce(&state, "older");
+    let agent = state.bus.agent().unwrap();
+    let sent = || {
+        let mut runs = agent.runs();
+        runs.retain(|run| run.kind == FIREWALL_APPLY);
+        runs.into_iter()
+            .map(|run| run.params["snapshot"].clone())
+            .collect::<Vec<_>>()
+    };
+    let turns = async |state: &AppState| {
+        for _ in 0..2 {
+            refresh(state).await;
+        }
+    };
+    // A turn alone sends such a node nothing new.
+    turns(&state).await;
+    assert_eq!(sent().len(), 0);
+
+    agent.firewall("older", |f| f.fails = Some("firewall.apply_failed"));
+    assert!(
+        super::super::snapshot::deliver(&state, "older")
+            .await
+            .is_err()
+    );
+    assert_eq!(sent().len(), 1);
+    // Not before its time.
+    let mut patient = AppState::clone(&state);
+    patient.firewall_attempts.first_wait = Duration::from_secs(3600);
+    turns(&patient).await;
+    assert_eq!(sent().len(), 1);
+
+    agent.firewall("older", |f| f.fails = None);
+    turns(&state).await;
+    let snapshots = sent();
+    assert_eq!(snapshots.len(), 2, "it took the second one");
+    assert_eq!(snapshots[0], snapshots[1]);
+    for member in ["access", "lan_address", "source_sets", "exposures"] {
+        assert!(snapshots[1].get(member).is_none(), "{member}");
+    }
+
+    // A conflict is an operator's, for such an agent too.
+    let mut ahead = agent.firewall("older", |f| f.held.clone()).unwrap();
+    ahead.revision += 5;
+    agent.firewall("older", |f| f.held = Some(ahead.clone()));
+    reports(&state, "older").await;
+    turns(&state).await;
+    assert_eq!(sent().len(), 2);
+}
+
+/// One turn reads the records and asks each extension once, however many nodes it brings on.
+#[laravel::test(app = app)]
+async fn one_turn_asks_each_extension_once_for_all_nodes(app: Application) {
+    register_fixtures();
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    let names = ["a", "b", "c"];
+    for (name, last) in names.into_iter().zip(10..) {
+        connected(&state, name, last, Access::Legacy).await;
+    }
+    node("laptop", 20, &[]).await;
+    db::extensions::set("counter", true).await.unwrap();
+    let answers = |answers: usize| {
+        let mut declares = COUNTER.lock().unwrap();
+        (declares.answers, declares.asked) = (answers, 0);
+    };
+    let asked = || COUNTER.lock().unwrap().asked;
+    let revisions = async || {
+        let mut out = Vec::new();
+        for name in names {
+            let node = db::get_node(name).await.unwrap().unwrap();
+            out.push(node.firewall.wanted.map_or(0, |wanted| wanted.revision));
+        }
+        out
+    };
+    // Each time it can answer once, and fails from then on.
+    answers(1);
+    refresh(&state).await;
+    assert_eq!((asked(), revisions().await), (1, vec![1; 3]));
+    answers(1);
+    let now = Utc::now();
+    let former = Records::load(&state, None).await.unwrap();
+    db::access::add_grant("laptop", SERVING_NODE, now)
+        .await
+        .unwrap();
+    answers(1);
+    refresh(&state).await;
+    assert_eq!((asked(), revisions().await), (1, vec![2; 3]));
+
+    // What a turn read before another sender numbered the node never comes after that.
+    let agent = state.bus.agent().unwrap();
+    let held = || agent.firewall("a", |f| f.held.clone());
+    let before = held();
+    super::super::snapshot::deliver_when_free(&state, "a", &former)
+        .await
+        .unwrap();
+    assert_eq!((revisions().await, held()), (vec![2; 3], before));
+
+    // Without its answer no node is numbered.
+    db::access::remove_grant("laptop", SERVING_NODE)
+        .await
+        .unwrap();
+    answers(0);
+    refresh(&state).await;
+    assert_eq!((asked(), revisions().await), (1, vec![2; 3]));
+    answers(1);
+    refresh(&state).await;
+    assert_eq!((asked(), revisions().await), (1, vec![3; 3]));
 }

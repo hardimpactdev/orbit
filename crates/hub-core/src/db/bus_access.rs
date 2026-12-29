@@ -248,6 +248,7 @@ mod tests {
         run("ALTER TABLE nodes DROP COLUMN firewall_exposures").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_access").await;
         run("DROP TABLE websocket_unresolved_listeners").await;
+        run("DROP TABLE websocket_unattached_listeners").await;
         run("ALTER TABLE websocket_app_targets DROP COLUMN worker_listener_node").await;
         run("ALTER TABLE websocket_app_targets DROP COLUMN listener_node").await;
         run("DROP TABLE node_roles_served").await;
