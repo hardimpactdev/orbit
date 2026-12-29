@@ -1,5 +1,5 @@
 //! The Hub's one in-process lock map. Every resource an admission or a running job holds is a [`Key`]: a
-//! [`ResourceKind`] and the resource's name.
+//! [`ResourceKind`] and the resource's name, or a node's identity.
 //!
 //! A key has holders of two sorts:
 //!
@@ -26,6 +26,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::node_id::NodeId;
+
 /// Ownership mode for a resource in the Hub's FIFO lock map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -38,8 +40,9 @@ pub enum Mode {
 /// What a key names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ResourceKind {
-    /// A node a converge, a role change, node add or remove, or a Tool change works on.
-    Node,
+    /// A node a converge, a role change, node add or remove, or a Tool change works on. The lock is the node's own: a node
+    /// that takes its name or address later has another one. See [`Key::node`].
+    Node(NodeId),
     /// One Cluster's membership, settings or activation state (named by id).
     Cluster,
     /// A Route a running Operation publishes, changes or withdraws (`409 operation.target_busy`).
@@ -104,6 +107,11 @@ pub struct Key(pub ResourceKind, pub String);
 impl Key {
     pub fn new(kind: ResourceKind, name: impl Into<String>) -> Self {
         Self(kind, name.into())
+    }
+
+    /// The lock of node `id`.
+    pub fn node(id: NodeId) -> Self {
+        Self(ResourceKind::Node(id), id.to_string())
     }
 
     /// The resource's name, as a busy answer reports it.
@@ -287,10 +295,9 @@ impl Locks {
         })
     }
 
-    /// [`Locks::try_claim`] of `names`, each of `kind`.
-    pub fn try_claim_all(&self, kind: ResourceKind, names: &[String]) -> Result<Claim, String> {
-        self.try_claim(names.iter().map(|n| Key::new(kind, n.as_str())))
-            .map_err(|busy| busy.1)
+    /// [`Locks::try_claim`] of every node in `nodes`.
+    pub fn try_claim_nodes(&self, nodes: impl IntoIterator<Item = NodeId>) -> Result<Claim, Key> {
+        self.try_claim(nodes.into_iter().map(Key::node))
     }
 
     /// Holds every key in `keys`, waiting while any is held, up to `wait` (forever when `None`). The error is a key
@@ -324,8 +331,8 @@ impl Locks {
     }
 
     /// Whether a synchronous in-memory [`Claim`] currently holds `node`.
-    pub fn has_node_claim(&self, node: &str) -> bool {
-        self.has_claim(&Key::new(ResourceKind::Node, node))
+    pub fn has_node_claim(&self, node: NodeId) -> bool {
+        self.has_claim(&Key::node(node))
     }
 
     /// Whether an exclusive [`Claim`] or exclusive FIFO Operation (other than `except`) owns or waits on `key`.
@@ -350,8 +357,8 @@ impl Locks {
     }
 
     /// Whether an exclusive [`Claim`] or exclusive FIFO Operation (other than `except`) owns or waits on `node`.
-    pub fn has_exclusive_node(&self, node: &str, except: Option<Uuid>) -> bool {
-        self.has_exclusive(&Key::new(ResourceKind::Node, node), except)
+    pub fn has_exclusive_node(&self, node: NodeId, except: Option<Uuid>) -> bool {
+        self.has_exclusive(&Key::node(node), except)
     }
 
     /// Whether a running Operation other than `except` holds or waits on `key`.
@@ -727,8 +734,18 @@ impl Drop for Claim {
 mod tests {
     use super::*;
 
+    /// The identity the test's node `n` has: the same one for the same name.
+    fn id(n: &str) -> NodeId {
+        let digits = n
+            .bytes()
+            .fold(0_u64, |sum, byte| sum * 251 + u64::from(byte));
+        format!("00000000-0000-4000-8000-{:012x}", digits % (1 << 48))
+            .parse()
+            .unwrap()
+    }
+
     fn node(n: &str) -> Key {
-        Key::new(ResourceKind::Node, n)
+        Key::node(id(n))
     }
 
     #[test]
@@ -915,12 +932,12 @@ mod tests {
         assert!(locks.enqueue_operation(r2, "instance.create", Some(2), Mode::Shared, &n, &[]));
         assert!(locks.operation_granted(r1));
         assert!(locks.operation_granted(r2));
-        assert!(!locks.has_exclusive_node("beast", None));
+        assert!(!locks.has_exclusive_node(id("beast"), None));
 
         // Two distinct exclusive writers queue in FIFO order behind R1 and R2.
         assert!(!locks.enqueue_operation(w1, "node.converge", Some(3), Mode::Exclusive, &n, &[]));
         assert!(!locks.operation_granted(w1));
-        assert!(locks.has_exclusive_node("beast", None));
+        assert!(locks.has_exclusive_node(id("beast"), None));
         let w2 = Uuid::new_v4();
         assert!(!locks.enqueue_operation(w2, "tool.update", Some(4), Mode::Exclusive, &n, &[]));
         assert!(!locks.operation_granted(w2));

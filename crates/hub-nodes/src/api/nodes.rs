@@ -602,17 +602,34 @@ async fn add(
     // A struct of strings, numbers and booleans always serializes.
     let input = serde_json::to_value(&target).expect("node.add input serializes");
     let name = target.name.clone();
-    ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&name)).await?;
     // node.add issues the node's NATS key and installs its seed over SSH. A node that never
     // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
     // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`), and the
     // serving host's existing agentless record can adopt Orbit Agent in place.
     let (op, revoke_old_identity) = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&name)).await?;
         let existing = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?;
         let revoke_old = existing
             .as_ref()
             .is_some_and(|e| e.wireguard_ip.as_deref() != Some(&wireguard_ip));
+        // The Operation holds the node's identity, so a new node has to have one first.
+        if existing.is_none()
+            && !db::insert_node_with_settings(
+                &name,
+                host,
+                &target.roles,
+                &target.settings,
+                Some(&wireguard_ip),
+                now,
+            )
+            .await?
+        {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {name} already exists"),
+            ));
+        }
         let op = operations::record(&name, kind::NODE_ADD, input.clone()).await?;
         if !revoke_old {
             if existing.is_some() && is_serving {
@@ -627,20 +644,6 @@ async fn add(
                     now,
                 )
                 .await?;
-            } else if !db::insert_node_with_settings(
-                &name,
-                host,
-                &target.roles,
-                &target.settings,
-                Some(&wireguard_ip),
-                now,
-            )
-            .await?
-            {
-                return Err(ApiError::conflict(
-                    "node.exists",
-                    format!("node {name} already exists"),
-                ));
             }
             if let Some(lan_ip) = lan_ip {
                 db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
@@ -912,7 +915,7 @@ fn check_agent_rekey_eligible(node: &db::Node) -> ApiResult<()> {
 /// verifier eligibility (`409 node.agent_rekey_ineligible`) inside the admission transaction.
 async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
     find_node(&node).await?;
-    let _claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
+    let _claim = claim_node_operation(&state, std::slice::from_ref(&node)).await?;
     let (updated, nats_seed) = super::transaction(async || {
         ensure_no_running_node_operation(&node).await?;
         let current = find_node(&node).await?;
@@ -1042,7 +1045,7 @@ async fn self_enroll(
     let caller = require_peer_caller(caller)?;
     let reenroll = bool_flags(&body, &["reenroll"])?[0];
     let node_name = caller.node.clone();
-    let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name))?;
+    let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name)).await?;
     let (updated, nats_seed, rotated_key) = super::transaction(async || {
         ensure_no_running_node_operation(&node_name).await?;
         let current = find_node(&node_name).await?;
@@ -1361,9 +1364,9 @@ async fn remove(
     }
     let Removal { offline, force } = removal(&body)?;
     find_node(&node).await?;
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         ensure_no_running_node_operation(&node).await?;
         validate_removal_target(&state, &node, offline, force).await?;
         Ok(operations::record(
@@ -1415,9 +1418,9 @@ async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiR
     super::require_online_at_request(&state, &n, || {
         ApiError::conflict("node.unreachable", "The Node does not answer.")
     })?;
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         ensure_no_running_node_operation(&node).await?;
         let current = find_node(&node).await?;
         if !current.agent || current.platform != "linux" {
@@ -1481,12 +1484,12 @@ async fn role_add(
             format!("node {node} already has role {role}"),
         ));
     }
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     // Re-check under the transaction so concurrent node Operations, platform edits,
     // or cross-node singleton claims cannot race past admission.
     let settings_patch = body.settings.clone();
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         ensure_no_running_node_operation(&node).await?;
         let current_node = find_node(&node).await?;
         check_managed_node_eligible(
@@ -1648,9 +1651,9 @@ async fn role_remove(
     if let Some(refused) = db::node_removal::role_refusal(&node, &role).await? {
         return Err(ApiError::conflict(refused.code, refused.message));
     }
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     let (op, previous) = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         ensure_no_running_node_operation(&node).await?;
         let current_node = find_node(&node).await?;
         check_managed_node_eligible(&current_node, "Role removal requires a managed Linux Node.")?;
@@ -1737,9 +1740,9 @@ async fn pool_expand(
     let size = body.size;
     let n = find_node(&node).await?;
     check_managed_node_eligible(&n, "Pool expansion requires a managed Linux Node.")?;
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         if db::has_open_node_lifecycle_operation(&node).await? {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -1766,26 +1769,35 @@ async fn pool_expand(
 /// Holds every node in `nodes` for a non-Operation node claim (settings rename, credentials,
 /// cluster membership), matching Orbit's per-node `OperationStore::lockKey('node', id)`
 /// (`409 operation.target_busy`).
-pub fn claim_node_operation(state: &AppState, nodes: &[String]) -> ApiResult<crate::locks::Claim> {
-    state
-        .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, nodes)
-        .map_err(|_| {
-            ApiError::conflict(
-                "operation.target_busy",
-                "Another Operation owns this target.",
-            )
-        })
+pub async fn claim_node_operation(
+    state: &AppState,
+    nodes: &[String],
+) -> ApiResult<crate::locks::Claim> {
+    let mut ids = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        ids.push(find_node(node).await?.id);
+    }
+    state.locks.try_claim_nodes(ids).map_err(|_| {
+        ApiError::conflict(
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        )
+    })
 }
 
 /// Refuses an admission when a synchronous in-memory [`Claim`] (such as PKI, cluster mutation, or
 /// node rename) currently holds any node in `nodes` (`409 operation.target_busy`).
-pub fn ensure_no_node_claim(state: &AppState, nodes: &[String]) -> ApiResult<()> {
-    if nodes.iter().any(|n| state.locks.has_node_claim(n)) {
-        return Err(ApiError::conflict(
-            "operation.target_busy",
-            "Another Operation owns this target.",
-        ));
+pub async fn ensure_no_node_claim(state: &AppState, nodes: &[String]) -> ApiResult<()> {
+    for node in nodes {
+        // A node that is not there yet, as `node:add` checks, is claimed by nothing.
+        if let Some(id) = db::node_ids::find(node).await?
+            && state.locks.has_node_claim(id)
+        {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                "Another Operation owns this target.",
+            ));
+        }
     }
     Ok(())
 }

@@ -95,9 +95,9 @@ pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, User>> {
     // A node that is being removed keeps its agent until the end, and its person's app nothing.
     let rows = sql(
         "SELECT n.name, n.wireguard_public_key, coalesce(n.wireguard_ip, n.host), n.created_at, a.created_at
-         FROM nodes n LEFT JOIN node_access a ON a.consumer = n.name AND a.serving = ?1
+         FROM nodes n LEFT JOIN node_access a ON a.consumer = n.id AND a.serving = (SELECT id FROM nodes WHERE name = ?1)
          WHERE (n.name = ?1 OR a.consumer IS NOT NULL)
-           AND n.name NOT IN (SELECT node FROM node_removals)",
+           AND n.id NOT IN (SELECT node FROM node_removals)",
     )?
     .bind(serving)
     .select()
@@ -148,7 +148,7 @@ pub async fn ticketed(
         .delete()
         .await?;
     sql(
-        "INSERT INTO bus_tickets (node, bus, generation, until) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO bus_tickets (node, bus, generation, until) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4)
          ON CONFLICT (node, bus, generation) DO UPDATE SET until = max(until, excluded.until), void = 0",
     )?
     .bind(node)
@@ -164,7 +164,7 @@ pub async fn ticketed(
 /// clock may run behind.
 pub async fn ticketed_at(node: &str, now: DateTime<Utc>) -> Result<Vec<String>> {
     let rows =
-        sql("SELECT DISTINCT bus FROM bus_tickets WHERE node = ?1 AND until > ?2 AND void = 0")?
+        sql("SELECT DISTINCT bus FROM bus_tickets WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND until > ?2 AND void = 0")?
             .bind(node)
             .bind(now.timestamp() - CLOCK_SKEW)
             .select()
@@ -175,14 +175,14 @@ pub async fn ticketed_at(node: &str, now: DateTime<Utc>) -> Result<Vec<String>> 
 /// Notes that `bus` confirmed a list on which only the tickets count that `admits` names, by node and generation.
 pub async fn confirmed(bus: &Endpoint, admits: impl Fn(&str, &str) -> bool) -> Result<()> {
     let bus = bus.to_string();
-    let rows = sql("SELECT node, generation FROM bus_tickets WHERE bus = ?1")?
+    let rows = sql("SELECT (SELECT name FROM nodes WHERE id = node), generation FROM bus_tickets WHERE bus = ?1")?
         .bind(&bus)
         .select()
         .await?;
     for row in rows {
         let (node, generation): (String, String) = (row.try_get(0)?, row.try_get(1)?);
         if !admits(&node, &generation) {
-            sql("DELETE FROM bus_tickets WHERE node = ?1 AND bus = ?2 AND generation = ?3")?
+            sql("DELETE FROM bus_tickets WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND bus = ?2 AND generation = ?3")?
                 .bind(&node)
                 .bind(&bus)
                 .bind(&generation)
@@ -260,6 +260,8 @@ mod tests {
         }
         run("DELETE FROM migrations WHERE migration = '2026_12_29_100000_firewall_exposures'")
             .await;
+        crate::testing::before_node_ids().await;
+        // A later column of the same table, so that both come back in their order.
         run("ALTER TABLE nodes DROP COLUMN firewall_peer_addresses").await;
         run("DELETE FROM migrations WHERE migration = '2026_12_28_990000_firewall_peer_addresses'")
             .await;
@@ -310,7 +312,7 @@ mod tests {
         for name in ["serving", "laptop", "stranger"] {
             db::insert_node(name, "10.0.0.5", &[], now).await.unwrap();
         }
-        db::sql("INSERT INTO node_access (consumer, serving, created_at) VALUES ('laptop', 'serving', ?1), ('stranger', 'laptop', ?1)")
+        db::sql("INSERT INTO node_access (consumer, serving, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'laptop'), (SELECT id FROM nodes WHERE name = 'serving'), ?1), ((SELECT id FROM nodes WHERE name = 'stranger'), (SELECT id FROM nodes WHERE name = 'laptop'), ?1)")
             .unwrap()
             .bind(crate::db::ts(now))
             .statement()
@@ -326,7 +328,7 @@ mod tests {
             "UPDATE nodes SET wireguard_public_key = 'another' WHERE name = 'laptop'",
             "UPDATE nodes SET wireguard_ip = '10.44.0.9' WHERE name = 'laptop'",
             "UPDATE nodes SET created_at = '2030-01-01T00:00:00Z' WHERE name = 'laptop'",
-            "UPDATE node_access SET created_at = '2030-01-01T00:00:00Z' WHERE consumer = 'laptop'",
+            "UPDATE node_access SET created_at = '2030-01-01T00:00:00Z' WHERE consumer = (SELECT id FROM nodes WHERE name = 'laptop')",
         ] {
             db::sql(change).unwrap().statement().await.unwrap();
             let now = users(Some("serving")).await.unwrap()["laptop"].clone();

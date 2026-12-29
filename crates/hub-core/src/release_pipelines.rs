@@ -1735,6 +1735,7 @@ archive_filename = "acme-cli.zip"
     #[test]
     fn node_selector_matches_platform_capability_names_and_tags() {
         let node = db::Node {
+            id: crate::node_id::NodeId::new(),
             name: "workstation-mac".into(),
             host: "10.44.0.20".into(),
             version: None,

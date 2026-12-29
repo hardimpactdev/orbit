@@ -30,7 +30,7 @@ async fn project() {
 }
 
 fn operator() -> Caller {
-    Caller::Node("operator".into())
+    orbit_extension::testing::caller("operator")
 }
 
 async fn send(fake: &Arc<Fake>, caller: &Caller, body: Value) -> Result<(bool, Value), Refusal> {
@@ -89,7 +89,7 @@ async fn queued_task_edit_annotator_promotes_once_without_verdict(_app: Applicat
             (403, "tasks.source_environment_denied")
         );
     }
-    let guest = Caller::Node("guest".into());
+    let guest = orbit_extension::testing::caller("guest");
     let refused = send(&fake, &guest, thread_batch("env-ok"))
         .await
         .unwrap_err();

@@ -41,6 +41,8 @@ impl fmt::Debug for Secret {
 /// A node's placement facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeFacts {
+    /// Who the node is: the identity the Hub gave it, which a rename keeps and no other node ever has.
+    pub id: String,
     /// The node's name.
     pub name: String,
     /// Its operating system.

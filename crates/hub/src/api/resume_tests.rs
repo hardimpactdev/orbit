@@ -2118,7 +2118,7 @@ fn online_node_remove_deletes_removed_roles_and_websocket_nodes_when_node_remove
             wdb::node_records().await.unwrap().is_empty(),
             "websocket_nodes must be cleared when websocket role.remove succeeds"
         );
-        let raw_ws_rows: i64 = db::sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = 'n'")
+        let raw_ws_rows: i64 = db::sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = (SELECT id FROM nodes WHERE name = 'n')")
             .unwrap()
             .scalar()
             .await

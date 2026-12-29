@@ -76,6 +76,7 @@ fn flow(source: [u8; 4], port: u16, path: FlowPath) -> Flow {
 
 fn node() -> Node {
     Node {
+        id: crate::node_id::NodeId::new(),
         name: "n1".into(),
         host: "h".into(),
         version: None,

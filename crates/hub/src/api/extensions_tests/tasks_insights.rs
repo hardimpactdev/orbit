@@ -1067,7 +1067,7 @@ async fn tasks_insights_typed_summary_keeps_its_project_contract(app: Applicatio
 async fn instance(project: i64, name: &str, kind: &str, auto_deploy: i64) {
     db::sql(
         "INSERT INTO instances (project_id, node, name, status, kind, auto_deploy, created_at, updated_at)
-         VALUES (?1, 'n', ?2, 'active', ?3, ?4, 't', 't')",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'n'), ?2, 'active', ?3, ?4, 't', 't')",
     )
     .unwrap()
     .bind(project)

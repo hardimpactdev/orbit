@@ -123,7 +123,7 @@ async fn insert_route(
 ) -> Result<Option<i64>> {
     let id = sql(concat!(
         "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, fleet_mailpit)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?9, ?10 WHERE NOT ",
+         SELECT ?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6, 'pending', ?7, ?7, ?9, ?10 WHERE NOT ",
         reserved_by_update!("8"),
         " ON CONFLICT (domain) DO NOTHING RETURNING id"
     ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).bind(i64::from(mailpit)).bind(i64::from(fleet)).insert_returning_id().await?;
@@ -217,7 +217,7 @@ pub async fn set_edge_cache_token(
 macro_rules! select_routes {
     ($($tail:tt)+) => {
         concat!(
-            "SELECT routes.id, routes.domain, routes.publication, routes.node, routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id ",
+            "SELECT routes.id, routes.domain, routes.publication, (SELECT name FROM nodes WHERE id = routes.node), routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id ",
             $($tail)+
         )
     };
@@ -302,7 +302,7 @@ pub async fn get(id: i64) -> Result<Option<Route>> {
 /// before the fleet one ([`Route::fleet_mailpit`]).
 pub async fn mailpit_on(node: &str) -> Result<Vec<Route>> {
     sql(select_routes!(
-        "WHERE node = ?1 AND mailpit = 1 ORDER BY id"
+        "WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND mailpit = 1 ORDER BY id"
     ))?
     .bind(node)
     .select()
@@ -363,7 +363,7 @@ pub async fn list(
     before: Option<i64>,
     limit: usize,
 ) -> Result<Vec<Route>> {
-    sql(select_routes!("WHERE (?1 IS NULL OR id < ?1) AND (?3 IS NULL OR node = ?3) AND (?4 IS NULL OR instance_id = ?4)
+    sql(select_routes!("WHERE (?1 IS NULL OR id < ?1) AND (?3 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?3)) AND (?4 IS NULL OR instance_id = ?4)
          ORDER BY id DESC LIMIT ?2"))?.bind(before).bind(limit as i64).bind(node).bind(instance).select().await?.iter().map(row).collect()
 }
 
@@ -372,7 +372,7 @@ pub async fn list(
 #[cfg(any(test, feature = "test-fixtures"))]
 pub async fn served_on(node: &str) -> Result<Vec<Route>> {
     sql(select_routes!(
-        "WHERE node = ?1 AND status IN ('pending', 'active') ORDER BY domain"
+        "WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status IN ('pending', 'active') ORDER BY domain"
     ))?
     .bind(node)
     .select()
@@ -384,13 +384,15 @@ pub async fn served_on(node: &str) -> Result<Vec<Route>> {
 
 /// Every Route on `node`, whatever its status.
 pub async fn on_node(node: &str) -> Result<Vec<Route>> {
-    sql(select_routes!("WHERE node = ?1 ORDER BY domain"))?
-        .bind(node)
-        .select()
-        .await?
-        .iter()
-        .map(row)
-        .collect()
+    sql(select_routes!(
+        "WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY domain"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
 }
 
 /// Whether a public Route would enter or leave the set being moved while it is being selected.
@@ -398,7 +400,7 @@ pub async fn public_operation_running(node: &str) -> Result<bool> {
     Ok(sql(
         "SELECT EXISTS (
             SELECT 1 FROM operations o LEFT JOIN routes r ON r.id = json_extract(o.params, '$.route_id')
-            WHERE o.status = 'running' AND o.kind LIKE 'route.%' AND o.node = ?1
+            WHERE o.status = 'running' AND o.kind LIKE 'route.%' AND o.node = (SELECT id FROM nodes WHERE name = ?1)
             AND (r.publication = 'public' OR json_extract(o.params, '$.publication') = 'public')
         )",
     )?
@@ -412,7 +414,7 @@ pub async fn public_operation_running(node: &str) -> Result<bool> {
 pub async fn ingress_leaving(node: &str) -> Result<bool> {
     Ok(sql("SELECT EXISTS (
         SELECT 1 FROM operations WHERE status = 'running' AND kind = 'node.role_relocate'
-        AND json_extract(params, '$.role') = 'ingress' AND json_extract(params, '$.from') = ?1
+        AND json_extract(params, '$.role') = 'ingress' AND json_extract(params, '$.from') = (SELECT id FROM nodes WHERE name = ?1)
     )")?
     .bind(node)
     .scalar()
@@ -424,7 +426,7 @@ pub async fn ingress_leaving(node: &str) -> Result<bool> {
 pub async fn staged_ingress_routes(node: &str) -> Result<Vec<i64>> {
     sql(
         "SELECT route.value FROM operations o, json_each(o.params, '$.route_ids') route
-         WHERE o.node = ?1 AND o.status = 'running' AND o.kind = 'node.role_relocate'
+         WHERE o.node = (SELECT id FROM nodes WHERE name = ?1) AND o.status = 'running' AND o.kind = 'node.role_relocate'
            AND json_extract(o.params, '$.role') = 'ingress' AND route.type = 'integer'",
     )?
     .bind(node)
@@ -440,7 +442,7 @@ pub async fn serves_public_route(node: &str) -> Result<bool> {
     Ok(sql("SELECT EXISTS (
         SELECT 1 FROM routes r LEFT JOIN instances i ON i.id = r.instance_id
         WHERE r.publication = 'public' AND r.status IN ('pending', 'active')
-          AND (r.node = ?1 OR i.node = ?1))")?
+          AND (r.node = (SELECT id FROM nodes WHERE name = ?1) OR i.node = (SELECT id FROM nodes WHERE name = ?1)))")?
     .bind(node)
     .scalar()
     .await?
@@ -449,7 +451,7 @@ pub async fn serves_public_route(node: &str) -> Result<bool> {
 
 /// Transfers publication ownership once the destination Caddy serves the Route.
 pub async fn move_to(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE routes SET node = ?2, updated_at = ?3 WHERE id = ?1")?
+    sql("UPDATE routes SET node = (SELECT id FROM nodes WHERE name = ?2), updated_at = ?3 WHERE id = ?1")?
         .bind(id)
         .bind(node)
         .bind(ts(now))
@@ -568,7 +570,7 @@ pub const WEB_PORT: u16 = 8080;
 /// The Instance an app Route would serve, from the instances table.
 pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
     let row = sql(
-        "SELECT i.id, i.project_id, i.node, i.status, i.address, i.domain, p.type, i.kind,
+        "SELECT i.id, i.project_id, (SELECT name FROM nodes WHERE id = i.node), i.status, i.address, i.domain, p.type, i.kind,
                 COALESCE(i.root, p.root)
          FROM instances i JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
     )?
@@ -625,8 +627,8 @@ pub async fn bindings(domain: &str) -> Result<Vec<DomainBinding>> {
                 r.upstream IS NULL AND r.restricted_proxy IS NULL AND r.mailpit = 0 AND r.github_webhook = 0,
                 i.id IS NOT NULL AND r.node = i.node,
                 i.status, p.type,
-                i.id IS NOT NULL AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = i.node)
-                    AND (i.worker_node IS NULL OR EXISTS (SELECT 1 FROM nodes w WHERE w.name = i.worker_node)),
+                i.id IS NOT NULL AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node)
+                    AND (i.worker_node IS NULL OR EXISTS (SELECT 1 FROM nodes w WHERE w.id = i.worker_node)),
                 COALESCE(i.root, p.root)
          FROM routes r
          LEFT JOIN instances i ON i.id = r.instance_id

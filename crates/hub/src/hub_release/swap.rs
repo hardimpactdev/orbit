@@ -1414,6 +1414,7 @@ mod tests {
                 crate::db::sql(sql).unwrap().statement().await.unwrap();
             };
             crate::app::migrate().await.unwrap();
+            orbit_hub_core::testing::ensure_node("hub").await;
             write("CREATE TABLE sample (n INTEGER)").await;
             backup::vacuum(&source.join(backup::DATABASE))
                 .await
@@ -1426,7 +1427,7 @@ mod tests {
                     previous: &plan.previous,
                     restore_from: Some(source.clone()),
                 };
-                let (op, _) = records::admit("gateway", admission).await.unwrap();
+                let (op, _) = records::admit("hub", admission).await.unwrap();
                 let bridged = journal(&plan.root, plan.operation);
                 std::fs::rename(bridged, journal(&plan.root, op.id)).unwrap();
                 plan.operation = op.id;

@@ -14,7 +14,7 @@ use crate::{
     api::{Api, ApiError, ApiResult, accepted, data},
     converge,
     db::{self, tools::Tool},
-    locks::{Key, ResourceKind},
+    locks::Key,
     operations::{self, JobResult, db_err},
 };
 
@@ -93,7 +93,7 @@ async fn run(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Res
 
 async fn receipts(Path(node): Path<String>) -> ApiResult {
     find_node(&node).await?;
-    let rows = db::sql("SELECT receipt FROM node_maintenance_receipts WHERE node = ?1 AND completed_at IS NOT NULL ORDER BY completed_at DESC, id DESC LIMIT 100")?
+    let rows = db::sql("SELECT receipt FROM node_maintenance_receipts WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND completed_at IS NOT NULL ORDER BY completed_at DESC, id DESC LIMIT 100")?
         .bind(&node)
         .select()
         .await?;
@@ -112,7 +112,11 @@ async fn start(state: &AppState, node: &str, trigger: &str) -> db::Result<db::Op
 }
 
 async fn execute(state: AppState, name: String, id: Uuid) -> JobResult {
-    let key = Key::new(ResourceKind::Node, &name);
+    let key = Key::node(
+        db::node_ids::require(&name)
+            .await
+            .map_err(operations::db_err)?,
+    );
     let claim = state
         .locks
         .claim([key], None)
@@ -162,7 +166,7 @@ async fn store(receipt: &Receipt) -> JobResult {
     let document = serde_json::to_value(receipt).map_err(|error| error.to_string())?;
     db::sql(
         "INSERT INTO node_maintenance_receipts (id, node, completed_at, receipt)
-        VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET
+        VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4) ON CONFLICT(id) DO UPDATE SET
         completed_at = excluded.completed_at, receipt = excluded.receipt",
     )
     .map_err(db_err)?
@@ -554,7 +558,10 @@ mod tests {
             let first = start_manual(&s, "linux").await;
             agent.wait_for_held_receipt().await;
             let second = start_manual(&s, "linux").await;
-            assert!(s.locks.held(&Key::new(ResourceKind::Node, "linux")));
+            assert!(
+                s.locks
+                    .held(&orbit_hub_core::testing::node_lock("linux").await)
+            );
             assert_eq!(agent.runs().len(), 1);
             agent.hold(false);
             s.bus.release_held();
@@ -624,7 +631,7 @@ mod tests {
             start_fleet(&s).await.unwrap();
             agent.wait_for_held_receipt().await;
             let op_id = |name| async move {
-                db::sql("SELECT id FROM operations WHERE node = ?1 AND kind = 'node.maintenance'")
+                db::sql("SELECT id FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.maintenance'")
                     .unwrap()
                     .bind(name)
                     .scalar::<String>()
@@ -809,7 +816,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let key = Key::new(ResourceKind::Node, "services");
+        let key = orbit_hub_core::testing::node_lock("services").await;
         let claim = s.locks.claim([key], None).await.unwrap();
         let item = update(&s, &tool, &claim).await;
         assert_eq!(
@@ -887,7 +894,7 @@ mod tests {
             start_fleet(&s).await.unwrap();
 
             let worker_op: String =
-                db::sql("SELECT id FROM operations WHERE node = ?1 AND kind = 'node.maintenance'")
+                db::sql("SELECT id FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.maintenance'")
                     .unwrap()
                     .bind("worker")
                     .scalar::<String>()
@@ -897,7 +904,7 @@ mod tests {
             assert_eq!(finished(&s, &worker_op).await["status"], "succeeded");
 
             let serving_ops: i64 = db::sql(
-                "SELECT COUNT(*) FROM operations WHERE node = ?1 AND kind = 'node.maintenance'",
+                "SELECT COUNT(*) FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.maintenance'",
             )
             .unwrap()
             .bind(serving)

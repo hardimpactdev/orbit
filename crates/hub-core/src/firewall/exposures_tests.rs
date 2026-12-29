@@ -107,7 +107,7 @@ async fn database(node: &str, port: i64, address: &str, lan: Option<&str>) -> i6
 }
 
 async fn works_on(instance: i64, worker: &str) {
-    sql("UPDATE instances SET worker_node = ?2 WHERE id = ?1")
+    sql("UPDATE instances SET worker_node = (SELECT id FROM nodes WHERE name = ?2) WHERE id = ?1")
         .unwrap()
         .bind(instance)
         .bind(worker)

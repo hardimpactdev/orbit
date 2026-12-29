@@ -57,6 +57,7 @@ pub mod macos_signing;
 pub mod managed;
 pub mod nats_auth;
 pub mod nats_config;
+pub mod node_id;
 pub mod node_requests;
 pub mod objects;
 pub mod pki;

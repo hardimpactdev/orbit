@@ -1613,7 +1613,7 @@ mod tests {
         let failed_sibling = uuid::Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'failed', ?5, 'codesign failed', ?6)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, 'failed', ?5, 'codesign failed', ?6)",
         )
         .unwrap()
         .bind(failed_sibling.to_string())
@@ -1642,7 +1642,7 @@ mod tests {
         let running_sibling = uuid::Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, 'running', ?5)",
         )
         .unwrap()
         .bind(running_sibling.to_string())

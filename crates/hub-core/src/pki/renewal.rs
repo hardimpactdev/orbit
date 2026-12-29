@@ -23,7 +23,7 @@ use tokio::time::Instant;
 use super::{Renewal, SERVING_ROLES};
 use crate::AppState;
 use crate::db;
-use crate::locks::{Key, ResourceKind};
+use crate::locks::Key;
 
 /// How long the Hub waits before it tries again a renewal that failed on an online node, or one it cannot make.
 pub const RETRY: Duration = Duration::from_secs(60 * 60);
@@ -46,13 +46,14 @@ pub enum Outcome {
 /// Renews `node`'s intermediate when it is due, holding the node's lock: no converge or role change of the node runs
 /// at the same time.
 pub async fn renew(state: &AppState, node: &str) -> Outcome {
-    let _claim = match state
-        .locks
-        .claim([Key::new(ResourceKind::Node, node)], None)
-        .await
-    {
+    let id = match db::node_ids::find(node).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return Outcome::NotDue,
+        Err(error) => return Outcome::Failed(error.to_string()),
+    };
+    let _claim = match state.locks.claim([Key::node(id)], None).await {
         Ok(claim) => claim,
-        Err(busy) => return Outcome::Failed(format!("node {} is held", busy.name())),
+        Err(_) => return Outcome::Failed(format!("node {node} is held")),
     };
     match renew_held(state, node).await {
         Ok(outcome) => outcome,

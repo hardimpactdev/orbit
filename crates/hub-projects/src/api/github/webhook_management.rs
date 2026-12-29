@@ -224,7 +224,7 @@ async fn ingress_node(state: &AppState, named: Option<String>) -> ApiResult<Stri
         return Err(unavailable());
     }
     let rows = db::sql(
-        "SELECT node FROM node_roles WHERE role = 'ingress' AND status = 'active' LIMIT 2",
+        "SELECT (SELECT name FROM nodes WHERE id = node) FROM node_roles WHERE role = 'ingress' AND status = 'active' LIMIT 2",
     )?
     .select()
     .await?;

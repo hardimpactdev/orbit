@@ -68,7 +68,7 @@ async fn inventory() -> db::Result<BTreeMap<String, Policy>> {
         )
         SELECT n.name, h.egress_allow_domains, i.id, i.project_id, p.egress_allow_domains
         FROM nodes n CROSS JOIN hub_egress h
-        LEFT JOIN placement m ON m.node = n.name
+        LEFT JOIN placement m ON m.node = n.id
         LEFT JOIN instances i ON i.id = m.id
         LEFT JOIN projects p ON p.id = i.project_id WHERE h.id = 1",
     )?

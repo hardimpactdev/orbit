@@ -265,7 +265,7 @@ async fn install_records_the_tool_holds_the_node_and_records_the_failure(app: Ap
     // While another Operation holds the node, nothing starts.
     let claim = state
         .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, &["n1".into()])
+        .try_claim([orbit_hub_core::testing::node_lock("n1").await])
         .unwrap();
     let (status, answer) = post(&state, "/api/v1/tools", body.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
@@ -290,7 +290,7 @@ async fn install_records_the_tool_holds_the_node_and_records_the_failure(app: Ap
     assert!(
         state
             .locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &["n1".into()])
+            .try_claim([orbit_hub_core::testing::node_lock("n1").await])
             .is_ok()
     );
 
@@ -482,10 +482,7 @@ async fn darwin_dispatch_rejects_missing_asset_origin_and_preserves_linux(app: A
     .await
     .unwrap();
     let mac_tool = tdb::get(mac_tool.id).await.unwrap().unwrap();
-    let held = vec![crate::locks::Key::new(
-        crate::locks::ResourceKind::Node,
-        "mac1",
-    )];
+    let held = vec![orbit_hub_core::testing::node_lock("mac1").await];
 
     let err = crate::operations::tools::write_held(&state, &mac_tool, "update", &held)
         .await
@@ -520,10 +517,7 @@ async fn darwin_dispatch_rejects_missing_asset_origin_and_preserves_linux(app: A
     .await
     .unwrap();
     let linux_tool = tdb::get(linux_tool.id).await.unwrap().unwrap();
-    let linux_held = vec![crate::locks::Key::new(
-        crate::locks::ResourceKind::Node,
-        "n1",
-    )];
+    let linux_held = vec![orbit_hub_core::testing::node_lock("n1").await];
     crate::operations::tools::write_held(&state, &linux_tool, "update", &linux_held)
         .await
         .unwrap();
@@ -633,10 +627,7 @@ async fn darwin_dispatch_blocks_legacy_pin_and_signs_node_bound_verified_pin(app
     .await
     .unwrap();
     let legacy_tool = tdb::get(tool_id).await.unwrap().unwrap();
-    let held = vec![crate::locks::Key::new(
-        crate::locks::ResourceKind::Node,
-        "mac1",
-    )];
+    let held = vec![orbit_hub_core::testing::node_lock("mac1").await];
 
     let err = crate::operations::tools::write_held(&state, &legacy_tool, "update", &held)
         .await

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use laravel::Application;
-use orbit_extension::{Caller, task_merge::TaskReviews as _};
+use orbit_extension::task_merge::TaskReviews as _;
 use serde_json::{Value, json};
 
 use super::*;
@@ -102,7 +102,7 @@ fn unsent() -> Value {
 async fn problem(host: &Arc<Fake>, id: i64) -> Value {
     let reader = Reader {
         host: &**host,
-        caller: &Caller::Node("operator".into()),
+        caller: &orbit_extension::testing::caller("operator"),
     };
     let shown = tasks::read(reader, id).await.unwrap()["problem"].clone();
     for query in [
@@ -317,7 +317,7 @@ async fn a_running_operation_or_the_next_step_of_a_merged_round_is_no_problem(_a
     workflow(id, checking).await;
     assert_ne!(problem(&host, id).await, Value::Null);
     store::sql(
-        "INSERT INTO operations (id, node, kind, params, status, created_at) VALUES (?1, 'n', 'tasks.check', '{}', 'running', 't')",
+        "INSERT INTO operations (id, node, kind, params, status, created_at) VALUES (?1, (SELECT id FROM nodes WHERE name = 'n'), 'tasks.check', '{}', 'running', 't')",
     )
     .unwrap()
     .bind(OPERATION)

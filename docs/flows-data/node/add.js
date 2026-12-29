@@ -52,7 +52,7 @@
       "    %% path: admitted",
       "    Note over GW: Record the node and the Operation<br/>SQLite · roles pending · node.add",
       "    %%> Result:",
-      "    %%> - sorts and deduplicates `roles`, adds `dns` when `vpn` is requested and `vpn` when `dns` is (the private DNS server runs on the VPN hub), inserts the node in SQLite (`version` starts as `null`) with its WireGuard address and each role set to `pending`",
+      "    %%> - sorts and deduplicates `roles`, adds `dns` when `vpn` is requested and `vpn` when `dns` is (the private DNS server runs on the VPN hub), inserts the node in SQLite (`version` starts as `null`) with a random identity of its own, its WireGuard address and each role set to `pending`",
       "    %%> - records a `node.add` Operation (`status: running`) with its validated target parameters and a check-in deadline (default 600 seconds), spawns the background job, and returns only the Operation (no credentials in the HTTP reply)",
       "    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds",
       "    %%> What you get:",

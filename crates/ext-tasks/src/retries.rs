@@ -208,7 +208,7 @@ pub(crate) async fn record(
     let next = Utc::now() + kind.policy().backoff(0);
     store::sql(
         "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, node)
-         VALUES (?1, ?2, 0, ?3, ?4, ?5)
+         VALUES (?1, ?2, 0, ?3, ?4, (SELECT id FROM nodes WHERE name = ?5))
          ON CONFLICT (task_id, kind) DO UPDATE SET
              last_error = excluded.last_error, node = COALESCE(excluded.node, task_retries.node)",
     )?
@@ -288,7 +288,7 @@ pub(crate) struct Retry {
 /// The rows due at `now`, oldest due first.
 pub(crate) async fn due(now: DateTime<Utc>) -> HostResult<Vec<Retry>> {
     let rows = store::sql(
-        "SELECT task_id, kind, attempts, last_error, node, scheduled_run FROM task_retries
+        "SELECT task_id, kind, attempts, last_error, COALESCE((SELECT name FROM node_names WHERE id = node), node), scheduled_run FROM task_retries
          WHERE next_at <= ?1 AND (kind <> 'turn_failure' OR scheduled_run IS NOT NULL)
          ORDER BY next_at, task_id",
     )?
@@ -428,7 +428,7 @@ async fn read(
     due_at: Option<DateTime<Utc>>,
 ) -> HostResult<Option<Retry>> {
     store::sql(
-        "SELECT attempts, last_error, node, scheduled_run FROM task_retries
+        "SELECT attempts, last_error, COALESCE((SELECT name FROM node_names WHERE id = node), node), scheduled_run FROM task_retries
          WHERE task_id = ?1 AND kind = ?2 AND (?3 IS NULL OR next_at <= ?3)",
     )?
     .bind(task)
@@ -513,7 +513,7 @@ pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResul
     let now = Utc::now();
     store::sql(
         "UPDATE task_retries SET next_at = ?1
-         WHERE next_at > ?1 AND kind IN ('start', 'wake') AND (node = ?2 OR (?3 AND node IS NULL))",
+         WHERE next_at > ?1 AND kind IN ('start', 'wake') AND (node = (SELECT id FROM nodes WHERE name = ?2) OR (?3 AND node IS NULL))",
     )?
     .bind(store::ts(now))
     .bind(node)
@@ -834,7 +834,7 @@ pub(crate) async fn probe_unknown(
     tasks::transaction(async {
         let attempts = store::sql(
             "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, node)
-             VALUES (?1, 'probe', 1, ?2, 'unknown', ?3)
+             VALUES (?1, 'probe', 1, ?2, 'unknown', (SELECT id FROM nodes WHERE name = ?3))
              ON CONFLICT (task_id, kind) DO UPDATE SET
                  attempts = task_retries.attempts + 1, next_at = excluded.next_at,
                  node = COALESCE(excluded.node, task_retries.node)

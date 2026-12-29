@@ -8,6 +8,7 @@ use laravel::db::{Query, Row};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::node_id::NodeId;
 use crate::realtime::{self, Record};
 
 pub mod access;
@@ -37,6 +38,7 @@ pub mod idempotency;
 pub mod instances;
 pub mod nats_user;
 pub mod nested_fleets;
+pub mod node_ids;
 pub mod node_removal;
 pub mod node_services;
 pub mod node_settings;
@@ -132,6 +134,9 @@ pub async fn ping() -> Result<()> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Node {
+    /// Who the node is, whatever it is called and wherever it is reached. No answer shows it yet.
+    #[serde(skip)]
+    pub id: NodeId,
     pub name: String,
     pub host: String,
     /// The agent version the node last put in its presence; written only when it changes.
@@ -242,13 +247,15 @@ pub async fn insert_node_with_settings(
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     crate::db::transaction(async |_| {
         let added = sql(
-            "INSERT INTO nodes (name, host, settings, wireguard_ip, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (name) DO NOTHING",
+            "INSERT INTO nodes (id, name, host, settings, wireguard_ip, created_at) VALUES (?6, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (name) DO NOTHING ON CONFLICT (lower(name)) DO NOTHING",
         )?
         .bind(name)
         .bind(host)
         .bind(&settings_json)
         .bind(wireguard_ip)
         .bind(&now)
+        .bind(NodeId::new().to_string())
         .update()
         .await?;
         if added == 0 {
@@ -257,7 +264,7 @@ pub async fn insert_node_with_settings(
         firewall::lan_changed(firewall::Lan::Peers).await?;
         realtime::created(Record::Node(name)).await?;
         for role in roles {
-            sql("INSERT INTO node_roles (node, role, status, created_at) VALUES (?1, ?2, 'pending', ?3)")?
+            sql("INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, 'pending', ?3)")?
                 .bind(name)
                 .bind(role)
                 .bind(&now)
@@ -269,7 +276,7 @@ pub async fn insert_node_with_settings(
         }
         // Every node has the agent Tool.
         sql("INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
-             VALUES (?1, 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)")?
+             VALUES ((SELECT id FROM nodes WHERE name = ?1), 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)")?
         .bind(name)
         .bind(&now)
         .insert()
@@ -301,12 +308,12 @@ pub async fn reenroll_node_with_settings(
             .update()
             .await?;
         firewall::lan_changed(firewall::Lan::Peers).await?;
-        sql("DELETE FROM node_roles WHERE node = ?1")?
+        sql("DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
             .bind(name)
             .delete()
             .await?;
         for role in roles {
-            sql("INSERT INTO node_roles (node, role, status, created_at) VALUES (?1, ?2, 'pending', ?3)")?
+            sql("INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, 'pending', ?3)")?
                 .bind(name)
                 .bind(role)
                 .bind(&now)
@@ -314,7 +321,7 @@ pub async fn reenroll_node_with_settings(
                 .await?;
         }
         sql("INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
-             VALUES (?1, 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
+             VALUES ((SELECT id FROM nodes WHERE name = ?1), 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
              ON CONFLICT (node, manager, package) DO NOTHING")?
         .bind(name)
         .bind(&now)
@@ -409,9 +416,9 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
             .map(|addresses| serde_json::from_str(&addresses))
             .transpose()
             .map_err(|e| invalid(&e))?,
-        access: firewall::access(&r.try_get::<String>(21)?)?,
+        access: firewall::access(&r.try_get::<String>(22)?)?,
         exposures: r
-            .try_get::<Option<String>>(22)?
+            .try_get::<Option<String>>(23)?
             .map(|digest| digest.parse())
             .transpose()
             .map_err(|e: &str| invalid(&e))?,
@@ -420,6 +427,7 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
 
 fn node_row(r: &Row) -> Result<Node> {
     Ok(Node {
+        id: NodeId::read(r, 21)?,
         name: r.try_get(0)?,
         host: r.try_get(1)?,
         version: r.try_get(2)?,
@@ -441,7 +449,7 @@ fn node_row(r: &Row) -> Result<Node> {
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, firewall_access, firewall_exposures FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -458,7 +466,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, firewall_access, firewall_exposures FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -467,8 +475,8 @@ pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> 
     .await?;
     let mut nodes = rows.iter().map(node_row).collect::<Result<Vec<_>>>()?;
     let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
-    let rows = sql("SELECT role, status, created_at, node FROM node_roles
-         WHERE node IN (SELECT value FROM json_each(?1)) ORDER BY node, role")?
+    let rows = sql("SELECT role, status, created_at, (SELECT name FROM nodes WHERE id = node) FROM node_roles
+         WHERE node IN (SELECT id FROM nodes WHERE name IN (SELECT value FROM json_each(?1))) ORDER BY (SELECT name FROM nodes WHERE id = node), role")?
     .bind(json_list(&names)?)
     .select()
     .await?;
@@ -518,7 +526,7 @@ pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
         }
         sql(
             "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
-             VALUES (?1, 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
+             VALUES ((SELECT id FROM nodes WHERE name = ?1), 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
              ON CONFLICT (node, manager, package) DO NOTHING",
         )?
         .bind(name)
@@ -561,7 +569,7 @@ pub async fn prepare_serving_adoption(
         for role in roles {
             sql(
                 "INSERT INTO node_roles (node, role, status, created_at)
-                 VALUES (?1, ?2, 'pending', ?3)
+                 VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, 'pending', ?3)
                  ON CONFLICT (node, role) DO UPDATE SET status = 'pending' WHERE status != 'active'",
             )?
             .bind(name)
@@ -590,7 +598,7 @@ pub async fn activate_adopted_agent(name: &str) -> Result<bool> {
         }
         sql(
             "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
-             VALUES (?1, 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
+             VALUES ((SELECT id FROM nodes WHERE name = ?1), 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
              ON CONFLICT (node, manager, package) DO NOTHING",
         )?
         .bind(name)
@@ -618,7 +626,7 @@ pub async fn return_node_to_agentless(name: &str) -> Result<bool> {
         if n == 0 {
             return Ok(false);
         }
-        sql("DELETE FROM tools WHERE node = ?1")?
+        sql("DELETE FROM tools WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
             .bind(name)
             .delete()
             .await?;
@@ -719,7 +727,7 @@ fn role_row(r: &Row) -> Result<Role> {
 }
 
 pub async fn list_roles(node: &str) -> Result<Vec<Role>> {
-    sql("SELECT role, status, created_at FROM node_roles WHERE node = ?1 ORDER BY role")?
+    sql("SELECT role, status, created_at FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY role")?
         .bind(node)
         .select()
         .await?
@@ -729,7 +737,7 @@ pub async fn list_roles(node: &str) -> Result<Vec<Role>> {
 }
 
 pub async fn get_role(node: &str, role: &str) -> Result<Option<Role>> {
-    sql("SELECT role, status, created_at FROM node_roles WHERE node = ?1 AND role = ?2")?
+    sql("SELECT role, status, created_at FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND role = ?2")?
         .bind(node)
         .bind(role)
         .select_one()
@@ -747,18 +755,18 @@ pub async fn get_role(node: &str, role: &str) -> Result<Option<Role>> {
 /// keep one at most. The Hub's role counts
 /// under either of its names ([`orbit_proto::other_hub_role_name`]).
 pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<String>> {
-    sql("SELECT r.node
+    sql("SELECT (SELECT name FROM nodes WHERE id = r.node)
          FROM node_roles r
-         JOIN nodes n ON n.name = r.node
+         JOIN nodes n ON n.id = r.node
          WHERE r.role IN (?1, ?3)
-           AND r.node != ?2
+           AND r.node IS NOT (SELECT id FROM nodes WHERE name = ?2)
            AND (
              r.status != 'failed'
              OR n.seal_key IS NOT NULL
              OR n.version IS NOT NULL
              OR r.role IN ('nats', 'bus')
            )
-         ORDER BY r.node
+         ORDER BY (SELECT name FROM nodes WHERE id = r.node)
          LIMIT 1")?
     .bind(role)
     .bind(exclude_node)
@@ -784,10 +792,10 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
                  'node.add', 'node.remove', 'node.agent_remove', 'node.role_add', 'node.role_remove',
                  'node.role_relocate', 'node.converge', 'node.pool_expand'
                )
-              AND node = ?1)
-             OR (kind = 'node.role_relocate' AND json_extract(params, '$.from') = ?1)
+              AND node = (SELECT id FROM nodes WHERE name = ?1))
+             OR (kind = 'node.role_relocate' AND json_extract(params, '$.from') = (SELECT id FROM nodes WHERE name = ?1))
              OR (kind = 'node.converge' AND node = '*'
-                 AND EXISTS (SELECT 1 FROM json_each(params, '$.nodes') WHERE value = ?1))
+                 AND EXISTS (SELECT 1 FROM json_each(params, '$.nodes') WHERE value = (SELECT id FROM nodes WHERE name = ?1)))
            )
          LIMIT 1")?
     .bind(node)
@@ -802,7 +810,7 @@ pub async fn has_open_node_lifecycle_operation(node: &str) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations
          WHERE status IN ('queued', 'running')
            AND kind IN ('node.add', 'node.remove', 'node.agent_remove')
-           AND node = ?1
+           AND node = (SELECT id FROM nodes WHERE name = ?1)
          LIMIT 1")?
     .bind(node)
     .scalar::<i64>()
@@ -862,7 +870,7 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
                 .await?
                 .is_some_and(|r| r.status == "active");
         let changed = sql("INSERT INTO node_roles (node, role, status, created_at)
-         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
+         SELECT (SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
          ON CONFLICT (node, role) DO UPDATE SET status = excluded.status")?
         .bind(node)
         .bind(role)
@@ -873,7 +881,7 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
         if status == "active"
             && let Some(former) = orbit_proto::other_hub_role_name(role)
         {
-            sql("DELETE FROM node_roles WHERE node = ?1 AND role = ?2")?
+            sql("DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND role = ?2")?
                 .bind(node)
                 .bind(former)
                 .delete()
@@ -907,7 +915,7 @@ pub async fn fail_role_add(node: &str, role: &str, now: DateTime<Utc>) -> Result
 pub async fn fail_pending_roles(node: &str, roles: &[String]) -> Result<()> {
     for role in roles {
         let changed = sql(
-            "UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'pending'",
+            "UPDATE node_roles SET status = 'failed' WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND role = ?2 AND status = 'pending'",
         )?
         .bind(node)
         .bind(role)
@@ -926,7 +934,7 @@ pub async fn fail_pending_roles(node: &str, roles: &[String]) -> Result<()> {
 pub async fn fail_removing_roles(node: &str, roles: &[String]) -> Result<()> {
     for role in roles {
         let changed = sql(
-            "UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'removing'",
+            "UPDATE node_roles SET status = 'failed' WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND role = ?2 AND status = 'removing'",
         )?
         .bind(node)
         .bind(role)
@@ -936,7 +944,7 @@ pub async fn fail_removing_roles(node: &str, roles: &[String]) -> Result<()> {
             realtime::updated(Record::Node(node)).await?;
         }
         if changed > 0 && role == "websocket" {
-            sql("DELETE FROM websocket_nodes WHERE node = ?1")?
+            sql("DELETE FROM websocket_nodes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
                 .bind(node)
                 .delete()
                 .await?;
@@ -950,7 +958,7 @@ pub async fn role_relocation_running(role: &str, node: Option<&str>) -> Result<b
     Ok(sql("SELECT EXISTS (
         SELECT 1 FROM operations WHERE status = 'running' AND kind = 'node.role_relocate'
           AND json_extract(params, '$.role') = ?1
-          AND (?2 IS NULL OR node = ?2 OR json_extract(params, '$.from') = ?2))")?
+          AND (?2 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?2) OR json_extract(params, '$.from') = (SELECT id FROM nodes WHERE name = ?2)))")?
     .bind(role)
     .bind(node)
     .scalar()
@@ -964,18 +972,16 @@ pub async fn last_role_relocation(
     target: &str,
     role: &str,
 ) -> Result<Option<Operation>> {
-    sql("SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
-         FROM operations WHERE kind = 'node.role_relocate' AND node = ?1
-           AND json_extract(params, '$.from') = ?2 AND json_extract(params, '$.role') = ?3
+    let row = sql("SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
+         FROM operations WHERE kind = 'node.role_relocate' AND node = (SELECT id FROM nodes WHERE name = ?1)
+           AND json_extract(params, '$.from') = (SELECT id FROM nodes WHERE name = ?2) AND json_extract(params, '$.role') = ?3
          ORDER BY rowid DESC LIMIT 1")?
     .bind(target)
     .bind(source)
     .bind(role)
     .select_one()
-    .await?
-    .as_ref()
-    .map(|r| operation_row(r).map(|(_, op)| op))
-    .transpose()
+    .await?;
+    named_operation(row).await
 }
 
 /// Marks a role whose removal failed after the agent may have changed the host as `failed` and
@@ -985,7 +991,7 @@ pub async fn fail_role_removal(node: &str, role: &str, now: DateTime<Utc>) -> Re
     crate::db::transaction(async |_| {
         set_role(node, role, "failed", now).await?;
         if role == "websocket" {
-            sql("DELETE FROM websocket_nodes WHERE node = ?1")?
+            sql("DELETE FROM websocket_nodes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
                 .bind(node)
                 .delete()
                 .await?;
@@ -1007,14 +1013,14 @@ pub async fn delete_role(node: &str, role: &str) -> Result<()> {
             vpn::retire_role_answer(node, kind, name).await?;
             crate::state::refresh_vpn_after_commit().await?;
         }
-        sql("DELETE FROM node_roles WHERE node = ?1 AND role = ?2")?
+        sql("DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND role = ?2")?
             .bind(node)
             .bind(role)
             .delete()
             .await?;
         realtime::updated(Record::Node(node)).await?;
         if role == "websocket" {
-            sql("DELETE FROM websocket_nodes WHERE node = ?1")?
+            sql("DELETE FROM websocket_nodes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
                 .bind(node)
                 .delete()
                 .await?;
@@ -1136,15 +1142,16 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
 /// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]).
 /// Returns the SQLite `rowid` assigned to this Operation (its stable Hub acceptance sequence).
 async fn store_operation(op: &Operation) -> Result<i64> {
+    let (node, input) = node_ids::store(op).await?;
     let rowid = sql(
         "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          RETURNING rowid",
     )?
     .bind(op.id.to_string())
-    .bind(&op.node)
+    .bind(node)
     .bind(&op.kind)
-    .bind(op.input.to_string())
+    .bind(input.to_string())
     .bind(op.status.as_str())
     .bind(op.result.as_ref().map(|v| v.to_string()))
     .bind(&op.error)
@@ -1190,17 +1197,15 @@ pub async fn seed_waiting_deploys() -> Result<Vec<i64>> {
 
 /// The queued deploy currently holding this Instance, if any.
 pub async fn queued_deploy(instance_id: i64) -> Result<Option<Operation>> {
-    sql(
+    let row = sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
          FROM operations WHERE status = 'queued' AND kind = 'instance.deploy'
            AND json_extract(params, '$.instance_id') = ?1 LIMIT 1",
     )?
     .bind(instance_id)
     .select_one()
-    .await?
-    .as_ref()
-    .map(|r| operation_row(r).map(|(_, op)| op))
-    .transpose()
+    .await?;
+    named_operation(row).await
 }
 
 /// The targets covered by the node lifecycle admission check in [`has_running_node_operation`].
@@ -1487,7 +1492,24 @@ pub async fn operation_step(operation: Uuid, step: &str) -> Result<Option<Operat
         .transpose()
 }
 
-/// Returns (rowid, operation); the rowid orders operations and backs list cursors.
+/// Stored Operations with their rowids, which order them. `gone` decides the name of a node that is gone.
+async fn operations_of(rows: &[Row], gone: node_ids::Gone) -> Result<Vec<(i64, Operation)>> {
+    let mut operations: Vec<(i64, Operation)> =
+        rows.iter().map(operation_row).collect::<Result<_>>()?;
+    node_ids::load(operations.iter_mut().map(|(_, op)| op), gone).await?;
+    Ok(operations)
+}
+
+/// One stored Operation for people: a node that is gone has its last name.
+pub(crate) async fn named_operation(row: Option<Row>) -> Result<Option<Operation>> {
+    let row: Vec<Row> = row.into_iter().collect();
+    Ok(operations_of(&row, node_ids::Gone::Named)
+        .await?
+        .pop()
+        .map(|(_, op)| op))
+}
+
+/// Reads one row, with the identities of its nodes ([`operations_of`]).
 fn operation_row(r: &Row) -> Result<(i64, Operation)> {
     let json = |s: String| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s));
     let id: String = r.try_get(1)?;
@@ -1509,16 +1531,14 @@ fn operation_row(r: &Row) -> Result<(i64, Operation)> {
 }
 
 pub async fn get_operation(id: Uuid) -> Result<Option<Operation>> {
-    sql(
+    let row = sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
          FROM operations WHERE id = ?1",
     )?
     .bind(id.to_string())
     .select_one()
-    .await?
-    .as_ref()
-    .map(|r| operation_row(r).map(|(_, op)| op))
-    .transpose()
+    .await?;
+    named_operation(row).await
 }
 
 /// The Operations of `ids` that have not ended, in one query.
@@ -1567,15 +1587,21 @@ pub struct OperationSummary {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
+/// A filter by node finds what the node that has the name now did, and only that. When no node has it, it finds what the
+/// ones that are gone did under it.
+///
 /// Newest first, without input and result (see [`OperationSummary`]); the rowid backs list cursors.
 pub async fn list_operations(
     f: &OperationFilter<'_>,
     limit: usize,
 ) -> Result<Vec<(i64, OperationSummary)>> {
     sql(
-        "SELECT rowid, id, node, kind, status, error, created_at, finished_at, error_code
+        "SELECT rowid, id, COALESCE((SELECT name FROM node_names WHERE id = node), node), kind, status, error, created_at, finished_at, error_code
          FROM operations
-         WHERE (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR kind = ?2)
+         WHERE (?1 IS NULL
+             OR node = (SELECT id FROM nodes WHERE name = ?1)
+             OR (NOT EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
+                 AND (node = ?1 OR node IN (SELECT id FROM former_nodes WHERE name = ?1)))) AND (?2 IS NULL OR kind = ?2)
            AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR rowid < ?4)
          ORDER BY rowid DESC LIMIT ?5",
     )?
@@ -1607,17 +1633,16 @@ pub async fn list_operations(
 }
 
 /// Every open Operation, whole, in Hub acceptance order (`rowid ASC`): a resume rebuilds each job
-/// from its input and restores the persisted FIFO queue order.
+/// from its input and restores the persisted FIFO queue order. Each names its nodes as they are called now, and one that
+/// is gone by its identity, so no job finds another node under the old name.
 pub async fn open_operations_ordered() -> Result<Vec<(i64, Operation)>> {
-    sql(
+    let rows = sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
          FROM operations WHERE status IN ('queued', 'running') ORDER BY rowid ASC",
     )?
     .select()
-    .await?
-    .iter()
-    .map(operation_row)
-    .collect()
+    .await?;
+    operations_of(&rows, node_ids::Gone::Unnamed).await
 }
 
 /// Every open Operation, whole, in Hub acceptance order (`rowid ASC`).
@@ -1632,16 +1657,15 @@ pub async fn running_operations() -> Result<Vec<Operation>> {
 /// Operations a Hub database restore ended (`failed` with `code`) whose records no startup has released yet: the
 /// restore leaves their `finished_at` empty until then.
 pub async fn unreleased_restored_operations(code: &str) -> Result<Vec<Operation>> {
-    sql(
+    let rows = sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
          FROM operations WHERE status = 'failed' AND error_code = ?1 AND finished_at IS NULL ORDER BY rowid",
     )?
     .bind(code)
     .select()
-    .await?
-    .iter()
-    .map(|r| operation_row(r).map(|(_, op)| op))
-    .collect()
+    .await?;
+    let operations = operations_of(&rows, node_ids::Gone::Unnamed).await?;
+    Ok(operations.into_iter().map(|(_, op)| op).collect())
 }
 
 /// Records that a startup released the records of restored Operation `id` ([`unreleased_restored_operations`]).
@@ -1656,7 +1680,7 @@ pub async fn mark_restored_operation_released(id: Uuid, now: DateTime<Utc>) -> R
 
 /// The newest Operation of `kind` for Instance `instance_id`, if any.
 pub async fn latest_instance_operation(instance_id: i64, kind: &str) -> Result<Option<Operation>> {
-    sql(
+    let row = sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
          FROM operations
          WHERE kind = ?2 AND json_extract(params, '$.instance_id') = ?1
@@ -1665,10 +1689,8 @@ pub async fn latest_instance_operation(instance_id: i64, kind: &str) -> Result<O
     .bind(instance_id)
     .bind(kind)
     .select_one()
-    .await?
-    .as_ref()
-    .map(|r| operation_row(r).map(|(_, op)| op))
-    .transpose()
+    .await?;
+    named_operation(row).await
 }
 
 #[cfg(test)]

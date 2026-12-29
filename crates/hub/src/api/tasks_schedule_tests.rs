@@ -477,3 +477,76 @@ async fn a_macos_runner_without_a_default_branch_is_refused_when_saved(app: Appl
     let (status, reply) = save(Method::POST, SCHEDULES, "offline", &offline).await;
     assert_eq!(status, StatusCode::CREATED, "{reply}");
 }
+
+/// The Mac a schedule asks for is the one it was set to: it follows a rename, and one that takes the name gets no task
+/// until the schedule is set again.
+#[laravel::test(app = super::linux_placement::linux_app)]
+async fn a_scheduled_runner_follows_its_mac_and_not_its_name(app: Application) {
+    const MAC: &str = "studio";
+    let (s, project) = ready(&app).await;
+    branch_from_main().await;
+    // Offline, so that no task gets a VM: this is about the Mac each one asks for.
+    node(&s, MAC, "macos", false).await;
+    let spec =
+        json!({"concurrency": "allow", "spec": {"runner": {"node": MAC, "vm_template": "base"}}});
+    schedule(&s, project, "refresh", spec.clone()).await;
+    let mac = db::node_ids::require(MAC).await.unwrap().to_string();
+    let recorded = async || {
+        let row = db::sql("SELECT spec FROM project_schedules")
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+        db::secret_map(&row, 0).unwrap()["runner"]["node"].clone()
+    };
+    let shown = async || {
+        let (_, shown) = call(&s, Method::GET, &format!("{SCHEDULES}/refresh"), None).await;
+        shown["data"]["spec"]["runner"]["node"].clone()
+    };
+    assert_eq!((recorded().await, shown().await), (json!(mac), json!(MAC)));
+    db::sql("UPDATE nodes SET name = 'renamed' WHERE name = ?1")
+        .unwrap()
+        .bind(MAC)
+        .update()
+        .await
+        .unwrap();
+    assert_eq!(
+        (recorded().await, shown().await),
+        (json!(mac), json!("renamed"))
+    );
+    let run = started(&s, "refresh", "renamed").await;
+    assert_eq!(run["status"], "running", "{run}");
+    let hint = async || {
+        db::sql("SELECT runner_node FROM tasks ORDER BY id DESC LIMIT 1")
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!((task_count().await, hint().await), (1, mac.clone()));
+    crate::extensions::settle_background().await;
+
+    db::sql("DELETE FROM nodes WHERE id = ?1")
+        .unwrap()
+        .bind(&mac)
+        .delete()
+        .await
+        .unwrap();
+    node(&s, MAC, "macos", false).await;
+    let other = db::node_ids::require(MAC).await.unwrap().to_string();
+    let (status, reply) = run_now(&s, "refresh", "replaced").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["details"]["node"], json!(mac));
+    assert_eq!(task_count().await, 1);
+    assert_eq!(recorded().await, json!(mac));
+
+    let path = format!("{SCHEDULES}/refresh");
+    let (status, reply) = call(&s, Method::PUT, &path, Some(body("refresh", spec))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(recorded().await, json!(other));
+    let run = started(&s, "refresh", "chosen").await;
+    assert_eq!(run["status"], "running", "{run}");
+    assert_eq!((task_count().await, hint().await), (2, other));
+}

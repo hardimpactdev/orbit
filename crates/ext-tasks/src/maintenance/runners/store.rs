@@ -38,8 +38,8 @@ fn row(row: &Row) -> laravel::Result<Place> {
 
 pub(super) async fn list(db: &Connection, node: Option<&str>) -> HostResult<Vec<Place>> {
     db.query(
-        "SELECT node, place, project_id, repository, runner, proof_copy, retiring FROM task_ci_places
-         WHERE (?1 IS NULL OR node = ?1) ORDER BY node, place",
+        "SELECT (SELECT name FROM nodes WHERE id = node), place, project_id, repository, runner, proof_copy, retiring FROM task_ci_places
+         WHERE (?1 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?1)) ORDER BY (SELECT name FROM nodes WHERE id = node), place",
     )
     .bind(node)
     .select()
@@ -52,7 +52,7 @@ pub(super) async fn insert(db: &Connection, place: &Place) -> HostResult<()> {
     let runner = place.runner.as_ref();
     db.query(
         "INSERT INTO task_ci_places (node, place, project_id, repository, runner)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5)",
     )
     .bind(&place.node)
     .bind(place.number)
@@ -66,7 +66,7 @@ pub(super) async fn insert(db: &Connection, place: &Place) -> HostResult<()> {
 }
 
 pub(super) async fn retire(db: &Connection, place: &Place) -> HostResult<()> {
-    db.query("UPDATE task_ci_places SET retiring = 1 WHERE node = ?1 AND place = ?2")
+    db.query("UPDATE task_ci_places SET retiring = 1 WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND place = ?2")
         .bind(&place.node)
         .bind(place.number)
         .statement()
@@ -76,7 +76,7 @@ pub(super) async fn retire(db: &Connection, place: &Place) -> HostResult<()> {
 }
 
 pub(super) async fn delete(db: &Connection, place: &Place) -> HostResult<()> {
-    db.query("DELETE FROM task_ci_places WHERE node = ?1 AND place = ?2")
+    db.query("DELETE FROM task_ci_places WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND place = ?2")
         .bind(&place.node)
         .bind(place.number)
         .statement()
@@ -90,7 +90,7 @@ pub(super) async fn set_claim(
     place: &Place,
     copy: Option<Uuid>,
 ) -> HostResult<()> {
-    db.query("UPDATE task_ci_places SET proof_copy = ?3 WHERE node = ?1 AND place = ?2")
+    db.query("UPDATE task_ci_places SET proof_copy = ?3 WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND place = ?2")
         .bind(&place.node)
         .bind(place.number)
         .bind(copy)

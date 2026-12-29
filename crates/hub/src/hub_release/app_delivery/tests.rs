@@ -142,6 +142,7 @@ async fn publish_conn_mac_release_under(
     .expect("cef binding");
 
     // Record the succeeded signing operation so app_delivery resolves release_version + CEF binding.
+    orbit_hub_core::testing::ensure_node(SIGNING_HOST).await;
     let sign_op = operations::record(
         SIGNING_HOST,
         action::MACOS_APP_SIGN,
@@ -1441,6 +1442,7 @@ async fn publish_conn_server_release(
     published_at: DateTime<Utc>,
     link_signing_op: bool,
 ) -> Uuid {
+    orbit_hub_core::testing::ensure_node(SIGNING_HOST).await;
     let sign_op = operations::record(
         SIGNING_HOST,
         action::MACOS_APP_SIGN,
@@ -2393,6 +2395,7 @@ async fn publish_builtin_release(
     archive_bytes: u64,
     published_at: DateTime<Utc>,
 ) -> Uuid {
+    orbit_hub_core::testing::ensure_node(SIGNING_HOST).await;
     let sign_op = operations::record(
         SIGNING_HOST,
         action::MACOS_APP_SIGN,
@@ -3511,7 +3514,7 @@ async fn stale_node_state_does_not_reset_installed_at_and_succeeded_repair_key_s
     // Hold the node lock to prove the repair settlement short-circuits BEFORE lock acquisition & presigning.
     let _node_hold = app_state
         .locks
-        .try_claim([Key::new(ResourceKind::Node, DELIVERY_HOST)])
+        .try_claim([orbit_hub_core::testing::node_lock(DELIVERY_HOST).await])
         .expect("hold node lock");
     let settle_at = drift_obs + TimeDelta::seconds(30);
     let r_repair = reconcile_with_options(&app_state, &test_opts(settle_at)).await;

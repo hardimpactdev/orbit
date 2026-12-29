@@ -25,7 +25,7 @@ async fn host() -> std::sync::Arc<dyn Host> {
 
 /// The Fake grants Hub access to `operator` only.
 fn caller(node: &str) -> Caller {
-    Caller::Node(node.to_owned())
+    orbit_extension::testing::caller(node)
 }
 
 /// An incomplete draft: a brief with no sections, which the move to todo would refuse.

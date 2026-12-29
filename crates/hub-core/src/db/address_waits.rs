@@ -13,11 +13,11 @@ use super::{Result, sql};
 pub(super) async fn freed(address: &str, former: Option<&str>) -> Result<()> {
     sql(
         "INSERT INTO wireguard_address_waits (address, node, revision, former_node)
-         SELECT ?1, name,
+         SELECT ?1, id,
                 CASE WHEN firewall_sources IS NOT NULL
                           AND NOT EXISTS (SELECT 1 FROM json_each(firewall_sources) WHERE value = ?1)
                      THEN firewall_revision END,
-                ?2
+                (SELECT id FROM nodes WHERE name = ?2)
          FROM nodes WHERE firewall_access = 'strict' AND name IS NOT ?2
          ON CONFLICT (address, node) DO UPDATE SET revision = excluded.revision, former_node = excluded.former_node",
     )?
@@ -39,7 +39,7 @@ pub(super) async fn moves(node: &str, next: Option<&str>) -> Result<()> {
         freed(&current, Some(node)).await?;
     }
     if let Some(next) = next {
-        sql("DELETE FROM wireguard_address_waits WHERE address = ?1 AND former_node = ?2")?
+        sql("DELETE FROM wireguard_address_waits WHERE address = ?1 AND former_node = (SELECT id FROM nodes WHERE name = ?2)")?
             .bind(next)
             .bind(node)
             .delete()
@@ -56,7 +56,7 @@ pub(super) async fn numbered(node: &str, revision: i64, sources: &str) -> Result
         "UPDATE wireguard_address_waits
          SET revision = CASE WHEN EXISTS (SELECT 1 FROM json_each(?3) WHERE value = address) THEN NULL
                              ELSE coalesce(revision, ?2) END
-         WHERE node = ?1",
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )?
     .bind(node)
     .bind(revision)
@@ -74,7 +74,7 @@ pub async fn confirmed(node: &str, applied: Applied) -> Result<()> {
     }
     let revision = i64::try_from(applied.revision)
         .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))?;
-    sql("DELETE FROM wireguard_address_waits WHERE node = ?1 AND revision <= ?2")?
+    sql("DELETE FROM wireguard_address_waits WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND revision <= ?2")?
         .bind(node)
         .bind(revision)
         .delete()
@@ -86,8 +86,8 @@ pub async fn confirmed(node: &str, applied: Applied) -> Result<()> {
 /// snapshot names it although nobody has it. A node that has the address, or had it, may.
 pub async fn waiting(address: &str, node: &str) -> Result<Vec<String>> {
     sql(
-        "SELECT n.name FROM nodes n LEFT JOIN wireguard_address_waits w ON w.node = n.name AND w.address = ?1
-         WHERE n.firewall_access = 'strict' AND w.former_node IS NOT ?2
+        "SELECT n.name FROM nodes n LEFT JOIN wireguard_address_waits w ON w.node = n.id AND w.address = ?1
+         WHERE n.firewall_access = 'strict' AND w.former_node IS NOT coalesce((SELECT id FROM nodes WHERE name = ?2), '')
            AND (w.address IS NOT NULL OR EXISTS (SELECT 1 FROM json_each(n.firewall_sources) WHERE value = ?1))
            AND NOT EXISTS (SELECT 1 FROM nodes WHERE name = ?2 AND wireguard_ip = ?1)
          ORDER BY n.name",

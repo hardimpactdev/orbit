@@ -235,8 +235,7 @@ pub struct Records {
 /// Each Instance with every node it runs on.
 macro_rules! runs_on {
     () => {
-        "(SELECT id, node AS consumer FROM instances
-          UNION SELECT id, worker_node FROM instances WHERE worker_node IS NOT NULL)"
+        "(SELECT i.id, n.name AS consumer FROM instances i JOIN nodes n ON n.id IN (i.node, i.worker_node))"
     };
 }
 
@@ -265,7 +264,8 @@ impl Records {
         nodes: Vec<Node>,
         extensions: Vec<(&'static str, orbit_extension::NodeExposure)>,
     ) -> db::Result<Self> {
-        let grants = sql("SELECT consumer, serving FROM node_access ORDER BY consumer, serving")?
+        let grants = sql("SELECT c.name, s.name FROM node_access a JOIN nodes c ON c.id = a.consumer JOIN nodes s ON s.id = a.serving
+             ORDER BY 1, 2")?
             .select()
             .await?
             .iter()
@@ -273,7 +273,7 @@ impl Records {
             .collect::<db::Result<_>>()?;
         // A Route that is being removed still answers. One that failed is not served.
         let routes = sql(
-            "SELECT domain, node, publication = 'public', upstream FROM routes WHERE status <> 'failed' ORDER BY id",
+            "SELECT domain, (SELECT name FROM nodes WHERE id = node), publication = 'public', upstream FROM routes WHERE status <> 'failed' ORDER BY id",
         )?
         .select()
         .await?
@@ -288,7 +288,7 @@ impl Records {
         })
         .collect::<db::Result<_>>()?;
         let servers = sql(
-            "SELECT id, slug, node, port, address, lan_address FROM database_servers ORDER BY id",
+            "SELECT id, slug, (SELECT name FROM nodes WHERE id = node), port, address, lan_address FROM database_servers ORDER BY id",
         )?
         .select()
         .await?
@@ -326,7 +326,7 @@ impl Records {
         })
         .collect::<db::Result<_>>()?;
         let service_uses = sql(concat!(
-            "SELECT DISTINCT p.name, t.node, t.address, t.port, i.consumer FROM instance_node_service_targets t
+            "SELECT DISTINCT p.name, (SELECT name FROM nodes WHERE id = t.node), t.address, t.port, i.consumer FROM instance_node_service_targets t
              JOIN processes p ON p.id = t.process_id JOIN ",
             runs_on!(),
             " i ON i.id = t.instance_id ORDER BY 2, 4, 5"
@@ -346,7 +346,7 @@ impl Records {
         .collect::<db::Result<_>>()?;
         let mut published = Vec::new();
         for r in sql(
-            "SELECT name, node, spec FROM processes WHERE runtime = 'docker' AND instance_id IS NULL ORDER BY id",
+            "SELECT name, (SELECT name FROM nodes WHERE id = node), spec FROM processes WHERE runtime = 'docker' AND instance_id IS NULL ORDER BY id",
         )?
         .select()
         .await?

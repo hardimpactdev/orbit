@@ -412,12 +412,14 @@ mod tests {
         assert_eq!(read(&local).await, expected);
         assert!(read(&remote).await.is_empty());
         let foreign = crate::testing::instance("foreign").await;
-        db::sql("UPDATE instances SET node = 'other' WHERE id = ?1")
-            .unwrap()
-            .bind(foreign)
-            .update()
-            .await
-            .unwrap();
+        db::sql(
+            "UPDATE instances SET node = (SELECT id FROM nodes WHERE name = 'other') WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(foreign)
+        .update()
+        .await
+        .unwrap();
         assert_eq!(read(&local).await, expected);
         assert_eq!(read(&remote).await, HashSet::from([foreign.unsigned_abs()]));
     }

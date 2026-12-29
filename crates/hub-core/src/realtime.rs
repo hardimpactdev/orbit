@@ -186,22 +186,22 @@ impl Record<'_> {
         Some(match self {
             Self::Node(_) => "SELECT json_object('name', name) FROM nodes WHERE name = ?1",
             Self::Instance(_) => {
-                "SELECT json_object('id', id, 'name', name, 'project_id', project_id, 'node', node, 'worker_node', worker_node)
+                "SELECT json_object('id', id, 'name', name, 'project_id', project_id, 'node', (SELECT name FROM nodes WHERE id = node), 'worker_node', (SELECT name FROM nodes WHERE id = worker_node))
                  FROM instances WHERE id = ?1"
             }
             Self::Route(_) => {
-                "SELECT json_object('id', id, 'domain', domain, 'node', node) FROM routes WHERE id = ?1"
+                "SELECT json_object('id', id, 'domain', domain, 'node', (SELECT name FROM nodes WHERE id = node)) FROM routes WHERE id = ?1"
             }
             Self::Process(_) => {
-                "SELECT json_object('id', id, 'name', name, 'node', node, 'instance_id', instance_id)
+                "SELECT json_object('id', id, 'name', name, 'node', (SELECT name FROM nodes WHERE id = node), 'instance_id', instance_id)
                  FROM processes WHERE id = ?1"
             }
             Self::Schedule(_) => {
-                "SELECT json_object('id', s.id, 'name', s.name, 'node', COALESCE(s.node, i.worker_node, i.node), 'instance_id', s.instance_id)
+                "SELECT json_object('id', s.id, 'name', s.name, 'node', (SELECT name FROM nodes WHERE id = COALESCE(s.node, i.worker_node, i.node)), 'instance_id', s.instance_id)
                  FROM schedules s LEFT JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1"
             }
             Self::Tool(_) => {
-                "SELECT json_object('id', id, 'node', node, 'manager', manager, 'package', package)
+                "SELECT json_object('id', id, 'node', (SELECT name FROM nodes WHERE id = node), 'manager', manager, 'package', package)
                  FROM tools WHERE id = ?1"
             }
             Self::Operation(_) | Self::Activity(_) => return None,
@@ -224,7 +224,7 @@ impl Record<'_> {
 }
 
 const NODE_SNAPSHOT: &str = "SELECT json_object(
-    'name', n.name, 'host', n.host, 'version', n.version,
+    'id', n.id, 'name', n.name, 'host', n.host, 'version', n.version,
     'checked_in', n.seal_key IS NOT NULL OR n.version IS NOT NULL,
     'offline_since', n.offline_since,
     'firewall_revision', n.firewall_revision, 'firewall_digest', n.firewall_digest,
@@ -235,34 +235,34 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'devices', json_extract(n.settings, '$.devices'),
     'roles', json(COALESCE(
         (SELECT json_group_array(json_object('role', role, 'status', status, 'created_at', created_at))
-         FROM (SELECT role, status, created_at FROM node_roles WHERE node = n.name ORDER BY role)),
+         FROM (SELECT role, status, created_at FROM node_roles WHERE node = n.id ORDER BY role)),
         '[]')))
     FROM nodes n WHERE n.name = ?1";
 
 const INSTANCE_SNAPSHOT: &str = "SELECT json_object(
     'id', i.id, 'project_id', i.project_id,
     'project', COALESCE((SELECT slug FROM projects WHERE id = i.project_id), ''),
-    'node', i.node, 'worker_node', i.worker_node, 'name', i.name, 'status', i.status, 'branch', i.branch, 'domain', i.domain,
+    'node', (SELECT name FROM nodes WHERE id = i.node), 'worker_node', (SELECT name FROM nodes WHERE id = i.worker_node), 'name', i.name, 'status', i.status, 'branch', i.branch, 'domain', i.domain,
     'url', CASE WHEN i.domain IS NOT NULL THEN 'https://' || i.domain ELSE NULL END,
     'container', i.container, 'kind', i.kind, 'power', i.power, 'ip', i.ip, 'remote_control', i.remote_control,
     'starting_commit', i.starting_commit, 'created_at', i.created_at, 'updated_at', i.updated_at)
     FROM instances i WHERE i.id = ?1";
 
 const ROUTE_SNAPSHOT: &str = "SELECT json_object(
-    'id', r.id, 'domain', r.domain, 'publication', r.publication, 'node', r.node,
+    'id', r.id, 'domain', r.domain, 'publication', r.publication, 'node', (SELECT name FROM nodes WHERE id = r.node),
     'instance_id', r.instance_id, 'upstream', r.upstream, 'web_root', r.web_root, 'status', r.status,
     'targets', json(CASE WHEN r.instance_id IS NOT NULL THEN json_array(r.instance_id) ELSE '[]' END),
     'updated_at', r.updated_at)
     FROM routes r WHERE r.id = ?1";
 
 const PROCESS_SNAPSHOT: &str = "SELECT json_object(
-    'id', p.id, 'node', p.node, 'instance_id', p.instance_id, 'name', p.name, 'runtime', p.runtime,
+    'id', p.id, 'node', (SELECT name FROM nodes WHERE id = p.node), 'instance_id', p.instance_id, 'name', p.name, 'runtime', p.runtime,
     'desired_state', p.desired_state, 'status', p.status, 'runtime_status', p.runtime_status,
     'updated_at', p.updated_at)
     FROM processes p WHERE p.id = ?1";
 
 const SCHEDULE_SNAPSHOT: &str = "SELECT json_object(
-     'id', s.id, 'node', COALESCE(s.node, i.worker_node, i.node),
+     'id', s.id, 'node', (SELECT name FROM nodes WHERE id = COALESCE(s.node, i.worker_node, i.node)),
     'target_type', CASE WHEN s.node IS NULL THEN 'instance' ELSE 'node' END, 'target_id', s.instance_id,
     'instance_id', s.instance_id, 'working_directory', s.working_directory, 'user', s.user,
     'project_schedule_id', s.project_schedule_id, 'name', s.name, 'calendar', s.calendar,
@@ -274,7 +274,7 @@ const SCHEDULE_SNAPSHOT: &str = "SELECT json_object(
     FROM schedules s LEFT JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1";
 
 const TOOL_SNAPSHOT: &str = "SELECT json_object(
-    'id', t.id, 'node', t.node, 'manager', t.manager, 'package', t.package,
+    'id', t.id, 'node', (SELECT name FROM nodes WHERE id = t.node), 'manager', t.manager, 'package', t.package,
     'display_name', t.display_name, 'status', t.status,
     'installed_version', t.installed_version, 'available_version', t.available_version,
     'needs_quit', t.needs_quit, 'updates_checked_at', t.updates_checked_at,
@@ -286,7 +286,7 @@ const TOOL_SNAPSHOT: &str = "SELECT json_object(
     FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id WHERE t.id = ?1";
 
 const OPERATION_SNAPSHOT: &str = "SELECT json_object(
-    'id', o.id, 'node', o.node, 'kind', o.kind, 'status', o.status, 'error', o.error,
+    'id', o.id, 'node', COALESCE((SELECT name FROM node_names WHERE id = o.node), o.node), 'kind', o.kind, 'status', o.status, 'error', o.error,
     'created_at', o.created_at, 'finished_at', o.finished_at,
     'progress', json(COALESCE(
         (SELECT json_group_array(json_object('phase', phase, 'state', state, 'seconds', seconds))
@@ -475,7 +475,7 @@ pub async fn deleted(record: Record<'_>) -> db::Result<()> {
 /// snapshot, read as the row goes. A literal, for `concat!`.
 macro_rules! process_deleted_returning {
     () => {
-        " RETURNING id, json_object('id', id, 'name', name, 'node', node, 'instance_id', instance_id)"
+        " RETURNING id, json_object('id', id, 'name', name, 'node', (SELECT name FROM nodes WHERE id = node), 'instance_id', instance_id)"
     };
 }
 pub(crate) use process_deleted_returning;
@@ -530,6 +530,8 @@ struct RolePayload {
 
 #[derive(Deserialize)]
 struct StoredNode {
+    /// For the Hub alone: no event carries it.
+    id: String,
     name: String,
     host: String,
     version: Option<String>,
@@ -724,6 +726,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 })
                 .collect();
             let db_node = db::Node {
+                id: n.id.parse().ok()?,
                 name: n.name.clone(),
                 host: n.host.clone(),
                 version: n.version.clone(),

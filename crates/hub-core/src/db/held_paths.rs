@@ -40,8 +40,9 @@ fn named<T: DeserializeOwned>(row: &Row, column: usize) -> Result<T> {
 /// Every held path, by Operation and then in the order they were opened.
 pub async fn list() -> Result<Vec<Held>> {
     sql(
-        "SELECT p.node, p.consumer_node, p.service, p.zone, p.port, p.protocol, p.path, p.operation_id, u.instance_id
-         FROM firewall_held_paths p LEFT JOIN instance_unfinished_environments u ON u.id = p.unfinished_id
+        "SELECT n.name, c.name, p.service, p.zone, p.port, p.protocol, p.path, p.operation_id, u.instance_id
+         FROM firewall_held_paths p JOIN nodes n ON n.id = p.node LEFT JOIN nodes c ON c.id = p.consumer_node
+         LEFT JOIN instance_unfinished_environments u ON u.id = p.unfinished_id
          ORDER BY p.id",
     )?
     .select()
@@ -72,10 +73,14 @@ pub async fn list() -> Result<Vec<Held>> {
 pub async fn hold(operation: Uuid, openings: &[Opening]) -> Result<()> {
     super::transaction(async |_| {
         for o in openings {
+            // A consumer nobody has breaks the foreign key. NULL would let in everyone.
             sql(
                 "INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE NOT EXISTS (
-                     SELECT 1 FROM firewall_held_paths WHERE operation_id = ?1 AND node = ?2 AND consumer_node IS ?3
+                 SELECT ?1, (SELECT id FROM nodes WHERE name = ?2), COALESCE((SELECT id FROM nodes WHERE name = ?3), ?3),
+                        ?4, ?5, ?6, ?7, ?8 WHERE NOT EXISTS (
+                     SELECT 1 FROM firewall_held_paths WHERE operation_id = ?1
+                     AND node = (SELECT id FROM nodes WHERE name = ?2)
+                     AND consumer_node IS (SELECT id FROM nodes WHERE name = ?3)
                      AND service = ?4 AND zone = ?5 AND port = ?6 AND protocol = ?7 AND path = ?8)",
             )?
             .bind(operation.to_string())
@@ -97,7 +102,7 @@ pub async fn hold(operation: Uuid, openings: &[Opening]) -> Result<()> {
 /// Closes the paths to `service` that `operation` holds, and answers the nodes they led to.
 pub async fn close(operation: Uuid, service: &str) -> Result<Vec<String>> {
     nodes(
-        &sql("DELETE FROM firewall_held_paths WHERE operation_id = ?1 AND service = ?2 RETURNING node")?
+        &sql("DELETE FROM firewall_held_paths WHERE operation_id = ?1 AND service = ?2 RETURNING (SELECT name FROM nodes WHERE id = node)")?
             .bind(operation.to_string())
             .bind(service)
             .select()
@@ -110,7 +115,8 @@ pub async fn close(operation: Uuid, service: &str) -> Result<Vec<String>> {
 pub(super) async fn end(operation: Uuid) -> Result<Vec<String>> {
     nodes(
         &sql(
-            "DELETE FROM firewall_held_paths WHERE operation_id = ?1 AND unfinished_id IS NULL RETURNING node",
+            "DELETE FROM firewall_held_paths WHERE operation_id = ?1 AND unfinished_id IS NULL
+             RETURNING (SELECT name FROM nodes WHERE id = node)",
         )?
         .bind(operation.to_string())
         .select()

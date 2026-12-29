@@ -602,6 +602,20 @@ pub async fn waits_for_mac(op: &Operation) -> crate::db::Result<bool> {
             .is_none())
 }
 
+/// The Hub FIFO keys of `op`: the lock of each node it owns ([`node_ownership`]), by the node's identity.
+async fn node_keys(
+    op: &Operation,
+) -> crate::db::Result<Option<(crate::locks::Mode, Vec<crate::locks::Key>)>> {
+    let Some((mode, nodes)) = node_ownership(op) else {
+        return Ok(None);
+    };
+    let nodes = db::node_ids::locked(&nodes).await?;
+    Ok(Some((
+        mode,
+        nodes.into_iter().map(crate::locks::Key::node).collect(),
+    )))
+}
+
 /// The Hub FIFO node ownership `(mode, target_nodes)` of `op`, if any.
 ///
 /// Exclusive operations (agent updates, node converge/add/remove, role mutations, pool expansion,
@@ -784,7 +798,7 @@ pub(crate) async fn hold_at(op: &Operation, rowid: i64) -> crate::db::Result<boo
         return Ok(true);
     }
     let resource_keys = held_keys(&op.kind, &op.input);
-    let node_plan = node_ownership(op);
+    let node_plan = node_keys(op).await?;
     if resource_keys.is_empty() && node_plan.is_none() {
         return Ok(true);
     }
@@ -794,11 +808,7 @@ pub(crate) async fn hold_at(op: &Operation, rowid: i64) -> crate::db::Result<boo
     };
     let seq = u64::try_from(rowid).ok();
     let granted = match node_plan {
-        Some((mode, nodes)) => {
-            let fifo_keys: Vec<crate::locks::Key> = nodes
-                .into_iter()
-                .map(|n| crate::locks::Key::new(crate::locks::ResourceKind::Node, n))
-                .collect();
+        Some((mode, fifo_keys)) => {
             state
                 .locks
                 .enqueue_operation(op.id, &op.kind, seq, mode, &fifo_keys, &resource_keys)
@@ -858,7 +868,7 @@ where
 /// Takes exclusive ownership of `node` for the current Operation `id` in the Hub FIFO, waiting
 /// for earlier holders. The Operation keeps it until its outcome is stored.
 pub async fn hold_node(state: &AppState, id: Uuid, kind: &str, node: &str) -> Result<(), JobError> {
-    let key = crate::locks::Key::new(crate::locks::ResourceKind::Node, node);
+    let key = crate::locks::Key::node(db::node_ids::require(node).await.map_err(db_err)?);
     if !state
         .locks
         .enqueue_operation(id, kind, None, crate::locks::Mode::Exclusive, &[key], &[])
@@ -1282,11 +1292,7 @@ pub async fn resume(
     // (`rowid ASC`) before any job starts; one that cannot resume releases them when marked failed.
     for (rowid, op) in &running {
         let resource_keys = held_keys(&op.kind, &op.input);
-        if let Some((mode, nodes)) = node_ownership(op) {
-            let fifo_keys: Vec<crate::locks::Key> = nodes
-                .into_iter()
-                .map(|n| crate::locks::Key::new(crate::locks::ResourceKind::Node, n))
-                .collect();
+        if let Some((mode, fifo_keys)) = node_keys(op).await? {
             let _ = state.locks.enqueue_operation(
                 op.id,
                 &op.kind,
@@ -1316,11 +1322,19 @@ pub async fn resume(
                 .zip(op.input["package"].as_str())
                 .is_some_and(|(m, p)| db::tools::is_core_tool(m, p))
             && op.input.get("deferred_update").is_some();
-        let job = if DURABLE.contains(&op.kind.as_str()) || resumable_queued_agent_update {
-            resumable(state, &op)
-        } else {
-            None
-        };
+        // A node add, a converge, a relocation and an agent update give way to a claim that took one of their nodes since.
+        let claimed = matches!(
+            op.kind.as_str(),
+            kind::NODE_ADD | kind::NODE_CONVERGE | kinds::ROLE_RELOCATE | kinds::tools::UPDATE
+        ) && node_keys(&op)
+            .await?
+            .is_some_and(|(_, keys)| keys.iter().any(|key| state.locks.has_claim(key)));
+        let job =
+            if !claimed && (DURABLE.contains(&op.kind.as_str()) || resumable_queued_agent_update) {
+                resumable(state, &op)
+            } else {
+                None
+            };
         if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
             let work = RESUMED.scope(op.status == Status::Running, job.job);
@@ -1444,13 +1458,17 @@ pub async fn send_step(
 /// Returns [`crate::bus::NO_RESPONDERS_RETRY_BUDGET`] while the node is online in presence (e.g.
 /// mid-restart within the 15 s presence TTL) or has an active node-level lock (such as an in-flight
 /// `tool.update`, `tool.converge`, or `node.converge`). Genuinely offline idle nodes fail fast.
-pub fn call_retry_window(state: &AppState, node: &str) -> Duration {
-    let node_lock = crate::locks::Key::new(crate::locks::ResourceKind::Node, node);
-    if state.presence.is_online(node) || state.locks.held(&node_lock) {
+pub async fn call_retry_window(state: &AppState, node: &str) -> crate::db::Result<Duration> {
+    let held = async || -> crate::db::Result<bool> {
+        Ok(db::node_ids::find(node)
+            .await?
+            .is_some_and(|id| state.locks.held(&crate::locks::Key::node(id))))
+    };
+    Ok(if state.presence.is_online(node) || held().await? {
         crate::bus::NO_RESPONDERS_RETRY_BUDGET
     } else {
         Duration::ZERO
-    }
+    })
 }
 
 /// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`]. The call is sealed to the
@@ -1476,7 +1494,7 @@ pub async fn call<C: rpc::Call>(
             &recipient,
             call,
             call_timeout(C::KIND),
-            call_retry_window(state, node),
+            call_retry_window(state, node).await.map_err(db_err)?,
         )
         .await
 }
@@ -1569,7 +1587,7 @@ pub async fn send_order_receipt_outcome(
     // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
     drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
-    let retry_budget = call_retry_window(state, node);
+    let retry_budget = call_retry_window(state, node).await.map_err(db_err)?;
     Box::pin(cancel::send_outcome(
         &state.bus,
         node,
@@ -2186,7 +2204,7 @@ mod run_held_tests {
             let op = record("n1", kind::ACTION, json!({})).await.unwrap();
             let claim = s
                 .locks
-                .try_claim_all(ResourceKind::Node, &["n1".to_owned()])
+                .try_claim([crate::testing::node_lock("n1").await])
                 .unwrap();
             let (go, wait) = tokio::sync::oneshot::channel::<()>();
             run_held(&s, op.clone(), claim, move |_| async move {
@@ -2194,18 +2212,12 @@ mod run_held_tests {
                 Ok(json!({"done": true}))
             });
             // The job runs: the node stays held.
-            assert!(
-                s.locks
-                    .try_claim_all(ResourceKind::Node, &["n1".to_owned()])
-                    .is_err()
-            );
+            let lock = crate::testing::node_lock("n1").await;
+            assert!(s.locks.try_claim([lock.clone()]).is_err());
             go.send(()).unwrap();
             let next = s
                 .locks
-                .claim(
-                    [Key::new(ResourceKind::Node, "n1")],
-                    Some(Duration::from_secs(10)),
-                )
+                .claim([lock], Some(Duration::from_secs(10)))
                 .await
                 .unwrap();
             let stored = crate::db::get_operation(op.id).await.unwrap().unwrap();
@@ -2299,7 +2311,7 @@ mod run_held_tests {
             .locks
             .claim(
                 [
-                    Key::new(ResourceKind::Node, "n1"),
+                    crate::testing::node_lock("n1").await,
                     Key::new(ResourceKind::Extension("resume-guard"), "n1"),
                 ],
                 Some(Duration::from_secs(10)),
@@ -2309,6 +2321,44 @@ mod run_held_tests {
         let stored = crate::db::get_operation(op.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Succeeded, "{stored:?}");
         drop(next);
+    }
+
+    /// A claim that took the node before the resume stops an Operation that works on the node alone, and only that one.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_operation_gives_way_to_a_claim_at_the_resume(app: laravel::Application) {
+        let s = crate::api::tests::state(&app).await;
+        for name in ["n1", "n2"] {
+            crate::db::insert_node(name, "h", &[], Utc::now())
+                .await
+                .unwrap();
+        }
+        let mut ops = Vec::new();
+        for (node, kind) in [
+            ("n1", kind::NODE_ADD),
+            ("n2", kind::NODE_ADD),
+            ("n1", kind::NODE_CONVERGE),
+            ("n1", kinds::instances::DEPLOY),
+        ] {
+            let op = record(node, kind, json!({"instance_id": 1})).await.unwrap();
+            s.locks.release(op.id);
+            ops.push(op.id);
+        }
+        let held = s
+            .locks
+            .try_claim([crate::testing::node_lock("n1").await])
+            .unwrap();
+        resume(&s, |_, _| {
+            Some(Resumed::from(Box::pin(std::future::pending()) as Job))
+        })
+        .await
+        .unwrap();
+        let mut ended = Vec::new();
+        for id in ops {
+            let op = crate::db::get_operation(id).await.unwrap().unwrap();
+            ended.push(!op.status.is_open());
+        }
+        assert_eq!(ended, [true, false, true, false]);
+        drop(held);
     }
 
     /// `wait_settled` on a `run_local` Operation holding an extension `HostLock(Claim)` never
@@ -2562,7 +2612,7 @@ mod order_id_tests {
             .unwrap();
 
         // Offline idle node gets zero retry budget and fails fast on NoResponders.
-        assert_eq!(call_retry_window(&s, "nick"), Duration::ZERO);
+        assert_eq!(call_retry_window(&s, "nick").await.unwrap(), Duration::ZERO);
         agent.fail_next_calls_with_no_responders(2);
         let err = call(&s, "nick", &rpc::ToolScan {}).await.unwrap_err();
         assert!(
@@ -2574,10 +2624,10 @@ mod order_id_tests {
         // presence is currently offline, and recovers cleanly from transient NoResponders.
         let node_claim = s
             .locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &["nick".to_owned()])
+            .try_claim([crate::testing::node_lock("nick").await])
             .unwrap();
         assert_eq!(
-            call_retry_window(&s, "nick"),
+            call_retry_window(&s, "nick").await.unwrap(),
             crate::bus::NO_RESPONDERS_RETRY_BUDGET
         );
         agent.fail_next_calls_with_no_responders(2);
@@ -2586,12 +2636,12 @@ mod order_id_tests {
             .expect("node with active swap lock recovers from transient NoResponders");
         assert!(reply.managers.is_empty());
         drop(node_claim);
-        assert_eq!(call_retry_window(&s, "nick"), Duration::ZERO);
+        assert_eq!(call_retry_window(&s, "nick").await.unwrap(), Duration::ZERO);
 
         // Online node gets the retry window and recovers cleanly from transient NoResponders.
         s.presence.test_heartbeat("nick", Utc::now()).await.unwrap();
         assert_eq!(
-            call_retry_window(&s, "nick"),
+            call_retry_window(&s, "nick").await.unwrap(),
             crate::bus::NO_RESPONDERS_RETRY_BUDGET
         );
         agent.fail_next_calls_with_no_responders(2);

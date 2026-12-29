@@ -167,6 +167,7 @@ mod tests {
     #[test]
     fn docker_specs_provision_loopback_services_and_checked_in_dashboards() {
         let stack = Stack {
+            node_id: "services-id".into(),
             node: "services".into(),
             domain: "metrics.orbit".into(),
             deployment: "fixture".into(),

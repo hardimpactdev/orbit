@@ -502,6 +502,7 @@ mod tests {
 
     fn node(platform: &str, roles: &[&str]) -> NodeFacts {
         NodeFacts {
+            id: "node-id".into(),
             name: "node".into(),
             platform: platform.into(),
             online: true,

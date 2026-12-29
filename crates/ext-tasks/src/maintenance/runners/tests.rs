@@ -42,10 +42,6 @@ fn teardown_proceeds_without_github_access_but_keeps_other_failures() {
 #[laravel::test(app = crate::tests::app)]
 async fn release_frees_the_claim_even_when_the_runner_restart_fails(_app: Application) {
     let db = laravel::db::default_connection().unwrap();
-    db.query("INSERT INTO nodes (name) VALUES ('build')")
-        .statement()
-        .await
-        .unwrap();
     db.query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
         .statement()
         .await

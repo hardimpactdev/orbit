@@ -472,7 +472,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
     .await
     .unwrap();
     db::sql("INSERT INTO instances (id, project_id, node, name, status, address, created_at, updated_at)
-             VALUES (57, 42, ?1, 'default', 'active', '10.253.0.8', ?2, ?2)")
+             VALUES (57, 42, (SELECT id FROM nodes WHERE name = ?1), 'default', 'active', '10.253.0.8', ?2, ?2)")
         .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
     let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
     let before = discover().await.json();
@@ -1016,7 +1016,7 @@ async fn metrics_grafana_authorization_requires_a_registered_peer_with_hub_acces
         .await
         .unwrap();
     db::access::add_grant("operator", NODE, now).await.unwrap();
-    db::sql("INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, ?1, 'metrics.orbit', 'fixture')")
+    db::sql("INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, (SELECT id FROM nodes WHERE name = ?1), 'metrics.orbit', 'fixture')")
         .unwrap().bind(NODE).statement().await.unwrap();
 
     let forward = |peer: Ipv4Addr| {
@@ -1187,9 +1187,9 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     .await
     .unwrap();
     db::sql("INSERT INTO instances (id, project_id, node, name, status, address, power, created_at, updated_at)
-        VALUES (57, 42, ?1, 'routed', 'active', '10.253.0.8', 'awake', ?2, ?2),
-               (58, 42, ?1, 'sleeping', 'active', '10.253.0.9', 'asleep', ?2, ?2),
-               (59, 42, ?1, 'unrouted', 'active', '10.253.0.10', 'awake', ?2, ?2)")
+        VALUES (57, 42, (SELECT id FROM nodes WHERE name = ?1), 'routed', 'active', '10.253.0.8', 'awake', ?2, ?2),
+               (58, 42, (SELECT id FROM nodes WHERE name = ?1), 'sleeping', 'active', '10.253.0.9', 'asleep', ?2, ?2),
+               (59, 42, (SELECT id FROM nodes WHERE name = ?1), 'unrouted', 'active', '10.253.0.10', 'awake', ?2, ?2)")
         .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
 
     let deploy = || app.post(METRICS).json(json!({"node": NODE}));
@@ -1344,7 +1344,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
         .assert_json_path("data.exporters.0.node_exporter", "missing")
         .assert_json_path("data.exporters.0.cadvisor", "missing");
     assert!(
-        db::sql("SELECT 1 FROM metrics_exporters WHERE node = ?1 AND enabled = 0 AND docker_available = 0 AND caddy_metrics_port IS NULL")
+        db::sql("SELECT 1 FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND enabled = 0 AND docker_available = 0 AND caddy_metrics_port IS NULL")
             .unwrap()
             .bind(EXPORTER)
             .select_one()
@@ -1418,7 +1418,7 @@ async fn metrics_stack_changes_skip_offline_host_exporters(app: Application) {
             && run.params["caddy_metrics"].is_null()
     }));
     assert!(
-        db::sql("SELECT 1 FROM metrics_exporters WHERE node = ?1 AND enabled = 1 AND caddy_metrics_port IS NULL")
+        db::sql("SELECT 1 FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND enabled = 1 AND caddy_metrics_port IS NULL")
             .unwrap()
             .bind(EXPORTER)
             .select_one()
@@ -1940,4 +1940,88 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         expected_healthcheck
     );
     server.abort();
+}
+
+/// A first deployment that fails leaves the placement and nothing that keeps its node. Once that node is gone, one that
+/// takes its name is no scraper and vouches for nobody, and Metrics is deployed again only after it was removed.
+#[laravel::test(app = testing_interrupted)]
+async fn a_placement_whose_node_is_gone_gives_its_name_no_privilege(app: Application) {
+    const REPLACEMENT_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 19);
+    seed_metrics_node(&app).await;
+    let deploy = async || app.post(METRICS).json(json!({"node": NODE})).await;
+    let started = accepted(&deploy().await);
+    assert_eq!(
+        outcome(&app, &started, "metrics.enable").await,
+        OperationStatus::Failed
+    );
+    let node = db::node_ids::require(NODE).await.unwrap().to_string();
+    let placed = async || {
+        db::sql("SELECT node FROM metrics_stack")
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(placed().await.as_deref(), Some(node.as_str()));
+    // While the node is there it is the scraper, also under another name.
+    for name in ["renamed", NODE] {
+        db::sql("UPDATE nodes SET name = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(&node)
+            .bind(name)
+            .update()
+            .await
+            .unwrap();
+        for path in [DISCOVERY, TASK_INSIGHTS] {
+            app.get(path).with_ip(NODE_IP).await.assert_ok();
+        }
+        app.get(AUTHORIZE)
+            .with_ip(NODE_IP)
+            .header(PEER_HEADER, SERVING_IP.to_string())
+            .await
+            .assert_status(204);
+    }
+
+    let removed = app
+        .request(Method::DELETE, format!("/api/v1/nodes/{NODE}"))
+        .json(json!({"offline": true, "force": true}))
+        .await;
+    settled(&app, &accepted(&removed), "node.remove").await;
+    assert_eq!(placed().await.as_deref(), Some(node.as_str()));
+    seed_node(&app, NODE, REPLACEMENT_IP).await;
+    for path in [DISCOVERY, TASK_INSIGHTS] {
+        app.get(path)
+            .with_ip(REPLACEMENT_IP)
+            .await
+            .assert_status(403)
+            .assert_json_path("error.code", "metrics.scraper_required");
+    }
+    app.get(AUTHORIZE)
+        .with_ip(REPLACEMENT_IP)
+        .header(PEER_HEADER, SERVING_IP.to_string())
+        .await
+        .assert_forbidden();
+    deploy()
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "metrics.node_changed");
+
+    let disable = app.request(Method::DELETE, METRICS).await;
+    settled(&app, &accepted(&disable), "metrics.disable").await;
+    accepted(&deploy().await);
+    app.get(DISCOVERY).with_ip(REPLACEMENT_IP).await.assert_ok();
+}
+
+fn testing_interrupted() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let agent = Agent::new(|kind, _| match kind {
+            action::PROCESS_CREATE => Err(orbit_proto::ActionError::coded(
+                "process.failed",
+                "the container did not start",
+            )),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
 }

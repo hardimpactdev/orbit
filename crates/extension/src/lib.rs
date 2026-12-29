@@ -133,16 +133,30 @@ pub use transaction::transaction;
 #[non_exhaustive]
 pub enum Caller {
     /// The connection comes from the registered address of this node.
-    Node(String),
+    Node {
+        /// Who it is: the identity the Hub gave it, which a rename keeps and no other node ever has. What a record of
+        /// the caller holds and compares.
+        id: String,
+        /// What it is called now.
+        name: String,
+    },
     /// The request passed authentication, but its peer address identifies no node.
     Unidentified,
 }
 
 impl Caller {
-    /// The calling node, when the Hub could identify it.
+    /// The current name of the calling node, when the Hub could identify it.
     pub fn node(&self) -> Option<&str> {
         match self {
-            Self::Node(node) => Some(node),
+            Self::Node { name, .. } => Some(name),
+            Self::Unidentified => None,
+        }
+    }
+
+    /// The identity of the calling node, when the Hub could identify it.
+    pub fn node_id(&self) -> Option<&str> {
+        match self {
+            Self::Node { id, .. } => Some(id),
             Self::Unidentified => None,
         }
     }

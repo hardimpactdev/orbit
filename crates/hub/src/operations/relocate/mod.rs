@@ -271,9 +271,6 @@ pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     if playbook(role).is_none() || from == op.node {
         return None;
     }
-    if state.locks.has_node_claim(from) || state.locks.has_node_claim(&op.node) {
-        return None;
-    }
     let job_fut: super::Job = Box::pin(job(state.clone(), op.clone()));
     Some(Resumed::from(job_fut))
 }

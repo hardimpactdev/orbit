@@ -30,8 +30,8 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "CREATE TABLE firewall_held_paths (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             operation_id TEXT NOT NULL,
-            node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
-            consumer_node TEXT REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
+            node TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+            consumer_node TEXT REFERENCES nodes (id) ON DELETE CASCADE,
             service TEXT NOT NULL,
             zone TEXT NOT NULL,
             port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
@@ -43,9 +43,9 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "CREATE INDEX firewall_held_paths_unfinished ON firewall_held_paths (unfinished_id)",
         "CREATE TABLE wireguard_address_waits (
             address TEXT NOT NULL,
-            node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
+            node TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
             revision INTEGER,
-            former_node TEXT REFERENCES nodes (name) ON DELETE SET NULL ON UPDATE CASCADE,
+            former_node TEXT REFERENCES nodes (id) ON DELETE SET NULL,
             PRIMARY KEY (address, node)
         )",
     ] {

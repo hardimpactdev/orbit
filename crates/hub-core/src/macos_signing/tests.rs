@@ -51,8 +51,8 @@ fn sample_request(key: &str) -> SignReleaseRequest {
 async fn register_mini(agent: &Agent, platform: &str, managed_agent: bool, online: bool) {
     let seal = agent.seal_key(SIGNING_HOST);
     db::sql(
-        "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, seal_key, created_at)
-         VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, seal_key, created_at)
+         VALUES (?7, ?1, ?2, ?2, ?3, ?4, ?5, ?6)",
     )
     .expect("prepare mini insert")
     .bind(SIGNING_HOST)
@@ -61,6 +61,7 @@ async fn register_mini(agent: &Agent, platform: &str, managed_agent: bool, onlin
     .bind(i64::from(managed_agent))
     .bind(seal)
     .bind(db::ts(Utc::now()))
+    .bind(crate::node_id::NodeId::new().to_string())
     .statement()
     .await
     .expect("insert mini node");
@@ -546,11 +547,13 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         .expect("lookup")
         .expect("mini caller");
     let forged_hub = Caller {
+        node_id: crate::node_id::NodeId::new(),
         node: SERVING_NODE.into(),
         idempotency_scope: "10.44.0.99 forged".into(),
         generation: Default::default(),
     };
     let unknown_caller = Caller {
+        node_id: crate::node_id::NodeId::new(),
         node: "stranger".into(),
         idempotency_scope: "10.44.0.99 2026-01-01".into(),
         generation: Default::default(),
@@ -4204,8 +4207,29 @@ async fn lookup_retained_darwin_agent_verifies_archive_vs_binary_digest_signatur
     assert_eq!(found.into_archive(), SIGNED_TAR_GZ);
     assert_eq!(agent.runs().len(), 1, "lookup must never dispatch to mini");
 
+    // A release retained before nodes had identities names the Hub's node by its address and creation time.
+    let binding = std::fs::read_dir(&store)
+        .expect("read the store")
+        .map(|entry| entry.expect("read an entry").path().join("binding.json"))
+        .find(|path| path.is_file())
+        .expect("the retained binding");
+    let recorded = std::fs::read_to_string(&binding).expect("read binding.json");
+    assert!(recorded.contains(&caller.node_id.to_string()));
+    let former = db::node_ids::former_scope(caller.node_id)
+        .await
+        .expect("read the node")
+        .expect("the serving node has an address");
+    for (scope, reads) in [(former.as_str(), true), ("10.44.0.99 2026-01-01", false)] {
+        let binding_of = recorded.replace(&caller.idempotency_scope, scope);
+        std::fs::write(&binding, binding_of).expect("write binding.json");
+        let found = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store).await;
+        assert_eq!(matches!(found, Ok(Some(_))), reads, "{scope}");
+    }
+    std::fs::write(&binding, &recorded).expect("restore binding.json");
+
     // Unauthorized caller (non-control-plane peer) is refused with 403.
     let non_hub = Caller {
+        node_id: crate::node_id::NodeId::new(),
         node: SIGNING_HOST.into(),
         idempotency_scope: "10.44.0.20 2026-01-01".into(),
         generation: Default::default(),
@@ -4341,7 +4365,7 @@ async fn lookup_retained_darwin_agent_ignores_other_products_commits_and_missing
             let id = Uuid::new_v4();
             db::sql(
                 "INSERT INTO operations (id, node, kind, params, status, error_code, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6, ?7)",
             )
             .expect("prepare insert")
             .bind(id.to_string())
@@ -4831,7 +4855,7 @@ async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_sourc
         let active_id = Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6)",
         )
         .expect("insert active sibling")
         .bind(active_id.to_string())
@@ -4885,7 +4909,7 @@ async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_sourc
         let non_auth_id = Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'prior failed attempt', ?7)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6, 'prior failed attempt', ?7)",
         )
         .expect("insert non-authoritative sibling")
         .bind(non_auth_id.to_string())
@@ -4925,7 +4949,7 @@ async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_sourc
     let ambiguous_id = Uuid::new_v4();
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, result, error_code, error, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, ?7, ?8)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, 'failed', ?5, ?6, ?7, ?8)",
     )
     .expect("insert ambiguous recoverable sibling")
     .bind(ambiguous_id.to_string())
@@ -5227,42 +5251,46 @@ async fn resolves_generic_signing_node_by_advertised_target_and_selector_and_sig
     assert_eq!(err.code(), "node.not_found");
 
     // Helper to register a managed macOS node with tags and known roles.
-    let register_node =
-        async |name: &str, ip: &str, tags: &[&str], targets: &[&str], online: bool| {
-            let seal = agent.seal_key(name);
-            db::sql(
-                "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, seal_key, created_at)
-             VALUES (?1, ?2, ?2, 'macos', 1, ?3, ?4)",
+    let register_node = async |name: &str,
+                               ip: &str,
+                               tags: &[&str],
+                               targets: &[&str],
+                               online: bool| {
+        let seal = agent.seal_key(name);
+        db::sql(
+                "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, seal_key, created_at)
+             VALUES (?5, ?1, ?2, ?2, 'macos', 1, ?3, ?4)",
             )
             .expect("insert node")
             .bind(name)
             .bind(ip)
             .bind(&seal)
             .bind(db::ts(Utc::now()))
+            .bind(crate::node_id::NodeId::new().to_string())
             .statement()
             .await
             .expect("insert node");
-            let tag_vec: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
-            db::node_settings::set_tags(name, &tag_vec)
-                .await
-                .expect("set tags");
-            s.node_states.record_known_roles(
-                name,
-                KnownRoles {
-                    known_roles: None,
-                    capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
-                    apple_signing_team_id: Some("TEAM123456".into()),
-                    apple_signing_targets: targets.iter().map(|t| (*t).to_owned()).collect(),
-                    app_install_targets: vec![],
-                    ios_delivery_targets: Default::default(),
-                },
-            );
-            if online {
-                let mut hb = crate::presence::test_beat(name);
-                hb.seal_key = seal;
-                s.presence.test_put(hb, Utc::now());
-            }
-        };
+        let tag_vec: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
+        db::node_settings::set_tags(name, &tag_vec)
+            .await
+            .expect("set tags");
+        s.node_states.record_known_roles(
+            name,
+            KnownRoles {
+                known_roles: None,
+                capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+                apple_signing_team_id: Some("TEAM123456".into()),
+                apple_signing_targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+                app_install_targets: vec![],
+                ios_delivery_targets: Default::default(),
+            },
+        );
+        if online {
+            let mut hb = crate::presence::test_beat(name);
+            hb.seal_key = seal;
+            s.presence.test_put(hb, Utc::now());
+        }
+    };
 
     // 2. Register two macOS nodes: `workstation-mac` (no acme-app target) and `signing-mac`
     //    (advertises `macos.app_sign` + `acme-app` + tag `signing-pool`).
