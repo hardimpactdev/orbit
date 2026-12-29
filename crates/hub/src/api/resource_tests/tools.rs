@@ -91,6 +91,8 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 in_sync: Some(true),
                 unconfirmed: None,
                 emergency_open: None,
+                unsettled: Default::default(),
+                revoking: false,
                 wireguard_listen_port: None,
                 applied: None,
             }),

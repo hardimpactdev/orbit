@@ -63,6 +63,10 @@ test(
         ])
           expect(first.rules.items.find((r: any) => r.chain === chain && r.comment === comment).packets).toBeGreaterThan(0);
         expect(first.listeners.items).toContainEqual({ protocol: "tcp", address: "0.0.0.0", port: host, process: "busybox" });
+        // The bulk port is open for peers at the Node's own address, and at no wildcard.
+        const bulk = first.listeners.items.filter((l: any) => l.port === 4460).map((l: any) => l.address);
+        expect(bulk).toContain(w.ips[node]);
+        expect(bulk.filter((address: string) => ["0.0.0.0", "::"].includes(address))).toEqual([]);
         expect(first.docker_ports.items).toContainEqual({
           name: "proof-audit",
           image: "proof-audit:1",

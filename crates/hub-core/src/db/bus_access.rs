@@ -240,14 +240,18 @@ mod tests {
                 .unwrap()
         };
         let upgraded = schema().await;
-        run("ALTER TABLE nodes DROP COLUMN bus_certified_at").await;
-        run("DROP TABLE bus_tickets").await;
-        run("DELETE FROM migrations WHERE migration = '2026_12_28_970000_node_bus_certificates'")
-            .await;
         db::insert_node("mini", "10.0.0.5", &[], Utc::now())
             .await
             .unwrap();
         db::set_nats_key("mini", "its key").await.unwrap();
+        // A later column of the same table, so that both come back in their order.
+        run("ALTER TABLE nodes DROP COLUMN firewall_peer_addresses").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_28_990000_firewall_peer_addresses'")
+            .await;
+        run("ALTER TABLE nodes DROP COLUMN bus_certified_at").await;
+        run("DROP TABLE bus_tickets").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_28_970000_node_bus_certificates'")
+            .await;
         laravel::db::migrate().await.unwrap();
         assert_eq!(schema().await, upgraded);
         let node = db::get_node("mini").await.unwrap().unwrap();

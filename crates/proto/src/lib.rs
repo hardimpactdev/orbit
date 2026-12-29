@@ -252,6 +252,11 @@ pub const FIREWALL_SNAPSHOT_CAPABILITY: &str = "firewall.snapshot";
 /// sends it none of these.
 pub const FIREWALL_STRICT_CAPABILITY: &str = "firewall.strict";
 
+/// The agent takes the addresses its peers reach it at from a firewall snapshot ([`firewall::Snapshot::peer_addresses`]),
+/// serves its artifacts on these alone, and opens grants to them. It keeps the grants of a split worker release until the
+/// Hub settles them ([`production::SplitCutoverPhase::SettleGrants`]). The Hub sends neither to an agent without it.
+pub const FIREWALL_GRANTS_CAPABILITY: &str = "firewall.grants";
+
 /// The agent runs a docker Process with the `command` its order carries, in place of the image's `CMD`. An older agent
 /// would drop the member, or read a confined order that has one as a systemd unit, so the Hub sends it no such order.
 pub const PROCESS_DOCKER_COMMAND_CAPABILITY: &str = "process.docker_command";
@@ -265,6 +270,7 @@ pub const CAPABILITIES: &[&str] = &[
     BULK_LANE_CAPABILITY,
     FIREWALL_SNAPSHOT_CAPABILITY,
     FIREWALL_STRICT_CAPABILITY,
+    FIREWALL_GRANTS_CAPABILITY,
     PROCESS_DOCKER_COMMAND_CAPABILITY,
 ];
 

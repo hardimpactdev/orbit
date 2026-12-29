@@ -9,6 +9,8 @@
 //!
 //! Only the encoding is here, so it is testable anywhere; [`crate::kernel`] sends it.
 
+use serde::{Deserialize, Serialize};
+
 use crate::nl::{self, Writer};
 
 /// `NFPROTO_INET`.
@@ -43,6 +45,8 @@ pub const MSG_GETSET: u16 = 10;
 pub const MSG_NEWSETELEM: u16 = 12;
 /// `NFT_MSG_GETSETELEM`.
 pub const MSG_GETSETELEM: u16 = 13;
+/// `NFT_MSG_DELSETELEM`.
+pub const MSG_DELSETELEM: u16 = 14;
 
 // NFTA_TABLE_*, NFTA_CHAIN_*, NFTA_HOOK_*, NFTA_RULE_*, NFTA_LIST_ELEM,
 // NFTA_EXPR_*, NFTA_DATA_*, NFTA_VERDICT_*, NFTA_SET_*, NFTA_SET_DESC_*,
@@ -83,6 +87,7 @@ const ELEMENTS_LIST: u16 = 3;
 const ELEMENT_KEY: u16 = 1;
 const ELEMENT_TIMEOUT: u16 = 4;
 const ELEMENT_EXPIRATION: u16 = 5;
+const ELEMENT_USERDATA: u16 = 6;
 const ELEMENT_EXPR: u16 = 7;
 /// `NFT_SET_TIMEOUT`: elements expire.
 const SET_TIMED: u32 = 0x10;
@@ -97,6 +102,11 @@ pub(crate) const TYPE_IPV4: u32 = 7;
 pub(crate) const TYPE_IPV6: u32 = 8;
 /// `nft`'s number for an interface name as a set's key.
 pub(crate) const TYPE_IFNAME: u32 = 41;
+/// `nft`'s number for `inet_service` as a set's key.
+pub(crate) const TYPE_PORT: u32 = 13;
+/// `nft`'s number for `ifname . ipv4_addr . ipv4_addr . inet_service`: six bits for each part.
+pub(crate) const TYPE_GRANT: u32 =
+    ((TYPE_IFNAME * 64 + TYPE_IPV4) * 64 + TYPE_IPV4) * 64 + TYPE_PORT;
 /// libnftnl's user-data TLV that says a set's keys are in host byte order (type 0, `BYTEORDER_HOST_ENDIAN`). Without it
 /// `nft list` shows an interface name as nothing.
 const HOST_ORDER: [u8; 2] = [0, 4];
@@ -109,7 +119,7 @@ pub const REG32: u32 = 8;
 macro_rules! codes {
     ($(#[$doc:meta])* $name:ident { $($(#[$cdoc:meta])* $const:ident = $value:expr;)* }) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         pub struct $name(u32);
 
         impl $name {
@@ -191,7 +201,7 @@ codes! {
 }
 
 /// A rule's verdict.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Verdict {
     /// `NF_ACCEPT`.
@@ -201,7 +211,7 @@ pub enum Verdict {
 }
 
 /// One expression of a rule, as Orbit's rules use them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Expr {
     /// `meta`: load a key into `dreg`.
@@ -289,7 +299,7 @@ codes! {
 }
 
 /// One chain: a base chain with its hook, priority and policy, or a regular chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chain {
     /// The name.
     pub name: String,
@@ -298,7 +308,7 @@ pub struct Chain {
 }
 
 /// One rule: its chain, its comment and its expressions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     /// The chain.
     pub chain: String,
@@ -309,7 +319,7 @@ pub struct Rule {
 }
 
 /// How a [`Set`] gets its elements, and whether they leave again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SetKind {
     /// The agent adds them ([`Ruleset::elements`]), and they stay until the next table.
@@ -337,7 +347,7 @@ impl SetKind {
 }
 
 /// A named set. Rules read it with [`Expr::Lookup`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Set {
     /// The name.
     pub name: String,
@@ -354,7 +364,7 @@ pub struct Set {
 }
 
 /// One element of a [`Set`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Element {
     /// The key's bytes.
     pub key: Vec<u8>,
@@ -362,6 +372,8 @@ pub struct Element {
     pub packets: Option<u64>,
     /// The time left until it expires, in milliseconds. None for one that stays.
     pub expires_ms: Option<u64>,
+    /// Its comment, shown by `nft list`.
+    pub comment: Option<String>,
 }
 
 /// A whole table: its name, its comment (which carries the policy's identity), sets, chains and rules in order.
@@ -603,25 +615,15 @@ pub(crate) fn replace_family(
             w.end();
         }
         for elements in ruleset.elements.chunk_by(|a, b| a.0 == b.0) {
-            w.begin(
-                SUBSYS | MSG_NEWSETELEM,
-                nl::F_REQUEST | nl::F_ACK | nl::F_CREATE,
+            let set = &elements[0].0;
+            let elements = elements.iter().map(|(_, element)| element);
+            set_elements(
+                &mut w,
+                MSG_NEWSETELEM,
+                (family, table, set),
                 next(),
-                &nfgen(family, 0),
+                elements,
             );
-            w.string(ELEMENTS_TABLE, table);
-            w.string(ELEMENTS_SET, &elements[0].0);
-            w.open(ELEMENTS_LIST);
-            for (_, element) in elements {
-                w.open(LIST_ELEM);
-                data(&mut w, ELEMENT_KEY, &element.key);
-                if let Some(left) = element.expires_ms {
-                    w.be64(ELEMENT_TIMEOUT, left);
-                }
-                w.close();
-            }
-            w.close();
-            w.end();
         }
         for chain in &ruleset.chains {
             w.begin(
@@ -658,6 +660,81 @@ pub(crate) fn replace_family(
             w.close();
             w.bytes(RULE_USERDATA, &comment_tlv(&rule.comment));
             w.end();
+        }
+    }
+    let end = next();
+    w.begin(BATCH_END, nl::F_REQUEST, end, &nfgen(0, 10));
+    w.end();
+    (w.finish(), end)
+}
+
+/// One message that adds `elements` to a set, or deletes them.
+fn set_elements<'a>(
+    w: &mut Writer,
+    kind: u16,
+    (family, table, set): (u8, &str, &str),
+    seq: u32,
+    elements: impl IntoIterator<Item = &'a Element>,
+) {
+    let create = if kind == MSG_NEWSETELEM {
+        nl::F_CREATE
+    } else {
+        0
+    };
+    w.begin(
+        SUBSYS | kind,
+        nl::F_REQUEST | nl::F_ACK | create,
+        seq,
+        &nfgen(family, 0),
+    );
+    w.string(ELEMENTS_TABLE, table);
+    w.string(ELEMENTS_SET, set);
+    w.open(ELEMENTS_LIST);
+    for element in elements {
+        w.open(LIST_ELEM);
+        data(w, ELEMENT_KEY, &element.key);
+        if let Some(left) = element.expires_ms.filter(|_| kind == MSG_NEWSETELEM) {
+            w.be64(ELEMENT_TIMEOUT, left);
+        }
+        if let Some(comment) = element.comment.as_ref().filter(|_| kind == MSG_NEWSETELEM) {
+            w.bytes(ELEMENT_USERDATA, &comment_tlv(comment));
+        }
+        w.close();
+    }
+    w.close();
+    w.end();
+}
+
+/// The one transaction that puts `add` into a set and takes `remove` out, and leaves every other element and the rest of
+/// the table alone. An added element takes the place of one with its key, whose time would otherwise stay. Each deletion
+/// follows an addition of the same key: so it never fails because the kernel took the element out a moment ago.
+#[must_use]
+pub fn elements_batch(
+    table: &str,
+    set: &str,
+    add: &[Element],
+    remove: &[Element],
+    first_seq: u32,
+) -> (Vec<u8>, u32) {
+    let mut w = Writer::new();
+    let mut seq = first_seq;
+    let mut next = || {
+        let s = seq;
+        seq += 1;
+        s
+    };
+    w.begin(BATCH_BEGIN, nl::F_REQUEST, next(), &nfgen(0, 10));
+    w.end();
+    let to = (FAMILY_INET, table, set);
+    for (element, stays) in remove
+        .iter()
+        .map(|element| (element, false))
+        .chain(add.iter().map(|element| (element, true)))
+    {
+        set_elements(&mut w, MSG_NEWSETELEM, to, next(), [element]);
+        set_elements(&mut w, MSG_DELSETELEM, to, next(), [element]);
+        if stays {
+            set_elements(&mut w, MSG_NEWSETELEM, to, next(), [element]);
         }
     }
     let end = next();
@@ -766,6 +843,7 @@ fn element(attrs: &[(u16, &[u8])]) -> Result<Element, &'static str> {
         key: data_value(attrs, ELEMENT_KEY)?,
         packets,
         expires_ms: nl::find(attrs, ELEMENT_EXPIRATION).and_then(nl::be64),
+        comment: nl::find(attrs, ELEMENT_USERDATA).and_then(comment_of),
     })
 }
 
@@ -1023,10 +1101,11 @@ fn os_error(code: i32) -> std::io::Error {
 /// Reads one netfilter dump, checking `NLMSG_DONE`'s 4-byte errno and retrying up to
 /// [`DUMP_ATTEMPTS`] times when the kernel sets [`nl::F_DUMP_INTR`] on any message.
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn collect_dump<R>(
+pub(crate) fn collect_dump<R, T>(
     mut next_seq: impl FnMut() -> u32,
     mut start: impl FnMut(u32) -> std::io::Result<R>,
-) -> Result<Vec<Dumped>, crate::Failure>
+    parse: impl Fn(u16, &[u8]) -> Result<Option<T>, &'static str>,
+) -> Result<Vec<T>, crate::Failure>
 where
     R: FnMut(&mut [u8]) -> std::io::Result<usize>,
 {
@@ -1308,6 +1387,7 @@ mod tests {
                     key,
                     packets,
                     expires_ms,
+                    comment: None,
                 };
                 (set.to_owned(), element)
             })
@@ -1404,11 +1484,13 @@ mod tests {
                 key: vec![10, 44, 0, 2, 10, 44, 0, 1, 6, 0, 0, 0, 0x15, 0x38, 0, 0],
                 packets: Some(7),
                 expires_ms: Some(2_591_999_000),
+                comment: None,
             },
             Element {
                 key: vec![1; 16],
                 packets: Some(u64::MAX),
                 expires_ms: Some(1),
+                comment: None,
             },
         ];
         // The elements of one set can span messages.
@@ -1417,7 +1499,7 @@ mod tests {
         datagram.extend(done_msg(5, 0, 0));
         let (_, start) = feed_datagrams(vec![vec![datagram]]);
         assert_eq!(
-            collect_dump(|| 5, start).unwrap(),
+            collect_dump(|| 5, start, parse).unwrap(),
             elements.map(|element| Dumped::Elements(vec![element]))
         );
         // An element without a counter has no zero packets, and one without an expiry stays.
@@ -1429,6 +1511,7 @@ mod tests {
                 key: vec![1; 16],
                 packets: None,
                 expires_ms: None,
+                comment: None,
             }
         );
     }
@@ -1484,7 +1567,7 @@ mod tests {
         let mut ok_datagram = table_msg(11, 0, "orbit_firewall");
         ok_datagram.extend_from_slice(&done_msg(11, 0, 0));
         let (_, start) = feed_datagrams(vec![vec![ok_datagram]]);
-        let dumped = collect_dump(next, start).unwrap();
+        let dumped = collect_dump(next, start, parse).unwrap();
         assert_eq!(
             dumped,
             vec![Dumped::Table {
@@ -1496,7 +1579,7 @@ mod tests {
         let mut err_datagram = table_msg(12, 0, "orbit_firewall");
         err_datagram.extend_from_slice(&done_msg(12, 0, -12)); // -ENOMEM
         let (_, start) = feed_datagrams(vec![vec![err_datagram]]);
-        let err = collect_dump(|| 12, start).unwrap_err();
+        let err = collect_dump(|| 12, start, parse).unwrap_err();
         assert_eq!(err.code, "firewall.read_failed");
         assert!(
             err.detail.contains("12"),
@@ -1525,7 +1608,7 @@ mod tests {
 
         let (calls, start) =
             feed_datagrams(vec![vec![attempt_1], vec![attempt_2], vec![attempt_3]]);
-        let dumped = collect_dump(next, start).unwrap();
+        let dumped = collect_dump(next, start, parse).unwrap();
         assert_eq!(calls.get(), 3);
         assert_eq!(
             dumped,
@@ -1547,6 +1630,7 @@ mod tests {
                 s
             },
             start,
+            parse,
         )
         .unwrap_err();
         assert_eq!(calls.get(), DUMP_ATTEMPTS);

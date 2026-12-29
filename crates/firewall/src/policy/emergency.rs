@@ -8,15 +8,13 @@ use std::time::Duration;
 
 use super::{Action, MetaKey, Protocol, R, l4, meta, valid_interface};
 use crate::Failure;
-use crate::nft::{Base, Element, Expr, Set, SetKind, TYPE_IFNAME};
+use crate::nft::{Base, Element, Expr, Set, SetKind, TYPE_IFNAME, TYPE_PORT};
 
 /// The TCP ports an opening admits from anywhere.
 const SSH: &str = "emergency_ssh";
 /// The interfaces from which an opening admits everything.
 const WIREGUARD: &str = "emergency_wireguard";
 
-/// `nft`'s number for `inet_service`.
-const PORT_TYPE: u32 = 13;
 const INTERFACE_LEN: usize = 16;
 
 /// What is left of an opening.
@@ -45,6 +43,7 @@ impl Opening {
                 key,
                 packets: None,
                 expires_ms: Some(left),
+                comment: None,
             };
             (set.to_owned(), element)
         };
@@ -68,7 +67,7 @@ pub(crate) fn opens(set: &str) -> bool {
 
 /// The sets of a default-drop table.
 pub(super) fn sets() -> Vec<Set> {
-    [(SSH, PORT_TYPE, 2), (WIREGUARD, TYPE_IFNAME, 16)]
+    [(SSH, TYPE_PORT, 2), (WIREGUARD, TYPE_IFNAME, 16)]
         .map(|(name, key_type, key_len)| Set {
             name: name.to_owned(),
             key_type,

@@ -436,6 +436,7 @@ firewall.busy
 firewall.cluster_lan
 firewall.deny
 firewall.emergency_unavailable
+firewall.grants
 firewall.input_invalid
 firewall.lan_databases_active
 firewall.list
@@ -451,6 +452,7 @@ firewall.readback_mismatch
 firewall.remove
 firewall.revision_conflict
 firewall.revision_stale
+firewall.revoke_failed
 firewall.rule_conflict
 firewall.rule_id_taken
 firewall.rule_limit

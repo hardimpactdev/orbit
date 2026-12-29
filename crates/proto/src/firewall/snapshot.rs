@@ -47,6 +47,10 @@ pub struct Snapshot {
     /// What a strict node opens, sorted by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exposures: Vec<Exposure>,
+    /// The node's own addresses that its peers dial, as transfer tickets name them. The Hub sends them only to an agent
+    /// that announces [`crate::FIREWALL_GRANTS_CAPABILITY`].
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub peer_addresses: BTreeSet<Ipv4Addr>,
 }
 
 /// [`TransportPorts`] without room for a member this build does not know. Orders that carry the ports on their own stay
@@ -84,6 +88,7 @@ impl Snapshot {
             lan_address: None,
             source_sets: BTreeMap::new(),
             exposures: Vec::new(),
+            peer_addresses: BTreeSet::new(),
         }
         .canonical()
     }
@@ -103,6 +108,9 @@ impl Snapshot {
     /// What only a strict node uses counts only there. So a legacy snapshot has the digest that an agent without
     /// [`crate::FIREWALL_STRICT_CAPABILITY`] gives it: one that an operator pins, or that comes back when an update rolls
     /// back, forgets those members of the snapshot it finds stored, and must not seem to hold another one.
+    ///
+    /// For the same reason [`Self::peer_addresses`] never count. They are no part of the table, and the Hub numbers a
+    /// change of them by itself.
     #[must_use]
     pub fn digest(&self) -> Digest {
         let Self {
@@ -114,6 +122,7 @@ impl Snapshot {
             lan_address,
             source_sets,
             exposures,
+            peer_addresses: _,
         } = self.clone().canonical();
         let common = (rules, transport_ports, cluster_lan);
         let bytes = match access.unwrap_or_default() {
@@ -375,6 +384,21 @@ mod tests {
         let mut reordered = strict();
         reordered.exposures.reverse();
         assert_eq!(reordered.digest(), whole);
+    }
+
+    /// An agent from before grants forgets the addresses of a stored snapshot, and must still name the same content.
+    #[test]
+    fn peer_addresses_are_optional_and_no_part_of_the_digest() {
+        let mut named = snapshot();
+        assert!(!json!(named).to_string().contains("peer_addresses"));
+        named.peer_addresses = BTreeSet::from([[10, 44, 0, 3].into(), [192, 168, 6, 10].into()]);
+        assert_eq!(
+            json!(named)["peer_addresses"],
+            json!(["10.44.0.3", "192.168.6.10"])
+        );
+        let sent: Snapshot = serde_json::from_value(json!(named)).unwrap();
+        assert_eq!(sent, named);
+        assert_eq!(sent.digest(), snapshot().digest());
     }
 
     /// This build takes the message bus's port, should a later Hub send it, and leaves no trace of it when there is none.

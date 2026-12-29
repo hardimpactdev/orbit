@@ -344,6 +344,7 @@ mod tests {
             later,
             [
                 "2026_12_28_990000_conn_pending_instance_revocations",
+                "2026_12_28_990000_firewall_peer_addresses",
                 "2026_12_28_990000_order_transports"
             ]
         );
