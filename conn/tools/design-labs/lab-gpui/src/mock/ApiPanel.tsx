@@ -71,26 +71,38 @@ const AUTH_TYPES: [ApiAuth["type"], string][] = [
 /* ─── Query rows ───────────────────────────────────────────────────────── */
 
 const queryOf = (url: string) => url.split("?")[1] ?? "";
-const queryRows = (url: string): ApiHeaderRow[] =>
-  queryOf(url)
+const pairs = (query: string): ApiHeaderRow[] =>
+  query
     .split("&")
     .filter(Boolean)
     .map((pair, index) => {
       const [name = "", ...value] = pair.split("=");
       return { id: `url-${index}`, name, value: value.join("="), enabled: true };
     });
-const withQuery = (url: string, rows: readonly ApiHeaderRow[]) => {
-  const query = rows
+const joined = (rows: readonly ApiHeaderRow[]) =>
+  rows
     .filter((row) => row.enabled && (row.name || row.value))
     .map((row) => (row.value ? `${row.name}=${row.value}` : row.name))
     .join("&");
+const withQuery = (url: string, rows: readonly ApiHeaderRow[]) => {
+  const query = joined(rows);
   return url.split("?")[0]! + (query ? "?" + query : "");
 };
 /** The parameters as they were edited, with those that are off or still empty. After the address itself was
  *  edited it decides, and only those that are off are kept. */
 function paramRows({ url, params = [] }: ApiRequestDraft): readonly ApiHeaderRow[] {
-  if (params.length && withQuery(url, params) === withQuery(url, queryRows(url))) return params;
-  return [...queryRows(url), ...params.filter((row) => !row.enabled).map((row, index) => ({ ...row, id: `off-${index}` }))];
+  const query = pairs(queryOf(url));
+  if (params.length && joined(params) === joined(query)) return params;
+  return [...query, ...params.filter((row) => !row.enabled).map((row, index) => ({ ...row, id: `off-${index}` }))];
+}
+
+const sendsNoBody = (method: string) => method === "GET" || method === "HEAD";
+/** The body as it goes out, as Conn decides it (`bridge.ts`); a form's fields are encoded. */
+function sentBody({ method, bodyMode = "json", body, form = [] }: ApiRequestDraft): string {
+  if (sendsNoBody(method) || bodyMode === "none") return "";
+  if (bodyMode !== "form") return body;
+  const fields = form.filter((row) => row.enabled && (row.name || row.value));
+  return new URLSearchParams(fields.map((row) => [row.name, row.value])).toString();
 }
 
 /* ─── The request editor ───────────────────────────────────────────────── */
@@ -109,7 +121,7 @@ function AuthEditor({ auth, onChange }: { auth: ApiAuth; onChange: (auth: ApiAut
       />
     </label>
   );
-  if (auth.type === "none") return <p className="la-note">The request sends no Authorization header of its own.</p>;
+  if (auth.type === "none") return <p className="name-value-empty">The request sends no Authorization header of its own.</p>;
   return (
     <div className="la-auth">
       {auth.type === "bearer" && field("token", "Token", "Bearer token")}
@@ -142,14 +154,18 @@ function RequestEditor({
 }) {
   const auth = request.auth ?? noAuth();
   const mode = request.bodyMode ?? "json";
-  const bodyless = request.method === "GET" || request.method === "HEAD";
+  const bodyless = sendsNoBody(request.method);
+  const bytes = new TextEncoder().encode(sentBody(request)).length;
   const params = paramRows(request);
   const list = useRef<NameValueRowsHandle>(null);
+  /** What the open tab lists, if it is a list. */
+  const noun =
+    tab === "headers" ? "header" : tab === "params" ? "parameter" : tab === "body" && !bodyless && mode === "form" ? "field" : null;
   const active = (rows: readonly ApiHeaderRow[]) => rows.filter((r) => r.enabled && r.name.trim()).length;
   // Params and Auth are opened from the requests menu and show as tabs only while open.
-  const tabs: { id: (typeof TAB_NAMES)[EditorTab]; count?: number | undefined }[] = [
+  const tabs: { id: (typeof TAB_NAMES)[EditorTab]; count?: number | string | undefined; label?: string }[] = [
     { id: "Headers", count: active(request.headers) || undefined },
-    { id: "Body" },
+    bytes ? { id: "Body", count: formatBytes(bytes), label: `Body, ${bytes} ${bytes === 1 ? "byte" : "bytes"}` } : { id: "Body" },
     ...(tab === "params" ? [{ id: "Params" as const, count: active(params) || undefined }] : []),
     ...(tab === "auth" ? [{ id: "Auth" as const }] : []),
   ];
@@ -182,6 +198,11 @@ function RequestEditor({
           onPick={(name) => onTab(name.toLowerCase() as EditorTab)}
         />
         <PanelBarSpacer />
+        {noun && (
+          <PanelBarGroup>
+            <PanelBarButton icon="add" label={`Add ${noun}`} onClick={() => list.current?.add()} />
+          </PanelBarGroup>
+        )}
         {tab === "body" &&
           !bodyless &&
           choice("Body format", BODY_MODES.find(([id]) => id === mode)![1], [
@@ -205,15 +226,6 @@ function RequestEditor({
                 ] as MenuEntry[])
               : []),
           ])}
-        {(tab === "headers" || tab === "params") && (
-          <PanelBarGroup>
-            <PanelBarButton
-              icon="add"
-              label={tab === "headers" ? "Add header" : "Add parameter"}
-              onClick={() => list.current?.add()}
-            />
-          </PanelBarGroup>
-        )}
       </PanelBar>
       <div className="la-editor-body panel-bar-scroller">
         {tab === "headers" ? (
@@ -237,18 +249,29 @@ function RequestEditor({
         ) : tab === "auth" ? (
           <AuthEditor auth={auth} onChange={(next) => onChange({ auth: next })} />
         ) : bodyless ? (
-          <p className="la-note">{request.method} requests send no body.</p>
+          <p className="name-value-empty">{request.method} requests send no body.</p>
         ) : mode === "none" ? (
-          <p className="la-note">The request sends no body.</p>
-        ) : (
-          <textarea
-            className="la-textarea"
-            value={request.body}
-            placeholder={mode === "form" ? "key=value&other=value" : '{\n  "name": "value"\n}'}
-            aria-label="Request body"
-            spellCheck={false}
-            onChange={(event) => onChange({ body: event.target.value })}
+          <p className="name-value-empty">The request sends no body.</p>
+        ) : mode === "form" ? (
+          <NameValueRows
+            key="form"
+            ref={list}
+            rows={request.form ?? []}
+            noun="field"
+            empty="The form has no fields."
+            onChange={(form) => onChange({ form })}
           />
+        ) : (
+          <div className="la-body-text">
+            <textarea
+              className="panel-bar-scroller"
+              value={request.body}
+              placeholder={'{\n  "name": "value"\n}'}
+              aria-label="Request body"
+              spellCheck={false}
+              onChange={(event) => onChange({ body: event.target.value })}
+            />
+          </div>
         )}
       </div>
     </div>
@@ -531,7 +554,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
   const send = () => {
     if (!canSend) return;
     writeChoice(stateChoice, "sending");
-    const reply = respond(selected);
+    const reply = respond({ ...selected, body: sentBody(selected) });
     timer.current = window.setTimeout(() => {
       setAnswers((all) => ({ ...all, [selected.id]: reply }));
       const next = capture(selected, reply);

@@ -90,7 +90,7 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 | Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
 | Terminal | no bar: clear and restart float over the first row, which is centred on them |
 | MCP | servers; transport and address; reload, connect. Then the sections; the list's search beside Overview, Playground and play (Call tool); Result, JSON |
-| API | saved requests; method and address; play (Send request). Then the request's tabs, with what adds a row; the response's tabs, with status, time and size, and raw and copy, which are only about the body |
+| API | saved requests; method and address; play (Send request). Then the request's tabs, with the size of what is sent after Body, and at the end what adds a row and the body's format; the response's tabs, with the status after Response, and at the end time and size. Over the response: raw, copy |
 | Devices | title; refresh, manage. A screen: what is open; its controls |
 | Tasks, Pull requests | [Board](#board), [Overview](#overview) |
 

@@ -41,6 +41,8 @@ export interface ApiRequestDraft {
   readonly headers: readonly ApiHeaderRow[];
   readonly body: string;
   readonly bodyMode?: BodyMode;
+  /** The fields of a form; `body` keeps the text of the other formats. */
+  readonly form?: readonly ApiHeaderRow[];
   readonly auth?: ApiAuth;
   /** The query as it was edited: the URL holds only the rows that are on. */
   readonly params?: readonly ApiHeaderRow[];

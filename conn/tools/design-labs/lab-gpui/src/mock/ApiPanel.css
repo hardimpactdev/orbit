@@ -2,8 +2,6 @@
   --la-text: var(--ink, var(--color-foreground));
   --la-muted: var(--muted, var(--color-foreground-muted));
   --la-surface: var(--bg, var(--color-sheet-solid));
-  --la-border: var(--line, var(--color-border));
-  --la-control: var(--raised, var(--color-sheet));
   --la-mono: "SF Mono", ui-monospace, Menlo, monospace;
   --la-success: light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978));
   --la-info: light-dark(oklch(48.8% 0.217 264.376), oklch(80.9% 0.105 251.813));
@@ -64,40 +62,58 @@
 }
 .la-editor-body {
   min-height: 0;
+  /* The last pixel is for the line around what has the focus. */
+  margin-bottom: -1px;
   overflow-y: auto;
   /* As far under its bar as a page is. */
-  padding-top: calc(var(--list-space) - var(--control-inset));
-  padding-bottom: 8px;
+  padding: calc(var(--list-space) - var(--control-inset)) 0 1px;
 }
-/* The headers' containers are as far from the line as from each other. The response's tabs start 12px under
-   the last one. No scrollbar: it would take the containers out of line with the bar's. */
-.la-editor-body:has(> .name-value-rows, > .name-value-empty) {
-  /* The last pixel is for the line around the row that has the focus. */
-  margin-bottom: -1px;
+/* Containers are as far from the line as from each other. The response's tabs start 12px under the last one.
+   No scrollbar: it would take the containers out of line with the bar's. */
+.la-editor-body:has(> .name-value-rows, > .name-value-empty, > .la-body-text) {
+  display: flex;
+  flex-direction: column;
   padding: var(--control-inset) var(--control-inset) 1px;
   scrollbar-width: none;
 }
-.la-textarea {
-  display: block;
+.la-editor-body > * {
+  flex: none;
+}
+/* The body's text in a container: 3 rows high, up to 12 with its text, fewer in a low panel. */
+.la-editor-body > .la-body-text {
+  display: flex;
   box-sizing: border-box;
+  flex: 0 1 auto;
+  min-height: calc(3 * 18px + 16px);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  background: var(--raised);
+}
+.la-body-text:focus-within {
+  outline: 1px solid var(--native-focus);
+}
+.la-body-text > textarea {
+  box-sizing: border-box;
+  field-sizing: content;
   width: 100%;
-  min-height: 128px;
-  padding: 0 var(--la-text-x) 8px;
-  resize: vertical;
+  min-height: 0;
+  max-height: calc(12 * 18px + 14px);
+  padding: 7px calc(var(--field-pad) - 1px);
+  outline: 0;
+  resize: none;
   font-family: var(--la-mono);
   font-size: 12px;
   line-height: 18px;
 }
-.la-textarea:focus {
-  outline: none;
+/* Within the corners. */
+.la-body-text > textarea::-webkit-scrollbar-track {
+  margin-block: 6px;
 }
 .la-note {
   margin: 0;
   padding: 12px var(--la-text-x);
   color: var(--la-muted);
-}
-.la-editor-body > .la-note {
-  padding-block: 0 4px;
 }
 
 /* Response */
@@ -202,7 +218,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  padding: 0 var(--la-text-x) 4px;
+  padding: 0 var(--la-text-x);
 }
 .la-auth-field {
   display: flex;
@@ -215,15 +231,15 @@
 }
 .lab-api .la-auth-field input {
   width: 100%;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--la-border);
-  border-radius: 999px;
-  background: var(--la-control);
+  height: var(--bar-control);
+  padding: 0 calc(var(--field-pad) - 1px);
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  background: var(--raised);
   color: var(--la-text);
   font: 12px/16px var(--la-mono);
 }
-.la-textarea::placeholder {
+.la-body-text > textarea::placeholder {
   color: var(--la-muted);
   opacity: 0.7;
 }
