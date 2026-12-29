@@ -8,6 +8,7 @@ mod empty;
 mod form;
 mod pending;
 mod picker;
+mod results;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -28,56 +29,64 @@ use conn_desktop::vault::{VaultClient, VaultErrorKind};
 use conn_theme::Tokens;
 use gpui_kit::Focusable as _;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{
+    Editor, EditorState, Enter, Input, InputEvent, InputState, TabSize,
+};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Bounds, BoxShadow, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Subscription,
-    Window, canvas, div, point, px, relative,
+    AnyElement, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, Stateful, Styled,
+    Subscription, Window, canvas, div, px, relative,
 };
 
 use self::form::ConnectionFormState;
 use self::pending::PendingQueries;
 pub use self::pending::TOO_MANY_PENDING as TOO_MANY_PENDING_QUERIES;
 use self::picker::{PickerRows, menu_placement, step_row};
+use self::results::ResultsGrid;
 use self::store::{
-    DatabaseStore, active_connection, filter_tables, finalize_draft, format_result_summary,
-    load_env_connection, load_store, project_connections, save_store,
+    DatabaseStore, active_connection, filter_tables, finalize_draft, load_env_connection,
+    load_store, project_connections, save_store,
 };
 use self::vault_bridge::{VaultCredentialResolver, panel_connection_from_vault};
 use self::views::{
-    ConnectionMenuView, ResultTab, hover_fill, line, menu_wanted_height, raised,
-    render_connection_alert, render_connection_menu, render_notice, render_result_tabs,
-    render_rows_grid, render_structure_list, selected_fill,
+    ConnectionMenuView, RESULT_TEXT_X_PX, ResultTab, hover_fill, menu_wanted_height,
+    render_connection_alert, render_connection_menu, render_notice, render_result_figures,
+    render_result_tabs, render_structure_list, selected_fill,
 };
 use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::chrome::{
-    self, ConnTooltipExt as _, ICON_BUTTON_GLYPH_PX, ROW_PAD_START_PX, UI_LINE_HEIGHT_PX,
-    UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+    self, BarButtonState, BarPlayState, ConnTooltipExt as _, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
+    XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
 use conn_ui::empty_state::{self, EmptyState};
 use conn_ui::icons::{self, superhero_icon};
 use conn_ui::theme::MONO_FONT;
 
-/// Maximum width of the responsive table sidebar.
-const TABLE_LIST_WIDTH_PX: f32 = 208.0;
-/// Height of the SQL editor, including the result duration.
-const SQL_EDITOR_HEIGHT_PX: f32 = 96.0;
-/// Outer left padding of the SQL editor; with the editor's own inset the text sits 16px in.
-const SQL_EDITOR_PAD_START_PX: f32 = 3.0;
-/// Top padding of the SQL editor: with the editor's own inset the first line's box starts 12px
-/// down, as `.lab-db-sql`'s does.
-const SQL_EDITOR_PAD_TOP_PX: f32 = 3.5;
+/// The table list: 29% of the panel, between these widths.
+const TABLE_LIST_SHARE: f32 = 0.29;
+const TABLE_LIST_MIN_WIDTH_PX: f32 = 100.0;
+const TABLE_LIST_MAX_WIDTH_PX: f32 = 208.0;
+/// From the search over the tables to the first of them, and from one to the next.
+const TABLE_LIST_TOP_PX: f32 = 8.0;
+const TABLE_ROW_GAP_PX: f32 = 2.0;
+/// `.code-field`: 12px text on 18px rows, 3 to 12 of them, 5px above and below. With the box's
+/// line the first row shares its baseline with the tables' search beside it.
+const SQL_ROW_PX: f32 = 18.0;
+const SQL_MIN_ROWS: usize = 3;
+const SQL_MAX_ROWS: usize = 12;
+const SQL_PAD_Y_PX: f32 = 5.0;
+const SQL_BOX_LINE_PX: f32 = 1.0;
+/// The query's box never takes the larger part of a low panel.
+const SQL_MAX_SHARE: f32 = 0.45;
+/// The extra-small editor starts its text 10px in; the box has it 10px from its edge, line
+/// included.
+const SQL_TEXT_SHIFT_PX: f32 = -1.0;
 /// Placeholder shown in the SQL editor (`DatabasePanel.tsx`).
 const SQL_PLACEHOLDER: &str = "select * from users limit 100";
-const PILL_RADIUS_PX: f32 = 9999.0;
-/// A disabled button (`button:disabled` in the lab's `desktop.css`).
-const DISABLED_OPACITY: f32 = 0.35;
-/// `.lab-db-results p` and `.lab-db-table-list p` (`.panel p`): 12px in, under a 13px margin.
-const HINT_PAD_X_PX: f32 = 12.0;
-const HINT_MARGIN_TOP_PX: f32 = 13.0;
 /// The remembered connection of a project the user disconnected. It is kept in `database.json`
 /// so the empty state also shows after a restart (`select("")` in the desktop lab).
 const DISCONNECTED: &str = "";
@@ -97,8 +106,16 @@ struct KeyedLoad<T> {
 struct QueryState {
     key: String,
     running: bool,
-    result: Option<DatabaseQueryResult>,
+    result: Option<Rc<DatabaseQueryResult>>,
     error: Option<String>,
+}
+
+/// A query handed to the runner: where its answer belongs.
+#[derive(Debug, Clone)]
+struct QueryRun {
+    id: u64,
+    project_key: Option<String>,
+    key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +166,8 @@ pub struct DatabasePanel {
     columns_load: Option<KeyedLoad<Vec<DatabaseColumn>>>,
     picked: Option<PickedTable>,
     query: Option<QueryState>,
+    /// The rows of `query`, drawn again only when they change.
+    grid: Entity<ResultsGrid>,
     run_id: u64,
     /// Queries started (by the user or an agent) whose runner has not answered yet, superseded
     /// ones included: each still holds a connection.
@@ -185,6 +204,12 @@ impl DatabasePanel {
                 .auto_close(false)
                 .smart_indent(false)
                 .searchable(false)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+                .scroll_beyond_last_line(Some(0))
+                .cursor_surrounding_lines(Some(0))
         });
 
         let filter_sub = cx.subscribe(&filter_input, |this, input, event: &InputEvent, cx| {
@@ -226,6 +251,11 @@ impl DatabasePanel {
             }
         });
 
+        // Before the frame that shows it: a view drawn from its cache does not see a change made
+        // while its parent renders.
+        let grid_sub = cx.observe_self(Self::sync_grid);
+        let grid = cx.new(|_| ResultsGrid::new(tokens.clone()));
+
         let vault = VaultClient::new();
         let runner = DatabaseHelperClient::with_resolver(Arc::new(VaultCredentialResolver::new(
             vault.clone(),
@@ -264,17 +294,34 @@ impl DatabasePanel {
             columns_load: None,
             picked: None,
             query: None,
+            grid,
             run_id: 0,
             queries_in_flight: 0,
             sql_dirty: false,
             persist_failed: false,
-            _subscriptions: vec![filter_sub, menu_sub, sql_sub],
+            _subscriptions: vec![filter_sub, menu_sub, sql_sub, grid_sub],
         }
     }
 
     pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
+        self.grid
+            .update(cx, |grid, cx| grid.set_tokens(tokens.clone(), cx));
         self.tokens = tokens;
         cx.notify();
+    }
+
+    /// The query of the open connection, whose answer the panel shows.
+    fn shown_query(&self) -> Option<&QueryState> {
+        let query = self.query.as_ref()?;
+        let connection = self.selected_connection()?;
+        (query.key == connection_key(&connection)).then_some(query)
+    }
+
+    /// Hands the rows to show to their view.
+    fn sync_grid(&mut self, cx: &mut Context<'_, Self>) {
+        let result = self.shown_query().and_then(|query| query.result.clone());
+        self.grid
+            .update(cx, |grid, cx| grid.show(result.as_ref(), cx));
     }
 
     /// The selected thread's project (Conn keys panel state by project) and its folder.
@@ -665,6 +712,10 @@ impl DatabasePanel {
             data: None,
             error: None,
         });
+        // As for the tables: a test's load stays pending.
+        if cfg!(test) || conn_ui::in_test() {
+            return;
+        }
         let runner = self.runner.clone();
         let db_conn = connection.connection.clone();
         let table_name = table.to_owned();
@@ -784,32 +835,20 @@ impl DatabasePanel {
         self.synced_sql = None;
         self.tab = "rows";
 
-        let key = connection_key(&connection);
-        self.run_id = self.run_id.wrapping_add(1);
-        let run_id = self.run_id;
-        let previous_result = self
-            .query
-            .as_ref()
-            .filter(|q| q.key == key)
-            .and_then(|q| q.result.clone());
-        self.query = Some(QueryState {
-            key: key.clone(),
-            running: true,
-            result: previous_result,
-            error: None,
-        });
-        cx.notify();
-
+        let run = self.begin_run(&connection, cx);
         let options = self.take_call_options();
         let runner = self.runner.clone();
         let db_conn = connection.connection.clone();
-        self.begin_query();
         let task = conn_ui::RT
             .spawn(async move { run_read_only_query(&runner, &db_conn, &sql, options).await });
         cx.spawn(async move |this, cx| {
-            let outcome = task.await;
+            let outcome = match task.await {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(join_error) => Err(join_error.to_string()),
+            };
             let reply = match &outcome {
-                Ok(Ok(result)) => {
+                Ok(result) => {
                     let agent_res = conn_database::api::agent_query_result(&connection, result);
                     Ok(conn_contract::AgentPanelDatabaseResult {
                         connection: agent_res.connection,
@@ -823,39 +862,63 @@ impl DatabasePanel {
                         truncated: agent_res.truncated,
                     })
                 }
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join_error) => Err(join_error.to_string()),
+                Err(error) => Err(error.clone()),
             };
-            let _ = this.update(cx, |panel, cx| {
-                panel.end_query();
-                if panel.run_id == run_id {
-                    panel.query = Some(match outcome {
-                        Ok(Ok(result)) => QueryState {
-                            key,
-                            running: false,
-                            result: Some(result),
-                            error: None,
-                        },
-                        Ok(Err(error)) => QueryState {
-                            key,
-                            running: false,
-                            result: None,
-                            error: Some(error.to_string()),
-                        },
-                        Err(join_error) => QueryState {
-                            key,
-                            running: false,
-                            result: None,
-                            error: Some(join_error.to_string()),
-                        },
-                    });
-                    cx.notify();
-                }
-            });
+            let _ = this.update(cx, |panel, cx| panel.finish_run(run, outcome, cx));
             let _ = tx.send(reply);
         })
         .detach();
         rx
+    }
+
+    /// A query on `connection` starts: it takes over the results, which keep the rows they show
+    /// until the answer.
+    fn begin_run(&mut self, connection: &PanelConnection, cx: &mut Context<'_, Self>) -> QueryRun {
+        self.run_id = self.run_id.wrapping_add(1);
+        let run = QueryRun {
+            id: self.run_id,
+            project_key: self.project_key.clone(),
+            key: connection_key(connection),
+        };
+        let previous_result = self
+            .query
+            .as_ref()
+            .filter(|q| q.key == run.key)
+            .and_then(|q| q.result.clone());
+        self.query = Some(QueryState {
+            key: run.key.clone(),
+            running: true,
+            result: previous_result,
+            error: None,
+        });
+        self.begin_query();
+        cx.notify();
+        run
+    }
+
+    /// The runner answered `run`. The answer counts only while no newer run or other project has
+    /// taken the results: a late one, such as after a Vault unlock, never shows in another
+    /// thread's panel.
+    fn finish_run(
+        &mut self,
+        run: QueryRun,
+        outcome: Result<DatabaseQueryResult, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.end_query();
+        if self.run_id == run.id && self.project_key == run.project_key {
+            let (result, error) = match outcome {
+                Ok(result) => (Some(Rc::new(result)), None),
+                Err(error) => (None, Some(error)),
+            };
+            self.query = Some(QueryState {
+                key: run.key,
+                running: false,
+                result,
+                error,
+            });
+        }
+        cx.notify();
     }
 
     fn run_sql(&mut self, statement: String, cx: &mut Context<'_, Self>) {
@@ -865,71 +928,35 @@ impl DatabasePanel {
         let Some(connection) = self.selected_connection() else {
             return;
         };
-        let key = connection_key(&connection);
-        self.run_id = self.run_id.wrapping_add(1);
-        let run_id = self.run_id;
         self.tab = "rows";
-        let previous_result = self
-            .query
-            .as_ref()
-            .filter(|q| q.key == key)
-            .and_then(|q| q.result.clone());
-        self.query = Some(QueryState {
-            key: key.clone(),
-            running: true,
-            result: previous_result,
-            error: None,
-        });
-        cx.notify();
-
+        let run = self.begin_run(&connection, cx);
         let options = self.take_call_options();
+        // A test never reaches a database: it answers the run itself.
+        if cfg!(test) || conn_ui::in_test() {
+            return;
+        }
         let runner = self.runner.clone();
         let db_conn = connection.connection;
-        self.begin_query();
         let task = conn_ui::RT.spawn(async move {
             run_read_only_query(&runner, &db_conn, &statement, options).await
         });
         cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.end_query();
-                if panel.run_id != run_id {
-                    cx.notify();
-                    return;
-                }
-                match outcome {
-                    Ok(Ok(result)) => {
-                        panel.query = Some(QueryState {
-                            key,
-                            running: false,
-                            result: Some(result),
-                            error: None,
-                        });
-                    }
-                    Ok(Err(error)) => {
-                        panel.query = Some(QueryState {
-                            key,
-                            running: false,
-                            result: None,
-                            error: Some(error.to_string()),
-                        });
-                    }
-                    Err(join_error) => {
-                        panel.query = Some(QueryState {
-                            key,
-                            running: false,
-                            result: None,
-                            error: Some(join_error.to_string()),
-                        });
-                    }
-                }
-                cx.notify();
-            });
+            let outcome = match task.await {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(join_error) => Err(join_error.to_string()),
+            };
+            let _ = this.update(cx, |panel, cx| panel.finish_run(run, outcome, cx));
         })
         .detach();
     }
 
+    /// Runs the open connection's SQL, from the play button or ⌘↵. While its query runs, neither
+    /// starts another.
     fn run_current_sql(&mut self, cx: &mut Context<'_, Self>) {
+        if self.shown_query().is_some_and(|query| query.running) {
+            return;
+        }
         let Some(connection) = self.selected_connection() else {
             return;
         };
@@ -1160,30 +1187,63 @@ impl DatabasePanel {
         cx.notify();
     }
 
-    fn render_toolbar(
+    /// The selector: its icon, name and muted address at the start, the chevron at the end. All
+    /// of the container opens the menu, which hangs from its left edge.
+    fn render_connection_selector(
         &self,
         selected: Option<&PanelConnection>,
-        tables_loading: bool,
         window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let tokens = &self.tokens;
-        let entity = cx.entity();
         let fg = to_hsla(tokens.foreground);
         let muted = to_hsla(tokens.muted_foreground);
-        let hover = hover_fill(tokens);
-        // `.lab-db-picker`: Vault's mark for a Vault database, else the database glyph, both in
-        // the text colour like the name and the chevron.
+        // Vault's mark for a Vault database, else the database glyph.
         let leading: AnyElement = match selected
             .filter(|conn| conn.source == ConnectionSource::Vault)
-            .and_then(|_| icons::vault_mark(16.0))
+            .and_then(|_| icons::vault_mark(chrome::BAR_ICON_PX))
         {
             Some(mark) => mark,
-            None => superhero_icon("superhero/database.svg", ICON_BUTTON_GLYPH_PX, fg)
-                .into_any_element(),
+            None => {
+                superhero_icon("superhero/database.svg", chrome::BAR_ICON_PX, fg).into_any_element()
+            }
         };
-
-        let mut trigger = chrome::toolbar_group(tokens)
+        let name = selected.map_or_else(
+            || "Choose a connection".to_owned(),
+            |conn| conn.name.clone(),
+        );
+        let target = selected
+            .filter(|conn| conn.source != ConnectionSource::Vault)
+            .map(|conn| connection_target(&conn.connection, conn.ssh_host.as_deref()));
+        let state = if self.menu_open {
+            BarButtonState::Open
+        } else {
+            BarButtonState::Idle
+        };
+        // The address shortens before the name.
+        let text = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(6.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("db-connection-name")
+                    .test_support()
+                    .flex_none()
+                    .max_w_full()
+                    .truncate()
+                    .child(name),
+            )
+            .children(target.map(|target| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(muted)
+                    .child(target)
+            }));
+        let trigger = chrome::bar_group(tokens)
             .id("db-connection-trigger")
             .test_support()
             .a11y_button(
@@ -1193,59 +1253,40 @@ impl DatabasePanel {
                     |conn| format!("Database connection: {}", conn.name),
                 ),
             )
-            .min_w_0()
-            .max_w_full()
-            .px(px(10.0))
-            .gap(px(6.0))
-            .items_center()
-            .rounded(px(PILL_RADIUS_PX))
-            .bg(raised(tokens))
-            .border_color(line(tokens))
             .aria_expanded(self.menu_open)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .w_full()
+            .min_w_0()
             .cursor_pointer()
-            .text_size(px(UI_TEXT_PX))
-            .line_height(px(UI_LINE_HEIGHT_PX))
-            .text_color(fg)
-            .hover(move |s| s.bg(hover))
-            .on_click({
-                let entity = entity.clone();
-                move |_, window, cx| {
-                    entity.update(cx, |panel, cx| panel.toggle_menu(window, cx));
-                }
-            })
-            .child(leading)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|panel, _, window, cx| panel.toggle_menu(window, cx)))
             .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(selected.map_or_else(
-                        || "Choose a connection".to_owned(),
-                        |conn| conn.name.clone(),
-                    )),
+                chrome::bar_button("db-connection-control", tokens, state)
+                    .flex_1()
+                    .justify_start()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .text_color(fg)
+                    .child(leading)
+                    .child(text)
+                    .child(
+                        div()
+                            .id("db-connection-chevron")
+                            .test_support()
+                            .flex_none()
+                            .child(superhero_icon(
+                                "superhero/chevron-down.svg",
+                                chrome::BAR_ICON_PX,
+                                fg,
+                            )),
+                    ),
             );
-
-        if let Some(conn) = selected
-            && conn.source != ConnectionSource::Vault
-        {
-            trigger = trigger.child(div().min_w_0().truncate().text_color(muted).child(
-                connection_target(&conn.connection, conn.ssh_host.as_deref()),
-            ));
-        }
-
-        trigger = trigger.child(superhero_icon(
-            "superhero/chevron-down.svg",
-            ICON_BUTTON_GLYPH_PX,
-            fg,
-        ));
 
         // Records where the trigger is, so the menu can fit the room above or below it.
         let trigger_bounds = Rc::clone(&self.trigger_bounds);
-        let mut connection_anchor = div()
+        let mut anchor = div()
             .relative()
+            .flex_1()
             .min_w_0()
-            .flex_shrink(1.0)
             .child(
                 canvas(
                     move |bounds, _, _| trigger_bounds.set(Some(bounds)),
@@ -1254,7 +1295,7 @@ impl DatabasePanel {
                 .absolute()
                 .size_full(),
             )
-            .child(trigger.flex_shrink(1.0));
+            .child(trigger);
         if self.menu_open {
             let total = self.connections().len();
             let rows = self.menu_rows();
@@ -1264,7 +1305,7 @@ impl DatabasePanel {
                 window.viewport_size().height.as_f32(),
                 wanted,
             );
-            connection_anchor = connection_anchor.child(render_connection_menu(
+            anchor = anchor.child(render_connection_menu(
                 &ConnectionMenuView {
                     tokens,
                     total,
@@ -1280,91 +1321,288 @@ impl DatabasePanel {
                 cx,
             ));
         }
+        anchor.into_any_element()
+    }
 
+    /// The panel's bar. It has a line only over the workspace: a list, a form or the empty state
+    /// under it is one part with it.
+    fn render_toolbar(
+        &self,
+        selected: Option<&PanelConnection>,
+        tables_loading: bool,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let tokens = &self.tokens;
+        let bar = chrome::bar(tokens, chrome::BarEdge::Top)
+            .id("db-toolbar")
+            .test_support()
+            .a11y(Role::Toolbar, "panel.database.toolbar", "Database toolbar")
+            .child(self.render_connection_selector(selected, window, cx));
+
+        // With nothing open there is nothing to reload: the same slot adds a connection.
+        let Some(connection) = selected else {
+            return bar
+                .border_b_0()
+                .child(
+                    bar_tool(
+                        chrome::bar_loose_button("db-add-btn", tokens, BarButtonState::Idle),
+                        "db-add-btn",
+                        "superhero/add.svg",
+                        "Add connection",
+                        tokens,
+                    )
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.begin_add_connection(true, window, cx);
+                    })),
+                )
+                .into_any_element();
+        };
+
+        // Refresh also reloads the `.env` and Vault's databases.
         let refresh_icon = if tables_loading {
             "superhero/spinner.svg"
         } else {
             "superhero/refresh.svg"
         };
-        // With nothing open there is nothing to reload: the same slot adds a connection. Refresh
-        // also reloads the `.env` and Vault's databases.
-        let tool_group = if selected.is_some() {
-            toolbar_tool("db-refresh-btn", refresh_icon, "Refresh", tokens, {
-                let entity = entity.clone();
-                move |_, _, cx| entity.update(cx, |panel, cx| panel.refresh(cx))
-            })
-            .ml_auto()
-            .into_any_element()
-        } else {
-            toolbar_tool(
-                "db-add-btn",
-                "superhero/add.svg",
-                "Add connection",
-                tokens,
-                {
-                    let entity = entity.clone();
-                    move |_, window, cx| {
-                        entity.update(cx, |panel, cx| panel.begin_add_connection(true, window, cx));
-                    }
-                },
-            )
-            .ml_auto()
-            .into_any_element()
+        let refresh = |button: Stateful<gpui_kit::Div>, cx: &mut Context<'_, Self>| {
+            bar_tool(button, "db-refresh-btn", refresh_icon, "Refresh", tokens)
+                .on_click(cx.listener(|panel, _, _, cx| panel.refresh(cx)))
         };
-
-        // `.lab-db-toolbar`: 8px padding and a 32px control make 49px with the border. The
-        // shared `toolbar_row` pads 7.5px and 11.5px; Tasks and the lab use 8px all round. The
-        // lab draws its border in `--line`, as every other border in the panel.
-        let mut toolbar = chrome::toolbar_row(tokens)
-            .id("db-toolbar")
-            .test_support()
-            .p(px(8.0))
-            .border_color(line(tokens))
-            .child(connection_anchor)
-            .child(tool_group);
-        if let Some(connection) = selected.filter(|_| self.editing.is_none()) {
-            let running = self
-                .query
-                .as_ref()
-                .is_some_and(|q| q.key == connection_key(connection) && q.running);
-            let disabled = running || self.current_sql(&connection.id).trim().is_empty();
-            let icon = if running {
-                "superhero/spinner.svg"
-            } else {
-                "superhero/play.svg"
-            };
-            let run_entity = entity.clone();
-            // `.lab-db-run`: a raised pill, a 14px glyph and a 12px label in the text colour.
-            let button = chrome::toolbar_group(tokens)
-                .id("db-run-btn")
-                .test_support()
-                .a11y_button("panel.db-run-btn", "Run")
-                .px(px(8.0))
-                .gap(px(6.0))
-                .bg(raised(tokens))
-                .border_color(line(tokens))
-                .text_size(px(XS_TEXT_PX))
-                .line_height(px(XS_LINE_HEIGHT_PX))
-                .text_color(fg)
-                .when(disabled, |el| el.opacity(DISABLED_OPACITY))
-                .when(!disabled, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(move |_, _, cx| {
-                            run_entity.update(cx, |panel, cx| panel.run_current_sql(cx))
-                        })
-                })
-                .child(superhero_icon(icon, ICON_BUTTON_GLYPH_PX, fg))
-                .child("Run");
-            toolbar = toolbar.child(button).child(toolbar_tool(
-                "db-disconnect-btn",
-                "superhero/unplug.svg",
-                "Disconnect",
-                tokens,
-                move |_, _, cx| entity.update(cx, |panel, cx| panel.disconnect(cx)),
-            ));
+        if self.editing.is_some() {
+            let button = chrome::bar_loose_button("db-refresh-btn", tokens, BarButtonState::Idle);
+            return bar
+                .border_b_0()
+                .child(refresh(button, cx))
+                .into_any_element();
         }
-        toolbar.into_any_element()
+        let button = chrome::bar_button("db-refresh-btn", tokens, BarButtonState::Idle);
+        let tools = chrome::bar_group(tokens)
+            .id("db-connection-tools")
+            .test_support()
+            .a11y_group("panel.database.connection-tools", "Connection actions")
+            .child(refresh(button, cx))
+            .child(
+                bar_tool(
+                    chrome::bar_button("db-disconnect-btn", tokens, BarButtonState::Idle),
+                    "db-disconnect-btn",
+                    "superhero/unplug.svg",
+                    "Disconnect",
+                    tokens,
+                )
+                .on_click(cx.listener(|panel, _, _, cx| panel.disconnect(cx))),
+            );
+
+        let play = if self.shown_query().is_some_and(|query| query.running) {
+            BarPlayState::Running
+        } else if self.current_sql(&connection.id).trim().is_empty() {
+            BarPlayState::Off
+        } else {
+            BarPlayState::Ready
+        };
+        let run = chrome::bar_play_button("db-run-btn", tokens, play)
+            .test_support()
+            .a11y_button("panel.db-run-btn", "Run")
+            .conn_tooltip(
+                if play == BarPlayState::Running {
+                    "Running…"
+                } else {
+                    "Run query (⌘↵)"
+                },
+                tokens,
+            )
+            .when(play == BarPlayState::Ready, |el| {
+                el.on_click(cx.listener(|panel, _: &ClickEvent, _, cx| panel.run_current_sql(cx)))
+            });
+        bar.child(tools).child(run).into_any_element()
+    }
+
+    /// The tables of the open connection: a search in a bar of its own, then a list with the
+    /// search's shape and edges.
+    fn render_tables(
+        &self,
+        tables: Option<&[String]>,
+        loading: bool,
+        selected_table: Option<&str>,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let tokens = &self.tokens;
+        let fg = to_hsla(tokens.foreground);
+        let muted = to_hsla(tokens.muted_foreground);
+        let selected_bg = selected_fill(tokens);
+        let row_hover = hover_fill(tokens);
+
+        let focused = self.filter_input.focus_handle(cx).is_focused(window);
+        let filter_field = chrome::bar_field(
+            tokens,
+            focused,
+            "superhero/search.svg",
+            Input::new(&self.filter_input)
+                .aria_label("Filter tables")
+                .appearance(false)
+                .h(px(chrome::BAR_BUTTON_PX))
+                .px_0()
+                .text_size(px(UI_TEXT_PX)),
+            None,
+        )
+        .id("db-table-filter")
+        .test_support()
+        .a11y_group("panel.database.filter", "Filter tables");
+
+        // Half of the gap belongs to the row on either side of it, so the pointer is always on one.
+        let half_gap = TABLE_ROW_GAP_PX / 2.0;
+        let mut rows = v_flex()
+            .id("db-tables-scroll")
+            .a11y_group("panel.database.tables", "Tables")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .px(px(chrome::BAR_INSET_PX))
+            .pt(px(TABLE_LIST_TOP_PX - chrome::BAR_INSET_PX - half_gap))
+            .pb(px(chrome::BAR_INSET_PX - half_gap));
+
+        if loading {
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .py(px(12.0))
+                    .child(superhero_icon("superhero/spinner.svg", 16.0, muted)),
+            );
+        }
+        if let Some(tables) = tables {
+            let visible = filter_tables(tables, &self.filter);
+            if visible.is_empty() {
+                rows = rows.child(
+                    div()
+                        .id("db-no-tables")
+                        .test_support()
+                        .a11y_group("panel.database.no-tables", "No tables")
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .text_size(px(UI_TEXT_PX))
+                        .line_height(px(UI_LINE_HEIGHT_PX))
+                        .text_color(muted)
+                        .child("No tables"),
+                );
+            }
+            let mut ids = ListRowIds::new("panel.database.table");
+            for name in visible {
+                let row_id = ids.id_for(&name);
+                let is_selected = selected_table == Some(name.as_str());
+                let click_name = name.clone();
+                rows = rows.child(
+                    div()
+                        .id(row_id.clone())
+                        .test_support()
+                        .a11y_button(row_id.clone(), name.clone())
+                        .aria_selected(is_selected)
+                        .group(row_id.clone())
+                        .flex_shrink_0()
+                        .w_full()
+                        .py(px(half_gap))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |panel, _, window, cx| {
+                            panel.open_table(click_name.clone(), window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .h(px(chrome::BAR_CONTROL_PX))
+                                .w_full()
+                                .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
+                                // The name starts under the search's icon, optically centred.
+                                .px(px(10.0))
+                                .pt(px(3.0))
+                                .pb(px(5.0))
+                                .text_size(px(UI_TEXT_PX))
+                                .line_height(px(UI_LINE_HEIGHT_PX))
+                                .text_color(if is_selected { fg } else { muted })
+                                .when(is_selected, |el| el.bg(selected_bg))
+                                .when(!is_selected, |el| {
+                                    el.group_hover(row_id, move |s| s.bg(row_hover))
+                                })
+                                .child(div().min_w_0().flex_1().truncate().child(name)),
+                        ),
+                );
+            }
+        }
+
+        v_flex()
+            .id("db-tables")
+            .test_support()
+            .w(relative(TABLE_LIST_SHARE))
+            .min_w(px(TABLE_LIST_MIN_WIDTH_PX))
+            .max_w(px(TABLE_LIST_MAX_WIDTH_PX))
+            .flex_shrink_0()
+            .min_h_0()
+            .border_r_1()
+            .border_color(chrome::bar_line(tokens))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .p(px(chrome::BAR_INSET_PX))
+                    .child(filter_field),
+            )
+            .child(rows)
+            .into_any_element()
+    }
+
+    /// How many rows the query's box shows: as many as its text wraps to, within its limits.
+    fn sql_rows(&self, cx: &gpui_kit::App) -> usize {
+        self.sql_input
+            .read(cx)
+            .display_map()
+            .wrap_row_count()
+            .clamp(SQL_MIN_ROWS, SQL_MAX_ROWS)
+    }
+
+    /// The query in a box that grows with its text, level with the tables' search.
+    fn render_sql_box(&self, window: &Window, cx: &mut Context<'_, Self>) -> AnyElement {
+        let focused = self.sql_input.focus_handle(cx).is_focused(window);
+        let rows = self.sql_rows(cx);
+        let height =
+            |rows: usize| px(rows as f32 * SQL_ROW_PX + 2.0 * (SQL_PAD_Y_PX + SQL_BOX_LINE_PX));
+        // Another width or the first layout can wrap the text to another number of rows, which
+        // is known only once it is laid out.
+        let panel = cx.entity().downgrade();
+        let regrow = canvas(
+            move |_, window, cx| {
+                let wrapped = panel.read_with(cx, |panel, cx| panel.sql_rows(cx));
+                if wrapped.is_ok_and(|wrapped| wrapped != rows) {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = panel.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
+        chrome::bar_text_box(&self.tokens, focused)
+            .id("db-sql-box")
+            .test_support()
+            .a11y_group("panel.database.sql", "SQL editor")
+            .flex_shrink_0()
+            .m(px(chrome::BAR_INSET_PX))
+            .h(height(rows))
+            .min_h(height(SQL_MIN_ROWS))
+            .max_h(relative(SQL_MAX_SHARE))
+            .py(px(SQL_PAD_Y_PX))
+            .overflow_hidden()
+            .child(
+                div().flex_1().min_h_0().ml(px(SQL_TEXT_SHIFT_PX)).child(
+                    Editor::new(&self.sql_input)
+                        .xsmall()
+                        .h(relative(1.0))
+                        .aria_label("SQL query")
+                        .font_family(SharedString::from(MONO_FONT))
+                        .appearance(false)
+                        .text_size(px(XS_TEXT_PX))
+                        .line_height(px(SQL_ROW_PX)),
+                ),
+            )
+            .child(regrow.absolute().size_0())
+            .into_any_element()
     }
 
     fn render_workspace(
@@ -1401,198 +1639,19 @@ impl DatabasePanel {
         let columns = columns_load.and_then(|load| load.data.as_deref());
         let columns_error = columns_load.and_then(|load| load.error.as_deref());
 
-        let current_query = self.query.as_ref().filter(|q| q.key == conn_key);
+        let current_query = self.shown_query();
         let result = current_query.and_then(|q| q.result.as_ref());
         let running = current_query.is_some_and(|q| q.running);
         let query_error = current_query.and_then(|q| q.error.as_deref());
-        let fg = to_hsla(tokens.foreground);
         let muted = to_hsla(tokens.muted_foreground);
-        let divider = line(tokens);
-        let selected_bg = selected_fill(tokens);
-        let row_hover = hover_fill(tokens);
 
-        // `.lab-db-search`: a raised pill, a 14px glyph 9px in, and the text 6px past it. Focus
-        // draws a 1px outline in the focus colour around it. Search and rows share their edges.
-        let filter_focused = self
-            .filter_input
-            .read(cx)
-            .focus_handle(cx)
-            .contains_focused(window, cx);
-        let filter_field = h_flex()
-            .id("db-table-filter")
-            .a11y_group("panel.database.filter", "Filter tables")
-            .w_full()
-            .min_w_0()
-            .h(px(chrome::CONTROL_HEIGHT_PX))
-            .items_center()
-            .px(px(9.0))
-            .gap(px(6.0))
-            .rounded(px(PILL_RADIUS_PX))
-            .bg(raised(tokens))
-            .border_1()
-            .border_color(line(tokens))
-            .when(filter_focused, |el| {
-                el.shadow(vec![BoxShadow {
-                    color: to_hsla(tokens.ring),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(0.0),
-                    spread_radius: px(1.0),
-                    inset: false,
-                }])
-            })
-            .text_size(px(UI_TEXT_PX))
-            .child(superhero_icon("superhero/search.svg", 14.0, muted))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.filter_input)
-                        .aria_label("Filter tables")
-                        .appearance(false)
-                        // The field's own 2px inset (`.lab-db-search input`).
-                        .pl(px(2.0))
-                        .text_size(px(UI_TEXT_PX)),
-                ),
-            );
-
-        let mut table_rows = v_flex()
-            .id("db-tables-scroll")
-            .a11y_group("panel.database.tables", "Tables")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .gap(px(chrome::LIST_ROW_GAP_PX))
-            .px(px(chrome::LIST_INLINE_INSET_PX))
-            .pb(px(8.0));
-
-        if tables_loading {
-            table_rows = table_rows.child(
-                h_flex()
-                    .w_full()
-                    .justify_center()
-                    .py(px(12.0))
-                    .child(superhero_icon("superhero/spinner.svg", 16.0, muted)),
-            );
-        }
-        if let Some(tables) = tables {
-            let visible = filter_tables(tables, &self.filter);
-            if visible.is_empty() {
-                table_rows = table_rows.child(
-                    div()
-                        .id("db-no-tables")
-                        .a11y_group("panel.database.no-tables", "No tables")
-                        .px(px(HINT_PAD_X_PX))
-                        .mt(px(HINT_MARGIN_TOP_PX))
-                        .text_size(px(UI_TEXT_PX))
-                        .line_height(px(UI_LINE_HEIGHT_PX))
-                        .text_color(muted)
-                        .child("No tables"),
-                );
-            } else {
-                let mut ids = ListRowIds::new("panel.database.table");
-                for name in visible {
-                    let row_id = ids.id_for(&name);
-                    let is_selected = selected_table == Some(name.as_str());
-                    let click_name = name.clone();
-                    let entity = entity.clone();
-                    table_rows = table_rows.child(
-                        h_flex()
-                            .id(row_id.clone())
-                            .a11y_button(row_id, name.clone())
-                            .aria_selected(is_selected)
-                            .flex_shrink_0()
-                            .h(px(chrome::LIST_ROW_HEIGHT_PX))
-                            .w_full()
-                            .items_center()
-                            .rounded(px(chrome::LIST_ROW_RADIUS_PX))
-                            .px(px(chrome::LIST_ROW_INSET_PX))
-                            .pt(px(5.0))
-                            .pb(px(7.0))
-                            .cursor_pointer()
-                            .text_size(px(UI_TEXT_PX))
-                            .line_height(px(UI_LINE_HEIGHT_PX))
-                            .text_color(if is_selected { fg } else { muted })
-                            .when(is_selected, |el| el.bg(selected_bg))
-                            .when(!is_selected, |el| el.hover(move |s| s.bg(row_hover)))
-                            .on_click(move |_, window, cx| {
-                                let table = click_name.clone();
-                                entity.update(cx, |panel, cx| panel.open_table(table, window, cx));
-                            })
-                            .child(div().min_w_0().flex_1().truncate().child(name)),
-                    );
-                }
-            }
-        }
-
-        let left_column = v_flex()
-            .w(relative(0.29))
-            .min_w(px(100.0))
-            .max_w(px(TABLE_LIST_WIDTH_PX))
-            .flex_shrink_0()
-            .min_h_0()
-            .border_r_1()
-            .border_color(divider)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pt(px(8.0))
-                    .px(px(chrome::LIST_INLINE_INSET_PX))
-                    .pb(px(chrome::SEARCH_LIST_GAP_PX))
-                    .child(filter_field),
-            )
-            .child(table_rows);
-
-        // ── Right column: SQL editor + Result tabs + Results ─────────────────
-        let sql_editor = v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .h(px(SQL_EDITOR_HEIGHT_PX))
-            .border_b_1()
-            .border_color(divider)
-            .child(
-                div()
-                    .id("db-sql-scroll")
-                    .a11y_group("panel.database.sql", "SQL editor")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    // The editor adds its own inner padding: this puts the query text 16px from
-                    // the column edge and 12px from the top, as `.lab-db-sql` does.
-                    .pl(px(SQL_EDITOR_PAD_START_PX))
-                    .pr(px(ROW_PAD_START_PX))
-                    .pt(px(SQL_EDITOR_PAD_TOP_PX))
-                    .pb(px(12.0))
-                    .font_family(SharedString::from(MONO_FONT))
-                    .child(
-                        Editor::new(&self.sql_input)
-                            .h(relative(1.0))
-                            .aria_label("SQL query")
-                            .font_family(SharedString::from(MONO_FONT))
-                            .appearance(false)
-                            .text_size(px(XS_TEXT_PX)),
-                    ),
-            )
-            .when_some(result, |editor, result| {
-                editor.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_right()
-                        .pr(px(12.0))
-                        .pb(px(4.0))
-                        .font_family(SharedString::from(MONO_FONT))
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
-                        .text_color(muted)
-                        .child(format_result_summary(result)),
-                )
-            });
-
-        // A query that returned nothing still counts: `0`, as `result?.rows.length` does.
+        // A query that returned nothing still counts: `0`, as `result?.rows.length` does. One that
+        // was cut off says so at the end of the row instead.
         let tabs = [
             ResultTab {
                 id: "rows",
                 label: "Rows",
-                count: result.map(|res| res.row_count),
+                count: result.filter(|res| !res.truncated).map(|res| res.row_count),
             },
             ResultTab {
                 id: "structure",
@@ -1600,19 +1659,20 @@ impl DatabasePanel {
                 count: columns.map(<[DatabaseColumn]>::len),
             },
         ];
-        let tabs_bar = render_result_tabs(tokens, &tabs, self.tab, move |next_tab, _, cx| {
-            entity.update(cx, |panel, cx| {
-                panel.tab = next_tab;
-                cx.notify();
+        let figures = result.map(|result| render_result_figures(tokens, result));
+        let tabs_bar =
+            render_result_tabs(tokens, &tabs, self.tab, figures, move |next_tab, _, cx| {
+                entity.update(cx, |panel, cx| {
+                    panel.tab = next_tab;
+                    cx.notify();
+                });
             });
-        });
 
         let hint = |id: &'static str, text: &'static str| {
             div()
                 .id(id)
                 .a11y_group(format!("panel.database.{id}"), text)
-                .px(px(HINT_PAD_X_PX))
-                .mt(px(HINT_MARGIN_TOP_PX))
+                .p(px(RESULT_TEXT_X_PX))
                 .text_size(px(UI_TEXT_PX))
                 .line_height(px(UI_LINE_HEIGHT_PX))
                 .text_color(muted)
@@ -1622,8 +1682,11 @@ impl DatabasePanel {
         let result_body: AnyElement = if self.tab == "rows" {
             if let Some(err) = query_error {
                 render_notice(tokens, "db-query-error", err.to_owned())
-            } else if let Some(res) = result {
-                render_rows_grid(tokens, res)
+            } else if result.is_some() {
+                self.grid
+                    .clone()
+                    .cached(ResultsGrid::style())
+                    .into_any_element()
             } else {
                 hint(
                     "db-rows-hint",
@@ -1653,7 +1716,7 @@ impl DatabasePanel {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(sql_editor)
+            .child(self.render_sql_box(window, cx))
             .child(tabs_bar)
             .child(
                 div()
@@ -1662,9 +1725,7 @@ impl DatabasePanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(self.tab == "rows" && result.is_some(), |el| {
-                        el.overflow_x_scroll()
-                    })
+                    // The rows scroll in their own view.
                     .when(self.tab != "rows" || result.is_none(), |el| {
                         el.overflow_y_scroll()
                     })
@@ -1682,49 +1743,30 @@ impl DatabasePanel {
                     .min_h_0()
                     .w_full()
                     .items_stretch()
-                    .child(left_column)
+                    .child(self.render_tables(tables, tables_loading, selected_table, window, cx))
                     .child(right_column),
             )
             .into_any_element()
     }
 }
 
-/// A round 32px toolbar tool (`.lab-db-toolbar .tool`): a raised pill with a muted 14px glyph.
-/// On hover the pill takes the hover fill and the glyph the text colour (`.tool:hover`).
-fn toolbar_tool(
+/// An icon button of the panel's bar: its name for screen readers and its tooltip.
+fn bar_tool(
+    button: Stateful<gpui_kit::Div>,
     id: &'static str,
     icon_path: &'static str,
     label: &'static str,
     tokens: &Tokens,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> impl IntoElement + Styled {
-    let hover = hover_fill(tokens);
-    let fg = to_hsla(tokens.foreground);
-    div()
-        .id(id)
+) -> impl StatefulInteractiveElement + IntoElement + use<> {
+    button
         .test_support()
         .a11y_button(format!("panel.{id}"), label)
-        .group(id)
-        .flex()
-        .flex_shrink_0()
-        .size(px(chrome::CONTROL_HEIGHT_PX))
-        .items_center()
-        .justify_center()
-        .rounded(px(PILL_RADIUS_PX))
-        .bg(raised(tokens))
-        .border_1()
-        .border_color(line(tokens))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .on_click(on_click)
-        .child(
-            superhero_icon(
-                icon_path,
-                ICON_BUTTON_GLYPH_PX,
-                to_hsla(tokens.muted_foreground),
-            )
-            .group_hover(id, move |s| s.text_color(fg)),
-        )
+        .child(chrome::bar_icon(
+            id,
+            icon_path,
+            tokens,
+            BarButtonState::Idle,
+        ))
         .conn_tooltip(label, tokens)
 }
 
@@ -1778,11 +1820,33 @@ impl Render for DatabasePanel {
             .id("database-panel")
             .a11y_group("panel.database", "Database")
             .size_full()
-            // Capture phase intercepts Cmd+Enter / Ctrl+Enter before the SQL editor inserts a newline.
+            // ⌘↵ is the editor's own Enter action, which types a newline. Actions go before key
+            // listeners, so the panel takes this one on its way down.
+            .capture_action(cx.listener(|panel, action: &Enter, _, cx| {
+                if action.secondary && panel.editing.is_none() && !panel.menu_open {
+                    panel.run_current_sql(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            // No action is bound to ⌃↵, nor to ⌘↵ outside a text field.
             .capture_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
                 let k = &event.keystroke;
                 if panel.menu_open && k.key == "escape" {
                     panel.escape_menu(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // Escape in the tables' search empties it and leaves it.
+                if k.key == "escape"
+                    && !panel.filter.is_empty()
+                    && panel.filter_input.focus_handle(cx).is_focused(window)
+                {
+                    panel.filter.clear();
+                    panel
+                        .filter_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    window.blur(cx);
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }

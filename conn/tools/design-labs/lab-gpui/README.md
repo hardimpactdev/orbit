@@ -224,7 +224,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 **Narrow:** the address is shortened before the name. The tables keep at least 100px, tabs and results scroll sideways.
 
-**Unlike the app:** the connection fills the bar instead of being as wide as its words; the round buttons are containers; "Run" with its word is the play button, at the end; tables are 28px instead of 32px; the query is a box that grows from 3 to 12 rows instead of a 96px strip with a line below; duration and cut-off stand in the tabs' row, not in the query's corner.
+**Unlike the app:** the app keeps the last rows until a running query answers, and colours the query with its editor's theme.
 
 ### Files
 
