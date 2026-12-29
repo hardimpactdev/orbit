@@ -1603,11 +1603,16 @@ impl Given {
                 None => None,
             },
         };
-        let sides: Vec<_> = given
-            .sides(i)
-            .map(|(_, node, access)| (node, access))
-            .collect();
-        open_paths(state, i.id, &sides, &[]).await?;
+        let mut sides = Vec::new();
+        for (_, node, access) in given.sides(i) {
+            let owners = super::attach::endpoint_nodes(i, node).await;
+            sides.push(ops::Side {
+                node,
+                access,
+                owners: owners.map_err(db_err)?,
+            });
+        }
+        open_paths(state, &sides).await?;
         Ok(given)
     }
 

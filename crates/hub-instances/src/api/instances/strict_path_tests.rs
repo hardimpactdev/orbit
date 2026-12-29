@@ -863,6 +863,127 @@ async fn a_release_opens_the_way_to_a_websocket_listener_that_its_record_then_ke
     assert_eq!(admitted(&s), ["10.44.0.11", "10.44.0.12"]);
 }
 
+/// Attaches database `slug` over the LAN, in place of what the prefix `DB` names.
+async fn attach_over_lan(s: &TestState, id: i64, slug: &str) {
+    let path = format!("/api/v1/instances/{id}/database-connections/{slug}");
+    let body = json!({"network": "lan", "replace": true});
+    let (status, res) = call(s, Method::PUT, &path, Some(body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// The node `data` moves from `.10` to `.41` on its LAN, and its server with it. The strict node `other`, with a server of its own on
+/// the same port, gets the address when it is `reused`.
+async fn renumber(s: &TestState, reused: bool) {
+    let lan = |last: u8| Some([192, 168, 6, last].into());
+    db::node_settings::set_lan_ip("data", lan(41))
+        .await
+        .unwrap();
+    let server = ddb::get_server("shop").await.unwrap().unwrap().id;
+    ddb::set_server_bindings(server, "10.44.0.10", None, Some("192.168.6.41"), Utc::now())
+        .await
+        .unwrap();
+    if reused {
+        db::node_settings::set_lan_ip("other", lan(10))
+            .await
+            .unwrap();
+        database("theirs", "other", 5432, "10.44.0.13", Some("192.168.6.10")).await;
+        s.bus
+            .agent()
+            .unwrap()
+            .keep_firewall("other", fake::Node::default());
+        fake::announce_strict(s, "other").await;
+    }
+    refresh(s).await;
+}
+
+/// `other` let neither side of an Instance in, in any snapshot.
+fn never_admitted_by_other(s: &TestState) {
+    let runs = runs(s);
+    let theirs = runs
+        .iter()
+        .filter(|run| run.node == "other" && run.kind == action::FIREWALL_APPLY);
+    for run in theirs {
+        let sets = run.params["snapshot"]["source_sets"].to_string();
+        for consumer in [
+            "192.168.6.11\"",
+            "192.168.6.12\"",
+            "10.44.0.11\"",
+            "10.44.0.12\"",
+        ] {
+            assert!(!sets.contains(consumer), "{sets}");
+        }
+    }
+}
+
+/// A development default, a production Instance and a split one, each with a database that it attached over the LAN. The server's
+/// node got another LAN address since, and the Instances still dial the old one, which nobody or a stranger has now. It means their
+/// own server, which nobody reaches there: no order goes out, and the stranger opens nothing.
+#[laravel::test(app = app)]
+async fn a_deploy_never_takes_the_new_owner_of_an_address_for_its_database(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    database("shop", "data", 5432, "10.44.0.10", Some("192.168.6.10")).await;
+    let ids = [
+        instance_on("web", "shop", "laravel-app", "active").await,
+        production("single", None).await,
+        production("split", Some("worker")).await,
+    ];
+    for id in ids {
+        attach_over_lan(&s, id, "shop").await;
+    }
+    refresh(&s).await;
+    for reused in [false, true] {
+        renumber(&s, reused).await;
+        for id in ids {
+            let before = to_consumers(&s).len();
+            let done = deploy(&s, id, COMMIT).await;
+            refused(&s, &done, before).await;
+            assert!(
+                done["error"].as_str().unwrap().contains("node data"),
+                "{done}"
+            );
+        }
+        refresh(&s).await;
+        never_admitted_by_other(&s);
+    }
+    // Attached again, each dials the address that the server has.
+    for id in ids {
+        attach_over_lan(&s, id, "shop").await;
+        let done = deploy(&s, id, COMMIT).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    refresh(&s).await;
+    never_admitted_by_other(&s);
+}
+
+/// With the server on a legacy node such a deploy goes on as before, and does not open the strict stranger either.
+#[laravel::test(app = app)]
+async fn a_stale_address_of_a_legacy_server_opens_no_stranger(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, false).await;
+    database("shop", "data", 5432, "10.44.0.10", Some("192.168.6.10")).await;
+    let development = instance_on("web", "shop", "laravel-app", "active").await;
+    let split = production("split", Some("worker")).await;
+    for id in [development, split] {
+        attach_over_lan(&s, id, "shop").await;
+    }
+    renumber(&s, true).await;
+    for id in [development, split] {
+        let done = deploy(&s, id, COMMIT).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    let sent = runs(&s)
+        .into_iter()
+        .find(|run| run.kind == action::INSTANCE_DEPLOY);
+    let access = &sent.unwrap().params["attachments"]["access"]["endpoints"];
+    assert_eq!(*access, json!([{"address": "192.168.6.10", "port": 5432}]));
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    never_admitted_by_other(&s);
+}
+
 /// Two Clusters with the same LAN: `web` and `data` in one, `worker` and `other` in the other. `data` and `other` have the same
 /// address.
 async fn same_lan_twice() {
@@ -1181,12 +1302,17 @@ async fn a_legacy_fleet_creates_and_deploys_as_before(app: Application) {
 async fn an_operation_that_goes_on_does_not_ask_for_its_open_paths_again(app: Application) {
     let s = state(&app).await;
     fleet(&s, true).await;
-    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    instance_on("web", "shop", "laravel-app", "active").await;
     let op = operations::record("web", "proof.path", json!({})).await;
     let ran = operations::run_and_wait(&s, op.unwrap(), move |state| async move {
         let open = async |port: u16| {
             let access = json!({"endpoints": [{"address": "10.44.0.10", "port": port}]});
-            operations::instances::open_paths(&state, id, &[("web", &access)], &[]).await
+            let side = operations::instances::Side {
+                node: "web",
+                access: &access,
+                owners: Vec::new(),
+            };
+            operations::instances::open_paths(&state, &[side]).await
         };
         open(8080).await?;
         state.presence.forget("data");

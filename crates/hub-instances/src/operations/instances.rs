@@ -613,8 +613,12 @@ async fn create_phases(
             let conn = conn_params(&i, &p, domain.as_deref()).await?;
             // The create applies them and runs the setup steps before it answers, so a migration needs the way already.
             let attachments = plan_attachments(state, &i, databases).await?;
-            let access = &attachments.order["access"];
-            open_paths(state, id, &[(&i.node, access)], &attachments.nodes).await?;
+            let side = Side {
+                node: &i.node,
+                access: &attachments.order["access"],
+                owners: attachments.nodes.clone(),
+            };
+            open_paths(state, &[side]).await?;
             let mut seed_order = seed_archive.clone();
             if let Some(archive) = &mut seed_order {
                 let carrier = seed_archive_on_node(state, &i.node, archive).await?;
@@ -1028,7 +1032,7 @@ struct Attachments {
     /// What the Hub stores once the node made the container: each attachment and the `.env` values.
     targets: Vec<(String, i64, ddb::Network)>,
     values: Map<String, Value>,
-    /// The nodes of the database servers.
+    /// The nodes behind the endpoints of the order's access.
     nodes: Vec<EndpointNode>,
     /// One summary per attachment, key names only.
     summaries: Vec<Value>,
@@ -1112,6 +1116,7 @@ async fn plan_attachments(
     if databases.is_empty() && services.is_empty() {
         return Ok(out);
     }
+    out.nodes.extend(services.iter().map(attach::service_node));
     let mut prefixes = Vec::new();
     for (spec, network) in &databases {
         let d = ddb::get_database(&spec.slug)
@@ -1145,7 +1150,8 @@ async fn plan_attachments(
         if !prefixes.contains(&spec.prefix) {
             prefixes.push(spec.prefix.clone());
         }
-        out.nodes.extend(attach::server_nodes(&server, *network));
+        let port = u16::try_from(server.port).map_err(|e| e.to_string())?;
+        out.nodes.push(attach::server_nodes(&server, (host, port)));
         out.targets.push((spec.prefix.clone(), d.id, *network));
         out.summaries.push(json!({
             "instance_id": i.id,
@@ -1176,38 +1182,39 @@ async fn plan_attachments(
     Ok(out)
 }
 
-/// Opens the way from each of `sides`, a node and the access its container is about to get, to every endpoint in it. An
-/// Operation does this before its first order, so a refusal sends none. The paths stay open until it ends. One that goes on
-/// after a Hub restart had them open before it sent anything: an order that may run already waits for nobody.
-///
-/// `added` names the nodes of the endpoints that no attachment of the Instance on record leads to yet.
+/// One node of an Instance and the access that its container there is about to get.
+pub(crate) struct Side<'a> {
+    pub node: &'a str,
+    pub access: &'a Value,
+    /// The nodes behind the endpoints of the databases and services in it.
+    pub owners: Vec<EndpointNode>,
+}
+
+/// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
+/// refusal sends none. The paths stay open until it ends. One that goes on after a Hub restart had them open before it sent
+/// anything: an order that may run already waits for nobody.
 ///
 /// # Errors
 ///
 /// As [`paths::open`].
-pub(crate) async fn open_paths(
-    state: &AppState,
-    instance_id: i64,
-    sides: &[(&str, &Value)],
-    added: &[EndpointNode],
-) -> Result<(), JobError> {
+pub(crate) async fn open_paths(state: &AppState, sides: &[Side<'_>]) -> Result<(), JobError> {
     let reaches = |access: &Value| {
         let endpoints = access["endpoints"].as_array();
         endpoints.is_some_and(|endpoints| !endpoints.is_empty())
     };
-    if !sides.iter().any(|(_, access)| reaches(access)) {
+    if !sides.iter().any(|side| reaches(side.access)) {
         return Ok(());
     }
-    let opened = json!(sides);
+    let opened: Vec<_> = sides.iter().map(|side| (side.node, side.access)).collect();
+    let opened = json!(opened);
     if load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened) {
         return Ok(());
     }
-    let mut nodes = added.to_vec();
-    nodes.extend(attach::endpoint_nodes(instance_id).await.map_err(db_err)?);
-    for (node, access) in sides {
-        let listener = attach::listener_node(node, access).await.map_err(db_err)?;
-        let known: Vec<_> = nodes.iter().cloned().chain(listener).collect();
-        paths::open_access(state, node, access, &known).await?;
+    for side in sides {
+        let listener = attach::listener_node(side.node, side.access);
+        let listener = listener.await.map_err(db_err)?;
+        let known: Vec<_> = side.owners.iter().cloned().chain(listener).collect();
+        paths::open_access(state, side.node, side.access, &known).await?;
     }
     record_step(STEP_PATHS_OPEN, &opened).await?;
     Ok(())
@@ -1412,7 +1419,12 @@ async fn deploy_default(
             // The deploy steps can use what the default attaches.
             let attachments = deploy_attachments(state, &i).await?;
             let access = attachments["access"].clone();
-            open_paths(state, id, &[(&i.node, &access)], &[]).await?;
+            let side = Side {
+                node: &i.node,
+                access: &access,
+                owners: attach::endpoint_nodes(&i, &i.node).await.map_err(db_err)?,
+            };
+            open_paths(state, &[side]).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
             let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
             let (wake_supports_auto_sleep, wake) = if let Some(saved) = &woke_step {

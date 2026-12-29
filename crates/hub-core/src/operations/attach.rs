@@ -178,6 +178,12 @@ pub fn listener_for<'a>(
         .or_else(|| records.first())
 }
 
+/// Where a container with `env` dials the database under `prefix`.
+fn database_endpoint(env: &Map<String, Value>, prefix: &str) -> Option<(Ipv4Addr, u16)> {
+    let value = |field: &str| env.get(&format!("{prefix}_{field}"))?.as_str();
+    Some((value("HOST")?.parse().ok()?, value("PORT")?.parse().ok()?))
+}
+
 /// The container's access after a change: an ACL rule for each database attachment (its stored `<PREFIX>_HOST` and
 /// `<PREFIX>_PORT` in `env`) and, with a websocket app, for Reverb's listener, with its hosts line. The container trusts
 /// the listener's certificate through the Fleet Root CA its image carries.
@@ -191,19 +197,8 @@ pub fn access(
 ) -> Value {
     let mut endpoints: Vec<Value> = prefixes
         .iter()
-        .filter_map(|p| {
-            let host = env
-                .get(&format!("{p}_HOST"))?
-                .as_str()?
-                .parse::<Ipv4Addr>()
-                .ok()?;
-            let port = env
-                .get(&format!("{p}_PORT"))?
-                .as_str()?
-                .parse::<u16>()
-                .ok()?;
-            Some(json!({"address": host.to_string(), "port": port}))
-        })
+        .filter_map(|p| database_endpoint(env, p))
+        .map(|(host, port)| json!({"address": host.to_string(), "port": port}))
         .collect();
     let mut hosts = Vec::new();
     if let Some(l) = listener
@@ -544,32 +539,34 @@ pub struct Change {
     pub restore_autostart: bool,
 }
 
-/// The nodes that the Instance's databases and services on record lead to, each at the address its attachment dials from
-/// another node.
-pub async fn endpoint_nodes(instance_id: i64) -> crate::db::Result<Vec<EndpointNode>> {
+/// The nodes behind the endpoints that the Instance's databases and services on record give its containers on `consumer`
+/// ([`current_access_for_node`]).
+pub async fn endpoint_nodes(i: &Instance, consumer: &str) -> crate::db::Result<Vec<EndpointNode>> {
+    let env = environment_on(i, consumer).await?;
     let mut nodes = Vec::new();
-    for target in ddb::targets(instance_id).await? {
-        if let Some(server) = ddb::get_server_by_id(target.database.server_id).await? {
-            nodes.extend(server_nodes(&server, target.network));
-        }
+    for target in ddb::targets(i.id).await? {
+        let server = ddb::get_server_by_id(target.database.server_id).await?;
+        let dialed = database_endpoint(&env, &target.prefix);
+        nodes.extend(
+            server
+                .zip(dialed)
+                .map(|(server, at)| server_nodes(&server, at)),
+        );
     }
-    let services = nsdb::list(instance_id).await?;
+    let services = nsdb::list(i.id).await?;
     nodes.extend(services.iter().map(service_node));
     Ok(nodes)
 }
 
-/// The node of a database server at its address on `network`. Its address on the other one is left out: on a LAN that can be
-/// somebody else's in the consumer's Cluster.
-pub fn server_nodes(server: &Server, network: ddb::Network) -> Option<EndpointNode> {
-    let address = match network {
-        ddb::Network::Wireguard => &server.address,
-        ddb::Network::Lan => &server.lan_address,
-    };
-    Some(EndpointNode {
+/// The node of a database server, at the host and port that a container dials for it. That host is not always an address the
+/// server has: the container keeps the one from its attachment when the server's node gets another. It still means this server,
+/// and never whoever has the address now.
+pub fn server_nodes(server: &Server, (host, port): (Ipv4Addr, u16)) -> EndpointNode {
+    EndpointNode {
         node: server.node.clone(),
-        address: address.clone()?,
-        port: u16::try_from(server.port).ok()?,
-    })
+        address: host.to_string(),
+        port,
+    }
 }
 
 pub fn service_node(service: &nsdb::Target) -> EndpointNode {

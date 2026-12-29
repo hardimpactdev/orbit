@@ -52,6 +52,7 @@
       "      Note over G: Open the way to each of them<br/>firewall.path_not_open",
       "      %%> What it does:",
       "      %%> - before any order goes out, because the deploy steps can use what the default attaches",
+      "      %%> - a stored database host always means the server that is attached. When that server's node no longer has the address, a node with strict access cannot admit it, and whoever has the address now opens nothing",
       "      %%> - each one on another node with strict access has to admit the default's node by then, also when its path is on record already. Otherwise the deploy fails with `firewall.path_not_open`, sends no order and leaves a sleeping default asleep",
       "    end",
       "    opt Default is asleep",
