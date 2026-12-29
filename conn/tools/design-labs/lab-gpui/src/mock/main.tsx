@@ -73,6 +73,8 @@ interface PanelLocation {
   view?: string;
   item?: string;
   section?: string;
+  /** One level under an item's section. */
+  sub?: string;
   file?: string;
   start?: number;
   end?: number;
@@ -96,6 +98,7 @@ function readRoute() {
     view: params.get("view") ?? "",
     item: params.get("item") ?? "",
     section: params.get("section") ?? "",
+    sub: params.get("sub") ?? "",
     file,
     details: params.get("details") === "1",
     reveal: panel === "Files" && file ? { path: file, start, end } : undefined,
@@ -106,7 +109,7 @@ function panelUrl(id: string, panel: Panel | null, location: PanelLocation = {})
   url.searchParams.delete("thread");
   url.hash = "/environment-render/" + id;
   url.searchParams.set("panel", panel ? panelSlug(panel) : "none");
-  for (const key of ["view", "item", "section", "file", "start", "end", "details"] as const) {
+  for (const key of ["view", "item", "section", "sub", "file", "start", "end", "details"] as const) {
     const value = location[key];
     if (value) url.searchParams.set(key, value === true ? "1" : String(value));
     else url.searchParams.delete(key);
@@ -322,6 +325,7 @@ function DesktopLab() {
       view: route.view,
       item: route.item,
       section: route.section,
+      sub: route.sub,
       file: route.file,
       ...(route.reveal ? { start: route.reveal.start, end: route.reveal.end } : {}),
       details: open,
@@ -1004,6 +1008,7 @@ function DesktopLab() {
             key={thread.id}
             item={route.item}
             section={route.section}
+            sub={route.sub}
             file={route.file}
             reveal={route.reveal}
             onFile={(range) =>

@@ -1,7 +1,9 @@
 // The Mission Control panel (`?panel=mission-control`), Conn's `orbit` add-on: the section navigation
-// around the Tasks and Pull requests pages.
-import type { ReactNode } from "react";
+// around the Tasks and Pull requests pages and the ones registered in `mission-control/`.
+import { useState, type ReactNode } from "react";
 import { useLabChoice, useLabRoute, writeChoice, type LabChoice } from "./labState";
+import { hasPage, RegisteredPage } from "./mission-control/registry";
+import type { Trail } from "./MissionControlBreadcrumb";
 import { ConnectionContext, CONNECTIONS, type Connection } from "./MissionControlConnection";
 import { MissionControlBar, MissionControlSidebar, openSection } from "./MissionControlNav";
 import { MissionControlPullRequest, PULL_REQUEST_STATES } from "./MissionControlPullRequest";
@@ -18,6 +20,7 @@ export interface MissionControlRoute {
   readonly view: string;
   readonly item?: string;
   readonly section?: string;
+  readonly sub?: string;
   readonly file?: string;
 }
 
@@ -38,6 +41,7 @@ export function MissionControlPanel({
   view,
   item,
   section,
+  sub,
   file,
   onRoute,
   board,
@@ -45,12 +49,15 @@ export function MissionControlPanel({
   view: string;
   item: string;
   section: string;
+  sub: string;
   file: string;
   onRoute: (route: MissionControlRoute) => void;
   /** The Tasks board, which lives in `Panel.tsx`. */
   board: (open: { onTask: (id: number) => void; onPr: (id: string) => void }) => ReactNode;
 }) {
   const active = openSection(view);
+  // Where a registered page's detail is, as it says itself.
+  const [pageTrail, setPageTrail] = useState<Trail>();
   const onOpen = (id: string) => onRoute({ view: id });
   const onBack = () => onRoute({ view: active });
   const onTask = (id: number) => onRoute({ view: "tasks", item: String(id) });
@@ -101,14 +108,24 @@ export function MissionControlPanel({
             current={active}
             onOpen={onOpen}
             trail={
-              item && redesigned
+              item && redesigned && !hasPage(active)
                 ? active === "tasks"
                   ? { list: "Tasks", current: taskCrumb(Number(item)), onBack }
                   : { list: "Pull requests", current: pullRequestCrumb(item), onBack }
-                : undefined
+                : pageTrail
             }
           />
             <div className="mc-page">
+              {hasPage(active) && (
+                <RegisteredPage
+                  view={active}
+                  item={item}
+                  section={section}
+                  sub={sub}
+                  open={(to) => onRoute({ view: active, ...to })}
+                  onTrail={setPageTrail}
+                />
+              )}
               {active === "tasks" &&
                 (!item ? (
                   board({ onTask, onPr })

@@ -1,0 +1,153 @@
+# Mission Control's pages
+
+The pages beside Tasks and Pull requests. Read this before you build one.
+
+## Your folder
+
+```
+mission-control/<view>/
+  index.tsx    default export: the page
+  <view>.css   your rules, every class named `.mcx-<view>-…`
+  fixture.ts   your invented records
+```
+
+`<view>` is the sidebar's id: `dashboard`, `nodes`, `routes`, `firewall`, `runners`, `projects`,
+`instances`, `processes`, `schedules`, `databases`, `operations`, `activity`, `ai-router`. The
+registry finds the folder and loads it on demand. More files in your folder are fine.
+
+**Source.** The real panel is at `/home/agent/orbit-panel-ref` (read only; your page is
+`src/views/<view>`). It is a private repository: read it there, do not copy its files into this
+workspace and do not quote it in commits. Take from it what a page shows and does; take how it looks
+from this lab.
+
+**Do not touch** anything outside your folder: not `shared/`, `registry.tsx`, `types.ts`, this file,
+`MissionControl*`, `tasks*`, `PanelBar*`, `main.tsx`, `Panel.tsx` or `desktop.css`. The foundation
+agent owns `shared/` and the routing: ask in that agent's thread for a change, with what you need and
+why. A part only your page needs lives in your folder. Sidebar counts are in the shell too; ask if
+your fixture does not match one. Commit your folder by path, do not push.
+
+## Props and routes
+
+```tsx
+import { Page, type PageProps } from "../shared";
+
+export default function RoutesPage({ item, section, sub, open }: PageProps) { … }
+```
+
+`?panel=mission-control&view=<view>&item=…&section=…&sub=…`
+
+| | |
+| --- | --- |
+| `item` | what is open: `open({ item: route.id })` |
+| `section` | its tab or subpage: `open({ item, section: "tools" })` |
+| `sub` | one level more, a node's tool or an instance's deployment: `open({ item, section, sub: id })` |
+| another page | `open({ view: "instances", item: id })` |
+
+`open` replaces the whole place: what you leave out is empty. `open({})` is your list. Back, reload
+and direct links work by themselves. Your component stays mounted between list and detail, so a
+`useState` search survives a visit to a detail.
+
+## Parts
+
+Import everything from `../shared`. It also re-exports the lab's parts: `PanelBar…`, `PanelBarTabs`,
+`PropertyList`, `Property`, `PropertyLink`, `StateIcon`, `Menu`, `EmptyState`, `Nothing`,
+`DetailNotice`, `Checkbox`, `Pill`, `TextBox`, `TextLine`, `Button`, `IconButton`,
+`InlineIconButton`, `Icon`, `useLabChoice`.
+
+**List page.**
+
+```tsx
+<Page label="Routes" search={search} onSearch={setSearch}
+  filters={<><Filter label="Kind" value={kind} options={KINDS} onChange={setKind} />
+             <Filter label="Status" icon="circle-dot" value={status} options={STATES} onChange={setStatus} /></>}
+  actions={<PanelBarButton icon="add" label="Add route" />}>
+  <Table label="Routes" rows={rows} rowId={(r) => r.id} onOpen={(r) => open({ item: r.id })}
+    sortedBy={{ key: "domain" }} empty="No route matches." columns={[
+      { key: "domain", label: "Domain", cell: (r) => r.domain, sort: (r) => r.domain },
+      { key: "state", label: "Status", cell: (r) => <Status state="passed">Active</Status> },
+      { key: "upstream", label: "Upstream", cell: (r) => r.upstream, from: 560, mono: true, muted: true },
+    ]} />
+</Page>
+```
+
+`from` is the table's width below which a column is left out: keep two or three without it.
+`selected` marks a row, `align: "end"` is for figures. A main action is a `PanelBarPlay` or a
+`PanelBarButton primary` in `actions`.
+
+**Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.
+
+```tsx
+<Detail list="Nodes" current={node.name} onBack={() => open({})} title={node.name}
+  actions={<PanelBarGroup><PanelBarButton icon="refresh" label="Refresh" /></PanelBarGroup>}
+  notices={node.error && <DetailNotice tone="error" lead="Setup failed">{node.error}</DetailNotice>}
+  properties={<PropertyList><Property icon="server" label="Platform">{node.platform}</Property></PropertyList>}
+  tabs={[{ id: "overview", label: "Overview" }, { id: "tools", label: "Tools", count: 3 }]}
+  section={section} onSection={(next) => open({ item, section: next })}>
+  …
+</Detail>
+```
+
+A subpage adds a level to the breadcrumb: `via={{ label: node.name, onOpen: () => open({ item }) }}`.
+An item that is not there: `<Missing list="Nodes" current={item} onBack={() => open({})}>This node is
+gone.</Missing>`.
+
+**Groups.** For what a page or a tab has several of. A `Table` or a `PropertyList` stands in a card
+as it is.
+
+```tsx
+<Cards columns>
+  <Card title="Targets" count={2} actions={<InlineIconButton icon="add" label="Add target" />}>
+    <Table … />
+  </Card>
+  <Card title="Log" wide><LogPane label="Route log" lines={lines} /></Card>
+</Cards>
+```
+
+**States.** `<Status state="attention">Offline</Status>` (a `StateIcon` state, or none for plain
+words). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,
+`<EmptyState icon="route" title="No routes">…</EmptyState>` for a page with nothing, `Nothing` for an
+empty part of one. Offer them in the lab's inspector:
+`useLabChoice("Mission Control", "routesState", "Routes", ["ready", "loading", "error", "empty"])`.
+
+**Log.** `<LogPane label="Deployment log" lines={lines} actions={…} />`: filter, wrap, copy, and it
+follows its end. Lines with "error" or "failed" are red, "warn" amber.
+
+**Confirm.**
+
+```tsx
+const confirm = useConfirm();
+confirm.ask({ title: "Delete route", body: "The domain stops answering.", confirm: "Delete route",
+  destructive: true, run: remove });
+// and in the page: {confirm.view}
+```
+
+**Form.** `<Field label="Domain" hint="…" error={error}><TextLine aria-label="Domain" … /></Field>`,
+`TextBox` for several lines, `<Select label="Node" value={node} options={…} onChange={…} />`,
+`<Switch label="Publish" checked={on} onChange={setOn} />`, `Checkbox`.
+
+**Sample data.** `NODES`, `PROJECTS`, `INSTANCES`, `nodeById`, `projectById`, `instanceById`,
+`instanceName`: one fleet for all pages (4 nodes, 9 projects, 16 instances). Point your records at
+these ids. Everything is invented: `example.com` or `example.test` domains, no real names, hosts or
+addresses.
+
+## Style
+
+The lab's, not the real panel's.
+
+- **Bar:** `PanelBar line`, 37px, containers 28px with 10px corners, 4px from the edges and from
+  each other. `Page` makes it.
+- **Text:** words start and end 12px from the page's edges; 13/20 in lists, muted 12px for column
+  headers and hints. A detail page's text is the task page's.
+- **Surface:** the panel's (`--side`). Do not give a page a background.
+- **Lists:** rows 28px with 10px corners for hover and selection, 4px from the edges, 2px apart.
+- **Cards:** 16px corners, 4px from the edges, 12px between groups.
+- **Buttons:** never fully rounded. Only switches are.
+- **Colour:** a normal state is grey words; only a problem has a colour.
+- **Narrow:** the page is as narrow as 360px. Drop columns, stack cards, never scroll sideways.
+  `@container mc-page (min-width: …)` asks for the page's width.
+
+## Before you hand over
+
+In `conn/tools/design-labs`: `npx tsc -p lab-gpui`, and `npm run check:mission-control` (with
+`CHROME_PATH`) still passes. Look at your page wide and at 360px, dark and light, and open a direct
+link to a detail.

@@ -90,6 +90,7 @@ export function SidePanel({
   onMaximize,
   item,
   section,
+  sub,
   file,
   reveal,
   onAddSelection,
@@ -108,6 +109,7 @@ export function SidePanel({
   onMaximize: () => void;
   item: string;
   section: string;
+  sub: string;
   file: string;
   reveal: FileLocation | undefined;
   onFile: (location: FileLocation | null) => void;
@@ -249,6 +251,7 @@ export function SidePanel({
           ))}
         {panel === "Mission Control" && (
           <MissionControlPanel
+            sub={sub}
             view={view}
             item={item}
             section={section}

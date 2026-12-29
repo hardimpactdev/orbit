@@ -1,0 +1,125 @@
+// A list with columns. Rows have the lab's list shape; a column drops out below its `from` width.
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Icon } from "../../Icon";
+import "./shared.css";
+
+export interface Column<Row> {
+  readonly key: string;
+  readonly label: string;
+  readonly cell: (row: Row) => ReactNode;
+  /** Makes the column sortable. */
+  readonly sort?: (row: Row) => string | number;
+  /** The table's width below which the column is left out. Leave it off for what always shows. */
+  readonly from?: number;
+  /** A CSS width. Without one a column is as wide as what is in it. */
+  readonly width?: string;
+  readonly align?: "end";
+  readonly mono?: boolean;
+  /** Quiet words. */
+  readonly muted?: boolean;
+}
+
+export function Table<Row>({
+  label,
+  columns,
+  rows,
+  rowId,
+  onOpen,
+  selected,
+  sortedBy,
+  empty = "Nothing here yet.",
+}: {
+  label: string;
+  columns: readonly Column<Row>[];
+  rows: readonly Row[];
+  rowId: (row: Row) => string;
+  /** Rows open a detail: by a click anywhere on them, or the first cell by key. */
+  onOpen?: (row: Row) => void;
+  /** The `rowId` of the row whose detail shows beside the table. */
+  selected?: string;
+  /** The column and direction at first, for columns with `sort`. */
+  sortedBy?: { key: string; descending?: boolean };
+  empty?: ReactNode;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(10_000);
+  const [order, setOrder] = useState(sortedBy);
+  // Which columns there is room for
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setWidth(entry!.contentRect.width));
+    observer.observe(box.current!);
+    return () => observer.disconnect();
+  }, []);
+  const shown = columns.filter((column) => !column.from || width >= column.from);
+  const by = columns.find((column) => column.key === order?.key)?.sort;
+  const sorted = by
+    ? [...rows].sort((a, b) => {
+        const [x, y] = [by(a), by(b)];
+        const step = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y));
+        return order!.descending ? -step : step;
+      })
+    : rows;
+  return (
+    <div ref={box} className="mcx-table">
+      <table aria-label={label}>
+        <thead>
+          <tr>
+            {shown.map((column) => (
+              <th
+                key={column.key}
+                style={{ width: column.width }}
+                data-align={column.align}
+                aria-sort={order?.key === column.key ? (order.descending ? "descending" : "ascending") : undefined}
+              >
+                {column.sort ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOrder({ key: column.key, descending: order?.key === column.key && !order.descending })
+                    }
+                  >
+                    {column.label}
+                    {order?.key === column.key && <Icon name={order.descending ? "arrow-down" : "arrow-up"} />}
+                  </button>
+                ) : (
+                  column.label
+                )}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {sorted.map((row) => (
+            <tr
+              key={rowId(row)}
+              data-opens={onOpen ? true : undefined}
+              aria-selected={selected === rowId(row) || undefined}
+              onClick={(event) => {
+                // A row's own buttons and links do what they say
+                if (!(event.target as Element).closest("a, button, input, label, [popover]")) onOpen?.(row);
+              }}
+            >
+              {shown.map((column, index) => (
+                <td
+                  key={column.key}
+                  data-align={column.align}
+                  data-mono={column.mono || undefined}
+                  data-muted={column.muted || undefined}
+                >
+                  {index === 0 && onOpen ? (
+                    <button type="button" className="mcx-open" onClick={() => onOpen(row)}>
+                      {column.cell(row)}
+                    </button>
+                  ) : (
+                    column.cell(row)
+                  )}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!rows.length && <p className="mcx-nothing">{empty}</p>}
+    </div>
+  );
+}

@@ -31,6 +31,9 @@ thread to update the link, or pass its fixture ID in `?thread=`.
 
 What the real Mission Control and the Mac app's shell are built from. All values are CSS pixels, sizes include the border, text is written size/line height. "Page width" is the width of the page beside the sidebar, "panel width" that of the whole panel. Dark values come before light ones.
 
+Tasks and Pull requests are described here. Every other page is a folder in
+[`src/mock/mission-control/`](src/mock/mission-control/README.md), which says how to build one.
+
 ### Shell
 
 The thread list, the thread and the right panel are separate cards on the outer shell (`desktop.css`, top of `.desktop`).

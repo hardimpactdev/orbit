@@ -1,5 +1,5 @@
 // Mission Control's section navigation, measured on the running app: a sidebar from 720px of panel
-// width, one bar with a section menu below that. Only Tasks and Pull requests open here.
+// width, one bar with a section menu below that.
 import { Fragment, useId, useRef, useState } from "react";
 import { IconButton } from "./Button";
 import { Icon } from "./Icon";
@@ -17,7 +17,6 @@ interface Section {
   readonly count?: number;
   /** A dot before the total: something in the section needs a look. */
   readonly problem?: "warning" | "error";
-  readonly works?: true;
 }
 const groups: readonly { readonly heading?: string; readonly sections: readonly Section[] }[] = [
   { sections: [{ id: "dashboard", label: "Dashboard", icon: "apps" }] },
@@ -38,7 +37,6 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
         label: "Tasks",
         icon: "checklist",
         count: BOARD_TASKS.filter((task) => task.lane === "In progress").length,
-        works: true,
       },
       {
         id: "pull-requests",
@@ -46,7 +44,6 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
         icon: "pull-request",
         // The overview's Open count.
         count: PULL_REQUESTS.filter((pr) => pr.state === "open" || pr.state === "draft").length,
-        works: true,
       },
       { id: "projects", label: "Projects", icon: "folder-git", count: 9 },
       { id: "instances", label: "Instances", icon: "package", count: 16 },
@@ -67,8 +64,8 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
 ];
 const sections = groups.flatMap((group) => group.sections);
 
-/** The section a `view` opens: Tasks unless it names another one that works. */
-export const openSection = (view: string) => sections.find((entry) => entry.id === view && entry.works)?.id ?? "tasks";
+/** The section a `view` opens: Tasks unless it names another one. */
+export const openSection = (view: string) => sections.find((entry) => entry.id === view)?.id ?? "tasks";
 
 function Row({ section, current, onOpen }: { section: Section; current: string; onOpen: (id: string) => void }) {
   return (
@@ -109,15 +106,10 @@ interface Props {
   readonly current: string;
   readonly onOpen: (id: string) => void;
 }
-/** A section without a page in the lab looks like the others and stays where it is. */
-const opens = (onOpen: Props["onOpen"]) => (id: string) => {
-  if (sections.find((entry) => entry.id === id)?.works) onOpen(id);
-};
-
 export function MissionControlSidebar({ current, onOpen }: Props) {
   return (
     <nav className="mc-nav" aria-label="Mission Control">
-      <Groups current={current} onOpen={opens(onOpen)} />
+      <Groups current={current} onOpen={onOpen} />
     </nav>
   );
 }
@@ -144,7 +136,7 @@ export function MissionControlBar({ current, onOpen, trail }: Props & { trail?: 
           current={current}
           onOpen={(section) => {
             menu.current?.hidePopover();
-            opens(onOpen)(section);
+            onOpen(section);
           }}
         />
       </div>
