@@ -30,6 +30,7 @@ pub mod extensions;
 pub mod firewall;
 pub mod github;
 pub mod github_auth;
+pub mod held_paths;
 pub mod hub_key;
 pub mod hub_names;
 pub mod hub_rename;
@@ -426,8 +427,18 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
             .and_then(|of| of.strip_prefix(&format!("{revision} ")).map(str::parse))
             .transpose()
             .map_err(|e: &str| invalid(&e))?,
-        sources: r
+        recorded: r
             .try_get::<Option<String>>(24)?
+            .and_then(|of| of.strip_prefix(&format!("{revision} ")).map(str::parse))
+            .transpose()
+            .map_err(|e: &str| invalid(&e))?,
+        ahead: r
+            .try_get::<Option<String>>(25)?
+            .map(|ahead| serde_json::from_str(&ahead))
+            .transpose()
+            .map_err(|e| invalid(&e))?,
+        sources: r
+            .try_get::<Option<String>>(26)?
             .map(|of| serde_json::from_str::<firewall::Sources>(&of))
             .transpose()
             .map_err(|e| invalid(&e))?
@@ -460,7 +471,7 @@ fn node_row(r: &Row) -> Result<Node> {
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_sources FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded, firewall_ahead, firewall_sources FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -477,7 +488,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_sources FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id, firewall_access, firewall_exposures, firewall_recorded, firewall_ahead, firewall_sources FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -1310,6 +1321,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         return Ok(());
     }
     schedules::finish_operation_run(op).await?;
+    held_paths::end(op.id).await?;
     // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
     if let Some(settled) = op.status.settled_phase() {
         sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?
@@ -1716,14 +1728,18 @@ pub async fn unreleased_restored_operations(code: &str) -> Result<Vec<Operation>
     Ok(operations.into_iter().map(|(_, op)| op).collect())
 }
 
-/// Records that a startup released the records of restored Operation `id` ([`unreleased_restored_operations`]).
+/// Records that a startup released the records of restored Operation `id` ([`unreleased_restored_operations`]). The paths it
+/// held end here, as they do with every other Operation ([`finish_operation_in_tx`]).
 pub async fn mark_restored_operation_released(id: Uuid, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
-        .bind(id.to_string())
-        .bind(ts(now))
-        .update()
-        .await?;
-    Ok(())
+    crate::db::transaction(async |_| {
+        sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
+            .bind(id.to_string())
+            .bind(ts(now))
+            .update()
+            .await?;
+        held_paths::end(id).await
+    })
+    .await
 }
 
 /// The newest Operation of `kind` for Instance `instance_id`, if any.

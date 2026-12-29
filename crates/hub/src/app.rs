@@ -866,9 +866,10 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
 
 /// What strict access needs, keyed by the identity of a node: no release before the identities had it.
 #[cfg(test)]
-pub(crate) const ON_IDENTITIES: [&str; 2] = [
+pub(crate) const ON_IDENTITIES: [&str; 3] = [
     "2026_12_29_100000_firewall_exposures",
     "2026_12_29_110000_wireguard_address_waits",
+    "2026_12_29_120000_firewall_held_paths",
 ];
 
 /// Migrates as a release without the migrations `names` did, which had not given nodes their identities either, nor kept

@@ -1236,7 +1236,8 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         let Some(mode) = stored.mode else {
             return Ok(None);
         };
-        let live = match self.confirmed_firewall(&stored).observe() {
+        let firewall = self.confirmed_firewall(&stored);
+        let live = match firewall.observe() {
             Ok(live) => Some(live),
             Err(error) => {
                 tracing::warn!(%error, "cannot read firewall table");
@@ -1263,6 +1264,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             emergency_open,
             unsettled: self.held_grants()?.unsettled(),
             revoking: self.is_revoking(),
+            ssh_ports: Some(firewall.policy.ssh_ports.iter().copied().collect()),
             boot: (mode == PolicyMode::Enforce).then(|| self.boot_unit()),
         }))
     }

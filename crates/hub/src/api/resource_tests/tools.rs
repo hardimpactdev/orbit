@@ -93,6 +93,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 emergency_open: None,
                 unsettled: Default::default(),
                 revoking: false,
+                ssh_ports: None,
                 boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
                 wireguard_listen_port: None,
                 applied: None,
