@@ -1555,7 +1555,7 @@ export function DevicesPanel() {
       <div className="devices-panel">
         <ListBar query={search} onQuery={setSearch} />
 
-        <div className="dev-scroll">
+        <div className="dev-scroll" data-list>
           <div className="dev-stack">
             {!xcode && !screen && !working.length && <NoMatch query={search} />}
             {xcode && (
@@ -1654,7 +1654,7 @@ export function DevicesPanel() {
           <PanelBarText className="dev-bar-title">Manage device nodes</PanelBarText>
         </PanelBar>
 
-        <div className="dev-scroll">
+        <div className="dev-scroll" data-list>
           <div className="dev-stack">
             <section className="dev-section" aria-label="Orbit Mac nodes">
               <div className="dev-section-intro">
@@ -2245,7 +2245,7 @@ export function DevicesPanel() {
       <div className="devices-panel" onClick={() => openNodeMenu && setOpenNodeMenu(null)}>
         <ListBar query={search} onQuery={setSearch} />
 
-        <div className="dev-scroll" aria-label="Device list">
+        <div className="dev-scroll" data-list aria-label="Device list">
           <div className="dev-stack">
             {!shownNodes.length && !shownOff.length && !shownVms.length && <NoMatch query={search} />}
             {shownNodes.map(({ node, away, xcode, screen, devices }) => {

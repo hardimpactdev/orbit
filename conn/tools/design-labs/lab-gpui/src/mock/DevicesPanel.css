@@ -3,6 +3,9 @@
    Layout rules (one grid for every state):
    - Spacing scale 4 / 8 / 12 / 16 / 24. Panel gutter 16; content column max 576 (native
      `max_w(576)`), so toolbar, banners and list share one left and right edge at every width.
+     The list, its Needs Xcode state and the manage page instead run `--control-inset` from the
+     panel's edges at any width, as their bar does: 10px card corners, 12px between groups, 4px
+     under a heading, and 44px rows (6 + 16/16 two-line copy beside a 32 tile + 6).
    - Vertical rhythm: 16 from the toolbar or panel top to the first block, 8 between banners,
      8 from a section header to its card, 24 between sections.
    - Cards: 12 radius, 1px hairline, 12 inner padding. Rows: min 56 tall (10 + 20/16 two-line
@@ -1844,6 +1847,53 @@
 .devices-panel .panel-bar + .dev-scroll {
   padding-top: calc(var(--list-space) - var(--control-inset));
 }
+/* The list, its Needs Xcode state and the manage page: cards from the search's left edge to Manage's right edge
+   at any width, 12px apart and 12px under the bar's containers. A row is a 32px tile with 6px around it. */
+.devices-panel .panel-bar + .dev-scroll[data-list] {
+  --dev-pad: 6px;
+  --dev-text-x: calc(2 * var(--dev-pad) + var(--dev-tile-size));
+  --dev-card-radius: var(--control-corner);
+  padding: calc(12px - var(--control-inset)) var(--control-inset) var(--control-inset);
+  /* A scrollbar would take the cards off the bar's edge. */
+  scrollbar-width: none;
+}
+.dev-scroll[data-list] .dev-stack {
+  gap: 12px;
+}
+.dev-scroll[data-list] .dev-section {
+  gap: 4px;
+}
+.dev-scroll[data-list] .dev-section > .dev-card + .dev-card {
+  margin-top: 8px;
+}
+/* A heading is laid out as the search over it: its icon under the search's, its name under the search's text. */
+.dev-scroll[data-list] .dev-section-head {
+  gap: var(--field-gap);
+  min-height: var(--bar-control);
+  padding-left: var(--field-pad);
+}
+.dev-scroll[data-list] .dev-section-icon .icon {
+  width: var(--field-icon);
+  height: var(--field-icon);
+}
+/* Words without an icon before them start 12px from the panel's edge. */
+.dev-scroll[data-list] .dev-section-head:not(:has(> .dev-section-icon)),
+.dev-scroll[data-list] :is(.dev-section-intro, .dev-stack) > .dev-note {
+  padding-inline: calc(12px - var(--control-inset));
+}
+.dev-scroll[data-list] .dev-row {
+  gap: var(--dev-pad);
+  min-height: 44px;
+  padding-block: var(--dev-pad);
+}
+.dev-scroll[data-list] .dev-row :is(.dev-row-title, .dev-row-sub) {
+  line-height: 16px;
+}
+.dev-scroll[data-list] .dev-row[data-size="compact"] {
+  min-height: 36px;
+  padding-block: 8px;
+}
+
 /* The count stands beside its icon, not on it. */
 .devices-panel .panel-bar .dev-anchor .panel-bar-button:has(> .dev-rail-badge) {
   gap: 3px;
