@@ -2763,7 +2763,9 @@ async fn a_detached_mailpit_holder_drops_the_cluster_whatever_the_router_answers
     assert!(configs[0].0 < moved && moved < configs[1].0);
     assert!(configs[1].1.is_null());
     assert!(lan_doors(&runs).last().unwrap().1.is_empty());
-    assert!(clusters::departing_nodes().await.unwrap().is_empty());
+    // The holder let go of it. The Router has yet to take what it refused.
+    let outdated = clusters::departing_nodes().await.unwrap();
+    assert_eq!(outdated, [("mrouter".to_owned(), 1)]);
 
     private_route(&s, "mmail", "fresh.orbit").await;
     let (_, config, _) = mail_config(&s);
@@ -5663,7 +5665,7 @@ async fn a_router_that_kept_its_configuration_gets_no_route_to_a_strict_member(a
     ] {
         assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
         let error = done["error"].as_str().unwrap();
-        assert!(error.contains("did not drop its former"), "{error}");
+        assert!(error.contains("did not take its current"), "{error}");
     }
     assert_eq!(sites(), before);
     let route = db::routes::get(live).await.unwrap().unwrap();
@@ -5962,4 +5964,160 @@ async fn an_owners_departure_waits_for_a_cluster_between_two_routers(app: Applic
     assert!(clusters::departing_nodes().await.unwrap().is_empty());
     let config = last_config(&s, "existing");
     assert_eq!(member_sources(&config), ["10.44.0.10", "192.168.6.10"]);
+}
+
+/// `router` with one public Route to `upstream`, `existing` strict without HTTPS from `source`, and its detachment, of which the
+/// Router misses the end: the membership and the DNS changed, its Caddy did not. Answers the Route and the rule.
+async fn detached_behind_the_router(
+    s: &TestState,
+    refuses: &Refuses,
+    upstream: &str,
+    source: &str,
+) -> (i64, i64) {
+    let body = json!({"node": "router", "domain": "live.example.test", "publication": "public",
+        "upstream": upstream});
+    let done = router_operation(
+        s,
+        Method::POST,
+        "/api/v1/routes",
+        Some(body),
+        "route.create",
+    )
+    .await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let live = done["result"]["route"]["id"].as_i64().unwrap();
+    let rule = strict_member_without(s, source).await;
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(orbit_proto::action::VPN_CONVERGE);
+    let path = "/api/v1/clusters/1/nodes/existing";
+    let (status, reply) = call(s, Method::DELETE, path, Some(json!({"force": true}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    refuses.set(Some("router"));
+    s.bus.release_held();
+    let op = crate::api::tests::finished(s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.active_router(), Some("router"));
+    assert!(!cluster.nodes.contains(&"existing".to_owned()));
+    assert_eq!(
+        zone_answer(s).await["records"]["existing.prod"],
+        "10.44.0.11"
+    );
+    let outdated = clusters::departing_nodes().await.unwrap();
+    assert_eq!(outdated, [("router".to_owned(), 1)]);
+    (live, rule)
+}
+
+/// An active Router keeps the proxy of a member that left when it misses the last order of that. No Route to the member's name goes
+/// there while it does, and the next change brings it what it missed.
+#[laravel::test(app = router_agent)]
+async fn an_active_router_that_missed_a_detachment_never_publishes_the_old_dial(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    let former = "http://203.0.113.20:8080";
+    let (live, _) = detached_behind_the_router(&s, &refuses, former, "192.168.6.10").await;
+    let switch = async || {
+        let body = Some(json!({"upstream": "https://existing.prod"}));
+        let path = format!("/api/v1/routes/{live}");
+        router_operation(&s, Method::PATCH, &path, body, "route.update").await
+    };
+    let dials = || {
+        let dials = caddies.dials("router", live).into_iter().flatten();
+        dials.collect::<Vec<_>>()
+    };
+    // The Router still takes nothing.
+    let done = switch().await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let error = done["error"].as_str().unwrap();
+    assert!(error.contains("did not take its current"), "{error}");
+    assert!(dials().iter().all(|dial| dial == "203.0.113.20:8080"));
+    let row = db::routes::get(live).await.unwrap().unwrap();
+    assert_eq!(row.upstream.as_deref(), Some(former));
+
+    // Back again, it gets its configuration first, and then the Route.
+    refuses.set(None);
+    let done = switch().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let dials = dials();
+    assert!(!dials.contains(&"192.168.6.11:443".to_owned()), "{dials:?}");
+    assert_eq!(dials.last().unwrap(), "existing.prod:443");
+    assert!(clusters::departing_nodes().await.unwrap().is_empty());
+    let config = last_config(&s, "router");
+    assert_eq!(upstream(&config, "existing.prod"), Value::Null);
+    assert_eq!(upstream(&config, "joining.prod"), "192.168.6.12:443");
+}
+
+/// The other way round: the member that left admits the Router over the LAN alone, and a site of the Router works by the proxy it
+/// kept. Neither a change of that site nor one of the Cluster's other Routes cuts it off.
+#[laravel::test(app = router_agent)]
+async fn an_active_router_keeps_a_working_dial_until_the_next_one_is_open(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    let name = "https://existing.prod";
+    let (live, deny) = detached_behind_the_router(&s, &refuses, name, "10.44.0.10").await;
+    refuses.set(None);
+    let rename = async || {
+        let body = Some(json!({"domain": "moved.example.test"}));
+        let path = format!("/api/v1/routes/{live}");
+        router_operation(&s, Method::PATCH, &path, body, "route.update").await
+    };
+    let beside = async |domain: &str| {
+        let body = Some(route_body("joining", domain));
+        router_operation(&s, Method::POST, "/api/v1/routes", body, "route.create").await
+    };
+    for done in [rename().await, beside("early.prod").await] {
+        assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+        let error = done["error"].as_str().unwrap();
+        assert!(error.contains("denies 443/tcp to 10.44.0.10"), "{error}");
+    }
+    crate::operations::clusters::resume_departures(crate::AppState::clone(&s)).await;
+    let dials: Vec<_> = caddies
+        .dials("router", live)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        dials.iter().all(|dial| dial == "192.168.6.11:443"),
+        "{dials:?}"
+    );
+    assert_eq!(clusters::departing_nodes().await.unwrap().len(), 1);
+
+    db::firewall::delete(deny).await.unwrap();
+    orbit_hub_core::firewall::exposures::refresh(&s).await;
+    let done = rename().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let done = beside("later.prod").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let dials = caddies.dials("router", live);
+    assert_eq!(dials.last().unwrap().as_deref(), Some("existing.prod:443"));
+    assert!(clusters::departing_nodes().await.unwrap().is_empty());
+}
+
+/// Any configuration that the Router misses is on record: here the one after a Route change of a member. The next one brings it.
+#[laravel::test(app = router_agent)]
+async fn a_router_that_missed_a_route_change_gets_it_with_the_next(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let refuses = app.resolve::<Refuses>().await;
+    refuses.set(Some("router"));
+    let body = Some(route_body("joining", "missed.prod"));
+    let done = router_operation(&s, Method::POST, "/api/v1/routes", body, "route.create").await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let outdated = async || clusters::departing_nodes().await.unwrap();
+    assert_eq!(outdated().await, [("router".to_owned(), 1)]);
+    refuses.set(None);
+    crate::operations::clusters::resume_departures(crate::AppState::clone(&s)).await;
+    assert!(outdated().await.is_empty());
+    let config = last_config(&s, "router");
+    assert_eq!(upstream(&config, "missed.prod"), "192.168.6.12:443");
+    private_route(&s, "joining", "next.prod").await;
+    assert!(outdated().await.is_empty());
 }

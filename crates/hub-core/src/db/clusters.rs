@@ -367,6 +367,31 @@ pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result
     lan_changed(Lan::Node(node)).await
 }
 
+/// Records that the Router `node` of Cluster `id` may hold another configuration than the records give it, before that is sent. It
+/// is the same kind of record: until [`router_settled`] nobody can tell where its Caddy dials the members. No firewall depends on it.
+pub async fn router_outdated(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "INSERT INTO cluster_departures (node, cluster_id, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3)
+         ON CONFLICT (node, cluster_id) DO NOTHING",
+    )?
+    .bind(node)
+    .bind(id)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// The Router `node` holds what the records of Cluster `id` give it.
+pub async fn router_settled(id: i64, node: &str) -> Result<()> {
+    sql("DELETE FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id = ?2")?
+        .bind(node)
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
     lan_changed(Lan::Node(node)).await?;
     sql("DELETE FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id = ?2")?
@@ -377,7 +402,7 @@ pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
     Ok(())
 }
 
-/// The Clusters whose configuration `node` has yet to drop.
+/// The Clusters whose configuration `node` has yet to drop or, as the Router, to take.
 pub async fn departures(node: &str) -> Result<Vec<i64>> {
     sql("SELECT cluster_id FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY cluster_id")?
         .bind(node)
@@ -388,7 +413,7 @@ pub async fn departures(node: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
-/// The nodes that have yet to drop a Cluster's configuration, each with that Cluster.
+/// The nodes that have yet to drop or take a Cluster's configuration, each with that Cluster.
 pub async fn departing_nodes() -> Result<Vec<(String, i64)>> {
     departing(false).await
 }

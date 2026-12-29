@@ -583,7 +583,7 @@ pub async fn refresh_routes(
                 });
                 configure_member(state, id, member, filter).await?;
             }
-            configure(state, id, name, Some(config)).await?;
+            configure_router(state, id, name, config).await?;
             vpn::cluster_dns_switch(state, &plan.dns(router)?).await?;
         }
         Ok(())
@@ -1350,14 +1350,19 @@ pub async fn clear_abandoned(state: &AppState, node: &str) -> Result<(), JobErro
 /// Waits out a send of `member`'s sites that began before this membership change was recorded: it may be finishing an
 /// earlier departure. Later ones see the running change ([`clear_abandoned`]).
 async fn settle_site_sends(state: &AppState, member: &str) {
-    let _sent = state
-        .locks
-        .claim([Key::new(ResourceKind::RouteSend, member)], None)
-        .await
-        .expect("an untimed send claim waits until free");
+    drop(claim_site_sends(state, member).await);
 }
 
-/// Has `node` drop the configuration of every Cluster it is no member or Router of any more, then its firewall the Routers there.
+async fn claim_site_sends(state: &AppState, node: &str) -> crate::locks::Claim {
+    state
+        .locks
+        .claim([Key::new(ResourceKind::RouteSend, node)], None)
+        .await
+        .expect("an untimed send claim waits until free")
+}
+
+/// Has `node` drop the configuration of every Cluster it is no member or Router of any more, then its firewall the Routers there. The
+/// Router of a Cluster gets the configuration that it missed.
 /// The node's own membership change does this first. A failure, or a site it serves that needs what it holds, leaves the departure
 /// recorded for the node's next converge or Route change, and for a Hub restart.
 ///
@@ -1365,17 +1370,20 @@ async fn settle_site_sends(state: &AppState, member: &str) {
 async fn clear_departed(state: &AppState, node: &str) -> Result<(), JobError> {
     for id in clusters::departures(node).await.map_err(db_error)? {
         let current = clusters::for_member(node).await.map_err(db_error)?;
-        // Still or again in the same active Cluster, whose own changes configure its Routers.
+        // Still or again in the same active Cluster, as one of its Routers or as another member.
         let current = current.filter(|c| c.id == id && c.state == State::Active);
         let routes = current.as_ref().is_some_and(|cluster| {
             let routers = [&cluster.router, &cluster.retiring_router];
             routers.into_iter().flatten().any(|router| router == node)
         });
         if routes {
-            clusters::finish_departure(id, node)
-                .await
-                .map_err(db_error)?;
-            vpn::sync_cluster_lan_firewall_for(state, node).await;
+            let plan = Plan::load_live(id).await?;
+            // While the Cluster changes its Router that change configures both.
+            if plan.cluster.retiring_router.is_none() && plan.cluster.active_router() == Some(node)
+            {
+                let (config, _) = plan.router_config(plan.node(node)?)?;
+                finish_withdrawal(state, id, node, Some(config)).await?;
+            }
             continue;
         }
         let served = clusters::served_private_routes(node)
@@ -1454,6 +1462,31 @@ async fn configure_member(
     }
 }
 
+/// Gives the Router of Cluster `id` its `config` after a Route change. It stays on record as outdated until it took that. One that
+/// missed an earlier configuration serves by that still, so the new ways of its sites have to be open first.
+///
+/// # Errors
+///
+/// Why it did not get the configuration: the caller must not count on it.
+async fn configure_router(
+    state: &AppState,
+    id: i64,
+    router: &str,
+    config: Config,
+) -> Result<(), JobError> {
+    // Not between the reading and the sending of an earlier one ([`clear_abandoned`]).
+    let _send = claim_site_sends(state, router).await;
+    let outdated = clusters::departures(router).await.map_err(db_error)?;
+    if outdated.contains(&id) {
+        paths::admit_withdrawal(state, router).await?;
+    }
+    clusters::router_outdated(id, router, Utc::now())
+        .await
+        .map_err(db_error)?;
+    configure(state, id, router, Some(config)).await?;
+    clusters::router_settled(id, router).await.map_err(db_error)
+}
+
 /// What the settled Cluster of `plan` gives `node`, which owns private Routes and is not its Router: whom they admit.
 fn owner_config(plan: &Plan, node: &str) -> Result<Option<Config>, JobError> {
     if plan.cluster.mode == Mode::Direct {
@@ -1497,6 +1530,7 @@ pub async fn resume_departures(state: AppState) {
             .claim([Key::node(id)], None)
             .await
             .expect("an untimed node claim waits until free");
+        let _send = claim_site_sends(&state, &node).await;
         if let Err(error) = clear_departed(&state, &node).await {
             tracing::warn!(%node, %error,
                 "a former Cluster member kept its configuration; its next converge or Route change retries");
@@ -1504,8 +1538,11 @@ pub async fn resume_departures(state: AppState) {
     }
 }
 
+/// Records the membership, and with it whether the Router holds what the Cluster gives it then: it took a joining member before, and
+/// lets go of a leaving one after.
 async fn record_membership(
     id: i64,
+    router: &str,
     member: &str,
     change: MembershipChange,
     dns: Option<&ClusterAnswer>,
@@ -1521,8 +1558,10 @@ async fn record_membership(
             MembershipChange::Add => {
                 clusters::add_member(id, member, now).await?;
                 clusters::finish_departure(id, member).await?;
+                clusters::router_settled(id, router).await?;
             }
             MembershipChange::Remove => {
+                clusters::router_outdated(id, router, now).await?;
                 if keeps_config {
                     clusters::record_departure(id, member, now).await?;
                 }
@@ -1555,7 +1594,9 @@ fn restored(error: JobError, recovery: JobResult) -> JobError {
 }
 
 pub async fn node_add_job(state: AppState, id: i64, router: String, member: String) -> JobResult {
-    settle_site_sends(&state, &member).await;
+    for node in [&member, &router] {
+        settle_site_sends(&state, node).await;
+    }
     clear_departed(&state, &member).await?;
     let mut candidate = Plan::load_live(id).await?;
     candidate.adopt_mailpit(&state, &router, &[]).await?;
@@ -1595,6 +1636,9 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
             configure(&state, id, &member, Some(both)).await?;
             candidate.admit_routers(&state, &router, None).await?;
         }
+        clusters::router_outdated(id, &router, Utc::now())
+            .await
+            .map_err(db_error)?;
         configure(&state, id, &router, Some(config)).await?;
         if has_routes {
             probe_router(&state, &router, &probes).await?;
@@ -1606,12 +1650,27 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
     cancel::settling(async {
         let committed = match staged {
             Ok(()) => {
-                record_membership(id, &member, MembershipChange::Add, dns.as_ref(), false).await
+                record_membership(
+                    id,
+                    &router,
+                    &member,
+                    MembershipChange::Add,
+                    dns.as_ref(),
+                    false,
+                )
+                .await
             }
             Err(error) => Err(error),
         };
         if let Err(error) = committed {
-            let error = restored(error, configure(&state, id, &router, Some(original)).await);
+            let restore = async {
+                let restored = configure(&state, id, &router, Some(original)).await?;
+                clusters::router_settled(id, &router)
+                    .await
+                    .map_err(db_error)?;
+                Ok(restored)
+            };
+            let error = restored(error, restore.await);
             if !holds_mailpit {
                 return Err(error);
             }
@@ -1651,7 +1710,9 @@ pub async fn node_remove_job(
     router: String,
     member: String,
 ) -> JobResult {
-    settle_site_sends(&state, &member).await;
+    for node in [&member, &router] {
+        settle_site_sends(&state, node).await;
+    }
     let mut after = Plan::load_live(id).await?;
     after.adopt_mailpit(&state, &router, &[&member]).await?;
     // The Router keeps sending the inbox's visitors to its leaving holder until cached answers expired.
@@ -1687,6 +1748,7 @@ pub async fn node_remove_job(
     cancel::settling(async {
         if let Err(error) = record_membership(
             id,
+            &router,
             &member,
             MembershipChange::Remove,
             dns.as_ref(),
@@ -1718,6 +1780,7 @@ pub async fn node_remove_job(
                 return Err(
                     match record_membership(
                         id,
+                        &router,
                         &member,
                         MembershipChange::Add,
                         Some(previous_dns),
@@ -1739,6 +1802,9 @@ pub async fn node_remove_job(
         // member now, so no later Cluster change would.
         let cleared = clear_departed(&state, &member).await;
         configure(&state, id, &router, Some(config)).await?;
+        clusters::router_settled(id, &router)
+            .await
+            .map_err(db_error)?;
         let published_dns = previous_dns.is_some() || (!has_routes && (used_dns || dns.is_some()));
         if !has_routes && (used_dns || dns.is_some()) {
             vpn::publish_cluster_dns(&state).await?;

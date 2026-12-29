@@ -282,7 +282,8 @@ pub struct Records {
     ports: HubPorts,
     /// The nodes whose changed addresses their Cluster has not converged on yet.
     unfinished_addresses: BTreeSet<String>,
-    /// The nodes that may still hold the configuration of a Cluster they have to drop.
+    /// The nodes that may hold another Cluster configuration than the records give: one they have to drop, or an earlier one of the
+    /// Cluster they route.
     holds_former_cluster: BTreeSet<String>,
     extensions: Vec<(Reason, orbit_extension::NodeExposure)>,
     /// What the private DNS answers. None while the fleet has no VPN.
@@ -772,10 +773,10 @@ impl Records {
         let mut named = self.routes.iter().filter(|route| !route.public);
         let owner = &named.find(|route| route.domain == host)?.node;
         let member = self.node(owner).filter(|_| owner != route_node)?;
-        // A former Router keeps dialling its members until it dropped the configuration, whatever its Cluster is now.
+        // A Router, also a former one, dials by the configuration it took last, whatever the records of its Cluster are now.
         if self.holds_former_cluster.contains(route_node) {
             let why =
-                format!("node {route_node} did not drop its former Cluster configuration yet");
+                format!("node {route_node} did not take its current Cluster configuration yet");
             return Some((member, Err(why)));
         }
         let mut clusters = self.fleet.clusters.iter();
@@ -814,8 +815,7 @@ impl Records {
         Some((member, way))
     }
 
-    /// Takes the records as they are once `node` dropped the configuration of its former Clusters. Answers whether it may still hold
-    /// one now.
+    /// Takes the records as they are once `node` holds the Cluster configuration they give. Answers whether it may hold another now.
     pub(super) fn without_former_cluster(&mut self, node: &str) -> bool {
         self.holds_former_cluster.remove(node)
     }

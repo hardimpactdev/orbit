@@ -2270,7 +2270,7 @@ async fn a_router_dials_the_member_behind_a_production_name(app: Application) {
     db::clusters::record_departure(cluster, "former", now)
         .await
         .unwrap();
-    unknown(dials("former", shop).await, "did not drop its former");
+    unknown(dials("former", shop).await, "did not take its current");
     assert_eq!(dials("former", "https://shop.test").await, None);
     db::clusters::finish_departure(cluster, "former")
         .await

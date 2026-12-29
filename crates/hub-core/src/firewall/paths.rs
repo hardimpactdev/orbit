@@ -155,8 +155,8 @@ pub async fn open_moving_routes(
 
 /// Opens the ways of the Caddy on `node` to the upstreams of `routes` and, when it is `public`, its web ports.
 ///
-/// A node that still holds the configuration of a former Cluster is judged as it is without it, before anything there changes. Only
-/// then it is asked to drop that ([`drop_former_cluster`]).
+/// A node that may hold another Cluster configuration than the records give is judged by the records, before anything there changes.
+/// Only then it gets that one ([`drop_former_cluster`]).
 async fn open_proxy(
     state: &AppState,
     node: &str,
@@ -176,8 +176,8 @@ async fn open_proxy(
     Ok(())
 }
 
-/// Has `node` drop the configuration of its former Cluster before its Caddy gets `routes`, whose ways without it are open. The hook
-/// admits what that changes for the sites it serves already ([`admit_withdrawal`]).
+/// Has `node` replace the earlier Cluster configuration it may hold before its Caddy gets `routes`, whose ways without that are open.
+/// The hook admits what that changes for the sites it serves already ([`admit_withdrawal`]).
 ///
 /// A Route that depends on the configuration waits for that: a private site gets its visitors by it, and a private production name
 /// is dialled by it. Any other one is the same with and without it, so the node may keep it for a later try.
@@ -207,7 +207,7 @@ async fn drop_former_cluster(
     if private && records.without_former_cluster(node) {
         return Err(JobError::coded(
             NOT_OPEN,
-            format_args!("node {node} did not drop its former Cluster configuration yet"),
+            format_args!("node {node} did not take its current Cluster configuration yet"),
         ));
     }
     Ok(())
@@ -243,8 +243,8 @@ async fn clear(state: &AppState, node: &str) -> Result<(), JobError> {
     clear(state, node).await
 }
 
-/// Admits what the sites that `node` serves now dial once it dropped the configuration of its former Clusters, before anyone sends it
-/// that: Caddy changes the dial of every one of them at once. Reads and asks alone, and changes nothing on `node`.
+/// Admits what the sites that `node` serves now dial once it holds the Cluster configuration that the records give, before anyone
+/// sends it that: Caddy changes the dial of every one of them at once. Reads and asks alone, and changes nothing on `node`.
 ///
 /// # Errors
 ///
@@ -264,7 +264,7 @@ pub async fn admit_withdrawal(state: &AppState, node: &str) -> Result<(), JobErr
             return Err(JobError::coded(
                 NOT_OPEN,
                 format_args!(
-                    "the private DNS does not answer {upstream}, which {} on node {node} proxies to by its former Cluster configuration",
+                    "the private DNS does not answer {upstream}, which {} on node {node} proxies to by its earlier Cluster configuration",
                     route.domain
                 ),
             ));
