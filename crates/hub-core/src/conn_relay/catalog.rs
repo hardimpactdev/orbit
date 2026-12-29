@@ -10,7 +10,7 @@ use futures::{Stream, StreamExt as _};
 use orbit_proto::rpc::{ModelCatalog, ModelCatalogDeliver};
 use tokio::sync::broadcast;
 
-use crate::{AppState, db, presence};
+use crate::{AppState, bus::Callee, db, presence};
 
 #[derive(Clone)]
 enum Scope {
@@ -323,7 +323,7 @@ async fn send_one(
     {
         return Ok(false);
     }
-    let Some(seal) = db::node_seal_key(node).await?.flatten() else {
+    let Some(callee) = Callee::find(state, node).await? else {
         return Ok(false);
     };
     let call = ModelCatalogDeliver {
@@ -331,15 +331,9 @@ async fn send_one(
         environment_id,
         catalog: catalog.clone(),
     };
-    let answer = state
-        .bus
-        .call_retrying(
-            node,
-            &seal,
-            &call,
-            super::PROMPT_TIMEOUT,
-            crate::operations::call_retry_window(state, node).await?,
-        )
+    let retry = crate::operations::call_retry_window(state, node).await?;
+    let answer = callee
+        .call(state, &call, super::PROMPT_TIMEOUT, retry)
         .await;
     // A peer can return arbitrary error text. Only acknowledge the requested revision.
     let acknowledged = answer.is_ok_and(|ack| ack.revision == catalog.revision);

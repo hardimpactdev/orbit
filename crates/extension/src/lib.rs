@@ -11,6 +11,8 @@
 
 pub mod ci;
 mod host;
+/// What the Hub tells a node about over the message bus ([`Host::notify`]).
+pub use orbit_bus_proto::fleet::Notice;
 pub use orbit_proto::docker::{DockerStartup, HOST_ROOT, HostInspection};
 pub use orbit_proto::health_check::HealthCheck;
 pub use orbit_proto::ingress::{FORWARDED_PEER_HEADER, RestrictedProxy};

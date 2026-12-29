@@ -71,6 +71,21 @@ impl LiveBus {
         live
     }
 
+    /// The fleet's bus, on a node of its own, once the Hub is on it.
+    pub async fn serving(state: &AppState) -> Self {
+        let (node, address, now) = ("bus-holder", "10.44.0.200", Utc::now());
+        db::insert_node(node, node, &[], now).await.unwrap();
+        db::access::set_address(node, Some(address)).await.unwrap();
+        let mut live = Self::down(state, address).await;
+        db::set_role(node, orbit_proto::BUS_ROLE, "active", now)
+            .await
+            .unwrap();
+        live.start().await;
+        laravel::task::spawn(bus_link::follow(state.clone()));
+        eventually(async || bus_link::usable(state).await.is_some()).await;
+        live
+    }
+
     /// Gives the bus a new certificate that ends after `lifetime`, for its next start.
     pub async fn lasts(&mut self, lifetime: TimeDelta) {
         self.config = config(self.config.listen, lifetime).await;
@@ -129,6 +144,14 @@ impl LiveBus {
         })
     }
 
+    /// [`Self::enroll`], once the bus is what reaches the node. It serves nothing yet.
+    pub async fn join(&self, state: &AppState, node: &str) -> Client {
+        let agent = self.enroll(state, node).await;
+        let on_bus = Some(crate::presence::Transport::Bus);
+        eventually(async || state.presence.transport(node) == on_bus).await;
+        agent
+    }
+
     /// A client that reaches the bus without the Hub's network.
     pub fn dial(&self, credentials: Credentials) -> Client {
         Client::start(orbit_bus_client::Config {
@@ -139,6 +162,17 @@ impl LiveBus {
         })
         .unwrap()
     }
+}
+
+/// Waits until `reached`, for at most 20 seconds.
+pub async fn eventually(mut reached: impl AsyncFnMut() -> bool) {
+    let wait = async {
+        while !reached().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    ended.expect("it is never reached");
 }
 
 /// Carries datagrams between whoever sends to `cable` and `bus`, and loses them while `open` is false.

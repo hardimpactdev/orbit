@@ -1,10 +1,12 @@
-//! Publishes app changes to JetStream KV and serves sealed snapshots over Core NATS and the message bus.
+//! Publishes app changes to JetStream KV and serves sealed snapshots over Core NATS and the message bus. A node on the bus hears
+//! only that the apps changed ([`announce`]), and asks for them again.
 
 use std::collections::BTreeMap;
 
 use async_nats::{HeaderMap, jetstream};
 use futures::{StreamExt as _, TryStreamExt as _};
 use orbit_hub_core::asks::{self, Failure};
+use orbit_hub_core::bus_link::Notice;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
 use orbit_proto::{ask, seal, websocket_apps as wire};
 
@@ -103,7 +105,9 @@ pub async fn upsert(state: &AppState, app: &wire::App, version: &apps::Version) 
         version,
         &recipients().await.map_err(database_error)?,
     )
-    .await
+    .await?;
+    announce(state).await;
+    Ok(())
 }
 
 pub async fn delete(state: &AppState, app_id: &str, version: &apps::Version) -> Result<()> {
@@ -122,7 +126,28 @@ pub async fn delete(state: &AppState, app_id: &str, version: &apps::Version) -> 
         )
         .await?
         .await?;
+    announce(state).await;
     Ok(())
+}
+
+/// Tells the nodes that serve websocket apps over the message bus that the apps changed.
+async fn announce(state: &AppState) {
+    let told = async {
+        let nodes = db::sql(
+            "SELECT n.name FROM nodes n JOIN node_roles r ON r.node = n.id
+             WHERE r.role = 'websocket' AND r.status <> 'removing'",
+        )?
+        .select()
+        .await?;
+        for node in nodes {
+            let node: String = node.try_get(0)?;
+            state.bus_link.notify(&node, Notice::WebsocketApps);
+        }
+        db::Result::Ok(())
+    };
+    if let Err(error) = told.await {
+        tracing::warn!(%error, "cannot read whom to tell of the websocket apps");
+    }
 }
 
 /// Repairs the projection from the Hub's durable registry, then asks connected agents to resnapshot.
@@ -150,6 +175,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
     for app in &live {
         put(state, &app.registry_entry(), &version, &recipients).await?;
     }
+    announce(state).await;
     store.put(wire::REFRESH, Default::default()).await?;
     Ok(())
 }

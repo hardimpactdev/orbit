@@ -13,7 +13,7 @@ use std::sync::{
 use axum::body::Bytes;
 use laravel::container::Inject;
 use orbit_ai_forwarder::{CredentialDecision, CredentialRequest};
-use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
+use orbit_extension::{Host, HostResult, NodeFacts, Notice, Refusal};
 use orbit_hub_core::AppState;
 use orbit_hub_core::asks::{self, Failure};
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
@@ -26,6 +26,8 @@ use crate::credentials::InstanceCredentials;
 pub(crate) struct ForwardingResponder {
     worker: tokio::sync::Mutex<Option<Worker>>,
     credentials: tokio::sync::OnceCell<()>,
+    /// Held while [`Self::models_enabled`] is brought up to date, never while anything waits for NATS.
+    switching: tokio::sync::Mutex<()>,
     models_enabled: Arc<AtomicBool>,
 }
 
@@ -35,12 +37,15 @@ struct Worker {
 }
 
 impl ForwardingResponder {
+    /// Brings what the nodes hear in line with the records: first over the message bus, and then over NATS, which can keep this
+    /// waiting for as long as its broker is away.
     pub(crate) async fn reconcile(&self, host: Inject<dyn Host>) -> HostResult<()> {
-        let mut worker = self.worker.lock().await;
-        let enabled = host.extension_enabled(crate::SLUG).await? && configured(&*host).await?;
         let nats = host.nats()?;
-        self.models_enabled.store(enabled, Ordering::Release);
-        self.answer_nodes().await?;
+        self.switch(&*host).await?;
+        // A switch before this one may still wait for NATS here.
+        let mut worker = self.worker.lock().await;
+        // And a later one may have changed it meanwhile.
+        let enabled = self.models_enabled.load(Ordering::Acquire);
         self.credentials
             .get_or_try_init(|| {
                 start_credentials(host.clone(), &nats, Arc::clone(&self.models_enabled))
@@ -67,6 +72,17 @@ impl ForwardingResponder {
         )
         .await
         .map_err(|_| forwarding_unavailable())
+    }
+
+    /// Answers over the message bus as the records are now, and tells the nodes there.
+    async fn switch(&self, host: &dyn Host) -> HostResult<()> {
+        let switching = self.switching.lock().await;
+        let enabled = host.extension_enabled(crate::SLUG).await? && configured(host).await?;
+        self.models_enabled.store(enabled, Ordering::Release);
+        self.answer_nodes().await?;
+        drop(switching);
+        host.notify(None, Notice::ModelAccess).await;
+        Ok(())
     }
 
     /// Answers over the message bus from now on. A handler takes the place of the one before, so it stays one. It finds the

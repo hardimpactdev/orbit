@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     AppState,
     asks::{Asks, Failure},
+    bus_link::{Link, Notice},
     db,
     node_requests::{NodeRequest, NodeRequests},
 };
@@ -200,7 +201,8 @@ impl Publisher {
         self.bus.clone()
     }
 
-    async fn publish(&mut self, origin: Option<SocketAddr>) -> anyhow::Result<()> {
+    async fn publish(&mut self, state: &AppState) -> anyhow::Result<()> {
+        let origin = state.node_http_address;
         let current = inventory()
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -210,7 +212,7 @@ impl Publisher {
             if self.previous.get(&node) == Some(&policy) {
                 continue;
             }
-            match self.write(&node, &policy, origin).await {
+            match self.write(&state.bus_link, &node, &policy, origin).await {
                 Ok(()) => {
                     self.previous.insert(node, policy);
                 }
@@ -226,6 +228,7 @@ impl Publisher {
 
     async fn write(
         &self,
+        bus: &Link,
         node: &str,
         policy: &Policy,
         origin: Option<SocketAddr>,
@@ -244,6 +247,8 @@ impl Publisher {
         // Core NATS delivers a CAS attempt before JetStream can reject it. Only
         // announce a snapshot on the node's key after its revision has committed.
         self.store.update(&key, body.clone(), expected).await?;
+        // A node on the message bus asks for the committed head, whatever becomes of the announcement on NATS.
+        bus.notify(node, Notice::Egress);
         let announced = self.store.put(node, body).await;
         // A reader racing this replacement restarts its fetch from the committed head.
         if let Some(old) = entry.and_then(|entry| Manifest::parse(&entry.value)) {
@@ -276,7 +281,7 @@ impl Publisher {
         // An import can beat the post-commit notification. Reconcile under the same
         // single writer before letting the destination start the guest.
         if matches!(action, Some(Request::Import)) {
-            self.publish(state.node_http_address).await?;
+            self.publish(state).await?;
         }
         let head = self
             .store
@@ -302,7 +307,7 @@ impl Publisher {
         let mut connection = state.nats_connection.subscribe();
         loop {
             let failed = self
-                .publish(state.node_http_address)
+                .publish(&state)
                 .await
                 .inspect_err(|error| {
                     tracing::warn!(%error, "retrying egress reconciliation");
@@ -601,7 +606,7 @@ mod tests {
                 .unwrap();
             client.flush().await.unwrap();
             let mut first = start(&state).await.unwrap();
-            first.publish(state.node_http_address).await.unwrap();
+            first.publish(&state).await.unwrap();
             drop(first);
             let publisher = start(&state).await.unwrap();
             db::set_nats_key("n1", "key").await.unwrap();
@@ -655,5 +660,47 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A node on the message bus hears that its policy changed, and gets the one that NATS announced.
+    #[laravel::test(app = crate::testing::testing)]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_changed_policy_is_told_on_the_bus(app: laravel::Application) {
+        use crate::live_bus::LiveBus;
+        use orbit_bus_client::client::{Delivery, Event};
+
+        let nats = crate::bus::test_nats::Nats::start().await;
+        let mut state = (*app.resolve::<AppState>().await).clone();
+        state.nats = nats.connect().await;
+        let bus = LiveBus::serving(&state).await;
+        let id = instance("shop").await;
+        db::access::set_address("n1", Some("10.44.0.31"))
+            .await
+            .unwrap();
+        let node = bus.join(&state, "n1").await;
+        let publisher = start(&state).await.unwrap();
+        publisher.bus_requests().answer_nodes(&state.asks);
+        let mut notices = node.subscribe("node.n1.notice.egress").await.unwrap();
+        let domains = ["example.com".to_owned()];
+        let check = async {
+            replace(Scope::Hub, &domains).await.unwrap();
+            loop {
+                let event = notices.next().await.unwrap();
+                if !matches!(event, Event::Item(Delivery::Message { .. })) {
+                    continue;
+                }
+                let subject = orbit_bus_proto::fleet::to_hub(ask::EGRESS, "n1");
+                let limit = Duration::from_secs(5);
+                let head = node.call(&subject, Bytes::new(), limit).await.unwrap();
+                // The first notice may be of the policy before.
+                if Snapshot::decode(&head).unwrap().instances[&id.unsigned_abs()].allow == domains {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = publisher.serve(state.clone()) => panic!("publisher stopped"),
+            result = tokio::time::timeout(Duration::from_secs(20), check) => result.unwrap(),
+        }
     }
 }

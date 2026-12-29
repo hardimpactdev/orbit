@@ -44,7 +44,7 @@ Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an auth
 }
 ```
 
-`url` comes from `ORBIT_REALTIME_URL` on the Hub and is `null` until configured. `subject` is `<prefix>.events.>` (default `orbit.events.>`). The response holds no secrets. `bus` is the message bus that comes after NATS, or `null` while it cannot be used; live events still come over NATS alone.
+`url` comes from `ORBIT_REALTIME_URL` on the Hub and is `null` until configured. `subject` is `<prefix>.events.>` (default `orbit.events.>`). The response holds no secrets. `bus` is the message bus that comes after NATS, or `null` while it cannot be used. See [Notices on the message bus](#notices-on-the-message-bus).
 
 ## Connecting and authenticating
 
@@ -97,6 +97,22 @@ Each committed change publishes to `<prefix>.events.<type>` (for example `orbit.
 | `data` | A fixed, secret-free snapshot of the record captured at commit time, or a short identifying snapshot for `*.deleted` events. |
 
 The Hub reads each change's fixed JSON snapshot in the same database transaction as the write and publishes it only after that transaction commits. Rolled-back changes send nothing, and committed changes go out in commit order even if a later write updates or deletes the record before delivery. A transaction never waits on NATS. Snapshots never include Operation `input` or `result`, Process `spec` or runtime configuration, Instance `.env` values, or Activity `properties`. Every string value in `data` also runs through secret redaction before publish.
+
+## Notices on the message bus
+
+While the Hub is connected to the message bus it also tells each committed change there, on the `subject` in `bus` (`conn.events`). A notice says what kind of record changed and which one, and holds no record data. Read the record over HTTP.
+
+```json
+{ "type": "process.updated", "id": 42 }
+```
+
+| Field | Contract |
+| --- | --- |
+| `type` | The event type, as on NATS. |
+| `id` | The record ID, as on NATS. `null` for an event that only one Conn profile may know: read your own profile again. |
+| `task_id` | The task the event belongs to, when it names one. |
+
+NATS and the message bus each get every change at their own pace. One that is slow or away neither delays nor fails the other. Several changes of one record at the same moment can arrive as one notice. Nothing keeps a notice: read everything again after each connect, and when the bus says that the Hub came back.
 
 ## Event types
 

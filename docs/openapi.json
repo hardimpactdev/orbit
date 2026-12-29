@@ -8420,6 +8420,16 @@
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
           },
+          "429": {
+            "description": "With `follow=true`: the Hub follows as many live logs over the message bus as it may, or the node serves as many as it may (`log.limit`). Close one and try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The agent could not read the logs (`process.logs_failed`).",
             "content": {
@@ -23359,6 +23369,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "429": {
+            "description": "With `follow=true`: the Hub follows as many live logs over the message bus as it may, or the node serves as many as it may (`log.limit`). Close one and try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "502": {
             "description": "The node could not read the log or refused the stream (`instance.logs_failed`).",

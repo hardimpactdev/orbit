@@ -825,6 +825,10 @@ pub trait Host: Transactions {
     ///
     /// Refuses while a Hub database transaction is open.
     fn nats(&self) -> HostResult<async_nats::Client>;
+    /// Tells `node`, or every node, over the message bus that something changed: what a change published on NATS says to the
+    /// nodes there. Call it after the commit. It waits for no answer, and tells nobody while the bus is away: a node reads
+    /// everything again once it is back.
+    fn notify<'a>(&'a self, node: Option<&'a str>, notice: crate::Notice) -> BoxFuture<'a, ()>;
     /// The Hub HTTP address on the private fleet network, when configured.
     fn node_http_address(&self) -> Option<std::net::SocketAddr>;
     /// Resolves an original `WireGuard` peer address attested by a private Route's serving node.
