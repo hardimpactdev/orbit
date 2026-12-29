@@ -27,7 +27,7 @@ use uuid::Uuid;
 use super::HubPorts;
 use crate::AppState;
 use crate::db::clusters::Cluster;
-use crate::db::databases::Network;
+use crate::db::databases::{Network, left_by_failed_create};
 use crate::db::held_paths::{self, Held};
 use crate::db::websockets::{NodeRecord, UnresolvedListener};
 use crate::db::{self, Node, sql};
@@ -283,16 +283,10 @@ pub struct Records {
     held: Vec<Held>,
 }
 
-/// Each Instance with every node it runs on. One counts once its create succeeded. Until then the running create holds the paths
-/// it needs itself ([`held`]), and what is on record can be from an earlier try, which attached something else. One that failed
-/// later, in its removal, was active and counts, as does one that is being removed: its teardown steps use what it attached.
+/// Each Instance with every node it runs on.
 macro_rules! runs_on {
     () => {
-        "(SELECT i.id, n.name AS consumer FROM instances i JOIN nodes n ON n.id IN (i.node, i.worker_node)
-          WHERE i.status <> 'creating' AND NOT (i.status = 'failed' AND COALESCE((
-              SELECT o.status <> 'succeeded' FROM operations o
-              WHERE o.kind = 'instance.create' AND json_extract(o.params, '$.instance_id') = i.id
-              ORDER BY o.rowid DESC LIMIT 1), 0)))"
+        "(SELECT i.id, n.name AS consumer FROM instances i JOIN nodes n ON n.id IN (i.node, i.worker_node))"
     };
 }
 
@@ -369,7 +363,9 @@ impl Records {
             "SELECT DISTINCT c.server_id, t.network = 'lan', i.consumer FROM database_connection_targets t
              JOIN database_connections c ON c.id = t.database_connection_id JOIN ",
             runs_on!(),
-            " i ON i.id = t.instance_id ORDER BY 1, 2, 3"
+            " i ON i.id = t.instance_id WHERE NOT ",
+            left_by_failed_create!(),
+            " ORDER BY 1, 2, 3"
         ))?
         .select()
         .await?

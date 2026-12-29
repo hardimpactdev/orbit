@@ -76,6 +76,11 @@ fn answer(s: &mut crate::AppState, create: fn(&Value) -> Value) {
                 json!({"live": live, "old": old, "address": "10.253.0.9", "artifact": "sha256:0"})
             }
             action::INSTANCE_CREATE => create(params),
+            action::INSTANCE_DESTROY => {
+                return Err(orbit_proto::ActionError::from(
+                    "a teardown step failed".to_owned(),
+                ));
+            }
             action::INSTANCE_SPLIT_WORKER_PREPARE if params["commit"] == BROKEN => {
                 return Err(orbit_proto::ActionError::coded(
                     "deployment.step_failed",
@@ -504,6 +509,138 @@ async fn a_retry_without_the_database_keeps_its_credentials_out_of_the_seed_and_
     assert_eq!(ddb::targets(copy).await.unwrap(), []);
 }
 
+/// The ports that the snapshot of `run` opens to the node `other`, on WireGuard and on the LAN.
+fn ports(run: &Run) -> Vec<u16> {
+    let applied: Snapshot = serde_json::from_value(run.params["snapshot"].clone()).unwrap();
+    let consumer = ["10.44.0.13", "192.168.6.13"].map(|address| address.parse().unwrap());
+    let open = applied.exposures.iter().filter(|exposure| {
+        matches!(&exposure.source, Source::Set(set)
+            if consumer.iter().any(|address| applied.source_sets[set].contains(address)))
+    });
+    let mut ports: Vec<_> = open.map(|exposure| exposure.port.get()).collect();
+    ports.sort_unstable();
+    ports
+}
+
+/// [`ports`] of every snapshot among `runs`.
+fn applied(runs: &[Run]) -> Vec<Vec<u16>> {
+    let applied = runs.iter().filter(|run| run.kind == action::FIREWALL_APPLY);
+    applied.map(ports).collect()
+}
+
+/// A development default works with a database on WireGuard, one on the LAN and a Node Process, all on one strict node. Its removal
+/// fails, so its container is still there, and a create of the same place takes it over. No snapshot closes what stays attached,
+/// and the create's order gives the container the same set. A database under a prefix that the create gives to another one leaves
+/// once the container has that.
+#[laravel::test(app = creating_app)]
+async fn a_create_after_a_failed_removal_keeps_every_path_that_stays(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    database("shop", "data", 5432, "10.44.0.10", None).await;
+    database("next", "data", 5433, "10.44.0.10", None).await;
+    let lan = database("reports", "data", 5434, "10.44.0.10", Some("192.168.6.10")).await;
+    takes_instances(&s, "other").await;
+    let body = |databases: &[&str]| json!({"project": "blog", "node": "other", "name": "default", "databases": databases});
+    let create = async |databases: &[&str]| operate(&s, "/api/v1/instances", body(databases)).await;
+    let fail_removal = async |id: i64| {
+        let path = format!("/api/v1/instances/{id}");
+        let (status, res) = call(&s, Method::DELETE, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(idb::get(id).await.unwrap().unwrap().status, "failed");
+    };
+    let done = create(&["shop"]).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let id = done["input"]["instance_id"].as_i64().unwrap();
+    let over_lan = ddb::Network::Lan;
+    ddb::set_target_network(id, "REPORTS", lan, over_lan, Utc::now())
+        .await
+        .unwrap();
+    attach_service(id, "10.44.0.10", 8080).await;
+    refresh(&s).await;
+    assert_eq!(applied(&runs(&s)).last().unwrap(), &[5432, 5434, 8080]);
+
+    let endpoint = |address: &str, port: u16| json!({"address": address, "port": port});
+    for (databases, first) in [(&["shop"][..], 5432), (&[], 5432), (&["next"], 5433)] {
+        let before = runs(&s).len();
+        fail_removal(id).await;
+        refresh(&s).await;
+        // The Hub derives the nodes at any time, also before the create gets to its paths.
+        idb::set_status(id, "creating", Utc::now()).await.unwrap();
+        refresh(&s).await;
+        idb::set_status(id, "failed", Utc::now()).await.unwrap();
+        assert_eq!(applied(&runs(&s)).last().unwrap(), &[5432, 5434, 8080]);
+
+        let done = create(databases).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["input"]["instance_id"], id);
+        let ordered = positions(&s, action::INSTANCE_CREATE).pop().unwrap();
+        refresh(&s).await;
+        let ran = runs(&s);
+        for open in applied(&ran[before..]) {
+            assert!(open.contains(&5434) && open.contains(&8080), "{open:?}");
+        }
+        for open in applied(&ran[before..ordered]) {
+            assert!(open.contains(&5432), "{open:?}");
+        }
+        assert!(applied(&ran[..ordered]).last().unwrap().contains(&first));
+        assert_eq!(applied(&ran).last().unwrap(), &[first, 5434, 8080]);
+        assert_eq!(held_paths::list().await.unwrap(), []);
+        let access = &ran[ordered].params["attachments"]["access"]["endpoints"];
+        let expected = [
+            endpoint("10.44.0.10", first),
+            endpoint("10.44.0.10", 8080),
+            endpoint("192.168.6.10", 5434),
+        ];
+        assert_eq!(*access, json!(expected));
+        let targets = ddb::targets(id).await.unwrap();
+        let networks: Vec<_> = targets.iter().map(|t| (&*t.prefix, t.network)).collect();
+        assert_eq!(
+            networks,
+            [("DB", ddb::Network::Wireguard), ("REPORTS", over_lan)]
+        );
+    }
+
+    // The service is judged as well. A refused create changed nothing in the container, so all of it stays open.
+    fail_removal(id).await;
+    let rule = deny(&s, "8080", "10.44.0.13").await;
+    let before = positions(&s, action::INSTANCE_CREATE).len();
+    let done = create(&["next"]).await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(positions(&s, action::INSTANCE_CREATE).len(), before);
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    allow(&s, rule).await;
+    refresh(&s).await;
+    assert_eq!(applied(&runs(&s)).last().unwrap(), &[5433, 5434, 8080]);
+
+    // One that fails late takes back what it attached itself, and what that replaced does not come back either.
+    schedule_that_fails(&s).await;
+    let before = runs(&s).len();
+    let done = create(&["shop"]).await;
+    assert_eq!(done["error_code"], "schedule.calendar_invalid", "{done}");
+    refresh(&s).await;
+    let opened = applied(&runs(&s)[before..]);
+    assert!(
+        opened
+            .iter()
+            .all(|open| open.contains(&5434) && open.contains(&8080))
+    );
+    assert_eq!(opened.last().unwrap(), &[5434, 8080]);
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    retire_schedule(&s).await;
+    let before = runs(&s).len();
+    let done = create(&["next"]).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    let opened = applied(&runs(&s)[before..]);
+    assert!(
+        opened.iter().all(|open| !open.contains(&5432)),
+        "{opened:?}"
+    );
+    assert_eq!(opened.last().unwrap(), &[5433, 5434, 8080]);
+}
+
 /// The retry names another database under the prefix of the one that the failed create left on record. No snapshot of it lets the
 /// Instance's node back in to the old server, whose credentials and access the container has until the retry's order.
 #[laravel::test(app = creating_app)]
@@ -515,15 +652,6 @@ async fn a_retry_with_another_database_never_reopens_the_way_to_the_first(app: A
     takes_instances(&s, "other").await;
     schedule_that_fails(&s).await;
     let body = |slug: &str| json!({"project": "blog", "node": "other", "name": "default", "databases": [slug]});
-    // The ports that each snapshot opens to the Instance's node.
-    let ports = |run: &Run| {
-        let applied: Snapshot = serde_json::from_value(run.params["snapshot"].clone()).unwrap();
-        let member = "10.44.0.13".parse().unwrap();
-        let open = applied.exposures.iter().filter(|exposure| {
-            matches!(&exposure.source, Source::Set(set) if applied.source_sets[set].contains(&member))
-        });
-        open.map(|exposure| exposure.port.get()).collect::<Vec<_>>()
-    };
     let done = operate(&s, "/api/v1/instances", body("shop")).await;
     assert_eq!(done["error_code"], "schedule.calendar_invalid", "{done}");
     let id = done["input"]["instance_id"].as_i64().unwrap();
@@ -558,8 +686,7 @@ async fn a_retry_with_another_database_never_reopens_the_way_to_the_first(app: A
         assert_eq!(done["input"]["instance_id"], id);
         refresh(&s).await;
         let ran = runs(&s).split_off(before);
-        let applied = ran.iter().filter(|run| run.kind == action::FIREWALL_APPLY);
-        let applied: Vec<_> = applied.map(ports).collect();
+        let applied = applied(&ran);
         assert!(
             applied.iter().all(|open| !open.contains(&5432)),
             "{applied:?}"

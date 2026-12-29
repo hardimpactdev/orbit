@@ -725,7 +725,7 @@ async fn create_phases(
                     .map_err(db_err)?;
             }
             // The container holds them from here on, also when a later phase fails the create: a retry, the next seed and the
-            // copies go by this record. It opens no path before the create succeeded (`firewall::exposures`).
+            // copies go by this record. What a failed create left there opens no path (`firewall::exposures`).
             attachments.record(id).await?;
             let mut phases = made["phases"].clone();
             add_phase(&mut phases, "prep", &prep);
@@ -1020,13 +1020,13 @@ impl VmAnswer {
     }
 }
 
-/// The databases `instance.create` attaches, read and checked before its order.
+/// What `instance.create` attaches, read and checked before its order.
 struct Attachments {
     /// The order's `attachments`: every key to write in `.env` and the container's whole access; null for none.
     /// Secrets.
     order: Value,
     /// What the Hub stores once the node made the container: each attachment and the `.env` values.
-    targets: Vec<(String, i64)>,
+    targets: Vec<(String, i64, ddb::Network)>,
     values: Map<String, Value>,
     /// The nodes of the database servers.
     nodes: Vec<EndpointNode>,
@@ -1036,15 +1036,17 @@ struct Attachments {
 
 impl Attachments {
     /// Records the attachments and stores their values in one transaction, as `instance:database:add` does. A repeat
-    /// changes nothing.
+    /// changes nothing. One that is in use already is not this create's, and stays when the create fails.
     async fn record(&self, id: i64) -> Result<(), String> {
         if self.targets.is_empty() {
             return Ok(());
         }
         crate::db::transaction(async |_| {
             let now = Utc::now();
-            for (prefix, connection_id) in &self.targets {
-                ddb::set_target(id, prefix, *connection_id, now).await?;
+            let used = ddb::targets_in_use(id).await?;
+            for target in self.targets.iter().filter(|target| !used.contains(target)) {
+                let (prefix, connection_id, network) = target;
+                ddb::set_target_network(id, prefix, *connection_id, *network, now).await?;
             }
             let mut env = idb::get(id)
                 .await?
@@ -1058,7 +1060,7 @@ impl Attachments {
         let targets: Vec<_> = self
             .targets
             .iter()
-            .map(|(_, connection_id)| DatabaseCredentialTarget::Owner {
+            .map(|(_, connection_id, _)| DatabaseCredentialTarget::Owner {
                 connection_id: *connection_id,
             })
             .collect();
@@ -1068,9 +1070,10 @@ impl Attachments {
 }
 
 /// Reads each database the create attaches and its server, and works out what the node writes before the setup steps:
-/// each database's keys in `.env` and the container's access to every attached server. That is each of `databases`, and what
-/// an earlier try of the create left in the container and on record: the node has to know of those too, to give them access
-/// and to keep them out of the seed.
+/// each database's keys in `.env` and the container's access to everything attached. That is each of `databases`, and what a
+/// container that is there already has on record, from an earlier try of the create or from before a failed removal: every
+/// database under a prefix that `databases` does not name, on the network it was attached over, and every Node Process. The
+/// node has to know of those too, to give them access and to keep them out of the seed.
 async fn plan_attachments(
     state: &AppState,
     i: &Instance,
@@ -1083,20 +1086,34 @@ async fn plan_attachments(
         nodes: Vec::new(),
         summaries: Vec::new(),
     };
-    let mut databases = databases.to_vec();
+    // A create attaches over WireGuard.
+    let mut databases: Vec<_> = databases
+        .iter()
+        .map(|spec| (spec.clone(), ddb::Network::Wireguard))
+        .collect();
     for target in ddb::targets(i.id).await.map_err(db_err)? {
-        if databases.iter().all(|spec| spec.prefix != target.prefix) {
-            databases.push(AttachDatabase {
-                slug: target.database.slug,
-                prefix: target.prefix,
-            });
+        match databases
+            .iter_mut()
+            .find(|(spec, _)| spec.prefix == target.prefix)
+        {
+            Some((spec, network)) if spec.slug == target.database.slug => *network = target.network,
+            // Another database takes its place.
+            Some(_) => {}
+            None => {
+                let spec = AttachDatabase {
+                    slug: target.database.slug,
+                    prefix: target.prefix,
+                };
+                databases.push((spec, target.network));
+            }
         }
     }
-    if databases.is_empty() {
+    let services = nsdb::list(i.id).await.map_err(db_err)?;
+    if databases.is_empty() && services.is_empty() {
         return Ok(out);
     }
     let mut prefixes = Vec::new();
-    for spec in &databases {
+    for (spec, network) in &databases {
         let d = ddb::get_database(&spec.slug)
             .await
             .map_err(db_err)?
@@ -1111,13 +1128,10 @@ async fn plan_attachments(
             .await
             .map_err(db_err)?
             .ok_or_else(|| format!("database {} has no server", d.slug))?;
-        let host = attach::server_address(
-            &i.node,
-            &server.node,
-            server.address.as_deref(),
-            server.bridge_address.as_deref(),
-        )
-        .ok_or_else(|| {
+        let host = attach::database_address(&i.node, &server, *network)
+            .await
+            .map_err(db_err)?;
+        let host = host.ok_or_else(|| {
             JobError::coded(
                 "database.network_unavailable",
                 format_args!(
@@ -1131,10 +1145,8 @@ async fn plan_attachments(
         if !prefixes.contains(&spec.prefix) {
             prefixes.push(spec.prefix.clone());
         }
-        // A create attaches over WireGuard.
-        out.nodes
-            .extend(attach::server_nodes(&server, ddb::Network::Wireguard));
-        out.targets.push((spec.prefix.clone(), d.id));
+        out.nodes.extend(attach::server_nodes(&server, *network));
+        out.targets.push((spec.prefix.clone(), d.id, *network));
         out.summaries.push(json!({
             "instance_id": i.id,
             "slug": d.slug,
@@ -1147,7 +1159,14 @@ async fn plan_attachments(
     }
     let mut env = i.environment.clone();
     env.extend(out.values.clone());
-    let access = attach::access(&i.node, &prefixes, &env, None, &state.domain_suffix, &[]);
+    let access = attach::access(
+        &i.node,
+        &prefixes,
+        &env,
+        None,
+        &state.domain_suffix,
+        &services,
+    );
     let environment: Vec<Value> = out
         .values
         .iter()
