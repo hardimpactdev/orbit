@@ -113,6 +113,7 @@ impl<'a> Orbit<'a> {
             "DROP TABLE task_queue_memberships",
             "DROP TABLE task_queue_dequeues",
             "DROP TABLE task_queue_removals",
+            "DROP TABLE task_queue_groups",
             "DROP TABLE task_conflict_evictions",
             "DROP TABLE task_conflict_reentries",
             "DELETE FROM migrations WHERE migration = '2026_12_29_950000_create_task_conflict_evictions'",
@@ -719,6 +720,88 @@ async fn orbit_never_borrows_an_older_deliverys_reason() {
             })
             .await;
         }
+    }
+}
+
+/// Orbit saw no entry, and the removal names the commit of the merge group GitHub says it destroyed. That is no other head:
+/// the live one waits for evidence of its own, also after an upgrade or a restart.
+#[tokio::test]
+async fn orbit_never_takes_a_merge_groups_commit_for_another_head() {
+    for entry in [Entry::Sweep, Entry::Trusted] {
+        for (reason, upgraded) in [
+            (Some("MANUAL"), false),
+            (Some("CI_FAILURE"), false),
+            (None, false),
+            (Some("MERGE_CONFLICT"), false),
+            (Some("MANUAL"), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hub.db");
+            let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+            let github = MockGitHub::default();
+            let app = merge_app_at(Arc::clone(&github), &path, &key);
+            let task = app
+                .scope(async || {
+                    let orbit = Orbit::new(&app, &github, entry).await;
+                    orbit.queued_unseen();
+                    orbit.evict(reason, Some(GROUP));
+                    if upgraded {
+                        orbit.upgraded("dequeued", Some(GROUP)).await;
+                    } else {
+                        orbit.group_destroyed("dequeued").await;
+                    }
+                    for _ in 0..2 {
+                        orbit.held(PENDING_REASON).await;
+                    }
+                    assert_eq!(orbit.count(), 0, "{entry:?}: {reason:?}");
+                    assert!(spent().await.is_empty());
+                    orbit.task
+                })
+                .await;
+            drop(app);
+
+            let app = merge_app_at(Arc::clone(&github), &path, &key);
+            app.scope(async || {
+                let orbit = Orbit::restarted(&app, &github, entry, task).await;
+                orbit.held(PENDING_REASON).await;
+                orbit.main_moves(TIP).await;
+                orbit.held(PENDING_REASON).await;
+                assert_eq!(orbit.count(), 0, "{entry:?}: {reason:?}");
+                assert!(spent().await.is_empty());
+
+                match reason {
+                    Some("CI_FAILURE") => {}
+                    Some("MANUAL") => {
+                        orbit.dequeued(HEAD, "MANUAL").await;
+                        orbit.held(MANUAL).await;
+                        assert_eq!(orbit.count(), 0, "{entry:?}");
+                        assert!(spent().await.is_empty());
+                    }
+                    _ => {
+                        orbit.dequeued(HEAD, "MERGE_CONFLICT").await;
+                        assert_eq!(orbit.count(), 1, "{entry:?}: {reason:?}");
+                        assert_eq!(spent().await, [pair(HEAD, TIP)]);
+                        orbit.conflict_evicts(HEAD, None).await;
+                        orbit.held(CONFLICT).await;
+                        assert_eq!(orbit.count(), 1);
+                    }
+                }
+            })
+            .await;
+        }
+
+        // A removal that names another head is that one's, whatever group GitHub destroyed.
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, entry).await;
+            orbit.queued_unseen();
+            orbit.evict(Some("MANUAL"), Some(MOVED));
+            orbit.group_destroyed("dequeued").await;
+            assert_eq!(orbit.count(), 1, "{entry:?}");
+            assert!(spent().await.is_empty());
+        })
+        .await;
     }
 }
 

@@ -303,6 +303,11 @@ async fn record(
             group,
             reason,
         } if numbers().next().is_some() && reason.as_deref() != Some("merged") => {
+            if let Some(group) = group
+                && orbit::names(host, project).await?
+            {
+                eviction::group(project, *number, group).await?;
+            }
             // The group's head is synthetic: the pull request's own head is read live.
             let repository = match connected_repository(host, project).await {
                 Err(refusal) if IDLE.contains(&refusal.code) => return Ok(()),

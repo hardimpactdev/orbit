@@ -81,6 +81,8 @@ struct History {
     head: String,
     member: Option<Member>,
     dequeues: Vec<Dequeue>,
+    /// The synthetic commits of the pull request's destroyed merge groups.
+    groups: Vec<String>,
     /// By the ID of the removal's event.
     removals: BTreeMap<String, Removal>,
 }
@@ -167,6 +169,16 @@ impl History {
             || self.dequeues.iter().any(|dequeue| dequeue.head == head)
     }
 
+    /// [`removal`], where a known merge group's commit names no head.
+    fn removal<'a>(
+        &self,
+        event: &'a QueueEvent,
+    ) -> Option<(Option<&'static str>, Option<&'a str>)> {
+        let (reason, named) = removal(event)?;
+        let named = named.filter(|named| !self.groups.iter().any(|group| group == named));
+        Some((reason, named))
+    }
+
     /// The delivery that named the live head and whose removal GitHub does not show yet, or nothing places.
     fn waiting(&self) -> Option<&Dequeue> {
         self.dequeues
@@ -178,8 +190,14 @@ impl History {
     fn place(&mut self, events: &[QueueEvent]) {
         let shown: Vec<_> = events
             .iter()
-            .filter_map(|event| Some((event.id.as_str(), removal(event)?)))
+            .filter_map(|event| Some((event.id.as_str(), self.removal(event)?)))
             .collect();
+        // Placed before the group's delivery came: its commit is no head.
+        for removal in self.removals.values_mut() {
+            removal
+                .head
+                .take_if(|head| self.groups.iter().any(|group| group == head));
+        }
         for &(id, (_, named)) in &shown {
             let known = named.filter(|named| self.knows(named)).map(str::to_owned);
             let first_head = self.head.clone();
@@ -279,7 +297,7 @@ impl History {
     /// Whether the delivery at `at` can mean a removal for which GitHub names a commit Orbit does not know.
     fn meets_unknown(&self, events: &[QueueEvent], at: usize) -> bool {
         events.iter().any(|event| {
-            removal(event).is_some_and(|(reason, named)| {
+            self.removal(event).is_some_and(|(reason, named)| {
                 named.is_some_and(|named| !self.knows(named))
                     && self.dequeues[at].fits(reason)
                     // A known membership may have placed it all the same.
@@ -520,6 +538,20 @@ pub(super) async fn dequeued(
     }
 }
 
+/// Records the synthetic commit of a merge group GitHub destroyed with the pull request in it.
+pub(super) async fn group(project: i64, number: u64, group: &Commit) -> HostResult<()> {
+    execute(
+        sql(
+            "INSERT OR IGNORE INTO task_queue_groups (project_id, pull_request, group_sha)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .bind(project)
+        .bind(id(number)?)
+        .bind(group.as_str()),
+    )
+    .await
+}
+
 /// Records that GitHub evicted `head` for a merge conflict.
 async fn record(project: i64, number: u64, head: &Commit) -> HostResult<()> {
     execute(
@@ -561,6 +593,7 @@ pub(super) async fn forget(project: i64, number: u64) -> HostResult<()> {
         "DELETE FROM task_queue_memberships WHERE project_id = ?1 AND pull_request = ?2",
         "DELETE FROM task_queue_dequeues WHERE project_id = ?1 AND pull_request = ?2",
         "DELETE FROM task_queue_removals WHERE project_id = ?1 AND pull_request = ?2",
+        "DELETE FROM task_queue_groups WHERE project_id = ?1 AND pull_request = ?2",
         "DELETE FROM task_conflict_evictions WHERE project_id = ?1 AND pull_request = ?2",
         "DELETE FROM task_conflict_reentries WHERE project_id = ?1 AND pull_request = ?2",
     ] {
@@ -632,7 +665,18 @@ async fn history(project: i64, pull: i64, head: &Commit) -> HostResult<History> 
         Ok((row.try_get(0).map_err(error)?, removal))
     })
     .collect::<HostResult<_>>()?;
+    let groups =
+        sql("SELECT group_sha FROM task_queue_groups WHERE project_id = ?1 AND pull_request = ?2")?
+            .bind(project)
+            .bind(pull)
+            .select()
+            .await
+            .map_err(error)?
+            .iter()
+            .map(|row| row.try_get(0).map_err(error))
+            .collect::<HostResult<_>>()?;
     Ok(History {
+        groups,
         head: head.as_str().to_owned(),
         member: membership(project, pull).await?,
         dequeues,
@@ -847,6 +891,7 @@ mod tests {
             head: commit(X).as_str().to_owned(),
             member,
             dequeues: dequeues.to_vec(),
+            groups: Vec::new(),
             removals: BTreeMap::new(),
         }
     }
@@ -1160,6 +1205,32 @@ mod tests {
         history.dequeues = vec![told(Y, conflict)];
         history.dequeues[0].placed = false;
         assert_eq!(exit(history, &events), Exit::Unknown);
+    }
+
+    /// A removal at a destroyed group's commit names no head, also when it was placed there before the group was known.
+    #[test]
+    fn a_merge_groups_commit_is_never_another_head() {
+        let group = commit('f');
+        for reason in [
+            Some(state::MANUAL),
+            Some("CI_FAILURE"),
+            None,
+            Some(CONFLICT),
+        ] {
+            let events = [added("a1"), removed("r1", reason, Some(&group))];
+            let mut history = of(None, &[]);
+            history.place(&events);
+            assert_eq!(history.removals["r1"].head.as_deref(), Some(group.as_str()));
+            history.groups = vec![group.as_str().to_owned()];
+            assert_eq!(exit(history.clone(), &events), Exit::Unknown, "{reason:?}");
+
+            // The head's own delivery places it, and another head's does not make it this one's.
+            history.dequeues = vec![told(X, reason)];
+            let own = reason.map_or(Exit::Unknown, Exit::Left);
+            assert_eq!(exit(history.clone(), &events), own, "{reason:?}");
+            history.dequeues = vec![told(Y, reason)];
+            assert_eq!(exit(history, &events), Exit::None, "{reason:?}");
+        }
     }
 
     #[test]
