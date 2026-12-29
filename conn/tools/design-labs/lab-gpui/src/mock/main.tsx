@@ -411,7 +411,7 @@ function DesktopLab() {
       "outside" && shellPanels === "separate"
       ? "outside"
       : "inside";
-  // Lab: tune the sidebar thread hover card's corner radius (defaults to `14px` to match `ThreadDetails`; GPUI is `CARD_RADIUS_PX = 8`).
+  // Lab: tune the sidebar thread hover card's corner radius (defaults to `14px`, the cards' corners; GPUI is `CARD_RADIUS_PX = 8`).
   const rawHoverCardRadius = useLabChoice("Shell", "hoverCard", "Hover card", HOVER_CARD_RADII, "14px");
   const hoverCardRadius: HoverCardRadius = HOVER_CARD_RADII.includes(
     rawHoverCardRadius as HoverCardRadius,
