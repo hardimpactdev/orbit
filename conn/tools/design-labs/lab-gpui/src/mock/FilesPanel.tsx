@@ -694,7 +694,7 @@ export function FilesPanel({
       </button>
     ));
   const treeColumn = (
-    <div className="lf-tree" role="group" aria-label="File tree">
+    <div className="lf-tree side-list" role="group" aria-label="File tree">
       {treeBody}
     </div>
   );

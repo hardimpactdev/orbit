@@ -330,7 +330,7 @@ function PullRequestRecord({
           </PanelBar>
           <div className="pr-detail-code">
             {treeOpen && (
-              <nav className="pr-detail-files" aria-label="Changed files">
+              <nav className="pr-detail-files side-list" aria-label="Changed files">
                 {sample.files.map((entry) => (
                   <button
                     key={entry.path}

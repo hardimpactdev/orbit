@@ -277,7 +277,7 @@ export function DiffPanel() {
       ) : (
         <div className="diff-content">
           {listed && (
-            <nav className="diff-files" aria-label="Changed files" style={{ width }}>
+            <nav className="diff-files side-list" aria-label="Changed files" style={{ width }}>
               {files.map((file, index) => (
                 <button
                   key={file.path}

@@ -504,7 +504,7 @@ function DatabaseWorkspace({
           <PanelBar role="search" label="Filter tables">
             <PanelBarSearch label="Filter tables" placeholder="Tables" value={filter} onChange={setFilter} />
           </PanelBar>
-          <div className="lab-db-table-list">
+          <div className="lab-db-table-list side-list">
             {tables.map((name) => (
               <button
                 key={name}
@@ -516,7 +516,7 @@ function DatabaseWorkspace({
                   run(next);
                 }}
               >
-                {name}
+                <span>{name}</span>
               </button>
             ))}
             {!tables.length && <p>No tables</p>}

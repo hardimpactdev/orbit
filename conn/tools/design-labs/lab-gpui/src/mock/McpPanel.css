@@ -92,9 +92,12 @@
   width: 100%;
   height: var(--bar-control);
   padding: var(--panel-list-row-padding);
-  overflow: hidden;
   border-radius: var(--control-corner);
   text-align: left;
+}
+.mcp-items-list button > span {
+  display: block;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -128,11 +131,7 @@
   border-right: 1px solid var(--list-line);
 }
 .mcp-items-list {
-  display: grid;
   flex: 1;
-  grid-template-columns: minmax(0, 1fr);
-  align-content: start;
-  gap: var(--panel-list-row-gap);
   min-height: 0;
   padding: calc(var(--side-list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
   overflow: auto;

@@ -76,7 +76,7 @@ export function Code({
       </PanelBar>
       <div className="mc-code" data-listed={listed || undefined}>
         {listed && (
-          <nav aria-label="Changed files">
+          <nav className="side-list" aria-label="Changed files">
             <Rows>
               {files.map((entry) => {
                 const waiting = threadsOn(entry.path).filter((thread) => !thread.resolved).length;

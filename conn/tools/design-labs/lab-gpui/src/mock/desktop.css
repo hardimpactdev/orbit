@@ -88,6 +88,8 @@ textarea:focus-visible {
   --list-space: 16px;
   /* The same in a panel's side list, which has no such line. */
   --side-list-space: 8px;
+  /* And from one row of it to the next. */
+  --side-list-gap: 2px;
   /* The top bar of every page in Mission Control, Tasks and Pull requests, its line included. */
   --page-bar-height: 49px;
   /* The right panel's buttons in the window's top bar, from the card's outer edge. */
@@ -1004,9 +1006,30 @@ dt {
 .panel {
   /* A side list's rows are as high as the search over them (`--bar-control`): their words start under its
      icon, optically centred in the shape. */
-  --panel-list-row-gap: 2px;
   --panel-list-row-padding: 3px var(--field-pad) 5px;
   padding: 0 var(--shell-inset) var(--shell-inset) 0;
+}
+/* The list beside a panel's content, or in Mission Control the one that holds its rows. Each row reaches half
+   of the gap past its shape, so that the pointer is always on one of them. */
+:where(.side-list) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  align-content: start;
+}
+.side-list,
+.side-list > .mc-rows {
+  row-gap: var(--side-list-gap);
+}
+.side-list button {
+  position: relative;
+  isolation: isolate;
+}
+.side-list button::after {
+  position: absolute;
+  z-index: -1;
+  inset: calc(var(--side-list-gap) / -2) 0;
+  content: "";
 }
 .panel-tab,
 .tabs button {

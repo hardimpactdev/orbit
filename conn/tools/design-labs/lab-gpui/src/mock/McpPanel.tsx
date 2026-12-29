@@ -913,7 +913,7 @@ function CatalogView({
         <PanelBar role="search" label={"Filter " + lower}>
           <PanelBarSearch label={"Filter " + lower} placeholder={kind} value={search} onChange={setSearch} />
         </PanelBar>
-        <div className="mcp-items-list" role="group" aria-label={kind}>
+        <div className="mcp-items-list side-list" role="group" aria-label={kind}>
           {lists === "error" && (
             <p className="mcp-items-error" role="alert">
               <Icon name="error-circle" />
@@ -924,7 +924,7 @@ function CatalogView({
             <div key={entry.name}>
               {kind === "Resources" && entry.field && !needle && <small>Templates</small>}
               <button type="button" aria-pressed={entry === item} onClick={() => select(entry)}>
-                {entry.title ?? entry.name}
+                <span>{entry.title ?? entry.name}</span>
               </button>
             </div>
           ))}

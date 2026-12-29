@@ -99,11 +99,6 @@
   border-right: 1px solid var(--list-line);
 }
 .lab-db-table-list {
-  display: grid;
-  /* Rows keep their height and scroll. */
-  grid-auto-rows: max-content;
-  align-content: start;
-  gap: var(--panel-list-row-gap);
   overflow: auto;
   /* Rows are as far from the edges as the search is. */
   padding: calc(var(--side-list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
@@ -114,12 +109,15 @@
   height: var(--bar-control);
   line-height: 20px;
   padding: var(--panel-list-row-padding);
-  overflow: hidden;
-  text-overflow: ellipsis;
   text-align: left;
-  white-space: nowrap;
   color: var(--muted);
   border-radius: var(--control-corner);
+}
+.lab-db-table-list button > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .lab-db-table-list button[aria-pressed="true"] {
   background: var(--selected);
