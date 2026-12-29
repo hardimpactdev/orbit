@@ -214,8 +214,9 @@ export function useFleet() {
 }
 export type Fleet = ReturnType<typeof useFleet>;
 
-/** The operations that started in the past 24 hours, the agents' turns among them. */
-export const startedToday = () => OPERATIONS.filter(({ started }) => started !== undefined && now() - started < DAY).length;
+/** The operations that started in the past 24 hours, without the agents' turns, as the Operations page lists them. */
+export const startedToday = () =>
+  OPERATIONS.filter((operation) => !isTurn(operation) && operation.started !== undefined && now() - operation.started < DAY).length;
 
 const DAY = 24 * 3600 * 1000;
 /** Machines first, then what serves, then what runs on them, then what happened. */

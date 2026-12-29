@@ -17,7 +17,7 @@ import {
   type Column,
   type PageProps,
 } from "../shared";
-import { OPEN_TASKS } from "../../MissionControlNav";
+import { TASKS_IN_PROGRESS } from "../../MissionControlNav";
 import { StatisticText } from "../../Statistic";
 import { ROUTES } from "../routes/fixture";
 import {
@@ -311,7 +311,7 @@ function Overview({ fleet, state, open }: { fleet: Fleet; state: string; open: P
     { view: "routes", label: "Routes", value: empty ? 0 : ROUTES.length },
     { view: "processes", label: "Processes", value: waiting ? undefined : processes.length },
     { view: "schedules", label: "Schedules", value: schedules.length },
-    { view: "tasks", label: "Tasks", name: "Open tasks", value: empty ? 0 : OPEN_TASKS },
+    { view: "tasks", label: "Tasks", name: "Tasks in progress", value: empty ? 0 : TASKS_IN_PROGRESS },
     { view: "operations", label: "Operations", note: "24h", name: "Operations in the past 24 hours", value: empty ? 0 : startedToday() },
   ];
   return (
