@@ -1282,6 +1282,10 @@ impl FilesPanel {
     fn open_file(&mut self, path: String, cx: &mut Context<'_, Self>) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         let generation = self.preview_generation;
+        let leaves_document = self
+            .preview
+            .path()
+            .is_some_and(orbit_document::is_orbit_path);
         self.drop_orbit_document(cx);
         self.pending_path = None;
         self.definition_lookup = None;
@@ -1363,9 +1367,11 @@ impl FilesPanel {
             && let Some(cached) = self.recent_text.remove(index)
         {
             self.present(cached, cx);
-        } else if !self.preview.has_content() {
+        } else if leaves_document || !self.preview.has_content() {
+            // A file stays on screen until the next one is read, an Orbit document does not:
+            // without its header its text would pass for a file of the workspace.
             self.present(PreviewState::Loading(path.clone()), cx);
-            self.loading_hint = false;
+            self.loading_hint = leaves_document;
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(150))

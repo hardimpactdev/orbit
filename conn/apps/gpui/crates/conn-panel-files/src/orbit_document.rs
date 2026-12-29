@@ -28,13 +28,13 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, ImageSource, IntoElement, MouseButton, ObjectFit, ParentElement,
-    RenderImage, Styled, div, img, px,
+    RenderImage, Styled, Window, div, img, px,
 };
 
 use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _};
 use conn_ui::icons::superhero_icon;
 
-use super::file_bar::{LOCK_PX, TEXT_PAD_PX, keep_focus, spinning_icon};
+use super::file_bar::{LOCK_PX, TEXT_PAD_PX, keep_focus, spinning_icon, text_width};
 use super::{
     FilesEvent, FilesPanel, PreviewState, UI_LINE_HEIGHT_PX, UI_TEXT_PX, decode_preview_image,
     image_format, muted_message, release_preview_image,
@@ -117,25 +117,19 @@ pub(crate) struct OrbitTitle {
     /// All of it, for screen readers.
     pub(crate) label: String,
     project: String,
+    /// The separator and the revision, as they are drawn.
+    revision_words: Option<String>,
     /// Its path, or `#entry` until it has been read.
     path: String,
     revision: Option<String>,
 }
 
 impl OrbitTitle {
-    fn project_words(&self) -> String {
-        format!("{} \u{b7}\u{a0}", self.project)
-    }
-
-    fn revision_words(revision: &str) -> String {
-        format!("\u{a0}\u{b7} {revision}")
-    }
-
     /// The words as they are drawn, one after the other.
-    pub(crate) fn words(&self) -> Vec<String> {
-        let mut words = vec![self.project_words(), self.path.clone()];
-        words.extend(self.revision.as_deref().map(Self::revision_words));
-        words
+    pub(crate) fn words(&self) -> impl Iterator<Item = &str> {
+        [self.project.as_str(), SEPARATOR, self.path.as_str()]
+            .into_iter()
+            .chain(self.revision_words.as_deref())
     }
 }
 
@@ -148,6 +142,16 @@ pub(crate) enum InlineImage {
         bytes: Arc<[u8]>,
     },
     Failed(String),
+}
+
+/// Between a document's project and its path.
+const SEPARATOR: &str = "\u{a0}\u{b7}\u{a0}";
+
+/// The most width a document's `project` name gets beside its `path`, in a title that is `short`
+/// of the room for both. The path keeps half of what they share, or all of its text.
+fn project_room(project: f32, path: f32, short: f32) -> f32 {
+    let shared = (project + path - short).max(0.0);
+    shared - path.min(shared / 2.0)
 }
 
 /// Says that the document cannot be changed here.
@@ -559,19 +563,26 @@ impl FilesPanel {
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
                 .map_or_else(|| format!("#{}", state.reference.entry()), str::to_owned),
+            revision_words: revision.map(|revision| format!("{SEPARATOR}rev {revision}")),
             revision: revision.map(|revision| format!("rev {revision}")),
         })
     }
 
     /// The read-only header of an Orbit document: `project · path · rev N` and "Read-only".
-    pub(crate) fn render_orbit_title(&self, narrow: bool) -> AnyElement {
+    /// It is `short` of the room for all of its words: the path and the project end in an
+    /// ellipsis then, the revision stays whole.
+    pub(crate) fn render_orbit_title(
+        &self,
+        narrow: bool,
+        short: f32,
+        window: &Window,
+    ) -> AnyElement {
         let Some(title) = self.orbit_title() else {
             return div().into_any_element();
         };
         let muted = to_hsla(self.tokens.muted_foreground);
-        let fixed = |text: String| div().flex_shrink_0().child(text);
-        // Only the path shrinks: a long one ends in an ellipsis while the project and the
-        // revision stay visible.
+        let width = |text: &str| text_width(text, UI_TEXT_PX, window.text_style().font(), window);
+        let project_room = project_room(width(&title.project), width(&title.path), short);
         let words = h_flex()
             .id("files-orbit-title")
             .flex_1()
@@ -580,7 +591,19 @@ impl FilesPanel {
             .overflow_hidden()
             .px(px(TEXT_PAD_PX))
             .text_color(to_hsla(self.tokens.foreground))
-            .child(fixed(title.project_words()))
+            // What is cut off is in the tooltip.
+            .conn_tooltip(title.label.clone(), &self.tokens)
+            .child(
+                div()
+                    .id("files-orbit-project")
+                    .a11y_group("panel.files.orbit-document.project", title.project.clone())
+                    .test_support()
+                    .flex_shrink_0()
+                    .max_w(px(project_room))
+                    .truncate()
+                    .child(title.project.clone()),
+            )
+            .child(div().flex_shrink_0().child(SEPARATOR))
             .child(
                 div()
                     .id("files-orbit-path")
@@ -592,12 +615,15 @@ impl FilesPanel {
                     .text_ellipsis()
                     .child(title.path.clone()),
             )
-            .children(title.revision.as_ref().map(|revision| {
-                fixed(OrbitTitle::revision_words(revision))
+            .children(title.revision.zip(title.revision_words).map(|(revision, words)| {
+                div()
                     .id("files-orbit-revision")
-                    .a11y_group("panel.files.orbit-document.revision", revision.clone())
+                    .a11y_group("panel.files.orbit-document.revision", revision)
                     .test_support()
-            }));
+                    .flex_shrink_0()
+                    .child(words)
+            }))
+            .test_support();
         let read_only = div()
             .id("files-orbit-readonly")
             .a11y_group("panel.files.orbit-document.read-only", READ_ONLY)
@@ -1163,6 +1189,116 @@ mod panel_tests {
         files.update(cx, |files, cx| files.show_orbit_document(doc(341), cx));
         cx.run_until_parked();
         assert_eq!(*hub.reads.borrow(), [341, 341, 341, 341]);
+    }
+
+    #[test]
+    fn a_project_and_a_path_share_the_room_that_is_short() {
+        assert_eq!(project_room(80.0, 200.0, 0.0), 140.0, "more than its 80");
+        assert_eq!(project_room(300.0, 200.0, 400.0), 50.0, "half each");
+        assert_eq!(
+            project_room(300.0, 20.0, 220.0),
+            80.0,
+            "a short path is whole"
+        );
+        assert_eq!(project_room(300.0, 200.0, 600.0), 0.0);
+    }
+
+    /// However long the project's name, the revision is whole and in sight in every bar, before
+    /// and after a refresh, in both views and both themes, and the project and the path are
+    /// both there. What is cut off is in the names for screen readers.
+    #[gpui_kit::test]
+    fn a_long_project_never_pushes_the_revision_out_of_sight(cx: &mut TestAppContext) {
+        use gpui_kit::{Bounds, Point, WindowBounds, px, size};
+        let longest = "customer-notifications-platform-services-for-every-region-abcde";
+        assert_eq!(longest.len(), 63);
+        let path = "Plans/Rollout/Migration orchestrator guide.md";
+        for (theme, project) in [
+            ("dark-ocean", "customer-notifications-platform-services"),
+            ("conn-light", "customer-notifications-platform-services"),
+            ("dark-ocean", longest),
+            ("conn-light", longest),
+        ] {
+            let hub = Rc::new(Hub::default());
+            let answer = |revision| text("Guide.md", path, revision, "# Guide\n");
+            hub.answers.borrow_mut().insert(341, answer(128));
+            let options = gpui_kit::WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Point::default(),
+                    size(px(360.0), px(500.0)),
+                ))),
+                ..Default::default()
+            };
+            let (window, files) = open_with(cx, Some(hub.clone()), options);
+            let document = OrbitDocumentRef::new(project, 341).expect("a valid project");
+            files.update(cx, |files, cx| {
+                let theme = conn_theme::theme_by_id(theme).expect("theme");
+                files.set_tokens(Tokens::derive(&theme), cx);
+                files.show_orbit_document(document, cx);
+            });
+            cx.run_until_parked();
+            let in_sight = |cx: &mut TestAppContext, revision: &str, width: f32| {
+                cx.simulate_window_resize(window, size(px(width), px(500.0)));
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let natural = text_width(
+                        &format!("{SEPARATOR}{revision}"),
+                        UI_TEXT_PX,
+                        window.text_style().font(),
+                        window,
+                    );
+                    let bar = window.find("files-path").bounds();
+                    let title = window.find("files-orbit-title").bounds();
+                    let read_only = window.find("files-orbit-readonly").bounds();
+                    let shown = window.find_by_label(revision).bounds();
+                    let at = format!("{theme} {width}px: {shown:?} in {title:?}");
+                    assert!(shown.size.width >= px(natural - 1.0), "cut: {at}");
+                    // Inside the padding of the box that clips the title, before the lock.
+                    assert!(
+                        shown.right() <= title.right() - px(TEXT_PAD_PX - 0.5),
+                        "{at}"
+                    );
+                    assert!(title.right() <= read_only.left() + px(0.5), "{at}");
+                    assert!(read_only.right() <= bar.right(), "{at}");
+                    let project_at = window.find_by_label(project).bounds();
+                    let path_at = window.find_by_label(path).bounds();
+                    assert!(project_at.left() >= title.left(), "{at}");
+                    assert!(project_at.right() <= path_at.left(), "{at}");
+                    assert!(path_at.right() <= shown.left() + px(0.5), "{at}");
+                    if width >= 360.0 {
+                        for part in [project_at, path_at] {
+                            assert!(part.size.width >= px(30.0), "{part:?} {at}");
+                        }
+                    }
+                    assert!(window.try_find_by_label("Read-only").is_some());
+                    let label = format!("{project} · {path} · {revision}");
+                    assert!(window.try_find_by_label(&label).is_some());
+                })
+                .expect("window");
+            };
+            for (source_view, before, after) in [(false, 128, 12_345), (true, 12_345, 987_654)] {
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    if source_view {
+                        window.click("files.preview-render", cx);
+                    }
+                    assert_ne!(files.read(cx).renders_preview_for_test(), source_view);
+                    // At 360px the actions are in the bar, as in the narrowest title.
+                    assert!(window.try_find("files-file-controls").is_some());
+                })
+                .expect("window");
+                in_sight(cx, &format!("rev {before}"), 360.0);
+                hub.answers.borrow_mut().insert(341, answer(after));
+                cx.update_window(window, |_, window, cx| {
+                    window.click("files-orbit-refresh", cx);
+                })
+                .expect("window");
+                cx.run_until_parked();
+                in_sight(cx, &format!("rev {after}"), 360.0);
+            }
+            for width in 260..=900 {
+                in_sight(cx, "rev 987654", width as f32);
+            }
+        }
     }
 
     /// Too narrow for its actions, a document has a menu with those alone: they switch the same

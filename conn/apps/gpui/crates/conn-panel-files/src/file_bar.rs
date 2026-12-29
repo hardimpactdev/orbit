@@ -123,7 +123,7 @@ pub(super) fn keep_focus(_: &MouseDownEvent, window: &mut Window, cx: &mut App) 
 }
 
 /// The width of one line of `text`.
-fn text_width(text: &str, size: f32, font: Font, window: &Window) -> f32 {
+pub(super) fn text_width(text: &str, size: f32, font: Font, window: &Window) -> f32 {
     let run = TextRun {
         // The helper sets it from the text it draws.
         len: 0,
@@ -242,7 +242,7 @@ impl FilesPanel {
         }
 
         let trail = if self.orbit.is_some() {
-            self.render_orbit_title(width < READ_ONLY_WORDS_PX)
+            self.render_orbit_title(width < READ_ONLY_WORDS_PX, (-left).max(0.0), window)
         } else {
             self.render_breadcrumbs(&path, cx).into_any_element()
         };
@@ -301,7 +301,7 @@ impl FilesPanel {
                 .orbit_title()
                 .iter()
                 .flat_map(orbit_document::OrbitTitle::words)
-                .map(|text| text_width(&text, UI_TEXT_PX, regular.clone(), window))
+                .map(|text| text_width(text, UI_TEXT_PX, regular.clone(), window))
                 .sum();
             return GROUP_EDGES_PX + words + read_only + 4.0 * TEXT_PAD_PX;
         }
