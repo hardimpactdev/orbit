@@ -4,7 +4,7 @@
    - Spacing scale 4 / 8 / 12 / 16 / 24. Panel gutter 16; content column max 576 (native
      `max_w(576)`), so toolbar, banners and list share one left and right edge at every width.
      The list, its Needs Xcode state and the manage page instead run `--control-inset` from the
-     panel's edges at any width, as their bar does: 14px card corners, 12px between groups, 4px
+     panel's edges at any width, as their bar does: 16px card corners, 12px between groups, 4px
      under a heading, and 44px rows (6 + 16/16 two-line copy beside a 32 tile + 6).
    - Vertical rhythm: 16 from the toolbar or panel top to the first block, 8 between banners,
      8 from a section header to its card, 24 between sections.
@@ -36,8 +36,8 @@
   --dev-tile-ios: light-dark(#1b4ed8, #346bf1);
   --dev-tile-android: #1fa862;
   --dev-text-x: calc(var(--dev-pad) + var(--dev-tile-size) + 12px);
-  /* Group cards have the panel's corner. */
-  --dev-card-radius: var(--shell-radius);
+  /* A group card's corner runs parallel to those of what stands inside it, tiles and buttons alike. */
+  --dev-card-radius: calc(var(--control-corner) + var(--dev-tile-inset));
   --dev-field-radius: 8px;
   --dev-pill: 9999px;
 
