@@ -294,8 +294,8 @@ async fn record(
             reason,
         } if numbers().next().is_some() => {
             state::record_dequeue(project, *number, head, reason.as_deref()).await?;
-            if reason.as_deref() == Some(eviction::CONFLICT) && orbit::names(host, project).await? {
-                eviction::told_conflict(project, *number, head).await?;
+            if orbit::names(host, project).await? {
+                eviction::dequeued(project, *number, head, reason.as_deref()).await?;
             }
         }
         MergeEvent::MergeGroupDestroyed {

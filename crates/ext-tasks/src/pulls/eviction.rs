@@ -20,9 +20,7 @@ use super::{Error, github_error, state};
 use crate::github::{QUEUE_EVENTS, QueueChange, QueueEvent, QueueTarget};
 
 /// GitHub's reason for a pull request it could not merge onto the group before it.
-pub(super) const CONFLICT: &str = "MERGE_CONFLICT";
-/// GitHub's reason when it has none.
-const UNKNOWN: &str = "UNKNOWN_REMOVAL_REASON";
+const CONFLICT: &str = "MERGE_CONFLICT";
 /// The `reason` in the details of a [`spent`] refusal.
 const SPENT: &str = "conflict_reentry_spent";
 
@@ -37,8 +35,7 @@ pub(super) enum Entry {
 /// Leave for one queue request, which [`Ticket::claim`] records before GitHub is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Ticket {
-    /// The tip of `main` whose one further entry this is, for a head evicted for a merge conflict.
-    again: Option<Commit>,
+    entry: Allowance,
     /// The newest queue event before the request.
     seen: Option<String>,
 }
@@ -51,36 +48,39 @@ struct Member {
     confirmed: bool,
 }
 
-/// What `dequeued` deliveries said of a head's removal. A destroyed group names a synthetic commit, so what is recorded of
-/// it for the live head says nothing about which head left.
+/// What a queue request uses up. Each tip is the one of `main` in the read that opened it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Allowance {
+    /// Nothing: no eviction of this head is known.
+    Ordinary,
+    /// The pair of the head and this tip, though the entry is ordinary: a removal nobody can place may have been the
+    /// head's conflict eviction, and its delivery still to come.
+    Unplaced(Commit),
+    /// The one re-entry of an evicted head on this tip.
+    Again(Commit),
+}
+
+/// What the last `dequeued` delivery that named a head said. A destroyed group names a synthetic commit and is none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Told {
     Nothing,
-    /// It was removed, without a reason.
+    /// It was removed, without a known reason.
     Removed,
     RemovedFor(&'static str),
 }
 
-impl Told {
-    /// `reason` is the one recorded for the head. A group's `dequeued` and `invalidated` are none of a delivery's.
-    fn of(reason: Option<&str>) -> Self {
-        match known(reason) {
-            Some(reason) => Self::RemovedFor(reason),
-            None if reason.is_some_and(|reason| reason.eq_ignore_ascii_case(UNKNOWN)) => {
-                Self::Removed
-            }
-            None => Self::Nothing,
-        }
-    }
+/// The head Orbit last knew queued.
+#[derive(Debug, Clone, Copy)]
+enum Known<'a> {
+    Nobody,
+    This(&'a Member),
+    Other(&'a str, &'a Member),
 }
 
 /// What the Hub recorded about one head.
 #[derive(Debug, Clone, Copy)]
 struct Records<'a> {
-    /// The head's own membership.
-    member: Option<&'a Member>,
-    /// Whether the recorded membership is another head's.
-    elsewhere: bool,
+    member: Known<'a>,
     told: Told,
     /// Whether GitHub evicted the head for a merge conflict before.
     evicted: bool,
@@ -91,6 +91,8 @@ struct Records<'a> {
 enum Exit {
     /// Nothing shows that this head was in the queue since it last could enter.
     None,
+    /// A removal that may have been this head's conflict eviction, but nothing says whose it was.
+    Unplaced,
     /// It was, and GitHub does not say why it left.
     Unknown,
     /// GitHub's reason, as its `dequeued` delivery spells it.
@@ -123,23 +125,34 @@ fn known(reason: Option<&str>) -> Option<&'static str> {
         .map(|&(_, known)| known)
 }
 
+impl Member {
+    /// The queue events after this membership began. An event past the bounded window is older than everything in it.
+    fn since<'a>(&self, events: &'a [QueueEvent]) -> &'a [QueueEvent] {
+        let seen = events
+            .iter()
+            .position(|event| Some(&event.id) == self.seen.as_ref());
+        &events[seen.map_or(0, |at| at + 1)..]
+    }
+}
+
+fn removals(events: &[QueueEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event.change, QueueChange::Removed { .. }))
+        .count()
+}
+
 /// How `head` last left the queue.
 fn exit(head: &Commit, events: &[QueueEvent], records: Records<'_>) -> Exit {
     let Records {
         member,
-        elsewhere,
         told,
         evicted,
     } = records;
-    let confirmed = member.is_some_and(|member| member.confirmed);
-    // An event past the bounded window is older than everything in it.
-    let since = member.map(|member| {
-        let seen = events
-            .iter()
-            .position(|event| Some(&event.id) == member.seen.as_ref());
-        &events[seen.map_or(0, |at| at + 1)..]
-    });
-    let ended = since.is_some_and(|since| !since.is_empty());
+    let (confirmed, ended) = match member {
+        Known::This(member) => (member.confirmed, !member.since(events).is_empty()),
+        Known::Nobody | Known::Other(..) => (false, false),
+    };
     let last = events.last().map(|event| &event.change);
     let (reason, named) = match last {
         Some(QueueChange::Reopened) => return Exit::None,
@@ -158,22 +171,39 @@ fn exit(head: &Commit, events: &[QueueEvent], records: Records<'_>) -> Exit {
         // The newest removal is older than this membership.
         return Exit::Unknown;
     }
-    // Without a name and any known membership, a delivery that named this head is all there is.
-    let told_only = named.is_none() && !elsewhere && (told != Told::Nothing || evicted);
-    if named != Some(head.as_str()) && !ended && !told_only {
-        // An earlier head's.
-        return Exit::None;
+    if named != Some(head.as_str()) && !ended {
+        let pointed = told != Told::Nothing || (named.is_none() && evicted);
+        if let Known::Other(other, member) = member {
+            // The other head's entry ended with the first removal after it. A later one ended a later entry.
+            let since = removals(member.since(events));
+            let entered = member.confirmed || told == Told::Nothing;
+            if named == Some(other) || (since == 1 && entered) {
+                // A delivery that names this head all the same may be ahead of the events.
+                return match told {
+                    Told::Removed | Told::RemovedFor(CONFLICT) => Exit::Unplaced,
+                    Told::Nothing | Told::RemovedFor(_) => Exit::None,
+                };
+            }
+            if since == 0 && member.confirmed {
+                // Neither that entry's end nor what came after it shows yet.
+                return if pointed { Exit::Unknown } else { Exit::None };
+            }
+        }
+        if !pointed {
+            let conflict = known(reason).is_none_or(|reason| reason == CONFLICT);
+            return if named.is_none() && conflict {
+                Exit::Unplaced
+            } else {
+                Exit::None
+            };
+        }
     }
     if let Some(reason) = known(reason) {
         return Exit::Left(reason);
     }
     // The delivery may be about any removal so far, also one that left the window.
-    let removals = events
-        .iter()
-        .filter(|event| matches!(event.change, QueueChange::Removed { .. }))
-        .count();
     match told {
-        Told::RemovedFor(reason) if removals == 1 && events.len() < QUEUE_EVENTS => {
+        Told::RemovedFor(reason) if removals(events) == 1 && events.len() < QUEUE_EVENTS => {
             Exit::Left(reason)
         }
         _ => Exit::Unknown,
@@ -194,9 +224,11 @@ pub(super) async fn read(
     let pull = id(number)?;
     let events = &live.events;
     let newest = events.last().map(|event| event.id.clone());
-    let (member, elsewhere) = match membership(project, pull).await? {
-        Some((of, member)) if of == head.as_str() => (Some(member), false),
-        other => (None, other.is_some()),
+    let membership = membership(project, pull).await?;
+    let member = match &membership {
+        None => Known::Nobody,
+        Some((of, member)) if of == head.as_str() => Known::This(member),
+        Some((of, member)) => Known::Other(of, member),
     };
     if live.queued {
         let added = events
@@ -206,7 +238,7 @@ pub(super) async fn read(
             .map(|event| event.id.clone());
         // Until GitHub shows this entry, what was newest before the request stays the mark.
         let seen = match member {
-            Some(member) if added.is_none() || added != newest => member.seen,
+            Known::This(member) if added.is_none() || added != newest => member.seen.clone(),
             _ => added,
         };
         let member = Member {
@@ -219,16 +251,12 @@ pub(super) async fn read(
     let recorded = state::read(project, number).await?;
     let noted = recorded.reason_for(head);
     let mut evicted = evicted(project, pull, head).await?;
-    let exit = exit(
-        head,
-        events,
-        Records {
-            member: member.as_ref(),
-            elsewhere,
-            told: Told::of(noted),
-            evicted,
-        },
-    );
+    let records = Records {
+        member,
+        told: told(project, pull, head).await?,
+        evicted,
+    };
+    let exit = exit(head, events, records);
     let shown = events.iter().any(|event| {
         matches!(&event.change, QueueChange::Removed { reason, head: Some(named) }
             if named == head.as_str() && known(reason.as_deref()) == Some(CONFLICT))
@@ -241,7 +269,7 @@ pub(super) async fn read(
         return Err(hold);
     }
     match exit {
-        Exit::None => {}
+        Exit::None | Exit::Unplaced => {}
         Exit::Unknown => return Err(state::dequeue_pending(head)),
         // What the lost, late or still missing delivery would have recorded.
         Exit::Left(reason) => {
@@ -253,21 +281,25 @@ pub(super) async fn read(
             }
         }
     }
-    let again = if evicted {
-        let tip = live
-            .default_tip
+    let tip = || {
+        live.default_tip
             .as_deref()
             .and_then(Commit::parse)
-            .ok_or_else(|| github_error(Error::Response))?;
+            .ok_or_else(|| github_error(Error::Response))
+    };
+    let entry = if evicted {
+        let tip = tip()?;
         if reentered(project, pull, head, &tip).await? {
             return Err(spent(head, &tip));
         }
-        Some(tip)
+        Allowance::Again(tip)
+    } else if exit == Exit::Unplaced {
+        Allowance::Unplaced(tip()?)
     } else {
-        None
+        Allowance::Ordinary
     };
     Ok(Entry::Open(Ticket {
-        again,
+        entry,
         seen: newest,
     }))
 }
@@ -281,7 +313,7 @@ impl Ticket {
     /// Refuses when another pass spent the re-entry first.
     pub(super) async fn claim(self, project: i64, number: u64, head: &Commit) -> HostResult<()> {
         let pull = id(number)?;
-        if let Some(tip) = &self.again {
+        if let Allowance::Unplaced(tip) | Allowance::Again(tip) = &self.entry {
             let claimed = sql("INSERT OR IGNORE INTO task_conflict_reentries
                     (project_id, pull_request, head_sha, base_sha, spent_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)")?
@@ -294,7 +326,7 @@ impl Ticket {
             .await
             .map_err(error)?
                 > 0;
-            if !claimed {
+            if !claimed && matches!(self.entry, Allowance::Again(_)) {
                 return Err(spent(head, tip));
             }
         }
@@ -318,10 +350,33 @@ pub(super) async fn entered(project: i64, number: u64, head: &Commit) -> HostRes
     .await
 }
 
-/// Records the conflict eviction a delivery reports for `head`, unless Orbit last knew another head queued: then GitHub's
-/// events say whose removal it was.
-pub(super) async fn told_conflict(project: i64, number: u64, head: &Commit) -> HostResult<()> {
-    match membership(project, id(number)?).await? {
+/// Records GitHub's `dequeued` delivery that named `head`. A conflict is an eviction of that head at once, unless Orbit last
+/// knew another one queued: then [`read`] places it among GitHub's events first.
+pub(super) async fn dequeued(
+    project: i64,
+    number: u64,
+    head: &Commit,
+    reason: Option<&str>,
+) -> HostResult<()> {
+    let pull = id(number)?;
+    execute(
+        sql(
+            "INSERT INTO task_queue_dequeues (project_id, pull_request, head_sha, reason, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (project_id, pull_request, head_sha) DO UPDATE SET
+                reason = excluded.reason, recorded_at = excluded.recorded_at",
+        )?
+        .bind(project)
+        .bind(pull)
+        .bind(head.as_str())
+        .bind(reason)
+        .bind(now()),
+    )
+    .await?;
+    if known(reason) != Some(CONFLICT) {
+        return Ok(());
+    }
+    match membership(project, pull).await? {
         Some((of, _)) if of != head.as_str() => Ok(()),
         _ => record(project, number, head).await,
     }
@@ -366,6 +421,7 @@ pub(super) async fn forget(project: i64, number: u64) -> HostResult<()> {
     let pull = id(number)?;
     for statement in [
         "DELETE FROM task_queue_memberships WHERE project_id = ?1 AND pull_request = ?2",
+        "DELETE FROM task_queue_dequeues WHERE project_id = ?1 AND pull_request = ?2",
         "DELETE FROM task_conflict_evictions WHERE project_id = ?1 AND pull_request = ?2",
         "DELETE FROM task_conflict_reentries WHERE project_id = ?1 AND pull_request = ?2",
     ] {
@@ -395,6 +451,22 @@ pub(super) fn spent_pair(refusal: &Refusal) -> Option<(&str, &str)> {
         .as_ref()
         .filter(|details| details["reason"] == SPENT)?;
     Some((details["head"].as_str()?, details["base"].as_str()?))
+}
+
+async fn told(project: i64, pull: i64, head: &Commit) -> HostResult<Told> {
+    let row = sql("SELECT reason FROM task_queue_dequeues
+         WHERE project_id = ?1 AND pull_request = ?2 AND head_sha = ?3")?
+    .bind(project)
+    .bind(pull)
+    .bind(head.as_str())
+    .select_one()
+    .await
+    .map_err(error)?;
+    let Some(row) = row else {
+        return Ok(Told::Nothing);
+    };
+    let reason = row.try_get::<Option<String>>(0).map_err(error)?;
+    Ok(known(reason.as_deref()).map_or(Told::Removed, Told::RemovedFor))
 }
 
 /// The head whose membership is recorded, with it.
@@ -542,62 +614,74 @@ mod tests {
             ..queued_after("r1")
         };
         for (case, events, member, told, exit) in [
-            ("nothing happened", vec![], None, Told::Nothing, Exit::None),
+            (
+                "nothing happened",
+                vec![],
+                Known::Nobody,
+                Told::Nothing,
+                Exit::None,
+            ),
             (
                 "named",
                 vec![added("a1"), r(Some(&x))],
-                None,
+                Known::Nobody,
                 Told::Nothing,
                 conflict,
             ),
             (
                 "an earlier head's",
                 vec![added("a1"), r(Some(&y))],
-                None,
+                Known::Nobody,
                 Told::Nothing,
                 Exit::None,
             ),
             (
                 "nobody's",
                 vec![added("a1"), r(None)],
-                None,
+                Known::Nobody,
                 Told::Nothing,
-                Exit::None,
+                Exit::Unplaced,
             ),
             (
                 "known member",
                 vec![added("a1"), r(None)],
-                Some(&known),
+                Known::This(&known),
                 Told::Nothing,
                 conflict,
             ),
-            ("told", vec![r(None)], None, Told::Removed, conflict),
+            (
+                "told",
+                vec![r(None)],
+                Known::Nobody,
+                Told::Removed,
+                conflict,
+            ),
             // The mark left the bounded window, so everything in it is newer.
             (
                 "past the window",
                 vec![r(None)],
-                Some(&known),
+                Known::This(&known),
                 Told::Nothing,
                 conflict,
             ),
             (
                 "not shown yet",
                 vec![added("a1")],
-                Some(&known),
+                Known::This(&known),
                 Told::Nothing,
                 Exit::Unknown,
             ),
             (
                 "no events yet",
                 vec![],
-                None,
+                Known::Nobody,
                 Told::RemovedFor(CONFLICT),
                 Exit::Unknown,
             ),
             (
                 "older than the entry",
                 vec![r(Some(&x))],
-                Some(&old),
+                Known::This(&old),
                 Told::RemovedFor(CONFLICT),
                 Exit::Unknown,
             ),
@@ -605,14 +689,14 @@ mod tests {
             (
                 "never entered",
                 vec![r(Some(&x))],
-                Some(&tried),
+                Known::This(&tried),
                 Told::Nothing,
                 conflict,
             ),
             (
                 "entered after all",
                 vec![r(None), added("a2")],
-                Some(&tried),
+                Known::This(&tried),
                 Told::Nothing,
                 Exit::Unknown,
             ),
@@ -623,35 +707,34 @@ mod tests {
                     added("a2"),
                     removed("r2", Some("MANUAL"), None),
                 ],
-                Some(&tried),
+                Known::This(&tried),
                 Told::RemovedFor(CONFLICT),
                 Exit::Left(state::MANUAL),
             ),
             (
                 "no reason",
                 vec![removed("r1", None, Some(&x))],
-                None,
+                Known::Nobody,
                 Told::Nothing,
                 Exit::Unknown,
             ),
             (
                 "the delivery's reason",
                 vec![removed("r1", None, Some(&x))],
-                None,
+                Known::Nobody,
                 Told::RemovedFor(CONFLICT),
                 conflict,
             ),
             (
                 "reopened",
                 vec![r(Some(&x)), event("o1", QueueChange::Reopened)],
-                Some(&known),
+                Known::This(&known),
                 Told::Nothing,
                 Exit::None,
             ),
         ] {
             let records = Records {
                 member,
-                elsewhere: false,
                 told,
                 evicted: false,
             };
@@ -659,15 +742,14 @@ mod tests {
         }
     }
 
-    /// A delivery does not say which removal it means, and a destroyed group not even which head.
+    /// A delivery does not say which removal it means.
     #[test]
     fn a_delivery_never_explains_a_removal_it_may_not_mean() {
         let x = commit('a');
         let member = queued_after("a2");
-        let exit = |events: &[QueueEvent], member, elsewhere, told| {
+        let exit = |events: &[QueueEvent], member, told| {
             let records = Records {
                 member,
-                elsewhere,
                 told,
                 evicted: true,
             };
@@ -682,27 +764,116 @@ mod tests {
             ]
         };
         for named in [None, Some(&x)] {
-            for reason in [None, Some(UNKNOWN)] {
+            for reason in [None, Some("UNKNOWN_REMOVAL_REASON")] {
                 let events = again(reason, named);
-                assert_eq!(exit(&events, Some(&member), false, late), Exit::Unknown);
+                let unexplained = exit(&events, Known::This(&member), late);
+                assert_eq!(unexplained, Exit::Unknown);
             }
             let events = again(Some(CONFLICT), named);
-            let explained = exit(&events, Some(&member), false, Told::Nothing);
+            let explained = exit(&events, Known::This(&member), Told::Nothing);
             assert_eq!(explained, Exit::Left(CONFLICT));
         }
         // An earlier removal may have left the full window.
         let mut full: Vec<_> = (1..QUEUE_EVENTS).map(|n| added(&format!("b{n}"))).collect();
         full.push(removed("r2", None, Some(&x)));
-        assert_eq!(exit(&full, None, false, late), Exit::Unknown);
-        assert_eq!(exit(&full[1..], None, false, late), Exit::Left(CONFLICT));
+        assert_eq!(exit(&full, Known::Nobody, late), Exit::Unknown);
+        assert_eq!(exit(&full[1..], Known::Nobody, late), Exit::Left(CONFLICT));
+    }
 
-        // Orbit knows another head was queued, so a nameless removal was that one's.
-        let nameless = [removed("r1", Some("MANUAL"), None)];
-        assert_eq!(exit(&nameless, None, true, late), Exit::None);
-        for group in [None, Some("dequeued"), Some("invalidated")] {
-            assert_eq!(Told::of(group), Told::Nothing, "{group:?}");
+    /// Another head Orbit knew queued owns the removal that ended its entry, and none after it.
+    #[test]
+    fn another_heads_membership_owns_only_the_removal_that_ended_it() {
+        let (x, y) = (commit('a'), commit('b'));
+        let known = queued_after("a1");
+        let refused = Member {
+            confirmed: false,
+            ..known.clone()
+        };
+        let conflict = |id, head| removed(id, Some(CONFLICT), head);
+        let own = [added("a1"), conflict("r1", None)];
+        let later = |reason| {
+            [
+                added("a1"),
+                removed("r1", Some("QUEUE_CLEARED"), Some(&y)),
+                added("a2"),
+                removed("r2", reason, None),
+            ]
+        };
+        let told = Told::RemovedFor(CONFLICT);
+        for (case, events, member, told, exit) in [
+            ("its own end", &own[..], &known, Told::Nothing, Exit::None),
+            (
+                "a delivery after a push",
+                &own[..],
+                &known,
+                told,
+                Exit::Unplaced,
+            ),
+            (
+                "its end not shown yet",
+                &own[..1],
+                &known,
+                told,
+                Exit::Unknown,
+            ),
+            (
+                "a later entry",
+                &later(Some(CONFLICT))[..],
+                &known,
+                told,
+                Exit::Left(CONFLICT),
+            ),
+            (
+                "a later entry nobody explains",
+                &later(None)[..],
+                &known,
+                Told::Removed,
+                Exit::Unknown,
+            ),
+            (
+                "a late reason",
+                &later(None)[..],
+                &known,
+                told,
+                Exit::Unknown,
+            ),
+            (
+                "a later entry nobody places",
+                &later(Some(CONFLICT))[..],
+                &known,
+                Told::Nothing,
+                Exit::Unplaced,
+            ),
+            (
+                "a later entry cleared",
+                &later(Some("QUEUE_CLEARED"))[..],
+                &known,
+                Told::Nothing,
+                Exit::None,
+            ),
+            (
+                "named after it",
+                &[added("a1"), conflict("r1", Some(&y))][..],
+                &known,
+                told,
+                Exit::Unplaced,
+            ),
+            // The other head's request may never have entered, so a delivery for this one decides.
+            (
+                "an unanswered request",
+                &own[..],
+                &refused,
+                told,
+                Exit::Left(CONFLICT),
+            ),
+        ] {
+            let records = Records {
+                member: Known::Other(y.as_str(), member),
+                told,
+                evicted: false,
+            };
+            assert_eq!(super::exit(&x, events, records), exit, "{case}");
         }
-        assert_eq!(Told::of(Some("unknown_removal_reason")), Told::Removed);
     }
 
     async fn project() {
@@ -747,7 +918,7 @@ mod tests {
         project().await;
         let (head, tip) = (commit('a'), commit('c'));
         let ticket = || Ticket {
-            again: Some(tip.clone()),
+            entry: Allowance::Again(tip.clone()),
             seen: None,
         };
         record(1, 5, &head).await.unwrap();
