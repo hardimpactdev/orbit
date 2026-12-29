@@ -259,11 +259,13 @@ impl Withheld {
         self.every || !self.rows.is_empty()
     }
 
-    /// The merge queue facts of the pull request node `raw`, which is at `row` of a list page.
-    fn queue(&self, raw: &Value, row: Option<u64>) -> MergeQueue {
+    /// The merge queue facts of the pull request node `raw`, which is at `row` of a list page, and why they are missing.
+    fn queue(&self, raw: &Value, row: Option<u64>) -> (MergeQueue, Option<String>) {
         let withheld =
             self.refused || self.every || row.is_some_and(|row| self.rows.contains(&row));
-        normalize::merge_queue(raw, withheld)
+        let queue = normalize::merge_queue(raw, withheld);
+        let error = (queue == MergeQueue::Missing).then(|| self.why());
+        (queue, error)
     }
 
     /// Why facts are missing.
@@ -419,7 +421,7 @@ fn parse_summary_node(
     repository: &str,
     raw: &Value,
     partial: bool,
-    queue: MergeQueue,
+    (queue, queue_error): (MergeQueue, Option<String>),
     synced_at: DateTime<Utc>,
 ) -> Option<UpsertPullRequest> {
     let number = raw.get("number").and_then(Value::as_i64)?;
@@ -502,6 +504,7 @@ fn parse_summary_node(
             .and_then(Value::as_str)
             .map(str::to_owned),
         queue,
+        queue_error,
         additions: raw.get("additions").and_then(Value::as_i64).unwrap_or(0),
         deletions: raw.get("deletions").and_then(Value::as_i64).unwrap_or(0),
         changed_files: raw.get("changedFiles").and_then(Value::as_i64).unwrap_or(0),
@@ -524,17 +527,10 @@ pub struct ListSyncPage {
     pub repository: String,
     pub items: Vec<UpsertPullRequest>,
     pub next_cursor: Option<String>,
-    /// Why the merge queue facts of an item are missing, when they are.
-    pub queue_error: Option<String>,
-}
-
-/// One pull request returned by [`fetch_pr_summary`].
-#[derive(Debug)]
-pub struct PrSummary {
-    pub item: UpsertPullRequest,
-    pub installation_id: i64,
-    /// Why its merge queue facts are missing, when they are.
-    pub queue_error: Option<String>,
+    /// The installation does not grant the merge queue, so asking again soon is pointless.
+    pub queue_refused: bool,
+    /// Why GitHub left pull requests out of `items`, when it did. One that is not on the page may still be open.
+    pub gap: Option<String>,
 }
 
 /// Parameters for fetching one page of viewer-free PR summaries.
@@ -597,9 +593,7 @@ pub async fn fetch_repository_list_page(
         })?;
     // An error in a field that is never null takes the whole pull request with it. A page with such a gap must not look
     // like one that the pull request left.
-    if withheld.failed() && nodes(prs).iter().any(Value::is_null) {
-        return Err(PrReadError::MergeQueue(withheld.why()));
-    }
+    let gap = (withheld.failed() && nodes(prs).iter().any(Value::is_null)).then(|| withheld.why());
     let items: Vec<UpsertPullRequest> = (0..)
         .zip(nodes(prs))
         .filter_map(|(row, node)| {
@@ -614,10 +608,6 @@ pub async fn fetch_repository_list_page(
             )
         })
         .collect();
-    let queue_error = items
-        .iter()
-        .any(|item| item.queue == MergeQueue::Missing)
-        .then(|| withheld.why());
     let next_cursor = cursor(prs).as_str().map(str::to_owned);
     Ok(ListSyncPage {
         installation_id,
@@ -625,12 +615,13 @@ pub async fn fetch_repository_list_page(
         repository: canonical_repo,
         items,
         next_cursor,
-        queue_error,
+        queue_refused: withheld.refused,
+        gap,
     })
 }
 
 /// Fetches one authoritative pull request summary using the installation token. A merge queue that GitHub failed to tell
-/// fails the read, which can succeed later. One that the installation does not grant is only reported.
+/// fails the read, which can succeed later. One that the installation does not grant is only reported with the pull request.
 pub async fn fetch_pr_summary(
     read_cache: &ReadCache,
     api: &str,
@@ -638,7 +629,7 @@ pub async fn fetch_pr_summary(
     repository: &Repository,
     number: i64,
     now: DateTime<Utc>,
-) -> Result<PrSummary, PrReadError> {
+) -> Result<(UpsertPullRequest, i64), PrReadError> {
     let vars = json!({
         "owner": repository.owner,
         "name": repository.name,
@@ -676,8 +667,7 @@ pub async fn fetch_pr_summary(
         .filter(|v| !v.is_null())
         .ok_or_else(|| PrReadError::NotFound(format!("Pull request #{number} not found.")))?;
     let queue = withheld.queue(pr_node, None);
-    let queue_error = (queue == MergeQueue::Missing).then(|| withheld.why());
-    if let Some(error) = &queue_error
+    if let (_, Some(error)) = &queue
         && !withheld.refused
     {
         return Err(PrReadError::MergeQueue(error.clone()));
@@ -692,11 +682,7 @@ pub async fn fetch_pr_summary(
         now,
     )
     .ok_or_else(|| PrReadError::Unavailable("Incomplete pull request summary.".into()))?;
-    Ok(PrSummary {
-        item,
-        installation_id,
-        queue_error,
-    })
+    Ok((item, installation_id))
 }
 
 /// Normalizes a GitHub GraphQL `OrbitInstallationPrDetail` payload into Conn's canonical flat
@@ -929,7 +915,7 @@ pub async fn fetch_pr_detail(
         )
         .await?;
         let mut detail = normalize_pr_detail(project_id, repository, &data, number)?;
-        let queue = withheld.queue(&data["repository"]["pullRequest"], None);
+        let (queue, _) = withheld.queue(&data["repository"]["pullRequest"], None);
         let Some(queued) = queue.is_queued() else {
             return Err(PrReadError::MergeQueue(withheld.why()));
         };

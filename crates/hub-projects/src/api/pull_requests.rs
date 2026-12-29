@@ -27,7 +27,7 @@ use crate::db::{
 use crate::github::{
     Repository,
     pull_requests::{
-        DiffParams, FileContentsParams, PrReadError, PrSummary, apply_viewer_login_to_activity,
+        DiffParams, FileContentsParams, PrReadError, apply_viewer_login_to_activity,
         fetch_pr_activity, fetch_pr_detail, fetch_pr_diff, fetch_pr_file_contents,
         fetch_pr_summary,
         observe::PrObserver,
@@ -298,6 +298,11 @@ async fn lookup(
     let canonical = format!("{}/{}", repo.owner, repo.name);
 
     if let Some(mut entry) = store::find_by_repository_and_number(&canonical, query.number).await? {
+        // Unlike the list, the answer has no notice that its merge queue facts are missing or old.
+        let project_id = entry.project_id.parse().unwrap_or_default();
+        if let Some(error) = store::queue_error(project_id, entry.number).await? {
+            return Err(map_pr_error(PrReadError::MergeQueue(error)));
+        }
         link_tasks(std::slice::from_mut(&mut entry)).await;
         return Ok(data(HubPullRequestLookupResponse { entry }));
     }
@@ -314,11 +319,7 @@ async fn lookup(
     };
 
     let now = Utc::now();
-    let PrSummary {
-        item,
-        installation_id,
-        queue_error,
-    } = fetch_pr_summary(
+    let (item, installation_id) = fetch_pr_summary(
         &read_cache,
         state.github_api.as_ref(),
         project_id,
@@ -329,7 +330,7 @@ async fn lookup(
     .await
     .map_err(map_pr_error)?;
     // Nothing older is known to answer with, and a stored row would hide the failure from the next lookup.
-    if let Some(error) = queue_error {
+    if let Some(error) = item.queue_error {
         return Err(map_pr_error(PrReadError::MergeQueue(error)));
     }
 

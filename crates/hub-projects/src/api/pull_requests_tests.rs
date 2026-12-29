@@ -81,6 +81,7 @@ fn sample_pr(
         },
         mergeability: Some("mergeable".to_owned()),
         queue: MergeQueue::Out,
+        queue_error: None,
         additions: 12,
         deletions: 3,
         changed_files: 2,

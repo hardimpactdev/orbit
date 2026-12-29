@@ -954,14 +954,26 @@ async fn queue_fields_round_trip(app: Application) {
         (status, res)
     };
     let lookup = "/lookup?repository=acme/shop&number=12";
+    // The facts and the sync status of the list. The lookup agrees, or it fails while the last read could not tell.
     let listed = async || {
         github.sent();
         let (_, mut list) = get("").await;
-        let (_, mut found) = get(lookup).await;
-        assert_eq!(github.sent(), [], "a stored entry asks GitHub nothing");
         let entry = list["data"]["entries"][0].take();
-        assert_eq!(found["data"]["entry"].take(), entry);
-        (queue_facts(&entry), list["data"]["sync"].take())
+        let sync = list["data"]["sync"].take();
+        for _ in 0..2 {
+            let (status, mut found) = get(lookup).await;
+            if sync["degraded"] == true {
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{found}");
+                assert_eq!(found["error"]["code"], "github.unavailable");
+                let reason = found["error"]["message"].as_str().unwrap();
+                assert!(sync["notice"].as_str().unwrap().contains(reason), "{sync}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{found}");
+                assert_eq!(found["data"]["entry"].take(), entry);
+            }
+        }
+        assert_eq!(github.sent(), [], "a stored entry asks GitHub nothing");
+        (queue_facts(&entry), sync)
     };
     let queued = |position: i64| [Some(json!(true)), Some(json!(position))];
 
@@ -1029,6 +1041,75 @@ async fn queue_fields_round_trip(app: Application) {
     let (entry, sync) = listed().await;
     assert_eq!(entry, [Some(json!(false)), None]);
     assert_eq!(sync["degraded"], false, "{sync}");
+}
+
+/// The first background read of a pull request already fails to tell its place. The row exists then, and nothing in it says
+/// more than one stored before the Hub knew merge queues, but its lookup must not pass for a healthy one.
+#[laravel::test(app = crate::app::testing)]
+async fn a_lookup_tells_a_failed_first_read_from_an_unread_row(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let observer = app.resolve::<PrObserver>().await;
+    let lookup = async || {
+        let uri = "/api/v1/pull-requests/lookup?repository=acme/shop&number=12";
+        github.sent();
+        let (status, res) = call(&s, Method::GET, uri, None).await;
+        assert_no_secret(&res.to_string());
+        assert_eq!(github.sent(), [], "the row answers");
+        (status, res)
+    };
+    let sync = async || {
+        app.resolve::<ReadCache>().await.clear();
+        observer.refresh_all();
+        drain(&app, &s).await;
+        let (_, mut list) = call(&s, Method::GET, "/api/v1/pull-requests", None).await;
+        assert_eq!(list["data"]["entries"].as_array().unwrap().len(), 1);
+        list["data"]["sync"].take()
+    };
+    let forget = async || {
+        crate::db::pull_requests::purge_project(github.project.id)
+            .await
+            .unwrap();
+    };
+    github.queue(Some(2));
+    for refused in [true, false] {
+        forget().await;
+        let reason = if refused {
+            github.ungrant(Some("merge_queues"));
+            "merge_queues: read"
+        } else {
+            github.withhold_queue(Some("Queue backend timed out".into()));
+            "Queue backend timed out"
+        };
+        assert_eq!(sync().await["degraded"], true, "{reason}");
+        for _ in 0..2 {
+            let (status, res) = lookup().await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+            assert_eq!(res["error"]["code"], "github.unavailable");
+            let message = res["error"]["message"].as_str().unwrap();
+            assert!(message.contains(reason), "{message}");
+        }
+
+        github.ungrant(None);
+        github.withhold_queue(None);
+        assert_eq!(sync().await["degraded"], false, "{reason}");
+        let (status, res) = lookup().await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        let expected = [Some(json!(true)), Some(json!(2))];
+        assert_eq!(queue_facts(&res["data"]["entry"]), expected);
+    }
+
+    // As the migration leaves a row.
+    crate::db::sql(
+        "UPDATE pull_requests SET in_merge_queue = NULL, merge_queue_position = NULL, merge_queue_error = NULL",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let (status, res) = lookup().await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(queue_facts(&res["data"]["entry"]), [None, None]);
 }
 
 /// Only the reads that show the merge queue ask for it.
