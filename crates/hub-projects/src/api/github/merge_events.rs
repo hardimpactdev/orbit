@@ -207,16 +207,19 @@ struct MergeGroup {
 
 impl MergeGroup {
     fn pull_number(&self) -> Option<u64> {
-        // The group head is synthetic. Use the queue ref to find its PR, then read the live PR head.
-        let base = self.base_ref.strip_prefix("refs/heads/")?;
-        let queue_ref = self
-            .head_ref
-            .strip_prefix("refs/heads/gh-readonly-queue/")?;
-        let (branch, entry) = queue_ref.rsplit_once("/pr-")?;
-        let (number, _) = entry.split_once('-')?;
-        (branch == base).then_some(())?;
-        number.parse().ok()
+        queued_pull(&self.head_ref, &self.base_ref)
     }
+}
+
+/// The pull request of the merge group at `head_ref`. The group head is synthetic: use the queue ref to find its PR, then
+/// read the live PR head.
+pub(super) fn queued_pull(head_ref: &str, base_ref: &str) -> Option<u64> {
+    let base = base_ref.strip_prefix("refs/heads/")?;
+    let queue_ref = head_ref.strip_prefix("refs/heads/gh-readonly-queue/")?;
+    let (branch, entry) = queue_ref.rsplit_once("/pr-")?;
+    let (number, _) = entry.split_once('-')?;
+    (branch == base).then_some(())?;
+    number.parse().ok()
 }
 
 /// The pull request a person, not a bot, changed by hand on GitHub: converted to a draft, marked ready for review,

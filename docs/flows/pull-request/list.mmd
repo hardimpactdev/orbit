@@ -27,4 +27,6 @@ sequenceDiagram
   %%> Reads:
   %%> - never asks GitHub; `checksState` and `checkCounts` are as fresh as the last observation
   %%> - leaves out `checksState`, `checkCounts` and `task` when they are unknown
+  %%> - `isInMergeQueue` and `mergeQueuePosition` are GitHub's, for every PR with or without a task; both are left out until they were read once, and the position also when the PR is not queued
+  %%> - `sync` is degraded with a notice while GitHub withholds merge queue facts; the last known ones stay
   G-->>C: 200 Pull request list<br/>entries · truncated · nextCursor · sync

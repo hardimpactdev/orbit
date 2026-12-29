@@ -1244,9 +1244,11 @@ async fn peer_addresses_follow_the_tickets_and_get_a_number_of_their_own(app: Ap
         (vec!["10.44.0.1".into()], 2),
         "nobody is on its LAN"
     );
-    // It is the other node's address that changes, in no Cluster of `a`.
+    // It is the other node's address that changes, in no Cluster of `a`. The new number for `a` waits for its queue.
+    let queue = Queue::enter(state, "a").await.unwrap();
     lan("b", 11).await;
     assert!(numbered("a").await.stale, "no node is in sync meanwhile");
+    drop(queue);
     let both = vec!["10.44.0.1".to_owned(), "192.168.6.10".into()];
     assert_eq!(named().await, (both.clone(), 3));
     assert_eq!(named().await, (both, 3), "a repeat");
@@ -1316,8 +1318,11 @@ async fn a_node_nobody_could_reach_is_told_its_first_address(app: Application) {
     db::insert_node("b", "203.0.113.8", &[], Utc::now())
         .await
         .unwrap();
+    // The new number for `a` waits for its queue.
+    let queue = Queue::enter(state, "a").await.unwrap();
     db::node_settings::set_lan_ip("b", ip(11)).await.unwrap();
     assert!(numbered("a").await.stale);
+    drop(queue);
     reports(state, "a").await;
     let after = numbered("a").await;
     assert_eq!(

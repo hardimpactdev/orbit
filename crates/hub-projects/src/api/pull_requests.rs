@@ -169,7 +169,7 @@ fn map_pr_error(error: PrReadError) -> ApiError {
             "github.rate_limited",
             "GitHub API rate limit reached; retry shortly.",
         ),
-        PrReadError::Unavailable(msg) => {
+        PrReadError::Unavailable(msg) | PrReadError::MergeQueue(msg) => {
             ApiError::new(StatusCode::BAD_GATEWAY, "github.unavailable", msg)
         }
     }
@@ -298,6 +298,11 @@ async fn lookup(
     let canonical = format!("{}/{}", repo.owner, repo.name);
 
     if let Some(mut entry) = store::find_by_repository_and_number(&canonical, query.number).await? {
+        // Unlike the list, the answer has no notice that its merge queue facts are missing or old.
+        let project_id = entry.project_id.parse().unwrap_or_default();
+        if let Some(error) = store::queue_error(project_id, entry.number).await? {
+            return Err(map_pr_error(PrReadError::MergeQueue(error)));
+        }
         link_tasks(std::slice::from_mut(&mut entry)).await;
         return Ok(data(HubPullRequestLookupResponse { entry }));
     }
@@ -324,6 +329,10 @@ async fn lookup(
     )
     .await
     .map_err(map_pr_error)?;
+    // Nothing older is known to answer with, and a stored row would hide the failure from the next lookup.
+    if let Some(error) = item.queue_error {
+        return Err(map_pr_error(PrReadError::MergeQueue(error)));
+    }
 
     store::upsert_source(&PrSource {
         project_id,

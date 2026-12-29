@@ -24,7 +24,10 @@ sequenceDiagram
     %%> Token, read-only for the one repository:
     %%> - diff of the pull request: `pull_requests`
     %%> - activity, diff of one commit, and file contents: `pull_requests` and `contents`
-    %%> - detail: `pull_requests`, `contents`, `checks`, `statuses` and `actions`
+    %%> - detail: `pull_requests`, `merge_queues`, `contents`, `checks`, `statuses` and `actions`
+    %%> Detail:
+    %%> - `isInMergeQueue` and `mergeQueuePosition` as in the list
+    %%> - an open PR whose merge queue facts GitHub refuses or withholds answers `502`, never "not queued"
     opt detail or activity for a caller with GitHub write access
       G->>GH: Reuse or fetch what only this GitHub user sees<br/>permissions · reactions
       %%> - cached apart from the shared views and per user token, never the token itself
