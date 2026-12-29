@@ -16,7 +16,7 @@ use super::{
     Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, admissible, admission_queue, auto_merge,
     auto_merge_enabled, auto_merge_projects, check_direct_merge_base, ci_not_green,
     clear_merge_refused, conflicted, connected_repository, default_branch, dependency_group,
-    direct_merge, eligible_with, enqueue, flag_merge_refused, github_error,
+    direct_merge, eligible_with, enqueue, eviction, flag_merge_refused, github_error,
     is_permanent_merge_refusal_code, orbit, outside_author, outside_task, queue_state,
     red_ci::{Checked, Early, Red, RedCi, TrustedReviewers},
     resolve_services, state,
@@ -222,11 +222,20 @@ async fn concerned(
             if default_branch(host, project).await?.as_deref() != Some(branch.as_str()) {
                 return Ok((Vec::new(), Vec::new()));
             }
+            // A moved `main` also decides again about a pull request without a task that a merge conflict evicted.
+            let mut standalone = Vec::new();
+            if orbit::names(host, project).await? {
+                for number in eviction::pulls(project).await? {
+                    if unpublished(reviews, project, number).await? {
+                        standalone.push(number);
+                    }
+                }
+            }
             (
                 reviews
                     .published_tasks(project, TaskPublicationMatch::Any)
                     .await?,
-                Vec::new(),
+                standalone,
             )
         }
         _ => (Vec::new(), Vec::new()),
@@ -285,12 +294,20 @@ async fn record(
             reason,
         } if numbers().next().is_some() => {
             state::record_dequeue(project, *number, head, reason.as_deref()).await?;
+            if orbit::names(host, project).await? {
+                eviction::dequeued(project, *number, head, reason.as_deref()).await?;
+            }
         }
         MergeEvent::MergeGroupDestroyed {
             number,
             group,
             reason,
         } if numbers().next().is_some() && reason.as_deref() != Some("merged") => {
+            if let Some(group) = group
+                && orbit::names(host, project).await?
+            {
+                eviction::group(project, *number, group).await?;
+            }
             // The group's head is synthetic: the pull request's own head is read live.
             let repository = match connected_repository(host, project).await {
                 Err(refusal) if IDLE.contains(&refusal.code) => return Ok(()),
@@ -1783,7 +1800,13 @@ pub(super) async fn standalone_admissible(
 
 /// Refuses while a dequeue or a refused request holds `head`.
 pub(super) async fn unheld(repository: &Repository, number: u64, head: &Commit) -> HostResult<()> {
-    match state::read(repository.project, number).await?.hold(head) {
+    let recorded = state::read(repository.project, number).await?;
+    let hold = if is_orbit(&repository.name) {
+        recorded.settled_hold(head)
+    } else {
+        recorded.hold(head)
+    };
+    match hold {
         Some(hold) => Err(hold),
         None => Ok(()),
     }
@@ -1812,6 +1835,17 @@ fn standalone_refused(repository: &Repository, number: u64, refusal: Refusal) ->
         return Err(refusal);
     }
     let (project, code) = (repository.project, refusal.code);
+    if let Some((head, base)) = eviction::spent_pair(&refusal) {
+        tracing::warn!(
+            project,
+            pr = number,
+            head,
+            base,
+            code,
+            "A merge conflict evicted the pull request again; it waits for a new head or a newer main"
+        );
+        return Ok(false);
+    }
     if code == orbit::UNREAD {
         tracing::warn!(
             project,
@@ -1852,7 +1886,9 @@ async fn enqueue_standalone(
     let (project, pr) = (repository.project, pull.number);
     let gate = orbit::Gate::Standalone { reviews };
     match enqueue(host, repository, pull, head.clone(), gate).await {
-        Err(refusal) if refusal.code == orbit::UNREAD => {
+        Err(refusal)
+            if refusal.code == orbit::UNREAD || eviction::spent_pair(&refusal).is_some() =>
+        {
             standalone_refused(repository, pr, refusal)
         }
         Ok(()) => {
