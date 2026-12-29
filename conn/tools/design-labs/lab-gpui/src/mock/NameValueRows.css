@@ -1,0 +1,72 @@
+/* Every row is a bar's container, `--control-inset` from the sides and from the next one. */
+.name-value-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--control-inset);
+}
+.name-value-row.name-value-row {
+  gap: 8px;
+  /* 10px before the box, 2px after the button, the line included. */
+  padding: 0 1px 0 calc(var(--field-pad) - 1px);
+}
+.name-value-row:has(> input:focus) {
+  outline: 1px solid var(--native-focus);
+}
+.name-value-row > input:not([type="checkbox"]) {
+  flex: 1;
+  width: 0;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--ink);
+  font: 12px/20px "SF Mono", ui-monospace, Menlo, monospace;
+  text-overflow: ellipsis;
+}
+.name-value-row > input[data-field="name"] {
+  flex: 0 0 40%;
+}
+.name-value-row > input::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+.name-value-row > input[data-off] {
+  color: color-mix(in srgb, var(--muted) 75%, transparent);
+}
+/* Two of them stand as close as in a bar's container. */
+.name-value-row > button + button {
+  margin-left: -6px;
+}
+/* Its place is always there; it shows while the row is hovered or has the focus. */
+.name-value-row > button {
+  display: grid;
+  flex: none;
+  place-content: center;
+  width: var(--control-inner);
+  height: var(--control-inner);
+  padding: 0;
+  border-radius: var(--control-inner-corner);
+  color: var(--muted);
+  opacity: 0;
+}
+.name-value-row:is(:hover, :focus-within) > button {
+  opacity: 1;
+}
+.name-value-row > button:is(:hover, :focus-visible) {
+  background: color-mix(in oklab, var(--raised) 88%, var(--ink));
+  color: var(--ink);
+}
+.name-value-row > button > .icon {
+  width: 16px;
+  height: 16px;
+}
+/* One quiet line, as high as the text of a first row. */
+.panel .name-value-empty {
+  margin: 0;
+  padding: 4px 8px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+}

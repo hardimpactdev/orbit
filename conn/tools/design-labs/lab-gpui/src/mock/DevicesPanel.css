@@ -3,13 +3,16 @@
    Layout rules (one grid for every state):
    - Spacing scale 4 / 8 / 12 / 16 / 24. Panel gutter 16; content column max 576 (native
      `max_w(576)`), so toolbar, banners and list share one left and right edge at every width.
+     The list, its Needs Xcode state and the manage page instead run `--control-inset` from the
+     panel's edges at any width, as their bar does: 16px card corners, 12px between groups, 4px
+     under a heading, and 44px rows (6 + 16/16 two-line copy beside a 32 tile + 6).
    - Vertical rhythm: 16 from the toolbar or panel top to the first block, 8 between banners,
      8 from a section header to its card, 24 between sections.
    - Cards: 12 radius, 1px hairline, 12 inner padding. Rows: min 56 tall (10 + 20/16 two-line
      copy + 10) or 44 for one line, 32 tile, 12 tile-to-text gap, so row text starts 56 into
      every card; settings under a switch indent another 24.
-   - Controls: 32 toolbar (`chrome::toolbar_group`), 28 rows and cards (`styled_button`),
-     24 in section headers and banners (`icon_button`). Trailing controls end on the content edge
+   - Controls: the bar's containers in rows and over them (`PanelBarGroup`), 28 for buttons with words,
+     24 in banners (`icon_button`). No button is fully rounded. Trailing controls end on the content edge
      and center on the first text line.
    - Type: 16/24 semibold page title, 14/20 semibold toolbar and section titles, 13/20 medium row
      titles and body, 12/16 secondary. Inline title + meta + status share one baseline, 8 apart.
@@ -25,11 +28,18 @@
   --dev-inline: max(var(--dev-gutter), calc((100% - var(--dev-content-max)) / 2));
   --dev-pad: 12px;
   --dev-tile-size: 32px;
+  /* In the list a tile stands this far inside its card, and its corners run parallel to the card's. */
+  --dev-tile-inset: 6px;
+  --dev-tile-corner: calc(var(--dev-card-radius) - var(--dev-tile-inset));
+  --dev-tile-mac: light-dark(var(--ink), #fff);
+  --dev-tile-mac-mark: light-dark(#fff, var(--bg));
+  --dev-tile-ios: light-dark(#1b4ed8, #346bf1);
+  --dev-tile-android: #1fa862;
   --dev-text-x: calc(var(--dev-pad) + var(--dev-tile-size) + 12px);
-  --dev-card-radius: 12px;
+  /* A group card's corner runs parallel to those of what stands inside it, tiles and buttons alike. */
+  --dev-card-radius: calc(var(--control-corner) + var(--dev-tile-inset));
   --dev-field-radius: 8px;
   --dev-pill: 9999px;
-  --dev-rail-width: 56px;
 
   /* Surfaces (dark): conn-theme `shell_*` derivations from the sidebar and foreground. */
   --dev-bg: var(--bg);
@@ -132,8 +142,7 @@
   white-space: nowrap;
 }
 
-.dev-anchor,
-.dev-rail-anchor {
+.dev-anchor {
   position: relative;
 }
 
@@ -151,7 +160,7 @@
   flex: none;
   height: var(--h);
   padding: 0 10px;
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-corner);
   border: 1px solid var(--dev-control-border);
   background: var(--dev-control);
   color: var(--dev-text);
@@ -192,6 +201,7 @@
 
 .dev-btn[data-size="sm"] {
   --h: 24px;
+  border-radius: var(--control-inner-corner);
   padding: 0 8px;
   gap: 4px;
 }
@@ -238,7 +248,7 @@
   gap: 2px;
   height: var(--h);
   padding: 0 var(--inset);
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-corner);
   border: 1px solid var(--dev-control-border);
   background: var(--dev-control);
   color: var(--dev-text);
@@ -250,8 +260,10 @@
 }
 
 .dev-btn-group > :is(.dev-btn, .dev-icon-btn) {
-  --h: calc(var(--h) - 2px - 2 * var(--inset));
-  height: var(--h);
+  align-self: stretch;
+  height: auto;
+  margin-block: var(--inset);
+  border-radius: var(--control-inner-corner);
 }
 
 .dev-btn-group > .dev-btn {
@@ -270,10 +282,6 @@
   line-height: 20px;
 }
 
-.dev-btn-group > .dev-icon-btn {
-  width: var(--h);
-}
-
 .dev-icon-btn {
   display: inline-flex;
   align-items: center;
@@ -281,7 +289,7 @@
   flex: none;
   width: 24px;
   height: 24px;
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-inner-corner);
   color: var(--dev-muted);
   background: transparent;
   cursor: pointer;
@@ -399,7 +407,7 @@
   gap: 2px;
   height: var(--h);
   padding: 0 2px;
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-corner);
   border: 1px solid var(--dev-control-border);
   background: var(--dev-seg-track);
 }
@@ -411,7 +419,7 @@
   gap: 6px;
   height: calc(var(--h) - 6px);
   padding: 0 10px;
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-inner-corner);
   font-size: 12px;
   line-height: 16px;
   font-weight: 500;
@@ -455,49 +463,6 @@
 
 .dev-input:focus {
   border-color: var(--native-focus, var(--ink));
-}
-
-.dev-select-wrap {
-  position: relative;
-  flex: none;
-}
-
-.dev-select-trigger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 112px;
-  height: 28px;
-  padding: 0 10px 0 12px;
-  border-radius: var(--dev-pill);
-  background: var(--dev-control);
-  border: 1px solid var(--dev-control-border);
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--dev-text);
-  cursor: pointer;
-}
-
-.dev-select-trigger[data-placeholder="true"] {
-  color: var(--dev-muted);
-}
-
-.dev-select-trigger:hover:not(:disabled) {
-  background: var(--dev-control-hover);
-}
-
-.dev-select-trigger span:first-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dev-select-trigger .icon {
-  width: 12px;
-  height: 12px;
-  color: var(--dev-muted);
 }
 
 /* ── Menus and popovers (`ui.rs` device_dropdown_menu) ────────────────────────────────── */
@@ -722,6 +687,12 @@
   color: var(--dev-tone, var(--dev-muted));
 }
 
+/* A normal state reads as any second line does; only a problem has a colour. A dot alone keeps its own. */
+.dev-status:not([data-dot-only]):is([data-tone="success"], [data-tone="muted"]) {
+  color: var(--dev-muted);
+  font-weight: 400;
+}
+
 /* The label carries the baseline, so a status lines up with the text it follows. */
 .dev-status > :not(.dev-dot) {
   align-self: baseline;
@@ -881,6 +852,15 @@
   color: var(--dev-text);
 }
 
+/* Over rows with actions, a heading's buttons stand in their column: inside the card's line and padding. The
+   bare icon, as ⋯ or Refresh, is 24px, so its middle stands under that of a 28px square. */
+.dev-section-head[data-column] > .dev-section-actions {
+  margin-right: calc(var(--dev-pad) + 1px);
+}
+.dev-section-head[data-column] > .dev-section-actions > :is(.dev-anchor, .dev-icon-btn) {
+  margin-right: 2px;
+}
+
 .dev-section-actions {
   display: flex;
   flex-wrap: wrap;
@@ -902,11 +882,6 @@
   border: 1px solid var(--dev-card-border);
   background: var(--dev-card);
   text-align: left;
-}
-
-.dev-card[data-variant="dashed"] {
-  border-style: dashed;
-  background: transparent;
 }
 
 .dev-row,
@@ -991,16 +966,20 @@
   background: var(--dev-highlight);
 }
 
+/* A tile is filled and its mark stands out of it. What it shows says the colour (`data-kind`): a Mac or a screen
+   white, dark ink in light where white would not show on the card; iPhone and iPad the lab's blue; Android its
+   green, deep enough (3.1:1) for a white robot. A problem (`data-tone`) has its own colour. */
 .dev-tile {
+  --dev-tile-fill: var(--dev-muted);
   display: flex;
   align-items: center;
   justify-content: center;
   flex: none;
   width: var(--dev-tile-size);
   height: var(--dev-tile-size);
-  border-radius: 8px;
-  border: 1px solid var(--dev-card-border);
-  color: var(--dev-muted);
+  border-radius: var(--dev-tile-corner);
+  background: var(--dev-tile-fill);
+  color: var(--dev-card);
 }
 
 .dev-tile .icon {
@@ -1009,14 +988,32 @@
 }
 
 .dev-tile[data-tone] {
-  color: var(--dev-tone);
+  --dev-tile-fill: var(--dev-tone);
+}
+.dev-tile[data-kind="mac"] {
+  --dev-tile-fill: var(--dev-tile-mac);
+  color: var(--dev-tile-mac-mark);
+}
+.dev-tile:is([data-kind="ios"], [data-kind="android"]) {
+  color: #fff;
+}
+.dev-tile[data-kind="ios"] {
+  --dev-tile-fill: var(--dev-tile-ios);
+}
+.dev-tile[data-kind="android"] {
+  --dev-tile-fill: var(--dev-tile-android);
+}
+
+/* Apple's and Android's marks carry their weight under their middle: half a pixel up, they look centred. */
+.dev-tile .icon:is([data-glyph="apple"], [data-glyph="android"]) {
+  translate: 0 -0.5px;
 }
 
 .dev-tile[data-size="lg"] {
   width: 48px;
   height: 48px;
-  border-radius: 12px;
-  background: var(--dev-card);
+  /* In no card: a control's corner less the inset, in the proportion of its size, 48 to a row's 32. */
+  border-radius: calc((var(--control-corner) - var(--dev-tile-inset)) * 1.5);
 }
 
 .dev-tile[data-size="lg"] .icon {
@@ -1136,23 +1133,8 @@
   height: 12px;
 }
 
-.dev-avail-item[data-ok="true"] .icon {
-  color: var(--dev-success);
-}
-
-.dev-versions {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: 6px;
-  white-space: normal;
-}
-
-.dev-versions > span {
-  white-space: nowrap;
-}
-
-.dev-versions > span:not(:last-child)::after {
-  content: " ·";
+.dev-avail-item:not([data-ok]) {
+  color: var(--dev-warning);
 }
 
 /* Prose inside a card row (needs-xcode): title, body and numbered steps on one text edge. */
@@ -1568,15 +1550,6 @@
   color: var(--dev-muted);
 }
 
-.dev-screen-area {
-  position: relative;
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  width: 100%;
-}
-
 .dev-viewport {
   position: relative;
   display: flex;
@@ -1586,7 +1559,7 @@
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  padding: var(--dev-gutter) calc(var(--dev-rail-width) + 8px) var(--dev-gutter) var(--dev-gutter);
+  padding: var(--dev-gutter);
 }
 
 .dev-viewport[data-annotating="true"] {
@@ -1639,76 +1612,20 @@
 .dev-stream-overlay {
   position: absolute;
   inset: 0;
-  right: var(--dev-rail-width);
   display: flex;
   background: var(--dev-bg);
 }
 
-/* Floating controls rail (`workspace.rs` render_controls_rail) */
-
-.dev-rail-wrap {
+/* The banner over the screen while input is lost (`workspace.rs`). */
+.dev-input-banner {
   position: absolute;
-  top: 0;
-  bottom: 0;
-  right: 0;
-  width: var(--dev-rail-width);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 12px 8px 12px 0;
-  pointer-events: none;
-}
-
-.dev-rail-pill {
-  pointer-events: auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--dev-pill);
-  border: 1px solid var(--dev-control-border);
-  background: var(--dev-control);
-}
-
-.dev-rail-divider {
-  width: 16px;
-  height: 1px;
-  margin: 4px 0;
-  flex: none;
-  background: var(--dev-control-border);
-}
-
-.dev-rail-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--dev-pill);
+  bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--native-canvas) 85%, transparent);
+  font-size: 12px;
+  line-height: 16px;
   color: var(--dev-muted);
-  cursor: pointer;
-}
-
-.dev-rail-btn:hover:not(:disabled) {
-  background: var(--dev-highlight);
-  color: var(--dev-text);
-}
-
-.dev-rail-btn[aria-pressed="true"] {
-  background: var(--dev-seg-selected);
-  color: var(--dev-text);
-}
-
-.dev-rail-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.dev-rail-btn .icon {
-  width: 16px;
-  height: 16px;
 }
 
 .dev-rail-badge {
@@ -1731,8 +1648,8 @@
 
 .dev-ann-popover {
   position: absolute;
-  top: 0;
-  right: 36px;
+  top: calc(100% + 4px);
+  right: 0;
   z-index: 20;
   width: 264px;
   padding: 12px;
@@ -1790,36 +1707,8 @@
   flex: none;
   height: 100%;
   min-height: 0;
-  border-left: 1px solid var(--dev-card-border);
-  background: var(--dev-card);
-}
-
-.dev-tools-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 49px;
-  flex: none;
-  padding: 8px 12px 8px var(--dev-gutter);
-  border-bottom: 1px solid var(--dev-divider);
-}
-
-.dev-tools-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 600;
-  color: var(--dev-text);
-}
-
-.dev-tools-title .icon {
-  width: 16px;
-  height: 16px;
-  color: var(--dev-muted);
+  border-left: 1px solid var(--list-line);
+  background: var(--dev-bg);
 }
 
 .dev-tools-scroll {
@@ -1833,7 +1722,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 12px var(--dev-gutter);
-  border-bottom: 1px solid var(--dev-divider);
+  border-bottom: 1px solid var(--list-line);
 }
 
 .dev-tools-section[data-last="true"] {
@@ -1858,10 +1747,6 @@
   color: var(--dev-text);
 }
 
-.dev-tools-row .dev-select-trigger {
-  width: 144px;
-}
-
 .dev-tools-fg-app {
   min-width: 0;
   overflow: hidden;
@@ -1882,20 +1767,13 @@
   width: 100%;
 }
 
-.dev-tools-wrap {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
 .dev-event-log-toggle {
   display: flex;
   align-items: center;
   width: 100%;
   gap: 8px;
   padding: 12px var(--dev-gutter);
-  border-bottom: 1px solid var(--dev-divider);
+  border-bottom: 1px solid var(--list-line);
   font-size: 13px;
   line-height: 20px;
   font-weight: 600;
@@ -1943,52 +1821,7 @@
 
 /* ── Mac VM screen (`vm_screen.rs`): toolbar groups on the panel toolbar grid ──────────── */
 
-.dev-vm-screen {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  width: 100%;
-  height: 100%;
-}
-
-.dev-vm-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  gap: 8px;
-  padding: 0 12px;
-}
-
-.dev-vm-display {
-  gap: 8px;
-  padding: 0 7px 0 12px;
-  font-size: 13px;
-  line-height: 20px;
-  cursor: pointer;
-}
-
-.dev-vm-platform-icon {
-  display: inline-flex;
-  flex: none;
-  color: var(--dev-muted);
-}
-
-.dev-vm-platform-icon .icon {
-  width: 14px;
-  height: 14px;
-}
-
-.dev-vm-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--dev-text);
-}
-
+/* The Mac screen (`vm_screen.rs`): the desktop runs from the bar to the card's edges. */
 .dev-vm-viewport {
   position: relative;
   display: flex;
@@ -1998,7 +1831,7 @@
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  background: var(--dev-bg);
+  background: var(--native-canvas);
 }
 
 .dev-vm-img {
@@ -2006,11 +1839,131 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+  /* A narrow panel cuts the drawn desktop on the right, not through its menu bar. */
+  object-position: left top;
 }
 
-.dev-vm-img[data-mode="fit"] {
-  object-fit: contain;
-  padding: 12px;
+.devices-panel .dev-vm-message {
+  padding: 0 24px;
+  color: var(--dev-muted);
+  font-size: 14px;
+  text-align: center;
+}
+
+.dev-vm-notice {
+  flex: none;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+.dev-vm-notice[data-tone="error"] {
+  color: var(--dev-error);
+}
+
+/* A notice under the bar is a part of its own. */
+.devices-panel :is(.dev-vm-notice, .dev-stage-notice) {
+  border-bottom: 1px solid var(--list-line);
+}
+/* The screen keeps its own surface under the bar. */
+.desktop[data-panels="separate"] .devices-panel > .panel-bar + .dev-vm-viewport {
+  background: var(--native-canvas);
+}
+/* A title or a way back starts where the page under it does. */
+.devices-panel .panel-bar .panel-bar-box > :is(.dev-bar-title, .panel-bar-button):first-child {
+  padding-left: calc(var(--dev-gutter) - var(--control-inset));
+}
+/* The page starts as far under the bar as a thread does. */
+.devices-panel .panel-bar + .dev-scroll {
+  padding-top: calc(var(--list-space) - var(--control-inset));
+}
+/* The list, its Needs Xcode state and the manage page: cards from the search's left edge to Manage's right edge
+   at any width, 12px apart and 12px under the bar's containers. A row is a 32px tile with 6px around it. */
+.devices-panel .panel-bar + .dev-scroll[data-list] {
+  --dev-pad: var(--dev-tile-inset);
+  --dev-text-x: calc(2 * var(--dev-pad) + var(--dev-tile-size));
+  padding: calc(12px - var(--control-inset)) var(--control-inset) var(--control-inset);
+  /* A scrollbar would take the cards off the bar's edge. */
+  scrollbar-width: none;
+}
+.dev-scroll[data-list] .dev-stack {
+  gap: 12px;
+}
+.dev-scroll[data-list] .dev-section {
+  gap: 4px;
+}
+/* 12px between a section's cards too, and between the manage page's explanation and its first Mac. */
+.dev-scroll[data-list] .dev-section > :is(.dev-card, .dev-section-intro) + .dev-card {
+  margin-top: 8px;
+}
+/* A heading is laid out as the search over it: its icon under the search's, its name under the search's text. */
+.dev-scroll[data-list] .dev-section-head {
+  gap: var(--field-gap);
+  min-height: var(--bar-control);
+  padding-left: var(--field-pad);
+}
+.dev-scroll[data-list] .dev-section-icon .icon {
+  width: var(--field-icon);
+  height: var(--field-icon);
+}
+/* Words without an icon before them start 12px from the panel's edge. */
+.dev-scroll[data-list] .dev-section-head:not(:has(> .dev-section-icon)),
+.dev-scroll[data-list] :is(.dev-section-intro, .dev-stack) > .dev-note {
+  padding-inline: calc(12px - var(--control-inset));
+}
+.dev-scroll[data-list] .dev-row {
+  gap: var(--dev-pad);
+  min-height: 44px;
+  padding-block: var(--dev-pad);
+}
+.dev-scroll[data-list] .dev-row :is(.dev-row-title, .dev-row-sub) {
+  line-height: 16px;
+}
+.dev-scroll[data-list] .dev-row[data-size="compact"] {
+  min-height: 36px;
+  padding-block: 8px;
+}
+
+/* The count stands beside its icon, not on it. */
+.devices-panel .panel-bar .dev-anchor .panel-bar-button:has(> .dev-rail-badge) {
+  gap: 3px;
+  padding: 0 4px;
+}
+.devices-panel .panel-bar .dev-rail-badge {
+  position: static;
+  min-width: 14px;
+  height: 14px;
+}
+
+/* What stands in the bars: a page's title, and the screen's state and name. */
+.panel-bar .dev-bar-title {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* The Mac's menu starts at its selector's left edge, 4px under it: both counted from inside its line. */
+.dev-bar-identity .dev-menu[data-anchor="below-start"] {
+  top: calc(100% + 5px);
+  left: -1px;
+}
+
+/* Read, not drawn: it takes no room in the bar. */
+.dev-bar-state,
+.devices-panel .dev-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.dev-menu-row-detail {
+  flex: none;
+  color: var(--dev-muted);
+  font-size: 12px;
 }
 
 /* ── Narrow panel (≤ 480): keep one line per row ───────────────────────────────────────── */
@@ -2024,14 +1977,6 @@
   .dev-toolbar .dev-btn[data-collapse="true"] {
     width: 32px;
     padding: 0;
-  }
-
-  .dev-toolbar .dev-btn[data-collapse="true"] > .dev-btn-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
   }
 
   .dev-section-head[data-wrap="true"] > .dev-section-actions {
@@ -2073,19 +2018,28 @@
   }
 }
 
-/* The tools drawer floats over the screen, beside the rail, when the stage gets too narrow. */
-@container devices (max-width: 560px) {
+/* A narrow panel keeps the names readable: a button loses its words first. */
+@container devices (max-width: 480px) {
+  .dev-collapse {
+    display: none;
+  }
+
+  /* In a bar it is then a square like any icon. */
+  .devices-panel .panel-bar .panel-bar-button[data-text]:has(> .dev-collapse) {
+    padding: 0;
+  }
+}
+
+/* As in Conn, Tools stands beside the screen, which scales into the rest. Only where the controls no
+   longer fit beside it does it lie over the screen, under the controls that close it again. */
+@container devices (max-width: 539px) {
   .dev-tools {
     position: absolute;
-    top: 8px;
-    bottom: 8px;
-    right: var(--dev-rail-width);
+    top: calc(var(--bar-control) + 2 * var(--control-inset) + 1px);
+    right: 0;
+    bottom: 0;
     z-index: 5;
-    width: min(288px, calc(100% - var(--dev-rail-width) - 8px));
+    width: min(288px, 100%);
     height: auto;
-    border: 1px solid var(--dev-card-border);
-    border-radius: var(--dev-card-radius);
-    box-shadow: var(--dev-dropdown-shadow);
-    overflow: hidden;
   }
 }

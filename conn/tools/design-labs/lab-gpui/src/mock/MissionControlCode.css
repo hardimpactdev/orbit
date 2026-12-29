@@ -1,4 +1,52 @@
-/* The files, then the review of the open one under them; beside them when the page has room for both. */
+/* The files, then the review of the open one under them; beside them when the page has room for both.
+   The file rows and the open file's head are the Diff panel's. */
+.mc-code nav .mc-rows {
+  /* The row's 6px before the slot are in its column, so the names start where a property's label does. */
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  margin: 0;
+  padding: var(--side-list-space) calc(var(--page-pad) - 8px) var(--control-inset);
+}
+.mc-code nav .mc-rows > li::before {
+  display: none;
+}
+.mc-code nav button.mc-row {
+  align-items: center;
+  height: var(--bar-control);
+  min-height: 0;
+  margin: 0;
+  /* Its icon stands in the column of the property icons. */
+  padding: 0 8px 0 6px;
+  font-size: 13px;
+}
+.mc-file-head {
+  display: flex;
+  position: sticky;
+  z-index: 1;
+  /* Under the breadcrumbs and the tabs. */
+  top: calc(var(--page-bar-height) + var(--bar-control) + 3 * var(--control-inset) + 1px);
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 var(--page-pad);
+  border-bottom: 1px solid var(--list-line);
+  background: var(--bg);
+  font-size: 13px;
+}
+/* Its slot too starts 2px early, and ends 2px late. */
+.mc-file-head > :first-child {
+  margin-inline: -2px;
+}
+.mc-file-head strong {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+@container mc (max-width: 719.98px) {
+  .mc-file-head {
+    top: calc(var(--bar-control) + 3 * var(--control-inset) + 1px);
+  }
+}
 .mc-open-file {
   display: flex;
   gap: 8px;
@@ -37,7 +85,12 @@
   inset: 0 0 auto;
   height: 1px;
   content: "";
-  background: var(--line);
+  background: var(--list-line);
+}
+/* The head's own line is enough. */
+.mc-file-head + h3::before,
+.mc-file-head ~ .mc-nothing::before {
+  display: none;
 }
 .panel .mc-code .mc-nothing {
   position: relative;
@@ -45,6 +98,10 @@
   padding: 12px 0;
 }
 @container mc-page (max-width: 879.98px) {
+  /* Under the list it needs a line of its own above it. */
+  .mc-file-head {
+    border-top: 1px solid var(--list-line);
+  }
   .mc-code[data-listed] h3 {
     display: block;
   }
@@ -65,6 +122,6 @@
   /* Down to the end of the page. */
   .mc-code[data-listed] > section {
     margin-bottom: -32px;
-    border-inline-start: 1px solid var(--line);
+    border-inline-start: 1px solid var(--list-line);
   }
 }

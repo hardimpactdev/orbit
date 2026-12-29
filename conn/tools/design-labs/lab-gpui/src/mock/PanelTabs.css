@@ -1,4 +1,4 @@
-/* Right-panel header tabs, from GPUI `panels/header.rs`: h 28, max 160, px 8, gap 4, radius 8,
+/* Right-panel header tabs, from GPUI `panels/header.rs`: h 28, max 160, px 8, gap 4, corners as `.panel-tab`,
    14/20 text; the 16px surface icon swaps to a close X in a 20px slot while the tab is hovered. */
 .panel-tabs .panel-tab {
   box-sizing: border-box;
@@ -9,7 +9,6 @@
   height: 28px;
   max-width: 160px;
   padding: 0 8px;
-  border-radius: var(--header-control-radius, 8px);
   font-size: 14px;
   line-height: 20px;
   color: var(--muted);

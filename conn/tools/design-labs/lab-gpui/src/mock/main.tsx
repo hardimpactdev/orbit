@@ -13,6 +13,9 @@ import { createRoot } from "react-dom/client";
 import { LabInspector } from "./LabInspector";
 import { observeResize } from "../../../lab-shared/observeResize";
 import { Settings } from "./Settings";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch } from "./PanelBar";
+import { ShellDivider } from "./ShellDivider";
+import "./ThreadTools.css";
 import { RowStatusBadge, goalBadge, rowStatus } from "./RowStatusBadge";
 import { GoalStrip, useGoalState } from "./GoalStrip";
 import { useAnnotations } from "./AnnotationTray";
@@ -29,7 +32,6 @@ import {
 import { Composer } from "./Composer";
 import { DesktopTooltip } from "./DesktopTooltip";
 import { ThreadHoverCard } from "./ThreadHoverCard";
-import { HOVER_CARD_RADII, type HoverCardRadius } from "./threadHoverCardState";
 import { Icon, Tool } from "./Icon";
 import { SidePanel } from "./Panel";
 import { LabProjectContext } from "./LabProjectContext";
@@ -71,6 +73,8 @@ interface PanelLocation {
   view?: string;
   item?: string;
   section?: string;
+  /** One level under an item's section. */
+  sub?: string;
   file?: string;
   start?: number;
   end?: number;
@@ -94,6 +98,7 @@ function readRoute() {
     view: params.get("view") ?? "",
     item: params.get("item") ?? "",
     section: params.get("section") ?? "",
+    sub: params.get("sub") ?? "",
     file,
     details: params.get("details") === "1",
     reveal: panel === "Files" && file ? { path: file, start, end } : undefined,
@@ -104,7 +109,7 @@ function panelUrl(id: string, panel: Panel | null, location: PanelLocation = {})
   url.searchParams.delete("thread");
   url.hash = "/environment-render/" + id;
   url.searchParams.set("panel", panel ? panelSlug(panel) : "none");
-  for (const key of ["view", "item", "section", "file", "start", "end", "details"] as const) {
+  for (const key of ["view", "item", "section", "sub", "file", "start", "end", "details"] as const) {
     const value = location[key];
     if (value) url.searchParams.set(key, value === true ? "1" : String(value));
     else url.searchParams.delete(key);
@@ -320,6 +325,7 @@ function DesktopLab() {
       view: route.view,
       item: route.item,
       section: route.section,
+      sub: route.sub,
       file: route.file,
       ...(route.reveal ? { start: route.reveal.start, end: route.reveal.end } : {}),
       details: open,
@@ -392,23 +398,22 @@ function DesktopLab() {
   const narrowGap =
     useLabChoice("Shell", "panelGap", "Panel gap", ["4px", "2px"], "4px", shellPanels === "separate") === "2px" &&
     shellPanels === "separate";
-  // Lab: the separate panels' bottom radius: concentric with the window (14px) or equal to the top (24px).
-  const rawBottomCorners = useLabChoice(
+  // Lab: the separate panels' radius on all four corners: concentric with the window (14px), or 24px.
+  const rawPanelCorners = useLabChoice(
     "Shell",
-    "bottomCorners",
-    "Bottom corners",
+    "panelCorners",
+    "Panel corners",
     ["14px", "24px"],
     "14px",
     shellPanels === "separate",
   );
-  const equalCorners = shellPanels === "separate" && rawBottomCorners === "24px";
-  // Lab: tune the sidebar thread hover card's corner radius (defaults to `14px` to match `ThreadDetails`; GPUI is `CARD_RADIUS_PX = 8`).
-  const rawHoverCardRadius = useLabChoice("Shell", "hoverCard", "Hover card", HOVER_CARD_RADII, "14px");
-  const hoverCardRadius: HoverCardRadius = HOVER_CARD_RADII.includes(
-    rawHoverCardRadius as HoverCardRadius,
-  )
-    ? (rawHoverCardRadius as HoverCardRadius)
-    : "14px";
+  const wideCorners = shellPanels === "separate" && rawPanelCorners === "24px";
+  // Lab: the thread list's search and tools on the outer shell above its card, or in the card's top.
+  const threadTools =
+    useLabChoice("Shell", "threadTools", "Thread tools", ["outside", "inside"], "outside", shellPanels === "separate") ===
+      "outside" && shellPanels === "separate"
+      ? "outside"
+      : "inside";
   const pinHoverCard =
     useLabChoice("Shell", "pinHoverCard", "Pin hover card", ["off", "on"], "off") === "on";
   // Lab: compare hiding the 54px far-left workspace rail (moving Settings into the sidebar header) against the current shell.
@@ -438,6 +443,23 @@ function DesktopLab() {
       (!activeProject || t.project === activeProject) &&
       (t.title + " " + t.project + " " + t.branch).toLowerCase().includes(query.toLowerCase()),
   );
+  const projectMenu = filter && (
+    <div className="menu">
+      {["", "conn", "apps", "orbit"].map((p) => (
+        <button
+          key={p}
+          onClick={() => {
+            setProject(p);
+            setProjectFromRail(false);
+            setFilter(false);
+          }}
+        >
+          {p || "All projects"}
+          {p === activeProject && <Icon name="check" />}
+        </button>
+      ))}
+    </div>
+  );
   return (
     <div className="lab-shell" data-frame={windowFrame} data-theme={theme.appearance} style={style}>
     <div className="lab-stage">
@@ -450,12 +472,12 @@ function DesktopLab() {
       data-panel={!!panel}
       data-max-panel={!!panel && maxPanel}
       data-panels={shellPanels}
+      data-thread-tools={threadTools}
       data-rail={sideRail}
       style={
         {
-          "--hover-card-radius": hoverCardRadius,
           ...(narrowGap && { "--panel-gap": "2px" }),
-          ...(equalCorners && { "--shell-bottom-radius": "24px" }),
+          ...(wideCorners && { "--shell-radius": "24px" }),
         } as CSSProperties
       }
     >
@@ -544,43 +566,45 @@ function DesktopLab() {
               />
             )}
           </header>
-          <div className="search-row">
-            <label className="search">
-              <Icon name="search" />
-              <input
-                aria-label="Search threads"
-                placeholder="Search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </label>
-            <span className="search-actions">
-              <Tool
-                icon="filter"
-                label="Filter by project"
-                aria-expanded={filter}
-                onClick={() => setFilter(!filter)}
-              />
-              <Tool icon="compose" label="New thread" />
-            </span>
-            {filter && (
-              <div className="menu">
-                {["", "conn", "apps", "orbit"].map((p) => (
-                  <button
-                    key={p}
-                    onClick={() => {
-                      setProject(p);
-                      setProjectFromRail(false);
-                      setFilter(false);
-                    }}
-                  >
-                    {p || "All projects"}
-                    {p === activeProject && <Icon name="check" />}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          {threadTools === "outside" ? (
+            <PanelBar label="Thread tools" className="thread-bar">
+              <PanelBarSearch label="Search threads" placeholder="Search" value={query} onChange={setQuery} />
+              <PanelBarGroup>
+                <span className="thread-filter">
+                  <PanelBarButton
+                    icon="filter"
+                    label="Filter by project"
+                    aria-expanded={filter}
+                    onClick={() => setFilter(!filter)}
+                  />
+                  {projectMenu}
+                </span>
+                <PanelBarButton icon="compose" label="New thread" />
+              </PanelBarGroup>
+            </PanelBar>
+          ) : (
+            <div className="search-row">
+              <label className="search">
+                <Icon name="search" />
+                <input
+                  aria-label="Search threads"
+                  placeholder="Search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </label>
+              <span className="search-actions">
+                <Tool
+                  icon="filter"
+                  label="Filter by project"
+                  aria-expanded={filter}
+                  onClick={() => setFilter(!filter)}
+                />
+                <Tool icon="compose" label="New thread" />
+              </span>
+              {projectMenu}
+            </div>
+          )}
           <div className="thread-list" ref={threadListRef}>
             {matched.map((t, index) => {
               // Idle subagents stay out of the list: only working or waiting ones show.
@@ -669,6 +693,7 @@ function DesktopLab() {
             onWidth={setSidebarWidth}
             onDraggingChange={setResizing}
           />
+          <ShellDivider />
         </aside>
       )}
       <main className="conversation">
@@ -961,6 +986,7 @@ function DesktopLab() {
           </div>
           {terminal && <TerminalDrawer project={thread.project} onDraggingChange={setResizing} />}
         </article>
+        <ShellDivider />
       </main>
       {appearanceMenu && (
         <Settings
@@ -982,6 +1008,7 @@ function DesktopLab() {
             key={thread.id}
             item={route.item}
             section={route.section}
+            sub={route.sub}
             file={route.file}
             reveal={route.reveal}
             onFile={(range) =>

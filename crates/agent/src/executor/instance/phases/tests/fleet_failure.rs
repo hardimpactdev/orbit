@@ -71,7 +71,11 @@ impl ReplicaCopy {
                 instance: &self.source.container(),
                 snapshot: "seed-abc1234",
             },
-            Some(("pool", "8GiB".into())),
+            Some(nested::Own {
+                pool: "pool",
+                memory: "8GiB".into(),
+                cpus: "8".into(),
+            }),
         );
         order.socket = Some(self.io.socket().as_str()).into();
         order

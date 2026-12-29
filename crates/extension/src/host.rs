@@ -286,6 +286,22 @@ pub struct InstanceFacts {
     pub vm_template: Option<String>,
 }
 
+/// What one more Linux task Instance asks of a node's `task_slots`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskSlots {
+    /// The slots already taken on the node.
+    pub used: usize,
+    /// The slots the task Instance needs: `2` when its Project has a `nested_fleet`, else `1`.
+    pub needed: usize,
+}
+
+impl TaskSlots {
+    /// Whether a node with `task_slots` takes it. Every admission asks this.
+    pub fn fit(self, task_slots: u16) -> bool {
+        self.used.saturating_add(self.needed) <= usize::from(task_slots)
+    }
+}
+
 /// A confirmed node or provisioning failure of a restricted Linux Instance's latest create, after core finished the
 /// create's rollback. No route or MCP tool has a field for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,6 +442,16 @@ pub struct ProcessFacts {
     pub status: String,
     /// The latest runtime state reported through the Process family.
     pub runtime_status: Option<String>,
+}
+
+/// What becomes of the unit of a native exporter that is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExporterUnit {
+    /// It stops.
+    Stop,
+    /// One that ran before Orbit took it over runs again as it was. Any other one stops.
+    GiveBack,
 }
 
 /// A TCP port a Docker Process publishes.
@@ -1082,9 +1108,11 @@ pub trait Host: Transactions {
         thread_id: &'a str,
         run_id: &'a str,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>>;
-    /// Number of awake Linux task Instances plus sleeping Linux task Instances with an open
-    /// (`queued`/`running`) `instance.wake` Operation currently occupying `task_slots` on `node`.
-    fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>>;
+    /// The `task_slots` that the wake of Linux task Instance `instance` needs on its node, beside those that awake task
+    /// Instances, incoming transfers and the other wakes take there. A wake counts once, whether core recorded its
+    /// `instance.wake` or an extension only [claimed](crate::Extension::claimed_linux_wakes) it. Call it in the
+    /// transaction that claims the slots, so no other admission comes between.
+    fn wake_task_slots(&self, instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>>;
     /// The task placement setting of every managed Linux `app-dev` node.
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>>;
     /// Exports a restricted Instance's reviewed branch without GitHub credentials.
@@ -1207,6 +1235,21 @@ pub trait Host: Transactions {
         &'a self,
         process: &'a ProcessFacts,
     ) -> BoxFuture<'a, HostResult<Option<String>>>;
+    /// Whether Docker answers on a Linux node, asked before an exporter order changes it.
+    fn docker_available<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<bool>>;
+    /// Opens node ports for the running Operation before it uses them, and waits until each strict node they are on lets
+    /// their consumers through. They stay open until the Operation ends, and longer when
+    /// [`crate::Extension::node_exposures`] names them by then. Fails with `firewall.path_not_open`.
+    fn open_node_exposures(
+        &self,
+        exposures: Vec<crate::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Keeps node ports that are in use open until the running Operation ends, whatever the records say by then. Waits for no
+    /// node.
+    fn keep_node_exposures(
+        &self,
+        exposures: Vec<crate::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Applies the node's native host exporter and optional Caddy listener.
     fn metrics_exporter_converge<'a>(
         &'a self,
@@ -1214,7 +1257,11 @@ pub trait Host: Transactions {
         input: ExporterConverge,
     ) -> BoxFuture<'a, HostResult<ExporterConverged>>;
     /// Removes the node's native exporter configuration and Caddy listener.
-    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
+    fn metrics_exporter_remove<'a>(
+        &'a self,
+        node: &'a str,
+        unit: ExporterUnit,
+    ) -> BoxFuture<'a, HostResult<()>>;
     /// Updates the Caddy listener for a different scraper or removes it.
     fn metrics_caddy_configure<'a>(
         &'a self,

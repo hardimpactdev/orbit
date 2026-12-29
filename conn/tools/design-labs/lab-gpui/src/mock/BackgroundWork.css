@@ -2,6 +2,8 @@
 .desktop {
   /* `shell_divider`: the sidebar 89% (dark) / 90% (light) toward the foreground, in oklab. */
   --shell-divider: color-mix(in oklab, var(--native-sidebar) 89%, var(--ink));
+  /* `shell_divider_header`, for a divider in the 44px bar: 82% in dark, 84% in light. */
+  --shell-divider-header: color-mix(in oklab, var(--native-sidebar) 82%, var(--ink));
   /* `muted_icon`: the muted foreground at 70%. */
   --muted-icon: color-mix(in srgb, var(--native-mutedForeground) 70%, transparent);
   /* `info_foreground`: Tailwind blue-400 in dark, blue-700 in light. */
@@ -9,6 +11,7 @@
 }
 .desktop[data-theme="light"] {
   --shell-divider: color-mix(in oklab, var(--native-sidebar) 90%, var(--ink));
+  --shell-divider-header: color-mix(in oklab, var(--native-sidebar) 84%, var(--ink));
   --info-foreground: oklch(0.488 0.243 264.376);
 }
 /* Each card is one 24px work row: its ink starts 6px down and, for one command, ends 4px up. */

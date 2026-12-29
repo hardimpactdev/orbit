@@ -10,10 +10,13 @@ export function SearchField({
   label,
   value,
   onChange,
+  placeholder = label,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
+  /** Where the field says less than its name, such as a list's "Tables". */
+  placeholder?: string;
 }) {
   return (
     <label className="lab-field">
@@ -21,7 +24,7 @@ export function SearchField({
       <input
         type="search"
         aria-label={label}
-        placeholder={label}
+        placeholder={placeholder}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
@@ -35,8 +38,8 @@ export function SearchField({
   );
 }
 
-/** On or off, drawn as the state it is, as the Objectives tab draws it. */
-export function Checkbox({ checked, onChange, label }: { checked: boolean; onChange: (box: HTMLElement) => void; label: string }) {
+/** A task's box in written text, drawn as the state it is, as the Objectives tab draws it. */
+export function StateToggle({ checked, onChange, label }: { checked: boolean; onChange: (box: HTMLElement) => void; label: string }) {
   return (
     <button
       type="button"

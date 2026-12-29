@@ -1,0 +1,299 @@
+/* Sizes and tints of GPUI `conn-panel-diff/src/lib.rs` (`DiffPalette`); the bar is `PanelBar`. */
+.lab-diff {
+  --diff-added: oklch(0.696 0.17 162.48);
+  --diff-removed: var(--native-error);
+  --diff-line: 70%;
+  --diff-gutter: 60%;
+  container: lab-diff / inline-size;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 20px;
+}
+.desktop[data-theme="light"] .lab-diff {
+  --diff-line: 50%;
+  --diff-gutter: 35%;
+}
+
+/* One surface, as in Files: the lines divide it. */
+.desktop[data-panels="separate"] .lab-diff {
+  --bg: var(--side);
+}
+.panel-bar .diff-source {
+  flex: 0 1 auto;
+}
+.panel-bar .diff-scope.diff-scope {
+  color: var(--ink);
+}
+.panel-bar .diff-base.diff-base {
+  flex: 0 1 auto;
+  min-width: 48px;
+  overflow: hidden;
+  font-weight: 400;
+}
+.diff-base b {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+.diff-base .icon {
+  width: 12px;
+  height: 12px;
+}
+.panel-bar :is(.diff-total, .diff-sum) {
+  flex: none;
+}
+.panel-bar .diff-sum {
+  padding-left: 0;
+}
+@container lab-diff (max-width: 559.98px) {
+  .panel-bar .diff-total {
+    display: none;
+  }
+}
+@container lab-diff (max-width: 439.98px) {
+  .panel-bar .diff-sum {
+    display: none;
+  }
+  /* The list leaves the diff the larger part, as the explorer does beside a file. */
+  .diff-files {
+    max-width: 45cqw;
+  }
+}
+.diff-counts {
+  display: inline-flex;
+  flex: none;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.diff-counts [data-change="added"] {
+  color: var(--diff-added);
+}
+.diff-counts [data-change="removed"] {
+  color: var(--diff-removed);
+}
+
+.diff-message {
+  display: grid;
+  flex: 1;
+  place-content: center;
+  padding: 0 16px;
+  background: var(--bg);
+  color: var(--muted);
+  text-align: center;
+}
+.diff-content {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  background: var(--bg);
+}
+
+.diff-files {
+  flex: none;
+  box-sizing: border-box;
+  padding: var(--side-list-space) var(--control-inset) var(--control-inset);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.diff-files button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--bar-control);
+  padding: 0 10px;
+  border-radius: var(--control-corner);
+  text-align: left;
+}
+.diff-files button:hover {
+  background: var(--hover);
+}
+.diff-files button[aria-current] {
+  background: var(--selected);
+}
+.diff-files button > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diff-files .diff-counts {
+  gap: 4px;
+}
+:is(.diff-files, .diff-head) > * > .theme-icon,
+.diff-head > .theme-icon {
+  width: 14px;
+  height: 14px;
+}
+.diff-divider {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  width: 1px;
+  background: var(--list-line);
+}
+.diff-divider i {
+  position: absolute;
+  inset: 0 -3px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.diff-body {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  padding-bottom: 24px;
+  overflow: hidden auto;
+}
+.diff-body > section {
+  padding-bottom: 12px;
+}
+.diff-body > section:not(:last-child) {
+  border-bottom: 1px solid var(--list-line);
+}
+/* A file's head stays at the top until the next one pushes it out. */
+.diff-head {
+  display: flex;
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--list-line);
+  background: var(--bg);
+}
+.diff-head > .theme-icon {
+  margin-right: -2px;
+}
+.diff-head strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diff-note {
+  padding: 12px 16px;
+  color: var(--muted);
+}
+
+.diff-hunk,
+.diff-line {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+.diff-hunk {
+  padding: 3px 12px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--list-line);
+  background: color-mix(in srgb, var(--bg) 95%, var(--native-codeForeground));
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diff-line ~ .diff-hunk {
+  border-top: 1px solid var(--list-line);
+}
+.diff-line,
+.diff-side {
+  display: flex;
+  min-width: 0;
+}
+.diff-side {
+  flex: 1 1 0;
+}
+.diff-side + .diff-side {
+  border-left: 1px solid var(--list-line);
+}
+.diff-gutter {
+  flex: none;
+  box-sizing: border-box;
+  width: 36px;
+  padding-right: 6px;
+  color: color-mix(in srgb, var(--muted) 65%, transparent);
+  text-align: right;
+  user-select: none;
+}
+.diff-gutter + .diff-gutter {
+  width: 37px;
+  padding-right: 8px;
+  border-right: 1px solid var(--list-line);
+}
+.diff-side .diff-gutter {
+  width: 38px;
+  border-right: 1px solid var(--list-line);
+}
+.diff-line i {
+  flex: none;
+  width: 18px;
+  color: var(--muted);
+  font-style: normal;
+  text-align: center;
+  user-select: none;
+}
+.diff-side i {
+  width: 16px;
+}
+.diff-line code {
+  flex: 1;
+  min-width: 0;
+  min-height: 20px;
+  padding-right: 12px;
+  overflow: hidden;
+  color: var(--native-codeForeground);
+  font: inherit;
+  white-space: pre;
+}
+.diff-side code {
+  padding-right: 8px;
+}
+.diff-body[data-wrap] .diff-line code {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.diff-line [data-change="added"],
+.diff-line[data-change="added"] {
+  --change: var(--diff-added);
+}
+.diff-line [data-change="removed"],
+.diff-line[data-change="removed"] {
+  --change: var(--diff-removed);
+}
+.diff-line :is([data-change]),
+.diff-line[data-change] {
+  --tint: color-mix(in srgb, var(--change) 12%, transparent);
+  background: color-mix(in srgb, var(--bg) var(--diff-line), var(--tint));
+}
+.diff-line :is([data-change]) .diff-gutter,
+.diff-line[data-change] .diff-gutter {
+  background: color-mix(in srgb, var(--bg) var(--diff-gutter), var(--tint));
+}
+.diff-line :is([data-change]) i,
+.diff-line[data-change] i {
+  color: var(--change);
+}
+.diff-line :is(.hljs-keyword, .hljs-meta, .hljs-name) {
+  color: light-dark(#844e96, #cda4d6);
+}
+.diff-line :is(.hljs-string, .hljs-attr) {
+  color: light-dark(#197447, #77c997);
+}
+.diff-line :is(.hljs-title, .hljs-built_in, .hljs-number, .hljs-literal) {
+  color: light-dark(#306a99, #8dbbd6);
+}
+.diff-line .hljs-comment {
+  color: var(--muted);
+}

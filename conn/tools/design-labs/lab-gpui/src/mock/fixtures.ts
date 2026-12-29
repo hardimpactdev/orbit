@@ -551,12 +551,17 @@ export const tasks = [
 ] as const;
 export type Task = (typeof tasks)[number];
 
+/** As the "+" menu lists them: Conn's built-in panels in its order (`RightPanelTab::MENU_ORDER`), then
+ *  the others. Each works in every thread, with or without a project. */
 export const panels = [
-  "Tasks",
+  "Browser",
+  "Database",
+  "Terminal",
   "Files",
+  "Diff",
   "Pull requests",
   "Devices",
-  "Database",
+  "Tasks",
   "MCP",
   "API",
   "Mission Control",

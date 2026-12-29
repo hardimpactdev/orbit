@@ -73,16 +73,6 @@ export function Row({
   );
 }
 
-/** The row on top of a tab: what the tab holds, and what can be done with all of it. */
-export function TabToolbar({ summary, children }: { summary: ReactNode; children?: ReactNode }) {
-  return (
-    <div className="mc-tab-toolbar">
-      <span>{summary}</span>
-      {children}
-    </div>
-  );
-}
-
 /** A tab, or a list in it, with nothing to show. */
 export function Nothing({ children }: { children: ReactNode }) {
   return <p className="mc-nothing">{children}</p>;

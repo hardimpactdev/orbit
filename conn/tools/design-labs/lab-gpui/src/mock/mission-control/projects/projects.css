@@ -1,0 +1,71 @@
+/* The Projects page's own rules, each under a class of its own (`.mcx-projects-…`). */
+
+/* A code of three letters: as wide as they are. */
+.mcx-projects-code {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--control-inset);
+  min-width: 0;
+}
+.mcx .mcx-projects-code > .text-line {
+  flex: none;
+  width: 52px;
+  /* The letters stand under the values above. */
+  margin-left: calc(1px - var(--field-pad));
+  text-transform: uppercase;
+}
+.mcx-projects-code > .text-line[aria-invalid] {
+  border-color: var(--state-bad);
+}
+
+.mcx-projects-last {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: top;
+}
+
+/* A sum or a commit. */
+.mc-properties .mcx-projects-hash {
+  font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
+}
+
+/* Dependencies: a choice of source, what is known about it, then its two lists. */
+.mcx-projects-deps {
+  display: flex;
+  flex-direction: column;
+}
+.mcx-projects-deps > .mc-properties {
+  padding-top: 8px;
+}
+.desktop .mcx-projects-views {
+  margin-top: 8px;
+  padding-inline: var(--control-inset);
+}
+.mcx-projects-report {
+  padding-top: var(--control-inset);
+}
+/* With its evidence beside it, a package is as wide as a name; the evidence has the rest. */
+.mcx-projects-report table:has(th:nth-child(4):last-child) th:first-child {
+  width: 26% !important;
+}
+/* One quiet line that says something and may offer what to do about it. */
+.panel .mcx-projects-say {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 12px;
+  margin: 0;
+  padding: 4px 12px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+.mcx-projects-say[role="alert"] > span {
+  color: var(--state-bad);
+}
+.mcx-projects-say > .mc-property-link {
+  color: var(--ink);
+  white-space: nowrap;
+}

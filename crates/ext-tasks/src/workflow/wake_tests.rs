@@ -17,7 +17,7 @@ use orbit_extension::{
     GitHubRunner, Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts,
     OperationFacts, OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
     PublishedPullRequest, Refusal, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
-    Secret, StartProcess, TaskPullRequest, TaskTurnStatus, Transactions,
+    Secret, StartProcess, TaskPullRequest, TaskSlots, TaskTurnStatus, Transactions,
     live::PendingEvent,
     task_merge::{
         BaseUpdate, BaseUpdateVerdict, FeedbackAdmission, FeedbackSource, GitHubFeedback,
@@ -235,8 +235,10 @@ pub(crate) struct Fake {
     rollback_publication: Mutex<bool>,
     /// Optional `task_slots` reported for the fake Linux node (`None` = uncapped).
     node_task_slots: Mutex<Option<u16>>,
-    /// Simulated `awake_task_copy_count` reported for the fake Linux node.
-    awake_task_copies: Mutex<usize>,
+    /// The `task_slots` the fake Linux node's other task instances take.
+    used_task_slots: Mutex<usize>,
+    /// Whether the task instance's Project has a nested fleet, so its wake needs two `task_slots`.
+    nested_fleet: Mutex<bool>,
     /// Simulated live status returned by `Host::task_turn_status` (defaults to `TaskTurnStatus::Unknown`).
     turn_status: Mutex<Option<TaskTurnStatus>>,
     /// While set, `Host::task_turn_status` waits for it (to test unlocked Conn RPC discipline).
@@ -1128,9 +1130,16 @@ impl Host for Fake {
         })
     }
 
-    fn awake_task_copy_count<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<usize>> {
-        let count = *self.awake_task_copies.lock().unwrap();
-        Box::pin(async move { Ok(count) })
+    fn wake_task_slots(&self, _instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>> {
+        let slots = TaskSlots {
+            used: *self.used_task_slots.lock().unwrap(),
+            needed: if *self.nested_fleet.lock().unwrap() {
+                2
+            } else {
+                1
+            },
+        };
+        Box::pin(async move { Ok(slots) })
     }
 
     fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
@@ -1459,6 +1468,24 @@ impl Host for Fake {
         unreachable!("docker_process_state")
     }
 
+    fn docker_available<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        unreachable!("docker_available")
+    }
+
+    fn open_node_exposures(
+        &self,
+        exposures: Vec<orbit_extension::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        unreachable!("open_node_exposures")
+    }
+
+    fn keep_node_exposures(
+        &self,
+        exposures: Vec<orbit_extension::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        unreachable!("keep_node_exposures")
+    }
+
     fn metrics_exporter_converge<'a>(
         &'a self,
         node: &'a str,
@@ -1467,7 +1494,11 @@ impl Host for Fake {
         unreachable!("metrics_exporter_converge")
     }
 
-    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+    fn metrics_exporter_remove<'a>(
+        &'a self,
+        node: &'a str,
+        unit: orbit_extension::ExporterUnit,
+    ) -> BoxFuture<'a, HostResult<()>> {
         unreachable!("metrics_exporter_remove")
     }
 
@@ -4560,9 +4591,9 @@ async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Ap
     let group = task_with_instance().await;
     published(&group).await;
     let fake = fake("asleep").await;
-    // Simulate a full Linux node (`task_slots = 2`, `awake_task_copy_count = 2`).
+    // Simulate a full Linux node (2 of its 2 `task_slots` are taken).
     *fake.node_task_slots.lock().unwrap() = Some(2);
-    *fake.awake_task_copies.lock().unwrap() = 2;
+    *fake.used_task_slots.lock().unwrap() = 2;
 
     feedback_round(&fake.host(), &group).await;
     wake::settled().await;
@@ -4574,8 +4605,8 @@ async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Ap
     assert!(tasks_store::wake_requested(group.id).await.unwrap());
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 
-    // Once a slot opens (`awake_task_copy_count` drops to 1) and capacity changes, deferred wake runs.
-    *fake.awake_task_copies.lock().unwrap() = 1;
+    // Once a slot opens (1 of 2 is taken) and capacity changes, deferred wake runs.
+    *fake.used_task_slots.lock().unwrap() = 1;
     wake::wake_deferred(&fake.host()).await.unwrap();
     wake::settled().await;
     woken(&fake).await;
@@ -4586,6 +4617,40 @@ async fn wake_respects_task_slots_when_full_and_wakes_once_a_slot_opens(_app: Ap
     assert!(turn_accepted(
         &store::workflow(group.id).await.unwrap().unwrap()
     ));
+}
+
+/// The wake of a nested-fleet Project's task instance needs two slots: one free slot defers an automatic wake and
+/// refuses `task:wake`, and two free ones admit it.
+#[laravel::test(app = app)]
+async fn a_nested_fleet_wake_needs_two_free_task_slots(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    *fake.nested_fleet.lock().unwrap() = true;
+    *fake.node_task_slots.lock().unwrap() = Some(3);
+    *fake.used_task_slots.lock().unwrap() = 2;
+    let host = fake.host();
+
+    let refused = explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code,
+        orbit_extension::INSTANCE_TASK_CAPACITY_REACHED
+    );
+    feedback_round(&host, &group).await;
+    wake::settled().await;
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(claimed_wakes().await, 0);
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+
+    *fake.used_task_slots.lock().unwrap() = 1;
+    wake::wake_deferred(&host).await.unwrap();
+    wake::settled().await;
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(fake.power(), "awake");
 }
 
 /// A wake only `task:wake` asked for wakes the task instance and changes nothing else: no turn, no cleared flag, no
@@ -4662,7 +4727,7 @@ async fn deferred_wake_claims_freed_slot_ahead_of_linux_queue_without_oversubscr
     let fake = fake("asleep").await;
     // Node has 1 slot and is currently full (1/1).
     *fake.node_task_slots.lock().unwrap() = Some(1);
-    *fake.awake_task_copies.lock().unwrap() = 1;
+    *fake.used_task_slots.lock().unwrap() = 1;
 
     feedback_round(&fake.host(), &group).await;
     wake::settled_claims().await;
@@ -4672,7 +4737,7 @@ async fn deferred_wake_claims_freed_slot_ahead_of_linux_queue_without_oversubscr
     // Hold `instance_wake` in flight so we can observe the slot state right after `settled_claims`.
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
-    *fake.awake_task_copies.lock().unwrap() = 0;
+    *fake.used_task_slots.lock().unwrap() = 0;
 
     wake::wake_deferred(&fake.host()).await.unwrap();
     wake::settled_claims().await;
@@ -4693,7 +4758,7 @@ async fn failed_wake_does_not_self_spawn_duplicate_wake(_app: Application) {
     published(&group).await;
     let fake = fake("asleep").await;
     *fake.node_task_slots.lock().unwrap() = Some(1);
-    *fake.awake_task_copies.lock().unwrap() = 0;
+    *fake.used_task_slots.lock().unwrap() = 0;
     *fake.wake_error.lock().unwrap() = Some("The node is offline.".into());
 
     feedback_round(&fake.host(), &group).await;
@@ -4718,7 +4783,7 @@ async fn settled_claims_never_waits_behind_a_running_wake(_app: Application) {
     published(&group).await;
     let fake = fake("asleep").await;
     *fake.node_task_slots.lock().unwrap() = Some(1);
-    *fake.awake_task_copies.lock().unwrap() = 0;
+    *fake.used_task_slots.lock().unwrap() = 0;
     // The running wake's node wake waits, as one queued behind a fleet converge does.
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
@@ -5116,9 +5181,9 @@ async fn a_receipt_read_the_node_does_not_answer_decides_nothing(_app: Applicati
     );
 }
 
-/// Reservations of node task slots for wakes that have not reached the node yet, on the Fake's node.
-async fn reserved_slots(host: &Arc<dyn Host>) -> usize {
-    wake::unrecorded_in_flight_on(&**host, "dev").await.unwrap()
+/// The wakes that hold task slots on the Fake's node.
+async fn claimed_wakes() -> usize {
+    wake::claimed_on("dev").await.len()
 }
 
 async fn explicit_request(host: &Arc<dyn Host>, group: i64, request: Uuid) -> HostResult<Uuid> {
@@ -5139,7 +5204,7 @@ async fn task_wake_takes_a_node_task_slot_and_a_full_node_refuses_it(_app: Appli
     let before = store::workflow(group.id).await.unwrap().unwrap();
     let fake = fake("asleep").await;
     *fake.node_task_slots.lock().unwrap() = Some(1);
-    *fake.awake_task_copies.lock().unwrap() = 1;
+    *fake.used_task_slots.lock().unwrap() = 1;
     let host = fake.host();
     let request = Uuid::new_v4();
 
@@ -5153,7 +5218,7 @@ async fn task_wake_takes_a_node_task_slot_and_a_full_node_refuses_it(_app: Appli
         );
         assert!(fake.calls().is_empty(), "{:?}", fake.calls());
         assert_eq!(wake_operations(&fake), 0);
-        assert_eq!(reserved_slots(&host).await, 0);
+        assert_eq!(claimed_wakes().await, 0);
         assert!(
             tasks_store::wake_request(&request.to_string())
                 .await
@@ -5169,12 +5234,12 @@ async fn task_wake_takes_a_node_task_slot_and_a_full_node_refuses_it(_app: Appli
     );
 
     // A slot is free now: the same request wakes the task instance once.
-    *fake.awake_task_copies.lock().unwrap() = 0;
+    *fake.used_task_slots.lock().unwrap() = 0;
     let first = explicit_request(&host, group.id, request).await.unwrap();
     woken(&fake).await;
     assert_eq!(fake.calls(), ["instance_wake"]);
     assert_eq!(fake.power(), "awake");
-    assert_eq!(reserved_slots(&host).await, 0);
+    assert_eq!(claimed_wakes().await, 0);
     for _ in 0..2 {
         assert_eq!(
             explicit_request(&host, group.id, request).await.unwrap(),
@@ -5183,7 +5248,7 @@ async fn task_wake_takes_a_node_task_slot_and_a_full_node_refuses_it(_app: Appli
     }
     assert_eq!(fake.calls(), ["instance_wake"], "a replay wakes nothing");
     assert_eq!(wake_operations(&fake), 1);
-    assert_eq!(reserved_slots(&host).await, 0, "a replay reserves nothing");
+    assert_eq!(claimed_wakes().await, 0, "a replay reserves nothing");
 }
 
 /// The slot a `task:wake` reserved is released when its admission rolls back (nothing was dispatched) and when the node
@@ -5194,7 +5259,7 @@ async fn task_wake_releases_its_node_task_slot_on_a_failed_admission_or_wake(_ap
     published(&group).await;
     let fake = fake("asleep").await;
     *fake.node_task_slots.lock().unwrap() = Some(1);
-    *fake.awake_task_copies.lock().unwrap() = 0;
+    *fake.used_task_slots.lock().unwrap() = 0;
     let host = fake.host();
     let database = laravel::db::default_connection().unwrap();
 
@@ -5209,7 +5274,7 @@ async fn task_wake_releases_its_node_task_slot_on_a_failed_admission_or_wake(_ap
         .await
         .unwrap_err();
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
-    assert_eq!(reserved_slots(&host).await, 0);
+    assert_eq!(claimed_wakes().await, 0);
     assert_eq!(tasks_store::wake_operation(group.id).await.unwrap(), None);
     database
         .query("DROP TRIGGER t202_fail")
@@ -5223,7 +5288,7 @@ async fn task_wake_releases_its_node_task_slot_on_a_failed_admission_or_wake(_ap
     woken(&fake).await;
     assert_eq!(fake.calls(), ["instance_wake"]);
     assert_eq!(fake.power(), "asleep");
-    assert_eq!(reserved_slots(&host).await, 0);
+    assert_eq!(claimed_wakes().await, 0);
 
     // The node is back: a fresh request takes the free slot and wakes the task instance once.
     *fake.wake_error.lock().unwrap() = None;
@@ -5233,7 +5298,7 @@ async fn task_wake_releases_its_node_task_slot_on_a_failed_admission_or_wake(_ap
     woken(&fake).await;
     assert_eq!(fake.calls(), ["instance_wake", "instance_wake"]);
     assert_eq!(fake.power(), "awake");
-    assert_eq!(reserved_slots(&host).await, 0);
+    assert_eq!(claimed_wakes().await, 0);
 }
 
 /// A task instance that is already awake needs no slot: on a full node `task:wake` still answers `already_awake` and
@@ -5244,7 +5309,7 @@ async fn task_wake_of_an_awake_task_instance_needs_no_node_task_slot(_app: Appli
     published(&group).await;
     let fake = fake("awake").await;
     *fake.node_task_slots.lock().unwrap() = Some(1);
-    *fake.awake_task_copies.lock().unwrap() = 1;
+    *fake.used_task_slots.lock().unwrap() = 1;
     let host = fake.host();
 
     explicit_request(&host, group.id, Uuid::new_v4())
@@ -5252,7 +5317,7 @@ async fn task_wake_of_an_awake_task_instance_needs_no_node_task_slot(_app: Appli
         .unwrap();
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
     assert_eq!(wake_operations(&fake), 1);
-    assert_eq!(reserved_slots(&host).await, 0);
+    assert_eq!(claimed_wakes().await, 0);
 }
 
 /// `group` approved `HEAD` with a review receipt and waits for review, unpublished: the approval publishes on its own.

@@ -7,7 +7,6 @@ import {
   type DatabaseDriver,
 } from "../../../lab-shared/databaseApi";
 import vaultIcon from "../../../lab-shared/images/vault-icon.png";
-import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
 import { labDatabaseRun } from "../database";
 import {
   describeTable,
@@ -17,7 +16,9 @@ import {
   type LabQueryReply,
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
-import { Icon, Tool } from "./Icon";
+import { Icon } from "./Icon";
+import { TextBox } from "./TextBox";
+import { PanelBar, PanelBarButton, PanelBarFigures, PanelBarGroup, PanelBarPlay, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
 import { EmptyState, EmptyStateList } from "./EmptyState";
 import { useLabAction, useLabChoice } from "./labState";
 import "./DatabasePanel.css";
@@ -231,25 +232,15 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
       </button>
     );
   }
-  const connectionTools = (
-    <>
-      <button
-        type="button"
-        className="lab-db-picker"
-        popoverTarget="lab-db-connections"
-        aria-label="Database connection"
-      >
-        {connection?.source === "vault" ? (
-          <img src={vaultIcon} alt="Vault" />
-        ) : (
-          <Icon name="database" />
-        )}
-        <strong>{connection?.name ?? "Choose a connection"}</strong>
-        {connection && connection.source !== "vault" && (
-          <span>{connectionTarget(connection)}</span>
-        )}
-        <Icon name="chevron-down" />
-      </button>
+  const selector = (
+    <PanelBarSelector
+      className="lab-db-picker"
+      popoverTarget="lab-db-connections"
+      label="Database connection"
+      icon={connection?.source === "vault" ? <img src={vaultIcon} alt="Vault" /> : "database"}
+      name={connection?.name ?? "Choose a connection"}
+      detail={connection && connection.source !== "vault" ? connectionTarget(connection) : undefined}
+    >
       <div
         popover="auto"
         ref={menu}
@@ -321,18 +312,25 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
           )}
         </div>
       </div>
-      {connection ? (
-        <Tool icon="refresh" label="Refresh" onClick={() => setTables(tableNames(connection))} />
-      ) : (
-        <Tool icon="add" label="Add connection" onClick={() => edit(true)} />
-      )}
-    </>
+    </PanelBarSelector>
+  );
+  // With nothing open there is nothing to reload: the same slot adds a connection.
+  const reload = connection ? (
+    <PanelBarButton icon="refresh" label="Refresh" onClick={() => setTables(tableNames(connection))} />
+  ) : (
+    <PanelBarButton icon="add" label="Add connection" onClick={() => edit(true)} />
+  );
+  const toolbar = (
+    <PanelBar label="Database toolbar">
+      {selector}
+      {reload}
+    </PanelBar>
   );
   return (
     <section className="lab-db" aria-label="Database panel">
       {editing ? (
         <>
-          <header className="lab-db-toolbar">{connectionTools}</header>
+          {toolbar}
           <ConnectionEditor
             key={editing.id}
             initial={editing}
@@ -349,7 +347,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
         </>
       ) : !connection ? (
         <>
-          <header className="lab-db-toolbar">{connectionTools}</header>
+          {toolbar}
           <NoConnection
             known={[...envList, ...state.saved]}
             vault={vaultList}
@@ -360,7 +358,8 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
       ) : (
         <DatabaseWorkspace
           key={connection.id}
-          connectionTools={connectionTools}
+          selector={selector}
+          reload={reload}
           onDisconnect={() => select("")}
           tableList={tables}
           connection={connection}
@@ -410,7 +409,8 @@ function NoConnection({
   );
 }
 function DatabaseWorkspace({
-  connectionTools,
+  selector,
+  reload,
   onDisconnect,
   tableList,
   connection,
@@ -418,7 +418,8 @@ function DatabaseWorkspace({
   setSql,
 }: {
   connection: DatabaseConnection;
-  connectionTools: ReactNode;
+  selector: ReactNode;
+  reload: ReactNode;
   onDisconnect: () => void;
   tableList: readonly string[];
   sql: string;
@@ -446,7 +447,6 @@ function DatabaseWorkspace({
     };
   });
   const worker = useRef<Worker | null>(null);
-  const overlay = useRef<HTMLPreElement>(null);
   // Dispose the query worker when its connection leaves the panel.
   useEffect(() => () => worker.current?.terminate(), []);
   function run(statement: string) {
@@ -478,14 +478,19 @@ function DatabaseWorkspace({
   const result = reply && "result" in reply ? reply.result : null;
   return (
     <>
-      <header className="lab-db-toolbar">
-        {connectionTools}
-        <button className="lab-db-run" disabled={running || !sql.trim()} onClick={() => run(sql)}>
-          <Icon name="play" />
-          Run
-        </button>
-        <Tool icon="unplug" label="Disconnect" onClick={onDisconnect} />
-      </header>
+      <PanelBar line label="Database toolbar">
+        {selector}
+        <PanelBarGroup>
+          {reload}
+          <PanelBarButton icon="unplug" label="Disconnect" onClick={onDisconnect} />
+        </PanelBarGroup>
+        <PanelBarPlay
+          label="Run query"
+          running={running && "Running…"}
+          disabled={!sql.trim()}
+          onClick={() => run(sql)}
+        />
+      </PanelBar>
       <div
         className="lab-db-workspace"
         onKeyDown={(e) => {
@@ -496,16 +501,10 @@ function DatabaseWorkspace({
         }}
       >
         <aside className="lab-db-tables" aria-label="Database tables">
-          <label className="lab-db-search">
-            <Icon name="search" />
-            <input
-              aria-label="Filter tables"
-              placeholder="Tables"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-            />
-          </label>
-          <div className="lab-db-table-list">
+          <PanelBar role="search" label="Filter tables">
+            <PanelBarSearch label="Filter tables" placeholder="Tables" value={filter} onChange={setFilter} />
+          </PanelBar>
+          <div className="lab-db-table-list side-list">
             {tables.map((name) => (
               <button
                 key={name}
@@ -517,47 +516,38 @@ function DatabaseWorkspace({
                   run(next);
                 }}
               >
-                {name}
+                <span>{name}</span>
               </button>
             ))}
             {!tables.length && <p>No tables</p>}
           </div>
         </aside>
         <div className="lab-db-main">
-          <div className="lab-db-editor">
-            <pre ref={overlay} aria-hidden="true">
-              <HighlightedCode language="sql" code={sql} />
-              {"\u200b"}
-            </pre>
-            <textarea
-              aria-label="SQL query"
-              spellCheck={false}
-              placeholder="select * from users limit 100"
-              value={sql}
-              onScroll={(e) => {
-                if (overlay.current) overlay.current.scrollTop = e.currentTarget.scrollTop;
-              }}
-              onChange={(e) => setSql(e.target.value)}
+          <TextBox
+            language="sql"
+            aria-label="SQL query"
+            placeholder="select * from users limit 100"
+            value={sql}
+            onChange={(e) => setSql(e.target.value)}
+          />
+          <PanelBar line label="Database result toolbar">
+            <PanelBarTabs
+              underline
+              label="Database result sections"
+              tabs={[
+                // A cut result says how many rows it has beside the tabs, where a narrow panel has room for that once.
+                { id: "Rows", count: result?.truncated ? undefined : result?.rows.length },
+                { id: "Structure", count: selected ? columns.length : undefined },
+              ]}
+              active={tab}
+              onPick={setTab}
             />
             {result && (
-              <small className="lab-db-duration">
-                {result.truncated ? "First 500 rows · " : ""}
-                {result.durationMs} ms
-              </small>
+              <PanelBarFigures>
+                {[...(result.truncated ? ["First 500 rows"] : []), `${result.durationMs} ms`]}
+              </PanelBarFigures>
             )}
-          </div>
-          <div className="lab-db-resultbar">
-            <nav aria-label="Database result sections">
-              {(["Rows", "Structure"] as const).map((name) => (
-                <button key={name} aria-pressed={name === tab} onClick={() => setTab(name)}>
-                  {name}{" "}
-                  <small>
-                    {name === "Rows" ? result?.rows.length : selected ? columns.length : ""}
-                  </small>
-                </button>
-              ))}
-            </nav>
-          </div>
+          </PanelBar>
           <div className="lab-db-results" aria-live="polite" aria-busy={running}>
             {tab === "Structure" ? (
               selected ? (

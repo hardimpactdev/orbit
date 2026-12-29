@@ -14,8 +14,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, Role,
-    SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Window, div, img, point,
-    px,
+    SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, img,
+    point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -410,6 +410,229 @@ pub fn icon_button(
     }
 }
 
+// ─── Docked bars ────────────────────────────────────────────────────────────
+//
+// The design lab's `PanelBar`: 28px containers, 4px from the panel's edges and from each other,
+// with corners parallel to the card's, and a 1px line on the side of the page. A surface opts in
+// by building its bar from these; the pill controls around them stay as they are.
+
+/// From a docked bar's containers to the panel's edges, and from one container to the next.
+pub const BAR_INSET_PX: f32 = 4.0;
+/// A container: a group of controls or a field, its line included.
+pub const BAR_CONTROL_PX: f32 = 28.0;
+pub const BAR_CONTROL_RADIUS_PX: f32 = 10.0;
+/// What reacts in a container stands 2px inside it, its line included.
+pub const BAR_BUTTON_PX: f32 = 24.0;
+pub const BAR_BUTTON_RADIUS_PX: f32 = 8.0;
+pub const BAR_ICON_PX: f32 = 16.0;
+/// From a field's edge to its icon, the icon, and from there to the text.
+const BAR_FIELD_PAD_PX: f32 = 10.0;
+const BAR_FIELD_ICON_PX: f32 = 15.0;
+const BAR_FIELD_GAP_PX: f32 = 6.0;
+const BAR_LINE_PX: f32 = 1.0;
+/// A docked bar: its containers, the space around them, and its line.
+pub const BAR_HEIGHT_PX: f32 = BAR_CONTROL_PX + 2.0 * BAR_INSET_PX + BAR_LINE_PX;
+
+/// Where a docked bar stands. Its line is on the other side, between it and the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarEdge {
+    Top,
+    Bottom,
+}
+
+/// How a docked bar's button is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarButtonState {
+    Idle,
+    /// What it opens is open, or it is pressed.
+    Open,
+    /// A setting that is not at its default.
+    On,
+    Disabled,
+}
+
+/// The fill of a docked bar's containers.
+fn bar_control_fill(tokens: &Tokens) -> conn_theme::Rgba {
+    match tokens.appearance {
+        Appearance::Dark => tokens.shell_field,
+        Appearance::Light => tokens.card,
+    }
+}
+
+/// The line around a docked bar's containers. A light surface needs more of it to show as much.
+fn bar_control_border(tokens: &Tokens) -> Hsla {
+    to_hsla(match tokens.appearance {
+        Appearance::Dark => tokens.shell_inner_border,
+        Appearance::Light => tokens.shell_inner_border.with_alpha(0.13),
+    })
+}
+
+/// The line between a docked bar and the page.
+#[must_use]
+pub fn bar_line(tokens: &Tokens) -> Hsla {
+    let share = match tokens.appearance {
+        Appearance::Dark => 0.20,
+        Appearance::Light => 0.80,
+    };
+    to_hsla(composite_over(
+        tokens.sidebar_border.with_alpha(share),
+        tokens.shell_card,
+    ))
+}
+
+/// One row of [`bar_group`]s and [`bar_field`]s at `edge` of a panel, with its line.
+pub fn bar(tokens: &Tokens, edge: BarEdge) -> Div {
+    let row = h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(BAR_INSET_PX))
+        .p(px(BAR_INSET_PX))
+        .border_color(bar_line(tokens));
+    match edge {
+        BarEdge::Top => row.border_b(px(BAR_LINE_PX)),
+        BarEdge::Bottom => row.border_t(px(BAR_LINE_PX)),
+    }
+}
+
+/// The container of a docked bar's controls.
+fn bar_container(tokens: &Tokens) -> Div {
+    h_flex()
+        .h(px(BAR_CONTROL_PX))
+        .items_center()
+        .rounded(px(BAR_CONTROL_RADIUS_PX))
+        .bg(to_hsla(bar_control_fill(tokens)))
+        .border_1()
+        .border_color(bar_control_border(tokens))
+}
+
+/// [`bar_button`]s that belong together.
+pub fn bar_group(tokens: &Tokens) -> Div {
+    bar_container(tokens)
+        .flex_shrink_0()
+        .px(px(1.0))
+        .gap(px(2.0))
+}
+
+/// A text field that takes the width a docked bar has left: a leading icon, the input, and a
+/// trailing slot for a [`bar_button`]. `focused` draws the focus line in place of its own.
+pub fn bar_field(
+    tokens: &Tokens,
+    focused: bool,
+    icon_path: &'static str,
+    input: impl IntoElement,
+    trailing: Option<AnyElement>,
+) -> Div {
+    // The container's line is part of the padding.
+    let pad = BAR_FIELD_PAD_PX - 1.0;
+    bar_container(tokens)
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .pl(px(pad))
+        .pr(px(if trailing.is_some() { 1.0 } else { pad }))
+        .gap(px(BAR_FIELD_GAP_PX))
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .when(focused, |field| field.border_color(to_hsla(tokens.ring)))
+        .child(superhero_icon(
+            icon_path,
+            BAR_FIELD_ICON_PX,
+            to_hsla(tokens.muted_foreground),
+        ))
+        .child(div().flex_1().min_w_0().child(input))
+        .children(trailing)
+}
+
+/// The hover group of the button `id`, which its [`bar_icon`] follows.
+fn bar_button_group(id: &ElementId) -> SharedString {
+    format!("bar-button-{id}").into()
+}
+
+/// A control in a [`bar_group`] or a field's trailing slot: square with only an icon. The caller
+/// names it for accessibility and gives it its click.
+pub fn bar_button(
+    id: impl Into<ElementId>,
+    tokens: &Tokens,
+    state: BarButtonState,
+) -> Stateful<Div> {
+    let id = id.into();
+    let ink = to_hsla(tokens.foreground);
+    let hover = to_hsla(conn_theme::color_mix_oklab(
+        bar_control_fill(tokens),
+        0.88,
+        tokens.foreground,
+    ));
+    let group = bar_button_group(&id);
+    let button = h_flex()
+        .id(id)
+        .group(group)
+        .flex_shrink_0()
+        .h(px(BAR_BUTTON_PX))
+        .min_w(px(BAR_BUTTON_PX))
+        .items_center()
+        .justify_center()
+        .rounded(px(BAR_BUTTON_RADIUS_PX))
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(to_hsla(tokens.muted_foreground));
+    let button = match state {
+        BarButtonState::Disabled => return button.opacity(0.35),
+        BarButtonState::Idle => button,
+        BarButtonState::Open => button.bg(hover).text_color(ink),
+        BarButtonState::On => button.bg(alpha(tokens.primary, 0.16)).text_color(ink),
+    };
+    button
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(ink))
+}
+
+/// The icon of the [`bar_button`] with the same `id` and `state`, in the colour of its text.
+pub fn bar_icon(
+    id: impl Into<ElementId>,
+    icon_path: &'static str,
+    tokens: &Tokens,
+    state: BarButtonState,
+) -> Svg {
+    let ink = to_hsla(tokens.foreground);
+    let muted = to_hsla(tokens.muted_foreground);
+    match state {
+        BarButtonState::Disabled => superhero_icon(icon_path, BAR_ICON_PX, muted),
+        BarButtonState::Idle => superhero_icon(icon_path, BAR_ICON_PX, muted)
+            .group_hover(bar_button_group(&id.into()), move |s| s.text_color(ink)),
+        BarButtonState::Open | BarButtonState::On => superhero_icon(icon_path, BAR_ICON_PX, ink),
+    }
+}
+
+/// The short line between two controls of one container.
+pub fn bar_divider(tokens: &Tokens) -> Div {
+    div()
+        .flex_shrink_0()
+        .w(px(BAR_LINE_PX))
+        .h(px(14.0))
+        .bg(bar_control_border(tokens))
+}
+
+/// A value in a docked bar's button: tinted with a fill and its text colour, or only outlined.
+pub fn bar_badge(tokens: &Tokens, tint: Option<(Hsla, Hsla)>) -> Div {
+    let badge = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .h(px(20.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .text_size(px(XS_TEXT_PX))
+        .line_height(px(XS_LINE_HEIGHT_PX));
+    match tint {
+        Some((fill, text)) => badge.bg(fill).text_color(text),
+        None => badge
+            .border_1()
+            .border_color(to_hsla(tokens.border))
+            .text_color(to_hsla(tokens.foreground)),
+    }
+}
+
 /// AX label of an icon-only button, from its glyph (`superhero/refresh.svg` -> `Refresh`).
 fn icon_action_label(icon_path: &str) -> String {
     let stem = icon_path
@@ -760,7 +983,9 @@ pub const MODAL_LAYER_PRIORITY: usize = 9;
 
 #[cfg(test)]
 mod tests {
-    use super::{AvatarActor, actor_initial, actor_tooltip_label, remote_avatar_uri};
+    use gpui_kit::TestSupportExt as _;
+
+    use super::*;
 
     fn sample_actor<'a>(
         login: &'a str,
@@ -772,6 +997,121 @@ mod tests {
             name,
             avatar_url,
         }
+    }
+
+    /// The docked controls beside the pill group every other panel still draws.
+    struct Bars(Tokens);
+
+    impl Render for Bars {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            let tokens = &self.0;
+            let button = |id: &'static str, state| {
+                bar_button(id, tokens, state).test_support().child(bar_icon(
+                    id,
+                    "superhero/refresh.svg",
+                    tokens,
+                    state,
+                ))
+            };
+            let trailing = button("trailing", BarButtonState::Open).into_any_element();
+            div()
+                .size_full()
+                .child(
+                    bar(tokens, BarEdge::Top)
+                        .id("top")
+                        .test_support()
+                        .child(
+                            bar_group(tokens)
+                                .id("group")
+                                .test_support()
+                                .child(button("first", BarButtonState::Idle))
+                                .child(button("second", BarButtonState::Disabled)),
+                        )
+                        .child(
+                            bar_field(
+                                tokens,
+                                true,
+                                "superhero/globe.svg",
+                                div().id("text").test_support().child("address"),
+                                Some(trailing),
+                            )
+                            .id("field")
+                            .test_support(),
+                        ),
+                )
+                .child(
+                    bar(tokens, BarEdge::Bottom)
+                        .id("bottom")
+                        .test_support()
+                        .child(bar_group(tokens).child(bar_badge(tokens, None).child("200"))),
+                )
+                .child(
+                    toolbar_group(tokens)
+                        .id("pill")
+                        .test_support()
+                        .child(icon_button(
+                            "pill-button",
+                            "superhero/refresh.svg",
+                            tokens,
+                            false,
+                            |_, _, _| {},
+                        )),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn docked_controls_stand_beside_an_unchanged_toolbar_group(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        for theme in ["dark-ocean", "conn-light"] {
+            let tokens = Tokens::derive(&conn_theme::theme_by_id(theme).expect("a theme"));
+            let window = cx.update(|cx| {
+                gpui_kit::init(cx);
+                gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Bars(tokens)))
+                    .expect("a window")
+                    .0
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let at = |id: &'static str| {
+                    let bounds = window.find(id).bounds();
+                    (
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.origin.y),
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                    )
+                };
+                let width = at("top").2;
+                assert_eq!(at("top"), (0.0, 0.0, width, 37.0), "36px and its line");
+                assert_eq!(at("group"), (4.0, 4.0, 54.0, 28.0));
+                assert_eq!(at("first"), (6.0, 6.0, 24.0, 24.0));
+                assert_eq!(at("second"), (32.0, 6.0, 24.0, 24.0));
+                assert_eq!(at("field"), (62.0, 4.0, width - 66.0, 28.0));
+                assert_eq!(at("text").0, 62.0 + 10.0 + 15.0 + 6.0);
+                assert_eq!(at("trailing"), (width - 30.0, 6.0, 24.0, 24.0));
+                assert_eq!(at("bottom"), (0.0, 37.0, width, 37.0));
+                // The pill group as every other panel has it.
+                let (_, top, pill_width, pill_height) = at("pill");
+                assert_eq!((top, pill_width, pill_height), (74.0, width, 32.0));
+            })
+            .expect("the bars render");
+        }
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("a theme"));
+        let style = |mut group: Div| {
+            let style = group.style();
+            (
+                style.corner_radii.clone(),
+                style.padding.clone(),
+                style.size.clone(),
+            )
+        };
+        let pill = style(toolbar_group(&tokens));
+        assert_eq!(pill.0.top_left, Some(px(PILL_RADIUS_PX).into()));
+        assert_eq!(pill.1.left, Some(px(3.0).into()));
+        assert_eq!(pill.2.height, Some(px(32.0).into()));
+        let docked = style(bar_group(&tokens));
+        assert_eq!(docked.0.top_left, Some(px(10.0).into()));
     }
 
     #[test]

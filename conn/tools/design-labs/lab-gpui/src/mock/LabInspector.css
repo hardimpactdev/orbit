@@ -275,7 +275,3 @@
     box-shadow: none;
   }
 }
-/* Keep the four compact hover-card radius presets (`8px`–`16px`) on one row. */
-.lab-inspector-row[aria-label="Hover card"] > div {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}

@@ -1,0 +1,96 @@
+/* The Runners page's own rules, each under a class of its own (`.mcx-runners-…`). */
+
+/* The nodes, and right under them what their cells mean. */
+.mcx-runners-nodes {
+  display: grid;
+  gap: 8px;
+}
+.mcx .mcx-runners-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  margin: 0;
+  padding: 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.mcx-runners-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A node's figures: a word, then a bar as wide as there is room for, and all readings in one column. The words
+   start where those of the runners under them do. */
+.panel .mcx .mcx-runners-usage {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 4px 0 8px;
+  padding: 0 var(--mcx-text);
+}
+.panel .mcx .mcx-runners-usage :is(dt, dd) {
+  width: auto;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 20px;
+}
+.panel .mcx .mcx-runners-usage dd {
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.panel .mcx .mcx-runners-usage .mcx-runners-none {
+  grid-column: 1 / -1;
+}
+.mcx-runners-usage .mcx-meter {
+  display: flex;
+  flex: 1;
+  gap: 12px;
+}
+.mcx-runners-usage .mcx-meter > i,
+.mcx-runners-places {
+  flex: 1;
+}
+.mcx-runners-usage .mcx-meter > span,
+.mcx-runners-reading {
+  flex: none;
+  min-width: 124px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A place: full with a job, half with a proof copy, only its line while it is free. */
+.mcx-runners-places {
+  display: flex;
+  gap: 4px;
+}
+.mcx-runners-place {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.mcx-runners-place[data-holds="job"] {
+  background: var(--ink);
+}
+.mcx-runners-place[data-holds="proof"] {
+  background: color-mix(in srgb, var(--muted) 65%, transparent);
+}
+.mcx-runners-place[data-holds="free"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 60%, transparent);
+}
+
+.mcx-runners-failed {
+  color: inherit;
+}
+.mcx .mcx-runners-note {
+  margin: 0;
+  padding: 4px 12px;
+}
+.mcx .mcx-card > .mcx-runners-note {
+  padding: 4px var(--mcx-text);
+}

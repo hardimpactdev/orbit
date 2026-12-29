@@ -8,16 +8,18 @@ export interface Trail {
   readonly list: string;
   readonly current: string;
   readonly onBack: () => void;
+  /** A level between the list and the page: the node whose tools show. */
+  readonly via?: { readonly label: string; readonly onOpen: () => void };
 }
 
 /** The open section's list: this page's address without the open item. */
 function listHref() {
   const url = new URL(location.href);
-  for (const key of ["item", "section", "file"]) url.searchParams.delete(key);
+  for (const key of ["item", "section", "sub", "file"]) url.searchParams.delete(key);
   return url.href;
 }
 
-export function BreadcrumbTrail({ list, current, onBack }: Trail) {
+export function BreadcrumbTrail({ list, current, via, onBack }: Trail) {
   return (
     <nav className="mc-trail" aria-label="Breadcrumb">
       <a
@@ -34,6 +36,16 @@ export function BreadcrumbTrail({ list, current, onBack }: Trail) {
       <span className="mc-trail-separator" aria-hidden="true">
         /
       </span>
+      {via && (
+        <>
+          <button type="button" className="mc-trail-via" onClick={via.onOpen}>
+            {via.label}
+          </button>
+          <span className="mc-trail-separator" aria-hidden="true">
+            /
+          </span>
+        </>
+      )}
       <span className="mc-trail-current" aria-current="page">
         {current}
       </span>

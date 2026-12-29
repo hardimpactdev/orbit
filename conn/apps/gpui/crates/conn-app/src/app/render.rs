@@ -24,8 +24,8 @@ use crate::theme::hsla;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::{
-    ConnMacApp, NewRightPanelSurface, NewThread, RENDERS, SeamDrag, ToggleRightPanel,
-    ToggleSidebar, ToggleTerminal, clamp_terminal_drawer_height, regions,
+    ConnMacApp, FocusBrowserAddress, NewRightPanelSurface, NewThread, RENDERS, SeamDrag,
+    ToggleRightPanel, ToggleSidebar, ToggleTerminal, clamp_terminal_drawer_height, regions,
 };
 
 /// How far one arrow key press moves a focused gap.
@@ -906,6 +906,9 @@ impl Render for ConnMacApp {
             }))
             .on_action(cx.listener(|app, _: &ToggleTerminal, window, cx| {
                 app.toggle_terminal_drawer(window, cx);
+            }))
+            .on_action(cx.listener(|app, _: &FocusBrowserAddress, window, cx| {
+                app.focus_shown_browser_address(window, cx);
             }))
             .on_action(cx.listener(|app, _: &NewRightPanelSurface, window, cx| {
                 app.open_right_panel_add_menu(window, cx);

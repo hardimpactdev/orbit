@@ -1,0 +1,43 @@
+/* 18px high, a soft tint with its own colour as text. The states' colours are darkened towards the text, or
+   lightened in the dark, until they read at 4.5:1 on their tint; those of JSON do so as they are. */
+.tone-pill {
+  --tone: color-mix(in oklab, var(--muted) 70%, var(--ink));
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 18px;
+  padding-inline: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tone) 12%, transparent);
+  color: var(--tone);
+  font: 600 11px/18px "SF Mono", ui-monospace, Menlo, monospace;
+  white-space: nowrap;
+}
+.tone-pill[data-tone="success"] {
+  --tone: color-mix(in oklab, light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978)) 85%, var(--ink));
+}
+.tone-pill[data-tone="info"] {
+  --tone: light-dark(oklch(48.8% 0.217 264.376), oklch(80.9% 0.105 251.813));
+}
+.tone-pill[data-tone="warning"] {
+  --tone: color-mix(in oklab, var(--native-warningForeground) 85%, var(--ink));
+}
+.tone-pill[data-tone="error"] {
+  --tone: color-mix(in oklab, var(--native-errorForeground) 85%, var(--ink));
+}
+/* A type stands behind a name in regular weight, and stays quieter than it. */
+.tone-pill:is([data-tone="string"], [data-tone="number"], [data-tone="choice"], [data-tone="object"]) {
+  font-weight: 500;
+}
+.tone-pill[data-tone="string"] {
+  --tone: var(--data-string);
+}
+.tone-pill[data-tone="number"] {
+  --tone: var(--data-number);
+}
+.tone-pill[data-tone="choice"] {
+  --tone: var(--data-keyword);
+}
+.tone-pill[data-tone="object"] {
+  --tone: var(--data-name);
+}

@@ -1081,7 +1081,7 @@ impl Change {
             }
         }
         let used = paths::used(&records, &openings);
-        paths::open_by(state, records, openings).await?;
+        paths::open_by(state, records, openings, Vec::new()).await?;
         Ok(used)
     }
 

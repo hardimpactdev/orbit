@@ -1,0 +1,20 @@
+/* The colours of JSON, HTML and XML from `HighlightedCode`: MCP's results and examples, API's responses, and the
+   pills of MCP's types. SQL and code have keywords too. */
+.desktop {
+  --data-name: light-dark(#395c95, #81a9dc);
+  --data-string: light-dark(#427329, #98c379);
+  --data-number: light-dark(#995620, #dca778);
+  --data-keyword: light-dark(#8340a1, #c792dc);
+}
+.data-syntax :is(.hljs-attr, .hljs-name) {
+  color: var(--data-name);
+}
+.data-syntax .hljs-string {
+  color: var(--data-string);
+}
+.data-syntax :is(.hljs-number, .hljs-literal) {
+  color: var(--data-number);
+}
+.data-syntax :is(.hljs-comment, .hljs-meta) {
+  color: var(--muted);
+}

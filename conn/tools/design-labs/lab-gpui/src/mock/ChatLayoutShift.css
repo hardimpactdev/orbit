@@ -14,9 +14,6 @@
   flex-direction: column;
   gap: 0;
   padding: 0;
-  margin: 0 auto;
-  width: calc(100% - 96px);
-  max-width: 736px;
   font-size: 14px;
   line-height: 22.75px;
   --ls-divider: var(--shell-divider, color-mix(in oklab, var(--native-sidebar) 89%, var(--ink)));

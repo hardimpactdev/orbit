@@ -28,7 +28,7 @@
   overflow: hidden;
   border: 1px solid var(--line);
   border-bottom: 0;
-  border-radius: 16px 16px 0 0;
+  border-radius: var(--composer-radius) var(--composer-radius) 0 0;
   background: var(--queue-tray);
 }
 .queue-rows {
@@ -62,7 +62,7 @@
   padding: 0 6px 0 12px;
 }
 .queue-band:first-child > .queue-row {
-  border-radius: 15px 15px 0 0;
+  border-radius: calc(var(--composer-radius) - 1px) calc(var(--composer-radius) - 1px) 0 0;
 }
 .queue-row:is(:hover, [data-hovered]) {
   background: var(--queue-row-hover);
@@ -224,7 +224,7 @@
   inset: 6px 28px 0;
   border: 1px solid var(--line);
   border-bottom: 0;
-  border-radius: 16px 16px 0 0;
+  border-radius: var(--composer-radius) var(--composer-radius) 0 0;
   /* The same fill as the tray (2026-12-06): no fading. */
   background: var(--queue-tray);
   z-index: 1;
@@ -289,7 +289,7 @@
   border-radius: 0;
 }
 .queue-band:last-child > .queue-row {
-  border-radius: 15px 15px 0 0;
+  border-radius: calc(var(--composer-radius) - 1px) calc(var(--composer-radius) - 1px) 0 0;
 }
 /* A hovered button sits a step above the hovered row: about 14% foreground in dark. */
 .desktop {

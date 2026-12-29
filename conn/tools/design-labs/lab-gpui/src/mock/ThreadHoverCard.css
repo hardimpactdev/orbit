@@ -6,15 +6,10 @@
 .thread-hover-card {
   --hover-card-muted: var(--native-mutedForeground, var(--muted));
   --hover-card-text: color-mix(in srgb, var(--ink) 75%, transparent);
-  --hover-card-divider: color-mix(in srgb, var(--ink) 8%, transparent);
   position: fixed;
   inset: auto;
   margin: 0;
   padding: 4px 8px;
-  border: 1px solid var(--hover-card-divider);
-  border-radius: var(--hover-card-radius, 14px);
-  /* Every lab-gpui theme supplies an opaque `surfaceOverlay` (`tokens.popover`). */
-  background: var(--pop);
   color: var(--ink);
   overflow: visible;
   width: max-content;
@@ -164,7 +159,7 @@
   min-width: 0;
   padding-top: 8px;
   padding-left: 2px;
-  border-top: 1px solid var(--hover-card-divider);
+  border-top: 1px solid var(--line);
   font-size: 13px;
   line-height: 20px;
   color: var(--hover-card-muted);

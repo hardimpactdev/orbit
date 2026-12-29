@@ -1,0 +1,79 @@
+/* The Firewall page's own rules, each under a class of its own (`.mcx-firewall-…`). */
+
+/* A dialog's fields side by side, for as long as there is room. */
+.mcx-firewall-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0 12px;
+}
+.panel .mcx-firewall-lead {
+  margin: 0 0 4px;
+  padding: 0;
+  color: var(--muted);
+}
+/* A value shortens before the button behind it does. */
+.mcx-firewall-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mcx-firewall-live {
+  display: inline-flex;
+}
+/* Narrow, a port is as wide as a range of them, and what a rule lets in gets the rest. */
+@container mc-page (max-width: 559.98px) {
+  .mcx-firewall-list .mcx-table th:first-child {
+    width: auto !important;
+  }
+  .mcx .mcx-firewall-list .mcx-table table {
+    table-layout: fixed;
+  }
+  .mcx-firewall-list .mcx-table th:nth-child(2) {
+    width: 104px !important;
+  }
+  .mcx-firewall-list .mcx-table th:nth-child(3) {
+    width: 98px;
+  }
+}
+/* The words of Allow and Deny, in a bar with room for them. */
+@container mc-page (max-width: 559.98px) {
+  .mcx-firewall-word {
+    display: none;
+  }
+  .panel-bar .panel-bar-button.mcx-firewall-add {
+    width: var(--control-inner);
+    padding: 0;
+  }
+}
+
+/* What a failed switch left behind, over the list: words from 12px, its buttons where a bar's are. */
+.mcx-firewall-incomplete {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 16px;
+  padding: 4px var(--control-inset) 0 12px;
+}
+.panel .mcx-firewall-incomplete > p {
+  flex: 1 1 260px;
+  max-width: 760px;
+  margin: 0;
+  padding: 4px 0;
+  color: var(--muted);
+}
+.mcx-firewall-incomplete > .panel-bar-group {
+  margin-left: auto;
+}
+.mcx-firewall-incomplete strong {
+  color: var(--state-bad);
+  font-weight: 500;
+}
+/* What a dialog did, once, over the list. */
+.panel .mcx-firewall-added {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 4px 12px 0 10px;
+  color: var(--muted);
+}

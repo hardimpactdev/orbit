@@ -1116,6 +1116,24 @@ impl ConnMacApp {
         }
     }
 
+    /// `preview.focusUrl` (`Cmd+L`): from a Browser tab's page or address field, selects that
+    /// tab's address for typing. Anywhere else the key is not taken.
+    pub(super) fn focus_shown_browser_address(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.layout.right_panel_open
+            || self.shortcut_blocking_layer_open(cx)
+            || !self.right_panel.read(cx).browser_has_keyboard(window, cx)
+        {
+            cx.propagate();
+            return;
+        }
+        self.right_panel
+            .update(cx, |panel, cx| panel.focus_browser_address(window, cx));
+    }
+
     /// Closes a right panel tab (`closeSurface`); closing the last one closes the panel.
     pub(crate) fn close_right_panel_tab(
         &mut self,

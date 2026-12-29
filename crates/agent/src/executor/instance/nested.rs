@@ -222,6 +222,7 @@ fn memory_bytes(limit: &str) -> Result<u64, ActionError> {
 fn container_config(
     fleet: &NestedFleet,
     memory: &str,
+    cpus: &str,
 ) -> std::collections::BTreeMap<String, String> {
     [
         ("security.nesting", "true"),
@@ -229,12 +230,44 @@ fn container_config(
         ("security.syscalls.intercept.setxattr", "true"),
         ("security.idmap.isolated", "true"),
         ("security.idmap.size", nested_fleet::IDMAP_SIZE),
+        ("limits.cpu", cpus),
         ("limits.memory", memory),
         ("limits.memory.swap", fleet.swap()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect()
+}
+
+/// Sets the nested container `name`'s `limits.cpu`, in any state: Incus applies it to a running container at once.
+/// Answers whether it changed. A running container keeps its memory limit, which only a start may lower.
+///
+/// # Errors
+///
+/// The Incus failure.
+pub(crate) fn ensure_cpus(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    cpus: &str,
+) -> Result<bool, String> {
+    orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
+        project: project.to_owned(),
+        instance: name.to_owned(),
+        config: [("limits.cpu".to_owned(), cpus.to_owned())].into(),
+        timeout_ms: 60_000,
+        socket: socket.map(str::to_owned),
+    })
+    .map(|changes| changes > 0)
+    .map_err(incus_error)
+}
+
+/// What a nested container's copy gets of its own, in place of its source's.
+pub(super) struct Own<'a> {
+    /// The pool of its inner volume.
+    pub pool: &'a str,
+    pub memory: String,
+    pub cpus: String,
 }
 
 /// The inner volume's disk device.
@@ -608,6 +641,7 @@ impl Inner {
         name: &str,
         fleet: &NestedFleet,
         memory: &str,
+        cpus: &str,
     ) -> Result<(), ActionError> {
         orbit_incus::device_ensure(&DeviceRequest {
             project: self.project.clone(),
@@ -622,7 +656,7 @@ impl Inner {
         orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
             project: self.project.clone(),
             instance: name.to_owned(),
-            config: container_config(fleet, memory),
+            config: container_config(fleet, memory, cpus),
             timeout_ms: 60_000,
             socket: None,
         })
@@ -1302,7 +1336,7 @@ mod tests {
                 .unwrap()
                 .for_start(existing, false)
                 .unwrap();
-            let config = container_config(&f, &memory);
+            let config = container_config(&f, &memory, "8");
             assert_eq!(config["limits.memory"], wanted);
             assert_eq!(config["limits.memory.swap"], "3GiB");
             assert!(orbit_incus::config_admitted("limits.memory", wanted));
@@ -1332,10 +1366,11 @@ mod tests {
 
     #[test]
     fn the_container_gets_nesting_and_the_projects_limits() {
-        let config = container_config(&fleet(), fleet().memory());
+        let config = container_config(&fleet(), fleet().memory(), &super::super::nested_cpus(16));
         assert_eq!(config["security.nesting"], "true");
         assert_eq!(config["security.idmap.size"], nested_fleet::IDMAP_SIZE);
         assert_eq!(config["limits.memory"], nested_fleet::DEFAULT_MEMORY);
+        assert_eq!(config["limits.cpu"], "8");
         // Every key passes the Incus client's closed list for an existing instance.
         for (key, value) in &config {
             assert!(orbit_incus::config_admitted(key, value), "{key}={value}");
@@ -1343,6 +1378,38 @@ mod tests {
         let device = device("orbit-instances", 7);
         assert_eq!(device["source"], "inner-7");
         assert_eq!(device["path"], "/srv/inner-pool");
+    }
+
+    #[test]
+    fn a_nested_containers_cpus_follow_the_host_up_to_eight() {
+        for (host, wanted) in [(16, "8"), (8, "8"), (6, "6"), (4, "4"), (1, "1"), (0, "1")] {
+            let cpus = super::super::nested_cpus(host);
+            assert_eq!(cpus, wanted, "{host}");
+            assert!(orbit_incus::config_admitted("limits.cpu", &cpus));
+        }
+    }
+
+    /// A container made before the limit gets it in place, keeps every other key, and a repeat writes nothing.
+    #[test]
+    fn ensure_cpus_changes_an_existing_containers_limit_once() {
+        let fake = orbit_incus::fake::Fake::new();
+        let path = "/1.0/instances/instance-7?project=orbit-nested";
+        fake.insert(
+            path,
+            serde_json::json!({
+                "name": "instance-7", "status": "Running", "type": "container",
+                "config": {"limits.cpu": "4", "limits.memory": "12GiB"},
+            }),
+        );
+        let ensure = || ensure_cpus(Some(&fake.socket()), "orbit-nested", "instance-7", "8");
+        assert_eq!(ensure(), Ok(true));
+        assert_eq!(
+            fake.doc(path).unwrap()["config"],
+            serde_json::json!({"limits.cpu": "8", "limits.memory": "12GiB"})
+        );
+        assert_eq!(ensure(), Ok(false));
+        let writes = fake.calls().iter().filter(|c| c.method != "GET").count();
+        assert_eq!(writes, 1);
     }
 
     /// A seed or `next-` counts only when both halves hold it; a half-taken pair is invisible, so it is retaken.

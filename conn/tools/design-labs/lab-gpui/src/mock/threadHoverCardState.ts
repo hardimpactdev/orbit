@@ -16,13 +16,8 @@ export const SIDE_OFFSET_PX = 4;
 export const COLLISION_PADDING_PX = 5;
 /** `max-w-80` (`CARD_MAX_WIDTH_PX`). */
 export const CARD_MAX_WIDTH_PX = 320;
-/** `rounded-lg` in GPUI `sidebar/hover_card.rs` (`CARD_RADIUS_PX`); lab defaults to `14px` to match `ThreadDetails`. */
-export const CARD_RADIUS_PX = 8;
 /** Characters of branch that fit one row at `max-w-80` (`BRANCH_CHAR_BUDGET`). */
 export const BRANCH_CHAR_BUDGET = 38;
-
-export const HOVER_CARD_RADII = ["8px", "12px", "14px", "16px"] as const;
-export type HoverCardRadius = (typeof HOVER_CARD_RADII)[number];
 
 /** Viewport-space bounds of the anchored sidebar row and viewport dimensions. */
 export interface RowRect {

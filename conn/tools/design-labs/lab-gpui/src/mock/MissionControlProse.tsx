@@ -3,7 +3,7 @@
 import { createContext, useContext, useRef } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Checkbox } from "./Field";
+import { StateToggle } from "./Field";
 import { StateIcon } from "./StateIcon";
 import "./MissionControlProse.css";
 
@@ -23,7 +23,7 @@ const components: Components = {
     const turn = useContext(Turn);
     const label = checked ? "Checked" : "Not checked";
     return turn ? (
-      <Checkbox checked={checked} label={label} onChange={turn} />
+      <StateToggle checked={checked} label={label} onChange={turn} />
     ) : (
       <StateIcon state={checked ? "passed" : "waiting"} label={label} />
     );

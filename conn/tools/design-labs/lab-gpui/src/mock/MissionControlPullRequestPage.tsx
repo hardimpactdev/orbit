@@ -1,7 +1,7 @@
 // Mission Control's redesigned pull request page. The shipped one is `MissionControlPullRequest.tsx`.
 import { useState } from "react";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
-import { Button, InlineIconButton, ShrinkingButton } from "./Button";
+import { InlineIconButton } from "./Button";
 import { shortName } from "./generatedName";
 import { Menu, type MenuEntry } from "./Menu";
 import { CheckList } from "./MissionControlChecks";
@@ -9,6 +9,7 @@ import { Code } from "./MissionControlCode";
 import { useLabChoice } from "./labState";
 import { EditableProse, EditableTitle, titleProblem, useSavedText } from "./MissionControlEditable";
 import { DetailPage, MissingPage, usePrompt } from "./MissionControlPage";
+import { PanelBarButton, PanelBarGroup } from "./PanelBar";
 import {
   FittingPills,
   LineDiff,
@@ -214,21 +215,32 @@ function Page({ record, ...props }: Props & { record: PullRequestRecord }) {
       title={canEdit ? <EditableTitle text={title} /> : <h2>{title.value}</h2>}
       actions={
         <>
-          <ShrinkingButton icon="external-link" label="Open in browser" onClick={openInBrowser} />
+          <PanelBarGroup>
+            <PanelBarButton icon="external-link" label="Open in browser" data-tip="Open in browser" onClick={openInBrowser}>
+              <span className="lab-if-wide">Open in browser</span>
+            </PanelBarButton>
+          </PanelBarGroup>
           {main && (
-            <Button
-              variant="primary"
+            <PanelBarButton
+              primary
+              label={hold ? `${main.label}. ${hold}` : main.label}
               // Stays focusable, so the reason can be read with the keyboard too.
               aria-disabled={hold !== undefined}
-              {...(hold ? { "aria-label": `${main.label}. ${hold}`, "data-tip": hold } : {})}
+              {...(hold ? { "data-tip": hold } : {})}
               onClick={() => {
                 if (!hold) main.run();
               }}
             >
               {main.label}
-            </Button>
+            </PanelBarButton>
           )}
-          {canEdit && entries.length > 0 && <Menu label="Pull request actions" entries={entries} />}
+          {canEdit && entries.length > 0 && (
+            <PanelBarGroup>
+              <Menu label="Pull request actions" entries={entries}>
+                {(opener) => <PanelBarButton icon="more-horizontal" label="Pull request actions" {...opener} />}
+              </Menu>
+            </PanelBarGroup>
+          )}
         </>
       }
       notices={

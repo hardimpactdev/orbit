@@ -95,15 +95,18 @@ async fn start(
         app_dev(&state, &i.node, "source").await?;
         let destination = app_dev(&state, &body.node, "destination").await?;
         crate::api::refuse_app_dev_relocation(&destination.name).await?;
-        if is_task_copy(&i).await? {
-            check_task_capacity(&destination, 1).await?;
-        }
         // Also a default a promotion replaced: its copies still start from its seed.
         if !i.is_production() && idb::copies(i.id).await? > 0 {
             return Err(ApiError::conflict(
                 "instance.default_has_copies",
                 "copies of a default run on its node and use its seed; destroy them first",
             ));
+        }
+        // It never moves, so a full destination must not tell its caller to try again.
+        refuse_nested_fleet(&i).await?;
+        if is_task_copy(&i).await? {
+            let needed = db::nested_fleets::slot_weight(i.project_id).await?;
+            check_task_capacity(&destination, needed).await?;
         }
         check_development(&state, &i, &body.node).await?;
         let plan = development_plan(&state, &i, &destination).await?;
@@ -117,17 +120,18 @@ async fn start(
     Ok(accepted(op))
 }
 
-/// Whether `i` is a restricted Linux task copy: it holds a `task_slots` slot wherever it runs.
+/// Whether `i` is a restricted Linux task copy: awake, it takes its Project's
+/// [weight](db::nested_fleets::slot_weight) in `task_slots` wherever it runs.
 pub async fn is_task_copy(i: &idb::Instance) -> ApiResult<bool> {
     Ok(!i.is_default()
         && idb::restricted_guest(i.id).await?
         && idb::vm_template(i.id).await?.is_none())
 }
 
-/// Whether `destination` takes `incoming` more restricted Linux task copies: a Linux app-dev node opted in for task
-/// Instances whose `task_slots` hold them beside the slots it already reserves (awake task copies and in-flight incoming
-/// task transfers).
-pub async fn check_task_capacity(destination: &db::Node, incoming: usize) -> ApiResult<()> {
+/// Whether `destination` takes restricted Linux task copies that need `needed` slots together: a Linux app-dev node opted
+/// in for task Instances whose `task_slots` hold them beside those taken already (awake task copies, in-flight incoming
+/// task transfers and pending wakes).
+pub async fn check_task_capacity(destination: &db::Node, needed: usize) -> ApiResult<()> {
     if destination.platform != "linux"
         || destination.settings.task_instances != Some(true)
         || destination.settings.task_slots.is_none_or(|s| s < 1)
@@ -140,34 +144,27 @@ pub async fn check_task_capacity(destination: &db::Node, incoming: usize) -> Api
             ),
         ));
     }
-    let cap = destination.settings.task_slots.unwrap_or_default();
-    let occupied = idb::reserved_linux_task_slots(&destination.name).await?;
-    if occupied + incoming > usize::from(cap) {
-        return Err(ApiError::new(
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
-            format!(
-                "Destination Node {} is at its Linux task slot ceiling ({occupied}/{cap}).",
-                destination.name
-            ),
-        ));
-    }
-    Ok(())
+    super::refuse_full_task_node(destination, needed).await
 }
 
-/// What a development Instance needs to travel to `destination`: no nested-fleet inner volume, stored environment
-/// configuration that renders for the destination, and a container.
-pub async fn check_development(
-    state: &AppState,
-    i: &idb::Instance,
-    destination: &str,
-) -> ApiResult<()> {
+/// Refuses a nested-fleet Instance, whose inner volume does not travel.
+pub async fn refuse_nested_fleet(i: &idb::Instance) -> ApiResult<()> {
     if crate::db::nested_fleets::instance(i.id).await?.is_some() {
         return Err(ApiError::conflict(
             "instance.nested_fleet_transfer_unsupported",
             "a nested-fleet Instance's inner volume does not travel with its container export",
         ));
     }
+    Ok(())
+}
+
+/// What a development Instance needs to travel to `destination`: stored environment configuration that renders for the
+/// destination, and a container.
+pub async fn check_development(
+    state: &AppState,
+    i: &idb::Instance,
+    destination: &str,
+) -> ApiResult<()> {
     // Ported from `php:NativeInstanceTransferIntent.php:50-53`: destination `.env` renders from stored values.
     if i.environment.is_empty() {
         return Err(ApiError::conflict(

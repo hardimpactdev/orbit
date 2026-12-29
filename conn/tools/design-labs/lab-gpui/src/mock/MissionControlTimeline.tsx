@@ -1,10 +1,11 @@
 // The Timeline tab of Mission Control's pull request page.
 import { useState, type FormEvent, type ReactNode } from "react";
-import { Button, IconButton } from "./Button";
+import { Button } from "./Button";
 import { TextArea } from "./Field";
 import { Glyph } from "./Glyph";
 import { Menu } from "./Menu";
-import { Nothing, Row, Rows, TabToolbar } from "./MissionControlRows";
+import { Nothing, Row, Rows } from "./MissionControlRows";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSpacer, PanelBarText } from "./PanelBar";
 import { Age, Said, ThreadRow } from "./MissionControlThreads";
 import { checksSummary, commentCount, ordinal, type PullRequestComment, type PullRequestRecord } from "./pullRequestFixture";
 import { StateIcon, type StateName } from "./StateIcon";
@@ -122,30 +123,38 @@ export function Timeline({
   const said = commentCount(pr);
   return (
     <section aria-label="Timeline">
-      <TabToolbar
-        summary={[
-          plural(said, "comment"),
-          unresolved.length > 0 && `${unresolved.length} unresolved`,
-          commits.length > 0 && plural(commits.length, "commit"),
-        ]
-          .filter(Boolean)
-          .join(" · ")}
-      >
-        {unresolved.length > 0 && <Button icon="ai">Fix comments</Button>}
-        <Menu
-          label="Filter timeline"
-          entries={[
-            { label: "All", checked: filter === "all", run: () => setFilter("all") },
-            choice("comments", "Comments", comments.length),
-            choice("unresolved", "Unresolved threads", unresolved.length),
-            choice("commits", "Commits", commits.length),
-            "separator",
-            { label: "Newest first", checked: newestFirst, run: () => setNewestFirst(!newestFirst) },
-          ]}
-        >
-          {(opener) => <IconButton icon="filter" label="Filter timeline" {...opener} />}
-        </Menu>
-      </TabToolbar>
+      <PanelBar line label="Timeline toolbar">
+        <PanelBarText>
+          {[
+            plural(said, "comment"),
+            unresolved.length > 0 && `${unresolved.length} unresolved`,
+            commits.length > 0 && plural(commits.length, "commit"),
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </PanelBarText>
+        <PanelBarSpacer />
+        <PanelBarGroup>
+          {unresolved.length > 0 && (
+            <PanelBarButton icon="ai" label="Fix comments">
+              Fix comments
+            </PanelBarButton>
+          )}
+          <Menu
+            label="Filter timeline"
+            entries={[
+              { label: "All", checked: filter === "all", run: () => setFilter("all") },
+              choice("comments", "Comments", comments.length),
+              choice("unresolved", "Unresolved threads", unresolved.length),
+              choice("commits", "Commits", commits.length),
+              "separator",
+              { label: "Newest first", checked: newestFirst, run: () => setNewestFirst(!newestFirst) },
+            ]}
+          >
+            {(opener) => <PanelBarButton icon="filter" label="Filter timeline" {...opener} />}
+          </Menu>
+        </PanelBarGroup>
+      </PanelBar>
       {events.length ? <Rows>{events.map((event) => event.row)}</Rows> : <Nothing>Nothing to show.</Nothing>}
       <form className="mc-composer" onSubmit={send}>
         <TextArea

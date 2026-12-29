@@ -1,0 +1,22 @@
+/* The Databases page's own rules, each under a class of its own (`.mcx-databases-…`). */
+
+/* What an action did, over the list: its icon stands where the words of the headings start. */
+.mcx-databases-said {
+  padding: 0 var(--control-inset) 0 12px;
+}
+.mcx-databases-said .mc-prompt-result {
+  margin: 0 0 0 -2px;
+}
+/* A database has no tabs: its parts stand as far under the properties as those would. */
+.mcx-databases-parts {
+  padding-top: 16px;
+}
+.mcx-databases-cut {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mcx .mcx-databases-failed {
+  margin: 0;
+  padding: 4px var(--mcx-text);
+}

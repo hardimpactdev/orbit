@@ -81,12 +81,17 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
 };
 
-export function MarkdownText(props: { readonly markdown: string; readonly muted?: boolean }) {
+export function MarkdownText(props: {
+  readonly markdown: string;
+  readonly muted?: boolean;
+  /** Parts a lab draws in its own way. */
+  readonly components?: Components;
+}) {
   return (
     <div className="m-md" data-muted={props.muted ? "true" : undefined}>
       <Markdown
         remarkPlugins={[remarkGfm]}
-        components={MARKDOWN_COMPONENTS}
+        components={props.components ? { ...MARKDOWN_COMPONENTS, ...props.components } : MARKDOWN_COMPONENTS}
         // Keep Conn's own thread links, which the default transform strips as unknown schemes.
         urlTransform={(url) => (threadLinkKey(url) ? url : defaultUrlTransform(url))}
       >

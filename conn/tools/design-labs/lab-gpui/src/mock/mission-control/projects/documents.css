@@ -1,0 +1,374 @@
+/* A project's documents: the tree, the document that is open, and the dialogs of both. */
+
+/* Documents fill the page under the tabs, and scroll in themselves. */
+.mc-detail:has(.mcx-projects-docs) > .mc-detail-content {
+  flex: 1 1 0;
+  min-height: 360px;
+  padding-bottom: 0;
+}
+.mcx-projects-docs {
+  display: grid;
+  flex: 1;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  min-height: 0;
+}
+/* The document, and the tree at its right as in Files. */
+.mcx-projects-docs[data-open][data-tree] {
+  grid-template-columns: minmax(0, 1fr) 300px;
+}
+.mcx-projects-docs[data-open]:not([data-tree]) > .mcx-projects-tree {
+  display: none;
+}
+.mcx-projects-doc,
+.mcx-projects-tree {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.mcx-projects-doc > .lab-empty {
+  flex: none;
+}
+.mcx-projects-doc {
+  container: mcx-projects-doc / inline-size;
+}
+.mcx-projects-tree {
+  container: mcx-projects-tree / inline-size;
+  font-size: 13px;
+}
+.mcx-projects-docs[data-open] > .mcx-projects-tree {
+  border-left: 1px solid var(--list-line);
+}
+/* Narrow: the document in place of the tree. */
+@container mc-page (max-width: 719.98px) {
+  .mcx-projects-docs[data-open][data-tree] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mcx-projects-docs[data-open] > .mcx-projects-tree,
+  .panel-bar .panel-bar-group > .mcx-projects-tree-switch {
+    display: none;
+  }
+}
+
+/* The tree: rows as high as the search, 19px further in for every level. */
+.mcx-projects-rows {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  scrollbar-width: none;
+}
+.mcx-projects-list {
+  padding: calc(var(--side-list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
+}
+.mcx-projects-row {
+  position: relative;
+  min-width: 0;
+  height: var(--bar-control);
+  border-radius: var(--control-corner);
+}
+.mcx-projects-row:is(:hover, :has(> [aria-expanded="true"].lab-inline-button)) {
+  background: var(--hover);
+}
+.mcx-projects-row[data-current] {
+  background: var(--selected);
+}
+.mcx .mcx-projects-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--row-gap);
+  width: 100%;
+  height: 100%;
+  padding: 0 8px 0 0;
+  border-radius: var(--control-corner);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.mcx-projects-entry:focus-visible {
+  outline: 1px solid var(--native-focus);
+}
+.mcx-projects-icon {
+  display: flex;
+  flex: none;
+  color: var(--muted);
+}
+.mcx-projects-icon > .icon {
+  width: 16px;
+  height: 16px;
+}
+.mcx-projects-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcx-projects-row[data-archived] .mcx-projects-name {
+  color: var(--muted);
+}
+/* What is known about it, in columns. It gives way to the row's menu. */
+.mcx-projects-facts {
+  display: flex;
+  flex: none;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mcx-projects-version-number {
+  min-width: 24px;
+  text-align: right;
+}
+.mcx-projects-size {
+  min-width: 100px;
+  text-align: right;
+}
+/* The search keeps its room: the filter is its icon alone. */
+@container mcx-projects-tree (max-width: 479.98px) {
+  .mcx-projects-size,
+  .mcx-projects-tree .panel-bar-filter > span:not(.icon) {
+    display: none;
+  }
+}
+@container mcx-projects-tree (max-width: 339.98px) {
+  .mcx-projects-version-number {
+    display: none;
+  }
+}
+.mcx .mcx-projects-row > .lab-inline-button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  opacity: 0;
+}
+.mcx-projects-row > .lab-inline-button::after {
+  content: none;
+}
+.mcx .mcx-projects-row:is(:hover, :has(> .lab-inline-button:is(:focus-visible, [aria-expanded="true"]))) > .lab-inline-button {
+  opacity: 1;
+}
+.mcx-projects-row:is(:hover, :has(> .lab-inline-button:is(:focus-visible, [aria-expanded="true"]))) .mcx-projects-facts {
+  visibility: hidden;
+}
+
+/* The document's bar: its path takes the width that is left. */
+.panel-bar .mcx-projects-path {
+  flex: 1;
+  overflow: hidden;
+}
+.mcx-projects-path > nav {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  padding-left: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.mcx-projects-path > nav > * {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  color: inherit;
+  font: inherit;
+}
+.mcx-projects-path > nav > button:first-child {
+  flex-shrink: 0;
+}
+.mcx-projects-path > nav > button:hover {
+  color: var(--ink);
+}
+.mcx-projects-path > nav > button:focus-visible {
+  border-radius: 4px;
+  outline: 1px solid var(--native-focus);
+}
+.mcx-projects-path > nav :is(span:not(.icon), b) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mcx-projects-path > nav > [aria-current] {
+  flex-shrink: 0.2;
+}
+.mcx-projects-path > nav b {
+  color: var(--ink);
+  font-weight: 500;
+}
+.mcx-projects-path > nav .icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-inline: 4px;
+  color: color-mix(in srgb, var(--muted) 60%, transparent);
+}
+.panel-bar .mcx-projects-stand {
+  flex: none;
+}
+.panel-bar .mcx-projects-path > .panel-bar-button {
+  display: none;
+}
+/* Too narrow for the folders: a way back, and the name. */
+@container mcx-projects-doc (max-width: 519.98px) {
+  .panel-bar .mcx-projects-path > .panel-bar-button {
+    display: inline-flex;
+  }
+  .mcx-projects-path > nav {
+    padding-left: 2px;
+  }
+  .mcx-projects-path > nav > button,
+  .mcx-projects-path > nav > [aria-current] > .icon {
+    display: none;
+  }
+  .panel-bar .mcx-projects-stand:not([data-keep]) {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+}
+.desktop .mcx-projects-doc > .mcx-projects-views {
+  margin-top: 0;
+}
+
+/* Its text fills what is left. Read or edited, every letter stands in the same place. */
+.mcx-projects-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: var(--control-inset);
+}
+.mcx-projects-text > .text-box {
+  flex: 1;
+  min-height: 0;
+}
+.mcx-projects-text .code-field {
+  max-height: none;
+}
+.mcx .mcx-projects-text > pre {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 6px var(--field-pad);
+  overflow: hidden auto;
+  border-radius: var(--control-corner);
+  font: 12px/18px "SF Mono", ui-monospace, Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.panel .mcx-projects-hint {
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+.panel .mcx-projects-text > .mcx-projects-hint {
+  padding: 8px 8px 4px;
+}
+
+/* What went wrong with it, and what to do about that. */
+.mcx-projects-problem {
+  display: grid;
+  gap: 8px;
+  padding: 8px 12px 4px;
+}
+.panel .mcx-projects-problem > .mc-detail-notice {
+  margin: 0;
+  font-size: 13px;
+}
+.mcx-projects-problem > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--control-inset);
+}
+
+/* Its versions, as the rows of a card in Devices. */
+.mcx-projects-versions {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  scrollbar-width: none;
+}
+.mcx .mcx-projects-versions .mcx-cards {
+  padding-block: var(--control-inset);
+}
+.mcx-projects-versions .mcx-card {
+  padding: 0;
+}
+.mcx .mcx-projects-versions ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mcx .mcx-projects-versions li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0 6px 0 calc(12px - var(--control-inset) - 1px);
+  font-size: 13px;
+}
+.mcx-projects-versions li + li {
+  border-top: 1px solid var(--list-line);
+}
+.mcx-projects-versions li > div {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  line-height: 16px;
+}
+.mcx-projects-versions b {
+  font-weight: 400;
+}
+.mcx-projects-versions small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcx-projects-versions code {
+  color: var(--muted);
+  font: 12px/16px "JetBrains Mono", ui-monospace, monospace;
+}
+@container mcx-projects-doc (max-width: 599.98px) {
+  .mcx-projects-versions code {
+    display: none;
+  }
+}
+.mcx-projects-details {
+  padding-top: 8px;
+}
+
+/* In a dialog. */
+.panel .mcx-projects-words {
+  margin: 0;
+  padding: 0 0 8px;
+}
+.mcx-projects-body {
+  display: grid;
+}
+.mcx-projects-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mcx-projects-file > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcx-projects-file > [data-empty] {
+  color: var(--muted);
+}
+.mcx-projects-check {
+  display: flex;
+  gap: 8px;
+  padding: 8px 0;
+}

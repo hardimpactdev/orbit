@@ -1,0 +1,90 @@
+/* GPUI `conn-panel-terminal`: 13px JetBrains Mono on 18px rows, Conn's fixed ANSI colours
+   (`palette.rs`), 16px before the text and 12px after and under it. */
+.lab-terminal {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+/* One surface, as in Files. */
+.desktop[data-panels="separate"] .lab-terminal {
+  background: var(--side);
+}
+/* Clear and Restart stand over the terminal, `--control-inset` from the card's top and right edge. */
+.desktop .lab-terminal > .panel-bar-float {
+  top: var(--control-inset);
+  right: var(--control-inset);
+}
+/* The first row is centred on the two buttons, so they read as one; only whole rows show. */
+.terminal-view {
+  box-sizing: border-box;
+  flex: 1;
+  min-height: 0;
+  padding: calc(var(--control-inset) + (var(--bar-control) - 18px) / 2) 0 12px;
+}
+.terminal-screen {
+  box-sizing: border-box;
+  height: round(down, 100%, 18px);
+  padding: 0 12px 0 16px;
+  overflow: hidden auto;
+  /* Conn's terminal draws no scrollbar. */
+  scrollbar-width: none;
+  color: var(--native-terminalForeground);
+  cursor: text;
+  font: 13px/18px "JetBrains Mono", ui-monospace, monospace;
+  outline: 0;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+.terminal-screen > div {
+  min-height: 18px;
+}
+.terminal-screen [data-bold] {
+  font-weight: 700;
+}
+.terminal-screen [data-ansi="1"] {
+  color: #cd3131;
+}
+.terminal-screen [data-ansi="2"] {
+  color: light-dark(#107c10, #0dbc79);
+}
+.terminal-screen [data-ansi="3"] {
+  color: light-dark(#949800, #e5e510);
+}
+.terminal-screen [data-ansi="4"] {
+  color: light-dark(#0451a5, #2472c8);
+}
+.terminal-screen [data-ansi="6"] {
+  color: light-dark(#0598bc, #11a8cd);
+}
+.terminal-screen [data-ansi="8"] {
+  color: #666;
+}
+.terminal-screen [data-ansi="10"] {
+  color: light-dark(#14ce14, #23d18b);
+}
+.terminal-screen [data-ansi="12"] {
+  color: light-dark(#0451a5, #3b8eea);
+}
+/* An outline until the terminal has the focus. */
+.terminal-cursor {
+  display: inline-block;
+  box-sizing: border-box;
+  width: 1ch;
+  height: 18px;
+  border: 1px solid var(--native-terminalCursor);
+  vertical-align: top;
+}
+.terminal-screen:focus .terminal-cursor {
+  background: var(--native-terminalCursor);
+}
+.terminal-note {
+  flex: none;
+  padding: 8px 16px;
+  border-top: 1px solid var(--list-line);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+}

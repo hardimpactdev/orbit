@@ -1,0 +1,20 @@
+/* The thread list's search and tools in a `PanelBar`, as over the file tree, and one surface with
+   the list: `state.shell.threadTools=outside`, the default. The bar is the top of the list's card. */
+.thread-bar {
+  position: relative;
+  margin-left: var(--shell-inset);
+  border-radius: var(--shell-radius) var(--shell-radius) 0 0;
+}
+.desktop[data-thread-tools="outside"] .thread-list {
+  padding-top: calc(var(--list-space) - var(--control-inset));
+}
+/* The filter's menu hangs from its button, 4px under the box. */
+.thread-filter {
+  display: flex;
+  position: relative;
+}
+.thread-filter > .menu {
+  top: calc(100% + 6px);
+  right: 0;
+  left: auto;
+}

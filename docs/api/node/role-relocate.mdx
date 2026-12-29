@@ -40,7 +40,7 @@ Orbit checks every development Instance on the source before it records the Oper
 - A copy of a default runs on a third Node. A default moves together with its copies, so they must all be on the source.
 - An Instance has a nested-fleet inner volume, seeds an enabled replica, is not active, or is busy with another Operation.
 - A task copy is awake: it is running a task's work. Wait until it sleeps.
-- The destination can't host the sleeping task copies. It must be a Linux Node opted in to task Instances, with enough free `task_slots` for all of them.
+- The destination can't host the sleeping task copies. It must be a Linux Node opted in to task Instances, with enough free [`task_slots`](/api/node/update#task-slots) for all of them.
 
 The destination takes `app-dev` first, before any Instance moves. If that fails, Orbit removes the role from the destination and the source keeps serving. Then each Instance moves like an [`instance:transfer`](/api/instance/transfer): feature copies first, and each default after its copies. A sleeping Instance moves too and wakes on the destination. While the move runs, Orbit refuses new development Instances, task copies and incoming Instance transfers on either Node with `409 operation.target_busy`.
 
