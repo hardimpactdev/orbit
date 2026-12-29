@@ -65,7 +65,7 @@ sequenceDiagram
   else asleep and free, a step needs a wake, or a failed publication can retry
     G->>D: Check capacity on the original node<br/>Linux task_slots · Mac max_concurrent_vms
     %%> Checks:
-    %%> - a sleeping Linux container needs a task slot, counting awake copies and wakes in flight. A parked VM needs a running slot on its pinned `host`. Another Mac cannot wake this VM
+    %%> - a sleeping Linux container needs its task slots free: `2` when its Project has a `nested_fleet`, else `1`, beside those of awake copies, incoming transfers and other wakes in flight. A wake counts once, from its claim until it settles. A parked VM needs a running slot on its pinned `host`. Another Mac cannot wake this VM
     alt node full or pinned Mac offline
       G--xC: 409 instance.task_capacity_reached<br/>no wake recorded · retries unchanged
       %%> What it does:

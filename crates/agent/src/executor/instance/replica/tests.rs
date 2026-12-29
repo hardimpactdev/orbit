@@ -187,16 +187,19 @@ fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
             id,
             &format!("instance-{id}"),
             &seed,
-            Some(("pool", memory.limit)),
+            Some(super::super::nested::Own {
+                pool: "pool",
+                memory: memory.limit,
+                cpus: super::super::nested_cpus(16),
+            }),
         );
         let mut config = json!(order.config.unwrap());
         assert_eq!(config["limits.memory"], "10GiB");
-        prepare_feature_config(
-            config.as_object_mut().unwrap(),
-            true,
-            super::super::release_settings_for_host(host, Some(4)),
-        );
-        assert_eq!(config["limits.memory"], "10GiB");
+        for _ in 0..2 {
+            prepare_feature_config(config.as_object_mut().unwrap(), true);
+            assert_eq!(config["limits.memory"], "10GiB");
+            assert_eq!(config["limits.cpu"], "8", "its own limit");
+        }
     }
     assert_eq!(fleet.memory(), "32GiB");
     apply(None);
@@ -206,6 +209,55 @@ fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
     );
     check_capacity(&settings, None, None, 40 * GIB).unwrap();
     assert!(check_capacity(&settings, None, None, 40 * GIB - 1).is_err());
+}
+
+/// A standard copy of a replica keeps the standard limits on a node where a release gets less, also when an earlier agent
+/// left the stopped copy with a release's limits.
+#[test]
+fn a_standard_replica_copy_keeps_the_standard_limits_on_a_smaller_node() {
+    use super::super::{CopyFrom, GIB, build_jobs, copy_order, release_settings_for_host};
+    let settings = crate::executor::roles::tests::settings("orbit");
+    let seed = CopyFrom {
+        project: "orbit-instances",
+        instance: "replica",
+        snapshot: "seed-abc1234",
+    };
+    for (memory, cpus, release) in [
+        (16 * GIB, 2, ("8GiB", "2")),
+        (8 * GIB, 4, ("6GiB", "4")),
+        (2 * GIB, 1, ("1536MiB", "1")),
+    ] {
+        let smaller = release_settings_for_host(Some(memory), Some(cpus));
+        assert_eq!(
+            (
+                smaller["limits.memory"].as_str(),
+                smaller["limits.cpu"].as_str()
+            ),
+            release,
+            "a release keeps its host's cap"
+        );
+        let order = copy_order(&settings, seed.project, 2, "instance-2", &seed, None);
+        let fresh = order.config.unwrap();
+        let mut left = fresh.clone();
+        left.extend(smaller);
+        for copied in [fresh, left] {
+            let mut config = json!(copied);
+            config[MARK] = json!("generation");
+            config["boot.autostart"] = json!("false");
+            for _ in 0..2 {
+                prepare_feature_config(config.as_object_mut().unwrap(), false);
+                assert_eq!(
+                    config,
+                    json!({
+                        "limits.cpu": "4", "limits.memory": "8GiB", "limits.processes": "4096",
+                        "security.idmap.isolated": "true",
+                    })
+                );
+                let effective = serde_json::from_value(config.clone()).unwrap();
+                assert_eq!(build_jobs::from_config(&effective), Ok(2));
+            }
+        }
+    }
 }
 
 #[test]
@@ -472,7 +524,11 @@ fn replica_stopped_pair_in_isolated_project() {
                 instance: &received,
                 snapshot: &target.snapshot,
             },
-            Some(("inner", "10GiB".into())),
+            Some(super::super::nested::Own {
+                pool: "inner",
+                memory: "10GiB".into(),
+                cpus: "8".into(),
+            }),
         );
         // The isolated project has no application network or ACL.
         order.devices.as_mut().unwrap().remove("eth0");
@@ -491,6 +547,7 @@ fn replica_stopped_pair_in_isolated_project() {
         prepare_feature(&project, "instance-2", "orbit", Some(("inner", 2))).unwrap();
         let effective = config("instance-2");
         assert_eq!(effective["limits.memory"], "10GiB");
+        assert_eq!(effective["limits.cpu"], "8");
         for key in ["boot.autostart", MARK, BRIDGE] {
             assert!(effective.get(key).is_none(), "{key}");
         }

@@ -64,7 +64,7 @@ The Hub is the sole authority for extension switches. Node agents (`orbit-agent`
 
 ## Code isolation
 
-Each extension lives in its own isolated crate and connects to the Hub through a single registration line, enforced by a build test so core never depends on an extension. See [Extension boundary](/architecture#extension-boundary) for how the crate layout and test work.
+Each extension lives in its own isolated crate and connects to the Hub through a single registration line, enforced by a build test so core never depends on an extension. See [Extension boundary](/architecture/hub#extension-boundary) for how the crate layout and test work.
 
 ## Next steps
 
@@ -72,4 +72,4 @@ Each extension lives in its own isolated crate and connects to the Hub through a
 
 - Inspect available extensions with [`extension:list`](/api/extension/list), or toggle them with [`extension:enable`](/api/extension/enable) and [`extension:disable`](/api/extension/disable).
 - See how MCP filters extension tools in [`mcp:tools`](/api/mcp/tools).
-- Read how the crate boundary is enforced in [Architecture](/architecture#extension-boundary).
+- Read how the crate boundary is enforced in [Hub](/architecture/hub#extension-boundary).

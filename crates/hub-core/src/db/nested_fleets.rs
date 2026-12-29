@@ -4,6 +4,32 @@ use orbit_proto::nested_fleet::NestedFleet;
 
 use super::{Result, sql};
 
+/// The `task_slots` one Linux task Instance of a Project takes, as SQL over a row `i` with a `project_id`: `2` when the
+/// Project has a `nested_fleet`, whose outer container and inner fleet take about twice the memory and CPU, else `1`. The
+/// only place that says so: every count and every admission uses it.
+macro_rules! task_slot_weight {
+    () => {
+        "CASE WHEN EXISTS (
+             SELECT 1 FROM project_nested_fleets AS f WHERE f.project_id = i.project_id
+         ) THEN 2 ELSE 1 END"
+    };
+}
+pub(super) use task_slot_weight;
+
+/// The `task_slots` one Linux task Instance of the Project takes ([`task_slot_weight`]).
+pub async fn slot_weight(project_id: i64) -> Result<usize> {
+    let weight: i64 = sql(concat!(
+        "SELECT ",
+        task_slot_weight!(),
+        " FROM (SELECT ?1 AS project_id) AS i"
+    ))?
+    .bind(project_id)
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+    usize::try_from(weight).map_err(|e| laravel::Error::msg(e.to_string()))
+}
+
 /// The Project's fleet; `None` for a plain Project.
 pub async fn get(project_id: i64) -> Result<Option<NestedFleet>> {
     sql("SELECT fleet FROM project_nested_fleets WHERE project_id = ?1")?

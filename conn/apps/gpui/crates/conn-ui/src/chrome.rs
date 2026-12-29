@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use conn_theme::{Appearance, Tokens};
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, FontWeight, Hsla,
@@ -511,13 +511,26 @@ pub fn bar(tokens: &Tokens, edge: BarEdge) -> Div {
 
 /// The container of a docked bar's controls.
 fn bar_container(tokens: &Tokens) -> Div {
-    h_flex()
+    bar_surface(tokens, h_flex())
         .h(px(BAR_CONTROL_PX))
         .items_center()
+}
+
+/// The shape, fill and line of a docked bar's containers.
+fn bar_surface(tokens: &Tokens, element: Div) -> Div {
+    element
         .rounded(px(BAR_CONTROL_RADIUS_PX))
         .bg(to_hsla(bar_control_fill(tokens)))
         .border_1()
         .border_color(bar_control_border(tokens))
+}
+
+/// A docked bar's container for text of more than one line (the lab's `TextBox`). The caller sets
+/// its height. `focused` draws the focus line in place of its own.
+pub fn bar_text_box(tokens: &Tokens, focused: bool) -> Div {
+    bar_surface(tokens, v_flex())
+        .min_w_0()
+        .when(focused, |field| field.border_color(to_hsla(tokens.ring)))
 }
 
 /// [`bar_button`]s that belong together.
@@ -570,23 +583,96 @@ pub fn bar_button(
     tokens: &Tokens,
     state: BarButtonState,
 ) -> Stateful<Div> {
-    let id = id.into();
-    let ink = to_hsla(tokens.foreground);
+    let hover = conn_theme::color_mix_oklab(bar_control_fill(tokens), 0.88, tokens.foreground);
+    bar_button_shape(id.into(), tokens, state, to_hsla(hover))
+        .h(px(BAR_BUTTON_PX))
+        .min_w(px(BAR_BUTTON_PX))
+        .rounded(px(BAR_BUTTON_RADIUS_PX))
+}
+
+/// A [`bar_button`] that stands on the bar itself, as high as the containers beside it.
+pub fn bar_loose_button(
+    id: impl Into<ElementId>,
+    tokens: &Tokens,
+    state: BarButtonState,
+) -> Stateful<Div> {
+    let share = if state == BarButtonState::Idle {
+        0.94
+    } else {
+        0.88
+    };
+    let hover = conn_theme::color_mix_oklab(tokens.shell_card, share, tokens.foreground);
+    bar_button_shape(id.into(), tokens, state, to_hsla(hover))
+        .h(px(BAR_CONTROL_PX))
+        .min_w(px(BAR_CONTROL_PX))
+        .rounded(px(BAR_CONTROL_RADIUS_PX))
+}
+
+/// How a [`bar_play_button`] is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarPlayState {
+    Ready,
+    Running,
+    /// There is nothing to run.
+    Off,
+}
+
+/// The main action of a panel that runs something: a filled square with a play icon, a spinner
+/// while it runs. The caller names it, gives it its tooltip and, when `Ready`, its click.
+pub fn bar_play_button(
+    id: impl Into<ElementId>,
+    tokens: &Tokens,
+    state: BarPlayState,
+) -> Stateful<Div> {
     let hover = to_hsla(conn_theme::color_mix_oklab(
-        bar_control_fill(tokens),
+        tokens.primary,
         0.88,
         tokens.foreground,
     ));
+    let glyph = to_hsla(tokens.primary_foreground);
+    let button = h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(BAR_CONTROL_PX))
+        .items_center()
+        .justify_center()
+        .rounded(px(BAR_CONTROL_RADIUS_PX))
+        .bg(to_hsla(tokens.primary));
+    // A triangle's weight is at its left: 1px further right it looks centred.
+    let play = || {
+        div().relative().left(px(1.0)).child(superhero_icon(
+            "superhero/play.svg",
+            BAR_ICON_PX,
+            glyph,
+        ))
+    };
+    match state {
+        BarPlayState::Ready => button
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(play()),
+        BarPlayState::Running => {
+            button.child(superhero_icon("superhero/spinner.svg", BAR_ICON_PX, glyph))
+        }
+        BarPlayState::Off => button.opacity(0.35).child(play()),
+    }
+}
+
+/// What docked bar buttons of every size share.
+fn bar_button_shape(
+    id: ElementId,
+    tokens: &Tokens,
+    state: BarButtonState,
+    hover: Hsla,
+) -> Stateful<Div> {
+    let ink = to_hsla(tokens.foreground);
     let group = bar_button_group(&id);
     let button = h_flex()
         .id(id)
         .group(group)
         .flex_shrink_0()
-        .h(px(BAR_BUTTON_PX))
-        .min_w(px(BAR_BUTTON_PX))
         .items_center()
         .justify_center()
-        .rounded(px(BAR_BUTTON_RADIUS_PX))
         .text_size(px(UI_TEXT_PX))
         .line_height(px(UI_LINE_HEIGHT_PX))
         .font_weight(FontWeight::MEDIUM)

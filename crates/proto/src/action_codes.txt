@@ -615,9 +615,11 @@ instance.exec_failed
 instance.exec_interrupted
 instance.exec_timeout
 instance.host_busy
+instance.host_cpus_unreadable
 instance.host_unavailable
 instance.lifecycle_busy
 instance.lifecycle_conflict
+instance.limits_unreadable
 instance.log_unreadable
 instance.logs
 instance.mail_unreachable
