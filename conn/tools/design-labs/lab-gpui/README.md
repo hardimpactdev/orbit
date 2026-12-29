@@ -6,8 +6,8 @@ The mock in `src/mock` renders the GPUI shell with local thread and task fixture
 Its dark palette and 16px icons come from the native client. Composer messages
 stay in the page and never start an agent run.
 
-The default is the conversation with the right panel closed. Use `?panel=tasks`,
-`?panel=files`, `?panel=pull-requests`, `?panel=devices`, `?panel=database`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. Use `?theme=light` for the light appearance. Select a
+The default is the conversation with the right panel closed. Use `?panel=browser`, `?panel=database`,
+`?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. Use `?theme=light` for the light appearance. Select a
 thread to update the link, or pass its fixture ID in `?thread=`.
 
 ## Panel references
@@ -20,7 +20,10 @@ thread to update the link, or pass its fixture ID in `?thread=`.
 - [Tasks overview](http://127.0.0.1:5800/?panel=tasks). Open a statistic for its history or use board settings to change the period. Fixtures live in `tasksFixture.ts`: cards show the per-project ID (`ORB-287`), `?item=` takes the database ID (`476`), and search finds either. ORB-287 waits for its checks; `state.tasks.instance=awake|asleep|waking` (default `asleep`) switches its instance, which its card badge and the detail page's Instance row show. Hover ORB-294, ORB-295 or ORB-281 for the error callout; the rules are in [Board](#board).
 - Slimmer thread: beside an open right panel the thread keeps at least 280px (`--thread-min` in `desktop.css`). The panel gives way first, also below its own 360px in a small window, and the resize handle stops at that limit and responds at once when dragged back.
 - [Devices](http://127.0.0.1:5800/?panel=devices). Orbit per-node Devices (`devicesFixture.ts`). Each Mac node has two independent switches, **Screen** (Remote Control of its desktop) and **Simulators** (iOS simulators, connected iPhones, Android emulators); Orbit Mac VMs always have both on. Use `?devices-state=` to jump to a state: `list` (default: `node-2` with Screen and Simulators, `node-3` with Screen only, `node-4` off, then the Mac VMs; `&state.devices.node3Simulators=needs+Xcode` turns on node-3's Simulators without Xcode), `no-devices` ("Turn on a Mac" with both switches per Mac), `enabling` (Simulators installing on `node-2` while Screen is on), `needs-xcode` (`node-3` Simulators waiting for Xcode; Screen and Android still work), `node-offline` (`node-3` away with its last-seen time), `manage` (both switches per Mac, readiness per switch, tool versions and agent access under Simulators), plus workspace states `stream`, `stream-tools`, `vm-stream`, `loading`, `stream-error`. Legacy pre-Orbit states remain available for comparison under `legacy-list`, `legacy-list-warnings`, `legacy-empty`, `legacy-setup`, `legacy-error`, and `legacy-hosts`. Every state composes the shared layout primitives (toolbar, banner, section, card, row, status label, button group, segmented control) whose spacing, sizing and contrast rules head `DevicesPanel.css`.
+- [Browser](http://127.0.0.1:5800/?panel=browser). An invented page (`browserFixture.ts`) under the address bar, with the Orbit toolbar below it: click a measurement for its flyout. The API client shows the same toolbar after a request.
 - [Database](http://127.0.0.1:5800/?panel=database). Browse tables and run read-only SQL against the local fixture.
+- [Diff](http://127.0.0.1:5800/?panel=diff). An invented change (`diffFixture.ts`) by branch, commit or turn, unified or split. `state.diff.content` holds the states without files.
+- [Terminal](http://127.0.0.1:5800/?panel=terminal). Invented output (`terminalFixture.ts`); nothing can be typed. `state.terminal.machine=this+Mac` is a local shell, `state.terminal.session` the connection's states.
 - [MCP inspector](http://127.0.0.1:5800/?panel=mcp). Call a fixture tool, read a resource, or get a prompt and inspect the protocol log.
 - [API client](http://127.0.0.1:5800/?panel=api). Send a saved fixture request and inspect its response headers and Laravel Toolbar data.
 
@@ -35,20 +38,20 @@ The thread list, the thread and the right panel are separate cards on the outer 
 | | |
 | --- | --- |
 | Window corner | 18px, the native macOS corner (`ShellGeometry` in `crates/conn-theme/src/lib.rs`) |
-| Card corners | 24px at the top, 14px at the bottom, concentric with the window; the thread list 14px on all four |
-| Thread list's tools | on the outer shell above the list's card: the search field and the pill with the filter and new thread, 32px high, from the card's left edge to its right one. They start level with the cards beside them, 8px under the top bar's buttons, 8px apart and 8px above the card |
+| Card corners | 14px on all four, concentric with the window (18px less the 4px gap) |
+| Thread list's tools | the search and a container with the filter and new thread, in a [bar](#panel-bars) on top of the list's card |
 | Gap | 4px between cards and 4px to the window's edge, without a line |
 | Divider in the 44px top bar | 1×16px between the headers of two panels, in the middle of the gap under it and of the bar: `#393c40` / `#d4d4d5` (`shell_divider_header`) |
-| Card edge | 0.5px, `#ffffff` at 8% / `#000000` at 8%, on every side |
 | Outer shell | `#27292b` / `#eeeeee` (light: the sidebar colour with 5% of the text colour) |
-| Cards | `#161a1e` / `#fbfbfb`; the thread list is `#1a1e21` in dark |
+| Cards | `#1a1e21` / `#fbfbfb` (`--side`), without a line around them: the thread list, the thread, the right panel and every bar |
+| Content of Mission Control, Tasks and Pull requests | `#161a1e` / `#fbfbfb` (`--bg`), below the page's top bar (`page-content` in `PanelBar.css`) |
 | Muted text and icons on the shell | `#8e9092` / `#64646d` (light: 8% darker than on a card), at least 4.5:1 |
 
 - **Divider** (`ShellDivider`): between the thread list and the thread, and between the thread and the right panel. None while the list is hidden, the right panel is closed or fills the window, and below 760px of window width. It is decoration: the window is dragged and the panels are resized through it.
-- **Resizing:** drag the gap or up to 4px of the card on either side. A stripe fills the gap on hover and keyboard focus.
-- **Thread list's tools** (`ThreadTools.css`): they stay in place, the list scrolls in its card. The first row stands 8px from the card's top and sides, and rows that scroll out fade over those 8px, so a filled row never touches the card's edge.
+- **Resizing:** drag the gap or up to 4px of the card on either side. Keyboard focus shows a 2px line in the gap.
+- **Thread list** (`ThreadTools.css`): the bar stays, the list scrolls under it. Rows are 36px with 8px corners, 4px from the card's edges. The first one starts 16px under the containers, as far as a row stands from the line between pinned and active threads; that space scrolls with the list. What stands at a row's end, such as the pin, is centred under the last button of the bar.
 - **Narrow window** (below 760px): the thread list and the right panel lie over the thread on their own piece of the outer shell, at a fixed width.
-- **To compare:** `state.shell.panels=current` is what the Mac app draws today, `state.shell.panelGap=2px` a closer gap, `state.shell.bottomCorners=24px` equal corners, `state.shell.threadTools=inside` the list's tools in the top of its card, as in the Mac app.
+- **To compare:** `state.shell.panels=current` is what the Mac app draws today, `state.shell.panelGap=2px` a closer gap, `state.shell.panelCorners=24px` rounder cards, `state.shell.threadTools=inside` the list's tools in the top of its card, as in the Mac app.
 
 ### Colours
 
@@ -56,14 +59,41 @@ The thread list, the thread and the right panel are separate cards on the outer 
 | --- | --- | --- |
 | Page | `#161a1e` | `#fbfbfb` |
 | Text, muted text | `#fbfcfd`, `#8e9092` | `#27272a`, `#71717b` |
-| Line | `#ffffff` 8% | `#000000` 8% |
+| Border of a container, a card or a field (`--line`) | `#ffffff` 8% | `#000000` 13% |
+| Line between the parts of a panel (`--list-line`) | `#272b2e` | `#e9e9eb` |
 | Control fill | `#25292d` | `#ffffff` |
-| Hover, selected (laid over what is there) | `#ffffff` 5%, 7.5% | `#000000` 3%, 5% |
+| Hover, selected (laid over what is there) | `#ffffff` 5%, 7.5% | `#000000` 6%, 9% |
 | Fill without a border (labels, inline code) | `#25292d` | `#000000` 6% |
 | Menu | `#323436` | `#ffffff` |
 | Accent fill and its text | `#aabed3`, `#191b1e` | `#1b4ed8`, `#ffffff` |
 | Destructive fill and its text | `#a4161a`, `#ffffff` | `#c10007`, `#ffffff` |
 | Focus line, 1px | `#a0b3c8` | `#1b4ed8` |
+
+The light values of lines, hover and selected are set so that they stand out about as much as the dark ones.
+
+### Panel bars
+
+Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 10px corners, 4px from the card's edges and from each other, so their corners run parallel to the card's 14px. What reacts inside a container is 24px with 8px corners. The values are at the top of `desktop.css` (`--control-inset`, `--bar-control`, `--control-corner`, `--bar-radius`, `--list-space`).
+
+- **In a container:** a group of icon buttons, a selector, a search, an address, a path. **Loose on the bar,** 28px high: tabs, and the main action as its own filled button. Titles, breadcrumbs, counts and states are plain text.
+- **Line:** none where a bar and its content are one part (thread list, file tree, opened file, Browser). A panel of several parts has 1px `--list-line` lines between them (`<PanelBar line>`), each running through to an edge or another line.
+- **Actions on content** float over its top right (`PanelBarFloat`), 8px from its edges, opaque, and stay while it scrolls. Text goes around them or starts below them.
+- **Side lists:** a search in a bar of its own, then the rows: 8px corners, 4px from the edges, the first 16px under the search, or under the bar's line. A chosen row has the selected fill, a hovered one the hover fill, in every list.
+- **Page bars:** in Mission Control, Tasks and Pull requests the top bar is 49px (`--page-bar-height`) on every page, so its line stays in place from one page to the next. The board's search and filter are centred under the window's Maximize and Close panel, 11px from the edge.
+
+| Panel | Bar, from left to right |
+| --- | --- |
+| Browser | back, forward, reload; address; device, DevTools, open outside. Below the page the Orbit toolbar: request, measurements, Orbit |
+| Files | tree: search; refresh, expand. Opened file: path; more, file tree. Over the content: rendered or source, word wrap, copy; on a diagram also annotations, and its zoom at the bottom right |
+| Database | connection; refresh, disconnect; Run. Tables: search. Results: Rows, Structure |
+| Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
+| Terminal | no bar: the remote machine's name, clear and restart float over the first row |
+| MCP | servers; transport and address; reload, connect. Then the sections; the list's search beside Overview, Playground and Call; Result, JSON |
+| API | saved requests; method and address; Send. Then the request's and the response's tabs |
+| Devices | title; refresh, manage. A screen: what is open; its controls |
+| Tasks, Pull requests | [Board](#board), [Overview](#overview) |
+
+The buttons in content (Approve, Open, Start) are still pills, and the Orbit toolbar's flyouts keep the tabs and pills of the real one.
 
 ### Parts
 
@@ -71,24 +101,29 @@ Every page is built from this list and nothing else, empty and error states incl
 
 | Part | Values |
 | --- | --- |
-| **Button** (`Button`) | 32px pill, 1px line, control fill, 13/20 medium, 12px at the sides, optional 14px muted icon 6px before the words, a chevron after them when it opens a menu |
-| **Icon button** (`IconButton`) | 32px circle, 1px line, control fill, 16px muted icon, tooltip. "⋯", filters, the file list, close |
+| **Bar** (`PanelBar`) | a row of controls, see [Panel bars](#panel-bars) |
+| **Container** (`PanelBarGroup`, `PanelBarField`) | 28px, 10px corners, 1px line, control fill: a group of controls, a selector or a search |
+| **Bar button** (`PanelBarButton`) | 24px in a container and 28px on the bar itself, 8px corners, 16px icon, 13/20 medium; a fill only while hovered, pressed, open or on |
+| **Main action** (`PanelBarButton primary`) | its own 28px button with 10px corners, accent fill, never in a container |
+| **Tabs** (`PanelBarTabs`) | 28px, 8px corners, 8px at the sides of the word, 4px apart, the chosen one filled; a count 11px muted |
+| **Button** (`Button`) | outside a bar. On a detail page 28px with 10px corners, elsewhere a 32px pill; 1px line, control fill, 13/20 medium, 12px at the sides, optional 14px muted icon 6px before the words, a chevron after them when it opens a menu |
+| **Icon button** (`IconButton`) | a Button's height and corners, 1px line, control fill, 16px muted icon, tooltip. "⋯", filters, the file list, close |
 | **Inline icon button** (`InlineIconButton`) | 24px circle, no line, no fill, 14px muted icon. Only beside a value: edit, copy, add a reaction |
 | **Menu** (`Menu`) | 12px corners, 4px padding, 4px under its button, 184 to 320px wide (264px when it hangs from a button's left edge); items 28px with 8px corners and 8px at the sides, 13/20; hints and headings 12/20 muted; a check at the end of a chosen item; a line with 4px around it between groups; what cannot be undone comes last, in red |
-| **Search field** (`SearchField`) | like a Button, with a 16px icon; Escape empties it |
+| **Search** (`PanelBarSearch`) | a container with a 15px icon, 13/20; Escape empties it and leaves it. In a menu it is a 32px pill (`SearchField`) |
 | **Text area** (`TextArea`) | 12px corners, 1px line, control fill, 8px and 12px padding, 14/20 |
 | **Checkbox** (`Checkbox`) | the icon of passed or waiting, 24px to click |
 | **Prompt** (`usePrompt`) | under the title: 12px corners, 1px line, 12px padding and gap, at most 560px wide; the question 14/20, then what it does (primary or destructive) and "Not now". Its result replaces it on one line, with a passed icon |
 | **Property** (`Property`) | see [Properties](#properties) |
 | **Row** (`Row`) | 14/20, 12px above and below, so 44px with one line; icon in the property icons' column, words where the property labels start, second lines 13/20 muted, its end 13/20 muted on the right inset; a line from inset to inset above it, except above a first row without a toolbar |
-| **Toolbar of a tab** (`TabToolbar`) | 56px high: what the tab holds, 13/20 muted, then its buttons. One row, never two |
+| **Toolbar of a tab** | a Bar with its line: what the tab holds, 13/20 muted, then its buttons in one container. One row, never two |
 | **Written text** (`Prose`) | 14/20 at most 760px wide, headings and bold medium, blocks 12px apart, code 12/20 in JetBrains Mono |
 
 - **Variants change colours only:** default, primary (accent fill), destructive. A choice that is on has the selected fill, one that is off has muted text. A button that cannot be used now keeps its place, loses its variant's colour, has text at 75% of muted, and says why in its tooltip.
 - **Hover** lays the hover fill over the control; a row gets it with 8px corners, 8px past the inset, a value that leads somewhere as a 24px pill. **Focus** is one 1px line around the control's own shape.
 - **Text:** title 18/24 medium; property text, rows and written text 14/20; controls, tabs, breadcrumbs and secondary words 13/20; small print, counts and code 12/20. Regular and medium only.
-- **Corners:** pills and circles for controls, 8px for rows and small boxes, 12px for cards, menus and text areas.
-- **Spacing** goes in steps of 4. Buttons stand 8px apart. Two menu buttons never stand beside each other.
+- **Corners:** pills and circles for badges and controls outside bars; 8px for rows, tabs, bar buttons and small boxes; 10px for containers, the main action and a detail page's buttons; 12px for cards, menus and text areas.
+- **Spacing** goes in steps of 4. Controls in a bar stand 4px apart, a form's buttons 8px. Two menu buttons never stand beside each other.
 - **One right edge:** "⋯", toolbar buttons, times, durations and agents' states end on the page's inset. Pages draw no scrollbar, so nothing moves from one tab to the next.
 
 ### States
@@ -130,10 +165,10 @@ Every page is built from this list and nothing else, empty and error states incl
 ### Navigation
 
 - **Sections:** Dashboard; Infrastructure (Nodes, Routes, Firewall, Runners); Workloads (Tasks, Pull requests, Projects, Instances, Processes, Schedules, Databases); History (Operations, Activity); Extensions (AI router, while it is on). Only Tasks and Pull requests open in the lab.
-- **Sidebar, from 720px of panel width:** 208px with a line at its right, 8px padding, its own scroll. Rows are 32px pills, 14px at the sides, 8px gap, 13/20, 14px icon; the first stands exactly 8px from the panel's top and left edge, so its 16px corner is concentric with the panel's 24px. The current row has a fill of 6% white / 4% black, a hovered one half of that. Headings 12/20 muted. Counts 12/20 muted at the row's end, with a 6px amber or red dot before them when the section has a problem.
-- **Bar, below 720px:** 49px with its line, 8px padding and gap: an Icon button (`list`) that opens a 200px menu with the same sections, then the section's name, or the breadcrumbs on a detail page.
-- **Breadcrumbs:** `Tasks / ORB-303`, `Pull requests / #4893`; 13/20, in a 49px bar on top of the page. The first word is a muted link back to the list, the second medium. No database ID.
-- **Connection:** a live page says nothing. Only while it is not live, a Button with an amber `warning` icon stands at the right end of the top bar (on the wide board and overview, which have none, at the right of the toolbar): "Reconnecting", or "Offline · 2m old" with the age of what is shown. It opens a 280px box with what happened and "Try again now". `state.mission-control.connection=live|reconnecting|offline`.
+- **Sidebar, from 720px of panel width:** 208px with a line at its right, its own scroll. Rows are 32px with 8px corners, 4px from the panel's edge and from the line, 8px gap, 13/20, 14px icon. The current row has the selected fill, a hovered one the hover fill, as in the thread list. Headings 12/20 muted. Counts 12/20 muted at the row's end, with a 6px amber or red dot before them when the section has a problem.
+- **Bar, below 720px:** 49px with its line, 4px at the sides, 8px gap: a button (`list`) in a container that opens a 200px menu with the same sections, then the section's name, or the breadcrumbs on a detail page.
+- **Breadcrumbs:** `Tasks / ORB-303`, `Pull requests / #4893`; 13/20, in the 49px bar on top of the page. The first word is a muted link back to the list, the second medium. No database ID.
+- **Connection:** a live page says nothing. Only while it is not live, a 28px button with 8px corners and an amber `warning` icon stands at the right end of the top bar: "Reconnecting", or "Offline · 2m old" with the age of what is shown. It opens a 280px box with what happened and "Try again now". `state.mission-control.connection=live|reconnecting|offline`.
 
 ### Detail pages
 
@@ -141,7 +176,7 @@ From top to bottom: breadcrumbs; title with its actions; what needs saying (a pr
 
 #### Header actions
 
-At the right of the title's first line, 8px apart, in this order. Nothing stands in two places, and without anything left there is no "⋯".
+At the right of the title's first line, 4px apart, in this order. Nothing stands in two places, and without anything left there is no "⋯".
 
 | Pull request | Main action (primary) | In "⋯" |
 | --- | --- | --- |
@@ -152,7 +187,7 @@ At the right of the title's first line, 8px apart, in this order. Nothing stands
 | Merged | none | Revert; Delete branch |
 | Closed | Reopen | nothing |
 
-- **Before them** always Open in browser, a default Button with the `external-link` icon.
+- **Before them** always Open in browser, a bar button with the `external-link` icon in a container; the main action follows as its own button, then "⋯" in a container, 4px apart.
 - **Also in "⋯":** Request reviewers while the page has no Review row, Add labels while it has no Labels row (not when merged).
 - **Merge** asks first: the method in a menu, with the project's usual one chosen, then Merge and Not now. While it is not possible the button is off and its tooltip has the first reason that applies: conflicts, failed checks, changes requested, a missing review, checks that still run ("Merges by itself: …" with auto-merge).
 
@@ -214,7 +249,7 @@ One line of stages, 24px high, 13/20: Review, Checks, Preview, PR, Queue, Merge,
 
 #### Tabs
 
-45px with their line, 13/20 medium, the words 24px apart; a 2px line under the open one, as wide as its words. A count is regular, muted in every state, 6px after the label, and left out when there is nothing to count.
+The [bar's tabs](#panel-bars) with a line under them, the first word on the page's inset. A count is 11px, muted in every state, and left out when there is nothing to count.
 
 | Tab | Count | Holds |
 | --- | --- | --- |
@@ -252,7 +287,7 @@ Links, checkboxes and a text selection keep their own clicks. The new text shows
 | 560px page | the inset is 16px; Open in browser, Mark as viewed and Open in Code become Icon buttons |
 | 480px page | the Branch row leaves out `→ main` |
 
-The overview's own steps are in [Overview](#overview). The title keeps 140px beside its actions; when they need more they go under it, to the right. The tabs move closer together, to 8px, and fit down to 360px; below that they scroll sideways. In the breadcrumbs the list's name shortens before the item's.
+The overview's own steps are in [Overview](#overview). The title keeps 140px beside its actions; when they need more they go under it, to the right. Tabs that do not fit scroll sideways, with the open one in view. In the breadcrumbs the list's name shortens before the item's.
 
 ### Board
 
@@ -268,7 +303,7 @@ The overview's own steps are in [Overview](#overview). The title keeps 140px bes
 
 It follows its own page width.
 
-- **Toolbar:** Buttons and a search field from [the parts](#parts), 8px padding and gap, a hairline below. The choice in use is filled, the others are muted. In order: the open choices with their count (a menu), 6px, Closed, the search field (the remaining width, at least 140px), Project, Author, and Clear once two of project, author and search are set. Below 640px the search takes its own line above the rest, which never wraps. Below 400px an unused filter is an Icon button. `section` holds the view: `closed`, `draft`, `queued`, `in-progress`, `checks-passed`, `checks-failed`, or nothing for all open.
+- **Toolbar:** the 49px [page bar](#panel-bars), its containers 10px from the sides. In order: the open choices with their count (a menu) and Closed as loose tabs, the shared search (the remaining width, at least 92px), Project and Author in one container, and Clear once two of project, author and search are set. A used filter is tinted; each filter's menu ends at its button's right edge. Below 520px the search takes its own line above the rest, which never wraps, and the bar is 69px. Below 400px an unused filter is its icon alone. `section` holds the view: `closed`, `draft`, `queued`, `in-progress`, `checks-passed`, `checks-failed`, or nothing for all open.
 - **List:** flat, edge to edge, one hairline between rows, no groups; only the list scrolls. Hover and keyboard focus tint the row with 5% of the foreground.
 - **Row from 600px:** `16px | 1fr | auto`, gaps 12px and 2px, padding 10px 8px. The project's letter with its state badge; title (14/20) and age; then `owner/repo · #number · author · checks · Conflicts · review` (12/20) and the line diff. When that line does not fit, the owner shortens first, then the author, which then goes.
 - **Row below 600px:** a title of up to two lines beside the age; repository, number and author with the diff; checks, Conflicts and review on a line of their own when there are any. Column gap 10px.
