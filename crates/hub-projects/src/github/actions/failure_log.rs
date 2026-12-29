@@ -1,14 +1,19 @@
 //! The failures a job's redacted log excerpt names, each as a stable suite and identity. It reads the formats this
 //! repository's checks print: nextest, libtest, Conn for Mac's parallel test runner
 //! (`conn/apps/gpui/scripts/run-tests-parallel.py`), rustc, clippy, rustfmt, Python's unittest, Swift, TypeScript and Bun.
+//! For Laravel and Vite repositories it also reads Pest, PHPUnit, Vitest and the errors Vite stops on at startup.
 //! Anything else leaves the job incomplete, so nobody takes a bare exit code for an identity.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use sha2::{Digest as _, Sha256};
 
 /// The most failures kept of one job.
 const MAX_FAILURES: usize = 64;
 /// The longest identity kept.
 const MAX_IDENTITY: usize = 240;
+/// How the error starts that `laravel-vite-plugin` throws when a job starts Vite's dev server.
+const HMR_IN_CI: &str = "Error: You should not run the Vite HMR server";
 /// Phrases of a GitHub or network outage while a runner fetches the repository. The 502 and 504 reasons are cut short:
 /// their full words read as a retired product name to the naming audit.
 const OUTAGES: [&str; 12] = [
@@ -51,7 +56,9 @@ pub(super) struct Failures {
     pub outage: bool,
 }
 
-type Found = BTreeMap<(String, String), BTreeSet<String>>;
+/// The suite and identity a failure is kept under.
+type Key = (String, String);
+type Found = BTreeMap<Key, BTreeSet<String>>;
 
 #[derive(Default)]
 struct Reader {
@@ -79,6 +86,67 @@ struct Reader {
     python_seen: usize,
     bun_file: Option<String>,
     bun_seen: usize,
+    pest: Pest,
+    /// The failures PHPUnit named since its last summary, as kept.
+    phpunit: BTreeSet<Key>,
+    /// The PHP failure described now.
+    php: Option<Key>,
+    /// The number of the last entry in PHPUnit's list of errors or failures, while such a list is read.
+    phpunit_list: Option<usize>,
+    vitest: Vitest,
+    vite: Vite,
+}
+
+/// What Pest says before its summary: a list of every test under its class, then a heading for each failure.
+#[derive(Default)]
+struct Pest {
+    /// The failures whose headings show their whole name, as kept.
+    named: BTreeSet<Key>,
+    /// The headings cut to the terminal's width: the key each is kept under so far, its class and the rest of its title.
+    cut: Vec<(Key, String, String)>,
+    /// The class the list describes now, and the failed tests it shows whole. The list has more room than a heading.
+    class: Option<String>,
+    listed: BTreeSet<(String, String)>,
+}
+
+/// One run of Vitest: its failures between dividers numbered from one, then its summary.
+#[derive(Default)]
+struct Vitest {
+    /// The failed tests and suites, as kept, and the files of both with their project.
+    tests: BTreeSet<Key>,
+    suites: BTreeSet<Key>,
+    files: BTreeSet<String>,
+    /// Whether it lists failed suites now, which its summary does not count as tests, and how many it announced.
+    in_suites: bool,
+    suites_counted: Option<usize>,
+    /// The failures that share the error described now.
+    current: Vec<Key>,
+    divider: usize,
+    /// The excerpt left out a part of the failures.
+    cut: bool,
+    summary: Option<VitestSummary>,
+}
+
+/// The end of a run. A row that is missing or cut short counts nothing, which is not the same as no failure.
+#[derive(Default)]
+struct VitestSummary {
+    files: Option<usize>,
+    tests: Option<usize>,
+    /// Errors outside every test, or leaks, which nothing here names.
+    others: bool,
+    /// Whether `Start at` followed, the row after every one that can report a failure.
+    whole: bool,
+}
+
+/// An error that kept Vite or Vitest from starting.
+#[derive(Default)]
+struct Vite {
+    /// The suite whose heading announced an error that no line named yet.
+    announced: Option<&'static str>,
+    /// The configuration that did not load.
+    config: Option<String>,
+    /// The error whose stack is read now.
+    current: Option<Key>,
 }
 
 /// Where [`super::excerpt_with_diagnostic_head`] left lines out.
@@ -127,9 +195,11 @@ fn runtime_thread(name: &str) -> bool {
 
 /// Reads `log`, a redacted excerpt that ends at the job's last error.
 pub(super) fn read(log: &str) -> Failures {
+    // Colors can split a credential, so it is whole for the redactor only without them.
+    let cleaned = log.lines().map(clean).collect::<Vec<_>>().join("\n");
     let mut reader = Reader::default();
-    for line in log.lines() {
-        reader.line(&clean(line));
+    for line in orbit_redact::redact_credentials(&cleaned).lines() {
+        reader.line(line);
     }
     reader.finish()
 }
@@ -145,6 +215,13 @@ impl Reader {
             self.before_gap.append(&mut self.unnamed);
             self.runner.results = None;
             self.runner.named = false;
+            self.php = None;
+            self.phpunit_list = None;
+            self.pest.class = None;
+            self.vitest.cut |= !self.vitest.files.is_empty();
+            self.vitest.current.clear();
+            self.short |= self.vite.announced.is_some();
+            self.vite = Vite::default();
             return;
         }
         if self.runner_line(line, text) {
@@ -155,15 +232,29 @@ impl Reader {
             || self.rustc_line(text)
             || self.python_line(text)
             || self.bun_line(text)
+            || self.pest_line(text)
+            || self.phpunit_line(text)
+            || self.php_location(text)
+            || self.vitest_line(text)
+            || self.vite_line(text)
         {
             return;
         }
         self.located_line(text);
     }
 
-    fn add(&mut self, suite: &str, identity: &str, file: Option<String>) {
-        let key = (suite.to_owned(), bounded(identity));
-        self.found.entry(key).or_default().extend(file);
+    fn add(&mut self, suite: &str, identity: &str, file: Option<String>) -> Key {
+        self.keep((suite.to_owned(), bounded(identity)), file)
+    }
+
+    /// Adds a test under the name its source gives it, numbers included: `accepts 2024` is not `accepts 2025`.
+    fn add_test(&mut self, suite: &str, name: &str, file: Option<String>) -> Key {
+        self.keep((suite.to_owned(), exact(name)), file)
+    }
+
+    fn keep(&mut self, key: Key, file: Option<String>) -> Key {
+        self.found.entry(key.clone()).or_default().extend(file);
+        key
     }
 
     fn runner_line(&mut self, line: &str, text: &str) -> bool {
@@ -557,6 +648,321 @@ impl Reader {
         false
     }
 
+    /// `FAIL  <class>` over `⨯ <test>   <seconds>s` for each failed test, then `FAILED  <class> > <test>   <exception>`
+    /// for each again, then `Tests:    1 failed, 2 passed (3 assertions)`. Laravel's `artisan test` prints PHPUnit's
+    /// tests this way too.
+    fn pest_line(&mut self, text: &str) -> bool {
+        if let Some(rest) = text.strip_prefix("FAILED ")
+            && let Some((class, title)) = rest.trim_start().split_once(" > ")
+            && class_name(class)
+        {
+            // The exception stands apart, at the end of the line.
+            let title = match title.rsplit_once("  ") {
+                Some((title, exception)) if class_name(exception) => title,
+                _ => title,
+            };
+            // Only the headings quote the groups of a test.
+            let title = title.trim().replace('`', "");
+            let key = self.add_test("pest", &format!("{class} > {title}"), None);
+            self.php = Some(key.clone());
+            match title.strip_suffix('…') {
+                Some(shown) => self
+                    .pest
+                    .cut
+                    .push((key, class.to_owned(), shown.to_owned())),
+                // A name printed twice does not stand for another failure.
+                None => self.short |= !self.pest.named.insert(key),
+            }
+            return true;
+        }
+        if let Some(rest) = text.strip_prefix("FAIL ")
+            && let Some(class) = rest.trim().split(" - ").next()
+            && class_name(class)
+        {
+            self.pest.class = Some(class.to_owned());
+            return true;
+        }
+        if let Some(row) = text.strip_prefix("⨯ ")
+            && let Some(class) = &self.pest.class
+        {
+            let title = match row.rsplit_once("  ") {
+                Some((title, time)) if seconds(time) => title,
+                _ => row,
+            };
+            // A cut name is followed by its time without the gap.
+            let cut = title.ends_with('…')
+                || title
+                    .rsplit_once("… ")
+                    .is_some_and(|(_, time)| seconds(time));
+            if !cut {
+                let title = title.trim().replace('`', "");
+                self.pest.listed.insert((class.clone(), title));
+            }
+            return true;
+        }
+        if let Some(rest) = text.strip_prefix("Tests:")
+            && !text.contains(", Assertions: ")
+        {
+            let rest = rest.trim();
+            match pest_failed(rest) {
+                Some(failed) => self.finish_pest(failed),
+                // Other runners start their totals with the same word.
+                None => {
+                    self.short |= rest.starts_with(|c: char| c.is_ascii_digit())
+                        && (!rest.ends_with(" total") || rest.contains(" failed"));
+                }
+            }
+            self.php = None;
+            return true;
+        }
+        false
+    }
+
+    /// Compares what Pest named with the `failed` tests its summary counts. A heading that was cut names a test only
+    /// when the list shows the one failed test it can be: several tests of a class may start with the same words.
+    fn finish_pest(&mut self, failed: usize) {
+        let Pest {
+            mut named,
+            cut,
+            listed,
+            ..
+        } = std::mem::take(&mut self.pest);
+        let whole = named.clone();
+        for (key, class, shown) in cut {
+            let mut tests = listed
+                .iter()
+                .filter(|(of, title)| *of == class && title.starts_with(shown.as_str()))
+                .map(|(_, title)| ("pest".to_owned(), exact(&format!("{class} > {title}"))))
+                .filter(|test| !whole.contains(test));
+            let (Some(test), None) = (tests.next(), tests.next()) else {
+                self.short = true;
+                continue;
+            };
+            let files = self.found.remove(&key).unwrap_or_default();
+            self.found.entry(test.clone()).or_default().extend(files);
+            // Two headings of one listed test: at least one of them is another's.
+            self.short |= !named.insert(test);
+        }
+        self.short |= named.len() != failed;
+    }
+
+    /// `There was 1 failure:`, `1) <class>::<test>` for each, then `Tests: 3, Assertions: 3, Failures: 1.`. Lists of
+    /// risky tests and warnings look the same.
+    fn phpunit_line(&mut self, text: &str) -> bool {
+        if (text.starts_with("There was ") || text.starts_with("There were "))
+            && text.ends_with(':')
+        {
+            let failed = [" error:", " errors:", " failure:", " failures:"]
+                .iter()
+                .any(|kind| text.ends_with(kind));
+            self.phpunit_list = failed.then_some(0);
+            self.php = None;
+            return true;
+        }
+        if let Some(last) = self.phpunit_list
+            && let Some((number, test)) = text.split_once(") ")
+            && number.parse() == Ok(last + 1)
+            && let test = without_data(test)
+            && let Some((class, method)) = test.split_once("::")
+            && class_name(class)
+            && !method.is_empty()
+        {
+            self.phpunit_list = Some(last + 1);
+            let key = self.add_test("phpunit", test, None);
+            self.short |= !self.phpunit.insert(key.clone());
+            self.php = Some(key);
+            return true;
+        }
+        if text.starts_with("Tests: ") && text.contains(", Assertions: ") {
+            self.short |= phpunit_failed(text) != Some(self.phpunit.len());
+            self.phpunit.clear();
+            self.phpunit_list = None;
+            self.php = None;
+            return true;
+        }
+        false
+    }
+
+    /// The files of the PHP failure read now: `at <file>:<line>`, `<n>   <file>:<line>` or `<file>:<line>`.
+    fn php_location(&mut self, text: &str) -> bool {
+        let Some(files) = self.php.as_ref().and_then(|key| self.found.get_mut(key)) else {
+            return false;
+        };
+        let place = text
+            .strip_prefix("at ")
+            .unwrap_or_else(|| text.trim_start_matches(|c: char| c.is_ascii_digit()))
+            .trim_start();
+        let Some(file) = located(place).filter(|file| file.ends_with(".php")) else {
+            return false;
+        };
+        if !file.starts_with("vendor/") && !file.contains("/vendor/") {
+            files.insert(file);
+        }
+        true
+    }
+
+    fn vitest_line(&mut self, text: &str) -> bool {
+        if text.starts_with("RUN  v") {
+            self.finish_vitest();
+            return true;
+        }
+        if text.starts_with('⎯') {
+            let words = text.trim_matches(['⎯', ' ']);
+            if let Some((number, _)) = words
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once('/'))
+            {
+                self.vitest.divider += 1;
+                self.vitest.cut |=
+                    number.parse() != Ok(self.vitest.divider) || self.vitest.current.is_empty();
+                self.vitest.current.clear();
+                return true;
+            }
+            let suites = words.strip_prefix("Failed Suites ");
+            self.vitest.in_suites = suites.is_some();
+            if let Some(counted) = suites {
+                self.vitest.suites_counted = counted.parse().ok();
+                self.vitest.cut |= self.vitest.suites_counted.is_none();
+            }
+            return self.vitest.in_suites || words.starts_with("Failed Tests ");
+        }
+        if let Some(rest) = text.strip_prefix("FAIL ")
+            && let Some((file, test)) = vitest_failure(rest)
+        {
+            let (label, path) = file;
+            let place = format!("{label}{path}");
+            let identity = match test {
+                Some(test) => format!("{place} > {test}"),
+                None => place.clone(),
+            };
+            let key = self.add_test("vitest", &identity, Some(repository_path(path)));
+            self.vitest.files.insert(place);
+            if test.is_none() || self.vitest.in_suites {
+                self.vitest.suites.insert(key.clone());
+            } else {
+                self.vitest.tests.insert(key.clone());
+            }
+            self.vitest.current.push(key);
+            return true;
+        }
+        if let Some(row) = text.strip_prefix("Test Files ") {
+            self.vitest.current.clear();
+            self.vitest.summary = Some(VitestSummary {
+                files: vitest_failed(row),
+                ..VitestSummary::default()
+            });
+            return true;
+        }
+        if let Some(summary) = &mut self.vitest.summary {
+            if let Some(row) = text.strip_prefix("Tests ") {
+                summary.tests = vitest_failed(row);
+                return true;
+            }
+            if text.starts_with("Errors ") || text.starts_with("Leaks ") {
+                summary.others = true;
+                return true;
+            }
+            if text.starts_with("Start at ") {
+                summary.whole = true;
+                return true;
+            }
+        }
+        // `❯ <function> <file>:<line>:<column>`
+        if !self.vitest.current.is_empty()
+            && let Some(frame) = text.strip_prefix("❯ ")
+        {
+            if let Some(file) = frame.rsplit(' ').next().and_then(source_file) {
+                for key in &self.vitest.current {
+                    self.found
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(file.clone());
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Compares what a run of Vitest named with what its summary counts.
+    fn finish_vitest(&mut self) {
+        let run = std::mem::take(&mut self.vitest);
+        self.short |= match run.summary {
+            Some(summary) => {
+                run.cut
+                    || !summary.whole
+                    || summary.others
+                    || summary.files != Some(run.files.len())
+                    || summary.tests != Some(run.tests.len())
+                    || run
+                        .suites_counted
+                        .is_some_and(|counted| run.suites.len() != counted)
+                    || !run.suites.is_disjoint(&run.tests)
+            }
+            None => !run.files.is_empty(),
+        };
+    }
+
+    /// Vitest's `Startup Error`, or Vite's own words for an error before it serves or builds anything. It is the only
+    /// failure of its run, so nothing counts it.
+    fn vite_line(&mut self, text: &str) -> bool {
+        // Inside a test's failure the same words are that test's.
+        if self.php.is_some() || !self.vitest.current.is_empty() {
+            return false;
+        }
+        if let Some(path) = text.strip_prefix("failed to load config from ") {
+            self.vite.config = Some(repository_path(path));
+            return true;
+        }
+        let announced = match text {
+            "error when starting dev server:" | "error during build:" => Some("vite"),
+            _ if text.starts_with('⎯') && text.trim_matches(['⎯', ' ']) == "Startup Error" => {
+                Some("vitest")
+            }
+            _ => None,
+        };
+        if announced.is_some() {
+            self.short |= self.vite.announced.is_some();
+            self.vite.announced = announced;
+            self.vite.current = None;
+            return true;
+        }
+        if text.is_empty() {
+            self.vite.current = None;
+            return false;
+        }
+        if text.starts_with("Plugin: ") && self.vite.announced.is_some() {
+            return true;
+        }
+        let suite = self
+            .vite
+            .announced
+            .take()
+            .or_else(|| text.starts_with(HMR_IN_CI).then_some("vite"));
+        if let Some(suite) = suite {
+            if thrown(text) {
+                let config = self.vite.config.take();
+                self.vite.current = Some(self.add(suite, text, config));
+            } else {
+                self.short = true;
+            }
+            return true;
+        }
+        // `at <function> (<file>:<line>:<column>)`
+        if let Some(files) = self
+            .vite
+            .current
+            .as_ref()
+            .and_then(|key| self.found.get_mut(key))
+            && let Some(frame) = text.strip_prefix("at ")
+        {
+            let place = frame.rsplit([' ', '(']).next().unwrap_or(frame);
+            files.extend(source_file(place));
+            return true;
+        }
+        false
+    }
+
     /// `<file>:<line>:<column>: error: <text>`, `<file>(<line>,<column>): error <code>: <text>`, XCTest and Swift
     /// Testing.
     fn located_line(&mut self, text: &str) {
@@ -602,6 +1008,12 @@ impl Reader {
             let package = self.crate_name.take().unwrap_or_default();
             self.name_tests(&package);
         }
+        self.finish_vitest();
+        // Failures that no summary counted, and a startup error that no line named.
+        self.short |= !self.pest.named.is_empty()
+            || !self.pest.cut.is_empty()
+            || !self.phpunit.is_empty()
+            || self.vite.announced.is_some();
         // Errors that no `could not compile` line claimed belong to no known package.
         self.short |= !self.errors.is_empty() || self.found.len() > MAX_FAILURES;
         for ((_, identity), files) in &mut self.found {
@@ -668,6 +1080,190 @@ fn clean(line: &str) -> String {
         }
     }
     text
+}
+
+/// Whether `name` is a PHP class, with or without its namespace.
+fn class_name(name: &str) -> bool {
+    let name = name.trim();
+    name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '\\')
+}
+
+/// PHPUnit's name of a test without the values of its data set, which are no part of the name and can hold anything:
+/// `test_a@admin with data ('x')`, or in older versions `test_a with data set "admin" ('x')`.
+fn without_data(test: &str) -> &str {
+    if let Some((name, _)) = test.split_once(" with data (") {
+        return name;
+    }
+    let Some(set) = test.find(" with data set ") else {
+        return test;
+    };
+    let named = if test[set..].starts_with(" with data set \"") {
+        test[set..].find("\" (").map(|end| end + 1)
+    } else {
+        test[set..].find(" (")
+    };
+    named.map_or(test, |end| &test[..set + end])
+}
+
+/// The project label and file, and the test, of `[|<project>| ]<file> > <test>` or `<file> [ <file> ]`.
+fn vitest_failure(text: &str) -> Option<((&str, &str), Option<&str>)> {
+    const SCRIPTS: [&str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"];
+    let text = text.trim();
+    let (place, rest) = match text.split_once(" > ") {
+        Some((place, test)) => (place, Some(without_attempt(test))),
+        None => (
+            text.split_once(" [ ").map_or(text, |(place, _)| place),
+            None,
+        ),
+    };
+    let start = place.rfind(' ').map_or(0, |space| space + 1);
+    let (label, file) = place.split_at(start);
+    SCRIPTS
+        .iter()
+        .any(|suffix| file.ends_with(suffix))
+        .then_some(((label, file), rest))
+}
+
+/// Vitest's name of a test without the attempts it adds to one that ran more than once: `(initial run)`,
+/// `(1st retry, 2nd retry)`, `(1st retry of 2nd repeat)` or `(2 times in 1st retry)`. Other words in parentheses are
+/// the test's own, and so is `(2 times)` alone, which nothing tells apart from a title.
+fn without_attempt(test: &str) -> &str {
+    let nth = |text: &str, word: &str| {
+        text.strip_suffix(word)
+            .and_then(|rest| rest.strip_suffix(' '))
+            .is_some_and(ordinal)
+    };
+    let attempt = |text: &str| {
+        text == "initial run"
+            || nth(text, "retry")
+            || nth(text, "repeat")
+            || text
+                .split_once(" of ")
+                .is_some_and(|(retry, repeat)| nth(retry, "retry") && nth(repeat, "repeat"))
+    };
+    let attempts = |text: &str| {
+        text.split(", ")
+            .all(|part| match part.split_once(" times in ") {
+                Some((times, label)) => number(times).is_some_and(|n| n > 1) && attempt(label),
+                None => attempt(part),
+            })
+    };
+    match test
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+    {
+        Some((name, label)) if attempts(label) => name,
+        _ => test,
+    }
+}
+
+/// Whether `text` is `1st`, `2nd`, `3rd`, `4th`, `11th` and so on.
+fn ordinal(text: &str) -> bool {
+    let end = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (digits, suffix) = text.split_at(end);
+    number(digits).is_some_and(|n| {
+        n > 0
+            && suffix
+                == match (n % 10, n % 100) {
+                    (_, 11..=13) => "th",
+                    (1, _) => "st",
+                    (2, _) => "nd",
+                    (3, _) => "rd",
+                    _ => "th",
+                }
+    })
+}
+
+/// The number `text` is, written as a runner writes it.
+fn number(text: &str) -> Option<usize> {
+    let written =
+        text.bytes().all(|b| b.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
+    written.then(|| text.parse().ok()).flatten()
+}
+
+/// Whether `text` is a duration as Pest prints it, `0.02s`.
+fn seconds(text: &str) -> bool {
+    text.trim()
+        .strip_suffix('s')
+        .and_then(|time| time.split_once('.'))
+        .is_some_and(|(whole, part)| {
+            [whole, part].iter().all(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b',')
+            })
+        })
+}
+
+/// The failures in `<n> <state>` parts, none when no part counts them. `None` when a part is not whole.
+fn failed_part(parts: &str, separator: &str) -> Option<usize> {
+    let mut failed = 0;
+    for part in parts.split(separator) {
+        let (counted, state) = part.trim().split_once(' ')?;
+        let counted = number(counted)?;
+        if state == "failed" {
+            failed = counted;
+        }
+    }
+    Some(failed)
+}
+
+/// The failures Pest counts in `1 failed, 2 passed (3 assertions)`. The assertions end the line, so without them it was
+/// cut and its counts may be too.
+fn pest_failed(text: &str) -> Option<usize> {
+    let (parts, end) = text.split_once(" (")?;
+    number(end.strip_suffix(')')?.split_once(" assertion")?.0)?;
+    failed_part(parts, ", ")
+}
+
+/// The errors and failures PHPUnit counts in `Tests: 3, Assertions: 3, Failures: 1.`, which leaves out what is zero. A
+/// full stop ends the line, so without it the line was cut.
+fn phpunit_failed(text: &str) -> Option<usize> {
+    let mut failed = 0;
+    for part in text.strip_suffix('.')?.split(", ") {
+        let (name, counted) = part.split_once(": ")?;
+        let counted = number(counted)?;
+        if name == "Errors" || name == "Failures" {
+            failed += counted;
+        }
+    }
+    Some(failed)
+}
+
+/// The failures Vitest counts in `2 failed | 1 passed (3)` or `no tests`. The total ends the row, so without it the row
+/// was cut.
+fn vitest_failed(row: &str) -> Option<usize> {
+    let row = row.trim();
+    if row == "no tests" {
+        return Some(0);
+    }
+    let (parts, total) = row.rsplit_once(" (")?;
+    number(total.strip_suffix(')')?)?;
+    failed_part(parts, " | ")
+}
+
+/// Whether `text` is a thrown error with its message, as in `TypeError: x is not a function`. A bundler's
+/// `Error: Build failed with 2 errors:` only announces others.
+fn thrown(text: &str) -> bool {
+    text.split_once(": ").is_some_and(|(kind, message)| {
+        let name = kind.split(" [").next().unwrap_or(kind);
+        name.ends_with("Error")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !message.trim().is_empty()
+            && !message.starts_with("Build failed with ")
+    })
+}
+
+/// The repository's file at `place` in a JavaScript stack. Vite runs its configuration from a bundled copy,
+/// `node_modules/.vite-temp/vite.config.ts.timestamp-<time>-<random>.mjs`.
+fn source_file(place: &str) -> Option<String> {
+    const BUNDLED: &str = "node_modules/.vite-temp/";
+    let file = located(place.strip_prefix("file://").unwrap_or(place))?;
+    if let Some((root, name)) = file.split_once(BUNDLED) {
+        return Some(format!("{root}{}", name.split(".timestamp-").next()?));
+    }
+    (!file.contains("node_modules/")).then_some(file)
 }
 
 /// A doctest's name holds its line, which moves with every edit above it.
@@ -741,4 +1337,17 @@ fn bounded(identity: &str) -> String {
     let end = text.floor_char_boundary(MAX_IDENTITY);
     text.truncate(end);
     text
+}
+
+/// `name` within the bound of an identity. One that is longer ends in a hash of all of it, so names that differ only
+/// past the bound stay apart.
+fn exact(name: &str) -> String {
+    const HASH: usize = 16;
+    let name = name.trim();
+    if name.len() <= MAX_IDENTITY {
+        return name.to_owned();
+    }
+    let hash = format!("{:x}", Sha256::digest(name.as_bytes()));
+    let start = &name[..name.floor_char_boundary(MAX_IDENTITY - HASH - 1)];
+    format!("{start}#{}", &hash[..HASH])
 }

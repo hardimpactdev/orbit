@@ -2,7 +2,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -26,6 +26,7 @@ use tokio_rustls::{
 };
 
 use crate::{
+    AppState,
     api::tests::{HubRequests, SERVING_IP, SERVING_NODE, assert_operations_hold_none_of, state},
     bus::{Bus, fake::Agent},
     db,
@@ -707,6 +708,1845 @@ async fn metrics_discovers_an_offline_agentless_exporter_and_checks_its_endpoint
         .assert_json_path("data.exporters.0.node_exporter", "missing");
 }
 
+/// Gives `node` strict access, and its first report.
+async fn strict_node(state: &AppState, node: &str) {
+    use orbit_hub_core::firewall::fake;
+
+    let agent = state.bus.agent().unwrap();
+    agent.keep_firewall(node, fake::Node::default());
+    fake::announce_strict(state, node).await;
+    let report = fake::report(state, node);
+    assert!(state.node_states.record(report, Utc::now()));
+}
+
+/// The names of the exposures `EXPORTER` holds for Metrics, with who may use each one.
+fn metrics_exposures(agent: &Agent) -> Vec<(String, Vec<String>)> {
+    metrics_exposures_on(agent, EXPORTER)
+}
+
+fn metrics_exposures_on(agent: &Agent, node: &str) -> Vec<(String, Vec<String>)> {
+    let held = agent.firewall(node, |f| f.held.clone()).unwrap();
+    let ours = held.exposures.iter().filter(|e| {
+        ["node-exporter", "cadvisor", "caddy-metrics"]
+            .iter()
+            .any(|service| e.name.starts_with(service))
+    });
+    ours.map(|e| {
+        let orbit_proto::firewall::exposure::Source::Set(set) = &e.source else {
+            panic!("{} admits everyone", e.name)
+        };
+        let set = held.source_sets[set].iter();
+        (e.name.clone(), set.map(ToString::to_string).collect())
+    })
+    .collect()
+}
+
+fn failing_exporters() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let starts = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            let exporter = params["name"].as_str().is_some_and(|name| {
+                name.starts_with("metrics-node-exporter-") || name.starts_with("metrics-cadvisor-")
+            });
+            match kind {
+                action::PROCESS_CREATE
+                    if exporter && starts.fetch_add(1, Ordering::Relaxed) == 0 =>
+                {
+                    Err(orbit_proto::ActionError::coded(
+                        "docker.pull_failed",
+                        "no such image",
+                    ))
+                }
+                action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+                rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Docker exporters count once both run. A first image that does not come leaves neither declared, and a later failure
+/// takes nothing from an enrollment that works.
+#[laravel::test(app = failing_exporters)]
+async fn a_failed_docker_enrollment_declares_no_exporter(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, EXPORTER).await;
+    let put = || {
+        let docker = json!({"mode": "docker"});
+        app.request(Method::PUT, EXPORTERS).json(docker)
+    };
+    let declared = async || {
+        refresh(&state).await;
+        let exposures = metrics_exposures(agent).into_iter();
+        exposures.map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    let failed = accepted(&put().await);
+    let failed = outcome(&app, &failed, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    assert_eq!(declared().await, Vec::<String>::new());
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.enabled", false);
+
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    let both = [
+        "cadvisor-19102-tcp-wireguard",
+        "node-exporter-19100-tcp-wireguard",
+    ];
+    assert_eq!(declared().await, both);
+    // One deployment name throughout: the retry left no Process of the first try behind.
+    let processes =
+        "SELECT COUNT(DISTINCT name) FROM processes WHERE name LIKE 'metrics-node-exporter-%'";
+    let names = db::sql(processes).unwrap().scalar::<i64>().await.unwrap();
+    assert_eq!(names, Some(1));
+
+    // Both sockets have to open before anything starts, also on a repeat. Its failure leaves what works.
+    agent.firewall(EXPORTER, |f| f.fails = Some("firewall.apply_failed"));
+    db::access::add_grant(NODE, crate::api::tests::SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let failed = accepted(&put().await);
+    let failed = outcome(&app, &failed, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    agent.firewall(EXPORTER, |f| f.fails = None);
+    assert_eq!(declared().await, both);
+}
+
+/// A strict node admits Prometheus and the Hub to its exporter before the Hub probes it, and only while Metrics is on.
+#[laravel::test(app = testing_exporters)]
+async fn metrics_exporter_enrolls_and_answers_on_a_strict_node(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, paths};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, EXPORTER).await;
+    refresh(&state).await;
+    assert_eq!(metrics_exposures(agent), []);
+
+    let (port, server) = start_exporter("text/plain; version=0.0.4; charset=utf-8").await;
+    let input = json!({"mode": "external", "port": port});
+    let put = || app.request(Method::PUT, EXPORTERS).json(input.clone());
+    agent.firewall(EXPORTER, |f| f.fails = Some("firewall.apply_failed"));
+    let refused = accepted(&put().await);
+    let failed = outcome(&app, &refused, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = refused["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+
+    agent.firewall(EXPORTER, |f| f.fails = None);
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    let admitted = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let open = vec![(format!("node-exporter-{port}-tcp-wireguard"), admitted)];
+    assert_eq!(metrics_exposures(agent), open);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+    // The exporter's own record keeps it open once the Operation ended.
+    refresh(&state).await;
+    assert_eq!(metrics_exposures(agent), open);
+
+    db::extensions::set("metrics", false).await.unwrap();
+    refresh(&state).await;
+    assert_eq!(metrics_exposures(agent), []);
+    server.abort();
+}
+
+/// A container that publishes the exporter's port on another address leaves the listener on WireGuard to the node, so the node
+/// itself has to let the Hub in, before and after. One that publishes it on WireGuard as well is reached through Docker.
+#[laravel::test(app = testing_exporters)]
+async fn a_publication_on_the_lan_leaves_an_exporter_to_the_host(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, EXPORTER).await;
+    let (port, server) = start_exporter("text/plain; version=0.0.4; charset=utf-8").await;
+    let publish = async |name: &str, address: &str| {
+        let spec = json!({"image": "example.test/a:1", "ports": [format!("{address}:{port}:80")]});
+        let process = db::processes::NewProcess {
+            node: EXPORTER.into(),
+            instance_id: None,
+            project_process_id: None,
+            name: name.into(),
+            runtime: "docker".into(),
+            spec: spec.as_object().unwrap().clone(),
+            desired_state: "running".into(),
+        };
+        let process = db::processes::insert_process(&process, Utc::now()).await;
+        process.unwrap().id
+    };
+    let lan = publish("panel", "192.168.6.40").await;
+    let put = app
+        .request(Method::PUT, EXPORTERS)
+        .json(json!({"mode": "external", "port": port}))
+        .await;
+    settled(&app, &accepted(&put), "metrics.exporter_enable").await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let both = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let host = vec![(format!("node-exporter-{port}-tcp-wireguard"), both.clone())];
+    let open = async || {
+        refresh(&state).await;
+        metrics_exposures(agent)
+    };
+    assert_eq!(open().await, host);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+    db::processes::delete_process(lan).await.unwrap();
+    assert_eq!(open().await, host);
+    publish("panel", "192.168.6.40").await;
+    assert_eq!(open().await, host);
+    publish("proxy", "0.0.0.0").await;
+    let docker = format!("node-exporter-{port}-tcp-wireguard-docker");
+    assert_eq!(open().await, [(docker, both)]);
+    server.abort();
+}
+
+fn failing_cadvisor() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let pulls = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            let name = params["name"].as_str().unwrap_or_default();
+            match kind {
+                action::PROCESS_CREATE
+                    if name.starts_with("metrics-cadvisor-")
+                        && pulls.fetch_add(1, Ordering::Relaxed) == 0 =>
+                {
+                    Err(orbit_proto::ActionError::coded(
+                        "docker.pull_failed",
+                        "no such image",
+                    ))
+                }
+                action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+                rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                rpc::kind::DOCKER_AVAILABLE => Ok(json!(true)),
+                action::METRICS_EXPORTER_CONVERGE => Ok(json!({
+                    "docker_available": true, "caddy_metrics_configured": false,
+                })),
+                action::METRICS_CADDY_CONFIGURE => Ok(json!({"caddy_metrics_configured": false})),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// The native exporter works and stays, and the port of a cAdvisor whose image never came does not open. The retry brings
+/// it, and what then runs keeps its port when a later try fails.
+#[laravel::test(app = failing_cadvisor)]
+async fn a_cadvisor_that_never_started_opens_nothing(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, EXPORTER).await;
+    let (port, server) = start_exporter("text/plain; version=0.0.4; charset=utf-8").await;
+    let put = || {
+        app.request(Method::PUT, EXPORTERS)
+            .json(json!({"port": port}))
+    };
+    let both = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let native = (format!("node-exporter-{port}-tcp-wireguard"), both.clone());
+    let cadvisor = ("cadvisor-19102-tcp-wireguard".to_owned(), both);
+
+    let failed = accepted(&put().await);
+    let failed = outcome(&app, &failed, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    for restarted in [false, true] {
+        if restarted {
+            orbit_hub_core::operations::resume(&state, |_, _| None)
+                .await
+                .unwrap();
+        }
+        refresh(&state).await;
+        assert_eq!(metrics_exposures(agent), std::slice::from_ref(&native));
+    }
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    refresh(&state).await;
+    let open = [cadvisor, native];
+    assert_eq!(metrics_exposures(agent), open);
+    // A later try that fails before it touches the container.
+    agent.firewall(EXPORTER, |f| f.fails = Some("firewall.apply_failed"));
+    db::access::add_grant(NODE, crate::api::tests::SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let orders = |kind: &str| agent.runs().iter().filter(|run| run.kind == kind).count();
+    let converged = orders(action::METRICS_EXPORTER_CONVERGE);
+    let failed = accepted(&put().await);
+    let failed = outcome(&app, &failed, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    // The order would have moved the native exporter that works.
+    assert_eq!(orders(action::METRICS_EXPORTER_CONVERGE), converged);
+    agent.firewall(EXPORTER, |f| f.fails = None);
+    refresh(&state).await;
+    assert_eq!(metrics_exposures(agent), open);
+
+    // Nothing answers at an address that the node no longer has, and a disabled exporter opens nothing at all.
+    let address = async |ip: &str| {
+        db::sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")
+            .unwrap()
+            .bind(EXPORTER)
+            .bind(ip)
+            .update()
+            .await
+            .unwrap();
+        refresh(&state).await;
+    };
+    address("10.44.0.77").await;
+    assert_eq!(metrics_exposures(agent), []);
+    address("127.0.0.1").await;
+    assert_eq!(metrics_exposures(agent), open);
+
+    // The native exporter serves until its Docker successor does.
+    let docker = app
+        .request(Method::PUT, EXPORTERS)
+        .json(json!({"mode": "docker"}))
+        .await;
+    settled(&app, &accepted(&docker), "metrics.exporter_enable").await;
+    let last = |kind: &str| agent.runs().iter().rposition(|run| run.kind == kind);
+    assert!(last(action::PROCESS_CREATE) < last(action::METRICS_EXPORTER_REMOVE));
+    refresh(&state).await;
+    let names = metrics_exposures(agent).into_iter().map(|(name, _)| name);
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            "cadvisor-19102-tcp-wireguard",
+            "node-exporter-19100-tcp-wireguard"
+        ]
+    );
+    let disable = app.request(Method::DELETE, EXPORTERS).await;
+    settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+    refresh(&state).await;
+    assert_eq!(metrics_exposures(agent), []);
+    server.abort();
+}
+
+/// Docker takes too long to answer.
+const SILENT: &str = "silent";
+/// The node is cut off from the Hub's probes once the order is done.
+const CUT: &str = "cut";
+/// The order is done, and its answer never arrives.
+const LOST: &str = "order.expired";
+
+/// A Linux node with Docker and Caddy, whose agent fails the `nth` order of a kind (from 1) with a code, for each of `failures`.
+fn exporters_failing(failures: &'static [(&'static str, usize, &'static str)]) -> Application {
+    failing_node(failures, None)
+}
+
+/// What runs on a node.
+struct Machine {
+    /// The port that the one native exporter unit listens on, whoever set it up. Zero while it is stopped.
+    unit: AtomicU16,
+    /// The port it listened on before Orbit took it over, and whether Orbit has it.
+    before: AtomicU16,
+    taken: AtomicBool,
+    /// The port of the Docker node exporter. Zero while there is none.
+    container: AtomicU16,
+    /// Nothing on the node answers the Hub's probes.
+    cut: AtomicBool,
+}
+
+impl Machine {
+    const fn new() -> Self {
+        Self {
+            unit: AtomicU16::new(0),
+            before: AtomicU16::new(0),
+            taken: AtomicBool::new(false),
+            container: AtomicU16::new(0),
+            cut: AtomicBool::new(false),
+        }
+    }
+
+    /// The converge order: it moves the unit to `port`.
+    fn take(&self, port: u16) {
+        let port = self.unit.swap(port, Ordering::Relaxed);
+        if !self.taken.swap(true, Ordering::Relaxed) {
+            self.before.store(port, Ordering::Relaxed);
+        }
+    }
+
+    /// The removal order: it stops a unit that Orbit took, or gives it back as it was. Any other one is none of its business.
+    fn remove(&self, give_back: bool) {
+        if self.taken.swap(false, Ordering::Relaxed) {
+            let before = self.before.load(Ordering::Relaxed);
+            let port = if give_back { before } else { 0 };
+            self.unit.store(port, Ordering::Relaxed);
+        }
+    }
+}
+
+/// [`exporters_failing`], where the orders change `machine`.
+fn failing_node(
+    failures: &'static [(&'static str, usize, &'static str)],
+    machine: Option<&'static Machine>,
+) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let sent = Mutex::new(std::collections::HashMap::<String, usize>::new());
+        let containers = Mutex::new(std::collections::HashSet::<String>::new());
+        let agent = Agent::new(move |kind, params| {
+            let nth = {
+                let mut sent = sent.lock().unwrap();
+                let nth = sent.entry(kind.to_owned()).or_default();
+                *nth += 1;
+                *nth
+            };
+            let failure = failures.iter().find(|f| (f.0, f.1) == (kind, nth));
+            let name = params["name"].as_str().unwrap_or_default().to_owned();
+            if failure.is_none_or(|(_, _, code)| *code == LOST) {
+                let mut containers = containers.lock().unwrap();
+                match kind {
+                    action::PROCESS_CREATE => drop(containers.insert(name.clone())),
+                    action::PROCESS_DESTROY => drop(containers.remove(&name)),
+                    _ => {}
+                }
+            }
+            if let Some((_, _, code)) = failure {
+                match (*code, machine) {
+                    (SILENT, _) => return Ok(json!(false)),
+                    // The order succeeds, and then nothing answers any more.
+                    (CUT, Some(machine)) => {
+                        machine.cut.store(true, Ordering::Relaxed);
+                        machine.take(params["port"].as_u64().unwrap().try_into().unwrap());
+                        return Ok(
+                            json!({"docker_available": true, "caddy_metrics_configured": false}),
+                        );
+                    }
+                    _ => {}
+                }
+                return Err(orbit_proto::ActionError::coded(*code, "synthetic failure"));
+            }
+            // As the agent does: Docker answers here, and the order says that it does not.
+            if params["without_docker"] == true {
+                return Err(orbit_proto::ActionError::coded(
+                    "metrics.docker_answers",
+                    "nothing changed",
+                ));
+            }
+            if let Some(machine) = machine {
+                let docker = params["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("metrics-node-exporter-"));
+                match kind {
+                    action::PROCESS_CREATE if docker => {
+                        machine.container.store(19100, Ordering::Relaxed);
+                    }
+                    action::PROCESS_DESTROY if docker => {
+                        machine.container.store(0, Ordering::Relaxed);
+                    }
+                    action::METRICS_EXPORTER_CONVERGE => {
+                        machine.take(params["port"].as_u64().unwrap().try_into().unwrap());
+                    }
+                    action::METRICS_EXPORTER_REMOVE => {
+                        machine.remove(params["give_back"] == true);
+                    }
+                    _ => {}
+                }
+            }
+            match kind {
+                action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+                action::PROCESS_UPDATE => Ok(json!({"outcome": "applied", "state": "running"})),
+                rpc::kind::DOCKER_PROCESS_STATE => {
+                    let runs = containers.lock().unwrap().contains(&name);
+                    Ok(json!(runs.then_some("running")))
+                }
+                rpc::kind::DOCKER_AVAILABLE => Ok(json!(true)),
+                action::METRICS_EXPORTER_CONVERGE => Ok(json!({
+                    "docker_available": true,
+                    "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+                })),
+                action::METRICS_CADDY_CONFIGURE => Ok(json!({
+                    "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+                })),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Metrics on `NODE`, and `EXPORTER` with strict access and no exporter yet.
+async fn strict_fleet(app: &Application) -> Grafana {
+    let grafana = Grafana::start(app, false).await;
+    seed_metrics_node(app).await;
+    seed_node(app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let stack = tool(app, "metrics-enable", json!({"node": NODE})).await;
+    settled(app, &stack["operation"], "metrics.enable").await;
+    strict_node(&*state(app).await, EXPORTER).await;
+    grafana
+}
+
+/// What `EXPORTER` serves by the Hub's records, now and after a Hub restart: the exporters that Prometheus discovers, and with
+/// them the ones that admit it and the Hub.
+async fn serves(app: &Application, exporters: &[(&str, u16)]) {
+    let state = state(app).await;
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    for restarted in [false, true] {
+        if restarted {
+            orbit_hub_core::operations::resume(&state, |_, _| None)
+                .await
+                .unwrap();
+        }
+        orbit_hub_core::firewall::exposures::refresh(&state).await;
+        let both = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+        let mut open = metrics_exposures(state.bus.agent().unwrap());
+        open.retain(|(name, _)| !name.starts_with("caddy-metrics"));
+        let expected = exporters.iter().map(|(service, port)| {
+            let name = format!("{service}-{port}-tcp-wireguard");
+            (name, both.clone())
+        });
+        assert_eq!(open, expected.collect::<Vec<_>>(), "{restarted}");
+
+        let groups = app.get(DISCOVERY).with_ip(NODE_IP).await.json();
+        let groups = groups.as_array().unwrap().iter();
+        let mut targets: Vec<_> = groups
+            .filter(|group| group["labels"]["node"] == EXPORTER)
+            .filter(|group| group["labels"]["job"] != "caddy")
+            .map(|group| group["targets"][0].as_str().unwrap().to_owned())
+            .collect();
+        targets.sort_unstable();
+        let expected = exporters
+            .iter()
+            .map(|(_, port)| format!("127.0.0.1:{port}"));
+        let mut expected: Vec<_> = expected.collect();
+        expected.sort_unstable();
+        assert_eq!(targets, expected, "{restarted}");
+    }
+}
+
+/// Whether the last order about the Caddy listener of `EXPORTER` set one.
+async fn caddy_listener(app: &Application) -> Option<bool> {
+    let state = state(app).await;
+    let runs = state.bus.agent().unwrap().runs();
+    let last = runs.iter().rev().find(|run| {
+        [
+            action::METRICS_CADDY_CONFIGURE,
+            action::METRICS_EXPORTER_CONVERGE,
+        ]
+        .contains(&run.kind.as_str())
+    });
+    last.map(|run| !run.params["caddy_metrics"].is_null())
+}
+
+/// How many orders of `kind` the agents got.
+async fn orders(app: &Application, kind: &str) -> usize {
+    let state = state(app).await;
+    let runs = state.bus.agent().unwrap().runs();
+    runs.iter().filter(|run| run.kind == kind).count()
+}
+
+async fn refused_exporter(app: &Application, body: Value) -> db::Operation {
+    let put = app.request(Method::PUT, EXPORTERS).json(body).await;
+    let refused = accepted(&put);
+    let failed = outcome(app, &refused, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = refused["id"].as_str().unwrap().parse().unwrap();
+    db::get_operation(id).await.unwrap().unwrap()
+}
+
+async fn enrolled_exporter(app: &Application, body: Value) {
+    let put = app.request(Method::PUT, EXPORTERS).json(body).await;
+    settled(app, &accepted(&put), "metrics.exporter_enable").await;
+}
+
+/// The port that the node's one exporter unit listens on, whoever set it up. It belongs to the one test on [`moving_the_unit`].
+static UNIT: Machine = Machine::new();
+
+fn moving_the_unit() -> Application {
+    failing_node(
+        &[
+            (rpc::kind::DOCKER_AVAILABLE, 1, SILENT),
+            // The first two creates are the stack's.
+            (action::PROCESS_CREATE, 3, "process.converge_failed"),
+        ],
+        Some(&UNIT),
+    )
+}
+
+/// A port of the node that answers while the unit listens there.
+async fn unit_port(machine: &'static Machine) -> (u16, JoinHandle<()>) {
+    answering_at(machine, &machine.unit, 0).await
+}
+
+/// `port` of the node, or a free one, answers while what listens on it is `on` that port and the node is not cut off.
+async fn answering_at(
+    machine: &'static Machine,
+    on: &'static AtomicU16,
+    port: u16,
+) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answer = move || async move {
+        if on.load(Ordering::Relaxed) == port && !machine.cut.load(Ordering::Relaxed) {
+            Ok(([(header::CONTENT_TYPE, "text/plain")], METRICS_TEXT))
+        } else {
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    };
+    let router = Router::new().route("/metrics", get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (port, server)
+}
+
+/// The external exporter is the very unit that host mode moves to its own port, so all that can fail comes before that order.
+#[laravel::test(app = moving_the_unit)]
+async fn a_failed_switch_to_host_mode_keeps_the_exporter_that_works(app: Application) {
+    use orbit_hub_core::firewall::paths;
+
+    let _grafana = strict_fleet(&app).await;
+    let (external, first) = unit_port(&UNIT).await;
+    let (native, second) = unit_port(&UNIT).await;
+    let (moved, third) = unit_port(&UNIT).await;
+    UNIT.unit.store(external, Ordering::Relaxed);
+    let keeps = async |mode: &str, exporters: &[(&str, u16)], port: u16| {
+        serves(&app, exporters).await;
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", mode)
+            .assert_json_path("data.exporters.0.port", port)
+            .assert_json_path("data.exporters.0.node_exporter", "running");
+    };
+    enrolled_exporter(&app, json!({"mode": "external", "port": external})).await;
+    let earlier = [("node-exporter", external)];
+    keeps("external", &earlier, external).await;
+
+    let hub = SERVING_IP.to_string();
+    let deny = async || {
+        let rule = db::firewall::NewRule {
+            node: EXPORTER,
+            action: "deny",
+            port: "19102",
+            protocol: "tcp",
+            source: &hub,
+            label: None,
+        };
+        let deny = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+        db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+            .unwrap()
+            .bind(deny)
+            .statement()
+            .await
+            .unwrap();
+        deny
+    };
+    let rule = deny().await;
+    // Docker is silent when the Hub asks, and answers by the time of the order.
+    let late = refused_exporter(&app, json!({"port": native})).await;
+    assert!(late.error.unwrap().contains("nothing changed"));
+    keeps("external", &earlier, external).await;
+    let refused = refused_exporter(&app, json!({"port": native})).await;
+    assert_eq!(refused.error_code.as_deref(), Some(paths::NOT_OPEN));
+    keeps("external", &earlier, external).await;
+    db::firewall::delete(rule).await.unwrap();
+    // The port opens now, and the image does not come.
+    refused_exporter(&app, json!({"port": native})).await;
+    // Only the one that the agent refused.
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_CONVERGE).await, 1);
+    keeps("external", &earlier, external).await;
+
+    enrolled_exporter(&app, json!({"port": native})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", native)];
+    keeps("host", &host, native).await;
+    // To another port as well: the order that moves the native exporter comes after what can be refused.
+    let rule = deny().await;
+    let before = orders(&app, action::METRICS_EXPORTER_CONVERGE).await;
+    let refused = refused_exporter(&app, json!({"port": moved})).await;
+    assert_eq!(refused.error_code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(
+        orders(&app, action::METRICS_EXPORTER_CONVERGE).await,
+        before
+    );
+    db::firewall::delete(rule).await.unwrap();
+    keeps("host", &host, native).await;
+    enrolled_exporter(&app, json!({"port": moved})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", moved)];
+    keeps("host", &host, moved).await;
+    for server in [first, second, third] {
+        server.abort();
+    }
+}
+
+fn failing_updates() -> Application {
+    exporters_failing(&[
+        // Docker does not answer before anything changed, as the agent says it.
+        (action::PROCESS_UPDATE, 1, "process.invalid"),
+        // Nobody knows what became of the container.
+        (action::PROCESS_UPDATE, 2, "process.converge_failed"),
+    ])
+}
+
+/// An update of cAdvisor that fails takes nothing from the container that ran before.
+#[laravel::test(app = failing_updates)]
+async fn a_failed_cadvisor_update_keeps_the_running_one(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", port)];
+    serves(&app, &host).await;
+
+    let owner = db::processes::Owner::Node(EXPORTER.into());
+    let cadvisor = async || {
+        let processes = db::processes::list_processes(&owner, None, 10).await;
+        let mut processes = processes.unwrap().into_iter();
+        processes
+            .find(|p| p.name.starts_with("metrics-cadvisor-"))
+            .unwrap()
+    };
+    let made = cadvisor().await;
+    let mut older = made.spec.clone();
+    older["startup"]
+        .as_object_mut()
+        .unwrap()
+        .remove("healthcheck_command");
+    db::processes::set_spec(made.id, &older, Utc::now())
+        .await
+        .unwrap();
+    for status in ["active", "failed"] {
+        refused_exporter(&app, json!({"port": port})).await;
+        let kept = cadvisor().await;
+        assert_eq!(
+            (kept.id, kept.status.as_str(), &kept.spec),
+            (made.id, status, &older)
+        );
+        serves(&app, &host).await;
+    }
+    server.abort();
+}
+
+fn failing_removal() -> Application {
+    exporters_failing(&[
+        (
+            action::METRICS_CADDY_CONFIGURE,
+            1,
+            "metrics.listener_unavailable",
+        ),
+        (action::METRICS_EXPORTER_REMOVE, 1, "systemd.stop_failed"),
+        (action::METRICS_EXPORTER_REMOVE, 2, "systemd.stop_failed"),
+    ])
+}
+
+/// The exporter on record serves whichever step of the switch from native to Docker fails, and a repeat finishes the removal.
+#[laravel::test(app = failing_removal)]
+async fn a_failed_switch_to_docker_leaves_an_exporter_that_serves(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", port)];
+    serves(&app, &host).await;
+    let removals = async || orders(&app, action::METRICS_EXPORTER_REMOVE).await;
+
+    // Caddy keeps its listener: both Docker Processes run, and the native exporter was not told to stop.
+    let docker = || json!({"mode": "docker"});
+    refused_exporter(&app, docker()).await;
+    let running =
+        "SELECT COUNT(*) FROM processes WHERE name LIKE 'metrics-%' AND runtime_status = 'running'
+                   AND node = (SELECT id FROM nodes WHERE name = 'app-dev')";
+    let running = db::sql(running).unwrap().scalar::<i64>().await.unwrap();
+    assert_eq!((running, removals().await), (Some(2), 0));
+    serves(&app, &host).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+
+    // The native exporter still answers when its removal fails, so it stays, and Caddy has its listener back.
+    refused_exporter(&app, docker()).await;
+    assert_eq!(removals().await, 1);
+    serves(&app, &host).await;
+    assert_eq!(caddy_listener(&app).await, Some(true));
+    // It does not answer any more and does not come back: its successors, which run, are on record.
+    server.abort();
+    let _ = server.await;
+    refused_exporter(&app, docker()).await;
+    assert_eq!(removals().await, 2);
+    let successors = [("cadvisor", 19102), ("node-exporter", 19100)];
+    serves(&app, &successors).await;
+    enrolled_exporter(&app, docker()).await;
+    assert_eq!(removals().await, 3);
+    serves(&app, &successors).await;
+}
+
+fn refusing_removals() -> Application {
+    const REFUSED: &str = "action.unknown";
+    exporters_failing(&[
+        (action::METRICS_EXPORTER_REMOVE, 1, REFUSED),
+        (action::METRICS_EXPORTER_REMOVE, 2, REFUSED),
+        (action::METRICS_EXPORTER_REMOVE, 4, REFUSED),
+        (action::METRICS_EXPORTER_REMOVE, 5, REFUSED),
+    ])
+}
+
+/// Docker exporters alone leave no native one to remove. One that a failed switch left goes before anything else changes.
+#[laravel::test(app = refusing_removals)]
+async fn a_switch_from_docker_to_external_keeps_an_exporter_that_serves(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let removals = async || orders(&app, action::METRICS_EXPORTER_REMOVE).await;
+    let (port, server) = start_exporter("text/plain").await;
+    let (native, unit) = start_exporter("text/plain").await;
+    let external = || json!({"mode": "external", "port": port});
+    let docker = || json!({"mode": "docker"});
+    let both = [("cadvisor", 19102), ("node-exporter", 19100)];
+    enrolled_exporter(&app, docker()).await;
+    enrolled_exporter(&app, docker()).await;
+    serves(&app, &both).await;
+    enrolled_exporter(&app, external()).await;
+    assert_eq!(removals().await, 0);
+    serves(&app, &[("node-exporter", port)]).await;
+    let left =
+        "SELECT COUNT(*) FROM processes WHERE node = (SELECT id FROM nodes WHERE name = 'app-dev')";
+    let left = async || db::sql(left).unwrap().scalar::<i64>().await.unwrap();
+    assert_eq!(left().await, Some(0));
+
+    // The switch from native to Docker leaves the native exporter, and the next one cannot remove it either.
+    enrolled_exporter(&app, json!({"port": native})).await;
+    unit.abort();
+    let _ = unit.await;
+    refused_exporter(&app, docker()).await;
+    serves(&app, &both).await;
+    refused_exporter(&app, external()).await;
+    assert_eq!((removals().await, left().await), (2, Some(2)));
+    serves(&app, &both).await;
+    enrolled_exporter(&app, external()).await;
+    assert_eq!((removals().await, left().await), (3, Some(0)));
+    serves(&app, &[("node-exporter", port)]).await;
+
+    // From native to external: one that cannot be removed and still answers stays, with its cAdvisor.
+    let (native, unit) = start_exporter("text/plain").await;
+    enrolled_exporter(&app, json!({"port": native})).await;
+    refused_exporter(&app, external()).await;
+    assert_eq!(removals().await, 4);
+    serves(&app, &[("cadvisor", 19102), ("node-exporter", native)]).await;
+    // One that does not come back leaves the external one on record, and disabling finishes the removal.
+    unit.abort();
+    let _ = unit.await;
+    refused_exporter(&app, external()).await;
+    assert_eq!(removals().await, 5);
+    serves(&app, &[("node-exporter", port)]).await;
+    for _ in 0..2 {
+        let disable = app.request(Method::DELETE, EXPORTERS).await;
+        settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+        assert_eq!(removals().await, 6);
+        serves(&app, &[]).await;
+    }
+    server.abort();
+}
+
+fn refusing_destroys() -> Application {
+    const REFUSED: &str = "process.converge_failed";
+    exporters_failing(&[
+        (action::PROCESS_DESTROY, 1, REFUSED),
+        (action::PROCESS_DESTROY, 3, REFUSED),
+        (action::PROCESS_DESTROY, 6, REFUSED),
+    ])
+}
+
+/// Docker exporters that a switch cannot remove still run, so they stay the ones on record.
+#[laravel::test(app = refusing_destroys)]
+async fn docker_exporters_that_cannot_be_removed_stay_enrolled(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    let (native, unit) = start_exporter("text/plain").await;
+    let external = || json!({"mode": "external", "port": port});
+    let keeps = async |mode: &str, exporters: &[(&str, u16)]| {
+        serves(&app, exporters).await;
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", mode);
+    };
+    let both = [("cadvisor", 19102), ("node-exporter", 19100)];
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    keeps("docker", &both).await;
+    // The first removal fails, so nothing is gone.
+    refused_exporter(&app, external()).await;
+    keeps("docker", &both).await;
+    // The node exporter is gone when the removal of cAdvisor fails, so it is made again.
+    let creates = orders(&app, action::PROCESS_CREATE).await;
+    refused_exporter(&app, external()).await;
+    assert_eq!(orders(&app, action::PROCESS_CREATE).await, creates + 1);
+    keeps("docker", &both).await;
+    enrolled_exporter(&app, external()).await;
+    keeps("external", &[("node-exporter", port)]).await;
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_REMOVE).await, 0);
+
+    // The same on the way to host mode. The native exporter that was to take over goes when Docker mode is asked for again.
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    refused_exporter(&app, json!({"port": native})).await;
+    keeps("docker", &both).await;
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_REMOVE).await, 1);
+    enrolled_exporter(&app, json!({"port": native})).await;
+    keeps("host", &[("cadvisor", 19102), ("node-exporter", native)]).await;
+    server.abort();
+    unit.abort();
+}
+
+/// The Processes of `EXPORTER`, by the start of their name.
+async fn processes() -> Vec<String> {
+    let owner = db::processes::Owner::Node(EXPORTER.into());
+    let processes = db::processes::list_processes(&owner, None, 10).await;
+    let names = processes.unwrap().into_iter().map(|p| {
+        assert_eq!(p.runtime_status.as_deref(), Some("running"));
+        let (name, _) = p.name.rsplit_once('-').unwrap();
+        name.to_owned()
+    });
+    let mut names: Vec<_> = names.collect();
+    names.sort_unstable();
+    names
+}
+
+static BUSY: Machine = Machine::new();
+
+fn busy_caddy() -> Application {
+    failing_node(
+        &[
+            (
+                action::METRICS_CADDY_CONFIGURE,
+                1,
+                "metrics.listener_unavailable",
+            ),
+            (action::PROCESS_DESTROY, 1, "process.converge_failed"),
+        ],
+        Some(&BUSY),
+    )
+}
+
+/// Nothing of a native exporter with cAdvisor and a Caddy listener goes while a step of the switch can still be refused.
+#[laravel::test(app = busy_caddy)]
+async fn a_failed_switch_to_external_keeps_native_cadvisor_and_caddy(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    let (native, unit) = unit_port(&BUSY).await;
+    let external = || json!({"mode": "external", "port": port});
+    enrolled_exporter(&app, json!({"port": native})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", native)];
+    let caddy = async || {
+        let open = metrics_exposures(state(&app).await.bus.agent().unwrap());
+        let mut caddy = open
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("caddy-metrics"));
+        caddy.next().map(|(_, readers)| readers)
+    };
+    let keeps = async || {
+        serves(&app, &host).await;
+        assert_eq!(caddy().await, Some(vec![NODE_IP.to_string()]));
+        assert_eq!(caddy_listener(&app).await, Some(true));
+        assert_eq!(processes().await, ["metrics-cadvisor"]);
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "host")
+            .assert_json_path("data.exporters.0.node_exporter", "running")
+            .assert_json_path("data.exporters.0.cadvisor", "running");
+    };
+    keeps().await;
+    // Caddy refuses to clear its listener.
+    refused_exporter(&app, external()).await;
+    for kind in [action::PROCESS_DESTROY, action::METRICS_EXPORTER_REMOVE] {
+        assert_eq!(orders(&app, kind).await, 0, "{kind}");
+    }
+    keeps().await;
+    // The native exporter is removed when Docker refuses to remove cAdvisor, so it is set up again.
+    refused_exporter(&app, external()).await;
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_REMOVE).await, 1);
+    keeps().await;
+    enrolled_exporter(&app, external()).await;
+    serves(&app, &[("node-exporter", port)]).await;
+    assert_eq!(caddy().await, None);
+    assert_eq!(processes().await, Vec::<String>::new());
+    assert_eq!(BUSY.unit.load(Ordering::Relaxed), 0);
+    server.abort();
+    unit.abort();
+}
+
+static LEFT: Machine = Machine::new();
+
+fn leaving_docker_exporters() -> Application {
+    failing_node(
+        &[
+            (
+                action::METRICS_CADDY_CONFIGURE,
+                1,
+                "metrics.listener_unavailable",
+            ),
+            // The second one gives the native exporter its listener back.
+            (
+                action::METRICS_CADDY_CONFIGURE,
+                3,
+                "metrics.listener_unavailable",
+            ),
+        ],
+        Some(&LEFT),
+    )
+}
+
+/// A switch to Docker that failed leaves both its containers beside the native exporter. The next switch retires all three.
+#[laravel::test(app = leaving_docker_exporters)]
+async fn a_switch_to_external_retires_what_a_failed_switch_left(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    let (native, unit) = unit_port(&LEFT).await;
+    enrolled_exporter(&app, json!({"port": native})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", native)];
+    let both = ["metrics-cadvisor", "metrics-node-exporter"];
+    refused_exporter(&app, json!({"mode": "docker"})).await;
+    serves(&app, &host).await;
+    assert_eq!(processes().await, both);
+
+    // What answers on 19100 is the container that the switch left, and 19102 is cAdvisor's: neither is an external exporter.
+    let (_, container) = answering_at(&LEFT, &LEFT.container, 19100).await;
+    for (port, code) in [
+        (19100, "metrics.exporter_not_running"),
+        (19102, "metrics.exporter_port_managed"),
+        (native, "metrics.exporter_port_managed"),
+    ] {
+        let refused = refused_exporter(&app, json!({"mode": "external", "port": port})).await;
+        assert_eq!(refused.error_code.as_deref(), Some(code), "{port}");
+        serves(&app, &host).await;
+        assert_eq!(processes().await, ["metrics-cadvisor"]);
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "host")
+            .assert_json_path("data.exporters.0.node_exporter", "running")
+            .assert_json_path("data.exporters.0.cadvisor", "running");
+    }
+    container.abort();
+    refused_exporter(&app, json!({"mode": "docker"})).await;
+    serves(&app, &host).await;
+    assert_eq!(processes().await, both);
+
+    enrolled_exporter(&app, json!({"mode": "external", "port": port})).await;
+    assert_eq!(processes().await, Vec::<String>::new());
+    let ids = async |kind: &str| {
+        let runs = state(&app).await.bus.agent().unwrap().runs();
+        let ours = runs
+            .iter()
+            .filter(|run| run.node == EXPORTER && run.kind == kind);
+        let mut ids: Vec<_> = ours.map(|run| run.params["process_id"].as_i64()).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let made = ids(action::PROCESS_CREATE).await;
+    assert_eq!((made.len(), ids(action::PROCESS_DESTROY).await), (3, made));
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_REMOVE).await, 1);
+    assert_eq!(LEFT.unit.load(Ordering::Relaxed), 0);
+    serves(&app, &[("node-exporter", port)]).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.mode", "external")
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+    server.abort();
+    unit.abort();
+}
+
+fn failing_installs() -> Application {
+    const FAILED: &str = "package.install_failed";
+    exporters_failing(&[
+        (action::METRICS_EXPORTER_CONVERGE, 1, FAILED),
+        (action::METRICS_EXPORTER_CONVERGE, 2, FAILED),
+        (action::METRICS_EXPORTER_REMOVE, 2, "node.offline"),
+    ])
+}
+
+/// The order for the native exporter can fail half done, and its answer can be lost. The Docker exporters stay, and whatever that
+/// order left goes at once, the Caddy listener as well, or when they are disabled.
+#[laravel::test(app = failing_installs)]
+async fn a_failed_native_install_leaves_nothing_behind_docker(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let removals = async || orders(&app, action::METRICS_EXPORTER_REMOVE).await;
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    let both = [("cadvisor", 19102), ("node-exporter", 19100)];
+    serves(&app, &both).await;
+    assert_eq!(removals().await, 0);
+    for undone in 1..=2 {
+        refused_exporter(&app, json!({"port": 9100})).await;
+        assert_eq!(removals().await, undone);
+        serves(&app, &both).await;
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "docker")
+            .assert_json_path("data.exporters.0.node_exporter", "running");
+    }
+    let disable = app.request(Method::DELETE, METRICS).await;
+    settled(&app, &accepted(&disable), "metrics.disable").await;
+    // The second one could not be undone then.
+    for _ in 0..2 {
+        let disable = app.request(Method::DELETE, EXPORTERS).await;
+        settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+        assert_eq!(removals().await, 3);
+    }
+    assert_eq!(processes().await, Vec::<String>::new());
+}
+
+fn failing_first_create() -> Application {
+    exporters_failing(&[(action::PROCESS_CREATE, 1, "docker.pull_failed")])
+}
+
+/// A placement whose Prometheus never came reads nothing, so an exporter that enrolls opens to the Hub alone, whatever stops
+/// that node. The next deployment opens it to Prometheus first.
+#[laravel::test(app = failing_first_create)]
+async fn a_placement_without_prometheus_reads_no_exporter(app: Application) {
+    use orbit_hub_core::firewall::paths;
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let deploy = async || accepted(&app.post(METRICS).json(json!({"node": NODE})).await);
+    let failed = outcome(&app, &deploy().await, "metrics.enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let placed = "SELECT COUNT(*) FROM metrics_stack JOIN nodes ON nodes.id = metrics_stack.node";
+    let placed = db::sql(placed).unwrap().scalar::<i64>().await.unwrap();
+    assert_eq!(placed, Some(1));
+
+    let state = state(&app).await;
+    strict_node(&state, EXPORTER).await;
+    // It takes its first table before a rule comes to it.
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let scraper = NODE_IP.to_string();
+    let rule = db::firewall::NewRule {
+        node: EXPORTER,
+        action: "deny",
+        port: "1:65535",
+        protocol: "tcp",
+        source: &scraper,
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    let agent = state.bus.agent().unwrap();
+    // The table while the Hub probes: it was confirmed before.
+    let probed = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = (state.bus.clone(), Arc::clone(&probed));
+    let answer = move || async move {
+        let open = metrics_exposures(seen.0.agent().unwrap());
+        seen.1.lock().unwrap().push(open);
+        ([(header::CONTENT_TYPE, "text/plain")], METRICS_TEXT)
+    };
+    let router = Router::new().route("/metrics", get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let name = format!("node-exporter-{port}-tcp-wireguard");
+    let hub = vec![(name.clone(), vec![SERVING_IP.to_string()])];
+    enrolled_exporter(&app, json!({"mode": "external", "port": port})).await;
+    assert_eq!(*probed.lock().unwrap(), std::slice::from_ref(&hub));
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    assert_eq!(metrics_exposures(agent), hub);
+    let admitted = || {
+        let runs = agent.runs();
+        let tables = runs
+            .iter()
+            .filter(|run| run.node == EXPORTER && run.kind == action::FIREWALL_APPLY);
+        let sets = tables.map(|run| run.params["snapshot"]["source_sets"][&name].to_string());
+        sets.filter(|set| set.contains(&scraper)).count()
+    };
+    assert_eq!(admitted(), 0);
+
+    // Prometheus is another matter: its way has to open before it starts.
+    let creates = async || orders(&app, action::PROCESS_CREATE).await;
+    let before = creates().await;
+    let refused = deploy().await;
+    let failed = outcome(&app, &refused, "metrics.enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = refused["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(creates().await, before);
+    db::firewall::delete(deny).await.unwrap();
+    settled(&app, &deploy().await, "metrics.enable").await;
+    serves(&app, &[("node-exporter", port)]).await;
+    let runs = agent.runs();
+    let mut starts = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, run)| run.kind == action::PROCESS_CREATE);
+    let prometheus = starts.nth(before).unwrap().0;
+    let table = runs[..prometheus]
+        .iter()
+        .rfind(|run| run.node == EXPORTER && run.kind == action::FIREWALL_APPLY);
+    let table = &table.unwrap().params["snapshot"]["source_sets"][&name];
+    assert!(table.to_string().contains(&scraper), "{table}");
+    server.abort();
+}
+
+/// An exporter that enrolls while Prometheus starts opened to the Hub alone, and opens to Prometheus before it is done.
+#[laravel::test(app = failing_first_create)]
+async fn an_exporter_opens_to_a_prometheus_that_started_meanwhile(app: Application) {
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let deployed = accepted(&app.post(METRICS).json(json!({"node": NODE})).await);
+    let failed = outcome(&app, &deployed, "metrics.enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let owner = db::processes::Owner::Node(NODE.into());
+    let made = db::processes::list_processes(&owner, None, 10).await;
+    let [prometheus] = &made.unwrap()[..] else {
+        panic!("only Prometheus was tried")
+    };
+    let state = state(&app).await;
+    strict_node(&state, EXPORTER).await;
+
+    let probe = Arc::new((Notify::new(), Notify::new()));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let held = Arc::clone(&probe);
+    let answer = move || async move {
+        held.0.notify_one();
+        held.1.notified().await;
+        ([(header::CONTENT_TYPE, "text/plain")], METRICS_TEXT)
+    };
+    let router = Router::new().route("/metrics", get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let put = app
+        .request(Method::PUT, EXPORTERS)
+        .json(json!({"mode": "external", "port": port}))
+        .await;
+    probe.0.notified().await;
+    let agent = state.bus.agent().unwrap();
+    let name = format!("node-exporter-{port}-tcp-wireguard");
+    let hub = SERVING_IP.to_string();
+    let alone = (name.clone(), vec![hub.clone()]);
+    assert_eq!(metrics_exposures(agent), [alone]);
+    db::processes::set_state(prometheus.id, "active", None, Some("running"), Utc::now())
+        .await
+        .unwrap();
+    probe.1.notify_one();
+    settled(&app, &accepted(&put), "metrics.exporter_enable").await;
+    // No turn of the derivation in between.
+    let both = (name, vec![hub, NODE_IP.to_string()]);
+    assert_eq!(metrics_exposures(agent), [both]);
+    server.abort();
+}
+
+static SHARED: Machine = Machine::new();
+
+fn losing_verification() -> Application {
+    failing_node(
+        &[
+            (action::METRICS_EXPORTER_CONVERGE, 1, CUT),
+            (action::METRICS_EXPORTER_CONVERGE, 2, CUT),
+            (action::METRICS_EXPORTER_REMOVE, 2, "node.offline"),
+        ],
+        Some(&SHARED),
+    )
+}
+
+/// The external exporter is the distribution's own unit. Host mode takes it over and loses the node before it can verify that, so
+/// the unit goes back to whom it belongs to: it never stops, and selecting it again finds it.
+#[laravel::test(app = losing_verification)]
+async fn a_takeover_that_fails_gives_the_external_unit_back(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = unit_port(&SHARED).await;
+    let (other, second) = unit_port(&SHARED).await;
+    SHARED.unit.store(port, Ordering::Relaxed);
+    let external = || json!({"mode": "external", "port": port});
+    let earlier = [("node-exporter", port)];
+    enrolled_exporter(&app, external()).await;
+    for wanted in [port, other] {
+        let refused = refused_exporter(&app, json!({"port": wanted})).await;
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("metrics.exporter_not_running")
+        );
+        SHARED.cut.store(false, Ordering::Relaxed);
+        serves(&app, &earlier).await;
+        enrolled_exporter(&app, external()).await;
+        assert_eq!(SHARED.unit.load(Ordering::Relaxed), port);
+        serves(&app, &earlier).await;
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "external")
+            .assert_json_path("data.exporters.0.node_exporter", "running");
+    }
+    // It is not Orbit's to stop when the selection ends either.
+    let disable = app.request(Method::DELETE, EXPORTERS).await;
+    settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+    assert_eq!(SHARED.unit.load(Ordering::Relaxed), port);
+    serves(&app, &[]).await;
+    server.abort();
+    second.abort();
+}
+
+fn failing_third_create() -> Application {
+    // The first two are the stack's.
+    exporters_failing(&[(action::PROCESS_CREATE, 3, "docker.pull_failed")])
+}
+
+fn losing_a_create() -> Application {
+    exporters_failing(&[(action::PROCESS_CREATE, 3, LOST)])
+}
+
+/// The Hub never heard that cAdvisor started. Docker knows, so what answers on its port is no external exporter.
+#[laravel::test(app = losing_a_create)]
+async fn a_cadvisor_whose_start_was_never_heard_of_is_no_external_exporter(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (native, unit) = start_exporter("text/plain").await;
+    refused_exporter(&app, json!({"port": native})).await;
+    let host = [("node-exporter", native)];
+    serves(&app, &host).await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 19102))
+        .await
+        .unwrap();
+    let answer = || async { ([(header::CONTENT_TYPE, "text/plain")], METRICS_TEXT) };
+    let router = Router::new().route("/metrics", get(answer));
+    let cadvisor = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let refused = refused_exporter(&app, json!({"mode": "external", "port": 19102})).await;
+    assert_eq!(
+        refused.error_code.as_deref(),
+        Some("metrics.exporter_port_managed")
+    );
+    for kind in [action::PROCESS_DESTROY, action::METRICS_EXPORTER_REMOVE] {
+        assert_eq!(orders(&app, kind).await, 0, "{kind}");
+    }
+    serves(&app, &host).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.mode", "host")
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+    cadvisor.abort();
+    // A repeat makes it known.
+    enrolled_exporter(&app, json!({"port": native})).await;
+    serves(&app, &[("cadvisor", 19102), ("node-exporter", native)]).await;
+    unit.abort();
+}
+
+/// A cAdvisor whose image never came has no port. Another exporter there is one like any other, until cAdvisor runs.
+#[laravel::test(app = failing_third_create)]
+async fn the_port_of_a_cadvisor_that_was_never_made_is_free(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (native, unit) = start_exporter("text/plain").await;
+    refused_exporter(&app, json!({"port": native})).await;
+    serves(&app, &[("node-exporter", native)]).await;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 19102))
+        .await
+        .unwrap();
+    let answer = || async { ([(header::CONTENT_TYPE, "text/plain")], METRICS_TEXT) };
+    let router = Router::new().route("/metrics", get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let external = || json!({"mode": "external", "port": 19102});
+    enrolled_exporter(&app, external()).await;
+    serves(&app, &[("node-exporter", 19102)]).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+    assert_eq!(processes().await, Vec::<String>::new());
+    server.abort();
+
+    enrolled_exporter(&app, json!({"port": native})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", native)];
+    serves(&app, &host).await;
+    let refused = refused_exporter(&app, external()).await;
+    assert_eq!(
+        refused.error_code.as_deref(),
+        Some("metrics.exporter_port_managed")
+    );
+    serves(&app, &host).await;
+    unit.abort();
+}
+
+/// Lets every held order of the agents answer.
+async fn release(app: &Application) {
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.hold(false);
+    for (node, receipt) in agent.drain_pending() {
+        assert!(state.bus.deliver_receipt(&node, receipt));
+    }
+}
+
+fn working_node() -> Application {
+    exporters_failing(&[])
+}
+
+/// An operator's deny on `EXPORTER` for Prometheus alone.
+async fn deny_scraper(port: &str) -> i64 {
+    let scraper = NODE_IP.to_string();
+    let rule = db::firewall::NewRule {
+        node: EXPORTER,
+        action: "deny",
+        port,
+        protocol: "tcp",
+        source: &scraper,
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    deny
+}
+
+/// The image of the first Prometheus takes its time. What enrolls meanwhile has to let it in, or stays out.
+#[laravel::test(app = working_node)]
+async fn an_exporter_that_enrolls_during_the_first_pull_lets_prometheus_in(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, paths};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, EXPORTER).await;
+    refresh(&state).await;
+    let deny = deny_scraper("1:65535").await;
+    let (port, server) = start_exporter("text/plain").await;
+    let external = || json!({"mode": "external", "port": port});
+
+    agent.hold_nth_kind(action::PROCESS_CREATE, 1);
+    let deployed = accepted(&app.post(METRICS).json(json!({"node": NODE})).await);
+    agent.wait_for_held_receipt().await;
+    let refused = refused_exporter(&app, external()).await;
+    assert_eq!(refused.error_code.as_deref(), Some(paths::NOT_OPEN));
+    let targets = async || {
+        let groups = app.get(DISCOVERY).with_ip(NODE_IP).await.json();
+        let groups = groups.as_array().unwrap().iter();
+        groups
+            .filter(|group| group["labels"]["node"] == EXPORTER)
+            .count()
+    };
+    assert_eq!(targets().await, 0);
+    // One that lets it in does so before Prometheus runs, and for good.
+    db::firewall::delete(deny).await.unwrap();
+    enrolled_exporter(&app, external()).await;
+    refresh(&state).await;
+    let both = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let open = [(format!("node-exporter-{port}-tcp-wireguard"), both)];
+    assert_eq!(metrics_exposures(agent), open);
+    release(&app).await;
+    settled(&app, &deployed, "metrics.enable").await;
+    serves(&app, &[("node-exporter", port)]).await;
+    server.abort();
+}
+
+static FRESH: Machine = Machine::new();
+
+fn installing_slowly() -> Application {
+    failing_node(&[], Some(&FRESH))
+}
+
+/// Disables the exporter, and checks that it stays so: after a Hub restart and when the node converges.
+async fn stays_disabled(app: &Application) {
+    let converged = orders(app, action::METRICS_EXPORTER_CONVERGE).await;
+    let disable = app.request(Method::DELETE, EXPORTERS).await;
+    settled(app, &accepted(&disable), "metrics.exporter_disable").await;
+    serves(app, &[]).await;
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    let after = orders(app, action::METRICS_EXPORTER_CONVERGE).await;
+    assert_eq!(after, converged);
+    serves(app, &[]).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.enabled", false)
+        .assert_json_path("data.exporters.0.node_exporter", "missing");
+}
+
+/// Prometheus starts while the package of a node's first exporter installs, and the port does not let it in.
+#[laravel::test(app = installing_slowly)]
+async fn a_first_enrollment_that_is_refused_late_can_be_disabled(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, paths};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let (port, server) = unit_port(&FRESH).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, EXPORTER).await;
+    refresh(&state).await;
+    deny_scraper(&port.to_string()).await;
+    agent.hold_nth_kind(action::METRICS_EXPORTER_CONVERGE, 1);
+    let put = app
+        .request(Method::PUT, EXPORTERS)
+        .json(json!({"port": port}))
+        .await;
+    let put = accepted(&put);
+    agent.wait_for_held_receipt().await;
+    let deployed = accepted(&app.post(METRICS).json(json!({"node": NODE})).await);
+    let runs = "SELECT COUNT(*) FROM processes WHERE name LIKE 'metrics-prometheus-%' AND runtime_status = 'running'";
+    while db::sql(runs).unwrap().scalar::<i64>().await.unwrap() != Some(1) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    release(&app).await;
+    let failed = outcome(&app, &put, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = put["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+    settled(&app, &deployed, "metrics.enable").await;
+    serves(&app, &[]).await;
+
+    stays_disabled(&app).await;
+    assert_eq!(FRESH.unit.load(Ordering::Relaxed), 0);
+    assert!(!FRESH.taken.load(Ordering::Relaxed));
+    server.abort();
+}
+
+static ADOPTED: Machine = Machine::new();
+
+fn losing_the_first_verification() -> Application {
+    failing_node(
+        &[(action::METRICS_EXPORTER_CONVERGE, 1, CUT)],
+        Some(&ADOPTED),
+    )
+}
+
+/// A first host enrollment that never succeeded did not make a unit that ran before Orbit's to stop.
+#[laravel::test(app = losing_the_first_verification)]
+async fn disabling_a_first_enrollment_that_failed_gives_the_unit_back(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (before, first) = unit_port(&ADOPTED).await;
+    let (port, second) = unit_port(&ADOPTED).await;
+    ADOPTED.unit.store(before, Ordering::Relaxed);
+    let refused = refused_exporter(&app, json!({"port": port})).await;
+    assert_eq!(
+        refused.error_code.as_deref(),
+        Some("metrics.exporter_not_running")
+    );
+    serves(&app, &[]).await;
+    stays_disabled(&app).await;
+    assert_eq!(ADOPTED.unit.load(Ordering::Relaxed), before);
+    first.abort();
+    second.abort();
+}
+
+static RETRIED: Machine = Machine::new();
+
+fn refusing_the_removal() -> Application {
+    failing_node(
+        &[
+            (action::METRICS_EXPORTER_REMOVE, 1, "node.offline"),
+            (action::METRICS_EXPORTER_REMOVE, 4, "node.offline"),
+        ],
+        Some(&RETRIED),
+    )
+}
+
+/// A host enrollment that succeeded made the unit Orbit's to stop, also one that ran before, and also when the node was away the
+/// first time.
+#[laravel::test(app = refusing_the_removal)]
+async fn a_repeated_removal_stops_a_unit_that_was_enrolled(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (before, first) = unit_port(&RETRIED).await;
+    let (port, second) = unit_port(&RETRIED).await;
+    let host = [("cadvisor", 19102), ("node-exporter", port)];
+    let stopped = async |removals: usize| {
+        assert_eq!(
+            orders(&app, action::METRICS_EXPORTER_REMOVE).await,
+            removals
+        );
+        assert_eq!(RETRIED.unit.load(Ordering::Relaxed), 0);
+        assert!(!RETRIED.taken.load(Ordering::Relaxed));
+        let state = state(&app).await;
+        let runs = state.bus.agent().unwrap().runs();
+        let last = runs
+            .iter()
+            .rfind(|run| run.kind == action::METRICS_EXPORTER_REMOVE);
+        assert_eq!(last.unwrap().params, json!({}));
+    };
+    RETRIED.unit.store(before, Ordering::Relaxed);
+    enrolled_exporter(&app, json!({"port": port})).await;
+    serves(&app, &host).await;
+    let disable = accepted(&app.request(Method::DELETE, EXPORTERS).await);
+    let failed = outcome(&app, &disable, "metrics.exporter_disable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    assert_eq!(RETRIED.unit.load(Ordering::Relaxed), port);
+    stays_disabled(&app).await;
+    stopped(2).await;
+    let agent = state(&app).await;
+    let caddy = metrics_exposures(agent.bus.agent().unwrap());
+    assert_eq!(caddy, []);
+
+    // The same when Docker took over from it, and it neither went nor answers any more.
+    RETRIED.unit.store(before, Ordering::Relaxed);
+    enrolled_exporter(&app, json!({"port": port})).await;
+    serves(&app, &host).await;
+    RETRIED.cut.store(true, Ordering::Relaxed);
+    let docker = || json!({"mode": "docker"});
+    refused_exporter(&app, docker()).await;
+    RETRIED.cut.store(false, Ordering::Relaxed);
+    let successors = [("cadvisor", 19102), ("node-exporter", 19100)];
+    serves(&app, &successors).await;
+    assert_eq!(RETRIED.unit.load(Ordering::Relaxed), port);
+    enrolled_exporter(&app, docker()).await;
+    stopped(5).await;
+    serves(&app, &successors).await;
+    first.abort();
+    second.abort();
+}
+
+static CUTOVER: Machine = Machine::new();
+
+fn cutting_over() -> Application {
+    failing_node(&[], Some(&CUTOVER))
+}
+
+/// Prometheus starts while the image of the Docker node exporter still comes. The new port has to let it in before the native
+/// exporter goes.
+#[laravel::test(app = cutting_over)]
+async fn a_switch_to_docker_lets_a_prometheus_that_started_meanwhile_in_first(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, paths};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let (native, server) = unit_port(&CUTOVER).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, EXPORTER).await;
+    enrolled_exporter(&app, json!({"port": native})).await;
+    refresh(&state).await;
+    let deny = deny_scraper("19100").await;
+
+    // The first container is the cAdvisor beside the native exporter.
+    agent.hold_nth_kind(action::PROCESS_CREATE, 2);
+    let docker = || json!({"mode": "docker"});
+    let put = app.request(Method::PUT, EXPORTERS).json(docker()).await;
+    let put = accepted(&put);
+    agent.wait_for_held_receipt().await;
+    // It ends with a turn on every exporter node, so it waits for this one. Prometheus runs before that.
+    let deployed = accepted(&app.post(METRICS).json(json!({"node": NODE})).await);
+    let runs = "SELECT COUNT(*) FROM processes WHERE name LIKE 'metrics-prometheus-%' AND runtime_status = 'running'";
+    while agent.pending_count() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (prometheus, docker_node): (Vec<_>, Vec<_>) = agent
+        .drain_pending()
+        .into_iter()
+        .partition(|(node, _)| node == NODE);
+    let deliver = |receipts: Vec<(String, orbit_proto::Receipt)>| {
+        assert_eq!(receipts.len(), 1);
+        for (node, receipt) in receipts {
+            assert!(state.bus.deliver_receipt(&node, receipt));
+        }
+    };
+    deliver(prometheus);
+    while db::sql(runs).unwrap().scalar::<i64>().await.unwrap() != Some(1) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    deliver(docker_node);
+    let failed = outcome(&app, &put, "metrics.exporter_enable").await;
+    release(&app).await;
+    settled(&app, &deployed, "metrics.enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = put["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_REMOVE).await, 0);
+    assert_eq!(CUTOVER.unit.load(Ordering::Relaxed), native);
+    serves(&app, &[("cadvisor", 19102), ("node-exporter", native)]).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.mode", "host")
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+
+    db::firewall::delete(deny).await.unwrap();
+    enrolled_exporter(&app, docker()).await;
+    serves(&app, &[("cadvisor", 19102), ("node-exporter", 19100)]).await;
+    let runs = agent.runs();
+    let scraper = NODE_IP.to_string();
+    // The table names the set of the port's readers, which other ports can share.
+    let admitted = runs.iter().position(|run| {
+        let table = &run.params["snapshot"];
+        let exposures = table["exposures"].as_array().into_iter().flatten();
+        let mut docker = exposures.filter(|exposure| exposure["port"] == 19100);
+        run.kind == action::FIREWALL_APPLY
+            && docker.any(|exposure| {
+                let set = exposure["source"]["set"].as_str().unwrap();
+                table["source_sets"][set].to_string().contains(&scraper)
+            })
+    });
+    let removed = runs
+        .iter()
+        .position(|run| run.kind == action::METRICS_EXPORTER_REMOVE);
+    assert!(admitted.unwrap() < removed.unwrap());
+    server.abort();
+}
+
+/// An exporter enrolled for the Hub alone. A stack makes its node a reader of it, so that way is confirmed before Prometheus
+/// starts, and a stack that does not start leaves none.
+#[laravel::test(app = testing_exporters)]
+async fn a_new_scraper_waits_for_the_exporters_that_are_enrolled(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, paths};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, EXPORTER).await;
+    let (port, server) = start_exporter("text/plain; version=0.0.4; charset=utf-8").await;
+    let put = app
+        .request(Method::PUT, EXPORTERS)
+        .json(json!({"mode": "external", "port": port}))
+        .await;
+    settled(&app, &accepted(&put), "metrics.exporter_enable").await;
+    let name = format!("node-exporter-{port}-tcp-wireguard");
+    let open = async |consumers: &[Ipv4Addr]| {
+        refresh(&state).await;
+        let consumers = consumers.iter().map(ToString::to_string).collect();
+        assert_eq!(metrics_exposures(agent), [(name.clone(), consumers)]);
+    };
+    open(&[SERVING_IP]).await;
+
+    let started = || {
+        let runs = agent.runs();
+        runs.iter()
+            .filter(|run| run.node == NODE && run.kind == action::PROCESS_CREATE)
+            .count()
+    };
+    let refused = async || {
+        let post = app.post(METRICS).json(json!({"node": NODE})).await;
+        let refused = accepted(&post);
+        let failed = outcome(&app, &refused, "metrics.enable").await;
+        assert_eq!(failed, OperationStatus::Failed);
+        let id = refused["id"].as_str().unwrap().parse().unwrap();
+        let operation = db::get_operation(id).await.unwrap().unwrap();
+        assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+        assert_eq!(started(), 0);
+        let stacks = db::sql("SELECT COUNT(*) FROM metrics_stack").unwrap();
+        assert_eq!(stacks.scalar::<i64>().await.unwrap(), Some(0));
+    };
+    let scraper = NODE_IP.to_string();
+    let rule = db::firewall::NewRule {
+        node: EXPORTER,
+        action: "deny",
+        port: "1:65535",
+        protocol: "tcp",
+        source: &scraper,
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    refused().await;
+    open(&[SERVING_IP]).await;
+    db::firewall::delete(deny).await.unwrap();
+    agent.firewall(EXPORTER, |f| f.fails = Some("firewall.apply_failed"));
+    refused().await;
+    agent.firewall(EXPORTER, |f| f.fails = None);
+    open(&[SERVING_IP]).await;
+
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    open(&[SERVING_IP, NODE_IP]).await;
+    let runs = agent.runs();
+    let opened = runs.iter().position(|run| {
+        run.node == EXPORTER
+            && run.kind == action::FIREWALL_APPLY
+            && run.params["snapshot"]["source_sets"][&name]
+                .as_array()
+                .is_some_and(|set| set.len() == 2)
+    });
+    let started = runs
+        .iter()
+        .position(|run| run.node == NODE && run.kind == action::PROCESS_CREATE);
+    assert!(opened.unwrap() < started.unwrap());
+    // With both sides as they are, a repeat asks nothing of the exporter's node, which can be away.
+    state.presence.forget(EXPORTER);
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    server.abort();
+}
+
+/// Prometheus reads the exporter of its own node without that node's firewall. The Hub comes from elsewhere, so its way is
+/// checked.
+#[laravel::test(app = testing_exporters)]
+async fn metrics_exporter_enrolls_on_the_strict_node_of_its_scraper(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, paths};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    strict_node(&state, NODE).await;
+    refresh(&state).await;
+    let put = || {
+        let docker = json!({"mode": "docker"});
+        app.request(Method::PUT, "/api/v1/metrics/exporters/services")
+            .json(docker)
+    };
+    let hub = SERVING_IP.to_string();
+    let rule = db::firewall::NewRule {
+        node: NODE,
+        action: "deny",
+        port: "19100",
+        protocol: "tcp",
+        source: &hub,
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    let refused = accepted(&put().await);
+    let failed = outcome(&app, &refused, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = refused["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+
+    db::firewall::delete(deny).await.unwrap();
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    refresh(&state).await;
+    let open = metrics_exposures_on(agent, NODE);
+    let names: Vec<&str> = open.iter().map(|(name, _)| name.as_str()).collect();
+    let both = [
+        "cadvisor-19102-tcp-wireguard",
+        "node-exporter-19100-tcp-wireguard",
+    ];
+    assert_eq!(names, both);
+    assert!(open.iter().all(|(_, admitted)| *admitted == [hub.clone()]));
+}
+
 #[laravel::test(app = testing_exporters)]
 async fn metrics_switches_between_docker_and_external_exporters(app: Application) {
     let _grafana = Grafana::start(&app, false).await;
@@ -1064,6 +2904,7 @@ fn native_exporter_app(docker_available: bool) -> Application {
         let agent = Agent::new(move |kind, params| match kind {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
             rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+            rpc::kind::DOCKER_AVAILABLE => Ok(json!(docker_available)),
             action::METRICS_EXPORTER_CONVERGE
                 if docker_available && attempts.fetch_add(1, Ordering::Relaxed) == 0 =>
             {
@@ -1245,11 +3086,14 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
         .find(|run| run.kind == action::METRICS_CADDY_CONFIGURE)
         .unwrap();
     assert_eq!(clear.params, json!({"caddy_metrics": null}));
-    assert!(
-        !agent
-            .runs()
-            .iter()
-            .any(|run| run.kind == action::METRICS_EXPORTER_REMOVE)
+    // The only removal so far undid the first try, which the agent of the previous release refused.
+    let runs = agent.runs();
+    let removals = runs
+        .iter()
+        .filter(|run| run.kind == action::METRICS_EXPORTER_REMOVE);
+    assert_eq!(
+        removals.map(|run| &run.params).collect::<Vec<_>>(),
+        [&json!({"give_back": true})]
     );
 
     let stack = deploy().await;
@@ -1265,12 +3109,13 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     discover().await.assert_exact_json(&groups);
     let disable = app.request(Method::DELETE, EXPORTERS).await;
     settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
-    assert!(
-        agent
-            .runs()
-            .iter()
-            .any(|run| run.kind == action::METRICS_EXPORTER_REMOVE)
-    );
+    // A host selection's unit is Orbit's to stop.
+    let runs = agent.runs();
+    let mut removals = runs
+        .iter()
+        .filter(|run| run.kind == action::METRICS_EXPORTER_REMOVE);
+    assert_eq!(removals.next_back().unwrap().params, json!({}));
+    assert_eq!(removals.count(), 1);
     let before_hook = agent.runs().len();
     orbit_hub_core::extensions::node_converged(EXPORTER).await;
     assert_eq!(agent.runs().len(), before_hook);
@@ -1606,10 +3451,12 @@ fn testing_cadvisor_reconcile() -> Application {
                 Ok(json!({"outcome": "applied", "state": "running"}))
             }
             rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+            rpc::kind::DOCKER_AVAILABLE => Ok(json!(true)),
             action::METRICS_EXPORTER_CONVERGE => Ok(json!({
                 "docker_available": true,
                 "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
             })),
+            action::METRICS_CADDY_CONFIGURE => Ok(json!({"caddy_metrics_configured": false})),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -1926,6 +3773,23 @@ async fn a_placement_whose_node_is_gone_gives_its_name_no_privilege(app: Applica
         .await;
     settled(&app, &accepted(&removed), "node.remove").await;
     assert_eq!(placed().await.as_deref(), Some(node.as_str()));
+    // Nobody scrapes from the node that is gone, so a strict node opens an exporter to the Hub alone.
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let hub = state(&app).await;
+    let agent = hub.bus.agent().unwrap();
+    strict_node(&hub, EXPORTER).await;
+    let (port, server) = start_exporter("text/plain; version=0.0.4; charset=utf-8").await;
+    let put = app
+        .request(Method::PUT, EXPORTERS)
+        .json(json!({"mode": "external", "port": port}))
+        .await;
+    settled(&app, &accepted(&put), "metrics.exporter_enable").await;
+    let name = format!("node-exporter-{port}-tcp-wireguard");
+    assert_eq!(
+        metrics_exposures(agent),
+        [(name, vec![SERVING_IP.to_string()])]
+    );
+    server.abort();
     seed_node(&app, NODE, REPLACEMENT_IP).await;
     for path in [DISCOVERY, TASK_INSIGHTS] {
         app.get(path)

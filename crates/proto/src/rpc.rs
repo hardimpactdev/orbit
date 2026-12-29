@@ -829,6 +829,15 @@ impl Call for DockerProcessState {
     type Reply = Option<String>;
 }
 
+/// Asks whether Docker answers on the node, as the exporter order's receipt says it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DockerAvailable;
+
+impl Call for DockerAvailable {
+    const KIND: &'static str = kind::DOCKER_AVAILABLE;
+    type Reply = bool;
+}
+
 /// Reads the configured Caddy listener and its awake web targets.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct CaddyMetricsDiscovery;
@@ -852,6 +861,7 @@ pub mod kind {
     pub const TASK_WORK: &str = "task.work";
     pub const TASK_HISTORY: &str = "task.history";
     pub const DOCKER_PROCESS_STATE: &str = "process.docker_state";
+    pub const DOCKER_AVAILABLE: &str = "docker.available";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
@@ -876,6 +886,7 @@ pub mod kind {
         TASK_WORK,
         TASK_HISTORY,
         DOCKER_PROCESS_STATE,
+        DOCKER_AVAILABLE,
         CADDY_METRICS_DISCOVERY,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
@@ -943,6 +954,10 @@ pub trait Handler: Send + Sync + 'static {
 
     fn docker_process_state(&self, _: DockerProcessState) -> Result<Option<String>, String> {
         Err("rpc.unknown: no process.docker_state handler".into())
+    }
+
+    fn docker_available(&self, _: DockerAvailable) -> Result<bool, String> {
+        Err("rpc.unknown: no docker.available handler".into())
     }
 
     fn caddy_metrics_discovery(
@@ -1102,6 +1117,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
 
         CancelOrder::KIND => run!(CancelOrder, cancel_order),
         kind::DOCKER_PROCESS_STATE => run!(DockerProcessState, docker_process_state),
+        kind::DOCKER_AVAILABLE => run!(DockerAvailable, docker_available),
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::FIREWALL_AUDIT => run!(FirewallAudit, firewall_audit),

@@ -439,6 +439,20 @@ fn docker_failed(step: &str, code: String) -> ProcessError {
     )
 }
 
+/// The error of a step of `process.update` before it touches the container: the current one still runs, so the Hub keeps the
+/// Process as it was.
+fn unchanged(error: ProcessError) -> ProcessError {
+    match error {
+        ProcessError::ConvergeFailed { step, output } => ProcessError::Invalid {
+            check: format!(
+                "{step}: {}",
+                orbit_redact::redact_credentials(&output.stderr)
+            ),
+        },
+        error => error,
+    }
+}
+
 /// SHA-256 of the container spec [`order`] applies (Orbit's `DockerProcessRenderer::specHash`),
 /// stored in [`SPEC`] so removing or clearing environment variables (or any other spec change)
 /// triggers container recreation even though Docker merges image defaults into `Config.Env`.
@@ -708,16 +722,16 @@ pub fn update(
 ) -> Result<Value, ProcessError> {
     let (repository, digest) = input.validate()?;
     let name = input.container(place.prefix)?;
-    let Some(before) = owned(engine, &name, input.process_id)? else {
+    let Some(before) = owned(engine, &name, input.process_id).map_err(unchanged)? else {
         return Err(ProcessError::NotFound {
             step: "read".into(),
         });
     };
     engine
         .pull(&repository, &digest)
-        .map_err(|c| docker_failed("pull", c))?;
+        .map_err(|c| unchanged(docker_failed("pull", c)))?;
     let order = order(input, &name, place.on_demand, place.prefix)?;
-    let staged = stage_environment(input, place)?;
+    let staged = stage_environment(input, place).map_err(unchanged)?;
     let (changes, parked) = match engine.apply(order) {
         Ok(applied) => applied,
         // Keep the candidate failure and confirm the previous container still runs as restored.
@@ -751,7 +765,7 @@ pub fn update(
             if let Some(s) = staged {
                 s.discard(place.environment_dir, input.process_id);
             }
-            // `orbit-docker` checks the whole request before it touches the container: the current one still runs.
+            // `orbit-docker` says when it did not touch the container: the current one still runs.
             if REFUSED.contains(&code.code) || code.previous == orbit_docker::Previous::Unchanged {
                 return Err(ProcessError::Invalid {
                     check: format!("replace: {code}"),
@@ -1130,7 +1144,8 @@ mod tests {
         /// Images whose container exits before the replace reads it back: the replace restores the previous one.
         refused: RefCell<Vec<String>>,
         uninstalled: bool,
-        read_error: Option<&'static str>,
+        read_error: Cell<Option<&'static str>>,
+        pull_error: Cell<Option<&'static str>>,
         reads: Cell<u32>,
         lists: Cell<u32>,
         log: RefCell<Vec<String>>,
@@ -1196,7 +1211,7 @@ mod tests {
         fn read(&self, _: &str) -> Result<Option<Found>, String> {
             let w = &self.0;
             w.reads.set(w.reads.get() + 1);
-            if let Some(code) = w.read_error {
+            if let Some(code) = w.read_error.get() {
                 return Err(code.into());
             }
             let mut found = w.container.borrow().clone();
@@ -1231,7 +1246,10 @@ mod tests {
                 .log
                 .borrow_mut()
                 .push(format!("pull {repository}@{digest}"));
-            Ok(())
+            self.0
+                .pull_error
+                .get()
+                .map_or(Ok(()), |code| Err(code.into()))
         }
         fn apply(
             &self,
@@ -1640,6 +1658,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Docker does not answer, or the image does not come: the container was not touched, and the error says so.
+    #[test]
+    fn an_update_that_fails_before_the_replace_leaves_the_container_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place {
+            prefix: "orbit",
+            environment_dir: dir.path().to_str().unwrap(),
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        create(&engine, &place, &input(OLD)).unwrap();
+        let files = env_files(dir.path(), 7);
+        for (read, pull, step) in [
+            (Some("docker.engine_failed"), None, "read"),
+            (None, Some("docker.pull_failed"), "pull"),
+        ] {
+            world.read_error.set(read);
+            world.pull_error.set(pull);
+            let error = update(
+                &engine,
+                &place,
+                &input(NEW),
+                &Counted::default(),
+                Timing::DEFAULT,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "process.invalid", "{error}");
+            let why = format!("{step}: {}", read.or(pull).unwrap());
+            assert!(error.to_string().contains(&why), "{error}");
+            let container = world.container.borrow().clone().unwrap();
+            assert_eq!(
+                (container.image.as_str(), container.status.as_str()),
+                (OLD, "running")
+            );
+            assert_eq!(env_files(dir.path(), 7), files);
+        }
+    }
+
     #[test]
     fn a_container_of_another_owner_or_no_container_is_refused() {
         let dir = std::env::temp_dir().join(format!("orbit-docker-{}", uuid::Uuid::new_v4()));
@@ -1753,7 +1810,7 @@ mod tests {
         let staged = stage_environment(&input(OLD), &place).unwrap().unwrap();
         let world = Rc::new(World {
             uninstalled: true,
-            read_error: Some("docker.engine_failed"),
+            read_error: Cell::new(Some("docker.engine_failed")),
             ..World::default()
         });
         let engine = Fake(world.clone());
@@ -1785,7 +1842,7 @@ mod tests {
         };
         let staged = stage_environment(&input(OLD), &place).unwrap().unwrap();
         let world = Rc::new(World {
-            read_error: Some("docker.engine_failed"),
+            read_error: Cell::new(Some("docker.engine_failed")),
             ..World::default()
         });
         let engine = Fake(world.clone());

@@ -37,14 +37,13 @@ use conn_ui::theme::MONO_FONT;
 use conn_web::{NewTabRequest, Rect as WebRect};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{
-    Escape, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp,
+    Escape, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Context, Entity, EventEmitter, Focusable as _,
-    FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task,
-    Transformation, Window, div, percentage, px,
+    AnyElement, App, Context, Entity, EventEmitter, Focusable as _, IntoElement, ParentElement,
+    Render, SharedString, Styled, Subscription, Task, Window, div, px,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
@@ -52,15 +51,17 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use super::address_completion::{AddressCompletion, render_completions};
-use super::browser::{BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation};
+use super::browser::{
+    BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation, bar_input, bar_spinning_icon,
+};
 use crate::preview_host::{BrowserHandle, Handles, PageFacts};
+use crate::toolbar_region::ToolbarRegion;
 use conn_annotations::AnnotationAction;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar::WebToolbarEvent;
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::chrome::{self, ConnTooltipExt as _};
+use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _};
 use conn_ui::color::to_hsla;
-use conn_ui::icons::superhero_icon;
 
 const ENV_ENABLE: &str = "CONN_DECLARATIVE_BROWSER";
 const ENV_BIN: &str = "CONN_DECLARATIVE_BROWSER_BIN";
@@ -79,12 +80,6 @@ const DEFAULT_HIDDEN_BOUNDS: WebRect = WebRect {
     width: 900.0,
     height: 700.0,
 };
-
-const TOOLBAR_HEIGHT_PX: f32 = 32.0;
-const TOOLBAR_INNER_PADDING_PX: f32 = 3.0;
-const TOOLBAR_BUTTON_SIZE_PX: f32 = 24.0;
-const NAV_ICON_SIZE_PX: f32 = 14.0;
-const UI_TEXT_PX: f32 = 13.0;
 
 /// Events emitted by [`DeclarativeBrowserPanel`] so `RightPanel` and `ConnMacApp` keep the tab strip,
 /// saved thread layout, annotations queue, Laravel SQL handoff, and `preview_host` in sync.
@@ -367,6 +362,22 @@ impl ManagedInput {
     }
 }
 
+/// What the user typed in a tab's address field and did not submit. The child holds it too, but
+/// a restarted child starts from the page's address.
+struct AddressDraft {
+    text: String,
+    /// The page's address then. A new one takes the draft's place.
+    page: String,
+}
+
+/// A restarted child on its way back to the shown tab. It first shows its owner's first tab, and
+/// addresses before drafts: none of that may reach the field.
+struct Restoring {
+    surface_id: String,
+    /// What the field shows once the child is back.
+    address: String,
+}
+
 /// Live host-owned [`BrowserPanel`] surface surviving `conn-browser-panel` child restarts.
 struct SurfaceEntry {
     browser: Entity<BrowserPanel>,
@@ -430,7 +441,13 @@ pub struct DeclarativeBrowserPanel {
     child_error: Option<String>,
     restart_count: u64,
     tree: Option<UiNode>,
+    /// The toolbar row of the tree shown now, which [`Self::toolbar`] draws.
+    toolbar_row: Option<UiNode>,
+    toolbar: Entity<ToolbarRegion<Self>>,
     inputs: HashMap<String, ManagedInput>,
+    /// By surface, also of a page that was evicted.
+    drafts: HashMap<String, AddressDraft>,
+    restoring: Option<Restoring>,
     surfaces: HashMap<String, SurfaceEntry>,
     /// Live surfaces ordered least-recently-shown to most-recently-shown for bounded eviction.
     surfaces_by_use: Vec<String>,
@@ -483,6 +500,7 @@ impl DeclarativeBrowserPanel {
             .detach();
 
         let watcher = start_mtime_watcher(cx);
+        let entity = cx.entity();
 
         let mut panel = Self {
             card_clip,
@@ -503,7 +521,11 @@ impl DeclarativeBrowserPanel {
             child_error: None,
             restart_count: 0,
             tree: None,
+            toolbar_row: None,
+            toolbar: cx.new(|cx| ToolbarRegion::new(&entity, Self::render_toolbar, cx)),
             inputs: HashMap::new(),
+            drafts: HashMap::new(),
+            restoring: None,
             surfaces: HashMap::new(),
             surfaces_by_use: Vec::new(),
             parked_titles: HashMap::new(),
@@ -984,6 +1006,8 @@ impl DeclarativeBrowserPanel {
             && self.active_surface_id.as_deref() != Some(surface_id.as_str())
         {
             self.active_surface_id = Some(surface_id.clone());
+            // The child shows another tab from here on.
+            self.restoring = None;
             if self.surfaces.contains_key(&surface_id) {
                 self.touch_surface_use(&surface_id);
             }
@@ -992,10 +1016,7 @@ impl DeclarativeBrowserPanel {
                 self.send_surface_state(&surface_id, cx);
                 self.evict_parked_surfaces(cx);
             }
-            self.send_to_child(PanelInbound::UiEvent {
-                id: format!("tab.select:{surface_id}"),
-                kind: UiEventKind::Click,
-            });
+            self.send_to_child(select_message(&surface_id));
         }
         cx.notify();
     }
@@ -1065,6 +1086,7 @@ impl DeclarativeBrowserPanel {
             }
             cx.emit(DeclarativeBrowserEvent::TitleChanged);
             cx.emit(DeclarativeBrowserEvent::AddressChanged);
+            self.page_told(&surface_id, shown_address(&url));
             self.send_to_child(PanelInbound::BrowserState {
                 surface_id,
                 url,
@@ -1134,6 +1156,7 @@ impl DeclarativeBrowserPanel {
         };
         let still_bound = self.tab_surfaces.values().any(|sid| sid == &surface_id);
         if !still_bound {
+            self.forget_draft(&surface_id);
             self.surfaces.remove(&surface_id);
             self.surfaces_by_use.retain(|sid| sid != &surface_id);
             self.parked_titles.remove(&surface_id);
@@ -1368,6 +1391,7 @@ impl DeclarativeBrowserPanel {
         self.thread_id = thread_id;
         self.project_id = project_id;
         self.workspace_root = workspace_root;
+        self.restoring = None;
         self.refresh_active_surface_context(cx);
         self.send_to_child(PanelInbound::ContextChanged {
             owner_key: self.owner_key.clone(),
@@ -1395,6 +1419,12 @@ impl DeclarativeBrowserPanel {
             if self.binary_override.is_none()
                 && TEST_BINARY_OVERRIDE.with(|slot| slot.borrow().is_none())
             {
+                // A test that watches what the child is told plays the child.
+                if let Some(observer) = self.inbound_observer.clone() {
+                    for msg in self.handshake(cx) {
+                        let _ = observer.send(msg);
+                    }
+                }
                 return;
             }
             self.child_error = Some(
@@ -1505,6 +1535,7 @@ impl DeclarativeBrowserPanel {
                         ChildEvent::Outbound(msg) => panel.handle_child_outbound(msg, cx),
                         ChildEvent::Exited(reason) => {
                             panel.child = None;
+                            panel.restoring = None;
                             panel.child_error = Some(match reason {
                                 Some(err) => format!("Panel child exited: {err}"),
                                 None => {
@@ -1533,57 +1564,170 @@ impl DeclarativeBrowserPanel {
             _event_task: event_task,
         };
 
-        // Handshake: send Init + current BrowserState of every surviving surface.
-        let init_msg = PanelInbound::Init {
-            owner_key: self.owner_key.clone(),
-            thread_id: self.thread_id.clone(),
-            project_id: self.project_id.clone(),
-            workspace_root: self.workspace_root.clone(),
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(observer) = &self.inbound_observer {
-            let _ = observer.send(init_msg.clone());
-        }
-        session.send(init_msg);
-
-        let mut surface_ids: Vec<String> = self.surfaces.keys().cloned().collect();
-        surface_ids.sort();
-        for surface_id in surface_ids {
-            if let Some(entry) = self.surfaces.get_mut(&surface_id) {
-                let state_msg = entry
-                    .browser
-                    .read(cx)
-                    .nav_state_for_declarative(&surface_id);
-                entry.last_nav_state = Some(state_msg.clone());
-                #[cfg(any(test, feature = "test-support"))]
-                if let Some(observer) = &self.inbound_observer {
-                    let _ = observer.send(state_msg.clone());
-                }
-                session.send(state_msg);
-            }
-        }
-
-        if let Some(active_id) = &self.active_surface_id
-            && surface_belongs_to_owner(active_id, &self.owner_key)
-        {
-            let select_msg = PanelInbound::UiEvent {
-                id: format!("tab.select:{active_id}"),
-                kind: UiEventKind::Click,
-            };
+        for msg in self.handshake(cx) {
             #[cfg(any(test, feature = "test-support"))]
             if let Some(observer) = &self.inbound_observer {
-                let _ = observer.send(select_msg.clone());
+                let _ = observer.send(msg.clone());
             }
-            session.send(select_msg);
+            session.send(msg);
         }
 
         self.child_error = None;
         self.child = Some(session);
     }
 
+    /// What brings a new child to where the one before it was: the owner, the page of every
+    /// surviving surface, what was typed in each tab and not submitted, and the shown tab. From
+    /// here on only that tab's restored tree is shown.
+    fn handshake(&mut self, cx: &mut Context<'_, Self>) -> Vec<PanelInbound> {
+        let mut messages = vec![PanelInbound::Init {
+            owner_key: self.owner_key.clone(),
+            thread_id: self.thread_id.clone(),
+            project_id: self.project_id.clone(),
+            workspace_root: self.workspace_root.clone(),
+        }];
+
+        let mut surface_ids: Vec<String> = self.surfaces.keys().cloned().collect();
+        surface_ids.sort();
+        for surface_id in surface_ids {
+            let Some(entry) = self.surfaces.get_mut(&surface_id) else {
+                continue;
+            };
+            let state = entry
+                .browser
+                .read(cx)
+                .nav_state_for_declarative(&surface_id);
+            entry.last_nav_state = Some(state.clone());
+            self.page_told(&surface_id, &page_address(Some(&state)));
+            messages.push(state);
+        }
+
+        // The child takes a draft for the shown tab of the owner it is at: its own last.
+        let mut drafts: Vec<(bool, String, String)> = self
+            .drafts
+            .iter()
+            .filter_map(|(surface_id, draft)| {
+                let (owner, _) = surface_id.rsplit_once(":tab-")?;
+                if !self.surfaces.contains_key(surface_id) {
+                    // Its page was evicted: the child would take the page's return for a move.
+                    messages.push(PanelInbound::BrowserState {
+                        surface_id: surface_id.clone(),
+                        url: draft.page.clone(),
+                        title: String::new(),
+                        loading: false,
+                        can_go_back: false,
+                        can_go_forward: false,
+                        appearance: None,
+                    });
+                }
+                Some((
+                    owner == self.owner_key,
+                    owner.to_owned(),
+                    surface_id.clone(),
+                ))
+            })
+            .collect();
+        drafts.sort();
+        let mut at = self.owner_key.clone();
+        for (_, owner, surface_id) in drafts {
+            if owner != at {
+                messages.push(self.context_message(&owner));
+                at = owner;
+            }
+            let Some(draft) = self.drafts.get(&surface_id) else {
+                continue;
+            };
+            messages.push(select_message(&surface_id));
+            messages.push(PanelInbound::UiEvent {
+                id: ADDRESS_INPUT_ID.to_owned(),
+                kind: UiEventKind::Change {
+                    value: draft.text.clone(),
+                },
+            });
+        }
+        if at != self.owner_key {
+            messages.push(self.context_message(&self.owner_key));
+        }
+
+        self.restoring = None;
+        if let Some(active) = self
+            .active_surface_id
+            .clone()
+            .filter(|active| surface_belongs_to_owner(active, &self.owner_key))
+        {
+            messages.push(select_message(&active));
+            let page = self
+                .surfaces
+                .get(&active)
+                .and_then(|entry| entry.last_nav_state.as_ref());
+            let address = self
+                .drafts
+                .get(&active)
+                .map_or_else(|| page_address(page), |draft| draft.text.clone());
+            if let Some(field) = self.inputs.get_mut(ADDRESS_INPUT_ID)
+                && field.surface_id.as_deref() == Some(active.as_str())
+            {
+                // What is typed until the child is back follows on this in its trees.
+                field.sent_drafts.clear();
+                field.note_sent(address.clone());
+            }
+            self.restoring = Some(Restoring {
+                surface_id: active,
+                address,
+            });
+        }
+        messages
+    }
+
+    /// The child's context for `owner`: of another owner than the shown one it needs only the key.
+    fn context_message(&self, owner: &str) -> PanelInbound {
+        let shown = owner == self.owner_key;
+        PanelInbound::ContextChanged {
+            owner_key: owner.to_owned(),
+            thread_id: self.thread_id.clone().filter(|_| shown),
+            project_id: self.project_id.clone().filter(|_| shown),
+            workspace_root: self.workspace_root.clone().filter(|_| shown),
+        }
+    }
+
+    /// Whether `tree` is one a restarted child shows on its way back to the shown tab.
+    fn is_restoring(&mut self, tree: &UiNode) -> bool {
+        let Some(restoring) = &self.restoring else {
+            return false;
+        };
+        let back = find_browser_slot(tree) == Some(restoring.surface_id.as_str())
+            && find_address(tree) == Some(restoring.address.as_str());
+        if back {
+            self.restoring = None;
+        }
+        !back
+    }
+
+    /// `surface_id`'s page is at `address` now. Another address than before takes the place of
+    /// what was typed over it, here as in the child.
+    fn page_told(&mut self, surface_id: &str, address: &str) {
+        if self
+            .drafts
+            .get(surface_id)
+            .is_some_and(|draft| shown_address(&draft.page) != address)
+        {
+            self.forget_draft(surface_id);
+        }
+    }
+
+    /// The tab's field no longer holds typed text.
+    fn forget_draft(&mut self, surface_id: &str) {
+        self.drafts.remove(surface_id);
+        self.restoring
+            .take_if(|restoring| restoring.surface_id == surface_id);
+    }
+
     fn handle_child_outbound(&mut self, msg: PanelOutbound, cx: &mut Context<'_, Self>) {
         match msg {
             PanelOutbound::Render { tree } => {
+                if self.is_restoring(&tree) {
+                    return;
+                }
                 self.tree = Some(tree);
                 cx.notify();
             }
@@ -1683,6 +1827,11 @@ impl DeclarativeBrowserPanel {
         let before = entry.last_nav_state.replace(msg.clone());
         let address = page_address(Some(&msg));
         let moved = page_address(before.as_ref()) != address;
+        self.page_told(surface_id, &address);
+        if moved {
+            self.restoring
+                .take_if(|restoring| restoring.surface_id == surface_id);
+        }
         self.send_to_child(msg);
         if moved
             && let Some(field) = self.inputs.get_mut(ADDRESS_INPUT_ID)
@@ -1827,6 +1976,21 @@ impl DeclarativeBrowserPanel {
             return;
         };
         entry.note_sent(draft.clone());
+        if id == ADDRESS_INPUT_ID
+            && let Some(surface_id) = &self.active_surface_id
+        {
+            let page = match self
+                .surfaces
+                .get(surface_id)
+                .and_then(|entry| entry.last_nav_state.as_ref())
+            {
+                Some(PanelInbound::BrowserState { url, .. }) => url.clone(),
+                _ => String::new(),
+            };
+            let text = draft.clone();
+            self.drafts
+                .insert(surface_id.clone(), AddressDraft { text, page });
+        }
         self.send_ui_event(id.to_owned(), UiEventKind::Change { value: draft });
         cx.notify();
     }
@@ -1848,6 +2012,11 @@ impl DeclarativeBrowserPanel {
             .accept(choice, &state, window, cx)
             .unwrap_or_else(|| state.read(cx).value().to_string());
         let target_id = entry.submit_id.borrow().clone();
+        if id == ADDRESS_INPUT_ID
+            && let Some(surface_id) = self.active_surface_id.clone()
+        {
+            self.forget_draft(&surface_id);
+        }
         self.send_ui_event(
             target_id.unwrap_or_else(|| id.to_owned()),
             UiEventKind::Submit { value },
@@ -1902,11 +2071,14 @@ impl DeclarativeBrowserPanel {
                 .is_some_and(|state| state.focus_handle(cx).is_focused(window))
     }
 
-    /// Gives the toolbar's address field the keyboard. The tab selected before this call owns
-    /// what is typed next.
+    /// Gives the toolbar's address field the keyboard, its address selected. The tab selected
+    /// before this call owns what is typed next.
     pub fn focus_address(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(state) = self.address_state() {
-            state.update(cx, |state, cx| state.focus(window, cx));
+            state.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
         }
     }
 
@@ -1987,10 +2159,26 @@ impl DeclarativeBrowserPanel {
                 col.into_any_element()
             }
             UiNode::Row {
+                padding_y,
+                border_bottom: true,
+                ..
+            } => {
+                if self.toolbar_row.as_ref() != Some(node) {
+                    self.toolbar_row = Some(node.clone());
+                    // The row can come from the page's state alone, which notifies nobody.
+                    let toolbar = self.toolbar.downgrade();
+                    cx.defer(move |cx| {
+                        let _ = toolbar.update(cx, |_, cx| cx.notify());
+                    });
+                }
+                let inset = 2.0 * (*padding_y - chrome::BAR_INSET_PX);
+                ToolbarRegion::element(&self.toolbar, chrome::BAR_HEIGHT_PX + inset, cx)
+            }
+            UiNode::Row {
                 gap,
                 padding_x,
                 padding_y,
-                border_bottom,
+                border_bottom: false,
                 children,
             } => {
                 let mut row = h_flex()
@@ -1998,14 +2186,8 @@ impl DeclarativeBrowserPanel {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(*gap))
-                    .pl(px(*padding_x))
-                    .pr(px(*padding_x))
+                    .px(px(*padding_x))
                     .py(px(*padding_y));
-                if *border_bottom {
-                    row = row
-                        .border_b_1()
-                        .border_color(to_hsla(self.tokens.shell_divider));
-                }
                 for child in children {
                     row = row.child(self.render_node(child, false, window, cx));
                 }
@@ -2013,12 +2195,7 @@ impl DeclarativeBrowserPanel {
             }
             UiNode::PillGroup { children } => self.render_pill_group(children, window, cx),
             UiNode::Spacer => div().flex_1().into_any_element(),
-            UiNode::Divider => div()
-                .w(px(1.0))
-                .h(px(16.0))
-                .flex_shrink_0()
-                .bg(to_hsla(self.tokens.shell_divider))
-                .into_any_element(),
+            UiNode::Divider => chrome::bar_divider(&self.tokens).into_any_element(),
             UiNode::IconButton {
                 id,
                 icon,
@@ -2063,8 +2240,8 @@ impl DeclarativeBrowserPanel {
                     to_hsla(self.tokens.foreground)
                 };
                 let mut el = div()
-                    .text_size(px(chrome::XS_TEXT_PX))
-                    .line_height(px(chrome::XS_LINE_HEIGHT_PX))
+                    .text_size(px(chrome::UI_TEXT_PX))
+                    .line_height(px(chrome::UI_LINE_HEIGHT_PX))
                     .text_color(color)
                     .child(text.clone());
                 if *mono {
@@ -2072,21 +2249,40 @@ impl DeclarativeBrowserPanel {
                 }
                 el.into_any_element()
             }
-            UiNode::Badge { text } => div()
-                .flex_shrink_0()
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(chrome::PILL_RADIUS_PX))
-                .bg(to_hsla(self.tokens.shell_control))
-                .border_1()
-                .border_color(to_hsla(self.tokens.shell_divider_header))
-                .text_size(px(11.0))
-                .line_height(px(14.0))
-                .text_color(to_hsla(self.tokens.muted_foreground))
+            UiNode::Badge { text } => chrome::bar_badge(&self.tokens, None)
                 .child(text.clone())
                 .into_any_element(),
             UiNode::BrowserSlot { surface_id } => self.render_browser_slot(surface_id, window, cx),
         }
+    }
+
+    /// The tree's toolbar row. [`Self::toolbar`] draws it.
+    fn render_toolbar(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> AnyElement {
+        let Some(UiNode::Row {
+            gap,
+            padding_x,
+            padding_y,
+            children,
+            ..
+        }) = self.toolbar_row.clone()
+        else {
+            return div().into_any_element();
+        };
+        let mut bar = chrome::bar(&self.tokens, chrome::BarEdge::Top)
+            .gap(px(gap))
+            .px(px(padding_x))
+            .py(px(padding_y));
+        for child in &children {
+            bar = bar.child(self.render_node(child, false, window, cx));
+        }
+        bar.id("decl-toolbar")
+            .test_support()
+            .a11y(
+                gpui_kit::Role::Toolbar,
+                "declarative-browser.toolbar",
+                "Browser toolbar",
+            )
+            .into_any_element()
     }
 
     fn render_pill_group(
@@ -2095,25 +2291,11 @@ impl DeclarativeBrowserPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let control_bg = to_hsla(self.tokens.shell_control);
-        let default_border = to_hsla(self.tokens.shell_divider_header);
-
-        let mut pill = h_flex()
-            .flex_shrink_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PADDING_PX))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(control_bg)
-            .border_1()
-            .border_color(default_border);
-
+        let mut group = chrome::bar_group(&self.tokens);
         for child in children {
-            pill = pill.child(self.render_node(child, false, window, cx));
+            group = group.child(self.render_node(child, false, window, cx));
         }
-
-        pill.into_any_element()
+        group.into_any_element()
     }
 
     fn render_host_slot(
@@ -2141,47 +2323,25 @@ impl DeclarativeBrowserPanel {
         spinning: bool,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let hover = to_hsla(self.tokens.shell_highlight);
-        let primary = to_hsla(self.tokens.primary);
-        let icon_color = if active {
-            primary
-        } else if disabled {
-            muted
+        let state = if disabled {
+            BarButtonState::Disabled
+        } else if active {
+            BarButtonState::On
         } else {
-            fg
+            BarButtonState::Idle
         };
-        let icon_svg = superhero_icon(icon_asset(icon), NAV_ICON_SIZE_PX, icon_color);
-        let icon_el = if spinning {
-            icon_svg
-                .with_animation(
-                    SharedString::from(format!("decl-icon-spin-{id}")),
-                    Animation::new(Duration::from_secs(1)).repeat(),
-                    |icon, delta| {
-                        icon.with_transformation(Transformation::rotate(percentage(delta)))
-                    },
-                )
-                .into_any_element()
-        } else {
-            icon_svg.into_any_element()
-        };
-
         let ax_label = tooltip.unwrap_or(id).to_owned();
         let el_id = SharedString::from(format!("decl-icon-{id}"));
         let ax_id = SharedString::from(format!("declarative-browser.{id}"));
-        let mut btn = div()
-            .id(el_id)
+        let icon = chrome::bar_icon(el_id.clone(), icon_asset(icon), &self.tokens, state);
+        let mut btn = chrome::bar_button(el_id, &self.tokens, state)
             .test_support()
             .a11y_button(ax_id, ax_label)
-            .flex()
-            .flex_shrink_0()
-            .size(px(TOOLBAR_BUTTON_SIZE_PX))
-            .items_center()
-            .justify_center()
-            .rounded(px(9999.0))
-            .when(active, |el| el.bg(chrome::alpha(self.tokens.primary, 0.16)))
-            .child(icon_el);
+            .child(bar_spinning_icon(
+                SharedString::from(format!("decl-icon-spin-{id}")),
+                icon,
+                spinning,
+            ));
 
         if let Some(tip) = tooltip {
             btn = btn.conn_tooltip(tip.to_owned(), &self.tokens);
@@ -2192,12 +2352,10 @@ impl DeclarativeBrowserPanel {
                 .into_any_element()
         } else {
             let click_id = id.to_owned();
-            btn.cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(move |this, _, _, _cx| {
-                    this.send_ui_event(click_id.clone(), UiEventKind::Click);
-                }))
-                .into_any_element()
+            btn.on_click(cx.listener(move |this, _, _, _cx| {
+                this.send_ui_event(click_id.clone(), UiEventKind::Click);
+            }))
+            .into_any_element()
         }
     }
 
@@ -2209,45 +2367,33 @@ impl DeclarativeBrowserPanel {
         disabled: bool,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let hover = to_hsla(self.tokens.shell_highlight);
-        let active_bg = to_hsla(self.tokens.shell_control_raised);
-        let active_border = to_hsla(self.tokens.shell_control_raised_border);
-        let el_id = SharedString::from(format!("decl-btn-{id}"));
-        let ax_id = SharedString::from(format!("declarative-browser.{id}"));
-
-        let mut btn = h_flex()
-            .id(el_id)
-            .a11y_button(ax_id, label.to_owned())
-            .flex_shrink_0()
-            .h(px(24.0))
-            .px(px(8.0))
-            .items_center()
-            .rounded(px(chrome::CONTROL_RADIUS_PX))
-            .text_size(px(chrome::XS_TEXT_PX))
-            .line_height(px(chrome::XS_LINE_HEIGHT_PX))
-            .text_color(if active { fg } else { muted })
-            .when(active, |el| {
-                el.bg(active_bg)
-                    .border_1()
-                    .border_color(active_border)
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .child(label.to_owned());
-
-        if disabled {
-            btn.opacity(0.45).into_any_element()
+        let state = if disabled {
+            BarButtonState::Disabled
+        } else if active {
+            BarButtonState::Open
         } else {
-            let click_id = id.to_owned();
-            btn = btn
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover).text_color(fg))
-                .on_click(cx.listener(move |this, _, _, _cx| {
-                    this.send_ui_event(click_id.clone(), UiEventKind::Click);
-                }));
-            btn.into_any_element()
+            BarButtonState::Idle
+        };
+        let button = chrome::bar_button(
+            SharedString::from(format!("decl-btn-{id}")),
+            &self.tokens,
+            state,
+        )
+        .a11y_button(
+            SharedString::from(format!("declarative-browser.{id}")),
+            label.to_owned(),
+        )
+        .px(px(8.0))
+        .child(label.to_owned());
+        if disabled {
+            return button.into_any_element();
         }
+        let click_id = id.to_owned();
+        button
+            .on_click(cx.listener(move |this, _, _, _cx| {
+                this.send_ui_event(click_id.clone(), UiEventKind::Click);
+            }))
+            .into_any_element()
     }
 
     #[expect(
@@ -2265,74 +2411,51 @@ impl DeclarativeBrowserPanel {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let state = self.ensure_input(id, value, placeholder, submit_id, window, cx);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let field_bg = to_hsla(self.tokens.shell_field);
-        let field_border = to_hsla(self.tokens.shell_divider_header);
+        let focused = state.focus_handle(cx).is_focused(window);
         let trailing = trailing_slot.and_then(|kind| self.render_host_slot(kind, cx));
         let completions = self.inputs.get(id).and_then(|entry| {
             render_completions(
                 &entry.completion,
-                TOOLBAR_HEIGHT_PX,
+                chrome::BAR_CONTROL_PX,
                 &self.tokens,
                 Self::choose_completion,
                 cx,
             )
         });
 
-        div()
-            .id(SharedString::from(format!("decl-input-{id}")))
-            .a11y_group(
-                SharedString::from(format!("declarative-browser.{id}")),
-                if placeholder.is_empty() {
-                    id.to_owned()
-                } else {
-                    placeholder.to_owned()
-                },
-            )
-            .when(id == ADDRESS_INPUT_ID, |field| {
-                field
-                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                        this.step_completion(false, window, cx);
-                    }))
-                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                        this.step_completion(true, window, cx);
-                    }))
-                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                        if this.dismiss_completion(ADDRESS_INPUT_ID, window, cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-            })
-            .relative()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_w_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .rounded(px(9999.0))
-            .bg(field_bg)
-            .border_1()
-            .border_color(field_border)
-            .pl(px(8.0))
-            .pr(px(6.0))
-            .gap(px(6.0))
-            .items_center()
-            .child(superhero_icon(
-                "superhero/globe.svg",
-                NAV_ICON_SIZE_PX,
-                muted,
-            ))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&state)
-                        .appearance(false)
-                        .px_0()
-                        .text_size(px(UI_TEXT_PX)),
-                ),
-            )
-            .children(trailing)
-            .children(completions)
-            .into_any_element()
+        chrome::bar_field(
+            &self.tokens,
+            focused,
+            "superhero/globe.svg",
+            bar_input(&state),
+            trailing,
+        )
+        .id(SharedString::from(format!("decl-input-{id}")))
+        .test_support()
+        .a11y_group(
+            SharedString::from(format!("declarative-browser.{id}")),
+            if placeholder.is_empty() {
+                id.to_owned()
+            } else {
+                placeholder.to_owned()
+            },
+        )
+        .when(id == ADDRESS_INPUT_ID, |field| {
+            field
+                .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                    this.step_completion(false, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                    this.step_completion(true, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                    if this.dismiss_completion(ADDRESS_INPUT_ID, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+        })
+        .children(completions)
+        .into_any_element()
     }
 
     fn render_browser_slot(
@@ -2395,9 +2518,9 @@ impl DeclarativeBrowserPanel {
             gap: 0.0,
             children: vec![
                 UiNode::Row {
-                    gap: 8.0,
-                    padding_x: 8.0,
-                    padding_y: 7.5,
+                    gap: chrome::BAR_INSET_PX,
+                    padding_x: chrome::BAR_INSET_PX,
+                    padding_y: chrome::BAR_INSET_PX,
                     border_bottom: true,
                     children: vec![
                         UiNode::PillGroup {
@@ -2579,10 +2702,34 @@ fn find_browser_slot(node: &UiNode) -> Option<&str> {
     }
 }
 
+/// The value of a tree's address field.
+fn find_address(node: &UiNode) -> Option<&str> {
+    match node {
+        UiNode::TextInput { id, value, .. } if id == ADDRESS_INPUT_ID => Some(value.as_str()),
+        UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::PillGroup { children } => children.iter().find_map(find_address),
+        _ => None,
+    }
+}
+
+/// The child shows tab `surface_id` from this message on.
+fn select_message(surface_id: &str) -> PanelInbound {
+    PanelInbound::UiEvent {
+        id: format!("tab.select:{surface_id}"),
+        kind: UiEventKind::Click,
+    }
+}
+
+/// What a field shows for `url`: nothing for a blank page.
+fn shown_address(url: &str) -> &str {
+    if is_blank_page(url) { "" } else { url }
+}
+
 /// The address a field shows for a page in this state; none for a blank or unknown one.
 fn page_address(state: Option<&PanelInbound>) -> String {
     match state {
-        Some(PanelInbound::BrowserState { url, .. }) if !is_blank_page(url) => url.clone(),
+        Some(PanelInbound::BrowserState { url, .. }) => shown_address(url).to_owned(),
         _ => String::new(),
     }
 }
@@ -2824,8 +2971,28 @@ mod tests {
         cx.update_window(window, |_, w, cx| w.render_frame(cx))
             .unwrap_or_else(|err| panic!("render frame 1 failed: {err}"));
 
+        let docked = |window: &Window| {
+            crate::browser::assert_docked_toolbar(
+                window,
+                "decl-toolbar",
+                [
+                    "decl-icon-nav.back",
+                    "decl-icon-nav.forward",
+                    "decl-icon-nav.reload",
+                ],
+                "decl-input-url.input",
+                [
+                    "decl-icon-appearance.toggle",
+                    "decl-icon-nav.devtools",
+                    "decl-icon-nav.external",
+                ],
+            );
+        };
         let (tx, mut clicks) = mpsc::unbounded_channel();
         cx.update_window(window, |_, w, cx| {
+            docked(w);
+            assert_eq!(w.find("decl-icon-nav.back").label(), Some("Back"));
+            assert_eq!(w.find("decl-icon-nav.reload").label(), Some("Reload"));
             panel.update(cx, |p, _| p.set_inbound_observer_for_test(tx));
             assert_eq!(
                 w.find("decl-icon-nav.devtools").label(),
@@ -2877,7 +3044,12 @@ mod tests {
 
         cx.update(|cx| {
             panel.update(cx, |p, cx| {
-                p.handle_child_outbound(PanelOutbound::Render { tree: sample_tree }, cx);
+                p.handle_child_outbound(
+                    PanelOutbound::Render {
+                        tree: sample_tree.clone(),
+                    },
+                    cx,
+                );
             });
         });
         cx.update_window(window, |_, w, cx| w.render_frame(cx))
@@ -2925,6 +3097,24 @@ mod tests {
                 "exact live BrowserPanel entity must survive child restart"
             );
         });
+
+        // The restarted child's tree has the same bar, and what was typed is still in its field.
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |p, cx| {
+                p.handle_child_outbound(PanelOutbound::Render { tree: sample_tree }, cx);
+            });
+            w.render_frame(cx);
+            docked(w);
+            panel.update(cx, |p, cx| p.focus_address(w, cx));
+            w.render_frame(cx);
+            assert!(panel.read(cx).has_keyboard(w, cx));
+            let field = panel.read(cx).address_input_for_test().expect("a field");
+            assert_eq!(
+                field.read(cx).value().as_ref(),
+                "https://example.com/typing"
+            );
+        })
+        .expect("the restarted toolbar");
     }
 
     #[gpui_kit::test]
@@ -3267,6 +3457,222 @@ mod tests {
         tree
     }
 
+    /// The real child's reducer in the child's place. Every tree it answers with is drawn.
+    struct Child {
+        app: conn_browser_panel::BrowserPanelApp,
+        told: mpsc::UnboundedReceiver<PanelInbound>,
+    }
+
+    impl Child {
+        fn attach(cx: &mut TestAppContext, panel: &Entity<DeclarativeBrowserPanel>) -> Self {
+            let (tx, told) = mpsc::unbounded_channel();
+            cx.update(|cx| {
+                panel.update(cx, |p, cx| {
+                    p.set_inbound_observer_for_test(tx);
+                    p.restart_child(cx);
+                });
+            });
+            let app = conn_browser_panel::BrowserPanelApp::new();
+            Self { app, told }
+        }
+
+        /// Answers what it was told so far, and checks each draw with `drawn`.
+        fn answer(
+            &mut self,
+            cx: &mut TestAppContext,
+            window: gpui_kit::AnyWindowHandle,
+            panel: &Entity<DeclarativeBrowserPanel>,
+            mut drawn: impl FnMut(&mut TestAppContext),
+        ) {
+            while let Ok(message) = self.told.try_recv() {
+                for answer in self.app.handle(message) {
+                    cx.update_window(window, |_, w, cx| {
+                        panel.update(cx, |p, cx| p.handle_child_outbound(answer, cx));
+                        w.render_frame(cx);
+                    })
+                    .expect("window");
+                    drawn(cx);
+                }
+            }
+        }
+    }
+
+    /// A restarted child knows no draft. The host brings back what was typed in every tab, also
+    /// in another thread's and in one whose page was evicted, and nothing else reaches the field
+    /// on the way.
+    #[gpui_kit::test]
+    fn a_restarted_child_gets_every_tabs_draft_back(cx: &mut TestAppContext) {
+        const ONE: &str = "https://site.test/one";
+        const TWO: &str = "https://site.test/two";
+        let (window, panel) = open_panel(cx);
+        cx.update(|cx| {
+            panel.update(cx, |p, cx| {
+                p.set_history_context(Some("restarts".into()), None, cx);
+                p.set_visible(true, cx);
+            });
+        });
+        cx.update_window(window, |_, w, _| w.activate_window())
+            .expect("window");
+        cx.run_until_parked();
+        let mut child = Child::attach(cx, &panel);
+        let select = |cx: &mut TestAppContext, child: &mut Child, tab, owner: &str| {
+            cx.update_window(window, |_, w, cx| {
+                panel.update(cx, |p, cx| {
+                    p.set_context(owner.to_owned(), None, None, None, cx);
+                    p.select_tab(tab, owner, Some(&mut *w), cx);
+                });
+                w.render_frame(cx);
+            })
+            .expect("window");
+            child.answer(cx, window, &panel, |_| {});
+        };
+        let open = |cx: &mut TestAppContext, child: &mut Child, tab, url: &str| {
+            let page = cx.read(|cx| panel.read(cx).tab_browser(tab).cloned());
+            let page = page.expect("the tab's page");
+            cx.update(|cx| {
+                page.update(cx, |page, cx| {
+                    page.navigate(url, cx);
+                    page.load_for_test(url, 200);
+                });
+            });
+            child.answer(cx, window, &panel, |_| {});
+        };
+        let enter = |cx: &mut TestAppContext, child: &mut Child, text: &str| {
+            cx.update_window(window, |_, w, cx| {
+                panel.update(cx, |p, cx| p.focus_address(w, cx));
+                w.input(text, cx);
+                w.render_frame(cx);
+            })
+            .expect("window");
+            child.answer(cx, window, &panel, |_| {});
+        };
+        // The field's text without the preview, and whether the list shows.
+        let field = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, w, cx| {
+                let p = panel.read(cx);
+                let field = &p.inputs[ADDRESS_INPUT_ID];
+                let list = w.try_find("browser-completions").is_some();
+                (field.completion.draft(&field.state, cx), list)
+            })
+            .expect("window")
+        };
+        let shows = |text: &str| (text.to_owned(), false);
+
+        select(cx, &mut child, 1, DEFAULT_OWNER_KEY);
+        open(cx, &mut child, 1, TWO);
+        open(cx, &mut child, 1, ONE);
+        assert_eq!(field(cx), shows(ONE));
+        // A prefix with a preview over it, a plain draft, an evicted page's, and one elsewhere.
+        enter(cx, &mut child, "s");
+        assert_eq!(field(cx), ("s".to_owned(), true));
+        select(cx, &mut child, 3, DEFAULT_OWNER_KEY);
+        open(cx, &mut child, 3, "https://site.test/three");
+        enter(cx, &mut child, "third");
+        select(cx, &mut child, 4, "thread:other");
+        enter(cx, &mut child, "elsewhere");
+        select(cx, &mut child, 2, DEFAULT_OWNER_KEY);
+        open(cx, &mut child, 2, TWO);
+        enter(cx, &mut child, "second draft");
+        let state = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let p = panel.read(cx);
+                let pages = [1, 2, 4].map(|tab| {
+                    let page = p.tab_browser(tab).expect("a page");
+                    (page.entity_id(), page.read(cx).page_url())
+                });
+                (p.active_surface_id.clone(), p.active_tab_id, pages)
+            })
+        };
+        cx.update(|cx| {
+            panel.update(cx, |p, _| {
+                let surface = p.bound_surface_for_test(3).expect("a surface");
+                p.surfaces.remove(&surface);
+                p.surfaces_by_use.retain(|sid| *sid != surface);
+                let url = "https://site.test/three".to_owned();
+                p.queue_surface_url(&surface, url, Navigation::Restore);
+            });
+        });
+        let before = state(cx);
+
+        let mut child = Child::attach(cx, &panel);
+        // Typed before the new child is back.
+        cx.update_window(window, |_, w, cx| w.input("!", cx))
+            .expect("window");
+        child.answer(cx, window, &panel, |cx| {
+            assert_eq!(field(cx), shows("second draft!"), "on the way back");
+        });
+        assert_eq!(field(cx), shows("second draft!"));
+        assert!(cx.read(|cx| panel.read(cx).restoring.is_none()), "back");
+        assert_eq!(state(cx), before, "the pages and the selected tab");
+        for (tab, owner, draft) in [
+            (1, DEFAULT_OWNER_KEY, "s"),
+            (2, DEFAULT_OWNER_KEY, "second draft!"),
+            (3, DEFAULT_OWNER_KEY, "third"),
+            (4, "thread:other", "elsewhere"),
+            (1, DEFAULT_OWNER_KEY, "s"),
+        ] {
+            select(cx, &mut child, tab, owner);
+            assert_eq!(field(cx), shows(draft), "tab {tab}");
+            // The child's own tree says so, not only the host's memory.
+            let tree = cx.read(|cx| panel.read(cx).tree.clone()).expect("a tree");
+            assert_eq!(find_address(&tree), Some(draft), "tab {tab}");
+        }
+
+        // A submitted address and a page that moved are no drafts: a restart shows the page's.
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |p, cx| p.focus_address(w, cx));
+            w.input(ONE, cx);
+            w.press("enter", cx);
+        })
+        .expect("window");
+        child.answer(cx, window, &panel, |_| {});
+        select(cx, &mut child, 2, DEFAULT_OWNER_KEY);
+        open(cx, &mut child, 2, "https://site.test/moved");
+        let mut child = Child::attach(cx, &panel);
+        child.answer(cx, window, &panel, |cx| {
+            assert_eq!(field(cx), shows("https://site.test/moved"));
+        });
+        select(cx, &mut child, 1, DEFAULT_OWNER_KEY);
+        assert_eq!(field(cx), shows(ONE));
+    }
+
+    /// The page's frames reach neither toolbar, as in the in-process Browser.
+    #[gpui_kit::test]
+    fn page_frames_do_not_build_the_declarative_toolbar_again(cx: &mut TestAppContext) {
+        let (window, panel) = open_panel(cx);
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |p, cx| {
+                p.set_visible(true, cx);
+                p.select_tab(1, DEFAULT_OWNER_KEY, Some(&mut *w), cx);
+            });
+        })
+        .expect("window");
+        cx.run_until_parked();
+        let page = cx.read(|cx| panel.read(cx).tab_browser(1).cloned());
+        let page = page.expect("the tab's page");
+        let renders =
+            |cx: &mut TestAppContext| cx.read(|cx| panel.read(cx).toolbar.read(cx).renders);
+        let before = renders(cx);
+        let frames = cx.read(|cx| page.read(cx).frames_drawn_for_test(cx));
+        for _ in 0..5 {
+            cx.update(|cx| page.update(cx, |page, cx| page.page_woke(&mut None, cx)));
+            cx.run_until_parked();
+        }
+        assert_eq!(renders(cx), before);
+        assert_eq!(
+            cx.read(|cx| page.read(cx).frames_drawn_for_test(cx)),
+            frames + 5
+        );
+        cx.update(|cx| page.update(cx, |page, cx| page.navigate("https://frames.test/", cx)));
+        cx.run_until_parked();
+        assert!(renders(cx) > before, "the new address");
+        let shown = cx.read(|cx| {
+            let field = panel.read(cx).address_input_for_test().expect("a field");
+            field.read(cx).value().to_string()
+        });
+        assert_eq!(shown, "https://frames.test/");
+    }
+
     /// Each tab's draft is what was typed in it. A preview never reaches the child, a tree the
     /// child sends never undoes typing, and another tab or a blur takes the preview away.
     #[gpui_kit::test]
@@ -3360,6 +3766,10 @@ mod tests {
 
         keys(cx, "S");
         assert_eq!(field(cx), shows("Site.test/two", "ite.test/two", true));
+        cx.update_window(window, |_, w, _| {
+            crate::browser::assert_completions_under(w, "decl-input-url.input");
+        })
+        .expect("window");
         keys(cx, "i");
         assert_eq!(field(cx), shows("Site.test/two", "te.test/two", true));
         // The child's trees: made before it read the last key, then after it.

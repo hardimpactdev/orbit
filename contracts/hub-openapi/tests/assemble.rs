@@ -1002,4 +1002,26 @@ fn task_list_documents_summary_lanes_and_page_totals() {
         let field = &fields["pull_request"]["properties"][name];
         assert_eq!(field["type"], json!(["string", "null"]), "{name}");
     }
+    let pull = &fields["pull_request"];
+    assert_eq!(
+        pull["properties"]["state"]["enum"],
+        json!(["open", "merged", "closed", null])
+    );
+    for name in ["is_draft", "in_merge_queue"] {
+        let field = &pull["properties"][name];
+        assert_eq!(field["type"], json!(["boolean", "null"]), "{name}");
+        let required = pull["required"].as_array().expect("required");
+        assert!(required.contains(&json!(name)), "{name}");
+        for flow in [
+            include_str!("../../../docs/flows/task/list.mmd"),
+            include_str!("../../../docs/flows/task/show.mmd"),
+        ] {
+            assert!(flow.contains(&format!("`{name}`")), "{name}");
+        }
+    }
+    // The full list takes the field from the task read.
+    assert_eq!(
+        full["properties"]["pull_request"]["$ref"],
+        "#/components/schemas/Task/properties/pull_request"
+    );
 }

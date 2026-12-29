@@ -202,7 +202,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 **Narrow:** the address gives way. In the toolbar the versions go below 672px and the route is shortened to 12 characters below 400px; measurements without room go whole, the last one first.
 
-**Unlike the app:** its two 48px bars with round, 32px groups are the shared 37px bar, and the flyout stands 4px from the sides, not 6px. In the app a hovered flyout stays when the pointer leaves it while another is kept open; here that one comes back. The app's Vault login button and "Waiting for Vault…" are not in the lab: they stay at the end of the address, the button 24px as in any container.
+**Unlike the app:** the app's Vault login button and "Waiting for Vault…" are not in the lab: they stay at the end of the address, the button 24px as in any container.
 
 ### Database
 

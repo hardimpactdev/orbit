@@ -17,6 +17,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
+use orbit_proto::cluster::UpstreamUrl;
 use orbit_proto::firewall::exposure::{
     ADMIN_SET, Destination, Exposure, Path, Protocol, Source, Zone,
 };
@@ -32,6 +33,7 @@ use crate::db::held_paths::{self, Held};
 use crate::db::websockets::{NodeRecord, UnresolvedListener};
 use crate::db::{self, Node, sql};
 use crate::operations::attach::REVERB_PORT;
+use crate::operations::cluster_routes::member_upstream;
 use crate::operations::{JobError, db_err};
 use crate::vpn_zone::{Answer, Zone as Names};
 
@@ -185,6 +187,33 @@ struct Served {
     node: String,
     public: bool,
     upstream: Option<String>,
+    /// Whether it is neither being published nor being removed.
+    active: bool,
+}
+
+impl Served {
+    /// Whether its domain, or its wildcard, is the normalized `host`.
+    fn is_named(&self, host: &str) -> bool {
+        let domain = crate::vpn_zone::normalize(&self.domain);
+        match domain.strip_prefix("*.") {
+            Some(suffix) => host
+                .split_once('.')
+                .is_some_and(|(_, parent)| parent == suffix),
+            None => domain == host,
+        }
+    }
+}
+
+/// One place where the Caddy of a Route's node may send the requests for the Route's upstream, on another node of the fleet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Dial {
+    /// The port of a Process, which the record of the Route opens.
+    Recorded(Opening),
+    /// A port that the record of the Route does not open, so something else has to. Without a consumer nobody knows from which
+    /// address the node sees the proxy come.
+    Existing(Opening),
+    /// One of `nodes`, and `why` no record says which, or how.
+    Unknown { nodes: Vec<String>, why: String },
 }
 
 /// A database server and where it answers.
@@ -274,6 +303,10 @@ pub struct Records {
     served: BTreeSet<(String, String)>,
     /// Each node that runs a side of an Instance, and the node of the listener that side was given.
     listener_uses: BTreeSet<(String, String)>,
+    /// The nodes whose Caddy may hold a Cluster configuration that no record describes any more.
+    former_config: BTreeSet<String>,
+    /// The nodes whose changed addresses their Cluster has not converged on yet.
+    unfinished_addresses: BTreeSet<String>,
     unresolved: Vec<UnresolvedListener>,
     conn_servers: BTreeSet<String>,
     /// The node whose broker the fleet still dials while a `nats` relocation has yet to finish its handoff.
@@ -330,7 +363,7 @@ impl Records {
             .collect::<db::Result<_>>()?;
         // A Route that is being removed still answers. One that failed is not served.
         let routes = sql(
-            "SELECT domain, (SELECT name FROM nodes WHERE id = node), publication = 'public', upstream FROM routes WHERE status <> 'failed' ORDER BY id",
+            "SELECT domain, (SELECT name FROM nodes WHERE id = node), publication = 'public', upstream, status = 'active' FROM routes WHERE status <> 'failed' ORDER BY id",
         )?
         .select()
         .await?
@@ -341,6 +374,7 @@ impl Records {
                 node: r.try_get(1)?,
                 public: r.try_get::<i64>(2)? != 0,
                 upstream: r.try_get(3)?,
+                active: r.try_get::<i64>(4)? != 0,
             })
         })
         .collect::<db::Result<_>>()?;
@@ -434,8 +468,28 @@ impl Records {
                 .iter()
                 .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
                 .collect::<db::Result<_>>()?;
+        // The Router of an inactive Cluster stays on record. Its withdrawal is best effort, and nothing says that it failed.
+        let inactive = |cluster: &&Cluster| cluster.state != db::clusters::State::Active;
+        let former_config = fleet
+            .departing
+            .iter()
+            .map(|(node, _)| node)
+            .chain(
+                fleet
+                    .clusters
+                    .iter()
+                    .filter(inactive)
+                    .flat_map(|cluster| cluster.router.iter().chain(&cluster.retiring_router)),
+            )
+            .cloned()
+            .collect();
         Ok(Self {
             fleet,
+            former_config,
+            unfinished_addresses: db::clusters::unfinished_address_changes()
+                .await?
+                .into_iter()
+                .collect(),
             hub: crate::access::hub_node(state).await?,
             grants,
             routes,
@@ -697,17 +751,51 @@ impl Records {
     }
 
     /// The IPv4 address that the node `consumer` reaches `host` at: the one it is, or the one the private DNS answers that
-    /// node for the name.
+    /// node for the name. None when it can be another one ([`Self::resolutions`]).
     fn resolve(&self, consumer: &str, host: &str) -> Option<Ipv4Addr> {
-        if let Ok(address) = host.parse() {
-            return Some(address);
+        let mut addresses = self.resolutions(consumer, host).into_iter();
+        match (addresses.next(), addresses.next()) {
+            (Some(Some(IpAddr::V4(address))), None) => Some(address),
+            _ => None,
         }
-        let asks = self.node(consumer)?;
-        let asks = address(asks, Zone::Wireguard).or_else(|| address(asks, Zone::ClusterLan))?;
-        match self.names.as_ref()?.answer(host, true, asks) {
-            Answer::Address(address) => Some(address),
+    }
+
+    /// Every address that the node `consumer` may reach `host` at. None among them is an answer that the private DNS does not have.
+    fn resolutions(&self, consumer: &str, host: &str) -> BTreeSet<Option<IpAddr>> {
+        if let Some(address) = literal(host) {
+            return [Some(address)].into();
+        }
+        if crate::vpn_zone::normalize(host) == "localhost" {
+            return [Some(Ipv4Addr::LOCALHOST.into())].into();
+        }
+        let (Some(names), Some(node)) = (&self.names, self.node(consumer)) else {
+            return [None].into();
+        };
+        let answer = |asks: IpAddr| match names.answer(host, true, asks) {
+            Answer::Address(address) => Some(IpAddr::V4(address)),
             Answer::NoData | Answer::Forward => None,
+        };
+        self.asks_as(node).into_iter().map(answer).collect()
+    }
+
+    /// The addresses that the private DNS may see `node` ask from. It has an answer of a node's own only for the one on WireGuard, and a
+    /// resolver on the LAN sees the one there, or that of whatever is in between.
+    fn asks_as(&self, node: &Node) -> Vec<IpAddr> {
+        // An address nobody has gets the answer for everyone.
+        let nobody = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let [wireguard, lan] = [Zone::Wireguard, Zone::ClusterLan].map(|zone| address(node, zone));
+        let on_wireguard = |server: &str| {
+            let mut nodes = self.fleet.nodes.iter();
+            nodes.any(|node| node.wireguard_ip.as_deref() == Some(server))
+        };
+        let resolver = node.dns_server_override.as_deref();
+        if resolver.is_none_or(on_wireguard) {
+            return vec![wireguard.or(lan).unwrap_or(nobody)];
         }
+        [Some(nobody), lan, wireguard]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// The node that `consumer` reaches at `host`, an address or a name, and its address there. None for a host outside the
@@ -732,13 +820,236 @@ impl Records {
     /// The connection from the node of a Route to its `upstream`, when a Process of a node publishes that port at that
     /// address, and the name of the Process.
     fn proxied(&self, route_node: &str, upstream: &str) -> Option<(Opening, &str)> {
-        let url: url::Url = upstream.parse().ok()?;
-        let port = url.port_or_known_default()?;
-        let (node, address) = self.reached(route_node, url.host_str()?)?;
+        let UpstreamUrl { host, port, .. } = UpstreamUrl::parse(upstream).ok()?;
+        let (node, address) = self.reached(route_node, &host)?;
         let at = address.to_string();
         let published = self.publishes(node, &at, port)?;
         let opening = self.way(route_node, node, (PROCESS, &at, port), Path::Docker)?;
         Some((opening, &published.process))
+    }
+
+    /// Every place where the Caddy of `from` may send the requests for `upstream`, as `orbit_caddy` renders the site: more than one
+    /// when no record tells them apart. None is the node itself, or out of the fleet, where no node's firewall is asked. A
+    /// `restricted` proxy dials its upstream as it is. Any other one on a Cluster's Router dials the member behind a private
+    /// production name.
+    pub(super) fn dial(&self, from: &str, upstream: &str, restricted: bool) -> Vec<Dial> {
+        // The agent refuses a site with any other upstream.
+        let Ok(target) = UpstreamUrl::parse(upstream) else {
+            return Vec::new();
+        };
+        let name = target.production_host().filter(|_| !restricted);
+        let routed = name.and_then(|name| self.routed(from, name));
+        if let Some(Dial::Existing(_)) = routed {
+            return routed.into_iter().collect();
+        }
+        // A Router whose configuration nobody knows may have no proxy for the name. Then the private DNS leads it.
+        let recorded = self.proxied(from, upstream).map(|(opening, _)| opening);
+        let addresses = self.resolutions(from, &target.host).into_iter();
+        let resolved =
+            addresses.flat_map(|address| self.leads(from, &target, address, recorded.as_ref()));
+        routed.into_iter().chain(resolved).collect()
+    }
+
+    /// Where a connection of `from` to the host and port of `target` leads at `address`, one that the host is or resolves to. None is a
+    /// host that no record resolves. `recorded` is what the record of the Route opens for it.
+    fn leads(
+        &self,
+        from: &str,
+        target: &UpstreamUrl,
+        address: Option<IpAddr>,
+        recorded: Option<&Opening>,
+    ) -> Vec<Dial> {
+        let UpstreamUrl { host, port, .. } = target;
+        // Caddy dials an unspecified address on its own host, as it does loopback.
+        if address.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified()) {
+            return Vec::new();
+        }
+        if let Some(address) = address {
+            let at = address.to_string();
+            let nodes = self.closest(from, &at);
+            if nodes.iter().any(|node| node.name == from) {
+                return Vec::new();
+            }
+            let hosts = self.at_private_host(from, address, &nodes);
+            if !nodes.is_empty() || !hosts.is_empty() {
+                let hosts = hosts.into_iter().filter(|node| node.name != from);
+                let unplaced = hosts.map(|node| Dial::Unknown {
+                    nodes: vec![node.name.clone()],
+                    why: format!("no record says in which zone it has the address {at}"),
+                });
+                let placed = nodes.into_iter().map(|node| {
+                    let recorded = recorded.filter(|opening| opening.node == node.name);
+                    recorded.map_or_else(
+                        || Dial::Existing(self.dials(from, node, &at, *port)),
+                        |opening| Dial::Recorded(opening.clone()),
+                    )
+                });
+                return placed.chain(unplaced).collect();
+            }
+        }
+        // At its public address a node sees whatever source the way there leaves.
+        let public = self.at_public_host(host, address);
+        if !public.is_empty() {
+            if public.iter().any(|node| node.name == from) {
+                return Vec::new();
+            }
+            let ways = public.into_iter().map(|node| Opening {
+                at: address,
+                ..everyone(&node.name, PROCESS, Zone::Wan, *port, Protocol::Tcp)
+            });
+            return ways.map(Dial::Existing).collect();
+        }
+        let owner = self.owner(host).filter(|owner| *owner != from);
+        let owner = owner.filter(|_| literal(host).is_none());
+        let lost = owner.map(|owner| Dial::Unknown {
+            nodes: vec![owner.to_owned()],
+            why: format!("the private DNS leads {host} to none of its addresses"),
+        });
+        lost.into_iter().collect()
+    }
+
+    /// What the Cluster configuration of `from` makes of the private production `name`. Only a Router's has a say, and it
+    /// replaces the whole dial, the port included. None leaves the name to the private DNS.
+    fn routed(&self, from: &str, name: &str) -> Option<Dial> {
+        let unknown = |nodes: &mut dyn Iterator<Item = &String>, why: String| {
+            let nodes = nodes.filter(|node| *node != from).cloned().collect();
+            Some(Dial::Unknown { nodes, why })
+        };
+        if self.former_config.contains(from) {
+            // It names a member of that time, wherever that is now.
+            let mut nodes = self.fleet.nodes.iter().map(|node| &node.name);
+            let why = format!("node {from} may hold an earlier Cluster configuration");
+            return unknown(&mut nodes, why);
+        }
+        let mut clusters = self.fleet.clusters.iter();
+        let cluster = clusters.find(|cluster| {
+            let mut routers = cluster.router.iter().chain(&cluster.retiring_router);
+            routers.any(|router| router == from)
+        })?;
+        // A wildcard in the Router's configuration does not count for a name below it. A name that no other member serves is in none
+        // that the Router can have, whatever its Cluster is changing.
+        let mut routes = self.routes.iter();
+        let route = routes.find(|route| !route.public && route.domain == name)?;
+        let owner = &route.node;
+        if owner == from || !cluster.nodes.contains(owner) {
+            return None;
+        }
+        let changing = |what: String| {
+            let why = format!("the Cluster {} is changing {what}", cluster.name);
+            unknown(&mut cluster.nodes.iter(), why)
+        };
+        if cluster.retiring_router.is_some() || cluster.router_status.as_deref() != Some("active") {
+            return changing("its Router".into());
+        }
+        cluster.active_router()?;
+        if !route.active {
+            return changing(format!("the Route of {name}"));
+        }
+        for node in [from, owner] {
+            if self.unfinished_addresses.contains(node) {
+                return changing(format!("the address of node {node}"));
+            }
+        }
+        let member = self.node(owner)?;
+        let upstream = member_upstream(self.node(from)?, member);
+        let way = upstream.as_deref().and_then(|upstream| {
+            let (at, port) = upstream.rsplit_once(':')?;
+            Some(self.dials(from, member, at, port.parse().ok()?))
+        });
+        Some(match way {
+            Some(way) => Dial::Existing(way),
+            None => Dial::Unknown {
+                nodes: vec![owner.clone()],
+                why: format!("it has no address that node {from} could dial"),
+            },
+        })
+    }
+
+    /// Takes the records as they are once `node` holds the Cluster configuration that they give, and no other.
+    pub(super) fn with_current_config(mut self, node: &str) -> Self {
+        self.former_config.remove(node);
+        self
+    }
+
+    /// The nodes that `from` can mean by the private `address` because it is their host on record, beside those in `placed`, which have it
+    /// on WireGuard or on their LAN. A node can be enrolled that way without a `lan_ip`. As a LAN address it is none of another
+    /// Cluster's.
+    fn at_private_host(&self, from: &str, address: IpAddr, placed: &[&Node]) -> Vec<&Node> {
+        let at = address.to_string();
+        let wireguard = |node: &&Node| node.wireguard_ip.as_ref() == Some(&at);
+        if !is_private(address) || placed.iter().any(wireguard) {
+            return Vec::new();
+        }
+        let here = self.cluster_of(from);
+        let shares = |node: &Node| here.is_some() && self.cluster_of(&node.name) == here;
+        // Within the Cluster a `lan_ip` is one node's alone, so it comes before the host of a node that has another one.
+        let known = placed.iter().any(|node| shares(node));
+        let means = |node: &&Node| {
+            let near = shares(node) || here.is_none() || self.cluster_of(&node.name).is_none();
+            literal(&node.host) == Some(address)
+                && !placed.iter().any(|other| other.name == node.name)
+                && near
+                && (!known || shares(node) && node.lan_ip.is_none())
+        };
+        self.fleet.nodes.iter().filter(means).collect()
+    }
+
+    /// The nodes that are on record with the public `host`, or with the public `address` that it is.
+    fn at_public_host(&self, host: &str, address: Option<IpAddr>) -> Vec<&Node> {
+        let host = crate::vpn_zone::normalize(host);
+        let has = |node: &&Node| match (address, literal(&node.host)) {
+            (Some(address), own) => own == Some(address) && !is_private(address),
+            (None, own) => own.is_none() && crate::vpn_zone::normalize(&node.host) == host,
+        };
+        self.fleet.nodes.iter().filter(has).collect()
+    }
+
+    /// The node that a record gives the private name `host`: the Hub's, the one of a private Route, or the node named so.
+    fn owner(&self, host: &str) -> Option<&str> {
+        let host = crate::vpn_zone::normalize(host);
+        if crate::vpn_zone::HUB_NAMES.contains(&host.as_str()) {
+            return self.hub.as_deref();
+        }
+        // An exact name comes before a wildcard.
+        let private = self.routes.iter().filter(|route| !route.public);
+        let named = private.filter(|route| route.is_named(&host));
+        if let Some(route) = named.min_by_key(|route| route.domain.starts_with("*.")) {
+            return Some(&route.node);
+        }
+        let domain = &self.fleet.vpn.as_ref()?.domain;
+        let mut nodes = self.fleet.nodes.iter();
+        let node = nodes.find(|node| {
+            let own = crate::vpn_zone::normalize(&format!("{}.{domain}", node.name));
+            let below = host.strip_suffix(&own);
+            below.is_some_and(|below| below.is_empty() || below.ends_with('.'))
+        });
+        node.map(|node| node.name.as_str())
+    }
+
+    /// The web ports of `node` from everywhere, for a public Route that it is about to serve. An `ingress` node, also one that
+    /// is about to be it, has the public ones too.
+    pub(super) fn public_web(&self, node: &str, ingress: bool) -> Vec<Opening> {
+        let ports = self
+            .node(node)
+            .map(|node| caddy_ports(node, ingress || self.holds(node, "ingress")));
+        let ports = ports.into_iter().flatten();
+        ports
+            .map(|(port, protocol)| everyone(node, WEB, Zone::Wan, port, protocol))
+            .collect()
+    }
+
+    /// The connection of `consumer` to TCP `port` of `node` at the address `at`, whether or not anything lets it in.
+    fn dials(&self, consumer: &str, node: &Node, at: &str, port: u16) -> Opening {
+        let answers = self.answers(node, at, port);
+        let (service, path) = answers.unwrap_or((PROCESS, Path::Host));
+        // At an address that the node does not have, nobody gets in anywhere ([`Self::sources`]).
+        let zone = Self::zone(node, at).unwrap_or(Zone::Wireguard);
+        Opening {
+            consumer: Some(consumer.to_owned()),
+            path,
+            at: at.parse().ok(),
+            ..everyone(&node.name, service, zone, port, Protocol::Tcp)
+        }
     }
 
     /// The openings that a container on `consumer` needs for its whole `access` (`operations::attach::access`). An endpoint is an
@@ -771,19 +1082,7 @@ impl Records {
             let others = nodes
                 .into_iter()
                 .filter(|node| node.name != consumer || self.lost(node, at, port));
-            out.extend(others.map(|node| {
-                let (service, path) = self
-                    .answers(node, at, port)
-                    .unwrap_or((PROCESS, Path::Host));
-                // At an address that the node does not have, nobody gets in anywhere ([`Self::sources`]).
-                let zone = Self::zone(node, at).unwrap_or(Zone::Wireguard);
-                Opening {
-                    consumer: Some(consumer.to_owned()),
-                    path,
-                    at: at.parse().ok(),
-                    ..everyone(&node.name, service, zone, port, Protocol::Tcp)
-                }
-            }));
+            out.extend(others.map(|node| self.dials(consumer, node, at, port)));
         }
         out
     }
@@ -801,10 +1100,21 @@ impl Records {
     /// The nodes that `consumer` can mean by `at`: the nearest, and of those the ones where a record says that something answers
     /// on `port`. More than one only outside a Cluster, where no record tells them apart.
     fn nearest(&self, consumer: &str, at: &str, port: u16) -> Vec<&Node> {
-        let ranked = self.at(at).filter_map(|node| {
-            let distance = self.distance(consumer, node, at)?;
-            Some(((distance, self.answers(node, at, port).is_none()), node))
-        });
+        let nodes = self.closest(consumer, at);
+        let answers = |node: &&Node| self.answers(node, at, port).is_some();
+        let answering: Vec<_> = nodes.iter().copied().filter(answers).collect();
+        if answering.is_empty() {
+            nodes
+        } else {
+            answering
+        }
+    }
+
+    /// The nodes at `at` that are the nearest to `consumer`, whatever answers there.
+    fn closest(&self, consumer: &str, at: &str) -> Vec<&Node> {
+        let ranked = self
+            .at(at)
+            .filter_map(|node| Some((self.distance(consumer, node, at)?, node)));
         let ranked: Vec<_> = ranked.collect();
         let nearest = ranked.iter().map(|(rank, _)| *rank).min();
         let nearest = ranked.iter().filter(|(rank, _)| Some(*rank) == nearest);
@@ -861,7 +1171,9 @@ impl Records {
         let zone = opening.zone;
         let node = self.node(&opening.node);
         let node = node.ok_or_else(|| "it is not on record".to_owned())?;
-        if let Some(at) = opening.at.filter(|at| address(node, zone) != Some(*at)) {
+        // No record has the address of a node on the internet.
+        let placed = opening.at.filter(|_| zone != Zone::Wan);
+        if let Some(at) = placed.filter(|at| address(node, zone) != Some(*at)) {
             return Err(format!("it does not have the address {at}"));
         }
         // An address on another LAN is somebody else's on this one.
@@ -952,6 +1264,17 @@ fn listens(spec: &str) -> Option<(Ipv4Addr, u16)> {
     (!ip.is_loopback()).then_some((ip, port.parse().ok()?))
 }
 
+/// The address that `host` is, an IPv6 one with or without brackets. An IPv4 address in IPv6 form is dialled as the one it is.
+fn literal(host: &str) -> Option<IpAddr> {
+    let address: IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
+    Some(address.to_canonical())
+}
+
+/// Whether `address` is one of some LAN, which another LAN can have as well.
+fn is_private(address: IpAddr) -> bool {
+    matches!(address, IpAddr::V4(address) if address.is_private())
+}
+
 /// The address of `node` in `zone`.
 fn address(node: &Node, zone: Zone) -> Option<IpAddr> {
     match zone {
@@ -1017,16 +1340,20 @@ fn web(records: &Records, node: &Node) -> Vec<Entry> {
     out
 }
 
-/// The ports of the node's own Caddy: HTTP, and HTTPS over TCP and, for HTTP/3, over UDP. An ingress node keeps the public
-/// ones too.
 fn web_ports(records: &Records, node: &Node) -> BTreeSet<(u16, Protocol)> {
+    caddy_ports(node, records.holds(node, "ingress"))
+}
+
+/// The ports of the node's own Caddy: HTTP, and HTTPS over TCP and, for HTTP/3, over UDP. An `ingress` node keeps the public
+/// ones too.
+fn caddy_ports(node: &Node, ingress: bool) -> BTreeSet<(u16, Protocol)> {
     let settings = &node.settings;
     let http = settings.caddy_http_port.unwrap_or(DEFAULT_CADDY_HTTP_PORT);
     let https = settings
         .caddy_https_port
         .unwrap_or(DEFAULT_CADDY_HTTPS_PORT);
     let mut pairs = vec![(http, https)];
-    if records.holds(node, "ingress") {
+    if ingress {
         pairs.push((DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT));
     }
     let ports = pairs.into_iter().flat_map(|(http, https)| {
@@ -1238,7 +1565,10 @@ fn extensions(records: &Records, node: &Node) -> Vec<Entry> {
 
 impl Records {
     /// One opening for each consumer that an extension names, the Hub's own node included when it asks for it.
-    fn extension_openings(&self, declared: &orbit_extension::NodeExposure) -> Vec<Opening> {
+    pub(super) fn extension_openings(
+        &self,
+        declared: &orbit_extension::NodeExposure,
+    ) -> Vec<Opening> {
         let hub = self.hub.as_ref().filter(|_| declared.hub);
         let consumers = declared.consumers.iter().chain(hub);
         if let Some(host) = declared.host() {
@@ -1287,15 +1617,6 @@ impl Records {
     /// the Route.
     fn serves_route(&self, node: &Node, host: &str, port: u16) -> bool {
         let host = crate::vpn_zone::normalize(host);
-        let named = |route: &&Served| {
-            let domain = crate::vpn_zone::normalize(&route.domain);
-            match domain.strip_prefix("*.") {
-                Some(suffix) => host
-                    .split_once('.')
-                    .is_some_and(|(_, parent)| parent == suffix),
-                None => domain == host,
-            }
-        };
         let passes_on = |to: &str| {
             self.node(to).is_some_and(|to| {
                 web_peers(self, to)
@@ -1307,7 +1628,7 @@ impl Records {
             && self
                 .routes
                 .iter()
-                .filter(named)
+                .filter(|route| route.is_named(&host))
                 .any(|route| route.node == node.name || passes_on(&route.node))
     }
 }

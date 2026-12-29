@@ -151,7 +151,7 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
     let mut shown = show(&s, &task["id"]).await;
     assert_eq!(
         shown.as_object_mut().unwrap().remove("evidence").unwrap(),
-        json!({"checks": [], "deliveries": [], "reviews": [], "findings": [], "conversations": [], "usage": null})
+        json!({"checks": [], "deliveries": [], "reviews": [], "findings": [], "unrelated_defects": [], "conversations": [], "usage": null})
     );
     // A task that never published has no published revisions; the show-only list is still there.
     assert_eq!(
@@ -3128,6 +3128,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_and_receipt_bootstr
                 let mut pull = before["pull_request"].clone();
                 if ending == "complete" {
                     pull["state"] = json!("merged");
+                    pull["is_draft"] = json!(false);
+                    pull["in_merge_queue"] = json!(false);
                 }
                 assert_eq!(record["pull_request"], pull);
                 let (after, error) = tool(&s, "task-agent-list", json!({"task": task})).await;

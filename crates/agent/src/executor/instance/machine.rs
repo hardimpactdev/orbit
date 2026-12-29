@@ -785,7 +785,8 @@ impl<'a> Container<'a> {
     }
 
     /// Before a nested container's first start (or any start while it is stopped): a default's empty inner volume, the
-    /// volume attached and the nesting keys. A copy's volume came with [`Machine::make_container`].
+    /// volume attached, the nesting keys and the limits. A copy's volume came with [`Machine::make_container`]. A
+    /// running container only gets its CPU limit.
     fn prepare_nested(&self) -> Result<(), ActionError> {
         let (Some(fleet), Some(inner)) = (&self.nested, self.inner()) else {
             return Ok(());
@@ -801,14 +802,17 @@ impl<'a> Container<'a> {
             )?,
             None => fleet.memory().to_owned(),
         };
+        let cpus = super::host_nested_cpus()?;
         if running {
+            // One made before the node's CPU limit changed. What starts next reads it for Conn Server's unit.
+            nested::ensure_cpus(None, &self.project, &self.name, &cpus)?;
             return Ok(());
         }
         // A copy's and a staged default's volume came with the container; a default from the image gets an empty one.
         if self.source.is_none() && self.adopt.is_none() {
             inner.ensure_empty(fleet)?;
         }
-        inner.configure(&self.name, fleet, &memory)
+        inner.configure(&self.name, fleet, &memory, &cpus)
     }
 
     fn worktree_state(&self) -> Result<WorktreeState, ActionError> {
@@ -1260,7 +1264,11 @@ impl Machine for Container<'_> {
                             instance: &src.instance,
                             snapshot: &pair.snapshot,
                         },
-                        Some((&inner.pool, fleet.memory().to_owned())),
+                        Some(nested::Own {
+                            pool: &inner.pool,
+                            memory: fleet.memory().to_owned(),
+                            cpus: super::host_nested_cpus()?,
+                        }),
                         false,
                     )?;
                     "adopt"
@@ -1287,7 +1295,11 @@ impl Machine for Container<'_> {
 
                     inner_copy_ms = copy.elapsed().as_millis();
                     copy = Instant::now();
-                    Some((inner.pool.as_str(), memory.limit))
+                    Some(nested::Own {
+                        pool: inner.pool.as_str(),
+                        memory: memory.limit,
+                        cpus: super::host_nested_cpus()?,
+                    })
                 } else {
                     None
                 };

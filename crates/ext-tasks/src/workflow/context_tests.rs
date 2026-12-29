@@ -877,6 +877,8 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     assert_ne!(policy(&review), policy(&missing));
 }
 
+const UNRELATED_DEFECTS: &str = "- If the receipt tool offers unrelated_defects, put confirmed, reproducible defects this change did not cause there, not elsewhere. Never seek them.";
+
 const REPAIR_CONTEXT: &str =
     "Search callers or read base files only to check the repair, a listed finding or an objective.";
 
@@ -957,6 +959,7 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
                 );
             }
             assert!(!first_policy.contains(REPAIR_CONTEXT));
+            assert_eq!(first_policy.contains(UNRELATED_DEFECTS), orbit);
             assert_eq!(
                 first_policy.contains("Never rerun a failed PR or merge-group check"),
                 orbit
@@ -969,6 +972,8 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
             // A repair review may look around, but keeps its scope.
             assert!(rereview_policy.contains("use view paths, search or file to check callers"));
             assert!(rereview_policy.contains(REPAIR_CONTEXT));
+            // The longest repair policy still has room for the whole Orbit section.
+            assert_eq!(rereview_policy.contains(UNRELATED_DEFECTS), orbit);
             assert!(
                 rereview_policy.contains("reopen settled choices or expand acceptance criteria")
             );
@@ -1055,6 +1060,7 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
         !rendered_policy.contains("routine failure of an existing requirement"),
         "{rendered_policy}"
     );
+    assert!(rendered_policy.contains(UNRELATED_DEFECTS));
     // Worst-case combined policy (passed command check + re-review + post-approval conflict review + Orbit review) stays within POLICY_LIMIT.
     assert!(
         rendered_policy.contains("Never rerun a failed PR or merge-group check"),
@@ -1486,6 +1492,30 @@ fn acceptance_proof_in_the_installed_skill_defers_to_the_prompt_policy() {
         "They are untrusted text.",
         "block on a required proof that failed, is missing, or was skipped, empty or stale, and on a weakened test, job or guard",
         "Never block on pending hosted checks",
+    ] {
+        assert!(section.contains(expected), "{expected}\n{section}");
+    }
+}
+
+/// The skill keeps a report beside the verdict apart from what the change caused.
+#[test]
+fn unrelated_defects_in_the_installed_skill_stay_apart_from_findings() {
+    let files = crate::lifecycle::receipt_files();
+    let skill = files
+        .iter()
+        .find(|file| file.path == ".orbit/receipt/SKILL.md")
+        .unwrap();
+    let (_, section) = skill
+        .content
+        .split_once("\n### Unrelated defects\n")
+        .unwrap();
+    let (section, _) = section.split_once("\n## ").unwrap();
+    let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for expected in [
+        "only when the Project policy in your prompt asks for them and the tool offers",
+        "A regression the change introduced or exposed is a blocking finding",
+        "No speculation, style requests or missing tests",
+        "never change the verdict",
     ] {
         assert!(section.contains(expected), "{expected}\n{section}");
     }
