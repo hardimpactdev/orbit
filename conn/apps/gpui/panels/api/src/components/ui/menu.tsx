@@ -8,7 +8,8 @@ export const Menu = BaseMenu.Root;
 export const MenuTrigger = BaseMenu.Trigger;
 export const MenuRadioGroup = BaseMenu.RadioGroup;
 
-/** `chrome::dropdown_menu`: `dropdown-glass`, 6px under the trigger, start-aligned. */
+/** 4px under its trigger, from its left edge at a fixed width or from its right edge as wide as its
+ * words. */
 export function MenuPopup({
   className,
   align = "start",
@@ -20,10 +21,16 @@ export function MenuPopup({
 }) {
   return (
     <BaseMenu.Portal>
-      <BaseMenu.Positioner align={align} sideOffset={6} className="z-50 outline-none">
+      <BaseMenu.Positioner
+        align={align}
+        sideOffset={4}
+        collisionPadding={4}
+        className="z-50 outline-none"
+      >
         <BaseMenu.Popup
           className={cn(
-            "flex max-h-[var(--available-height)] min-w-40 max-w-80 flex-col overflow-y-auto rounded-xl border border-foreground/8 bg-popover p-1 text-popover-foreground shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)] outline-none dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]",
+            "flex max-h-[min(66vh,520px,var(--available-height))] flex-col overflow-y-auto rounded-[12px] border border-line bg-popover p-1 text-popover-foreground shadow-[0_18px_44px_-18px_rgb(0_0_0/60%)] outline-none [scrollbar-width:none]",
+            align === "start" ? "w-66" : "max-w-80 min-w-46",
             className,
           )}
         >
@@ -35,7 +42,7 @@ export function MenuPopup({
 }
 
 const rowClass =
-  "flex min-h-7 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-2 py-1 text-sm leading-5 text-foreground outline-none data-[highlighted]:bg-shell-highlight";
+  "flex h-7 w-full shrink-0 cursor-pointer items-center gap-2 rounded-[8px] px-2 text-foreground outline-none select-none data-disabled:cursor-default data-disabled:text-muted-foreground data-highlighted:bg-hover data-disabled:data-highlighted:bg-transparent";
 
 export function MenuItem({
   className,
@@ -44,7 +51,7 @@ export function MenuItem({
   ...props
 }: React.ComponentProps<typeof BaseMenu.Item> & { checked?: boolean }) {
   return (
-    <BaseMenu.Item className={cn(rowClass, checked && "bg-foreground/8", className)} {...props}>
+    <BaseMenu.Item className={cn(rowClass, className)} {...props}>
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {checked ? <Icon name="check" size={14} /> : null}
     </BaseMenu.Item>
@@ -60,13 +67,9 @@ export function MenuRadioItem({
   ...props
 }: React.ComponentProps<typeof BaseMenu.RadioItem>) {
   return (
-    <BaseMenu.RadioItem
-      className={cn(rowClass, "data-[checked]:bg-foreground/8", className)}
-      closeOnClick={closeOnClick}
-      {...props}
-    >
+    <BaseMenu.RadioItem className={cn(rowClass, className)} closeOnClick={closeOnClick} {...props}>
       <span className="min-w-0 flex-1 truncate">{children}</span>
-      <BaseMenu.RadioItemIndicator>
+      <BaseMenu.RadioItemIndicator className="flex">
         <Icon name="check" size={14} />
       </BaseMenu.RadioItemIndicator>
     </BaseMenu.RadioItem>
@@ -74,5 +77,5 @@ export function MenuRadioItem({
 }
 
 export function MenuSeparator() {
-  return <BaseMenu.Separator className="mx-2 my-1 h-px shrink-0 bg-foreground/8" />;
+  return <BaseMenu.Separator className="my-1 h-px shrink-0 bg-line" />;
 }

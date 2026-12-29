@@ -1,7 +1,15 @@
-import type * as React from "react";
+import { type ComponentProps, type ReactNode, useMemo, useRef } from "react";
 
-import { Checkbox, IconButton, SectionTabs, TextButton } from "@/components/chrome";
-import { Icon } from "@/components/Icon";
+import {
+  BarButton,
+  BarFigures,
+  BarGroup,
+  EmptyNote,
+  SectionTabs,
+  TextLine,
+} from "@/components/chrome";
+import { TextBox } from "@/components/CodeText";
+import { NameValueRows, type NameValueRowsHandle } from "@/components/NameValueRows";
 import {
   Menu,
   MenuItem,
@@ -13,7 +21,9 @@ import {
 } from "@/components/ui/menu";
 import { Tooltip } from "@/components/ui/tooltip";
 import { formatRequestBody } from "@/lib/jsonFormat";
-import { cn, newRowId } from "@/lib/utils";
+import { formBody, formRows, requestBody, sendsNoBody } from "@/lib/requestBody";
+import { contentType, textLanguage } from "@/lib/syntax";
+import { formatBytes } from "@/lib/utils";
 import type { ApiRequestDraft, AuthConfig, AuthType, BodyMode, KeyValueRow } from "@/types";
 
 export type EditorTab = "headers" | "body" | "params" | "auth";
@@ -34,94 +44,11 @@ const AUTH_TYPES: ReadonlyArray<{ readonly id: AuthType; readonly label: string 
   { id: "apikey", label: "API key" },
 ];
 
-const rowFieldClass =
-  "h-9 min-w-0 flex-1 bg-transparent px-[10px] font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground";
-
-/** The native header rows: checkbox, name, value, a remove button on hover. */
-function KeyValueRows({
-  rows,
-  onChange,
-  noun,
-}: {
-  rows: readonly KeyValueRow[];
-  onChange: (rows: readonly KeyValueRow[]) => void;
-  noun: "header" | "param";
-}) {
-  const Noun = noun === "header" ? "Header" : "Param";
-  const update = (id: string, patch: Partial<KeyValueRow>) =>
-    onChange(rows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
-
+function AuthField({ label, ...props }: ComponentProps<typeof TextLine> & { label: string }) {
   return (
-    <div className="flex flex-col">
-      {rows.map((row) => {
-        const fieldClass = cn(rowFieldClass, !row.enabled && "text-muted-foreground line-through");
-        return (
-          <div
-            key={row.id}
-            className="group flex w-full items-center gap-3 border-b border-shell-divider ps-4 pe-[11.5px] hover:bg-foreground/4"
-          >
-            <Checkbox
-              checked={row.enabled}
-              onToggle={() => update(row.id, { enabled: !row.enabled })}
-              label={row.enabled ? `Disable ${noun}` : `Enable ${noun}`}
-            />
-            <input
-              value={row.name}
-              onChange={(event) => update(row.id, { name: event.target.value })}
-              placeholder={Noun}
-              aria-label={`${Noun} name`}
-              spellCheck={false}
-              autoComplete="off"
-              className={fieldClass}
-            />
-            <input
-              value={row.value}
-              onChange={(event) => update(row.id, { value: event.target.value })}
-              placeholder="Value"
-              aria-label={`${Noun} value`}
-              spellCheck={false}
-              autoComplete="off"
-              className={fieldClass}
-            />
-            <Tooltip
-              label={`Remove ${noun}`}
-              render={
-                <IconButton
-                  icon="close"
-                  label={`Remove ${noun}`}
-                  className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                  onClick={() => onChange(rows.filter((candidate) => candidate.id !== row.id))}
-                />
-              }
-            />
-          </div>
-        );
-      })}
-      <div className="ps-2.5 pt-1.5">
-        <TextButton
-          icon="add"
-          onClick={() =>
-            onChange([...rows, { id: newRowId(), name: "", value: "", enabled: true }])
-          }
-        >
-          Add {noun}
-        </TextButton>
-      </div>
-    </div>
-  );
-}
-
-const authFieldClass =
-  "h-8 w-full min-w-0 rounded-full border border-shell-divider-header bg-shell-field px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground hover:bg-shell-control focus:border-ring";
-
-function AuthField({
-  label,
-  ...props
-}: React.InputHTMLAttributes<HTMLInputElement> & { label: string }) {
-  return (
-    <label className="flex min-w-0 flex-1 flex-col gap-1">
-      <span className="text-xs text-muted-foreground">{label}</span>
-      <input spellCheck={false} autoComplete="off" className={authFieldClass} {...props} />
+    <label className="flex min-w-[120px] flex-1 flex-col gap-1">
+      <span className="text-xs leading-5 text-muted-foreground">{label}</span>
+      <TextLine {...props} />
     </label>
   );
 }
@@ -134,13 +61,12 @@ function AuthEditor({
   onChange: (auth: AuthConfig) => void;
 }) {
   const patch = (next: Partial<AuthConfig>) => onChange({ ...auth, ...next });
+  if (auth.type === "none") {
+    return <EmptyNote>The request sends no Authorization header of its own.</EmptyNote>;
+  }
   return (
-    <div className="flex flex-col gap-3 px-4 py-3">
-      {auth.type === "none" ? (
-        <p className="text-ui text-muted-foreground">
-          The request sends no Authorization header of its own.
-        </p>
-      ) : auth.type === "bearer" ? (
+    <div className="flex shrink-0 flex-wrap gap-3 px-2 pt-2">
+      {auth.type === "bearer" ? (
         <AuthField
           label="Token"
           value={auth.token}
@@ -148,7 +74,7 @@ function AuthEditor({
           placeholder="Bearer token"
         />
       ) : auth.type === "basic" ? (
-        <div className="flex flex-wrap gap-3">
+        <>
           <AuthField
             label="Username"
             value={auth.username}
@@ -160,9 +86,9 @@ function AuthEditor({
             value={auth.password}
             onChange={(event) => patch({ password: event.target.value })}
           />
-        </div>
+        </>
       ) : (
-        <div className="flex flex-wrap gap-3">
+        <>
           <AuthField
             label="Key"
             value={auth.apiKeyName}
@@ -174,13 +100,13 @@ function AuthEditor({
             value={auth.apiKeyValue}
             onChange={(event) => patch({ apiKeyValue: event.target.value })}
           />
-        </div>
+        </>
       )}
     </div>
   );
 }
 
-/** A trailing `text_button` that opens a radio menu, for the Body and Auth options. */
+/** A choice at the end of the tabs, in a container of its own. */
 function OptionMenu<T extends string>({
   label,
   value,
@@ -192,26 +118,26 @@ function OptionMenu<T extends string>({
   value: T;
   options: ReadonlyArray<{ readonly id: T; readonly label: string }>;
   onChange: (value: T) => void;
-  children?: React.ReactNode;
+  children?: ReactNode;
 }) {
-  const current = options.find((option) => option.id === value)?.label ?? value;
   return (
-    <Menu>
-      <MenuTrigger render={<TextButton aria-label={label} />}>
-        {current}
-        <Icon name="chevron-down" size={11} className="text-muted-foreground" />
-      </MenuTrigger>
-      <MenuPopup align="end">
-        <MenuRadioGroup value={value} onValueChange={(next) => onChange(next as T)}>
-          {options.map((option) => (
-            <MenuRadioItem key={option.id} value={option.id}>
-              {option.label}
-            </MenuRadioItem>
-          ))}
-        </MenuRadioGroup>
-        {children}
-      </MenuPopup>
-    </Menu>
+    <BarGroup>
+      <Menu>
+        <MenuTrigger render={<BarButton caret aria-label={label} />}>
+          {options.find((option) => option.id === value)?.label ?? value}
+        </MenuTrigger>
+        <MenuPopup align="end">
+          <MenuRadioGroup value={value} onValueChange={(next) => onChange(next as T)}>
+            {options.map((option) => (
+              <MenuRadioItem key={option.id} value={option.id}>
+                {option.label}
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+          {children}
+        </MenuPopup>
+      </Menu>
+    </BarGroup>
   );
 }
 
@@ -230,56 +156,43 @@ export function ApiRequestEditor({
 }) {
   const activeCount = (rows: readonly KeyValueRow[]) =>
     rows.filter((row) => row.enabled && row.name.trim() !== "").length;
-  const bodyless = request.method === "GET" || request.method === "HEAD";
+  const bodyless = sendsNoBody(request.method);
+  const body = requestBody(request);
+  const bytes = useMemo(() => (body === null ? 0 : new TextEncoder().encode(body).length), [body]);
+  const list = useRef<NameValueRowsHandle>(null);
 
   const formatJson = () => {
     const formatted = formatRequestBody(request.body);
     if (formatted !== request.body) onChange({ body: formatted });
   };
 
-  const trailing =
-    tab === "body" && !bodyless ? (
-      <OptionMenu
-        label="Body format"
-        value={request.bodyMode}
-        options={BODY_MODES}
-        onChange={(bodyMode) => onChange({ bodyMode })}
-      >
-        {request.bodyMode === "json" ? (
-          <>
-            <MenuSeparator />
-            <MenuItem disabled={request.body.trim() === ""} onClick={formatJson}>
-              Format JSON
-            </MenuItem>
-          </>
-        ) : null}
-      </OptionMenu>
-    ) : tab === "auth" ? (
-      <OptionMenu
-        label="Auth type"
-        value={request.auth.type}
-        options={AUTH_TYPES}
-        onChange={(type) => onChange({ auth: { ...request.auth, type } })}
-      >
-        {request.auth.type === "apikey" ? (
-          <>
-            <MenuSeparator />
-            <MenuRadioGroup
-              value={request.auth.apiKeyIn}
-              onValueChange={(apiKeyIn) =>
-                onChange({ auth: { ...request.auth, apiKeyIn: apiKeyIn as "header" | "query" } })
-              }
-            >
-              <MenuRadioItem value="header">Send as header</MenuRadioItem>
-              <MenuRadioItem value="query">Send as query param</MenuRadioItem>
-            </MenuRadioGroup>
-          </>
-        ) : null}
-      </OptionMenu>
-    ) : null;
+  /** What the open tab lists, if it is a list. */
+  const rows: Omit<ComponentProps<typeof NameValueRows>, "ref"> | null =
+    tab === "headers"
+      ? {
+          rows: request.headers,
+          noun: "header",
+          empty: "The request sends no headers of its own.",
+          onChange: (headers) => onChange({ headers }),
+        }
+      : tab === "params"
+        ? {
+            rows: request.params,
+            noun: "param",
+            empty: "The address has no parameters.",
+            onChange: onParamsChange,
+          }
+        : tab === "body" && !bodyless && request.bodyMode === "form"
+          ? {
+              rows: formRows(request),
+              noun: "field",
+              empty: "The form has no fields.",
+              onChange: (form) => onChange({ form, body: formBody(request, form) }),
+            }
+          : null;
 
   return (
-    <div className="flex max-h-[45%] w-full shrink-0 flex-col border-b border-shell-divider">
+    <div className="flex max-h-[45%] w-full shrink-0 flex-col pb-1">
       <SectionTabs
         label="Request"
         value={tab}
@@ -292,37 +205,92 @@ export function ApiRequestEditor({
             : []),
           ...(tab === "auth" ? [{ id: tab, label: "Auth" }] : []),
         ]}
-        trailing={trailing}
-      />
+      >
+        <BarFigures>{tab === "body" && bytes > 0 ? [formatBytes(bytes)] : []}</BarFigures>
+        {rows ? (
+          <BarGroup>
+            <Tooltip
+              label={`Add ${rows.noun}`}
+              render={
+                <BarButton
+                  icon="add"
+                  aria-label={`Add ${rows.noun}`}
+                  onClick={() => list.current?.add()}
+                />
+              }
+            />
+          </BarGroup>
+        ) : null}
+        {tab === "body" && !bodyless ? (
+          <OptionMenu
+            label="Body format"
+            value={request.bodyMode}
+            options={BODY_MODES}
+            onChange={(bodyMode) => onChange({ bodyMode })}
+          >
+            {request.bodyMode === "json" ? (
+              <>
+                <MenuSeparator />
+                <MenuItem disabled={request.body.trim() === ""} onClick={formatJson}>
+                  Format JSON
+                </MenuItem>
+              </>
+            ) : null}
+          </OptionMenu>
+        ) : null}
+        {tab === "auth" ? (
+          <OptionMenu
+            label="Auth type"
+            value={request.auth.type}
+            options={AUTH_TYPES}
+            onChange={(type) => onChange({ auth: { ...request.auth, type } })}
+          >
+            {request.auth.type === "apikey" ? (
+              <>
+                <MenuSeparator />
+                <MenuRadioGroup
+                  value={request.auth.apiKeyIn}
+                  onValueChange={(apiKeyIn) =>
+                    onChange({
+                      auth: { ...request.auth, apiKeyIn: apiKeyIn as "header" | "query" },
+                    })
+                  }
+                >
+                  <MenuRadioItem value="header">Send as header</MenuRadioItem>
+                  <MenuRadioItem value="query">Send as query param</MenuRadioItem>
+                </MenuRadioGroup>
+              </>
+            ) : null}
+          </OptionMenu>
+        ) : null}
+      </SectionTabs>
 
-      <div className="min-h-0 overflow-y-auto pb-2">
-        {tab === "headers" ? (
-          <KeyValueRows
-            rows={request.headers}
-            onChange={(headers) => onChange({ headers })}
-            noun="header"
-          />
-        ) : tab === "params" ? (
-          <KeyValueRows rows={request.params} onChange={onParamsChange} noun="param" />
+      {/* The last pixel is for the line around what has the focus. No scrollbar: it would take the
+          containers out of line with the bar's. */}
+      <div className="-mb-px flex min-h-0 flex-col overflow-y-auto p-1 pb-px [scrollbar-width:none]">
+        {rows ? (
+          <NameValueRows key={rows.noun} ref={list} {...rows} />
         ) : tab === "auth" ? (
           <AuthEditor auth={request.auth} onChange={(auth) => onChange({ auth })} />
         ) : bodyless ? (
-          <p className="px-4 py-3 text-ui text-muted-foreground">
-            {request.method} requests send no body.
-          </p>
+          <EmptyNote>{request.method} requests send no body.</EmptyNote>
         ) : request.bodyMode === "none" ? (
-          <p className="px-4 py-3 text-ui text-muted-foreground">The request sends no body.</p>
+          <EmptyNote>The request sends no body.</EmptyNote>
         ) : (
-          <div className="px-4 py-3">
-            <textarea
-              value={request.body}
-              onChange={(event) => onChange({ body: event.target.value })}
-              placeholder={request.bodyMode === "form" ? "key=value&other=value" : BODY_PLACEHOLDER}
-              aria-label="Request body"
-              spellCheck={false}
-              className="field-sizing-content block max-h-64 min-h-28 w-full resize-none px-[10px] py-2 bg-transparent font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground"
-            />
-          </div>
+          <TextBox
+            language={
+              request.bodyMode === "json"
+                ? textLanguage("json", request.body)
+                : textLanguage(
+                    contentType(request.headers.filter((header) => header.enabled)),
+                    request.body,
+                  )
+            }
+            value={request.body}
+            onChange={(event) => onChange({ body: event.target.value })}
+            placeholder={BODY_PLACEHOLDER}
+            aria-label="Request body"
+          />
         )}
       </div>
     </div>

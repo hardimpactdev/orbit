@@ -3,49 +3,65 @@
 :root {
   color-scheme: dark;
 
-  /* Dark Ocean defaults (overridden live via window.__connPanel.setTheme) */
+  /* Dark Ocean, as the host sends it (overridden live via window.__connPanel.setTheme) */
   --background: #161a1e;
   --foreground: #fbfcfd;
-  --muted: #1e2328;
-  --muted-foreground: #9b9fa4;
-  --card: #121519;
+  --muted: #1c2125;
+  --muted-foreground: #9a9c9f;
+  --card: #0d0f12;
   --card-foreground: #fbfcfd;
-  --popover: #2a2f35;
+  --popover: #323436;
   --popover-foreground: #fbfcfd;
-  --secondary: #262c33;
+  --secondary: #252a30;
   --secondary-foreground: #fbfcfd;
-  --border: #2b2e32;
-  --ring: #a8b7ca;
-  --primary: #b6c5d7;
-  --primary-foreground: #1b1d20;
-  --accent: #353c45;
+  --border: #23272b;
+  --ring: #a0b3c8;
+  --primary: #aabed3;
+  --primary-foreground: #191b1e;
+  --accent: #32383f;
   --accent-foreground: #fbfcfd;
-  --destructive: #ef4444;
-  --destructive-foreground: #f87171;
-  --success: #10b981;
-  --success-foreground: #34d399;
-  --warning: #f59e0b;
-  --warning-foreground: #fbbf24;
-  --info: #3b82f6;
-  --info-foreground: #60a5fa;
-  --code-background: #0d0f12;
+  --destructive: #fb414a;
+  --destructive-foreground: #ff6467;
+  --success: #00bc7d;
+  --success-foreground: #00d492;
+  --warning: #fe9a00;
+  --warning-foreground: #ffb900;
+  --info: #2b7fff;
+  --info-foreground: #50a2ff;
+  --code-background: #191b1e;
   --shell-field: #25292d;
   --shell-control: #272b2e;
   --shell-divider: #2b2e32;
-  /* Native tokens the host does not push yet: derived as conn-theme derives them
-     (dark: sidebar 82% / 89% toward foreground; highlight foreground 8%). */
-  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 92%, var(--foreground));
-  --shell-highlight: color-mix(in srgb, var(--foreground) 8%, transparent);
-  --input: color-mix(in oklab, var(--border) 80%, var(--foreground));
   --radius: 0.5rem;
   --control-radius: 0.5rem;
+
+  /* What the panels' shared design adds (conn/tools/design-labs/lab-gpui/README.md, Colours),
+     from the host's tokens. A container's fill, its line, the line between the parts of a panel,
+     and what lies over a hovered row or control. */
+  --control: var(--shell-field);
+  --line: rgb(255 255 255 / 8%);
+  --list-line: color-mix(in oklab, var(--background) 91%, var(--foreground));
+  --hover: rgb(255 255 255 / 5%);
+  --control-hover: color-mix(in oklab, var(--control) 88%, var(--foreground));
+
+  /* A status: a tint of its colour with that colour as text, at least 4.5:1. */
+  --status-success: color-mix(in oklab, light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978)) 85%, var(--foreground));
+  --status-info: light-dark(oklch(48.8% 0.217 264.376), oklch(80.9% 0.105 251.813));
+  --status-warning: color-mix(in oklab, var(--warning-foreground) 85%, var(--foreground));
+  --status-error: color-mix(in oklab, var(--destructive-foreground) 85%, var(--foreground));
+
+  /* JSON, XML and HTML */
+  --syntax-name: light-dark(#395c95, #81a9dc);
+  --syntax-string: light-dark(#427329, #98c379);
+  --syntax-number: light-dark(#995620, #dca778);
 }
 
 :root[data-appearance="light"] {
   color-scheme: light;
-  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 93%, var(--foreground));
-  --shell-highlight: color-mix(in srgb, var(--foreground) 6%, transparent);
-  --input: color-mix(in oklab, var(--border) 88%, var(--foreground));
+  --control: var(--card);
+  --line: rgb(0 0 0 / 13%);
+  --list-line: color-mix(in oklab, var(--background) 92.5%, var(--foreground));
+  --hover: rgb(0 0 0 / 6%);
 }
 
 @theme inline {
@@ -77,9 +93,15 @@
   --color-shell-field: var(--shell-field);
   --color-shell-control: var(--shell-control);
   --color-shell-divider: var(--shell-divider);
-  --color-shell-divider-header: var(--shell-divider-header);
-  --color-shell-highlight: var(--shell-highlight);
-  --color-input: var(--input);
+  --color-control: var(--control);
+  --color-control-hover: var(--control-hover);
+  --color-line: var(--line);
+  --color-list-line: var(--list-line);
+  --color-hover: var(--hover);
+  --color-status-success: var(--status-success);
+  --color-status-info: var(--status-info);
+  --color-status-warning: var(--status-warning);
+  --color-status-error: var(--status-error);
 
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
@@ -88,9 +110,7 @@
 
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
-  /* conn-ui MONO_FONT is JetBrains Mono. */
-  --font-mono:
-    "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
 
   --text-ui: 0.8125rem;
   --text-ui--line-height: 1.25rem;
@@ -124,6 +144,44 @@ body,
   * {
     border-color: var(--shell-divider);
   }
+}
+
+/* The colours of a text lie under a textarea whose own letters are clear, letter on letter. Both are
+   as high as their text and the block scrolls them as one, so they cannot drift apart. */
+.code-field > textarea {
+  field-sizing: content;
+}
+
+.code-field[data-coloured] > textarea {
+  color: transparent;
+}
+
+.code-field[data-coloured] > textarea::selection {
+  background: color-mix(in srgb, var(--ring) 25%, transparent);
+  color: transparent;
+}
+
+.code-field::-webkit-scrollbar-track {
+  margin-block: 6px;
+}
+
+.hljs-attr,
+.hljs-name {
+  color: var(--syntax-name);
+}
+
+.hljs-string {
+  color: var(--syntax-string);
+}
+
+.hljs-number,
+.hljs-literal {
+  color: var(--syntax-number);
+}
+
+.hljs-comment,
+.hljs-meta {
+  color: var(--muted-foreground);
 }
 
 /* Subtle macOS-like scrollbars */

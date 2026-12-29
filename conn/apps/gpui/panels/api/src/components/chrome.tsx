@@ -1,163 +1,255 @@
-import type * as React from "react";
+import { type ComponentProps, type ReactNode, useLayoutEffect, useRef } from "react";
 
 import { Icon, type IconName } from "@/components/Icon";
+import type { BadgeVariant } from "@/lib/responseView";
 import { cn } from "@/lib/utils";
 
-// Ports of `apps/gpui/crates/conn-ui/src/chrome.rs`, the native panels' chrome.
+// The bar and the parts of the desktop's panels: conn/tools/design-labs/lab-gpui/README.md, "Panel
+// bars" and "Parts". Containers are 28px with 10px corners, 4px from the edges and from each other;
+// what reacts in one stands 2px inside it, 24px with 8px corners.
 
-/** `chrome::icon_button`: 24px ghost pill, 14px muted glyph; `toolbar` makes it the 32px
- * bordered `shell-control` square the API toolbar uses. Disabled dims to 64%. */
-export function IconButton({
-  icon,
-  label,
-  toolbar = false,
-  className,
-  ...props
-}: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "children"> & {
-  icon: IconName;
-  label: string;
-  toolbar?: boolean;
-}) {
+const CONTAINER = "box-border h-7 min-w-0 rounded-[10px] border border-line bg-control";
+
+/** One row of controls. */
+export function Bar({ className, ...props }: ComponentProps<"div">) {
+  return <div className={cn("flex shrink-0 items-center gap-1 p-1", className)} {...props} />;
+}
+
+/** Controls that belong together, in one container. */
+export function BarGroup({ className, ...props }: ComponentProps<"div">) {
   return (
-    <button
-      type="button"
-      aria-label={label}
+    <div
       className={cn(
-        "flex shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-shell-highlight focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-64 disabled:hover:bg-transparent aria-expanded:bg-shell-highlight",
-        toolbar
-          ? "size-8 border border-shell-divider-header bg-shell-control disabled:hover:bg-shell-control"
-          : "size-6",
+        CONTAINER,
+        "flex shrink-0 items-center gap-0.5 px-px outline-ring has-[input:not([type=checkbox]):focus]:outline-1",
         className,
       )}
       {...props}
-    >
-      <Icon name={icon} size={14} />
-    </button>
+    />
   );
 }
 
-/** `chrome::text_button`: `h-6 gap-1 px-[7px] text-xs`, 14px muted glyph. */
-export function TextButton({
+/** A short line in a container, between two of its parts. */
+export function BarDivider() {
+  return <i aria-hidden className="h-3.5 w-px shrink-0 bg-line" />;
+}
+
+/** A control in a container. With only an icon it is square; `caret` is for one that opens a menu. */
+export function BarButton({
   icon,
+  caret = false,
+  className,
   children,
-  className,
   ...props
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & { icon?: IconName }) {
+}: ComponentProps<"button"> & { icon?: IconName; caret?: boolean }) {
   return (
     <button
       type="button"
       className={cn(
-        "flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-[7px] text-xs text-foreground outline-none hover:bg-shell-highlight focus-visible:ring-1 focus-visible:ring-ring aria-expanded:bg-shell-highlight",
+        "flex h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[8px] font-medium whitespace-nowrap text-muted-foreground outline-ring hover:bg-control-hover hover:text-foreground focus-visible:outline-1 aria-expanded:bg-control-hover aria-expanded:text-foreground data-on:bg-control-hover data-on:text-foreground",
+        children !== undefined && "px-2",
         className,
       )}
       {...props}
     >
-      {icon ? <Icon name={icon} size={14} className="text-muted-foreground" /> : null}
+      {icon ? <Icon name={icon} size={16} /> : null}
       {children}
+      {caret ? <Icon name="chevron-down" size={16} /> : null}
     </button>
   );
 }
+
+/** The panel's main action: a filled square on the bar itself, with a spinner while it runs. It is
+ * never `disabled`, so it keeps the focus and its tooltip; `off` says that it does nothing now. */
+export function PlayButton({
+  running,
+  off,
+  ...props
+}: ComponentProps<"button"> & { running: boolean; off: boolean }) {
+  return (
+    <button
+      type="button"
+      aria-busy={running || undefined}
+      aria-disabled={running || off || undefined}
+      className={cn(
+        "flex size-7 shrink-0 items-center justify-center rounded-[10px] bg-primary text-primary-foreground outline-offset-1 outline-ring focus-visible:outline-2",
+        running || off
+          ? "cursor-default"
+          : "cursor-pointer hover:bg-[color-mix(in_oklab,var(--primary)_88%,var(--foreground))]",
+        off && !running && "opacity-35",
+      )}
+      {...props}
+    >
+      {running ? (
+        <Icon name="spinner" size={16} className="animate-spin" />
+      ) : (
+        // The triangle's weight is at its left.
+        <Icon name="play" size={16} className="translate-x-px" />
+      )}
+    </button>
+  );
+}
+
+const PILL_TONE: Record<BadgeVariant, string> = {
+  success: "bg-status-success/12 text-status-success",
+  info: "bg-status-info/12 text-status-info",
+  warning: "bg-status-warning/12 text-status-warning",
+  error: "bg-status-error/12 text-status-error",
+};
 
 export interface SectionTab<T extends string> {
   readonly id: T;
   readonly label: string;
   readonly count?: number;
+  /** A state after the word, as a pill in its colour. */
+  readonly status?: { readonly text: string; readonly variant: BadgeVariant };
 }
 
-/** `chrome::section_tabs`: `h-9 gap-4 ps-4 pe-toolbar-end`, a 2px primary bar on the divider
- * under the active tab, muted counts above zero, `trailing` at the far end. */
+/** Underlined tabs on a bar with a line, 12px under the controls above them, and what the open tab
+ * needs at the end. The arrow keys move between them. */
 export function SectionTabs<T extends string>({
   label,
   tabs,
   value,
   onChange,
-  trailing,
+  children,
 }: {
   label: string;
   tabs: readonly SectionTab<T>[];
   value: T;
   onChange: (tab: T) => void;
-  trailing?: React.ReactNode;
+  children?: ReactNode;
 }) {
+  const strip = useRef<HTMLDivElement>(null);
+  // Too many for a narrow panel, the tabs scroll; the open one is always in full view.
+  useLayoutEffect(() => {
+    strip.current
+      ?.querySelector('[aria-selected="true"]')
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [value]);
   return (
-    <div
-      role="tablist"
-      aria-label={label}
-      className="flex h-9 shrink-0 items-stretch gap-4 border-b border-shell-divider ps-4 pe-[11.5px]"
-    >
-      {tabs.map((tab) => {
-        const active = tab.id === value;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            onClick={() => onChange(tab.id)}
-            className={cn(
-              "relative flex shrink-0 cursor-pointer items-center gap-1.5 text-ui outline-none focus-visible:text-foreground",
-              active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {tab.label}
-            {tab.count ? (
-              <span className="text-muted-foreground tabular-nums">{tab.count}</span>
-            ) : null}
-            {active ? (
-              <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-primary" />
-            ) : null}
-          </button>
-        );
-      })}
-      {trailing ? <div className="ms-auto flex min-w-0 items-center gap-2">{trailing}</div> : null}
+    <Bar className="border-b border-list-line pt-2">
+      <div
+        ref={strip}
+        role="tablist"
+        aria-label={label}
+        className="-mt-1 -mb-[5px] flex min-w-0 gap-2 overflow-x-auto [scrollbar-width:none]"
+        onKeyDown={(event) => {
+          const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+          if (step === 0) return;
+          event.preventDefault();
+          const at = tabs.findIndex((tab) => tab.id === value);
+          const next = (at + step + tabs.length) % tabs.length;
+          onChange(tabs[next].id);
+          event.currentTarget.querySelectorAll("button")[next]?.focus();
+        }}
+      >
+        {tabs.map((tab) => {
+          const active = tab.id === value;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-label={tab.status ? `${tab.label}, status ${tab.status.text}` : undefined}
+              aria-selected={active}
+              tabIndex={active ? 0 : -1}
+              onClick={() => onChange(tab.id)}
+              className={cn(
+                "relative flex h-[37px] shrink-0 cursor-pointer items-center gap-1.5 px-2 pb-px font-medium whitespace-nowrap -outline-offset-2 outline-ring focus-visible:outline-1",
+                active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {tab.label}
+              {tab.count ? (
+                <span className="font-normal text-muted-foreground tabular-nums">{tab.count}</span>
+              ) : null}
+              {tab.status ? (
+                <span
+                  className={cn(
+                    "h-[18px] rounded-full px-1.5 font-mono text-[11px] leading-[18px] font-semibold",
+                    PILL_TONE[tab.status.variant],
+                  )}
+                >
+                  {tab.status.text}
+                </span>
+              ) : null}
+              {active ? (
+                <span className="absolute inset-x-0 bottom-0 h-0.5 bg-foreground/80" />
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      {children}
+    </Bar>
+  );
+}
+
+/** Quiet figures before the containers at the end of a row of tabs. They take the width that is
+ * left; where there is no room the last one goes first. */
+export function BarFigures({ children }: { children: readonly string[] }) {
+  return (
+    <div className="flex h-5 min-w-0 flex-1 flex-wrap content-start justify-end gap-2 overflow-hidden ps-2 pe-1 text-muted-foreground tabular-nums">
+      {/* The line's first item, without a width: a figure can only wrap away behind another. */}
+      <i aria-hidden className="-me-2 h-5 w-0" />
+      {children.map((figure) => (
+        <span key={figure} className="whitespace-nowrap">
+          {figure}
+        </span>
+      ))}
     </div>
   );
 }
 
-/** `chrome::checkbox` at the header rows' 14px: primary fill with a 12px check when on. */
-export function Checkbox({
-  checked,
-  onToggle,
-  label,
-}: {
-  checked: boolean;
-  onToggle: () => void;
-  label: string;
-}) {
+/** A 14px box with a line, or filled with a check. */
+export function Checkbox({ className, ...props }: Omit<ComponentProps<"input">, "type">) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={onToggle}
-      className={cn(
-        "flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-[4px] outline-none focus-visible:ring-1 focus-visible:ring-ring",
-        checked
-          ? "bg-primary text-primary-foreground"
-          : "border border-input bg-background dark:bg-input/32",
-      )}
-    >
-      {checked ? <Icon name="check" size={12} /> : null}
-    </button>
+    <span className={cn("relative size-3.5 shrink-0", className)}>
+      <input
+        type="checkbox"
+        className="peer m-0 block size-full cursor-pointer appearance-none rounded-[5px] border border-muted-foreground outline-offset-1 outline-ring hover:border-foreground hover:bg-hover focus-visible:outline-2 checked:border-transparent checked:bg-foreground checked:hover:border-transparent checked:hover:bg-[color-mix(in_oklab,var(--foreground)_85%,var(--background))]"
+        {...props}
+      />
+      <Icon
+        name="check"
+        size={12}
+        className="pointer-events-none invisible absolute inset-px text-background peer-checked:visible"
+      />
+    </span>
   );
 }
 
-/** `chrome::warning_notice`. */
-export function WarningNotice({ children }: { children: React.ReactNode }) {
+/** One line of text in a container, under its label in a form. */
+export function TextLine({ className, ...props }: ComponentProps<"input">) {
   return (
-    <div className="m-1 flex shrink-0 items-center gap-2 rounded-lg bg-warning/10 px-3 py-2 text-ui text-warning">
-      <Icon name="error-circle" size={16} />
+    <input
+      autoComplete="off"
+      spellCheck={false}
+      className={cn(
+        CONTAINER,
+        "w-full px-[9px] font-mono text-xs leading-5 text-foreground outline-ring placeholder:text-muted-foreground/70 focus:outline-1",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+/** What is wrong, over the content it is about. */
+export function WarningNotice({ children }: { children: ReactNode }) {
+  return (
+    <div
+      role="alert"
+      className="mx-1 mt-1 flex shrink-0 items-center gap-2 rounded-[8px] bg-warning/12 p-2 text-warning"
+    >
+      <Icon name="error-circle" size={14} />
       <div className="min-w-0 break-words">{children}</div>
     </div>
   );
 }
 
-/** `chrome::empty_state`: muted centered text. */
-export function EmptyState({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="flex min-h-0 w-full flex-1 items-center justify-center gap-2 px-4 text-center text-ui text-muted-foreground">
-      {children}
-    </div>
-  );
+/** One quiet line in place of rows or fields. */
+export function EmptyNote({ children }: { children: ReactNode }) {
+  return <p className="m-0 px-2 pt-1 text-muted-foreground">{children}</p>;
 }
