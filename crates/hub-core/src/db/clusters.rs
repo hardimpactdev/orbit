@@ -564,6 +564,20 @@ pub async fn applied_lan_refresh_upstream(node: &str, upstream: Option<&str>) ->
     Ok(())
 }
 
+/// The nodes whose changed addresses their Cluster has not converged on yet: a member, or its Router. Until then no record says
+/// where the Router's Caddy dials that member, or the Router's members.
+pub async fn unfinished_address_changes() -> Result<Vec<String>> {
+    sql("SELECT n.name FROM nodes n WHERE n.id IN (
+             SELECT r.node FROM cluster_lan_refreshes r
+             JOIN cluster_nodes m ON m.node = r.node AND m.cluster_id = r.cluster_id
+             UNION SELECT node FROM cluster_router_lan_changes)")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
 /// The upstreams the Router last applied for the Cluster's current members whose refresh is unfinished, by member.
 pub async fn applied_lan_upstreams(id: i64) -> Result<Vec<(String, String)>> {
     sql(

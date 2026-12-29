@@ -699,6 +699,54 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
     );
 }
 
+/// The Hub judges by the same rules where a proxy leads (`firewall::exposures`, `Records::dial`).
+#[test]
+fn only_an_unrestricted_production_proxy_dials_the_cluster_member() {
+    let shop = |id: u8, publication: &str, upstream: &str| {
+        json!({"id": id, "domain": format!("s{id}.example"), "publication": publication,
+            "upstream": upstream})
+    };
+    let mut restricted = shop(4, "public", "https://shop.prod");
+    restricted["restricted_proxy"] = json!({"tls_server_name": "stats.orbit", "paths": ["/js/*"]});
+    let mut router = state(&[
+        shop(1, "public", "https://shop.prod"),
+        shop(2, "private", "https://shop.prod:9443"),
+        shop(3, "public", "http://shop.prod"),
+        restricted,
+        shop(5, "public", "https://a.wild.prod"),
+        shop(6, "public", "https://shop.prod."),
+    ]);
+    let proxy = |domain: &str| orbit_proto::cluster::Proxy {
+        domain: domain.into(),
+        upstream: "10.0.0.4:8443".into(),
+    };
+    let cluster = orbit_proto::cluster::Config {
+        proxies: vec![proxy("shop.prod"), proxy("*.wild.prod")],
+        ..Default::default()
+    };
+    router.clusters.insert(2, cluster);
+    let config = json_of(&config(&fleet_authority(), &router));
+    let routes = config["apps"]["http"]["servers"]["orbit"]["routes"]
+        .as_array()
+        .unwrap();
+    for (id, dial, name) in [
+        (1, "10.0.0.4:8443", json!("shop.prod")),
+        (2, "10.0.0.4:8443", json!("shop.prod")),
+        (3, "shop.prod:80", Value::Null),
+        (4, "shop.prod:443", json!("stats.orbit")),
+        (5, "a.wild.prod:443", json!("a.wild.prod")),
+        (6, "shop.prod.:443", Value::Null),
+    ] {
+        let id = format!("route-{id}");
+        let route = routes.iter().find(|r| r["@id"] == id.as_str()).unwrap();
+        let inner = route["handle"][0]["routes"].as_array().unwrap();
+        let mut handlers = inner.iter().map(|route| &route["handle"][0]);
+        let proxy = handlers.find(|h| h["handler"] == "reverse_proxy").unwrap();
+        assert_eq!(proxy["upstreams"], json!([{"dial": dial}]), "{id}");
+        assert_eq!(proxy["transport"]["tls"]["server_name"], name, "{id}");
+    }
+}
+
 #[test]
 fn the_metrics_listener_only_exposes_metrics_for_the_scraper_and_awake_routed_instances() {
     let mut state = state(&[
