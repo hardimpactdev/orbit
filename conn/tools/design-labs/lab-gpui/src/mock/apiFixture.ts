@@ -492,6 +492,17 @@ function routeFor(
   return null;
 }
 
+/** The header or parameter that the chosen authentication adds, as Conn does it (`bridge.ts`). */
+function authentication({ auth }: ApiRequestDraft): { in: "header" | "query"; name: string; value: string } | null {
+  if (auth?.type === "bearer" && auth.token.trim()) return { in: "header", name: "Authorization", value: `Bearer ${auth.token.trim()}` };
+  if (auth?.type === "basic" && (auth.username || auth.password)) {
+    const bytes = new TextEncoder().encode(`${auth.username}:${auth.password}`);
+    return { in: "header", name: "Authorization", value: `Basic ${btoa(String.fromCharCode(...bytes))}` };
+  }
+  if (auth?.type === "apikey" && auth.apiKeyName.trim()) return { in: auth.apiKeyIn, name: auth.apiKeyName.trim(), value: auth.apiKeyValue };
+  return null;
+}
+
 /** Stands in for `window.desktopBridge.apiSend`: resolves a draft against local fixtures only. */
 export function respond(request: ApiRequestDraft): ApiResponse {
   const raw = request.url.trim();
@@ -514,6 +525,10 @@ export function respond(request: ApiRequestDraft): ApiResponse {
 
   const sent = request.headers.filter((header) => header.enabled && header.name.trim());
   const headers = new Map(sent.map((header) => [header.name.trim().toLowerCase(), header.value]));
+  const added = authentication(request);
+  if (added?.in === "query") url.searchParams.set(added.name, added.value);
+  // A header that was set by hand wins
+  else if (added && !headers.has(added.name.toLowerCase())) headers.set(added.name.toLowerCase(), added.value);
   const bodyless = request.method === "GET" || request.method === "HEAD";
   const body = bodyless ? "" : request.body;
 

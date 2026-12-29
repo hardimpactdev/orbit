@@ -43,7 +43,8 @@ import "./ApiPanel.css";
 type EditorTab = "headers" | "body" | "params" | "auth";
 const TAB_NAMES = { headers: "Headers", body: "Body", params: "Params", auth: "Auth" } as const;
 
-const states = ["response", "empty", "sending", "error"] as const;
+/** "as sent" shows what each request was really answered with; the others show the open one in that state. */
+const states = ["as sent", "empty", "sending", "error"] as const;
 type State = (typeof states)[number];
 const stateChoice: LabChoice = {
   kind: "choice",
@@ -51,7 +52,7 @@ const stateChoice: LabChoice = {
   key: "state",
   label: "State",
   options: states,
-  fallback: "response",
+  fallback: "as sent",
 };
 
 const BODY_MODES: [BodyMode, string][] = [
@@ -69,28 +70,26 @@ const AUTH_TYPES: [ApiAuth["type"], string][] = [
 
 /* ─── Query rows ───────────────────────────────────────────────────────── */
 
-const queryOf = (url: string) => url.split("?")[1] ?? "";
+/** An address before its query, the query, and what follows from its "#" on. It may still be half typed. */
+function parts(url: string) {
+  const hash = url.includes("#") ? url.indexOf("#") : url.length;
+  const start = url.slice(0, hash).includes("?") ? url.indexOf("?") : hash;
+  return { base: url.slice(0, start), query: url.slice(start + 1, hash), hash: url.slice(hash) };
+}
 const pairs = (query: string): ApiHeaderRow[] =>
-  query
-    .split("&")
-    .filter(Boolean)
-    .map((pair, index) => {
-      const [name = "", ...value] = pair.split("=");
-      return { id: `url-${index}`, name, value: value.join("="), enabled: true };
-    });
+  [...new URLSearchParams(query)].map(([name, value], index) => ({ id: `url-${index}`, name, value, enabled: true }));
+/** The query that the rows that are on make; one without a name waits for it. */
 const joined = (rows: readonly ApiHeaderRow[]) =>
-  rows
-    .filter((row) => row.enabled && (row.name || row.value))
-    .map((row) => (row.value ? `${row.name}=${row.value}` : row.name))
-    .join("&");
+  new URLSearchParams(rows.filter((row) => row.enabled && row.name.trim()).map((row) => [row.name.trim(), row.value])).toString();
 const withQuery = (url: string, rows: readonly ApiHeaderRow[]) => {
+  const { base, hash } = parts(url);
   const query = joined(rows);
-  return url.split("?")[0]! + (query ? "?" + query : "");
+  return base + (query ? "?" + query : "") + hash;
 };
 /** The parameters as they were edited, with those that are off or still empty. After the address itself was
  *  edited it decides, and only those that are off are kept. */
 function paramRows({ url, params = [] }: ApiRequestDraft): readonly ApiHeaderRow[] {
-  const query = pairs(queryOf(url));
+  const query = pairs(parts(url).query);
   if (params.length && joined(params) === joined(query)) return params;
   return [...query, ...params.filter((row) => !row.enabled).map((row, index) => ({ ...row, id: `off-${index}` }))];
 }
@@ -478,14 +477,20 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
   const [drafts, setDrafts] = useState(() => loadDrafts(storageKey));
   const { requests, selectedId } = drafts;
   const selected = requests.find((r) => r.id === selectedId) ?? requests[0]!;
-  const state = useLabChoice(stateChoice.section, stateChoice.key, stateChoice.label, states, "response") as State;
+  const state = useLabChoice(stateChoice.section, stateChoice.key, stateChoice.label, states, stateChoice.fallback) as State;
+  /** What is done with a request shows what comes of it. */
+  const asSent = () => writeChoice(stateChoice, "as sent");
   const [tab, setTab] = useState<EditorTab>("headers");
 
-  // What each request was last answered with; one not sent in this visit shows its saved answer.
-  const [answers, setAnswers] = useState<Record<string, ApiResponse>>({});
+  // What each request was last answered with, or null before it is sent. One of which nothing is known here shows
+  // its saved answer.
+  const [answers, setAnswers] = useState<Record<string, ApiResponse | "sending" | null>>({});
+  const settle = (id: string, answer: ApiResponse | "sending" | null) => setAnswers((all) => ({ ...all, [id]: answer }));
   // oxlint-disable-next-line react-hooks/exhaustive-deps -- typing in a request does not answer it
   const unsent = useMemo(() => respond(selected), [selected.id]);
-  const answer = answers[selected.id] ?? unsent;
+  const known = answers[selected.id];
+  const own = known === undefined ? unsent : known;
+  const answer = own && own !== "sending" ? own : unsent;
   let domain = "app.example.com";
   try {
     domain = new URL(selected.url).host;
@@ -504,7 +509,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
     toolbar: null,
   };
   const response =
-    state === "error" ? (answer.error ? answer : refused) : state === "response" ? answer : null;
+    state === "error" ? (answer.error ? answer : refused) : state === "as sent" && own !== "sending" ? own : null;
 
   const [history, setHistory] = useState<Request[]>(() => {
     const first = capture(selected, unsent);
@@ -514,8 +519,9 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
   const [orbitReady, setOrbitReady] = useState(false);
   const [processes, setProcesses] = useState(initialProcesses);
   const page = useRef<HTMLDivElement>(null);
-  const timer = useRef<number>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  // Several requests can be under way
+  const timers = useRef<number[]>([]);
+  useEffect(() => () => timers.current.forEach(window.clearTimeout), []);
 
   useEffect(() => {
     try {
@@ -525,7 +531,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
     }
   }, [drafts, storageKey]);
 
-  const sending = state === "sending";
+  const sending = state === "sending" || (state === "as sent" && own === "sending");
   const canSend = !sending && selected.url.trim() !== "";
   const change = (patch: Partial<ApiRequestDraft>) =>
     setDrafts((current) => ({
@@ -534,31 +540,40 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
     }));
   const add = (request: ApiRequestDraft) => {
     setDrafts((current) => ({ requests: [...current.requests, request], selectedId: request.id }));
-    writeChoice(stateChoice, "empty");
+    settle(request.id, null);
+    asSent();
   };
   const remove = () => {
     const index = requests.findIndex((r) => r.id === selected.id);
     const rest = requests.filter((r) => r.id !== selected.id);
-    if (!rest.length) rest.push(newApiRequest());
+    if (!rest.length) {
+      rest.push(newApiRequest());
+      settle(rest[0]!.id, null);
+    }
+    asSent();
     setDrafts({ requests: rest, selectedId: rest[Math.min(index, rest.length - 1)]!.id });
   };
   const send = () => {
     if (!canSend) return;
-    writeChoice(stateChoice, "sending");
+    settle(selected.id, "sending");
+    asSent();
     const reply = respond({ ...selected, body: sentBody(selected) });
-    timer.current = window.setTimeout(() => {
-      setAnswers((all) => ({ ...all, [selected.id]: reply }));
+    const timer = window.setTimeout(() => {
+      settle(selected.id, reply);
       const next = capture(selected, reply);
       if (next) setHistory((all) => [...all, next]);
-      writeChoice(stateChoice, reply.error ? "error" : "response");
     }, 600);
+    timers.current.push(timer);
   };
 
   const saved: MenuEntry[] = [
     ...requests.map((r) => ({
       label: apiRequestLabel(r),
       checked: r.id === selected.id,
-      run: () => setDrafts((current) => ({ ...current, selectedId: r.id })),
+      run: () => {
+        setDrafts((current) => ({ ...current, selectedId: r.id }));
+        asSent();
+      },
     })),
     "separator",
     { label: "New request", run: () => add(newApiRequest()) },

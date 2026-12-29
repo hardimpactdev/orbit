@@ -1284,7 +1284,8 @@ export function WebToolbar({
           role="group"
           aria-label={active + " panel"}
           onPointerEnter={stay}
-          onPointerLeave={() => !pinned && later(120, null)}
+          // Back to the pinned one, if there is one
+          onPointerLeave={() => later(120, null)}
           onPointerDown={(event) => {
             const target = event.target as HTMLElement;
             if (!target.closest(".wt-header") || target.closest("button, input")) return;

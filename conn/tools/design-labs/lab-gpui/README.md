@@ -126,7 +126,7 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Menu** (`Menu`) | 12px corners, 4px padding, 4px under its button, 184 to 320px wide (264px when it hangs from a button's left edge); items 28px with 8px corners and 8px at the sides, 13/20; hints and headings 12/20 muted; a check at the end of a chosen item; a line with 4px around it between groups; what cannot be undone comes last, in red |
 | **Filter** (`PanelBarFilter`) | a bar button that opens a menu: icon, words, a count (11px muted) and a chevron. All filters of a bar share one container, a 14px line between two of them. Something left out tints it blue. In a narrow bar the words go before the icon, and its name is in the tooltip then |
 | **Search** (`PanelBarSearch`) | a container with a 15px icon, 13/20; Escape empties it and leaves it. In a menu it is a 32px pill (`SearchField`) |
-| **Names with values** (`NameValueRows`) | every row is a container, 4px from the sides and from the next: checkbox, name (40%), value, with a line between them, and a button that removes the row while it is hovered or has the focus. The button that adds one is on the bar over it |
+| **Names with values** (`NameValueRows`) | every row is a container, 4px from the sides and from the next: checkbox, name (40%), value, with a line between them, and a button that removes the row while it is hovered or has the focus. The button that adds one is on the bar over it. Only in MCP's Server tab, which has no bar over them, it stands under the rows, with its words |
 | **Text box** (`TextBox`), **text line** (`TextLine`) | text of more than one line in a container, 12/18 monospace, 10px from its sides and 6px from its top: 3 to 12 rows high with its text (66 to 228px), then it scrolls; its first line stands as the text in a 28px field. JSON, XML and SQL are coloured with every key, over 8,000 characters when the typing pauses, API's body not at all over 250,000: API's body, MCP's JSON, Database's query. Or one line of 28px in the same text, under its label |
 | **Checkbox** (`Checkbox`) | 14px, 5px corners: a 1px muted line, or filled with the text colour and a 12px check. In a list or a form; a setting has a switch, and a task in written text shows its state icon |
 | **Text area** (`TextArea`) | 12px corners, 1px line, control fill, 8px and 12px padding, 14/20 |
@@ -191,7 +191,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 - **Bar,** with its line: back, forward and reload; the address, with a globe, as wide as fits; appearance, DevTools and open in the system browser. Appearance goes from System to Dark to Light, its icon shows the one that is on, and it is tinted while that is not System.
 - **Page:** from edge to edge between the lines of the two bars, without a margin or a border.
 - **Orbit toolbar:** a bar at the bottom, its line above it, words 12/16 and icons 14px. In containers: how many requests there were, then the current one with status, method and route, which takes the free width; time, memory, queries and models; Orbit; the versions of Laravel and PHP. An amber 6px dot on an icon marks duplicate or slow queries, or a stopped process.
-- **Flyout** of a part of that toolbar: on top of the bar, 4px from the panel's sides, 12px corners, 384px high. Its 44px header is dragged to resize it, from 192px to 4px below the page's top. It opens 75ms after the pointer comes and closes 120ms after it leaves; a click keeps it open, and its button stays filled. What is in it, with its own tabs and labels, is as in the app.
+- **Flyout** of a part of that toolbar: on top of the bar, 4px from the panel's sides, 12px corners, 384px high. Its 44px header is dragged to resize it, from 192px to 4px below the page's top. It opens 75ms after the pointer comes and closes 120ms after it leaves; a click keeps it open, and its button stays filled. While one is kept open, hovering another part shows that one, and it comes back 120ms after the pointer leaves. What is in it, with its own tabs and labels, is as in the app.
 
 | State | |
 | --- | --- |
@@ -201,14 +201,14 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 **Narrow:** the address gives way. In the toolbar the versions go below 672px and the route is shortened to 12 characters below 400px; measurements without room go whole, the last one first.
 
-**Unlike the app:** its two 48px bars with round, 32px groups are the shared 37px bar, and the flyout stands 4px from the sides, not 6px. The app's Vault login button and "Waiting for Vault…" are not in the lab: they stay at the end of the address, the button 24px as in any container.
+**Unlike the app:** its two 48px bars with round, 32px groups are the shared 37px bar, and the flyout stands 4px from the sides, not 6px. In the app a hovered flyout stays when the pointer leaves it while another is kept open; here that one comes back. The app's Vault login button and "Waiting for Vault…" are not in the lab: they stay at the end of the address, the button 24px as in any container.
 
 ### Database
 
 [The panel](http://127.0.0.1:5800/?panel=database), on an invented database. Its queries really run.
 
-- **Bar,** with its line: the connection, as wide as fits, with a database or Vault icon, its name and, muted, its address; refresh and disconnect; play (Run query, ⌘↵), off while there is no query.
-- **Connection menu:** from the left edge of the connection, 4px under it, 340px wide and at most 420px high. A search on top, then Connections and Vault, a check at the open one, and at the bottom, always in sight, Add connection, Copy to a new connection or Edit connection, and Delete connection. Arrows, Enter and Escape work from the search.
+- **Bar,** with its line: the connection, as wide as fits, with a database or Vault icon, its name and, muted, its address (none for one from Vault); refresh and disconnect; play (Run query, ⌘↵), off while there is no query.
+- **Connection menu:** from the left edge of the connection, 4px under it, 340px wide and at most 420px high. A search on top, then Connections, each with its address, and Vault, without; a check at the open one. Arrows, Enter and Escape work from the search. At the bottom, always in sight, what can be done, which depends on where the open connection comes from: Add connection always; for the project's own (`.env`) also Copy to a new connection; for one that was added by hand also Edit connection and Delete connection; for one from Vault nothing else.
 - **Tables,** at the left: 29% of the panel, 100 to 208px, a line at their right. A search, then a [side list](#panel-bars) of names without icons.
 - **Query:** a [text box](#parts) level with the tables' search, 4px from the edges, at most 45% of the panel's height. JetBrains Mono, a tab is 4 wide.
 - **Results:** underlined tabs, Rows and Structure, each with its count, and at the end of the row the duration. When rows were cut off, "First 500 rows" stands before it, and Rows has no count. The first column starts under the tab's word. Rows are 12/17 JetBrains Mono, 10px above and below and 12px beside a value, at most 288px a column, with a line under each; the header stays while they scroll; NULL is muted and in italics. Structure lists one column per row: its name, a key at a primary one, then type, nullable and default.
@@ -234,7 +234,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 - **Opened file:** one bar over the file and the tree beside it. The path in a container, each folder at most 160px, a chevron after it that opens a 260px menu of that folder, and a fade where it is cut off; then what the file's type offers; then ⋯ and the file tree. The path starts with the project.
 - **What a type offers:** open in the browser (HTML, PDF), add selection (while text is selected), annotations (a rendered diagram), rendered or source (Markdown, tables, diagrams), word wrap (source), copy.
 - **Tree beside a file:** at the right, with a line before it, 256px wide. Its edge is dragged from 160 to 560px, at most 45% of the panel, and that is remembered.
-- **⋯ and a right click on a row:** a 220px menu: Open, Reveal in Finder (only for files on this Mac), Copy relative path, full path or mention, Add to chat. A row can also be dragged to the composer.
+- **⋯ and a right click on a row:** a 220px menu: Open and Reveal in Finder (both only for files on this Mac), Copy relative path, full path or mention, Add to chat. A row can also be dragged to the composer.
 
 | File | |
 | --- | --- |
@@ -249,7 +249,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 | Tree | [loading](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=loading), [error](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=error), [empty folder](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=empty+folder), [connecting](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=connecting), [waiting for the folder](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=waiting+for+the+folder), [no thread](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=no+thread), [folder refused](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=folder+refused) |
 | File | [loading](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php&state.files.preview=loading), [error](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php&state.files.preview=error), [missing](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Invoice.php), [cut off](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php&state.files.preview=truncated), [the lines have changed](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php&state.files.preview=lines+changed) |
 | A folder's menu | open a chevron, with `state.files.folder=loading` or `error` |
-| Files on another machine | [node-2](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.machine=node-2), without Reveal in Finder |
+| Files on another machine | [node-2](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.machine=node-2), without Open and Reveal in Finder |
 
 **Narrow:** what the type offers moves into ⋯ and comes back, as described under [Panel bars](#panel-bars). Below 540px "Read-only" is its lock alone.
 
@@ -295,7 +295,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 - **[Playground](http://127.0.0.1:5800/?panel=mcp&state.mcp.detail=Playground):** an argument is a label over its field, 6px between them, 14px from one to the next. The label has the name in the text colour, the asterisk and the type, 12px and muted, at the x of the tabs' words. The field is a text line, a text box for an object or a list, or a choice that looks like a text line and opens a menu. Yes or no is a checkbox before its label. The arguments take at most half the height, then scroll and fade out at the bottom while there are more. What is wrong with one stands in red under it.
 - **As JSON:** all arguments in one text box, and the schema below. A value that is not finished is kept aside, and has to be fixed or discarded.
 - **Result:** underlined tabs 12px under the last field: Result, with a red "Error" pill after an error, and JSON; at the end the time, formatted or raw, and copy.
-- **[Server](http://127.0.0.1:5800/?panel=mcp&state.mcp.section=Server):** what it says of itself, then its name, and for STDIO the folder and environment variables, else headers, as [names with values](#parts). A saved secret is never shown, only that there is one.
+- **[Server](http://127.0.0.1:5800/?panel=mcp&state.mcp.section=Server):** what it says of itself, then its name, and for STDIO the folder and environment variables, else headers, as [names with values](#parts), with "Add variable" or "Add header" under the rows, and below that "Show typed values" once there is a row. A saved secret is never shown, only that there is one.
 
 | State | |
 | --- | --- |
@@ -313,9 +313,9 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 - **Bar,** without a line: the menu of saved requests; method and address in one container; play (Send request, ⌘↵), off without an address. The menu also has New request, Duplicate, Delete, and opens Query parameters and Authentication.
 - **Request:** underlined tabs 12px under the bar's containers, with their line: Headers, with the count of those that are on, and Body. Params and Auth are there while they are open. At the end what the tab needs: a button that adds a header, a parameter or a field; for the body its size and its format (JSON, Raw, Form, None, and Format JSON); for Auth its type.
-- **Headers, parameters, form fields:** [names with values](#parts). The parameters and the address follow each other; one that is off is kept.
+- **Headers, parameters, form fields:** [names with values](#parts). The parameters and the address follow each other: the rows show a value as it is, the address has it encoded (`R&D`, `R%26D`), and one that is off is kept.
 - **Body:** a [text box](#parts), 4px from the line and the edges, coloured by its format or its content type. No body for GET and HEAD, which says so.
-- **Response:** underlined tabs 12px under the last field: Response, with the status as a pill (green, blue from 300, amber from 400, red from 500), and Headers with their count. On Response at the end: time, size, formatted or raw, and copy. The text is 12/18, coloured, 12px from the edges.
+- **Response:** underlined tabs 12px under the last field: Response, with the status as a pill (green, blue from 300, amber from 400, red from 500), and Headers with their count. On Response at the end: time, size, formatted or raw, and copy. The text is 12/18, coloured, 12px from the edges. Every request keeps its own response, also while another is sent.
 - **Height:** the request takes what it needs, at most 45% of the panel, then scrolls; the response has the rest. No line between them, the space sets them apart.
 - **Orbit toolbar:** [Browser's](#browser), at the bottom, once a response has brought its data.
 

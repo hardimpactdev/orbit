@@ -428,7 +428,7 @@ function ArgumentValue({
         </Menu>
       );
     case "json":
-      return <TextBox {...props} value={value} onChange={(event) => onChange(event.target.value)} placeholder="{}" />;
+      return <TextBox {...props} language="json" value={value} onChange={(event) => onChange(event.target.value)} placeholder="{}" />;
     default:
       return (
         <TextLine
@@ -806,10 +806,11 @@ function Item({
               if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) run(event);
             }}
           >
-            <div className="mcp-call-body panel-bar-scroller">
+            <div className="mcp-call-body data-syntax panel-bar-scroller">
               {text !== null ? (
                 <>
                   <TextBox
+                    language="json"
                     aria-label="Arguments (JSON object)"
                     value={text}
                     onChange={(event) => {
