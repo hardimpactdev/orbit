@@ -1502,6 +1502,20 @@ async fn an_enabled_extension_declares_the_ports_of_its_services(app: Applicatio
     assert_eq!(replaced.status, db::Status::Succeeded, "{replaced:?}");
     let hub = pairs(&[("exporter-9100-tcp-wireguard", SERVING_NODE)]);
     assert_eq!(exporter().await, hub);
+    // Keeping a port asks nothing of its node, which can be away.
+    declare(Some(&["scraper"]));
+    let uses = EXPORTER.lock().unwrap().exposures.clone();
+    let op = crate::operations::record("watched", "proof.path", json!({})).await;
+    let kept = crate::operations::run_and_wait(&state, op.unwrap(), move |state| async move {
+        crate::firewall::paths::keep_extension(&state, &uses).await?;
+        declare(Some(&[]));
+        let who = format!("{SERVING_NODE},scraper");
+        let host = pairs(&[("exporter-9100-tcp-wireguard", &who)]);
+        assert_eq!(only(open(&state, "watched").await, "exporter"), host);
+        Ok(json!({}))
+    });
+    assert_eq!(kept.await.unwrap().status, db::Status::Succeeded);
+    assert_eq!(exporter().await, hub);
     db::extensions::set("exporter", false).await.unwrap();
     assert_eq!(exporter().await, []);
 }

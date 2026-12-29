@@ -1216,6 +1216,12 @@ pub trait Host: Transactions {
         &self,
         exposures: Vec<crate::NodeExposure>,
     ) -> BoxFuture<'_, HostResult<()>>;
+    /// Keeps node ports that are in use open until the running Operation ends, whatever the records say by then. Waits for no
+    /// node.
+    fn keep_node_exposures(
+        &self,
+        exposures: Vec<crate::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Applies the node's native host exporter and optional Caddy listener.
     fn metrics_exporter_converge<'a>(
         &'a self,

@@ -36,7 +36,7 @@ sequenceDiagram
     Note over G: Record the host exporter selection
     opt Docker is reachable
       G->>N: Remove Docker node_exporter Process if present
-      %%> When a switch from Docker mode cannot remove it and it still runs, the Operation fails and the Docker exporters stay the recorded ones.
+      %%> When a switch from Docker mode cannot remove it, the Operation fails and the Docker exporters stay the recorded ones, as in external mode.
       N->>D: Remove Docker node_exporter container if present
       Note over G: Open the cAdvisor port<br/>to Prometheus and the Hub
       %%> The port stays open until the Operation ends, also while cAdvisor is replaced, and after that once a cAdvisor container was made. When none is made, for example because its image does not come, the Operation fails and port 19102 closes. A native exporter that is already recorded stays enrolled.
@@ -69,12 +69,13 @@ sequenceDiagram
     %%> A node with strict access has to confirm the firewall revision that opens them, otherwise the Operation fails with `firewall.path_not_open`. The port stays open once the exporter is recorded, and closes with an Operation that fails before that.
     G->>N: Probe HTTP /metrics on the registered WireGuard address
     N-->>G: Prometheus or OpenMetrics text
-    opt Orbit's own exporters were enrolled before
-      G->>N: Remove cAdvisor
-      %%> When this fails, the Operation fails and the enrolled exporters stay as they are.
+    opt Exporters were enrolled before
+      G->>N: Remove what an earlier failed switch left beside them
+      %%> A native exporter beside Docker exporters goes before the probe, and Docker Processes beside a native or external one after it. When this fails, the Operation fails and the enrolled exporters stay as they are.
+      G->>N: Clear the Caddy metrics listener of an enrolled native exporter
       Note over G: Record the external exporter
-      G->>N: Remove the Docker node_exporter or the native exporter
-      %%> A native exporter is removed only when there is one: after host mode, or when an earlier switch could not remove it. Such a leftover goes before anything else changes. When the removal fails, the Operation fails. If the earlier node_exporter still serves, it is the recorded one again. Otherwise the external exporter stays recorded, and a repeat or `metrics:exporter:disable` finishes the removal.
+      G->>N: Remove the enrolled node_exporter, then cAdvisor
+      %%> A native exporter is only removed when there is one. When one of these steps fails, the Operation fails and the Hub gets the earlier exporters to serve again: it checks the node_exporter, sets it up again if it is gone, and restores its record, cAdvisor and the Caddy listener. If the earlier node_exporter does not come back, the external one stays recorded, and a repeat or `metrics:exporter:disable` finishes the removal. The ports of the earlier exporters stay open until the Operation ends.
     end
   else docker
     Note over G: Open both exporter ports<br/>to Prometheus and the Hub
@@ -85,12 +86,11 @@ sequenceDiagram
     %%> Explicit `metrics:exporter:enable` in Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as explicit host mode: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing `--docker_only=true` argument or private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
     opt Native exporter was enrolled
       G->>N: Clear its Caddy metrics listener once both Processes run
-      %%> When this fails, the Operation fails and the native exporter, which still serves, stays the recorded one.
     end
     Note over G: Record the Docker exporter selection
     opt Native exporter was enrolled
       G->>N: Remove the native exporter
-      %%> The Docker exporters are recorded by now, so the recorded exporter serves whatever this step does. When it fails, the Operation fails, and a repeat or `metrics:exporter:disable` removes the native exporter.
+      %%> When this or clearing the listener fails, the Operation fails and the native exporter serves and is recorded again, as in external mode. If it does not come back, the Docker exporters stay recorded, and a repeat or `metrics:exporter:disable` removes what is left of it.
     end
   end
   Note over G: Settle the Operation

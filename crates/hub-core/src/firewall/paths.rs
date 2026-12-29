@@ -132,6 +132,20 @@ pub async fn open_extension(
     open_by(state, records, openings).await
 }
 
+/// [`keep`] for ports that an extension uses.
+///
+/// # Errors
+///
+/// As [`keep`].
+pub async fn keep_extension(
+    state: &AppState,
+    exposures: &[orbit_extension::NodeExposure],
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let openings = exposures.iter().flat_map(|e| records.extension_openings(e));
+    keep(state, openings.collect()).await
+}
+
 /// Opens the fleet's Mailpit at `mail` for `sender`, before its containers send their mail there.
 ///
 /// # Errors

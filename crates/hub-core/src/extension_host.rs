@@ -254,6 +254,14 @@ fn operation_refusal(error: orbit_proto::ActionError) -> Refusal {
     Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
 }
 
+fn path_refusal(error: crate::operations::JobError) -> Refusal {
+    let code = match error.code() {
+        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
+        _ => crate::firewall::paths::NOT_OPEN,
+    };
+    Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
+}
+
 async fn extension_job(
     job: impl Future<Output = HostResult<OperationOutput>>,
 ) -> crate::operations::JobResult {
@@ -1496,13 +1504,19 @@ impl<S: Resources> Host for HubHost<S> {
             outside_transaction()?;
             crate::firewall::paths::open_extension(&self.state, &exposures)
                 .await
-                .map_err(|error| {
-                    let code = match error.code() {
-                        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
-                        _ => crate::firewall::paths::NOT_OPEN,
-                    };
-                    Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
-                })
+                .map_err(path_refusal)
+        })
+    }
+
+    fn keep_node_exposures(
+        &self,
+        exposures: Vec<orbit_extension::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::firewall::paths::keep_extension(&self.state, &exposures)
+                .await
+                .map_err(path_refusal)
         })
     }
 
