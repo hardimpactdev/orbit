@@ -270,8 +270,6 @@ impl Fleet {
             db::record_seal_key(node, &self.agent.seal_key(node))
                 .await
                 .unwrap();
-            // The fake agent reports under the node's name, as an agent from before the identities does.
-            db::node_wire::test_legacy(node, None).await;
             if node != OTHER {
                 db::conn::upsert_node_env(
                     node,
@@ -1097,8 +1095,6 @@ mod keeping_machines_on_their_set {
             .unwrap();
         let key = state.bus.agent().unwrap().seal_key(name);
         db::record_seal_key(name, &key).await.unwrap();
-        // The fake agent reports under the node's name, as an agent from before the identities does.
-        db::node_wire::test_legacy(name, None).await;
         crate::presence::test_heartbeat(name, Utc::now())
             .await
             .unwrap();

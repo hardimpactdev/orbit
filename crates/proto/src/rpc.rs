@@ -26,6 +26,11 @@ pub trait Call: Serialize + DeserializeOwned + Send + 'static {
     /// The call's kind, as the request's [`Order::kind`] names it.
     const KIND: &'static str;
     type Reply: Serialize + DeserializeOwned + Send + 'static;
+
+    /// Where `reply` says which node it is about, for the replies that do. The agent writes there who it is on the transport.
+    fn about(_reply: &mut Self::Reply) -> Option<&mut String> {
+        None
+    }
 }
 
 /// The agent's answer to one call: its reply or its error, which starts with an error code (`process.not_found: ...`).
@@ -252,6 +257,10 @@ pub struct NodeDoctor {}
 impl Call for NodeDoctor {
     const KIND: &'static str = kind::NODE_DOCTOR;
     type Reply = crate::state::NodeState;
+
+    fn about(reply: &mut Self::Reply) -> Option<&mut String> {
+        Some(&mut reply.node)
+    }
 }
 
 /// `tool.scan`: each Tool Manager's installed packages on the node.

@@ -194,6 +194,10 @@ pub(super) async fn import(
             format!("database {slug} is importing"),
         )
     })?;
+    // From the first byte of the dump until its order ended, the node stays who it is: a move would take the dump away.
+    let node_held = orbit_hub_core::node_wire::hold(&state, &server.node)
+        .await
+        .map_err(|error| store_unavailable(error.to_string()))?;
     let carrier = crate::bulk::hub_carrier(&state, &server.node)
         .await
         .map_err(|error| match error.code() {
@@ -229,8 +233,8 @@ pub(super) async fn import(
     let mut dump = json!({"name": object, "size": size, "sha256": sha256});
     match carrier {
         Carrier::Nats => {
-            let bucket = orbit_hub_core::node_wire::in_bucket(&state, &server.node).await;
-            dump["bucket"] = json!(bucket.map_err(|e| store_unavailable(e.to_string()))?);
+            let bucket = orbit_proto::object::in_bucket(&state.subject_prefix, &node_held.token);
+            dump["bucket"] = json!(bucket);
         }
         Carrier::Bulk => dump[Carrier::PARAM] = json!(carrier),
     }
@@ -257,7 +261,9 @@ pub(super) async fn import(
         }
     };
     operations::run_held(&state, op.clone(), claim, move |s| async move {
-        job(s, node, hold, carrier, object, params).await
+        let done = job(s, node, hold, carrier, object, params).await;
+        drop(node_held);
+        done
     });
     Ok(accepted(op))
 }
@@ -273,7 +279,7 @@ async fn store(
     match carrier {
         Carrier::Nats => crate::objects::put_for_node(state, node, object, upload).await,
         Carrier::Bulk => {
-            let place = crate::objects::Place::In(node).on_wire().await?;
+            let place = crate::objects::Place::In(node).on_disk(state).await?;
             state
                 .artifacts
                 .put(place.borrow(), object, Kind::DatabaseDump, upload, DUMP_MAX)
@@ -738,6 +744,58 @@ mod tests {
         );
         assert_eq!(agent.object_moves(), moves);
         assert_eq!(agent.runs().len(), 2);
+    }
+
+    /// From the first byte of the dump until the node answered its order, whichever way it goes, the node cannot become its identity,
+    /// which would take the dump from under the order.
+    #[laravel::test(app = loading_agent)]
+    async fn an_import_holds_its_node_until_the_dump_is_used(app: Application) {
+        use orbit_hub_core::node_wire::test_held;
+
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        crate::db::node_wire::test_legacy("db", None).await;
+        let agent = s.bus.agent().unwrap().clone();
+        for ready in [true, false] {
+            agent.hold_kind(action::DATABASE_IMPORT);
+            if ready {
+                crate::bulk::test_ready(&s, &["db"]).await;
+            } else {
+                crate::bulk::test_report(&s, "db", true, None);
+            }
+            let (parts, body) = tokio::sync::mpsc::unbounded_channel::<io::Result<Bytes>>();
+            let body =
+                futures::stream::unfold(body, async |mut body| Some((body.recv().await?, body)));
+            parts.send(Ok(Bytes::from_static(b"SELECT 1;\n"))).unwrap();
+            let state: Inject<AppState> = std::sync::Arc::new((*s).clone()).into();
+            let request = import(
+                state,
+                Path("shop".into()),
+                Body::from_stream(Box::pin(body)),
+            );
+            let uploads = async {
+                while !test_held(&s, "db").await {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert!(test_held(&s, "db").await, "the upload is paused");
+                drop(parts);
+            };
+            let (response, ()) = tokio::join!(request, uploads);
+            assert_eq!(response.unwrap().status(), StatusCode::ACCEPTED);
+            agent.wait_for_held_receipt().await;
+            assert!(test_held(&s, "db").await, "the order is out");
+            s.bus.release_held();
+            let freed = async {
+                while test_held(&s, "db").await {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), freed)
+                .await
+                .expect("the node is free again");
+        }
+        assert_eq!(agent.stored_object_count(), 0);
     }
 
     /// An upload past the limit or cut off fails the store, says why, and leaves no object.

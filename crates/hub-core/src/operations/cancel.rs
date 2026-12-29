@@ -190,7 +190,7 @@ pub(super) enum Dispatch {
     Nats {
         recipient: String,
         order: Order,
-        open: crate::node_wire::OpenOrder,
+        open: crate::node_wire::Held,
     },
     Bus(bus_orders::Signed),
 }
@@ -216,10 +216,12 @@ impl Dispatch {
     ) -> Result<ActionResult, JobError> {
         match self {
             Self::Nats { order, open, .. } => {
-                state.bus.send(node, &open.token, order, timeout).await
+                let sent = state.bus.send(node, &open.token, order, timeout).await;
+                super::own_result(node, &open.token, sent)
             }
             Self::Bus(order) => {
-                bus_orders::send(&state.bus_link, node, order, timeout, resend).await
+                let sent = bus_orders::send(&state.bus_link, node, order, timeout, resend).await;
+                super::own_result(node, &order.node, sent)
             }
         }
     }

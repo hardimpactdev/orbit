@@ -390,6 +390,7 @@ pub struct Script<'a> {
 /// - `check_ubuntu`: strict `/etc/os-release` check for Ubuntu (`resolute`) without executing its content;
 /// - `check_account_identity`: refuses `uid == 0`, relative homes, and `/`;
 /// - `real_dir` / `opt_real_dir` / `opt_real_file`: refuses symlinks and wrong file types;
+/// - `check_identity`: refuses a host whose agent stored another node's identity;
 /// - `append_key`: reads and appends to `authorized_keys` with kernel `O_NOFOLLOW` (`dd iflag/oflag=nofollow`).
 const BOOTSTRAP_GUARDS: &str = r#"os_val() {
   v="$1"
@@ -516,6 +517,13 @@ opt_real_dir() {
 opt_real_file() {
   if [ -L "$1" ] || { [ -e "$1" ] && ! [ -f "$1" ]; }; then echo "node.bootstrap_unsafe: $1 is not a real file" >&2; exit 1; fi
 }
+check_identity() {
+  opt_real_file "$1"
+  if [ -f "$1" ] && [ "$(dd if="$1" iflag=nofollow status=none)" != "$2" ]; then
+    echo "node.bootstrap_identity_conflict: $1 says that this host is another node; remove that node's agent and its folder first" >&2
+    exit 1
+  fi
+}
 create_key_file() {
   if ! [ -e "$1" ]; then
     (umask 077; dd if=/dev/null of="$1" conv=excl oflag=nofollow status=none)
@@ -615,6 +623,12 @@ put() {{
 check_ubuntu /etc/os-release
 check_clock {hub_epoch} {max_skew}
 
+# An agent stores who its node is once and for good. A host that still has another node's agent keeps it as it is, with its
+# credentials and settings, until somebody removes that.
+opt_real_dir "/var/lib/$p"
+opt_real_dir "/var/lib/$p/agent"
+check_identity "/var/lib/$p/agent/{id_file}" {node_id}
+
 # The login user, reused when it exists. Refuse uid 0, unsafe homes and symlinks before writing.
 id -u "$u" >/dev/null 2>&1 || useradd --create-home --home-dir "/home/$u" --shell /bin/bash "$u"
 uid=$(id -u "$u")
@@ -685,10 +699,6 @@ opt_real_dir "/var/lib/$p/agent"
 install -d -m 0755 "/var/lib/$p/agent"
 if put "/var/lib/$p/agent/role-settings.json" 0600 {role_settings}; then changed=1; fi
 if put "/etc/$p/agent.env" 0600 {env}; then changed=1; fi
-# This enrollment says who the node is. The agent refuses another identity that it stored for an earlier one.
-own="/var/lib/$p/agent/{id_file}"
-opt_real_file "$own"
-if [ -f "$own" ] && [ "$(dd if="$own" iflag=nofollow status=none)" != {node_id} ]; then rm -f -- "$own"; changed=1; fi
 if put "/etc/systemd/system/$p-agent.service" 0644 {unit}; then changed=1; systemctl daemon-reload; fi
 systemctl enable -q "$p-agent.service"
 if [ "$changed" = 1 ]; then systemctl restart "$p-agent.service"; else systemctl start "$p-agent.service"; fi
@@ -1301,6 +1311,79 @@ mod tests {
         assert!(wireguard_public_key(&[&marker, &marker, DONE]).is_err());
         let invalid = format!("{WIREGUARD_PUBLIC_KEY}{}", key.trim_end_matches('='));
         assert!(wireguard_public_key(&[&invalid, DONE]).is_err());
+    }
+
+    /// A host that still has another node's agent, as a removal on the Hub alone leaves it. The script stops there before it touches
+    /// anything. One without a stored identity, or with this node's, is set up.
+    #[test]
+    fn a_host_that_is_another_node_is_left_as_it_is() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = tempfile::tempdir().unwrap();
+        if !host_dd_supports_excl_and_nofollow(bin.path()) {
+            return;
+        }
+        // The first command that changes a host. A test goes no further.
+        let trap = "#!/bin/sh\necho reached >> \"$ORBIT_TEST_REACHED\"\nexit 9\n";
+        for name in ["useradd", "systemctl", "install", "mv", "visudo"] {
+            let path = bin.path().join(name);
+            std::fs::write(&path, trap).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let own = node_id().to_string();
+        let other = "0d2c1a2e-6f0a-4f0e-8a51-7f3c8f6f0b77";
+        for (stored, goes_on) in [(None, true), (Some(&*own), true), (Some(other), false)] {
+            let host = tempfile::tempdir().unwrap();
+            let root = host.path().to_str().unwrap();
+            let kept = [
+                ("etc/orbit-alt/nats.nkey", "synthetic-former-seed"),
+                ("etc/orbit-alt/agent.env", "ORBIT_NODE=former"),
+                ("var/lib/orbit-alt/agent/journal/op", "{}"),
+            ];
+            for (path, text) in kept {
+                let path = host.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let file = host.path().join("var/lib/orbit-alt/agent/node_id");
+            if let Some(stored) = stored {
+                std::fs::write(&file, format!("{stored}\n")).unwrap();
+            }
+            let reached = bin.path().join("reached");
+            let _ = std::fs::remove_file(&reached);
+            let script = render()
+                .replace("check_ubuntu /etc/os-release", ":")
+                .replace("check_clock 1765800000 15", ":")
+                .replace("u=orbit\n", "u=orbit-test-nobody\n")
+                .replace("/var/lib/", &format!("{root}/var/lib/"))
+                .replace("/etc/", &format!("{root}/etc/"))
+                .replace("/opt/", &format!("{root}/opt/"));
+            let path = std::env::var("PATH").unwrap_or_default();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:{path}", bin.path().display()))
+                .env("ORBIT_TEST_REACHED", &reached)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "the test's own commands stop it");
+            assert_eq!(reached.exists(), goes_on, "{stored:?}");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                said.contains("node.bootstrap_identity_conflict"),
+                !goes_on,
+                "{said}"
+            );
+            assert!(!said.contains("synthetic"), "{said}");
+            for (path, text) in kept {
+                assert_eq!(
+                    std::fs::read_to_string(host.path().join(path)).unwrap(),
+                    text
+                );
+            }
+            let left = std::fs::read_to_string(&file).ok();
+            assert_eq!(left.as_deref().map(str::trim), stored);
+        }
     }
 
     #[test]

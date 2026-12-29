@@ -1637,7 +1637,7 @@ pub async fn send_order_receipt_outcome(
     let order = match route(state, node, &id, bus_work(kind, &params.0)).await? {
         // The params are sealed to the node's key: no secret is ever plain text on NATS.
         Route::Nats { recipient } => {
-            let open = crate::node_wire::open_order(state, node).await?;
+            let open = crate::node_wire::hold(state, node).await?;
             // The time it may take begins when it can go out.
             let expires_at = Utc::now() + timeout;
             let sealed = Order::sealed(
@@ -1843,13 +1843,18 @@ pub async fn wait_order_receipt(
     let pinned = db::order_transports::pin(order_id, node, chosen).await;
     match pinned.map_err(db_err)? {
         Transport::Nats => {
-            let open = crate::node_wire::open_order(state, node).await?;
-            state
+            let open = crate::node_wire::hold(state, node).await?;
+            let waited = state
                 .bus
                 .wait_receipt(node, &open.token, order_id, timeout)
-                .await
+                .await;
+            own_result(node, &open.token, waited)
         }
-        Transport::Bus => bus_orders::wait_receipt(&state.bus_link, node, order_id, timeout).await,
+        Transport::Bus => {
+            let own = on_bus(node).await?;
+            let waited = bus_orders::wait_receipt(&state.bus_link, node, order_id, timeout).await;
+            own_result(node, &own, waited)
+        }
     }
 }
 
@@ -1878,9 +1883,11 @@ pub async fn recall_order_journal(
                 .await
                 .map_err(db_err)?
                 .min(timeout);
+            let own = on_bus(node).await?;
             let recalled =
                 bus_orders::recall(&state.bus_link, node, order_id, timeout, retry).await?;
-            return recalled.ok_or_else(|| {
+            let recalled = recalled.map(|result| own_result(node, &own, Ok(result)));
+            return recalled.transpose()?.ok_or_else(|| {
                 JobError::coded(
                     "operation.no_result",
                     format_args!("node {node} has no result of order {order_id}"),
@@ -1889,7 +1896,7 @@ pub async fn recall_order_journal(
         }
     };
     let expired_at = Utc::now() - chrono::Duration::seconds(60);
-    let open = crate::node_wire::open_order(state, node).await?;
+    let open = crate::node_wire::hold(state, node).await?;
     let probe = Order::sealed(
         order_id.to_owned(),
         kind.to_owned(),
@@ -1899,7 +1906,27 @@ pub async fn recall_order_journal(
         &recipient,
     )
     .map_err(|err| format!("seal journal recall probe for node {node}: {err}"))?;
-    state.bus.send(node, &open.token, &probe, timeout).await
+    let recalled = state.bus.send(node, &open.token, &probe, timeout).await;
+    own_result(node, &open.token, recalled)
+}
+
+/// Who `node` is on the message bus.
+async fn on_bus(node: &str) -> Result<String, JobError> {
+    let id = db::node_ids::require(node).await;
+    Ok(id.map_err(db_err)?.to_string())
+}
+
+/// What `node` answered to an order over a transport where it is `wire`, with its state under the node's name
+/// ([`crate::node_wire::own_state`]).
+fn own_result(
+    node: &str,
+    wire: &str,
+    result: Result<orbit_proto::ActionResult, JobError>,
+) -> Result<orbit_proto::ActionResult, JobError> {
+    result.map(|mut result| {
+        crate::node_wire::own_state(node, wire, &mut result);
+        result
+    })
 }
 
 #[cfg(test)]

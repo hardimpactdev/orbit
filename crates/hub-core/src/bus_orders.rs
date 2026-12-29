@@ -54,6 +54,8 @@ const AWAY: &str = "bus.unavailable";
 pub struct Signed {
     pub id: String,
     pub kind: String,
+    /// The node's identity.
+    pub node: String,
     /// Wiped when they are dropped.
     bytes: Bytes,
     expires_at: DateTime<Utc>,
@@ -141,6 +143,7 @@ pub async fn sign(
     Ok(Signed {
         id: order.order_id,
         kind: order.kind,
+        node: order.node,
         bytes: Bytes::from_owner(signed),
         expires_at,
         secrets,

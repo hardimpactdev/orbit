@@ -12,7 +12,7 @@ use orbit_bus_proto::{fleet, order::Order};
 use orbit_hub_core::db::databases as ddb;
 use orbit_hub_test_support::databases::{create, pg_with_instance};
 use orbit_proto::instance_exec::{error_code, failed_step};
-use orbit_proto::{ActionError, ActionResult, action};
+use orbit_proto::{ActionError, ActionResult, action, rpc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -261,5 +261,75 @@ async fn a_command_that_ends_badly_on_the_bus_keeps_its_output_and_the_warning(a
     assert!(
         s.bus.agent().unwrap().runs().is_empty(),
         "all of them went over the bus"
+    );
+}
+
+/// A node that is on the bus says there that it is its identity, also while its agent still has a name on NATS. Its reports count, in
+/// maintenance and in a converge. One that says anything else, also the name, is no report of the node.
+#[laravel::test(app = app)]
+async fn a_report_on_the_bus_counts_while_the_node_has_a_name_on_nats(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    db::insert_node("linux", "linux", &[], now).await.unwrap();
+    db::sql("UPDATE nodes SET platform = 'linux', agent = 1")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    // What the agent says it is.
+    let says: Arc<std::sync::Mutex<String>> = Arc::default();
+    let facts = {
+        let says = Arc::clone(&says);
+        move || {
+            json!({
+                "node": *says.lock().unwrap(), "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
+                "apt_auto_upgrades_disabled": true,
+            })
+        }
+    };
+    let converges = facts.clone();
+    let (_bus, client, _orders) = on_bus(&s, "linux", move |kind, _| {
+        let mut output = json!({"roles": {}});
+        if kind == action::NODE_CONVERGE {
+            output["state"] = converges();
+        }
+        ActionResult::success(Uuid::nil(), output)
+    })
+    .await;
+    let id = identity("linux").await;
+    let subject = fleet::to_node(&id, fleet::RPC);
+    let calls = client.serve_calls(&subject, move |request| {
+        let call: Value = serde_json::from_slice(&request.payload).unwrap();
+        assert_eq!(call["kind"], rpc::kind::NODE_DOCTOR);
+        let answer = json!(rpc::Answer::Ok(facts()));
+        async move { Ok(serde_json::to_vec(&answer).unwrap().into()) }
+    });
+    let _calls = calls.await.unwrap();
+    db::node_wire::test_legacy("linux", None).await;
+
+    for (about, own) in [(&*id, true), ("linux", false), ("stranger", false)] {
+        *says.lock().unwrap() = about.into();
+        for (path, kind) in [("maintenance/run", "maintenance"), ("converge", "converge")] {
+            s.node_states.forget("linux");
+            let body = (kind == "converge").then(|| json!({}));
+            let path = format!("/api/v1/nodes/linux/{path}");
+            let (status, accepted) = call(&s, Method::POST, &path, body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+            let done = finished(&s, accepted["data"]["id"].as_str().unwrap()).await;
+            let known = s.node_states.latest("linux");
+            assert_eq!(known.is_some(), own, "{kind} of {about}: {done}");
+            assert!(known.is_none_or(|state| state.node == "linux"));
+            if kind == "maintenance" {
+                // It verifies the node by that report.
+                let status = if own { "succeeded" } else { "failed" };
+                let path = "/api/v1/nodes/linux/maintenance/receipts";
+                let (_, receipts) = call(&s, Method::GET, path, None).await;
+                assert_eq!(done["status"], status, "{about}: {}", receipts["data"][0]);
+            }
+        }
+    }
+    assert!(
+        s.bus.agent().unwrap().runs().is_empty(),
+        "all of it went over the bus"
     );
 }

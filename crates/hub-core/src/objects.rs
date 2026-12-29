@@ -108,10 +108,10 @@ pub async fn hand_over_seed(state: &AppState, node: &str, name: &str) -> Result<
     let carrier = crate::bulk::hub_carrier(state, node).await?;
     match carrier {
         Carrier::Bulk => {
-            let token = crate::node_wire::token(node).await?;
+            let held = crate::node_wire::hold(state, node).await?;
             state
                 .artifacts
-                .link_seed(&token, name)
+                .link_seed(&held.token, name)
                 .map_err(|e| failed(e.to_string()))?;
         }
         Carrier::Nats => {
@@ -155,7 +155,7 @@ pub async fn stage_for_node(
     match carrier {
         Carrier::Nats => put_verified_for_node(state, node, name, data, limit).await,
         Carrier::Bulk => {
-            let place = Place::In(node).on_wire().await?;
+            let place = Place::In(node).on_disk(state).await?;
             let stored = state
                 .artifacts
                 .put(place.borrow(), name, kind, data, limit)
@@ -186,16 +186,10 @@ pub async fn expect_from_node(
     match carrier {
         Carrier::Nats => ensure_out_bucket(state, node).await,
         Carrier::Bulk => {
-            let token = crate::node_wire::token(node).await;
+            let held = hold(state, node).await?;
             state
                 .artifacts
-                .expect(
-                    &token.map_err(|e| e.to_string())?,
-                    name,
-                    kind,
-                    limit,
-                    write_once,
-                )
+                .expect(&held.token, name, kind, limit, write_once)
                 .map_err(|e| e.to_string())
         }
     }
@@ -207,7 +201,7 @@ pub async fn discard(state: &AppState, carrier: Carrier, place: Place<'_>, name:
         Carrier::Nats => delete(state, place, name).await,
         Carrier::Bulk => {
             let removed = async {
-                let place = place.on_wire().await?;
+                let place = place.on_disk(state).await?;
                 let removed = state.artifacts.remove(place.borrow(), name);
                 removed.map_err(|error| error.to_string())
             };
@@ -225,10 +219,11 @@ pub async fn put_for_node(
     name: &str,
     data: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<(), String> {
+    let held = hold(state, node).await?;
+    let target = object::in_bucket(&state.subject_prefix, &held.token);
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
         use tokio::io::AsyncReadExt as _;
-        let target = in_bucket(state, node).await?;
         let mut bytes = Vec::new();
         data.read_to_end(&mut bytes)
             .await
@@ -238,7 +233,7 @@ pub async fn put_for_node(
         agent.object_moved(format!("{target}: {name} ({len} bytes)"));
         return Ok(());
     }
-    put_in(&state.nats, in_bucket(state, node).await?, name, data).await
+    put_in(&state.nats, target, name, data).await
 }
 
 /// Streams `data` (bounded to `1..=limit` bytes) into node `node`'s in-bucket as `name`, computes its
@@ -266,7 +261,8 @@ pub async fn put_verified_for_node(
         return Err("object transfer limit must be positive".into());
     }
 
-    let target = in_bucket(state, node).await?;
+    let held = hold(state, node).await?;
+    let target = object::in_bucket(&state.subject_prefix, &held.token);
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
         use tokio::io::AsyncReadExt as _;
@@ -399,39 +395,40 @@ pub enum Place<'a> {
     SeedArchives,
 }
 
-/// A [`Place`] by the token its node has now ([`crate::db::node_wire`]): how the artifact store keeps it, as a ticket names
-/// it.
-pub enum WirePlace {
-    In(String),
-    Out(String),
+/// A [`Place`] in the artifact store, by the token its node has ([`crate::db::node_wire`]). The node keeps the token as long as this
+/// is held.
+pub enum DiskPlace {
+    In(crate::node_wire::Held),
+    Out(crate::node_wire::Held),
     SeedArchives,
 }
 
-impl WirePlace {
+impl DiskPlace {
     #[must_use]
     pub fn borrow(&self) -> Place<'_> {
         match self {
-            Self::In(node) => Place::In(node),
-            Self::Out(node) => Place::Out(node),
+            Self::In(node) => Place::In(&node.token),
+            Self::Out(node) => Place::Out(&node.token),
             Self::SeedArchives => Place::SeedArchives,
         }
     }
+}
+
+async fn hold(state: &AppState, node: &str) -> Result<crate::node_wire::Held, String> {
+    let held = crate::node_wire::hold(state, node).await;
+    held.map_err(|error| error.to_string())
 }
 
 impl Place<'_> {
     /// The place in the artifact store.
     ///
     /// # Errors
-    /// As [`crate::node_wire::token`].
-    pub async fn on_wire(self) -> Result<WirePlace, String> {
-        let token = async |node: &str| {
-            let token = crate::node_wire::token(node).await;
-            token.map_err(|error| error.to_string())
-        };
+    /// As [`crate::node_wire::hold`].
+    pub async fn on_disk(self, state: &AppState) -> Result<DiskPlace, String> {
         Ok(match self {
-            Self::In(node) => WirePlace::In(token(node).await?),
-            Self::Out(node) => WirePlace::Out(token(node).await?),
-            Self::SeedArchives => WirePlace::SeedArchives,
+            Self::In(node) => DiskPlace::In(hold(state, node).await?),
+            Self::Out(node) => DiskPlace::Out(hold(state, node).await?),
+            Self::SeedArchives => DiskPlace::SeedArchives,
         })
     }
 
@@ -466,8 +463,9 @@ pub async fn hand_over(
         Source::Out(node) => Place::Out(node),
         Source::SeedArchives => Place::SeedArchives,
     };
+    let held = hold(state, to).await?;
     let source = place.bucket(state).await?;
-    let target = in_bucket(state, to).await?;
+    let target = object::in_bucket(&state.subject_prefix, &held.token);
     // Tests: the fake agent stands in for the object store.
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
@@ -502,8 +500,9 @@ pub async fn copy_export(
     name: &str,
     expected: Expected<'_>,
 ) -> Result<(), String> {
+    let held = hold(state, to).await?;
     let source = out_bucket(state, from).await?;
-    let target = in_bucket(state, to).await?;
+    let target = object::in_bucket(&state.subject_prefix, &held.token);
     // Tests: the fake agent stands in for the object store.
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
@@ -565,11 +564,11 @@ pub async fn take_verified(
     if carrier == Carrier::Nats {
         return take_verified_node_object(state, node, name, expected, limit).await;
     }
-    let token = crate::node_wire::token(node).await;
-    let token = token.map_err(|error| TakeVerifiedError::Unavailable(error.to_string()))?;
+    let held = hold(state, node).await;
+    let held = held.map_err(TakeVerifiedError::Unavailable)?;
     let (bytes, stored) = state
         .artifacts
-        .take(&token, name, limit)
+        .take(&held.token, name, limit)
         .await
         .map_err(|error| match error.code() {
             Some(orbit_bulk::code::DIGEST_MISMATCH) => {
@@ -945,10 +944,7 @@ pub fn answer_nodes(state: &AppState, credentials: Credentials) {
         let state = app.clone();
         async move {
             Ok::<_, Failure>(match serde_json::from_slice(&payload) {
-                Ok(request) => {
-                    let id = crate::db::node_ids::require(&node).await?.to_string();
-                    crate::bulk::answer(Some(&state), &id, request).await
-                }
+                Ok(request) => crate::bulk::answer_on_bus(&state, &node, request).await?,
                 Err(_) => crate::bulk::malformed(),
             })
         }
@@ -1008,7 +1004,9 @@ pub async fn answer(
         ObjectRequest::Malformed => return status(object::FAILED),
         other => {
             let reply = match other {
-                ObjectRequest::Bulk(request) => crate::bulk::answer(bulk, &msg.wire, request).await,
+                ObjectRequest::Bulk(request) => {
+                    crate::bulk::answer(bulk, &msg.wire, &msg.wire, request).await
+                }
                 _ => crate::bulk::malformed(),
             };
             return Ok(Some((HeaderMap::new(), serde_json::to_vec(&reply)?.into())));

@@ -345,6 +345,31 @@ impl Bus {
         }
     }
 
+    /// Whether an object is on its way to or from `node`, or a part of one, in the node's two buckets. The ones that nobody took
+    /// expire in a day.
+    pub async fn holds_objects(&self, node: &str) -> Result<bool, String> {
+        use futures::TryStreamExt as _;
+
+        for bucket in [
+            orbit_proto::object::in_bucket(&self.prefix, node),
+            orbit_proto::object::out_bucket(&self.prefix, node),
+        ] {
+            let failed = |e: &dyn std::fmt::Display| format!("object bucket {bucket}: {e}");
+            let objects = match self.js.get_stream(format!("OBJ_{bucket}")).await {
+                Ok(objects) => objects,
+                Err(e) if missing_stream(&e) => continue,
+                Err(e) => return Err(failed(&e)),
+            };
+            // The mark of a deleted object stays, its chunks do not.
+            let chunks = objects.info_with_subjects(format!("$O.{bucket}.C.>")).await;
+            let mut chunks = chunks.map_err(|e| failed(&e))?;
+            if chunks.try_next().await.map_err(|e| failed(&e))?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Deletes the stored orders of `node`, so that no agent takes them any more.
     pub async fn drop_orders(&self, node: &str) -> Result<(), String> {
         let subject = subject::orders(&self.prefix, node);
@@ -758,7 +783,8 @@ impl Callee {
                 if state.presence.transport(node) == Some(Transport::Bus) {
                     let id = db::node_ids::require(node).await;
                     let id = id.map_err(|error| rpc::CallError::Failed(error.to_string()))?;
-                    return call_over_bus(&state.bus_link, id, call, remaining).await;
+                    let answer = call_over_bus(&state.bus_link, id, call, remaining).await?;
+                    return own_answer::<C>(node, &id.to_string(), answer);
                 }
                 // The node left the bus, and NATS never had a key for it.
                 let recipient = self.seal_key.as_deref();
@@ -769,14 +795,35 @@ impl Callee {
                 let wire = wire.map_err(|error| rpc::CallError::Failed(error.to_string()))?;
                 let wire = wire.ok_or(rpc::CallError::NoResponders)?;
                 let request = sealed(&wire, recipient, call, remaining)?;
-                state
+                let answer = state
                     .bus
                     .request::<C>(node, &wire, &request, remaining)
-                    .await
+                    .await?;
+                own_answer::<C>(node, &wire, answer)
             },
         )
         .await
     }
+}
+
+/// The answer of `node`, which is `wire` on the transport it came over, as the Hub reads it: what says there which node it is about
+/// says the node's name. One about anybody else is none.
+fn own_answer<C: rpc::Call>(
+    node: &str,
+    wire: &str,
+    mut answer: rpc::Answer<C::Reply>,
+) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
+    if let rpc::Answer::Ok(reply) = &mut answer
+        && let Some(about) = C::about(reply)
+    {
+        if about != wire {
+            return Err(rpc::CallError::Failed(
+                "the answer is about another node".into(),
+            ));
+        }
+        node.clone_into(about);
+    }
+    Ok(answer)
 }
 
 /// Sends `call` to `node` over the message bus once and waits up to `wait` for its answer. A failure names a code, and nothing
@@ -966,7 +1013,15 @@ pub mod fake {
     /// Each action's output, or its error.
     pub type Answer = fn(&str, &Value) -> Result<Value, orbit_proto::ActionError>;
 
-    type Handler = dyn Fn(&str, &str, &Value) -> ActionResult + Send + Sync;
+    type Handler = dyn Fn(&Asked<'_>, &str, &Value) -> ActionResult + Send + Sync;
+
+    /// Which node is asked.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Asked<'a> {
+        pub node: &'a str,
+        /// Who the node is on NATS, as its agent knows itself.
+        pub wire: &'a str,
+    }
 
     pub struct Agent {
         answer: Box<Handler>,
@@ -1058,6 +1113,13 @@ pub mod fake {
         /// failure `output` payloads such as `ci.scaleset_run` verified-cleanup evidence).
         pub fn new_with_receipt(
             answer: impl Fn(&str, &str, &Value) -> ActionResult + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            Self::new_asked(move |asked, kind, params| answer(asked.node, kind, params))
+        }
+
+        /// [`Self::new_with_receipt`] for an agent whose answer depends on who it is on NATS.
+        pub fn new_asked(
+            answer: impl Fn(&Asked<'_>, &str, &Value) -> ActionResult + Send + Sync + 'static,
         ) -> Arc<Self> {
             Arc::new(Self {
                 answer: Box::new(answer),
@@ -1312,7 +1374,25 @@ pub mod fake {
             with(firewalls.get_mut(node).expect("the node keeps a firewall"))
         }
 
-        fn answer(&self, node: &str, kind: &str, params: &Value) -> ActionResult {
+        /// The handler may name its node: what the agent says of its own node has who it is on NATS.
+        fn answer(&self, asked: Asked<'_>, kind: &str, params: &Value) -> ActionResult {
+            let mut result = self.handled(asked, kind, params);
+            let doctor = kind == orbit_proto::rpc::kind::NODE_DOCTOR;
+            let state = if doctor {
+                Some(&mut result.output)
+            } else {
+                result.output.get_mut("state")
+            };
+            if let Some(about) = state.and_then(|state| state.get_mut("node"))
+                && about == asked.node
+            {
+                *about = asked.wire.into();
+            }
+            result
+        }
+
+        fn handled(&self, asked: Asked<'_>, kind: &str, params: &Value) -> ActionResult {
+            let node = asked.node;
             let kept = self
                 .firewalls
                 .lock()
@@ -1322,7 +1402,7 @@ pub mod fake {
             match kept {
                 Some(Ok(output)) => ActionResult::success(uuid::Uuid::nil(), output),
                 Some(Err(error)) => ActionResult::failure(uuid::Uuid::nil(), error),
-                None => (self.answer)(node, kind, params),
+                None => (self.answer)(&asked, kind, params),
             }
         }
 
@@ -1348,7 +1428,9 @@ pub mod fake {
                     node: node.to_owned(),
                     order: request.clone(),
                 });
-            let outcome = self.answer(node, &request.kind, &params).into_result();
+            let outcome = self
+                .answer(Asked { node, wire }, &request.kind, &params)
+                .into_result();
             self.runs
                 .lock()
                 .expect("fake agent lock poisoned")
@@ -1403,7 +1485,7 @@ pub mod fake {
                         .open(wire, key)
                         .expect("the order opens with the node's key")
                 };
-                let done = self.answer(node, &order.kind, &params);
+                let done = self.answer(Asked { node, wire }, &order.kind, &params);
                 self.runs
                     .lock()
                     .expect("fake agent lock poisoned")

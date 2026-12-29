@@ -744,8 +744,10 @@ pub async fn test_realtime_grant(
         })
 }
 
+const REALTIME_USER: &str = "realtime-";
+
 fn realtime_user(node: &str) -> String {
-    format!("realtime-{node}")
+    format!("{REALTIME_USER}{node}")
 }
 
 #[derive(Deserialize)]
@@ -845,13 +847,33 @@ async fn disconnect(state: &AppState, node: NodeId, users: &[String]) -> anyhow:
     drop(claim_realtime_admission(state).await);
     drop(state.wires.admission(node).await);
     let mut errors = Vec::new();
-    for user in users {
+    let former = former_realtime_users(state).await.unwrap_or_else(|error| {
+        errors.push(format!("connections from before the identities: {error}"));
+        Vec::new()
+    });
+    for user in users.iter().chain(&former) {
         if let Err(error) = disconnect_user(state, user, KICK_PAGE).await {
             errors.push(format!("{user}: {error}"));
         }
     }
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())
+}
+
+/// The users with a realtime connection that an earlier Hub let in under a node's name, which may be another node's by now. The
+/// broker keeps them through the Hub's upgrade until their JWT ends ([`REALTIME_GRANT_SECS`]), and nothing says whose they are, so
+/// every revocation ends all of them. An app asks for a new grant then, and one that may not have it stays out.
+async fn former_realtime_users(state: &AppState) -> anyhow::Result<Vec<String>> {
+    let connections = crate::presence::fetch_connz(&state.nats, KICK_PAGE).await?;
+    let users = connections.into_iter().map(|(_, user, _, _)| user);
+    let former = users.filter(|user| {
+        user.strip_prefix(REALTIME_USER)
+            .is_some_and(|node| node.parse::<NodeId>().is_err())
+    });
+    Ok(former
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect())
 }
 
 /// Ends every connection of the agent that is `token`, and waits until the broker has none. The caller holds the node's
@@ -1607,6 +1629,149 @@ mod unit_tests {
         let (_, left) = users().await;
         assert_eq!(left, kept[..1], "only the Hub's connection stays");
         assert!(!left[0].1.starts_with("node-"));
+    }
+
+    /// A grant as a Hub from before the identities minted it, for the node called `name`.
+    fn former_grant(keys: &Keys, name: &str) -> String {
+        let grant = RealtimeGrant {
+            node: name.into(),
+            peer: std::net::Ipv4Addr::LOCALHOST.into(),
+            prefix: "alt".into(),
+            expires_at: chrono::Utc::now().timestamp() + REALTIME_GRANT_SECS,
+            id: uuid::Uuid::new_v4(),
+            profile: None,
+            replay: false,
+        };
+        let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&grant).unwrap());
+        let signature = mac(&keys.realtime_grant, body.as_bytes()).finalize();
+        let signature = URL_SAFE_NO_PAD.encode(signature.into_bytes());
+        format!("{body}.{signature}")
+    }
+
+    /// The callout of a Hub from before the identities, which lets in whoever has a grant of its own, under the name in it.
+    async fn former_callout(state: crate::AppState, mut requests: async_nats::Subscriber) {
+        while let Some(msg) = requests.next().await {
+            let now = chrono::Utc::now().timestamp();
+            let asked = request(&msg.payload).unwrap();
+            let answer = authorize(
+                &state.nats_keys,
+                "alt",
+                &asked,
+                now,
+                node_lifetime(),
+                async |_, _| Err(UNKNOWN),
+                async |_| true,
+            );
+            let reply = msg.reply.unwrap();
+            state
+                .nats
+                .publish(reply, answer.await.into())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The broker stays up while the Hub is upgraded, and with it the realtime connections that the Hub before let in under their
+    /// nodes' names. The first revocation ends them, whatever their nodes are called by now, before it says that it is done. They get
+    /// nothing after that and do not come back with their old grants. A connection of an identity that was not revoked goes on.
+    #[laravel::test(app = crate::testing::testing)]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_revocation_ends_realtime_connections_from_before_the_identities(
+        app: laravel::Application,
+    ) {
+        use access::AccessRemovalHook as _;
+
+        let live = Live::boot().await;
+        let mut state = (*crate::testing::state(&app).await).clone();
+        state.nats = live.hub.clone();
+        state.subject_prefix = "alt".into();
+        state.nats_keys = std::sync::Arc::new(keys());
+        // Devices without an agent, so nothing says that they had a name on NATS.
+        let now = chrono::Utc::now();
+        for (name, address) in [("phone", "127.0.0.1"), ("tablet", "10.44.0.41")] {
+            db::access::insert_operator_node(name, address, "ios", now)
+                .await
+                .unwrap();
+        }
+        let serving = crate::testing::SERVING_NODE;
+        db::access::add_grant("phone", serving, now).await.unwrap();
+
+        let requests = subscribe(&state.nats).await.unwrap();
+        let former = laravel::task::spawn(former_callout(state.clone(), requests));
+        let connect = async |token: String| {
+            async_nats::ConnectOptions::with_token(token)
+                .connect(&live.websocket_url)
+                .await
+        };
+        let grant = former_grant(&state.nats_keys, "phone");
+        let mut sessions = Vec::new();
+        // The second one has a name that no node has any more.
+        for token in [grant.clone(), former_grant(&state.nats_keys, "renamed")] {
+            let client = connect(token).await.unwrap();
+            let events = client.subscribe("alt.events.>").await.unwrap();
+            client.flush().await.unwrap();
+            sessions.push((client, events));
+        }
+        let users = async || {
+            let all = crate::presence::fetch_connz(&live.hub, 100).await.unwrap();
+            let users = all.into_iter().map(|(_, user, _, _)| user);
+            let mut users: Vec<_> = users.filter(|user| user.starts_with("realtime-")).collect();
+            users.sort();
+            users
+        };
+        assert_eq!(users().await, ["realtime-phone", "realtime-renamed"]);
+
+        former.abort();
+        let _ = former.await;
+        let requests = subscribe(&state.nats).await.unwrap();
+        laravel::task::spawn(serve(state.clone(), requests));
+        let id = db::node_ids::require("phone").await.unwrap();
+        let peer = std::net::Ipv4Addr::LOCALHOST.into();
+        let (new, _) =
+            state
+                .nats_keys
+                .mint_realtime_grant(id, peer, "alt", now.timestamp(), None, None);
+        let present = connect(new.clone()).await.unwrap();
+        let mut heard = present.subscribe("alt.events.>").await.unwrap();
+        present.flush().await.unwrap();
+
+        // Of another device, so the phone's present connection is no concern of it.
+        let change = access::Revocation::Grant { serving };
+        AccessRemoval
+            .revoke(&state, "tablet", change)
+            .await
+            .unwrap();
+        assert_eq!(users().await, [realtime_user(&id.to_string())]);
+        let event = r#"{"id":"private"}"#;
+        live.hub
+            .publish("alt.events.node.updated", event.into())
+            .await
+            .unwrap();
+        live.hub.flush().await.unwrap();
+        let limit = Duration::from_secs(5);
+        assert!(
+            tokio::time::timeout(limit, heard.next())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for (_, events) in &mut sessions {
+            let silent = tokio::time::timeout(Duration::from_millis(500), events.next()).await;
+            assert!(
+                silent.is_err() || silent.unwrap().is_none(),
+                "it heard an event"
+            );
+        }
+        assert!(
+            connect(grant).await.is_err(),
+            "the old grant is worth nothing"
+        );
+
+        // The device's own revocation ends its present one too.
+        assert!(db::access::remove_grant("phone", serving).await.unwrap());
+        AccessRemoval.revoke(&state, "phone", change).await.unwrap();
+        assert_eq!(users().await, [""; 0]);
+        assert!(connect(new).await.is_err());
     }
 
     /// Makes `bucket` as the Hub does.

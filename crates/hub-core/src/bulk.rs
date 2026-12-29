@@ -375,6 +375,21 @@ async fn reachable(source: &str, dest: &str) -> Result<Vec<Ipv4Addr>, JobError> 
     Ok(found)
 }
 
+/// Who the certificate of `node` for the lane names. The node gets it over the transport that reaches it: on the message bus as
+/// its identity, and on NATS as its token there.
+async fn principal(state: &AppState, node: &str) -> Result<Principal, JobError> {
+    Ok(Principal::Node(
+        if state.presence.transport(node) == Some(crate::presence::Transport::Bus) {
+            db::node_ids::require(node)
+                .await
+                .map_err(db_err)?
+                .to_string()
+        } else {
+            crate::node_wire::token(node).await?
+        },
+    ))
+}
+
 /// Signs the ticket for a staged artifact between two nodes. The offer goes to the source; its `ticket` also goes into the
 /// destination's order. `family` names the errors, such as `instance.transfer`.
 ///
@@ -397,15 +412,15 @@ pub async fn peer_offer(
         .map(|ip| SocketAddr::new(ip.into(), port.get()))
         .collect();
     let from = addresses(artifact.source, artifact.dest).await?;
-    let source = crate::node_wire::token(artifact.source).await?;
-    let dest = crate::node_wire::token(artifact.dest).await?;
+    let source = principal(state, artifact.source).await?;
+    let dest = principal(state, artifact.dest).await?;
     let ticket = sign(Grant {
         artifact: artifact.name,
         kind: artifact.kind,
         mode: Mode::PeerPull,
         write_once: false,
-        source: Principal::Node(source),
-        dest: Principal::Node(dest),
+        source,
+        dest,
         sha256: Some(artifact.sha256.to_owned()),
         max_bytes: artifact.bytes,
         peer_endpoints,
@@ -548,8 +563,40 @@ pub(crate) fn malformed() -> Reply {
     }
 }
 
-/// Answers the node that proved to be `node`, its token on NATS or its identity on the message bus. A relay without the Hub's state answers that the lane is unavailable.
-pub(crate) async fn answer(state: Option<&AppState>, node: &str, request: Request) -> Reply {
+/// Answers `node` over the message bus, where it proved to be its identity. Its artifacts may still be under the name that it has
+/// on NATS.
+pub(crate) async fn answer_on_bus(
+    state: &AppState,
+    node: &str,
+    request: Request,
+) -> db::Result<Reply> {
+    let id = db::node_ids::require(node).await?.to_string();
+    let Some(kept_as) = db::node_wire::token(node).await? else {
+        // They are on their way from the name to the identity.
+        return Ok(unavailable());
+    };
+    if kept_as != id {
+        know_names(state).await?;
+    }
+    Ok(answer(Some(state), &id, &kept_as, request).await)
+}
+
+/// Tells the artifact store which nodes have a name on NATS. The lane reads no records.
+pub(crate) async fn know_names(state: &AppState) -> db::Result<()> {
+    let nodes = db::node_wire::all().await?.into_values();
+    let named = nodes.filter_map(|wire| Some((wire.id.to_string(), wire.legacy?)));
+    state.artifacts.know_names(named.collect());
+    Ok(())
+}
+
+/// Answers the node that proved to be `node`, whose artifacts are kept under `kept_as`. A relay without the Hub's state answers
+/// that the lane is unavailable.
+pub(crate) async fn answer(
+    state: Option<&AppState>,
+    node: &str,
+    kept_as: &str,
+    request: Request,
+) -> Reply {
     let Some(state) = state else {
         return unavailable();
     };
@@ -571,7 +618,7 @@ pub(crate) async fn answer(state: Option<&AppState>, node: &str, request: Reques
             Request::Ticket {
                 artifact,
                 direction,
-            } => hub_ticket(state, node, &artifact, direction)
+            } => hub_ticket(state, node, kept_as, &artifact, direction)
                 .await
                 .map(|ticket| Reply::Ticket {
                     ticket: SignedTicket(ticket),
@@ -587,10 +634,12 @@ pub(crate) async fn answer(state: Option<&AppState>, node: &str, request: Reques
     })
 }
 
-/// The ticket for an artifact the store keeps for `node` or expects from it, and for nothing else.
+/// The ticket with which `node` moves an artifact that the store keeps for it or expects from it, under `kept_as`, and nothing
+/// else.
 async fn hub_ticket(
     state: &AppState,
     node: &str,
+    kept_as: &str,
     artifact: &str,
     direction: Direction,
 ) -> Result<String, Error> {
@@ -600,7 +649,7 @@ async fn hub_ticket(
     let node_end = Principal::Node(node.to_owned());
     let grant = match direction {
         Direction::Download => {
-            let (kind, stored) = state.artifacts.kept(node, artifact)?;
+            let (kind, stored) = state.artifacts.kept(kept_as, artifact)?;
             Grant {
                 artifact,
                 kind,
@@ -614,7 +663,7 @@ async fn hub_ticket(
             }
         }
         Direction::Upload => {
-            let (kind, limit, write_once) = state.artifacts.expected(node, artifact)?;
+            let (kind, limit, write_once) = state.artifacts.expected(kept_as, artifact)?;
             Grant {
                 artifact,
                 kind,
@@ -642,6 +691,10 @@ pub async fn serve(state: AppState) {
             return;
         }
         loop {
+            // Tickets from before the Hub started name nodes too.
+            if let Err(error) = know_names(&state).await {
+                tracing::error!(%error, "read the nodes' names for the bulk lane");
+            }
             let ended = match open(&state).await {
                 Ok(served) => served.await,
                 Err(error) => format!("{error:#}"),

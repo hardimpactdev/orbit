@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use orbit_proto::ActionResult;
 use orbit_proto::identity::{self, Identity, Reply, Request};
-use orbit_proto::state::NodeState;
 use tokio::time::Instant;
 
 use crate::db::node_wire::{self as records, Wire};
@@ -58,20 +58,22 @@ fn moving(node: &str) -> JobError {
 pub struct Wires {
     /// One admission or removal of a node's connections at a time.
     admissions: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
-    /// How many orders of each node are on their way over NATS or wait for their receipt.
-    orders: Mutex<HashMap<NodeId, usize>>,
+    /// How many times each node is held: by its orders on their way over NATS or waiting for their receipt, and by what is stored
+    /// for it.
+    holds: Mutex<HashMap<NodeId, usize>>,
 }
 
-/// An order on its way to a node over NATS. The node's agent does not move while one is held.
+/// A node that keeps its token: an order is on its way there over NATS, or somebody stores or takes what it is about. The node's
+/// agent does not move while one is held.
 #[derive(Debug)]
-pub struct OpenOrder {
+pub struct Held {
     wires: Arc<Wires>,
     node: NodeId,
-    /// Where it goes.
+    /// Who the node is on NATS, and whose name its artifacts have.
     pub token: String,
 }
 
-impl Drop for OpenOrder {
+impl Drop for Held {
     fn drop(&mut self) {
         self.wires.close(self.node);
     }
@@ -93,17 +95,17 @@ impl Wires {
     }
 
     fn close(&self, node: NodeId) {
-        let mut orders = self.orders.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = orders.get_mut(&node) {
+        let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = holds.get_mut(&node) {
             *count -= 1;
             if *count == 0 {
-                orders.remove(&node);
+                holds.remove(&node);
             }
         }
     }
 
-    fn has_orders(&self, node: NodeId) -> bool {
-        self.orders
+    fn is_held(&self, node: NodeId) -> bool {
+        self.holds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&node)
@@ -111,14 +113,14 @@ impl Wires {
 
     /// Counts an order of `node` before the records are read, so of an order and a move that begin at once, one sees the
     /// other: the move writes the records first and then looks for orders ([`offer`]).
-    fn open(self: &Arc<Self>, node: NodeId) -> OpenOrder {
+    fn open(self: &Arc<Self>, node: NodeId) -> Held {
         *self
-            .orders
+            .holds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(node)
             .or_default() += 1;
-        OpenOrder {
+        Held {
             wires: Arc::clone(self),
             node,
             token: String::new(),
@@ -165,24 +167,32 @@ pub async fn out_bucket(state: &AppState, node: &str) -> Result<String, JobError
     ))
 }
 
-/// `report`, which `node`'s agent answered, as the Hub reads it: under the node's name. None when it is about another node.
-///
-/// # Errors
-/// The records cannot be read.
-pub async fn own_report(node: &str, mut report: NodeState) -> Result<Option<NodeState>, JobError> {
-    let token = records::token(node).await.map_err(db_err)?;
-    if token.as_ref() != Some(&report.node) {
-        return Ok(None);
+/// `result`, which `node` answered to an order over a transport where it is `wire`, as the Hub reads it: the state of the node that
+/// comes with it says the node's name. One of anybody else is taken out.
+pub(crate) fn own_state(node: &str, wire: &str, result: &mut ActionResult) {
+    let Some(output) = result.output.as_object_mut() else {
+        return;
+    };
+    let Some(about) = output
+        .get_mut("state")
+        .and_then(|state| state.get_mut("node"))
+    else {
+        return;
+    };
+    if about == wire {
+        *about = node.into();
+    } else {
+        tracing::warn!(%node, "an answer came with another node's state");
+        output.remove("state");
     }
-    node.clone_into(&mut report.node);
-    Ok(Some(report))
 }
 
-/// Where a new order for `node` goes, held until it ended. While the agent moves it waits for that, for a while.
+/// Holds `node` to who it is on NATS: for a new order until that ended, and for an artifact or object until it is stored or taken.
+/// While the agent moves this waits for that, for a while.
 ///
 /// # Errors
 /// As [`token`]. [`MOVING`] when the agent did not come back in time.
-pub async fn open_order(state: &AppState, node: &str) -> Result<OpenOrder, JobError> {
+pub async fn hold(state: &AppState, node: &str) -> Result<Held, JobError> {
     let give_up = Instant::now() + MOVE;
     let id = of(node).await?.id;
     loop {
@@ -197,6 +207,13 @@ pub async fn open_order(state: &AppState, node: &str) -> Result<OpenOrder, JobEr
         }
         tokio::time::sleep(LOOK).await;
     }
+}
+
+/// Whether an order, or something that is stored for one, holds `node`.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_held(state: &AppState, node: &str) -> bool {
+    let id = db::node_ids::require(node).await;
+    state.wires.is_held(id.expect("a recorded node"))
 }
 
 /// Subscribes to the agents that ask for their identity.
@@ -297,9 +314,10 @@ async fn offer(
 }
 
 /// Whether anything that went to the node's name may not be over: an order that somebody sends or waits for, one the agent
-/// has not acknowledged, a chat it observed that the extensions have not taken, or an Operation that sent one and may send it again.
+/// has not acknowledged, an object in its buckets or an artifact that is being stored, a chat it observed that the extensions have
+/// not taken, or an Operation that sent an order and may send it again.
 async fn has_work(state: &AppState, node: NodeId, token: &str) -> anyhow::Result<bool> {
-    if state.wires.has_orders(node) {
+    if state.wires.is_held(node) {
         return Ok(true);
     }
     let operations = db::order_transports::open_on_nats(node).await;
@@ -308,6 +326,11 @@ async fn has_work(state: &AppState, node: NodeId, token: &str) -> anyhow::Result
     }
     let unfinished = state.bus.unfinished_orders(token).await;
     if unfinished.map_err(anyhow::Error::msg)? != (0, 0) {
+        return Ok(true);
+    }
+    // What is stored for an order that is still to come, also since before the Hub started, or waits to be taken.
+    let objects = state.bus.holds_objects(token).await;
+    if objects.map_err(anyhow::Error::msg)? {
         return Ok(true);
     }
     Ok(!crate::conn_relay::drained(state, token).await?)
@@ -334,7 +357,9 @@ pub(crate) async fn cut_over(state: &AppState, wire: &Wire, legacy: &str) -> any
             .forget_node(&state.nats, legacy)
             .await
             .map_err(anyhow::Error::msg)?;
-        state.artifacts.forget_node(legacy);
+        // An order that is still to come finds them under the identity.
+        let artifacts = state.artifacts.rename_node(legacy, &wire.id.to_string());
+        artifacts.context("move the artifacts of the node's former name")?;
         crate::egress::retire(state, legacy, wire.id)
             .await
             .context("retire the internet policy of the node's former name")
@@ -348,6 +373,7 @@ pub(crate) async fn cut_over(state: &AppState, wire: &Wire, legacy: &str) -> any
             .map_err(read)?,
         "the records of the node changed meanwhile"
     );
+    crate::bulk::know_names(state).await.map_err(read)?;
     tracing::info!(node = %wire.name, id = %wire.id, "the node's agent moved to the node's identity");
     // The node hears of its policy under its identity from now on.
     state.egress_changed.notify_one();

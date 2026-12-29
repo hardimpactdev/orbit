@@ -6117,10 +6117,12 @@ async fn execute_signing_job(
     let format = request.artifact.archive_format();
     let order_json = serde_json::to_value(order)
         .map_err(|err| JobError::coded(error_code::VALIDATION_FAILED, err))?;
+    // The receipt names the node's bucket, and the archive waits there or in the Hub's store.
+    let held = crate::node_wire::hold(state, signing_node).await?;
     let raw_receipt =
         operations::send_action(state, signing_node, action::MACOS_APP_SIGN, order_json).await?;
 
-    let expected_bucket = crate::node_wire::out_bucket(state, signing_node).await?;
+    let expected_bucket = object::out_bucket(&state.subject_prefix, &held.token);
     let receipt = validate_receipt(
         &request.artifact,
         order,

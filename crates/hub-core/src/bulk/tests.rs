@@ -134,7 +134,7 @@ async fn an_oversized_artifact_gets_no_ticket(app: laravel::Application) {
 #[laravel::test(app = crate::testing::testing)]
 async fn a_node_gets_only_its_own_certificate_and_tickets(app: laravel::Application) {
     let state = (*crate::testing::state(&app).await).clone();
-    let ask = async |node: &str, request: Request| answer(Some(&state), node, request).await;
+    let ask = async |node: &str, request: Request| answer(Some(&state), node, node, request).await;
     let key = NodeKey::generate().unwrap();
     let certify = Request::Certify {
         public_key: key.public_pem(),
@@ -236,7 +236,8 @@ async fn certified(state: &AppState) -> (NodeKey, String, String) {
     let request = Request::Certify {
         public_key: key.public_pem(),
     };
-    let Reply::Certificate { certificate, root } = answer(Some(state), "a", request).await else {
+    let Reply::Certificate { certificate, root } = answer(Some(state), "a", "a", request).await
+    else {
         panic!("a node gets its certificate");
     };
     (key, certificate, root)
@@ -247,7 +248,7 @@ async fn hub_ticket_for_a(state: &AppState, artifact: &str, direction: Direction
         artifact: artifact.into(),
         direction,
     };
-    let Reply::Ticket { ticket } = answer(Some(state), "a", request).await else {
+    let Reply::Ticket { ticket } = answer(Some(state), "a", "a", request).await else {
         panic!("a node gets its ticket");
     };
     checked(&ticket).await
@@ -537,6 +538,149 @@ async fn a_grant_that_waits_for_its_turn_is_not_given_up(app: laravel::Applicati
         assert!(
             matches!(outcome, crate::operations::OrderReceiptOutcome::Receipt(receipt) if receipt.ok),
             "{kind}"
+        );
+    }
+}
+
+/// The fleet's nodes come to the message bus one by one, while their agents still have their names on NATS. On the bus a node is
+/// its identity: its certificate and every ticket it gets there say so, for the artifacts that the Hub keeps under the node's name.
+/// Its connection to NATS gets the same artifacts as the name, and neither gets anything as the other.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_node_with_a_name_on_nats_moves_artifacts_as_its_identity_on_the_bus(
+    app: laravel::Application,
+) {
+    use orbit_bulk::staging::Shelf;
+    use orbit_bus_proto::fleet;
+
+    use crate::live_bus::LiveBus;
+    use crate::objects::{expect_from_node, stage_for_node, take_verified};
+
+    let state = serving(&app).await;
+    node("a", "10.44.0.1", None).await;
+    node("b", "10.44.0.2", None).await;
+    let bus = LiveBus::serving(&state).await;
+    crate::objects::answer_nodes(&state, |_, _, _| {
+        Box::pin(async { orbit_proto::github_credentials::Reply::Unavailable })
+    });
+    let agent = bus.join(&state, "a").await;
+    for name in ["a", "b"] {
+        db::node_wire::test_legacy(name, None).await;
+    }
+    let id = db::node_ids::require("a").await.unwrap().to_string();
+    let over_bus = async |request: Request| -> Reply {
+        let subject = fleet::to_hub(orbit_proto::ask::BULK, &id);
+        let payload = serde_json::to_vec(&request).unwrap();
+        let answer = agent
+            .call(&subject, payload.into(), Duration::from_secs(20))
+            .await;
+        serde_json::from_slice(&answer.unwrap()).unwrap()
+    };
+    let over_nats = async |request: Request| answer(Some(&state), "a", "a", request).await;
+    let certify = |key: &NodeKey| Request::Certify {
+        public_key: key.public_pem(),
+    };
+    let ticket = |artifact: &str, direction| Request::Ticket {
+        artifact: artifact.into(),
+        direction,
+    };
+
+    let key = NodeKey::generate().unwrap();
+    let Reply::Certificate { certificate, root } = over_bus(certify(&key)).await else {
+        panic!("the node gets its certificate");
+    };
+    let identity = key.certified(&certificate, &root).unwrap();
+    let me = Principal::Node(id.clone());
+    let chain = [pem::parse(&certificate).unwrap().into_contents().into()];
+    assert!(me.presented(Some(&chain)));
+    assert!(!Principal::Node("a".into()).presented(Some(&chain)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Shelf::new(dir.path().to_owned());
+    let limit = Duration::from_secs(20);
+    // Also once the Hub started anew: a ticket from before still opens what it is for.
+    for run in ["first", "restarted"] {
+        let (dump, bundle) = (format!("dump-{run}"), format!("bundle-{run}"));
+        let data = &mut &b"dump"[..];
+        let staged = stage_for_node(
+            &state,
+            Carrier::Bulk,
+            "a",
+            &dump,
+            Kind::DatabaseDump,
+            data,
+            9,
+        );
+        let written = staged.await.unwrap();
+        let kept = orbit_bulk::staging::Stored {
+            sha256: written.sha256,
+            bytes: written.bytes,
+        };
+        expect_from_node(
+            &state,
+            Carrier::Bulk,
+            "a",
+            &bundle,
+            Kind::TaskBundle,
+            9,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut tickets = Vec::new();
+        for (artifact, direction) in [(&dump, Direction::Download), (&bundle, Direction::Upload)] {
+            let Reply::Ticket { ticket: named } = over_nats(ticket(artifact, direction)).await
+            else {
+                panic!("the connection to NATS gets its ticket");
+            };
+            let named = checked(&named).await;
+            let end = |ticket: &Verified| match direction {
+                Direction::Download => ticket.dest.clone(),
+                Direction::Upload => ticket.source.clone(),
+            };
+            assert_eq!(end(&named), Principal::Node("a".into()));
+            let Reply::Ticket { ticket } = over_bus(ticket(artifact, direction)).await else {
+                panic!("the node gets its ticket on the bus");
+            };
+            let ticket = checked(&ticket).await;
+            assert_eq!(end(&ticket), me);
+            tickets.push(ticket);
+        }
+        if run == "restarted" {
+            state.artifacts.know_names(Default::default());
+            know_names(&state).await.unwrap();
+        }
+        let [download, upload] = &tickets[..] else {
+            unreachable!()
+        };
+        let sink = shelf.incoming(&dump, kept.clone()).unwrap();
+        let pulled = lane::pull(download, &me, &kept, &identity, sink);
+        let (sink, _) = tokio::time::timeout(limit, pulled).await.unwrap().unwrap();
+        assert_eq!(std::fs::read(sink.path()).unwrap(), b"dump");
+        let open = || std::fs::File::open(sink.path());
+        let pushed = lane::push(upload, &me, &kept, &identity, open);
+        tokio::time::timeout(limit, pushed).await.unwrap().unwrap();
+        let expected = crate::objects::Expected {
+            bytes: kept.bytes,
+            sha256: &kept.sha256,
+        };
+        let taken = take_verified(&state, Carrier::Bulk, "a", &bundle, expected, 9).await;
+        assert_eq!(taken.unwrap(), b"dump");
+    }
+
+    // Between two nodes the ticket names each as its own certificate does.
+    for (source, dest) in [("a", "b"), ("b", "a")] {
+        let offer = peer_offer(&state, artifact(source, dest), "instance.transfer").await;
+        let ticket = checked(&offer.unwrap().ticket).await;
+        let end = |node: &str| {
+            if node == "a" {
+                me.clone()
+            } else {
+                Principal::Node("b".into())
+            }
+        };
+        assert_eq!(
+            (ticket.source.clone(), ticket.dest.clone()),
+            (end(source), end(dest))
         );
     }
 }

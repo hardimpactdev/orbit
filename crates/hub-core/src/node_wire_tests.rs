@@ -68,6 +68,15 @@ impl Rig {
         self.serve().await;
     }
 
+    /// The Hub's tasks run anew, on the state as it is now.
+    async fn serve_again(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        self.serve().await;
+    }
+
     /// The node's agent connects as `token` and calls itself `name`.
     async fn connect(&self, token: &str, name: String) -> Result<Client, async_nats::ConnectError> {
         async_nats::ConnectOptions::with_nkey(self.key.seed().unwrap())
@@ -185,7 +194,7 @@ async fn live_nats_an_agent_moves_to_its_identity_once_and_leaves_nothing(
         (Some(NODE.into()), Some(Phase::Migrating))
     );
     // It still has its name, and nobody sends anything new to that.
-    let stalled = open_order(&rig.state, NODE).await.unwrap_err();
+    let stalled = hold(&rig.state, NODE).await.unwrap_err();
     assert_eq!(stalled.code(), MOVING);
     assert_eq!(rig.ask(&former).await, Ok(id.clone()), "asked again");
 
@@ -220,7 +229,7 @@ async fn live_nats_an_agent_moves_to_its_identity_once_and_leaves_nothing(
     rig.connect(&id, side).await.unwrap();
 
     // Its orders go to the identity, and its rights end there.
-    assert_eq!(open_order(&rig.state, NODE).await.unwrap().token, id);
+    assert_eq!(hold(&rig.state, NODE).await.unwrap().token, id);
     agent
         .publish(subject::receipts(PREFIX, NODE), "x".into())
         .await
@@ -265,13 +274,13 @@ async fn live_nats_only_the_agent_itself_takes_a_move_back(app: laravel::Applica
     // Another Hub knows it too, and sends the name nothing either.
     rig.restart(&app).await;
     assert_eq!(rig.wire().await, migrating);
-    let stalled = open_order(&rig.state, NODE).await.unwrap_err();
+    let stalled = hold(&rig.state, NODE).await.unwrap_err();
     assert_eq!(stalled.code(), MOVING);
 
     drop(agent);
     let agent = rig.as_name().await.unwrap();
     assert_eq!(rig.wire().await, moving_back());
-    assert_eq!(open_order(&rig.state, NODE).await.unwrap().token, NODE);
+    assert_eq!(hold(&rig.state, NODE).await.unwrap().token, NODE);
     // And it moves the next time.
     rig.ask(&agent).await.unwrap();
     rig.as_identity().await.unwrap();
@@ -294,7 +303,7 @@ async fn live_nats_an_agent_with_work_keeps_its_name(app: laravel::Application) 
     stays("an Operation holds the node").await;
     drop(held);
 
-    let order = open_order(&rig.state, NODE).await.unwrap();
+    let order = hold(&rig.state, NODE).await.unwrap();
     stays("an order is on its way").await;
     drop(order);
 
@@ -387,7 +396,7 @@ async fn live_nats_nobody_gets_in_until_the_name_is_cleared(app: laravel::Applic
         assert!(refused(rig.as_name().await));
         assert_eq!(rig.wire().await, pending, "the name does not take it back");
         assert_eq!(rig.users().await, [""; 0], "its sessions ended first");
-        let stalled = open_order(&rig.state, NODE).await.unwrap_err();
+        let stalled = hold(&rig.state, NODE).await.unwrap_err();
         assert_eq!(stalled.code(), MOVING);
     }
 
@@ -489,33 +498,174 @@ async fn live_nats_the_node_is_online_over_its_present_connection_only(app: lara
         .expect("no connection stays behind");
 }
 
-/// What an agent says of itself has its token, and the Hub keeps it under the node's name.
+/// The state that comes with an answer counts for the node only under who that is on the transport of the answer.
+#[test]
+fn an_answer_brings_the_state_of_its_own_node_only() {
+    let id = NodeId::new().to_string();
+    let read = |wire: &str, about: &str| {
+        let output = json!({"roles": {}, "state": {"node": about, "tools": {}}});
+        let mut result = ActionResult::success(uuid::Uuid::nil(), output);
+        own_state(NODE, wire, &mut result);
+        assert_eq!(result.output["roles"], json!({}));
+        result.output["state"]["node"].as_str().map(str::to_owned)
+    };
+    // On NATS under the name from before, and on the message bus, or later on NATS too, under the identity. Never either for
+    // the other.
+    for (wire, other) in [("former", &*id), (&*id, "former")] {
+        assert_eq!(read(wire, wire).as_deref(), Some(NODE));
+        for stranger in [other, NODE, "stranger"] {
+            assert_eq!(read(wire, stranger), None, "{stranger} for {wire}");
+        }
+    }
+    // What is no node's state stays as it is.
+    let mut result = ActionResult::success(uuid::Uuid::nil(), json!({"state": "running"}));
+    own_state(NODE, &id, &mut result);
+    assert_eq!(result.output, json!({"state": "running"}));
+}
+
+/// An input that is stored for an order to come is never lost to the move of its node: while it is being stored and while it is
+/// in the node's bucket the node counts as busy, and an artifact in the Hub's own store goes with the node.
 #[laravel::test(app = crate::testing::testing)]
-async fn a_report_counts_for_the_node_whose_token_it_has(_app: laravel::Application) {
-    let now = chrono::Utc::now();
-    for name in ["moved", "other"] {
-        db::insert_node(name, "h", &[], now).await.unwrap();
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_what_is_stored_for_an_order_outlives_the_move(app: laravel::Application) {
+    use tokio::io::AsyncWriteExt as _;
+
+    use crate::bulk::{Carrier, Kind};
+    use crate::objects::{Place, discard, stage_for_node};
+
+    let rig = Rig::start(&app).await;
+    let former = rig.as_name().await.unwrap();
+    let busy = Err(identity::BUSY.to_owned());
+    for carrier in [Carrier::Nats, Carrier::Bulk] {
+        let (mut data, mut sends) = tokio::io::duplex(64);
+        sends.write_all(b"first ").await.unwrap();
+        let kind = Kind::DatabaseDump;
+        let staged = stage_for_node(&rig.state, carrier, NODE, "dump-00001", kind, &mut data, 99);
+        let (rig, former, busy) = (&rig, &former, &busy);
+        let asked = async move {
+            let held = async {
+                while !test_held(&rig.state, NODE).await {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let held = tokio::time::timeout(Duration::from_secs(10), held);
+            held.await.expect("the node is held");
+            assert_eq!(
+                &rig.ask(former).await,
+                busy,
+                "{carrier:?} while it is stored"
+            );
+            assert_eq!(rig.wire().await, moving_back());
+            sends.write_all(b"second").await.unwrap();
+            drop(sends);
+        };
+        let (written, ()) = tokio::join!(staged, asked);
+        assert_eq!(written.unwrap().bytes, 12);
+        assert!(!test_held(&rig.state, NODE).await);
+        if carrier == Carrier::Nats {
+            // Also for a Hub that starts only now and remembers nobody who holds the node.
+            assert_eq!(
+                &rig.ask(former).await,
+                busy,
+                "the object waits for its order"
+            );
+            discard(&rig.state, carrier, Place::In(NODE), "dump-00001").await;
+        }
     }
-    let report = |node: &str| -> orbit_proto::state::NodeState {
-        let report =
-            json!({"node": node, "observed_at": now, "roles": {}, "tools": {}, "settings": "s"});
-        serde_json::from_value(report).unwrap()
+
+    assert!(rig.ask(&former).await.is_ok(), "nothing is in its buckets");
+    // From here on whatever is stored waits for the identity.
+    let data = &mut &b"later"[..];
+    let later = stage_for_node(
+        &rig.state,
+        Carrier::Bulk,
+        NODE,
+        "dump-00002",
+        Kind::DatabaseDump,
+        data,
+        99,
+    );
+    let data = &mut &b"later"[..];
+    let later_on_nats = stage_for_node(
+        &rig.state,
+        Carrier::Nats,
+        NODE,
+        "dump-00003",
+        Kind::DatabaseDump,
+        data,
+        99,
+    );
+    let moves = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        rig.as_identity().await.unwrap()
     };
-    let read = async |from: &str| {
-        let read = crate::node_wire::own_report("moved", report(from));
-        read.await.unwrap().map(|report| report.node)
-    };
-    let id = db::node_ids::require("moved").await.unwrap().to_string();
-    let other = db::node_ids::require("other").await.unwrap().to_string();
-    assert_eq!(read(&id).await.as_deref(), Some("moved"));
-    for stranger in [&*other, "moved", "other"] {
-        assert_eq!(read(stranger).await, None, "{stranger}");
+    let (later, later_on_nats, _agent) = tokio::join!(later, later_on_nats, moves);
+    assert_eq!((later.unwrap().bytes, later_on_nats.unwrap().bytes), (5, 5));
+    assert_eq!(rig.wire().await, MOVED);
+    let id = rig.id.to_string();
+    for (name, bytes) in [("dump-00001", 12), ("dump-00002", 5)] {
+        let (_, stored) = rig.state.artifacts.open(Place::In(&id), name).unwrap();
+        assert_eq!(stored.bytes, bytes, "{name}");
+        assert!(rig.state.artifacts.open(Place::In(NODE), name).is_err());
     }
-    db::node_wire::test_legacy("moved", None).await;
-    assert_eq!(read("moved").await.as_deref(), Some("moved"));
-    assert_eq!(read(&id).await, None);
-    db::node_wire::test_legacy("moved", Some(Phase::CuttingOver)).await;
-    for nobody in ["moved", &id] {
-        assert_eq!(read(nobody).await, None, "{nobody}");
+    let js = async_nats::jetstream::new(rig.live.hub.clone());
+    let bucket = js
+        .get_object_store(object::in_bucket(PREFIX, &id))
+        .await
+        .unwrap();
+    assert_eq!(bucket.info("dump-00003").await.unwrap().size, 5);
+    assert!(
+        js.get_object_store(object::in_bucket(PREFIX, NODE))
+            .await
+            .is_err()
+    );
+}
+
+/// An artifact that cannot be taken from the name keeps the move back: neither the name nor the identity gets in, whoever asks and
+/// however often the Hub starts, until it can be. Then the next try finishes.
+#[laravel::test(app = crate::testing::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_an_artifact_that_stays_under_the_name_keeps_the_move_back(
+    app: laravel::Application,
+) {
+    use crate::bulk::Kind;
+    use crate::objects::Place;
+
+    let mut rig = Rig::start(&app).await;
+    let store = rig.state.artifacts.clone();
+    let id = rig.id.to_string();
+    let data = &mut &b"dump"[..];
+    let put = store.put(Place::In(NODE), "dump-1", Kind::DatabaseDump, data, 9);
+    put.await.unwrap();
+    store
+        .expect(NODE, "bundle-1", Kind::TaskBundle, 9, false)
+        .unwrap();
+    // A file where the uploads of the identity belong: the downloads move, and the uploads cannot.
+    let root = store.test_root().to_owned();
+    std::fs::write(root.join("out").join(&id), b"in the way").unwrap();
+    let former = rig.as_name().await.unwrap();
+    rig.ask(&former).await.unwrap();
+
+    let pending = (Some(NODE.into()), Some(Phase::CuttingOver));
+    for restarted in [false, true] {
+        if restarted {
+            rig.restart(&app).await;
+            rig.state.artifacts = store.clone();
+            rig.serve_again().await;
+        }
+        assert!(refused(rig.as_identity().await));
+        assert_eq!(rig.wire().await, pending);
+        assert!(refused(rig.as_name().await));
+        assert_eq!(rig.users().await, [""; 0], "nobody holds a JWT");
+        assert!(root.join("out").join(NODE).exists());
+    }
+
+    std::fs::remove_file(root.join("out").join(&id)).unwrap();
+    rig.as_identity().await.unwrap();
+    assert_eq!(rig.wire().await, MOVED);
+    assert!(store.open(Place::In(&id), "dump-1").is_ok());
+    assert!(store.expected(&id, "bundle-1").is_ok());
+    for side in ["in", "out"] {
+        assert!(!root.join(side).join(NODE).exists());
     }
 }
