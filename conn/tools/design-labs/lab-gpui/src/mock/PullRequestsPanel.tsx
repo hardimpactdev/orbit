@@ -198,6 +198,7 @@ export function PullRequestsPanel({
   const [project, setProject] = useState<string | null>(null);
   const [author, setAuthor] = useState<string | null>(null);
   const [width, setWidth] = useState(0);
+  const [lastOpen, setLastOpen] = useState("");
   const root = useRef<HTMLElement>(null);
   const data = useLabChoice("Pull requests", "data", "List", [
     "list",
@@ -240,7 +241,12 @@ export function PullRequestsPanel({
     );
 
   const closed = view === "closed";
-  const openView = openViews.find((option) => option.id === view) ?? openViews[0]!;
+  // While the closed ones show, Open keeps its last choice, and with it its width
+  if (!closed && view !== lastOpen) setLastOpen(view);
+  const openView = openViews.find((option) => option.id === (closed ? lastOpen : view)) ?? openViews[0]!;
+  const openCount = PULL_REQUESTS.filter(openView.matches).length;
+  // Where the CSS drops its word: first that of the one that is not chosen
+  const wordTip = (name: string, chosen: boolean) => (width && width < (chosen ? 300 : 400) ? name : undefined);
   const search = query.trim().toLowerCase();
   const rows = PULL_REQUESTS.filter(
     (pr) =>
@@ -258,7 +264,7 @@ export function PullRequestsPanel({
   return (
     <section className="pr-list" aria-label="Pull requests" ref={root}>
       <PanelBar line label="Pull request filters" className="pr-list-tools">
-        <span className="panel-bar-tabs pr-list-views" role="group" aria-label="Pull request state">
+        <PanelBarGroup className="pr-list-views" role="group" aria-label="Pull request state">
           <Menu
             label="Open pull requests"
             align="start"
@@ -271,20 +277,36 @@ export function PullRequestsPanel({
           >
             {(opener) => (
               <PanelBarButton
+                icon="pull-request"
                 caret
                 aria-pressed={!closed}
-                label={`${openView.pill}, ${PULL_REQUESTS.filter(openView.matches).length}`}
+                label={`${openView.pill}, ${openCount}`}
+                data-tip={wordTip(openView.pill, !closed)}
                 {...opener}
+                // While the closed ones show, a press switches. The chevron, and what is right of it, opens the menu.
+                onClick={(event) => {
+                  const caret = event.currentTarget.lastElementChild!.getBoundingClientRect();
+                  if (!closed || event.clientX >= caret.left) return;
+                  event.preventDefault();
+                  document.getElementById(opener.popoverTarget!)?.hidePopover();
+                  onView(openView.id === "open" ? "" : openView.id);
+                }}
               >
                 <span>{openView.pill}</span>
-                <small>{PULL_REQUESTS.filter(openView.matches).length}</small>
+                <small>{openCount}</small>
               </PanelBarButton>
             )}
           </Menu>
-          <PanelBarButton label="Closed" aria-pressed={closed} onClick={() => onView("closed")}>
-            Closed
+          <PanelBarButton
+            icon="pull-request-closed"
+            label="Closed"
+            aria-pressed={closed}
+            data-tip={wordTip("Closed", closed)}
+            onClick={() => onView("closed")}
+          >
+            <span>Closed</span>
           </PanelBarButton>
-        </span>
+        </PanelBarGroup>
         <PanelBarSearch label="Search pull requests" placeholder="Search" value={query} onChange={setQuery} />
         <span className="pr-list-filters">
           <PanelBarGroup>

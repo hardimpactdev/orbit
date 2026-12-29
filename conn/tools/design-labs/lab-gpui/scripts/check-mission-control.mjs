@@ -295,7 +295,7 @@ function audit(view, tones) {
     const box = bar.getBoundingClientRect();
     const rows = bar.matches(".pr-list-tools") && root.querySelector(".pr-list").clientWidth < 520 ? 2 : 1;
     if (round(box.height) !== 5 + rows * 32) fail("toolbar", `the page's bar is ${round(box.height)}px high, not ${5 + rows * 32}px`, bar);
-    const held = [...bar.querySelectorAll(".panel-bar-group, .panel-bar-field, .panel-bar-tabs > button, .mc-bar-sections, .mc-connection > button, .mc-trail > a")]
+    const held = [...bar.querySelectorAll(".panel-bar-group, .panel-bar-field, .mc-bar-sections, .mc-connection > button, .mc-trail > a")]
       .filter((element) => visible(element) && !element.closest("[popover]"));
     if (!held.length) fail("toolbar", "the page's bar holds nothing", bar);
     for (const element of held) {
@@ -1069,6 +1069,47 @@ async function visitSearch(page) {
   expect("Escape clears it", await page.evaluate(state), all);
 }
 
+/** Open and Closed are a switch: a press on the other one only switches, and Open's menu needs one more. */
+async function visitSwitch(page) {
+  await page.size(1200);
+  const expect = expectations("switch");
+  const group = `document.querySelector(".mc-page [role=group][aria-label='Pull request state']")`;
+  const state = `(() => {
+    const [open, closed] = ${group}.querySelectorAll(":scope > button");
+    return { open: open.ariaPressed, closed: closed.ariaPressed, menu: !!document.querySelector("[role=menu]:popover-open"), width: ${group}.getBoundingClientRect().width, search: document.querySelector(".mc-page input").getBoundingClientRect().x, name: open.ariaLabel };
+  })()`;
+  // `end` is how far from the button's right edge the mouse is.
+  const click = async (index, end = 60) => {
+    const [x, y] = await page.evaluate(`(() => { const r = ${group}.querySelectorAll(":scope > button")[${index}].getBoundingClientRect(); return [r.right - ${end}, r.y + r.height / 2]; })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await page.call("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+    await page.evaluate("settle()");
+  };
+  const close = () => page.evaluate(`document.querySelectorAll(":popover-open").forEach((menu) => menu.hidePopover()); settle()`);
+  for (const [section, name] of [["", "Open, "], ["&section=checks-failed", "Checks failed, "]]) {
+    await page.evaluate(`go("panel=mission-control&view=pull-requests${section}")`);
+    const open = await page.evaluate(state);
+    expect(`${name}is chosen and says so`, [open.open, open.closed, open.menu, open.name.startsWith(name)], ["true", "false", false, true]);
+    await click(1, 20);
+    const closed = { ...open, open: "false", closed: "true" };
+    expect(`${name}closed: a press switches, and nothing moves`, await page.evaluate(state), closed);
+    await click(0, 12);
+    expect(`${name}closed: the chevron opens the menu and does not switch`, await page.evaluate(state), { ...closed, menu: true });
+    await close();
+    await click(0);
+    expect(`${name}closed: a press on Open only switches back`, await page.evaluate(state), open);
+    await click(0);
+    expect(`${name}another one opens the menu`, await page.evaluate(state), { ...open, menu: true });
+    await close();
+  }
+  // The words go before the icons, first that of the state that is not chosen.
+  const words = `[...${group}.querySelectorAll(":scope > button")].map((button) => [button.querySelector(":scope > span:not(.icon)").checkVisibility(), button.querySelector(".icon").checkVisibility(), button.dataset.tip ?? ""])`;
+  for (const [width, open, closed] of [[500, [true, true, ""], [true, true, ""]], [380, [true, true, ""], [false, true, "Closed"]], [280, [false, true, "Open"], [false, true, "Closed"]]]) {
+    await page.size(width);
+    await page.evaluate(`go("panel=mission-control&view=pull-requests")`);
+    expect(`the switch at ${width}px`, await page.evaluate(words), [open, closed]);
+  }
+}
+
 /** The title and the description, edited with a real mouse and real keys. */
 async function visitEditing(page) {
   await page.size(1200);
@@ -1208,6 +1249,7 @@ try {
     editing: visitEditing,
     queue: visitQueue,
     search: visitSearch,
+    switch: visitSwitch,
     shell: visitShell,
     board: (page) =>
       visitList(page, {
