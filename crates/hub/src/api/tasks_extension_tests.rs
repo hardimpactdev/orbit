@@ -3128,6 +3128,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_and_receipt_bootstr
                 let mut pull = before["pull_request"].clone();
                 if ending == "complete" {
                     pull["state"] = json!("merged");
+                    pull["is_draft"] = json!(false);
+                    pull["in_merge_queue"] = json!(false);
                 }
                 assert_eq!(record["pull_request"], pull);
                 let (after, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
