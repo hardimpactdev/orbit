@@ -13,6 +13,7 @@
 //!   sync, and gets what the Hub wants now once the change is committed ([`renumber`]) or with its next report.
 //! - The source sets and exposures come from many more records. They are derived again and compared
 //!   ([`super::exposures::supervise`]), not marked.
+//! - A node that stays connected and does not take a revision gets it again ([`outstanding`]).
 //! - A new number is given out only right after the node itself said what it holds ([`Queue::prepare`]). Its last report
 //!   does not count: it can be older than a revocation this Hub, restored from a backup, knows nothing about.
 //! - A node that reports no revision (its agent takes no snapshots, or such an agent changed its rules) is judged by the
@@ -24,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::{
@@ -59,22 +61,44 @@ pub const REVISION_MISMATCH: &str = "firewall.revision_mismatch";
 /// The node's agent takes no snapshots.
 pub const UNSUPPORTED: &str = "firewall.snapshot_unsupported";
 
-/// The last delivery the Hub tried per node: over which connection of its agent, and which revision. The catch-up tries
-/// each pair once. Orders go over NATS, also to a node that is on the message bus, so its connection there is the one that
-/// counts: each new one is another try.
+/// The last delivery the Hub tried per node: over which connection of its agent, and which revision. A report makes the
+/// Hub try each pair once. Orders go over NATS, also to a node that is on the message bus, so its connection there is the
+/// one that counts: each new one is another try. A node that stays connected and did not take a revision is tried again
+/// after a growing wait ([`outstanding`]): the revision can be the one that takes access away.
 #[derive(Clone)]
 pub struct Attempts {
     tried: Arc<Mutex<HashMap<String, Attempt>>>,
+    /// What each node answered that it applied, until its next report says so itself.
+    took: Arc<Mutex<HashMap<String, Applied>>>,
     /// Counts the settled rule changes; a job whose answer was lost watches it.
     settled: Arc<watch::Sender<u64>>,
 }
 
-type Attempt = (Option<ConnId>, u64);
+#[derive(Clone)]
+struct Attempt {
+    connection: Option<ConnId>,
+    revision: u64,
+    at: Instant,
+    /// How often this revision went out over this connection.
+    tries: u32,
+}
+
+impl Attempt {
+    /// How long to leave the node alone after this one.
+    fn wait(&self) -> Duration {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        let first = Duration::ZERO;
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        let first = Duration::from_secs(10);
+        (first * 2u32.pow(self.tries.saturating_sub(1).min(5))).min(Duration::from_mins(5))
+    }
+}
 
 impl Default for Attempts {
     fn default() -> Self {
         Self {
             tried: Arc::default(),
+            took: Arc::default(),
             settled: Arc::new(watch::Sender::new(0)),
         }
     }
@@ -82,16 +106,47 @@ impl Default for Attempts {
 
 impl Attempts {
     fn made(&self, state: &AppState, node: &str, revision: u64) -> bool {
-        self.tried.lock().expect("firewall attempts").get(node)
-            == Some(&(state.presence.nats_connection(node), revision))
+        let connection = state.presence.nats_connection(node);
+        self.last(node)
+            .is_some_and(|last| (last.connection, last.revision) == (connection, revision))
+    }
+
+    fn last(&self, node: &str) -> Option<Attempt> {
+        let tried = self.tried.lock().expect("firewall attempts");
+        tried.get(node).cloned()
     }
 
     fn mark(&self, state: &AppState, node: &str, revision: u64) {
-        let attempt = (state.presence.nats_connection(node), revision);
-        self.tried
+        let tries = if self.made(state, node, revision) {
+            self.last(node).map_or(0, |last| last.tries)
+        } else {
+            0
+        };
+        let attempt = Attempt {
+            connection: state.presence.nats_connection(node),
+            revision,
+            at: Instant::now(),
+            tries: tries.saturating_add(1),
+        };
+        let mut tried = self.tried.lock().expect("firewall attempts");
+        tried.insert(node.to_owned(), attempt);
+    }
+
+    /// Keeps what `node` answered that it applied; None once its report counts.
+    fn take(&self, node: &str, applied: Option<Applied>) {
+        let mut took = self.took.lock().expect("firewall answers");
+        match applied {
+            Some(applied) => took.insert(node.to_owned(), applied),
+            None => took.remove(node),
+        };
+    }
+
+    fn took(&self, node: &str) -> Option<Applied> {
+        self.took
             .lock()
-            .expect("firewall attempts")
-            .insert(node.to_owned(), attempt);
+            .expect("firewall answers")
+            .get(node)
+            .copied()
     }
 }
 
@@ -317,12 +372,43 @@ pub(super) fn outdated(node: &db::Node, records: &Records) -> bool {
     numbered.change.is_none() && !numbered.conflict && numbered.exposures != wanted.strict_digest()
 }
 
-/// [`deliver`], and answers only once `node` itself said that it applied what the Hub wants now.
+/// Whether `node` said that it holds the snapshot the Hub numbered last, and `records` want no other one. A path they give
+/// is then open, or an operator's rule was in front of it before.
+pub(super) fn settled_on(state: &AppState, node: &db::Node, records: &Records) -> bool {
+    let numbered = &node.firewall;
+    let reported = state.node_states.newest(&node.name);
+    let reported = reported.and_then(|(report, _)| report.firewall.as_ref()?.applied);
+    numbered.wanted.is_some()
+        && !outdated(node, records)
+        && numbered.change.is_none()
+        && !numbered.conflict
+        && (reported == numbered.wanted
+            || state.firewall_attempts.took(&node.name) == numbered.wanted)
+}
+
+/// Whether `node` was sent what the Hub wants and, by its own word, does not hold it, and it is time to send that again.
+/// What a node holds that this Hub never sent it, and a rule change, stay with their own senders.
+pub(super) fn outstanding(state: &AppState, node: &db::Node) -> bool {
+    let numbered = &node.firewall;
+    let attempts = &state.firewall_attempts;
+    let Some(wanted) = numbered.wanted else {
+        return false;
+    };
+    let reported = state.node_states.latest(&node.name);
+    let reported = reported.and_then(|report| report.firewall?.applied);
+    let holds = reported == Some(wanted) || attempts.took(&node.name) == Some(wanted);
+    let due = attempts
+        .last(&node.name)
+        .is_some_and(|last| last.revision == wanted.revision && last.at.elapsed() >= last.wait());
+    numbered.change.is_none() && !numbered.conflict && !holds && due
+}
+
+/// [`deliver`], and answers the snapshot only once `node` itself said that it applied it, which is what the Hub wants now.
 ///
 /// # Errors
 ///
 /// Why the node does not hold it, or could not be asked.
-pub(super) async fn confirm(state: &AppState, node: &str) -> Result<(), JobError> {
+pub(super) async fn confirm(state: &AppState, node: &str) -> Result<Snapshot, JobError> {
     let queue = Queue::enter(state, node).await?;
     require_online(state, node)
         .await
@@ -331,23 +417,30 @@ pub(super) async fn confirm(state: &AppState, node: &str) -> Result<(), JobError
     if !takes(state, &queue.record().await?) || !known.supports(FIREWALL_STRICT_CAPABILITY) {
         return Err(unsupported(node));
     }
-    if queue.deliver(None).await?["skipped"] == REVISION_CONFLICT {
-        return Err(conflict(node));
-    }
-    let wanted = queue.record().await?.firewall.wanted;
+    let snapshot = queue
+        .prepare(None, false, None)
+        .await?
+        .ok_or_else(|| conflict(node))?;
+    let wanted = Some(snapshot.applied());
     let mut applied = queue.applied();
     if applied != wanted {
+        let apply = Apply {
+            snapshot: snapshot.clone(),
+            adds: None,
+        };
+        queue.send_alone(apply).await?;
         applied = queue.ask().await?.applied;
     }
-    match applied.filter(|applied| Some(*applied) == wanted) {
-        Some(applied) => db::address_waits::confirmed(node, applied)
-            .await
-            .map_err(|e| db_err(e).into()),
-        None => Err(JobError::coded(
+    let Some(applied) = applied.filter(|applied| Some(*applied) == wanted) else {
+        return Err(JobError::coded(
             REVISION_MISMATCH,
             format_args!("node {node} did not apply the firewall revision the Hub sent it"),
-        )),
-    }
+        ));
+    };
+    db::address_waits::confirmed(node, applied)
+        .await
+        .map_err(db_err)?;
+    Ok(snapshot)
 }
 
 /// [`deliver`], with the Cluster of `node` as `planned` in place of its record: opens the node to a Router before the
@@ -441,6 +534,7 @@ pub async fn current(state: &AppState, node: &db::Node) -> Result<bool, JobError
 /// connection compares the node with a snapshot built from the records; a later one with the number on `node`.
 pub(crate) fn reported(state: &AppState, node: &db::Node) {
     let numbered = &node.firewall;
+    state.firewall_attempts.take(&node.name, None);
     if numbered.access == Access::Strict
         && let Some(applied) = state
             .node_states
@@ -711,6 +805,9 @@ impl<'a> Queue<'a> {
             && held.conflicts_with(Some(wanted))
         {
             fdb::set_conflict(self.node).await.map_err(db_err)?;
+        }
+        if answer.is_ok() {
+            self.state.firewall_attempts.take(self.node, Some(wanted));
         }
         answer
     }

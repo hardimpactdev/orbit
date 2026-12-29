@@ -191,13 +191,15 @@ async fn web_ports_are_public_only_on_ingress_and_nodes_with_a_direct_public_rou
             .filter(|n| n.ends_with("-wan"))
             .count()
     };
-    assert_eq!(wan("edge").await, 2);
+    assert_eq!(wan("edge").await, 3);
     for private in ["prod", "dev", "bare"] {
         assert_eq!(wan(private).await, 0, "{private}");
     }
     let everywhere = pairs(&[
         ("web-443-tcp-incus", "any"),
         ("web-443-tcp-wireguard", "any"),
+        ("web-443-udp-incus", "any"),
+        ("web-443-udp-wireguard", "any"),
         ("web-80-tcp-incus", "any"),
         ("web-80-tcp-wireguard", "any"),
     ]);
@@ -215,7 +217,7 @@ async fn web_ports_are_public_only_on_ingress_and_nodes_with_a_direct_public_rou
     route("b.example.test", "dev", "private", None).await;
     assert_eq!((wan("prod").await, wan("dev").await), (0, 0));
     let direct = route("c.example.test", "prod", "public", None).await;
-    assert_eq!(wan("prod").await, 2);
+    assert_eq!(wan("prod").await, 3);
     db::routes::set_status(direct, "failed", Utc::now())
         .await
         .unwrap();
@@ -263,6 +265,7 @@ async fn the_lan_reaches_web_ports_from_the_router_and_ingress_nodes_alone(app: 
         .collect();
     let expected = [
         ("web-443-tcp-lan", "edge,router"),
+        ("web-443-udp-lan", "edge,router"),
         ("web-80-tcp-lan", "edge,router"),
     ];
     assert_eq!(from_lan, pairs(&expected));
@@ -684,4 +687,132 @@ async fn an_offline_strict_node_blocks_reuse_of_the_address(app: Application) {
     refresh(&state, None).await;
     reports(&state, "strict").await;
     assert_eq!(waiting().await, Vec::<String>::new());
+}
+
+/// HTTP/3 is UDP on the port the node's Caddy really has, wherever its HTTPS is.
+#[laravel::test(app = app)]
+async fn https_opens_udp_on_the_configured_port_and_stays_private(app: Application) {
+    let state = crate::testing::state(&app).await;
+    node("prod", 11, &["app-prod"]).await;
+    let settings = orbit_proto::RoleSettings {
+        caddy_http_port: Some(8480),
+        caddy_https_port: Some(8444),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("prod", &settings)
+        .await
+        .unwrap();
+    let udp = async || {
+        let open = open(&state, "prod").await.into_keys();
+        open.filter(|name| name.contains("-udp-"))
+            .collect::<Vec<_>>()
+    };
+    let private = ["web-8444-udp-incus", "web-8444-udp-wireguard"];
+    assert_eq!(udp().await, private);
+    let records = Records::load(&state, None).await.unwrap();
+    let staged = public_web(&records, records.node("prod").unwrap());
+    let staged = staged.iter().map(Opening::name).collect::<BTreeSet<_>>();
+    assert!(staged.contains("web-8444-udp-wan"), "{staged:?}");
+    route("c.example.test", "prod", "public", None).await;
+    assert!(udp().await.contains(&"web-8444-udp-wan".to_owned()));
+}
+
+/// A role whose first install failed never served, so it opens nothing and uses nothing. One that was active keeps its
+/// ports when its removal, or an install over it, fails.
+#[laravel::test(app = app)]
+async fn a_failed_role_counts_only_when_it_was_active(app: Application) {
+    let state = crate::testing::state(&app).await;
+    node("edge", 10, &[]).await;
+    node("mail", 11, &["mail-dev"]).await;
+    node("dev", 12, &[]).await;
+    let now = Utc::now();
+    let counts = async || {
+        let public = open(&state, "edge").await.into_keys();
+        let public = public.filter(|name| name.ends_with("-wan")).count();
+        (public, only(open(&state, "mail").await, "mailpit").len())
+    };
+    for (node, role) in [("edge", "ingress"), ("dev", "app-dev")] {
+        db::set_role(node, role, "pending", now).await.unwrap();
+    }
+    assert_eq!(counts().await, (3, 1), "the install needs them");
+    for (node, role) in [("edge", "ingress"), ("dev", "app-dev")] {
+        db::fail_role_add(node, role, now).await.unwrap();
+    }
+    assert_eq!(counts().await, (0, 0));
+
+    for (node, role) in [("edge", "ingress"), ("dev", "app-dev")] {
+        db::set_role(node, role, "active", now).await.unwrap();
+        db::set_role(node, role, "removing", now).await.unwrap();
+        db::fail_role_removal(node, role, now).await.unwrap();
+    }
+    assert_eq!(counts().await, (3, 1));
+    // Once it is gone, another try starts from nothing.
+    db::delete_role("edge", "ingress").await.unwrap();
+    db::set_role("edge", "ingress", "pending", now)
+        .await
+        .unwrap();
+    db::fail_role_add("edge", "ingress", now).await.unwrap();
+    assert_eq!(counts().await, (0, 1));
+}
+
+/// A node that could not apply a revocation stays connected and keeps reporting what it had. It gets the same revision
+/// again until it takes it.
+#[laravel::test(app = app)]
+async fn a_refused_revision_goes_out_again_over_the_same_connection(app: Application) {
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    connected(&state, "strict", 10, Access::Strict).await;
+    node("laptop", 11, &[]).await;
+    db::access::add_grant("laptop", SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    refresh(&state, None).await;
+    let agent = state.bus.agent().unwrap();
+    let orders = || {
+        let runs = agent.runs();
+        let apply = orbit_proto::action::FIREWALL_APPLY;
+        runs.iter().filter(|run| run.kind == apply).count()
+    };
+    let admits = || {
+        let held = agent.firewall("strict", |f| f.held.clone()).unwrap();
+        held.source_sets[ADMIN_SET].contains(&IpAddr::from([10, 44, 0, 11]))
+    };
+    let wanted = async || {
+        let node = db::get_node("strict").await.unwrap().unwrap();
+        node.firewall.wanted.unwrap().revision
+    };
+    assert!(admits());
+    let (first, sent) = (wanted().await, orders());
+
+    agent.firewall("strict", |f| f.fails = Some("firewall.apply_failed"));
+    db::access::remove_grant("laptop", SERVING_NODE)
+        .await
+        .unwrap();
+    refresh(&state, None).await;
+    reports(&state, "strict").await;
+    assert!(admits());
+    assert_eq!((wanted().await, orders()), (first + 1, sent + 1));
+
+    agent.firewall("strict", |f| f.fails = None);
+    refresh(&state, None).await;
+    assert!(!admits());
+    assert_eq!((wanted().await, orders()), (first + 1, sent + 2));
+    // It has what the Hub wants now, by its answer and then by its report: nothing more goes out.
+    refresh(&state, None).await;
+    reports(&state, "strict").await;
+    refresh(&state, None).await;
+    assert_eq!((wanted().await, orders()), (first + 1, sent + 2));
+
+    // A node that holds something this Hub never sent it stays an operator's.
+    let mut ahead = agent.firewall("strict", |f| f.held.clone()).unwrap();
+    ahead.revision += 5;
+    ahead.exposures.clear();
+    agent.firewall("strict", |f| f.held = Some(ahead.clone()));
+    reports(&state, "strict").await;
+    let sent = orders();
+    for _ in 0..3 {
+        refresh(&state, None).await;
+    }
+    assert_eq!(orders(), sent);
+    assert_eq!(agent.firewall("strict", |f| f.held.clone()), Some(ahead));
 }

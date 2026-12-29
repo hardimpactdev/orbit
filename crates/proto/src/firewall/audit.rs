@@ -20,6 +20,7 @@ const MAX_RULES: (usize, usize) = (1200, 80 * 1024);
 const MAX_LISTENERS: (usize, usize) = (512, 48 * 1024);
 const MAX_DOCKER_PORTS: (usize, usize) = (512, 40 * 1024);
 const MAX_UFW_RULES: (usize, usize) = (512, 40 * 1024);
+const MAX_GRANTS: (usize, usize) = (128, 16 * 1024);
 const MAX_FLOWS: usize = 2048;
 
 /// Whether a section was read.
@@ -123,6 +124,13 @@ pub struct Audit {
     pub docker_ports: Section<PublishedPort>,
     /// The lines of `ufw status numbered`.
     pub ufw_rules: Section<String>,
+    /// The temporary grants the kernel holds open now. None from an agent from before this section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Section<Grant>>,
+    /// The WireGuard UDP ports the node's policy admits from everywhere: the hub's, or the one of a hub switch under way.
+    /// Any other node admits none. None when the policy could not be read, or from an agent from before this member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_ports: Option<Vec<u16>>,
 }
 
 impl Audit {
@@ -131,7 +139,11 @@ impl Audit {
         let others = self.rules.fit(MAX_RULES)
             + self.listeners.fit(MAX_LISTENERS)
             + self.docker_ports.fit(MAX_DOCKER_PORTS)
-            + self.ufw_rules.fit(MAX_UFW_RULES);
+            + self.ufw_rules.fit(MAX_UFW_RULES)
+            + self
+                .grants
+                .as_mut()
+                .map_or(0, |grants| grants.fit(MAX_GRANTS));
         let left = MAX_ENTRY_BYTES.saturating_sub(others);
         self.flows.section.fit((MAX_FLOWS, left));
     }
@@ -193,6 +205,17 @@ pub struct Flow {
     pub new_state_packets: u64,
     /// When the last of those packets came.
     pub last_seen: DateTime<Utc>,
+}
+
+/// One temporary grant: TCP from one peer to one of the node's addresses and ports, on the interface that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Grant {
+    pub interface: String,
+    pub source: Ipv4Addr,
+    pub destination: Ipv4Addr,
+    pub port: u16,
+    /// When the kernel ends it. None for one that stays until its owner releases it.
+    pub until: Option<DateTime<Utc>>,
 }
 
 /// One TCP listener or unconnected UDP socket on an address other machines can reach.

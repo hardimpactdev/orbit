@@ -10,6 +10,8 @@ use laravel::db::Transaction;
 ///   the zone. They go with the Operation, except those of an unfinished environment.
 /// - `instance_unfinished_environments`: the keys an attachment may have written into an Instance's `.env` before it
 ///   failed. Its paths stay until a later change of the same keys succeeds.
+/// - `node_roles_served`: the roles a node has had `active`. A `failed` role is in it when its removal failed, or an
+///   install over a running one, so its services may still run. One whose first install failed is not.
 /// - `wireguard_address_waits`: a freed WireGuard address and each strict node that may still admit it, with the first
 ///   revision that leaves it out (NULL until the Hub numbered one). `former_node` had the address and can take it back.
 ///
@@ -41,6 +43,18 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         )",
         "CREATE INDEX firewall_held_paths_operation ON firewall_held_paths (operation_id)",
         "CREATE INDEX firewall_held_paths_unfinished ON firewall_held_paths (unfinished_id)",
+        "CREATE TABLE node_roles_served (
+            node TEXT NOT NULL,
+            role TEXT NOT NULL,
+            PRIMARY KEY (node, role),
+            FOREIGN KEY (node, role) REFERENCES node_roles (node, role) ON DELETE CASCADE ON UPDATE CASCADE
+        )",
+        "INSERT INTO node_roles_served (node, role)
+         SELECT node, role FROM node_roles r WHERE status IN ('active', 'removing')
+             OR status = 'failed' AND EXISTS (
+                 SELECT 1 FROM operations o WHERE o.node = r.node AND o.status = 'succeeded'
+                 AND (o.kind = 'node.add' OR o.kind IN ('node.role_add', 'node.role_relocate')
+                      AND json_extract(o.params, '$.role') = r.role))",
         "CREATE TABLE wireguard_address_waits (
             address TEXT NOT NULL,
             node TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,

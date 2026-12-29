@@ -892,6 +892,213 @@ async fn websocket_relocate_waits_for_registry_and_rebinds_before_source_removal
     assert!(db::get_role("source", "websocket").await.unwrap().is_none());
 }
 
+/// `name` at `address` on WireGuard, which is its host too, with strict access.
+async fn strict_node(state: &TestState, name: &str, address: &str) {
+    use orbit_hub_core::firewall::fake;
+
+    db::access::set_address(name, Some(address)).await.unwrap();
+    let agent = state.bus.agent().unwrap();
+    agent.keep_firewall(name, fake::Node::default());
+    fake::announce_strict(state, name).await;
+}
+
+/// The only Reverb moves to a strict node. Its listener is not active yet when the Instances rebind to it, and is the
+/// node's own TCP port all the same. Both sides of a split Instance take it.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn websocket_relocate_opens_the_listener_of_a_strict_target_for_both_sides(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    for (name, address, role) in [
+        ("source", "10.44.0.10", "websocket"),
+        ("target", "10.44.0.11", ""),
+        ("apps", "10.44.0.12", "app-prod"),
+        ("worker", "10.44.0.13", "app-prod"),
+    ] {
+        relocation_node(agent, name, address, role).await;
+        db::access::set_address(name, Some(address)).await.unwrap();
+    }
+    for (name, address) in [("source", "10.44.0.10"), ("target", "10.44.0.11")] {
+        strict_node(&state, name, address).await;
+    }
+    let active = db::instances::status::ACTIVE;
+    let instance = crate::api::tests::instance_on("apps", "shop", "laravel-app", active).await;
+    let now = Utc::now();
+    db::instances::set_worker_node(instance, Some("worker"), now)
+        .await
+        .unwrap();
+    let registry = db::websockets::version().await.unwrap();
+    db::websockets::record_node(&db::websockets::NodeRecord {
+        node: "source".into(),
+        epoch: registry.epoch,
+        revision: registry.revision,
+        address: "10.44.0.10".into(),
+        bridge_address: None,
+        applied_at: now,
+    })
+    .await
+    .unwrap();
+    db::websockets::create("chat", "chat", "key", "secret", now)
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(instance, chat.id, now)
+        .await
+        .unwrap();
+    let move_it = async || {
+        let body = json!({"force": true});
+        let (status, reply) = relocate(&state, "target", "websocket", body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        finished(&state, reply["data"]["id"].as_str().unwrap()).await
+    };
+    let rebinds = || {
+        let runs = agent.runs().into_iter().enumerate();
+        let ours = runs.filter(|(_, r)| r.kind == action::INSTANCE_CONNECTION_ENVIRONMENT);
+        ours.collect::<Vec<_>>()
+    };
+    let reverb = "reverb-8443-tcp-wireguard";
+
+    orbit_hub_core::firewall::exposures::refresh(&state, None).await;
+    // A deny in front of the port: the target takes the revision, and nobody could connect.
+    let rule = db::firewall::NewRule {
+        node: "target",
+        action: "deny",
+        port: "8443",
+        protocol: "tcp",
+        source: "10.44.0.13",
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, now).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    let done = move_it().await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let to_target =
+        |run: &crate::bus::fake::Run| run.params["access"]["hosts"][0]["address"] == "10.44.0.11";
+    assert!(rebinds().iter().all(|(_, run)| !to_target(run)));
+    db::firewall::delete(deny).await.unwrap();
+
+    let before = agent.runs().len();
+    let done = move_it().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let rebound: Vec<_> = rebinds()
+        .into_iter()
+        .filter(|(at, _)| *at >= before)
+        .collect();
+    let nodes: Vec<_> = rebound.iter().map(|(_, run)| run.node.as_str()).collect();
+    assert_eq!(nodes, ["apps", "worker"]);
+    assert!(rebound.iter().all(|(_, run)| to_target(run)));
+    let runs = agent.runs();
+    let opened = runs[..rebound[0].0]
+        .iter()
+        .rfind(|run| run.node == "target" && run.kind == action::FIREWALL_APPLY);
+    let snapshot = &opened.unwrap().params["snapshot"];
+    assert_eq!(
+        snapshot["source_sets"][reverb],
+        json!(["10.44.0.12", "10.44.0.13"])
+    );
+    let exposure = snapshot["exposures"].as_array().unwrap().iter();
+    let mut exposure = exposure.filter(|e| e["name"] == reverb);
+    assert_eq!(exposure.next().unwrap()["path"], "host");
+    // The former listener stays reachable until its role goes.
+    let removed = runs
+        .iter()
+        .rposition(|run| run.kind == action::ROLE_REMOVE)
+        .unwrap();
+    let source = runs[before..removed]
+        .iter()
+        .filter(|run| run.node == "source");
+    let mut source = source.filter(|run| run.kind == action::FIREWALL_APPLY);
+    assert!(source.all(|run| run.params["snapshot"].to_string().contains(reverb)));
+}
+
+/// The new ingress node proxies to a Process on a strict node, which admitted only the former one.
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_relocate_opens_strict_backends_for_the_new_proxy(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    for (name, address, role) in [
+        ("source", "10.44.0.10", "ingress"),
+        ("target", "10.44.0.11", ""),
+        ("services", "10.44.0.20", ""),
+    ] {
+        relocation_node(agent, name, address, role).await;
+        db::access::set_address(name, Some(address)).await.unwrap();
+    }
+    strict_node(&state, "services", "10.44.0.20").await;
+    let spec = json!({"image": "example.test/a:1", "ports": ["10.44.0.20:8080:80"]});
+    let process = db::processes::NewProcess {
+        node: "services".into(),
+        instance_id: None,
+        project_process_id: None,
+        name: "shop".into(),
+        runtime: "docker".into(),
+        spec: spec.as_object().unwrap().clone(),
+        desired_state: "running".into(),
+    };
+    let now = Utc::now();
+    db::processes::insert_process(&process, now).await.unwrap();
+    let route = db::routes::NewRoute {
+        domain: "shop.example.test".into(),
+        node: "source".into(),
+        publication: "public".into(),
+        upstream: Some("http://10.44.0.20:8080".into()),
+        instance_id: None,
+        web_root: None,
+    };
+    let route = db::routes::insert(&route, now).await.unwrap().unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
+    refresh(&state, None).await;
+    let admits = || {
+        let held = agent.firewall("services", |f| f.held.clone()).unwrap();
+        let of = "process-8080-tcp-wireguard-docker";
+        let set = held.source_sets.get(of).into_iter().flatten();
+        set.map(ToString::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(admits(), ["10.44.0.10"]);
+    let move_it = async || {
+        let body = json!({"force": true});
+        let (status, reply) = relocate(&state, "target", "ingress", body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        finished(&state, reply["data"]["id"].as_str().unwrap()).await
+    };
+    let published = || {
+        let runs = agent.runs();
+        let to_target = |run: &crate::bus::fake::Run| {
+            run.node == "target" && run.kind == action::ROUTE_CADDY_CHANGE
+        };
+        runs.iter().position(to_target)
+    };
+    agent.firewall("services", |f| f.fails = Some("firewall.apply_failed"));
+    let done = move_it().await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    assert_eq!(published(), None);
+    agent.firewall("services", |f| f.fails = None);
+    refresh(&state, None).await;
+    assert_eq!(admits(), ["10.44.0.10"]);
+
+    let done = move_it().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let runs = agent.runs();
+    let both = runs[..published().unwrap()]
+        .iter()
+        .rfind(|run| run.node == "services" && run.kind == action::FIREWALL_APPLY);
+    let sets = &both.unwrap().params["snapshot"]["source_sets"];
+    let expected = json!(["10.44.0.10", "10.44.0.11"]);
+    assert_eq!(sets["process-8080-tcp-wireguard-docker"], expected);
+    refresh(&state, None).await;
+    assert_eq!(admits(), ["10.44.0.11"]);
+}
+
 async fn ingress_site(node: &str, domain: &str, publication: &str) -> i64 {
     let now = Utc::now();
     let id = db::routes::insert(

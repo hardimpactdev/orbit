@@ -15,6 +15,7 @@ use crate::{
         JobError, JobResult, current_operation, db_err, load_step, record_step, send_step,
     },
 };
+use orbit_hub_core::firewall::paths;
 
 /// Recorded before the target first publishes the moving sites: a rollback then unpublishes them.
 const PUBLISHING: &str = "target.publishing";
@@ -51,6 +52,13 @@ impl Playbook for Ingress {
             if m.route_ids.is_empty() {
                 return Ok(Value::Null);
             }
+            let mut upstreams = Vec::with_capacity(m.route_ids.len());
+            for &id in &m.route_ids {
+                let route = routes::get(id).await.map_err(db_err)?;
+                upstreams.extend(route.and_then(|route| route.upstream));
+            }
+            // The target is about to proxy, and to check what it proxies to.
+            paths::open_moving_routes(&m.state, &m.from, &m.to, &upstreams).await?;
             let (sites, _) = sites(m, &m.from).await?;
             let check = current_operation().ok_or("ingress relocation has no Operation")?;
             // A previously computed full projection must reach Caddy before we stage new sites.

@@ -51,21 +51,15 @@ async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Js
         state.firewall_ports.transport().wireguard,
         reported.as_ref().and_then(|f| f.wireguard_listen_port),
     ];
-    let floor = preview::Floor {
+    let context = preview::Context {
         ssh: BTreeSet::from([22, ports.ssh]),
-        wireguard: listeners.into_iter().flatten().map(|p| p.get()).collect(),
+        wireguard_ports: listeners.into_iter().flatten().map(|p| p.get()).collect(),
+        network: crate::access::WireGuardNetwork::configured().cidr(),
+        names: records.names(),
+        audit: audit.as_ref().map_err(String::as_str),
     };
-    let mut out = preview::of(
-        &n,
-        &records.derive(&n),
-        db::firewall::list(Some(&n.name)).await?,
-        &floor,
-        audit
-            .as_ref()
-            .map(|audit| &audit.flows)
-            .map_err(String::as_str),
-        &records.names(),
-    );
+    let rules = db::firewall::list(Some(&n.name)).await?;
+    let mut out = preview::of(&n, &records.derive(&n), rules, &context);
     let numbered = &n.firewall;
     let applied = reported.as_ref().and_then(|f| f.applied);
     out["node"] = json!(n.name);

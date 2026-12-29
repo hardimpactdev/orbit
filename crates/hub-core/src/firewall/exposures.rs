@@ -55,9 +55,26 @@ pub struct Opening {
     pub port: u16,
     pub protocol: Protocol,
     pub path: Path,
+    /// The address the consumer dials when a record names it. None is the node's own in the zone.
+    pub at: Option<IpAddr>,
 }
 
 impl Opening {
+    /// Whether `other` is the same port, whoever uses it.
+    fn is_port_of(&self, other: &Self) -> bool {
+        let key = |o: &Self| {
+            (
+                o.node.clone(),
+                o.service.clone(),
+                o.zone,
+                o.port,
+                o.protocol,
+                o.path,
+            )
+        };
+        key(self) == key(other)
+    }
+
     /// The exposure's name on the node.
     fn name(&self) -> String {
         let protocol = match self.protocol {
@@ -224,6 +241,10 @@ pub struct Records {
     service_uses: Vec<ServiceUse>,
     published: Vec<Published>,
     listeners: Vec<NodeRecord>,
+    /// Those whose role is not active yet, too.
+    every_listener: Vec<NodeRecord>,
+    /// The roles that were active on a node once ([`Self::holds`]).
+    served: BTreeSet<(String, String)>,
     /// The nodes that run an Instance, or its workers, with a websocket app.
     reverb_uses: BTreeSet<String>,
     conn_servers: BTreeSet<String>,
@@ -367,6 +388,13 @@ impl Records {
                     }),
             );
         }
+        let served =
+            sql("SELECT n.name, s.role FROM node_roles_served s JOIN nodes n ON n.id = s.node")?
+                .select()
+                .await?
+                .iter()
+                .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+                .collect::<db::Result<_>>()?;
         let reverb_uses = sql(concat!(
             "SELECT DISTINCT i.consumer FROM websocket_app_targets t JOIN ",
             runs_on!(),
@@ -390,6 +418,8 @@ impl Records {
             service_uses,
             published,
             listeners: db::websockets::node_records().await?,
+            every_listener: db::websockets::every_node_record().await?,
+            served,
             reverb_uses,
             conn_servers: db::conn::list_node_env_summaries()
                 .await?
@@ -505,15 +535,22 @@ impl Records {
         hub.into_iter().chain(granted)
     }
 
-    /// The roles of `node`, whatever their status: one that is on its way needs its ports, one that failed may still run.
-    /// The Hub's own host holds the Hub's role whether or not it is recorded.
+    /// Whether the services of `role` run on `node`, or are about to. A role that is `pending` or `removing` has a running
+    /// Operation, which ends that. One that `failed` counts when it was active before: its removal failed, or an install
+    /// over it did, and what ran may still run. One whose first install failed never served. The Hub's own host holds the
+    /// Hub's role whether or not it is recorded.
     fn holds(&self, node: &Node, role: &str) -> bool {
-        let holds = |name: &str| node.roles.iter().any(|held| held.role == name);
+        let served = |held: &db::Role| {
+            held.status != "failed"
+                || self
+                    .served
+                    .contains(&(node.name.clone(), held.role.clone()))
+        };
+        let mut held = node.roles.iter().filter(|held| served(held));
         if role == HUB_ROLE {
-            node.roles.iter().any(|held| is_hub_role(&held.role))
-                || self.hub.as_ref() == Some(&node.name)
+            held.any(|held| is_hub_role(&held.role)) || self.hub.as_ref() == Some(&node.name)
         } else {
-            holds(role)
+            held.any(|held| held.role == role)
         }
     }
 
@@ -555,7 +592,7 @@ impl Records {
                             .any(|address| address == at)
                 });
                 let listener = self
-                    .listeners
+                    .every_listener
                     .iter()
                     .find(|listener| port == REVERB_PORT && listener.address == at);
                 let (service, path, node) = match (server, listener) {
@@ -578,9 +615,40 @@ impl Records {
                     port,
                     protocol: Protocol::Tcp,
                     path,
+                    at: at.parse().ok(),
                 })
             })
             .collect()
+    }
+
+    /// The addresses that have to get through `opening`: its consumer's, or, when it is for everyone on WireGuard, those of
+    /// the Hub and of every node with an agent. Empty for everyone in another zone.
+    ///
+    /// # Errors
+    ///
+    /// The consumer has no address in the zone, so no table can admit it.
+    pub(super) fn sources(&self, opening: &Opening) -> Result<Vec<IpAddr>, String> {
+        let zone = opening.zone;
+        if let Some(consumer) = &opening.consumer {
+            let found = self.node(consumer).and_then(|node| address(node, zone));
+            return found
+                .map(|ip| vec![ip])
+                .ok_or_else(|| format!("node {consumer} has no address on {}", zone.as_str()));
+        }
+        if !super::admission::named(zone) {
+            return Ok(Vec::new());
+        }
+        let everyone = self.nodes.iter().filter(|node| {
+            (node.agent || self.hub.as_ref() == Some(&node.name))
+                && node.name != opening.node
+                && !self.removing.contains(&node.name)
+        });
+        Ok(everyone.filter_map(|node| address(node, zone)).collect())
+    }
+
+    /// The address of the node of `opening` in its zone.
+    pub(super) fn own_address(&self, opening: &Opening) -> Option<IpAddr> {
+        address(self.node(&opening.node)?, opening.zone)
     }
 
     /// What the consumers of database server `server` need once it answers on `destination`, at `address` for those that
@@ -606,6 +674,10 @@ impl Records {
             port,
             protocol: Protocol::Tcp,
             path: Path::Docker,
+            at: match used.network {
+                Network::Lan => None,
+                Network::Wireguard => address.parse().ok(),
+            },
         })
         .collect()
     }
@@ -620,10 +692,8 @@ impl Records {
             .into_iter()
             .flat_map(|kind| kind(self, node))
             .any(|(open, _)| {
-                open == Opening {
-                    consumer: open.consumer.clone(),
-                    ..opening.clone()
-                } && (open.consumer.is_none() || open.consumer == opening.consumer)
+                open.is_port_of(opening)
+                    && (open.consumer.is_none() || open.consumer == opening.consumer)
             })
     }
 
@@ -660,6 +730,7 @@ impl Records {
                 port,
                 protocol: Protocol::Tcp,
                 path: Path::Docker,
+                at: Some(host.into()),
             },
             &published.process,
         ))
@@ -726,6 +797,7 @@ fn everyone(node: &str, service: &str, zone: Zone, port: u16, protocol: Protocol
         port,
         protocol,
         path: Path::Host,
+        at: None,
     }
 }
 
@@ -737,8 +809,11 @@ fn record(name: impl Into<String>) -> Reason {
 /// and from ingress nodes, and from everywhere only on an ingress node or one that serves a public Route itself.
 fn web(records: &Records, node: &Node) -> Vec<Entry> {
     let ports = web_ports(records, node);
-    let everyone = |zone, reason: Reason| {
-        let open = |port: &u16| everyone(&node.name, WEB, zone, *port, Protocol::Tcp);
+    let from = |zone, consumer: Option<&String>, reason: &Reason| {
+        let open = |(port, protocol): &(u16, Protocol)| Opening {
+            consumer: consumer.cloned(),
+            ..everyone(&node.name, WEB, zone, *port, *protocol)
+        };
         ports
             .iter()
             .map(|port| (open(port), reason.clone()))
@@ -750,49 +825,52 @@ fn web(records: &Records, node: &Node) -> Vec<Entry> {
         .chain([HUB_ROLE])
         .find(|role| records.holds(node, role));
     if let Some(role) = role {
-        out.extend(everyone(Zone::Wireguard, record(format!("role {role}"))));
-        out.extend(everyone(Zone::Incus, record(format!("role {role}"))));
+        let reason = record(format!("role {role}"));
+        out.extend(from(Zone::Wireguard, None, &reason));
+        out.extend(from(Zone::Incus, None, &reason));
         for (consumer, reason) in web_peers(records, node) {
-            out.extend(ports.iter().map(|port| {
-                let opening = Opening {
-                    consumer: Some(consumer.clone()),
-                    ..self::everyone(&node.name, WEB, Zone::ClusterLan, *port, Protocol::Tcp)
-                };
-                (opening, reason.clone())
-            }));
+            out.extend(from(Zone::ClusterLan, Some(&consumer), &reason));
         }
     }
     if records.holds(node, "ingress") {
-        out.extend(everyone(Zone::Wan, record("role ingress")));
+        out.extend(from(Zone::Wan, None, &record("role ingress")));
     }
     for route in &records.routes {
         if route.public && route.node == node.name {
             let reason = record(format!("route {}", route.domain));
-            out.extend(everyone(Zone::Wan, reason));
+            out.extend(from(Zone::Wan, None, &reason));
         }
     }
     out
 }
 
-/// The ports of the node's own Caddy. An ingress node keeps the public ones too.
-fn web_ports(records: &Records, node: &Node) -> BTreeSet<u16> {
+/// The ports of the node's own Caddy: HTTP, and HTTPS over TCP and, for HTTP/3, over UDP. An ingress node keeps the public
+/// ones too.
+fn web_ports(records: &Records, node: &Node) -> BTreeSet<(u16, Protocol)> {
     let settings = &node.settings;
     let http = settings.caddy_http_port.unwrap_or(DEFAULT_CADDY_HTTP_PORT);
     let https = settings
         .caddy_https_port
         .unwrap_or(DEFAULT_CADDY_HTTPS_PORT);
-    let mut ports = BTreeSet::from([http, https]);
+    let mut pairs = vec![(http, https)];
     if records.holds(node, "ingress") {
-        ports.extend([DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT]);
+        pairs.push((DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT));
     }
-    ports
+    let ports = pairs.into_iter().flat_map(|(http, https)| {
+        [
+            (http, Protocol::Tcp),
+            (https, Protocol::Tcp),
+            (https, Protocol::Udp),
+        ]
+    });
+    ports.collect()
 }
 
 /// The node's own Caddy from everywhere, for a public Route that it is about to serve.
 pub(super) fn public_web(records: &Records, node: &Node) -> Vec<Opening> {
     web_ports(records, node)
         .into_iter()
-        .map(|port| everyone(&node.name, WEB, Zone::Wan, port, Protocol::Tcp))
+        .map(|(port, protocol)| everyone(&node.name, WEB, Zone::Wan, port, protocol))
         .collect()
 }
 
@@ -881,6 +959,7 @@ fn databases(records: &Records, node: &Node) -> Vec<Entry> {
                 port: server.port,
                 protocol: Protocol::Tcp,
                 path: Path::Docker,
+                at: None,
             };
             out.push((opening, record(format!("database server {}", server.slug))));
         }
@@ -901,6 +980,7 @@ fn processes(records: &Records, node: &Node) -> Vec<Entry> {
             port: used.port,
             protocol: Protocol::Tcp,
             path: Path::Docker,
+            at: None,
         };
         out.push((opening, record(format!("process {}", used.process))));
     }
@@ -1084,7 +1164,7 @@ pub async fn supervise(state: AppState) {
 }
 
 /// Derives the nodes, all or those in `only`, and delivers to each one whose content differs from what the Hub numbered
-/// last. A node that is away gets it with its next report.
+/// last, and again to each one that did not take that. A node that is away gets it with its next report.
 pub async fn refresh(state: &AppState, only: Option<&[String]>) {
     let records = match Records::load(state, None).await {
         Ok(records) => records,
@@ -1102,7 +1182,8 @@ pub async fn refresh(state: &AppState, only: Option<&[String]>) {
                 .known_roles(&node.name)
                 .supports(FIREWALL_STRICT_CAPABILITY)
             && !records.removing.contains(&node.name)
-            && super::snapshot::outdated(node, &records)
+            && (super::snapshot::outdated(node, &records)
+                || super::snapshot::outstanding(state, node))
     });
     let sent = changed.map(|node| async {
         if let Err(error) = super::snapshot::deliver(state, &node.name).await {

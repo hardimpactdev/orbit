@@ -2219,7 +2219,7 @@ mod project_sync {
 mod firewall_audit {
     use orbit_proto::firewall::PolicyMode;
     use orbit_proto::firewall::audit::{
-        Audit, Flow, FlowPath, Flows, Listener, MAX_REPLY_BYTES, Protocol, PublishedPort,
+        Audit, Flow, FlowPath, Flows, Grant, Listener, MAX_REPLY_BYTES, Protocol, PublishedPort,
         RuleCounter, Section,
     };
 
@@ -2278,6 +2278,14 @@ mod firewall_audit {
                     40_000 + n
                 )
             }),
+            grants: Some(numbered(64, |n| Grant {
+                interface: "orbit".into(),
+                source: [10, 44, 0, 6].into(),
+                destination: [10, 44, 0, 5].into(),
+                port: 50_000 + n,
+                until: Some("2026-12-28T10:00:00Z".parse().unwrap()),
+            })),
+            wireguard_ports: Some(vec![51820, 41641]),
         }
     }
 
@@ -2285,6 +2293,13 @@ mod firewall_audit {
     fn escaped() -> Audit {
         let long = "\"\\".repeat(128);
         let mut audit = ordinary();
+        audit.grants = Some(numbered(4096, |_| Grant {
+            interface: "wireguard-iface".into(),
+            source: [255; 4].into(),
+            destination: [255; 4].into(),
+            port: u16::MAX,
+            until: Some("2026-12-28T10:00:00Z".parse().unwrap()),
+        }));
         audit.rules = numbered(4096, |_| RuleCounter {
             chain: long.clone(),
             comment: long.clone(),

@@ -37,7 +37,7 @@ curl -s "$HUB/api/v1/nodes/node-a/firewall-access"
       "items": [{
         "source": "10.44.0.9", "source_node": "node-c", "destination": "10.44.0.5", "port": 9000,
         "protocol": "tcp", "interface": "orbit", "path": "host", "new_state_packets": 3,
-        "last_seen": "2026-12-28T10:00:00Z"
+        "last_seen": "2026-12-28T10:00:00Z", "uncertain": false
       }]
     }
   }
@@ -54,7 +54,7 @@ Each entry of `closed_flows.items` needs an explanation or a [firewall rule](/ap
 
 | Port | Open to |
 | --- | --- |
-| Web ports of a node with a web role | WireGuard and the Instance bridge. On the LAN, the Router of its Cluster and ingress nodes. The internet only on an ingress node, or one that serves a public Route itself. |
+| Web ports of a node with a web role, HTTPS also over UDP for HTTP/3 | WireGuard and the Instance bridge. On the LAN, the Router of its Cluster and ingress nodes. The internet only on an ingress node, or one that serves a public Route itself. |
 | Private DNS, the broker and the message bus | WireGuard, on the node with the role. |
 | Database servers | The nodes whose Instances attach one, worker nodes included, on the attached network. |
 | Published ports of Node Processes | The nodes whose Instances attach one, and those whose Routes proxy to one. |
@@ -62,6 +62,8 @@ Each entry of `closed_flows.items` needs an explanation or a [firewall rule](/ap
 | Conn Server, `3773` TCP and UDP | The nodes in the node's `accessible_by`. |
 | Metrics exporters | The node that runs Prometheus, and the Hub. |
 | AI router | The nodes that send it model requests, and the Hub. |
+
+A role that is being added counts already, and one that failed counts only when it was active before.
 
 A rule names nodes, not Instances: all Instances on a node share its address. An Instance's own network access and the login of each service still apply.
 
@@ -71,13 +73,15 @@ A rule names nodes, not Instances: all Instances on a node share its address. An
 
 ## Your firewall rules
 
-`rules` holds the rules the node has, in the order it checks them. A rule `widens` an exposure when it lets others reach the port too, and `blocks` it when it keeps consumers out. A deny comes before every exposure, so a `blocks` is worth a look before the node becomes strict. A rule that changes no exposure has no effects; an allow for another port still opens that one.
+`rules` holds the rules the node has, in the order it checks them. A rule `widens` an exposure when it lets others reach the port too. Rules name no interface, so an allow for a public network opens a private web port to the internet. A rule `blocks` an exposure when it keeps consumers out. A deny comes before every exposure, so a `blocks` is worth a look before the node becomes strict. A rule that changes no exposure has no effects; an allow for another port still opens that one.
 
 `unfinished_rules` holds the rules that failed or are still being changed. `on_node` says whether the node holds them now.
 
 ## Traffic that would close
 
 `closed_flows` judges the flows of [`firewall:audit`](/api/firewall/audit#observed-flows). It covers WireGuard over IPv4 only, so check traffic from the LAN or the internet yourself. `complete` is false when flows can be missing. A path that nobody used since `observed_since` is not there either.
+
+Traffic that a [temporary grant](/architecture#temporary-grants) admits stays, as in a transfer or between the web and worker node of a release. The node lists its grants with the flows. `uncertain` is true when only a grant or the node's own WireGuard port could keep a flow and the node did not report them, because its agent is too old or the read failed.
 
 When the node's flows cannot be read, `status` is `unknown`, `error_code` says why and `items` is null. That is not the same as an empty list, which says that every recorded flow stays open. The rest of the answer comes from the Hub and does not need the node.
 

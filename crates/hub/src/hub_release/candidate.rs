@@ -478,6 +478,30 @@ mod tests {
         )
     }
 
+    /// [`schema`] without what later migrations added on top of the identities. A Hub that gives way leaves those tables
+    /// and columns, and the previous one, which never names them, ignores them.
+    fn schema_given_back(database: &Path) -> Vec<String> {
+        const ADDED: [&str; 11] = [
+            "firewall_held_paths.",
+            "index firewall_held_paths_operation ",
+            "index firewall_held_paths_unfinished ",
+            "instance_unfinished_environments.",
+            "node_roles_served.",
+            "index sqlite_autoindex_node_roles_served_1 ",
+            "wireguard_address_waits.",
+            "index sqlite_autoindex_wireguard_address_waits_1 ",
+            "nodes.firewall_access ",
+            "nodes.firewall_exposures ",
+            "nodes.firewall_sources ",
+        ];
+        let mut schema = schema(database);
+        for added in ADDED {
+            assert!(schema.iter().any(|line| line.starts_with(added)), "{added}");
+        }
+        schema.retain(|line| !ADDED.iter().any(|added| line.starts_with(added)));
+        schema
+    }
+
     /// A database as the previous Hub left it when its updater started this one for `operation`, with a finished rollout
     /// and a quarantined macOS assignment.
     async fn released(
@@ -652,7 +676,7 @@ mod tests {
                                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))
                         },
                         async |plan| {
-                            assert_eq!(schema(database), former, "the database first");
+                            assert_eq!(schema_given_back(database), former, "the database first");
                             Ok(put_back(plan))
                         },
                     )
@@ -739,7 +763,7 @@ mod tests {
                             return Ok(());
                         }
                     }
-                    assert_eq!(schema(database), former);
+                    assert_eq!(schema_given_back(database), former);
                     assert_eq!(previous_reads(database), reads);
                     Ok::<_, laravel::Error>(())
                 })

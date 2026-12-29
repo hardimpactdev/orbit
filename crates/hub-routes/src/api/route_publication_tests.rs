@@ -1917,6 +1917,26 @@ fn a_route_to_a_process_on_a_strict_node_waits_for_its_firewall() {
         assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
         assert_eq!(sent(), 0);
         fails(None);
+
+        refresh(&s, None).await;
+        // The node takes the revision, but an operator's deny comes before what it opens.
+        let rule = db::firewall::NewRule {
+            node: "services",
+            action: "deny",
+            port: "3000",
+            protocol: "tcp",
+            source: "10.44.0.11",
+            label: None,
+        };
+        let deny = db::firewall::insert(&rule, now).await.unwrap();
+        let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+        let held = db::sql(hold).unwrap().bind(deny).statement().await;
+        held.unwrap();
+        let done = create("denied.orbit").await;
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert_eq!(sent(), 0);
+        db::firewall::delete(deny).await.unwrap();
+
         let done = create("two.orbit").await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(open(), ["process-3000-tcp-wireguard-docker"]);

@@ -722,6 +722,88 @@ fn metrics_exposures(agent: &Agent) -> Vec<(String, Vec<String>)> {
     .collect()
 }
 
+fn failing_exporters() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let starts = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            let exporter = params["name"].as_str().is_some_and(|name| {
+                name.starts_with("metrics-node-exporter-") || name.starts_with("metrics-cadvisor-")
+            });
+            match kind {
+                action::PROCESS_CREATE
+                    if exporter && starts.fetch_add(1, Ordering::Relaxed) == 0 =>
+                {
+                    Err(orbit_proto::ActionError::coded(
+                        "docker.pull_failed",
+                        "no such image",
+                    ))
+                }
+                action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+                rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Docker exporters count once both run. A first image that does not come leaves neither declared, and a later failure
+/// takes nothing from an enrollment that works.
+#[laravel::test(app = failing_exporters)]
+async fn a_failed_docker_enrollment_declares_no_exporter(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.keep_firewall(EXPORTER, fake::Node::default());
+    fake::announce_strict(&state, EXPORTER).await;
+    let put = || {
+        let docker = json!({"mode": "docker"});
+        app.request(Method::PUT, EXPORTERS).json(docker)
+    };
+    let declared = async || {
+        refresh(&state, None).await;
+        let exposures = metrics_exposures(agent).into_iter();
+        exposures.map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    let failed = accepted(&put().await);
+    let failed = outcome(&app, &failed, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    assert_eq!(declared().await, Vec::<String>::new());
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.enabled", false);
+
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    let both = [
+        "cadvisor-19102-tcp-wireguard",
+        "node-exporter-19100-tcp-wireguard",
+    ];
+    assert_eq!(declared().await, both);
+    // One deployment name throughout: the retry left no Process of the first try behind.
+    let processes =
+        "SELECT COUNT(DISTINCT name) FROM processes WHERE name LIKE 'metrics-node-exporter-%'";
+    let names = db::sql(processes).unwrap().scalar::<i64>().await.unwrap();
+    assert_eq!(names, Some(1));
+
+    // Both sockets have to open before anything starts, also on a repeat. Its failure leaves what works.
+    agent.firewall(EXPORTER, |f| f.fails = Some("firewall.apply_failed"));
+    db::access::add_grant(NODE, crate::api::tests::SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let failed = accepted(&put().await);
+    let failed = outcome(&app, &failed, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    agent.firewall(EXPORTER, |f| f.fails = None);
+    assert_eq!(declared().await, both);
+}
+
 /// A strict node admits Prometheus and the Hub to its exporter before the Hub probes it, and only while Metrics is on.
 #[laravel::test(app = testing_exporters)]
 async fn metrics_exporter_enrolls_and_answers_on_a_strict_node(app: Application) {

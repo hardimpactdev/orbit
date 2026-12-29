@@ -69,6 +69,7 @@
       "      Note over GW: Open the way to its attachments<br/>from the destination",
       "      %%> What it does:",
       "      %%> - each database server, listener or Process that the Instance attaches on another node admits the destination before the import; one with strict access has to report that first (`firewall.path_not_open`)",
+      "      %%> - when the Instance's node serves a public Route itself, the destination's web ports open to everyone before the import, under the same condition; the source keeps its own until the transfer ended",
       "      GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0",
       "      %%> What it does:",
       "      %%> - takes the export `bulk.fetch` brought, or reads it from `orbit-in-{dest}` through the Hub's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container",

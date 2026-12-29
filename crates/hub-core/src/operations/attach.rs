@@ -551,25 +551,37 @@ impl Change {
                 for opening in records.endpoints(consumer, &access) {
                     if written || !records.opens(&opening) {
                         openings.push(opening);
-                    } else {
+                    } else if self.forget.is_empty() {
+                        // What stays after a detach was in use before it.
                         recorded.push(opening);
                     }
                 }
             }
         }
-        paths::open_beside(state, openings, &recorded).await
+        paths::open_beside(state, openings, recorded, &records).await
     }
 }
 
-/// Whether a node that answered `error` to `instance.connection_environment` left the environment as it was: it had not
-/// started, or refused before it wrote. Any other failure can come after the file changed.
-fn wrote_nothing(error: &super::JobError) -> bool {
-    [
-        orbit_proto::rpc::CANCELLED,
-        "process.target_inactive",
-        "env.configuration_invalid",
-    ]
-    .contains(&error.code())
+/// Sends `instance.connection_environment` as the step `step`. A failure says whether the node left the environment as it
+/// was: it never started, or its receipt says that it wrote nothing. Any other one can come after the file changed.
+async fn write_environment(
+    state: &AppState,
+    node: &str,
+    step: &str,
+    params: Value,
+) -> Result<Value, (super::JobError, bool)> {
+    let kind = action::INSTANCE_CONNECTION_ENVIRONMENT;
+    let id = super::step_order_id(kind, step);
+    match super::send_order_receipt_outcome(state, node, kind, params, id).await {
+        Ok(super::OrderReceiptOutcome::FencedPreStart) => {
+            Err((orbit_proto::rpc::cancelled(), true))
+        }
+        Ok(super::OrderReceiptOutcome::Receipt(receipt)) => {
+            let unwritten = receipt.output[orbit_proto::instance::ENVIRONMENT_WRITTEN] == false;
+            receipt.into_result().map_err(|error| (error, unwritten))
+        }
+        Err(error) => Err((error, false)),
+    }
 }
 
 /// Adapts a web-side `Access` document to `worker_node`: preserves all database and node-service
@@ -668,11 +680,12 @@ async fn web_access_with_split_services(
     ))
 }
 
-/// Retargets an attached Instance's network access without rewriting its app credentials.
+/// Retargets an attached Instance's network access without rewriting its app credentials: its web and its worker side each
+/// take the one of `listeners` that they would pick.
 pub async fn rebind_websocket(
     state: &AppState,
     i: &Instance,
-    listener: Option<&wdb::NodeRecord>,
+    listeners: &[wdb::NodeRecord],
     step: &str,
 ) -> JobResult {
     require_online(state, &i.node).await?;
@@ -691,7 +704,7 @@ pub async fn rebind_websocket(
         &i.node,
         &prefixes,
         &i.environment,
-        listener,
+        listener_for(&i.node, listeners),
         &state.domain_suffix,
         &services,
     );
@@ -711,19 +724,11 @@ pub async fn rebind_websocket(
         let web_access =
             web_access_with_split_services(state, i, worker_node, web_base_access, &read_step)
                 .await?;
-        let records = match listener {
-            Some(_) => wdb::node_records().await.map_err(db_err)?,
-            None => Vec::new(),
-        };
-        let worker_listener = match listener {
-            Some(_) => listener_for(worker_node, &records).or(listener),
-            None => None,
-        };
         let worker_access = access(
             worker_node,
             &prefixes,
             &i.environment,
-            worker_listener,
+            listener_for(worker_node, listeners),
             &state.domain_suffix,
             &services,
         );
@@ -886,13 +891,12 @@ where
     let mut answers = Vec::new();
     for (node, step, access, role) in &sides {
         let params = change.params_for(stored, &left, access, *role);
-        let kind = action::INSTANCE_CONNECTION_ENVIRONMENT;
-        match send_step(&state, node, kind, step, params).await {
+        match write_environment(&state, node, step, params).await {
             Ok(answer) => answers.push(answer),
-            Err(error) => {
+            Err((error, unwritten)) => {
                 if let Some(unfinished) = writes
                     && answers.is_empty()
-                    && wrote_nothing(&error)
+                    && unwritten
                 {
                     held_paths::abandon(unfinished).await.map_err(db_err)?;
                 }

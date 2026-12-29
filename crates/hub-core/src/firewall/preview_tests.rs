@@ -1,7 +1,7 @@
 use std::num::NonZeroU16;
 
 use chrono::Utc;
-use orbit_proto::firewall::audit::Section;
+use orbit_proto::firewall::audit::{Flows, Grant, Section};
 use orbit_proto::firewall::exposure::Path;
 
 use super::*;
@@ -97,22 +97,37 @@ fn node() -> Node {
     }
 }
 
-fn floor() -> Floor {
-    Floor {
-        ssh: BTreeSet::from([22]),
-        wireguard: BTreeSet::from([51820]),
+/// The node said all there is: no grants, and no WireGuard port that it admits.
+fn audit(items: Vec<Flow>) -> Audit {
+    let none = || Section::without(Status::Absent);
+    Audit {
+        mode: None,
+        rules: Section::without(Status::Absent),
+        flows: Flows {
+            section: Section::ok(items, false),
+            observed_since: Some(Utc::now()),
+            full: false,
+        },
+        listeners: Section::without(Status::Absent),
+        docker_ports: Section::without(Status::Absent),
+        ufw_rules: none(),
+        grants: Some(Section::ok(Vec::new(), false)),
+        wireguard_ports: Some(Vec::new()),
     }
 }
 
-fn effects(rules: Vec<Rule>) -> Vec<(i64, Vec<(String, String)>)> {
-    let out = of(
-        &node(),
-        &derived(),
-        rules,
-        &floor(),
-        Err("node.offline"),
-        &BTreeMap::new(),
-    );
+fn context<'a>(audit: Result<&'a Audit, &'a str>) -> Context<'a> {
+    Context {
+        ssh: BTreeSet::from([22]),
+        wireguard_ports: BTreeSet::from([51820]),
+        network: "10.44.0.0/24".into(),
+        names: BTreeMap::from([(OTHER.into(), "other".to_owned())]),
+        audit,
+    }
+}
+
+fn effects_on(derived: &Derived, rules: Vec<Rule>) -> Vec<(i64, Vec<(String, String)>)> {
+    let out = of(&node(), derived, rules, &context(Err("node.offline")));
     let text = |value: &Value| value.as_str().unwrap().to_owned();
     let rules = out["rules"].as_array().unwrap().iter();
     rules
@@ -124,15 +139,13 @@ fn effects(rules: Vec<Rule>) -> Vec<(i64, Vec<(String, String)>)> {
         .collect()
 }
 
-/// The ports of the flows strict access would close, with their sources.
-fn closes(rules: Vec<Rule>, items: Vec<Flow>) -> Vec<(String, u64)> {
-    let flows = Flows {
-        section: Section::ok(items, false),
-        observed_since: Some(Utc::now()),
-        full: false,
-    };
-    let names = BTreeMap::from([(OTHER.into(), "other".to_owned())]);
-    let out = of(&node(), &derived(), rules, &floor(), Ok(&flows), &names);
+fn effects(rules: Vec<Rule>) -> Vec<(i64, Vec<(String, String)>)> {
+    effects_on(&derived(), rules)
+}
+
+/// The flows strict access would close by source node and port, with an uncertain one marked.
+fn closing(rules: Vec<Rule>, audit: &Audit) -> Vec<(String, u64, bool)> {
+    let out = of(&node(), &derived(), rules, &context(Ok(audit)));
     let closed = &out["closed_flows"];
     assert_eq!(
         (&closed["status"], &closed["complete"]),
@@ -142,7 +155,18 @@ fn closes(rules: Vec<Rule>, items: Vec<Flow>) -> Vec<(String, u64)> {
     items
         .map(|item| {
             let source = item["source_node"].as_str().unwrap_or("?").to_owned();
-            (source, item["port"].as_u64().unwrap())
+            let uncertain = item["uncertain"].as_bool().unwrap();
+            (source, item["port"].as_u64().unwrap(), uncertain)
+        })
+        .collect()
+}
+
+fn closes(rules: Vec<Rule>, items: Vec<Flow>) -> Vec<(String, u64)> {
+    let closing = closing(rules, &audit(items)).into_iter();
+    closing
+        .map(|(source, port, uncertain)| {
+            assert!(!uncertain, "{source} {port}");
+            (source, port)
         })
         .collect()
 }
@@ -192,8 +216,6 @@ fn a_flow_closes_when_nothing_strict_admits_it() {
         flow(DEV, 5432, host),
         flow(ADMIN, 22, host),
         flow(OTHER, 22, host),
-        // A transfer opens its port to its peer by itself.
-        flow(OTHER, BULK_PEER_PORT.get(), host),
     ];
     let strangers = |ports: &[u64]| {
         let owned = ports.iter().map(|port| ("other".to_owned(), *port));
@@ -215,23 +237,13 @@ fn a_flow_closes_when_nothing_strict_admits_it() {
 
 #[test]
 fn an_unread_audit_is_unknown_and_never_an_empty_list() {
-    let failed = Flows {
-        section: Section::error("firewall_audit.timed_out"),
-        observed_since: None,
-        full: false,
-    };
-    for (flows, code) in [
+    let mut failed = audit(Vec::new());
+    failed.flows.section = Section::error("firewall_audit.timed_out");
+    for (audit, code) in [
         (Err("node.offline"), "node.offline"),
         (Ok(&failed), "firewall_audit.timed_out"),
     ] {
-        let out = of(
-            &node(),
-            &derived(),
-            Vec::new(),
-            &floor(),
-            flows,
-            &BTreeMap::new(),
-        );
+        let out = of(&node(), &derived(), Vec::new(), &context(audit));
         let closed = &out["closed_flows"];
         assert_eq!(closed["status"], "unknown");
         assert_eq!(closed["error_code"], code);
@@ -239,19 +251,9 @@ fn an_unread_audit_is_unknown_and_never_an_empty_list() {
         // The rest still answers.
         assert_eq!(out["exposures"].as_array().unwrap().len(), 2);
     }
-    let cut = Flows {
-        section: Section::ok(Vec::new(), true),
-        observed_since: None,
-        full: false,
-    };
-    let out = of(
-        &node(),
-        &derived(),
-        Vec::new(),
-        &floor(),
-        Ok(&cut),
-        &BTreeMap::new(),
-    );
+    let mut cut = audit(Vec::new());
+    cut.flows.section.truncated = true;
+    let out = of(&node(), &derived(), Vec::new(), &context(Ok(&cut)));
     assert_eq!(out["closed_flows"]["complete"], false);
 }
 
@@ -262,17 +264,127 @@ fn a_rule_the_node_does_not_hold_is_unfinished() {
     failed.error_code = Some("firewall_rule.apply_failed".into());
     failed.held = Some(false);
     let rules = vec![failed, rule(2, "allow", "9000", "any")];
-    let out = of(
-        &node(),
-        &derived(),
-        rules,
-        &floor(),
-        Err("node.offline"),
-        &BTreeMap::new(),
-    );
+    let out = of(&node(), &derived(), rules, &context(Err("node.offline")));
     assert_eq!(out["rules"].as_array().unwrap().len(), 1);
     let unfinished = &out["unfinished_rules"];
     assert_eq!(unfinished.as_array().unwrap().len(), 1);
     assert_eq!(unfinished[0]["id"], 1);
     assert_eq!(unfinished[0]["error_code"], "firewall_rule.apply_failed");
+}
+
+/// A grant keeps the flow of its own peer, address, interface and port, and no other one on that port.
+#[test]
+fn only_a_live_grant_of_the_same_tuple_keeps_a_flow() {
+    let port = orbit_proto::firewall::BULK_PEER_PORT.get();
+    let host = FlowPath::Host;
+    let grant = |source: [u8; 4], port: u16| Grant {
+        interface: "orbit".into(),
+        source: source.into(),
+        destination: OWN.into(),
+        port,
+        until: None,
+    };
+    let seen = vec![
+        flow(DEV, port, host),
+        flow(OTHER, port, host),
+        // A split release's service, and a container that no grant can open.
+        flow(OTHER, 13714, host),
+        flow(DEV, 13714, FlowPath::Docker),
+    ];
+    let mut audit = audit(seen);
+    let own = |source: &str, port: u16| (source.to_owned(), u64::from(port), false);
+    let all = [
+        own("?", port),
+        own("other", port),
+        own("other", 13714),
+        own("?", 13714),
+    ];
+    // What a grant opened once is closed when the kernel holds none.
+    assert_eq!(closing(Vec::new(), &audit), all);
+    let mut elsewhere = grant(OTHER, port);
+    elsewhere.interface = "eth0".into();
+    let grants = vec![grant(DEV, port), grant(OTHER, 13714), elsewhere];
+    audit.grants = Some(Section::ok(grants, false));
+    assert_eq!(
+        closing(Vec::new(), &audit),
+        [all[1].clone(), all[3].clone()]
+    );
+    // An operator's deny comes before a grant, so strict access changes nothing there.
+    let deny = vec![rule(1, "deny", &port.to_string(), "10.44.0.12")];
+    assert_eq!(closing(deny, &audit), [all[3].clone()]);
+
+    // A node that did not say, or not everything, leaves it open which flows a grant is for.
+    let mut cut = Section::ok(vec![grant(DEV, port)], false);
+    cut.truncated = true;
+    let unread = Section::error("firewall_audit.timed_out");
+    for (grants, uncertain) in [(None, 3), (Some(unread), 3), (Some(cut), 2)] {
+        audit.grants = grants;
+        let closing = closing(Vec::new(), &audit);
+        assert_eq!(closing.len(), uncertain + 1);
+        assert_eq!(closing.iter().filter(|(.., open)| *open).count(), uncertain);
+    }
+}
+
+#[test]
+fn wireguards_own_port_stays_only_where_the_node_admits_it() {
+    let mut udp = flow(OTHER, 51820, FlowPath::Host);
+    udp.protocol = Protocol::Udp;
+    let mut audit = audit(vec![udp]);
+    let closed = |uncertain| [("other".to_owned(), 51820, uncertain)];
+    assert_eq!(
+        closing(Vec::new(), &audit),
+        closed(false),
+        "a member admits nobody"
+    );
+    audit.wireguard_ports = Some(vec![51820]);
+    assert_eq!(
+        closing(Vec::new(), &audit),
+        [],
+        "a hub, or one that is about to be"
+    );
+    audit.wireguard_ports = None;
+    assert_eq!(closing(Vec::new(), &audit), closed(true));
+}
+
+/// An operator rule knows no interface: one for a public network opens a private web port to the internet.
+#[test]
+fn a_public_allow_widens_a_private_web_port() {
+    let widened = |derived: &Derived, rules: Vec<Rule>| {
+        let mut effects = effects_on(derived, rules);
+        effects.pop().unwrap().1
+    };
+    let widens = [("web".to_owned(), "widens".to_owned())];
+    for source in [
+        "203.0.113.0/24",
+        "203.0.113.9",
+        "0.0.0.0/0",
+        "10.0.0.0/8",
+        "192.168.6.0/24",
+    ] {
+        let rules = vec![rule(1, "allow", "400:500", source)];
+        assert_eq!(widened(&derived(), rules), widens, "{source}");
+    }
+    // The fleet's own addresses are in already, and an earlier rule decides for what it covers.
+    for source in ["10.44.0.0/24", "10.44.0.12"] {
+        assert_eq!(
+            widened(&derived(), vec![rule(1, "allow", "443", source)]),
+            []
+        );
+    }
+    let shadowed = vec![
+        rule(1, "deny", "400:500", "203.0.113.0/24"),
+        rule(2, "allow", "443", "203.0.113.0/24"),
+    ];
+    assert_eq!(widened(&derived(), shadowed), []);
+    // With the port open to the internet anyway, a public source adds nothing. A private one can be another network.
+    let mut public = derived();
+    let mut wan = public.exposures[1].clone();
+    (wan.exposure.zone, wan.exposure.name) = (Zone::Wan, "web-wan".into());
+    public.exposures.push(wan);
+    let allow = |source| vec![rule(1, "allow", "443", source)];
+    assert_eq!(widened(&public, allow("203.0.113.0/24")), []);
+    assert_eq!(widened(&public, allow("192.168.6.0/24")), widens);
+    // A deny for a public network keeps nobody on WireGuard out.
+    let deny = vec![rule(1, "deny", "443", "203.0.113.0/24")];
+    assert_eq!(widened(&derived(), deny), []);
 }

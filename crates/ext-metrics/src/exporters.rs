@@ -371,17 +371,25 @@ async fn install_docker(
     address: Ipv4Addr,
 ) -> HostResult<()> {
     let mut selected = placement(node, address, ExporterMode::Docker, DOCKER_PORT);
-    if let Some(old) = existing {
-        if old.address != address {
+    let mut native = false;
+    if let Some(old) = &existing {
+        if old.address == address {
+            native = old.mode == ExporterMode::Host;
+        } else {
             store::reject_exporters(db, node).await?;
-            uninstall(host, &old).await?;
-        } else if old.mode == ExporterMode::Host {
-            host.metrics_exporter_remove(node).await?;
+            uninstall(host, old).await?;
         }
-        selected.deployment = old.deployment;
+        selected.deployment.clone_from(&old.deployment);
     }
     open(host, db, &selected).await?;
-    store::select_exporters(db, &selected).await?;
+    if existing.is_none() {
+        // Names the Processes for a retry or a disable. It is no placement before both run.
+        let started = Exporters {
+            enabled: false,
+            ..selected.clone()
+        };
+        store::select_exporters(db, &started).await?;
+    }
     for exporter in Exporter::ALL {
         let running = match exporter {
             Exporter::Node => RunningProcess::Keep,
@@ -389,7 +397,11 @@ async fn install_docker(
         };
         ensure_process(host, &selected, exporter, running).await?;
     }
-    Ok(())
+    // The native exporter has a port of its own, so it serves until its successor does.
+    if native {
+        host.metrics_exporter_remove(node).await?;
+    }
+    store::select_exporters(db, &selected).await
 }
 
 pub(super) async fn scraper(host: &dyn Host, db: &Connection) -> HostResult<Option<Ipv4Addr>> {

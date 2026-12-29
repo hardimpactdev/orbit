@@ -491,7 +491,18 @@ async fn before_cutover<'a>(
     let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
         .await
         .map_err(attach::NodeRenderError::into_op_error)?;
-    orbit_hub_core::firewall::paths::open_access(state, &plan.destination, &dest_access).await?;
+    use orbit_hub_core::firewall::paths;
+    paths::open_access(state, &plan.destination, &dest_access).await?;
+    // A public Route that the Instance's node serves itself moves with it: visitors come to the destination from the
+    // cutover on, and to the source until its Caddy lets go.
+    let public = db::routes::for_instance(plan.instance_id)
+        .await
+        .map_err(db_err)?
+        .iter()
+        .any(|route| route.publication == "public" && route.node == plan.source);
+    if public {
+        paths::open_moving_web(state, &plan.source, &plan.destination).await?;
+    }
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {

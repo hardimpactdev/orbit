@@ -421,6 +421,17 @@ pub async fn node_records() -> Result<Vec<NodeRecord>> {
         .collect()
 }
 
+/// Every listener on record, also one that waits for its role: a relocation rebinds Instances to it before that.
+pub async fn every_node_record() -> Result<Vec<NodeRecord>> {
+    sql("SELECT (SELECT name FROM nodes WHERE id = node), epoch, revision, address, bridge_address, applied_at
+         FROM websocket_nodes ORDER BY 1")?
+    .select()
+    .await?
+    .iter()
+    .map(node_row)
+    .collect()
+}
+
 /// The nodes where the websocket role is active, by name.
 pub async fn role_holders() -> Result<Vec<String>> {
     sql("SELECT (SELECT name FROM nodes WHERE id = node) FROM node_roles WHERE role = 'websocket' AND status = 'active' ORDER BY (SELECT name FROM nodes WHERE id = node)")?

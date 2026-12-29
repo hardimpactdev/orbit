@@ -1,0 +1,130 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
+
+use orbit_proto::firewall::TransportPorts;
+use orbit_proto::firewall::exposure::{Access, Exposure};
+
+use super::*;
+
+const EDGE: [u8; 4] = [10, 44, 0, 11];
+const OTHER: [u8; 4] = [10, 44, 0, 12];
+const OWN: [u8; 4] = [10, 44, 0, 10];
+
+/// A strict snapshot that opens a container's port 3000 to `EDGE`, with these operator rules.
+fn snapshot(rules: Vec<FirewallRule>) -> Snapshot {
+    let ports = TransportPorts::bootstrap(NonZeroU16::new(4222).unwrap());
+    let mut snapshot = Snapshot::new(1, rules, ports, Vec::new());
+    snapshot.access = Some(Access::Strict);
+    snapshot.source_sets = BTreeMap::from([("panel".into(), BTreeSet::from([EDGE.into()]))]);
+    snapshot.exposures = vec![Exposure {
+        name: "panel".into(),
+        zone: Zone::Wireguard,
+        source: Source::Set("panel".into()),
+        destination: Destination::Address(OWN.into()),
+        port: NonZeroU16::new(3000).unwrap(),
+        protocol: Protocol::Tcp,
+        path: Path::Docker,
+    }];
+    snapshot
+}
+
+fn rule(id: u64, action: Verdict, port: &str, source: &str) -> FirewallRule {
+    FirewallRule {
+        id,
+        action,
+        port: port.into(),
+        protocol: Transport::Tcp,
+        source: source.into(),
+    }
+}
+
+fn opening() -> Opening {
+    Opening {
+        node: "services".into(),
+        consumer: Some("edge".into()),
+        service: "process".into(),
+        zone: Zone::Wireguard,
+        port: 3000,
+        protocol: Protocol::Tcp,
+        path: Path::Docker,
+        at: None,
+    }
+}
+
+fn judged(rules: Vec<FirewallRule>, opening: &Opening, source: [u8; 4]) -> Result<(), String> {
+    admits(
+        &snapshot(rules),
+        opening,
+        &[source.into()],
+        Some(OWN.into()),
+    )
+}
+
+#[test]
+fn an_effective_deny_or_a_missing_consumer_is_no_open_path() {
+    use Verdict::{Allow, Deny};
+
+    assert_eq!(judged(vec![], &opening(), EDGE), Ok(()));
+    let denied = |rules| judged(rules, &opening(), EDGE).unwrap_err();
+    for source in ["10.44.0.11", "10.44.0.0/24", "any"] {
+        let error = denied(vec![rule(1, Deny, "2000:4000", source)]);
+        assert!(error.contains("denies"), "{error}");
+    }
+    // A deny for someone else, or behind an allow that comes first, stops nothing.
+    let other = vec![rule(1, Deny, "3000", "10.44.0.12")];
+    assert_eq!(judged(other, &opening(), EDGE), Ok(()));
+    let behind = vec![
+        rule(1, Deny, "3000", "any"),
+        rule(2, Allow, "3000", "10.44.0.11"),
+    ];
+    assert_eq!(judged(behind, &opening(), EDGE), Ok(()));
+
+    // Nobody named this consumer, unless an operator did.
+    assert!(judged(vec![], &opening(), OTHER).is_err());
+    let allowed = vec![rule(1, Allow, "3000", "10.44.0.12")];
+    assert_eq!(judged(allowed, &opening(), OTHER), Ok(()));
+}
+
+#[test]
+fn an_exposure_counts_only_for_its_own_zone_port_protocol_path_and_address() {
+    let differs: [fn(&mut Opening); 5] = [
+        |o| o.zone = Zone::ClusterLan,
+        |o| o.port = 3001,
+        |o| o.protocol = Protocol::Udp,
+        |o| o.path = Path::Host,
+        |o| o.at = Some([192, 168, 6, 10].into()),
+    ];
+    for differ in differs {
+        let mut other = opening();
+        differ(&mut other);
+        assert!(judged(vec![], &other, EDGE).is_err(), "{other:?}");
+    }
+}
+
+#[test]
+fn a_public_port_is_open_until_a_rule_denies_it_to_everyone() {
+    use Verdict::Deny;
+
+    let mut web = opening();
+    (web.consumer, web.zone, web.path) = (None, Zone::Wan, Path::Host);
+    let public = |rules| {
+        let mut snapshot = snapshot(rules);
+        let exposure = &mut snapshot.exposures[0];
+        (exposure.zone, exposure.path) = (Zone::Wan, Path::Host);
+        (exposure.source, exposure.destination) = (Source::Any, Destination::Any);
+        admits(&snapshot, &web, &[], None)
+    };
+    assert_eq!(public(vec![]), Ok(()));
+    assert_eq!(
+        public(vec![rule(1, Deny, "3000", "203.0.113.0/24")]),
+        Ok(())
+    );
+    for source in ["any", "0.0.0.0/0"] {
+        assert!(
+            public(vec![rule(1, Deny, "3000", source)]).is_err(),
+            "{source}"
+        );
+    }
+    // An exposure for some is none for everyone.
+    assert!(admits(&snapshot(vec![]), &web, &[], None).is_err());
+}

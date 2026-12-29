@@ -43,7 +43,15 @@ curl -s "$HUB/api/v1/nodes/node-a/firewall-audit"
           "container_port": 5432, "protocol": "tcp"
         }]
       },
-      "ufw_rules": { "status": "absent", "error_code": null, "truncated": false, "items": null }
+      "ufw_rules": { "status": "absent", "error_code": null, "truncated": false, "items": null },
+      "grants": {
+        "status": "ok", "error_code": null, "truncated": false,
+        "items": [{
+          "interface": "orbit", "source": "10.44.0.6", "destination": "10.44.0.5", "port": 4460,
+          "until": "2026-12-28T10:30:00Z"
+        }]
+      },
+      "wireguard_ports": []
     }
   }
 }
@@ -73,6 +81,9 @@ The node gives all sections 10 seconds together. A section that is not ready by 
 | `listeners` | TCP listeners and unconnected UDP sockets on any address except loopback. `process` is the short name the kernel keeps for the process, or null when no process holds the socket, as for WireGuard's own port. A socket held by processes with different names is listed once for each. |
 | `docker_ports` | The TCP and UDP ports that running containers publish now, with the container's name and image. |
 | `ufw_rules` | The rule lines of `ufw status numbered`, without credentials and control characters, at most 256 bytes each. |
+| `grants` | The [temporary grants](/architecture#temporary-grants) the node holds open now, each for one peer, address and TCP port. `until` is null for one that stays until its owner releases it. |
+
+`wireguard_ports` lists the WireGuard UDP ports the node admits from everywhere. Only the VPN hub, or a node that is about to become it, admits any, so the list is empty on every other node. It is null when the policy could not be read. An agent that is too old for `grants` and `wireguard_ports` leaves both out.
 
 `mode` is the node's firewall mode, `enforce` or `coexist`, or null when the node's firewall configuration could not be read.
 
@@ -121,12 +132,12 @@ A section with status `error` has one of these codes:
 | --- | --- | --- |
 | `firewall_audit.timed_out` | all | The section was not ready in time. |
 | `firewall_audit.read_failed` | all | The node could not read it. The agent's log has the cause. |
-| `firewall_audit.table_missing` | `rules` | The node should have its firewall table and does not. |
-| `firewall_audit.not_restored` | `rules` | The agent has not stored a firewall mode yet. |
-| `firewall_audit.store_failed` | `rules` | The stored firewall configuration or rules could not be read. |
+| `firewall_audit.table_missing` | `rules`, `grants` | The node should have its firewall table and does not. |
+| `firewall_audit.not_restored` | `rules`, `grants` | The agent has not stored a firewall mode yet. |
+| `firewall_audit.store_failed` | `rules`, `grants` | The stored firewall configuration or rules could not be read. |
 | `firewall_audit.observation_missing` | `flows` | The node does not record flows. [`node:converge`](/api/node/converge) with `full: true` or an agent restart starts it again. |
 | `firewall_audit.observation_outdated` | `flows` | The node records flows in an earlier form or for another interface. [`node:converge`](/api/node/converge) with `full: true` or an agent restart replaces it. |
-| `firewall_audit.input_invalid` | `rules`, `flows` | The node's settings name no valid table or WireGuard interface. |
+| `firewall_audit.input_invalid` | `rules`, `grants`, `flows` | The node's settings name no valid table or WireGuard interface. |
 | `firewall_audit.docker_inactive` | `docker_ports` | Docker is installed and not running. The audit does not start it. |
 | `firewall_audit.docker_unavailable` | `docker_ports` | Docker is running and does not answer. |
 | `firewall_audit.ufw_failed` | `ufw_rules` | `ufw` is installed and its status could not be read. |

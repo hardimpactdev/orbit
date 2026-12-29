@@ -834,8 +834,12 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
     migrate_without(&PRESENT_NAMES).await
 }
 
-/// Migrates as a release without the migrations `names` did, which had not given nodes their identities either. Until [`to_present_names`], another [`migrate`] still leaves
-/// them out.
+/// The first migration whose keys lead to the identity of a node: no release before the identities had it.
+#[cfg(test)]
+pub(crate) const ON_IDENTITIES: &str = "2026_12_29_100000_firewall_exposures";
+
+/// Migrates as a release without the migrations `names` did, which had not given nodes their identities either. Until
+/// [`to_present_names`], another [`migrate`] still leaves them out.
 #[cfg(test)]
 pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<()> {
     // Makes the `migrations` table and runs nothing.
@@ -846,7 +850,8 @@ pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<(
     .migrate(|_| {})
     .await?;
     let identities = orbit_hub_core::db::node_ids::upgrade::MIGRATION;
-    let names: std::collections::BTreeSet<_> = names.iter().copied().chain([identities]).collect();
+    let names = names.iter().copied().chain([identities, ON_IDENTITIES]);
+    let names: std::collections::BTreeSet<_> = names.collect();
     for name in names {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?
             .bind(name)

@@ -3912,6 +3912,72 @@ fn position(
         .unwrap_or_else(|| panic!("{node} {kind}: {orders:?}"))
 }
 
+/// The first public Route a strict node is to serve itself: it opens its web ports to everyone before anything moves there,
+/// and the former node keeps its own until its Caddy let go.
+#[laravel::test(app = production_transfer_app)]
+async fn a_transfer_opens_the_public_ports_of_a_strict_destination_first(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    for (node, host) in [("p1", "10.44.0.21"), ("p2", "10.44.0.22")] {
+        prod_node(node, host, true, &agent).await;
+        db::access::set_address(node, Some(host)).await.unwrap();
+        agent.keep_firewall(node, fake::Node::default());
+        fake::announce_strict(&s, node).await;
+    }
+    let id = production_on("p1", "shop").await;
+    refresh(&s, None).await;
+    let public = |node: &str| {
+        let held = agent.firewall(node, |f| f.held.clone()).unwrap();
+        held.exposures
+            .iter()
+            .filter(|e| e.name.ends_with("-wan"))
+            .count()
+    };
+    assert_eq!((public("p1"), public("p2")), (3, 0));
+    let transfer = async || {
+        let uri = format!("/api/v1/instances/{id}/transfer");
+        let (status, res) = post(&s, &uri, Some(json!({"node": "p2"}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await
+    };
+    agent.firewall("p2", |f| f.fails = Some("firewall.apply_failed"));
+    let done = transfer().await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(idb::get(id).await.unwrap().unwrap().node, "p1");
+    let kinds = || {
+        agent
+            .runs()
+            .into_iter()
+            .map(|r| (r.node, r.kind, r.params))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        kinds()
+            .iter()
+            .all(|(_, kind, _)| kind != action::INSTANCE_TRANSFER_IMPORT)
+    );
+
+    agent.firewall("p2", |f| f.fails = None);
+    refresh(&s, None).await;
+    assert_eq!((public("p1"), public("p2")), (3, 0));
+    let before = kinds().len();
+    let done = transfer().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let ran = &kinds()[before..];
+    let wan = |params: &Value| params["snapshot"].to_string().contains("-wan");
+    let opened = position(ran, "p2", action::FIREWALL_APPLY, wan);
+    assert!(opened < position(ran, "p2", action::INSTANCE_TRANSFER_IMPORT, |_| true));
+    let let_go = position(ran, "p1", action::ROUTE_CADDY_CONVERGE, |_| true);
+    let closed = |(node, kind, params): &(String, String, Value)| {
+        node == "p1" && kind == action::FIREWALL_APPLY && !wan(params)
+    };
+    assert!(ran[..let_go].iter().all(|run| !closed(run)), "{ran:?}");
+    refresh(&s, None).await;
+    assert_eq!((public("p1"), public("p2")), (0, 3));
+}
+
 /// A split production transfer moves only the web release: the retained worker is checked, trusts the destination,
 /// quiesces before the export, rebinds its services to the destination (same ports) before the import, and restores its
 /// work after the destination publishes the Routes. The import carries no Processes or Schedules; the worker's

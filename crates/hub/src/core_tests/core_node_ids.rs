@@ -187,6 +187,10 @@ fn former(path: &Path) {
             laravel::db::default_connection().unwrap().close().await;
         }));
         let db = open(&path);
+        // These tests are about the identities alone. What builds on them has its own
+        // (`what_builds_on_the_identities_survives_the_way_back`).
+        let done = "INSERT INTO migrations (migration, batch) VALUES (?1, 0)";
+        db.execute(done, [app::ON_IDENTITIES]).unwrap();
         db.execute_batch(&format!(
             "INSERT INTO nodes (name, host, wireguard_ip, created_at) VALUES
                 ('n1', '10.44.0.5', '10.44.0.5', '{AT}'), ('n2', '10.44.0.6', '10.44.0.6', '{AT}'),
@@ -287,6 +291,52 @@ fn undo(path: &Path) {
             .unwrap();
         connection.close().await;
     }));
+}
+
+/// A deploy that does not stay undoes the identities with every later table in place. Their keys follow, back and forth.
+#[test]
+fn what_builds_on_the_identities_survives_the_way_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    former(&path);
+    let forget = "DELETE FROM migrations WHERE migration = ?1";
+    open(&path).execute(forget, [app::ON_IDENTITIES]).unwrap();
+    start(&path).unwrap();
+    let db = open(&path);
+    db.execute_batch(
+        "INSERT INTO node_roles (node, role, status, created_at)
+             SELECT id, 'proof', 'active', 't' FROM nodes WHERE name = 'n1';
+         INSERT INTO node_roles_served (node, role) SELECT id, 'proof' FROM nodes WHERE name = 'n1';
+         INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path)
+             SELECT 'o', a.id, b.id, 's', 'wireguard', 1, 'tcp', 'host' FROM nodes a, nodes b
+             WHERE a.name = 'n1' AND b.name = 'n2';
+         INSERT INTO wireguard_address_waits (address, node, former_node)
+             SELECT '10.44.0.9', a.id, b.id FROM nodes a, nodes b WHERE a.name = 'n1' AND b.name = 'n2';",
+    )
+    .unwrap();
+    let rows = |db: &Connection| {
+        texts(
+            db,
+            "SELECT node || ' ' || consumer_node FROM firewall_held_paths
+             UNION ALL SELECT node || ' ' || former_node FROM wireguard_address_waits
+             UNION ALL SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'",
+        )
+    };
+    let sound = |db: &Connection| {
+        assert!(texts(db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+    };
+    let identified = rows(&db);
+    drop(db);
+    undo(&path);
+    let db = open(&path);
+    assert_eq!(rows(&db), ["n1 n2", "n1 n2", "n1 proof"]);
+    sound(&db);
+    drop(db);
+    start(&path).unwrap();
+    let db = open(&path);
+    let ids = |names: &[String]| names.iter().map(|row| row.len()).collect::<Vec<_>>();
+    assert_eq!(ids(&rows(&db)), ids(&identified));
+    sound(&db);
 }
 
 /// Every row of every table, and every index, view and trigger.

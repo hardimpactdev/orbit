@@ -252,6 +252,7 @@ mod tests {
             .await;
         }
         for table in [
+            "node_roles_served",
             "wireguard_address_waits",
             "firewall_held_paths",
             "instance_unfinished_environments",

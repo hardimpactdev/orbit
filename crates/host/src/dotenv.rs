@@ -63,14 +63,16 @@ enum QuoteScan {
     Later,
 }
 
-/// Checks the shape of a [`dotenv_edit`]: valid key names, no key named twice, no line break in a value, and SHA-256 hex
-/// fingerprints. The error names keys, never a value.
+/// Checks the shape of a [`dotenv_edit`]: valid key names, no key set twice or both set and removed, no line to remove named
+/// twice, no line break in a value, and SHA-256 hex fingerprints. One key can come with several fingerprints: a change that
+/// failed on its way leaves the caller with more than one value Orbit may have written. The error names keys, never a value.
 ///
 /// # Errors
 ///
 /// The first shape the edit breaks.
 pub fn dotenv_check(set: &[Pair], remove: &[Written]) -> Result<(), String> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut lines = std::collections::BTreeSet::new();
+    let mut keys = std::collections::BTreeSet::new();
     for key in set
         .iter()
         .map(|p| &p.key)
@@ -79,8 +81,18 @@ pub fn dotenv_check(set: &[Pair], remove: &[Written]) -> Result<(), String> {
         if !KEY.is_match(key) {
             return Err(format!("{key:?} is not a key name"));
         }
-        if !seen.insert(key) {
-            return Err(format!("key {key} is named twice"));
+    }
+    let twice = |key: &str| Err(format!("key {key} is named twice"));
+    for pair in set {
+        if !keys.insert(&pair.key) {
+            return twice(&pair.key);
+        }
+    }
+    for written in remove {
+        if keys.contains(&written.key)
+            || !lines.insert((&written.key, written.fingerprint.to_ascii_lowercase()))
+        {
+            return twice(&written.key);
         }
     }
     if set.iter().any(|p| p.value.contains(['\n', '\r', '\0'])) {
@@ -199,7 +211,12 @@ fn without(
     let lines = split(data);
     let found = assignments(&lines)?;
     let mut drop = std::collections::BTreeSet::new();
-    for w in remove {
+    for (at, w) in remove.iter().enumerate() {
+        let of_key = |other: &&Written| other.key == w.key;
+        // A key counts once, whichever of its fingerprints a line has.
+        if remove[..at].iter().any(|other| other.key == w.key) {
+            continue;
+        }
         let Some(spans) = found.get(w.key.as_bytes()) else {
             continue;
         };
@@ -207,7 +224,11 @@ fn without(
         let mut stayed = false;
         for span in spans {
             let digest = crate::sha256(line_text(&lines[span.start], span.start));
-            if span.start == span.end && digest.eq_ignore_ascii_case(&w.fingerprint) {
+            let ours = remove
+                .iter()
+                .filter(of_key)
+                .any(|other| digest.eq_ignore_ascii_case(&other.fingerprint));
+            if span.start == span.end && ours {
                 drop.insert(span.start);
                 went = true;
             } else {
@@ -614,6 +635,32 @@ mod report_tests {
         let (out, report) = dotenv_edit(file, &[], &[written("DB_HOST", "h")]).unwrap();
         assert_eq!(out.as_deref(), Some(&b"\xef\xbb\xbfA=1\r\n"[..]));
         assert_eq!(report.removed, ["DB_HOST"]);
+    }
+
+    /// A change that failed on its way leaves two values Orbit may have written. Whichever is in the file goes, and an edit
+    /// of somebody else stays.
+    #[test]
+    fn a_line_goes_by_any_fingerprint_of_its_key() {
+        let remove = [
+            written("DB_HOST", "10.44.0.10"),
+            written("DB_HOST", "10.44.0.11"),
+        ];
+        dotenv_check(&[], &remove).unwrap();
+        for ours in ["10.44.0.10", "10.44.0.11"] {
+            let file = format!("APP=1\nDB_HOST={ours}\nOTHER=2\n");
+            let (left, report) = dotenv_edit(file.as_bytes(), &[], &remove).unwrap();
+            assert_eq!(left.unwrap(), b"APP=1\nOTHER=2\n");
+            assert_eq!(
+                (report.removed, report.kept),
+                (vec!["DB_HOST".to_owned()], vec![])
+            );
+        }
+        let (left, report) = dotenv_edit(b"DB_HOST=mine\n", &[], &remove).unwrap();
+        assert_eq!((left, report.kept), (None, vec!["DB_HOST".to_owned()]));
+        // The same line twice, or a key both set and removed, is no edit.
+        let twice = [written("A", "1"), written("A", "1")];
+        assert!(dotenv_check(&[], &twice).is_err());
+        assert!(dotenv_check(&pairs(&[("A", "2")]), &twice[..1]).is_err());
     }
 
     #[test]

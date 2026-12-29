@@ -19,7 +19,7 @@ fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
 }
 
-async fn project(s: &TestState, slug: &str, kind: &str) {
+pub(super) async fn project(s: &TestState, slug: &str, kind: &str) {
     let body = if kind == "generic" {
         json!({"slug": slug, "type": "generic"})
     } else {

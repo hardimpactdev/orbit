@@ -619,6 +619,13 @@ async fn create_phases(
                 seed_carrier = Some(carrier);
             }
             let attachments = plan_attachments(state, &i, databases).await?;
+            // The create applies them and runs the setup steps before it answers, so a migration needs the way already.
+            orbit_hub_core::firewall::paths::open_access(
+                state,
+                &i.node,
+                &attachments.order["access"],
+            )
+            .await?;
             // The node serves the Instance's PHP and Bun minors before the container records them.
             let runtime = runtime_selection(&i).await?;
             crate::operations::ensure_runtimes(state, &i.node).await?;

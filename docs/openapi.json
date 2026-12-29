@@ -40065,6 +40065,61 @@
                 "description": "Whether entries were left out to keep the reply small."
               }
             }
+          },
+          "grants": {
+            "type": "object",
+            "description": "The temporary grants the node holds open now. Absent when the node's agent is too old to report them.",
+            "required": [
+              "status",
+              "error_code",
+              "items",
+              "truncated"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "absent",
+                  "inactive",
+                  "error"
+                ],
+                "description": "`ok` when the section was read, `absent` when there is nothing to read, `inactive` when `ufw` is off, `error` when it could not be read."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why the section could not be read, such as `firewall_audit.timed_out`. Null unless `status` is `error`."
+              },
+              "items": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "$ref": "#/components/schemas/FirewallAuditGrant"
+                },
+                "description": "What was read. Null unless `status` is `ok`."
+              },
+              "truncated": {
+                "type": "boolean",
+                "description": "Whether entries were left out to keep the reply small."
+              }
+            }
+          },
+          "wireguard_ports": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "description": "The WireGuard UDP ports the node admits from everywhere: those of the VPN hub, or of a node that is about to become it. Empty on any other node. Null when the policy could not be read. Absent when the node's agent is too old to report them."
           }
         }
       },
@@ -40226,6 +40281,44 @@
               "tcp",
               "udp"
             ]
+          }
+        }
+      },
+      "FirewallAuditGrant": {
+        "type": "object",
+        "description": "One temporary grant: TCP from one peer to one of the node's addresses and ports.",
+        "required": [
+          "interface",
+          "source",
+          "destination",
+          "port",
+          "until"
+        ],
+        "properties": {
+          "interface": {
+            "type": "string",
+            "description": "The interface that holds the address."
+          },
+          "source": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "destination": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it ends by itself. Null when it stays until its owner releases it."
           }
         }
       },
@@ -40420,7 +40513,7 @@
                     "widens",
                     "blocks"
                   ],
-                  "description": "`widens` when the rule admits others to the port too, `blocks` when it keeps some or all consumers out."
+                  "description": "`widens` when the rule admits others to the port too, on any interface, `blocks` when it keeps some or all consumers out."
                 }
               }
             }
@@ -40501,7 +40594,8 @@
             "type": "object",
             "description": "Where the flow comes from.",
             "required": [
-              "source_node"
+              "source_node",
+              "uncertain"
             ],
             "properties": {
               "source_node": {
@@ -40510,6 +40604,10 @@
                   "null"
                 ],
                 "description": "The node at `source`. Null when no node has that address."
+              },
+              "uncertain": {
+                "type": "boolean",
+                "description": "True when only a temporary grant or the node's own WireGuard port could keep the flow, and the node did not say whether it has one."
               }
             }
           }

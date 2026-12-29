@@ -878,6 +878,14 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
         .bind(ts(now))
         .update()
         .await?;
+        if status == "active" {
+            sql("INSERT INTO node_roles_served (node, role) SELECT id, ?2 FROM nodes WHERE name = ?1
+                 ON CONFLICT (node, role) DO NOTHING")?
+            .bind(node)
+            .bind(role)
+            .statement()
+            .await?;
+        }
         if status == "active"
             && let Some(former) = orbit_proto::other_hub_role_name(role)
         {

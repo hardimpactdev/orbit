@@ -63,8 +63,10 @@ sequenceDiagram
     alt websocket
       T->>T: Load Reverb registry and configure listener
       T-->>G: Listener ready
+      G->>T: Open 8443/tcp to every node that runs an affected Instance or its workers, a node with strict access has to report it first (firewall.path_not_open)
       G->>G: Update affected Instance connections
     else ingress
+      G->>G: Open each Node Process behind the moving Routes to the target as well, and the target's web ports to everyone, a node with strict access has to report it first (firewall.path_not_open)
       T->>T: Stage public proxy Routes in Caddy
       T->>T: Verify public HTTPS reaches this Node
       T-->>G: Routes ready

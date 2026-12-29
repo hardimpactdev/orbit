@@ -16,11 +16,21 @@ use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, databases as ddb, held_paths, instances as idb};
 use crate::operations;
 
-/// The code with which the web and the worker side refuse `instance.connection_environment`.
-type Sides = Mutex<(Option<&'static str>, Option<&'static str>)>;
+/// How a side fails `instance.connection_environment`.
+#[derive(Clone, Copy)]
+enum Fails {
+    /// Before it wrote anything, as its receipt says. The code says nothing about that.
+    Unwritten,
+    /// After it may have written.
+    Late,
+}
+use Fails::{Late, Unwritten};
+
+/// The web and the worker side.
+type Sides = Mutex<(Option<Fails>, Option<Fails>)>;
 
 /// One for each test that makes a side fail.
-static SIDES: [Sides; 4] = [const { Mutex::new((None, None)) }; 4];
+static SIDES: [Sides; 6] = [const { Mutex::new((None, None)) }; 6];
 
 fn app<const N: usize>() -> Application {
     crate::app::testing_with(|s| {
@@ -31,8 +41,13 @@ fn app<const N: usize>() -> Application {
                 _ => web,
             };
             match refused {
-                Some(code) if kind == action::INSTANCE_CONNECTION_ENVIRONMENT => {
-                    Err(orbit_proto::ActionError::coded(code, "refused by the test"))
+                Some(fails) if kind == action::INSTANCE_CONNECTION_ENVIRONMENT => {
+                    let error = orbit_proto::ActionError::from("refused by the test".to_owned());
+                    let member = orbit_proto::instance::ENVIRONMENT_WRITTEN;
+                    Err(match fails {
+                        Unwritten => error.with_details(json!({member: false})),
+                        Late => error,
+                    })
                 }
                 _ => Ok(json!({"environment": {"status": "changed"}, "access": {"changed": true}})),
             }
@@ -185,12 +200,20 @@ async fn a_failure_after_the_web_environment_was_written_keeps_the_path(app: App
         refresh(&s, None).await;
     };
     // The web side refused before it wrote anything.
-    fails(Some("process.target_inactive"), None);
+    fails(Some(Unwritten), None);
     failed().await;
     assert_eq!((admitted(&s), unfinished(&s).await), (Vec::new(), false));
+    assert!(held_paths::unfinished(id).await.unwrap().is_empty());
+    // The same words without that say nothing, so what it may have written counts.
+    fails(Some(Late), None);
+    failed().await;
+    assert_eq!(
+        (admitted(&s), unfinished(&s).await),
+        (both.map(str::to_owned).into(), true)
+    );
 
     // The web side has the environment, and the worker side does not.
-    fails(None, Some("container.restart_failed"));
+    fails(None, Some(Late));
     failed().await;
     assert_eq!(admitted(&s), both);
     assert!(unfinished(&s).await);
@@ -213,7 +236,7 @@ async fn a_failure_after_the_web_environment_was_written_keeps_the_path(app: App
 async fn a_detach_takes_an_unfinished_attachment_out_again(app: Application) {
     let s = state(&app).await;
     let id = fleet(&s).await;
-    *SIDES[2].lock().unwrap() = (None, Some("container.restart_failed"));
+    *SIDES[2].lock().unwrap() = (None, Some(Late));
     // A key of the Instance's own that the attachment replaces comes back.
     let mut env = idb::get(id).await.unwrap().unwrap().environment;
     env.insert("DB_CONNECTION".into(), json!("pgsql"));
@@ -316,4 +339,146 @@ async fn unfinished_environments_of_one_operation_stay_apart(app: Application) {
     held_paths::settle(first, &["DB_HOST"]).await.unwrap();
     assert_eq!(kept().await, expected[1..]);
     assert!(held_paths::unfinished(second).await.unwrap().is_empty());
+}
+
+/// The `.env` of each side after every `instance.connection_environment` it carried out, through the agent's own checks
+/// and editor. `failed` names the runs of the worker side that stopped before they wrote.
+fn files(s: &TestState, before: &str, failed: usize) -> [String; 2] {
+    use orbit_host::{DotenvPair, DotenvWritten, dotenv_check, dotenv_edit};
+
+    ["web", "worker"].map(|role| {
+        let runs = s.bus.agent().unwrap().runs().into_iter();
+        let ours = runs.filter(|run| run.params["role"] == role);
+        let skipped = |at: usize| role == "worker" && at == failed;
+        let done = ours.enumerate().filter(|(at, _)| !skipped(*at));
+        done.fold(before.to_owned(), |file, (_, run)| {
+            let edit = run.params["environment"].clone();
+            let set: Vec<DotenvPair> = serde_json::from_value(edit["set"].clone()).unwrap();
+            let remove: Vec<DotenvWritten> =
+                serde_json::from_value(edit["remove"].clone()).unwrap();
+            dotenv_check(&set, &remove).unwrap();
+            let (edited, _) = dotenv_edit(file.as_bytes(), &set, &remove).unwrap();
+            edited.map_or(file, |bytes| String::from_utf8(bytes).unwrap())
+        })
+    })
+}
+
+/// A detach needs no node to open anything: it works while the strict node is away, and that one closes the path later.
+#[laravel::test(app = app::<0>)]
+async fn a_detach_works_while_the_strict_node_is_away(app: Application) {
+    let s = state(&app).await;
+    let id = fleet(&s).await;
+    for body in [json!({}), json!({"prefix": "REPORTS"})] {
+        let uri = format!("/api/v1/instances/{id}/database-connections/shop");
+        let (status, res) = call(&s, Method::PUT, &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    s.presence.forget("data");
+    // Another attachment of the same server stays.
+    let done = change(&s, Method::DELETE, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// Database `blog` takes the place of `shop` under the same prefix and reaches the web side only. A detach of `shop`, the
+/// one on record, then finds another value on each side.
+#[laravel::test(app = app::<4>)]
+async fn a_detach_after_a_partial_replacement_clears_both_sides(app: Application) {
+    let s = state(&app).await;
+    let id = fleet(&s).await;
+    let now = Utc::now();
+    let server = ddb::upsert_server("pg-2", "pgsql", "data", "18", 5433, now).await;
+    let server = server.unwrap().unwrap();
+    ddb::set_server_active(server, "10.44.0.10", None, now)
+        .await
+        .unwrap();
+    let blog = ddb::NewDatabase {
+        slug: "blog",
+        driver: "pgsql",
+        server_id: server,
+        database: "blog",
+        locale: None,
+        username: "blog",
+        password: "synthetic-2",
+        acl_rules: None,
+    };
+    let blog = ddb::insert_database(&blog, now).await.unwrap().unwrap();
+    ddb::set_database_status(blog, "active", now).await.unwrap();
+    let done = change(&s, Method::PUT, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    *SIDES[4].lock().unwrap() = (None, Some(Unwritten));
+    let uri = format!("/api/v1/instances/{id}/database-connections/blog");
+    let (status, res) = call(&s, Method::PUT, &uri, Some(json!({"replace": true}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let before = "APP_NAME=Shop\n";
+    let mixed = files(&s, before, 1);
+    assert!(mixed[0].contains("DB_DATABASE=blog"), "{mixed:?}");
+    assert!(mixed[1].contains("DB_DATABASE=shop"), "{mixed:?}");
+    let ports = async || {
+        refresh(&s, None).await;
+        let held = s.bus.agent().unwrap().firewall("data", |f| f.held.clone());
+        let ports = held.unwrap().exposures.into_iter().map(|e| e.port.get());
+        ports.collect::<Vec<_>>()
+    };
+    assert_eq!(ports().await, [5432, 5433]);
+
+    *SIDES[4].lock().unwrap() = (None, None);
+    let done = change(&s, Method::DELETE, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(files(&s, before, 1), [before, before]);
+    assert_eq!(ports().await, Vec::<u16>::new());
+    assert!(held_paths::unfinished(id).await.unwrap().is_empty());
+}
+
+/// An Instance's create writes the attachments and runs the setup steps, such as a migration, in one order. The path is
+/// open before that order goes out, or it does not go out.
+#[laravel::test(app = app::<5>)]
+async fn a_create_opens_the_path_to_its_databases_first(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    db::set_role("other", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    crate::api::instances::tests::project(&s, "blog", "laravel-app").await;
+    let agent = s.bus.agent().unwrap();
+    let create = async |name: &str| {
+        let body = json!({"project": "blog", "node": "other", "name": name, "databases": ["shop"]});
+        let (status, res) = call(&s, Method::POST, "/api/v1/instances", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        finished(&s, res["data"]["id"].as_str().unwrap()).await
+    };
+    agent.firewall("data", |f| f.fails = Some("firewall.apply_failed"));
+    let done = create("default").await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert!(positions(&s, action::INSTANCE_CREATE).is_empty());
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    agent.firewall("data", |f| f.fails = None);
+    refresh(&s, None).await;
+    assert_eq!(admitted(&s), Vec::<String>::new());
+
+    // The order goes out once the node on the other side reported the path.
+    let project = db::projects::get_project("blog").await.unwrap().unwrap().id;
+    let failed = idb::by_name(project, "default").await.unwrap().unwrap();
+    db::sql("DELETE FROM instances WHERE id = ?1")
+        .unwrap()
+        .bind(failed.id)
+        .statement()
+        .await
+        .unwrap();
+    create("default").await;
+    let sent = positions(&s, action::INSTANCE_CREATE);
+    assert_eq!(sent.len(), 1);
+    let runs = agent.runs();
+    let opened = runs[..sent[0]]
+        .iter()
+        .rfind(|run| run.kind == action::FIREWALL_APPLY);
+    let snapshot = opened.unwrap().params["snapshot"].to_string();
+    assert!(snapshot.contains("10.44.0.13"), "{snapshot}");
+    // This test's node answers no container, so the create fails there. Its path goes with it.
+    refresh(&s, None).await;
+    assert_eq!(admitted(&s), Vec::<String>::new());
 }

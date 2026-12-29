@@ -66,6 +66,8 @@
       "    G->>N: Probe HTTP /metrics on the registered WireGuard address",
       "    N-->>G: Prometheus or OpenMetrics text",
       "  else docker",
+      "    Note over G: Open the exporter ports<br/>to Prometheus and the Hub",
+      "    %%> A node with strict access has to report the firewall revision that opens them, otherwise the Operation fails with `firewall.path_not_open`. The exporters are recorded as enabled once both Processes run. A first enrollment that fails before that stays disabled and its ports close; one that worked before keeps its exporters and ports.",
       "    G->>N: Converge node_exporter (port 19100) and cAdvisor (port 19102) Processes on Linux",
       "    N->>D: Keep active running node_exporter or recreate if missing, stopped, or failed",
       "    N->>D: Reconcile cAdvisor using the same spec check, in-place process.update, rollback, or create flow",
