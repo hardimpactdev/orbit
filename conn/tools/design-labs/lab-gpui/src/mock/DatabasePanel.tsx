@@ -546,7 +546,7 @@ function DatabaseWorkspace({
               </small>
             )}
           </div>
-          <PanelBar line label="Database result toolbar">
+          <PanelBar line underLine label="Database result toolbar">
             <PanelBarTabs
               underline
               label="Database result sections"

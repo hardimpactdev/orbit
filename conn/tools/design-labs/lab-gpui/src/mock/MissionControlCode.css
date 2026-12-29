@@ -25,7 +25,7 @@
   position: sticky;
   z-index: 1;
   /* Under the breadcrumbs and the tabs. */
-  top: calc(var(--page-bar-height) + var(--bar-control) + 2 * var(--control-inset) + 1px);
+  top: calc(var(--page-bar-height) + var(--bar-control) + 3 * var(--control-inset) + 1px);
   align-items: center;
   gap: 8px;
   box-sizing: border-box;
@@ -42,7 +42,7 @@
 }
 @container mc (max-width: 719.98px) {
   .mc-file-head {
-    top: calc(var(--bar-control) + 2 * var(--control-inset) + 1px);
+    top: calc(var(--bar-control) + 3 * var(--control-inset) + 1px);
   }
 }
 .mc-open-file {

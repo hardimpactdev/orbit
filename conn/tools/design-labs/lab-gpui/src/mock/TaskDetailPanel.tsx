@@ -409,6 +409,7 @@ function TaskDetailBody({
           </dl>
           <PanelBar line label="Task detail toolbar" className="td-tabs">
             <PanelBarTabs
+              underline
               label="Task detail sections"
               tabs={TASK_DETAIL_SECTIONS.map((id) => ({ id, name: sectionLabels[id], count: counts[id] }))}
               active={active}

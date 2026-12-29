@@ -239,6 +239,7 @@ function PullRequestRecord({
       )}
       <PanelBar line label="Pull request sections">
         <PanelBarTabs
+          underline
           label="Pull request sections"
           tabs={(Object.keys(sections) as Section[]).map((id) => ({ id, name: sections[id] }))}
           active={active}

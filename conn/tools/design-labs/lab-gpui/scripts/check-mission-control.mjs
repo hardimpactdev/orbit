@@ -173,6 +173,21 @@ function audit(view, tones) {
         fail("menu", `item ${round(box.height)}px high, ${round(radii(style, box)[0])}px radius, ${textOf(style)}`, element);
       continue;
     }
+    // An underlined tab: as high as its row, without corners or a fill, and the chosen one has its 2px line.
+    if (element.matches(".panel-bar-tabs[data-underline] > .panel-bar-button")) {
+      const line = getComputedStyle(element, "::after");
+      const chosen = element.ariaSelected === "true";
+      if (
+        bordered ||
+        (filled && !element.matches(":hover")) ||
+        round(box.height) !== 37 ||
+        radii(style, box).some((r) => r !== 0) ||
+        textOf(style) !== "13/20 500" ||
+        (chosen ? line.height !== "2px" || line.content === "none" : line.content !== "none")
+      )
+        fail("control", `underlined tab ${size}, ${textOf(style)}, ${chosen ? "chosen" : "at rest"}`, element);
+      continue;
+    }
     // A bar's button: 24px in a container, 28px on the bar itself, without a line or a fill until it is
     // pressed, open or chosen. Only the main action is filled at rest; on hold it looks like a container.
     if (element.matches(".panel-bar-button")) {
@@ -627,8 +642,10 @@ function audit(view, tones) {
     facts.summary = content.innerText.split("\n")[0];
     facts.rows = content.querySelectorAll(".mc-row").length;
     facts.overflow = tabs.scrollWidth - tabs.clientWidth;
+    const chosen = tabs.querySelector("[aria-selected=true]").getBoundingClientRect();
+    facts.chosenInView = chosen.left >= strip.left - 0.5 && chosen.right <= strip.right + 0.5;
     facts.scrolls = getComputedStyle(tabs).overflowX;
-    // Each tab is its words with 8px at each side, 4px from the next.
+    // Each tab is its words with 8px at each side, 8px from the next.
     const boxes = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
       // The letters, not the boxes around them.
       const letters = [];
@@ -642,7 +659,7 @@ function audit(view, tones) {
     });
     boxes.slice(1).forEach((next, k) => {
       const gap = next.box.x - boxes[k].box.right;
-      if (Math.abs(gap - 4) > 0.5) fail("tabs", `${round(gap)}px after it, not 4px`, boxes[k].tab);
+      if (Math.abs(gap - 8) > 0.5) fail("tabs", `${round(gap)}px after it, not 8px`, boxes[k].tab);
     });
     for (const { tab, words, box } of boxes)
       if (Math.abs(words.x - box.x - 8) > 0.5 || Math.abs(box.right - words.right - 8) > 0.5)
@@ -1224,10 +1241,11 @@ const spoken = results.flatMap((view) => (view.said ?? []).map(([word, tone, whe
 for (const { word, tone, where, view } of spoken) if (tone !== TONES[word]) complain("state colour", `"${word}" is ${tone}, not ${TONES[word]}`, where, view);
 const countStyle = common(tabbed.flatMap((view) => view.facts.tabs.map((tab) => tab.style).filter(Boolean)));
 for (const view of tabbed) {
-  const { tabs, checks, files, summary, rows, overflow, scrolls } = view.facts;
+  const { tabs, checks, files, summary, rows, overflow, chosenInView, scrolls } = view.facts;
   for (const tab of tabs) if (tab.style && tab.style !== countStyle) complain("tabs", `counter: ${tab.style}; elsewhere: ${countStyle}`, tab.label, view);
   const count = (label) => tabs.find((tab) => tab.label === label)?.count;
-  if (overflow > 0) complain("tabs", `the tabs are ${overflow}px too wide`, "tabs", view);
+  // Only at 360px may they scroll, and then the chosen one stays in view.
+  if (overflow > 0 && (view.width > 360 || !chosenInView)) complain("tabs", `the tabs are ${overflow}px too wide`, "tabs", view);
   if (scrolls !== "auto") complain("tabs", "the tabs do not scroll sideways when they must", "tabs", view);
   // A counter is the number of rows its tab shows; Objectives counts up to it.
   const counted = { objectives: "Objectives", agents: "Agents", evidence: "Evidence" }[view.tab];

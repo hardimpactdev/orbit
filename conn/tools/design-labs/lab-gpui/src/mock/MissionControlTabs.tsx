@@ -25,6 +25,7 @@ export function DetailTabs({
   return (
     <PanelBar line label={`${label} toolbar`} className="mc-detail-tabs">
       <PanelBarTabs
+        underline
         label={label}
         active={active}
         onPick={onSelect}
