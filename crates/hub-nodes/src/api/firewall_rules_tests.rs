@@ -1118,6 +1118,7 @@ fn resumable(state: &crate::AppState, op: &db::Operation) -> Option<operations::
 fn restarted(state: &TestState) -> crate::AppState {
     crate::AppState {
         firewall_attempts: Default::default(),
+        grants_tried: Default::default(),
         locks: Default::default(),
         operation_runs: Default::default(),
         ..(**state).clone()

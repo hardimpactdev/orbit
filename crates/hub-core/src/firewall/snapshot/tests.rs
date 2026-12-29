@@ -307,9 +307,7 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     .statement()
     .await
     .unwrap();
-    fdb::number("n1", backup, &BTreeSet::new(), None)
-        .await
-        .unwrap();
+    fdb::number("n1", backup, None, None).await.unwrap();
 
     let state = &restarted(state);
     let sent = orders(state);
@@ -879,7 +877,7 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             .unwrap();
         let ports = state.firewall_ports.transport();
         let first = Snapshot::new(1, Vec::new(), ports, Vec::new());
-        fdb::number(name, first.applied(), &BTreeSet::new(), None)
+        fdb::number(name, first.applied(), None, None)
             .await
             .unwrap();
     }
@@ -895,7 +893,7 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             let numbered = numbered(name).await;
             if numbered.stale {
                 marked.push_str(name);
-                fdb::number(name, numbered.wanted.unwrap(), &BTreeSet::new(), None)
+                fdb::number(name, numbered.wanted.unwrap(), None, None)
                     .await
                     .unwrap();
             }
@@ -1230,7 +1228,7 @@ async fn peer_addresses_follow_the_tickets_and_get_a_number_of_their_own(app: Ap
     announces("a", true);
     let named = async || {
         deliver(state, "a").await.unwrap();
-        let addresses = numbered("a").await.peer_addresses;
+        let addresses = numbered("a").await.peer_addresses.unwrap();
         (
             addresses
                 .iter()
@@ -1288,7 +1286,66 @@ async fn peer_addresses_follow_the_tickets_and_get_a_number_of_their_own(app: Ap
         .firewall("a", |firewall| firewall.held = Some(forgot));
     reports(state, "a").await;
     let after = numbered("a").await;
-    assert!(!after.conflict && after.peer_addresses.is_empty());
+    assert!(!after.conflict && after.peer_addresses.is_none());
     // It got a number without them. So an update that comes later is told them again.
     assert_eq!(revision("a").await, 4);
+}
+
+/// Standalone nodes with a public host reach each other only once both are on one LAN. The record of the second one gives
+/// the first its first address, over the connection it has and without a converge.
+#[laravel::test(app = app)]
+async fn a_node_nobody_could_reach_is_told_its_first_address(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "a", Node::default()).await;
+    let public = |name| {
+        db::sql("UPDATE nodes SET host = '203.0.113.7' WHERE name = ?1")
+            .unwrap()
+            .bind(name)
+    };
+    public("a").update().await.unwrap();
+    let ip = |last| Some([192, 168, 6, last].into());
+    db::node_settings::set_lan_ip("a", ip(10)).await.unwrap();
+    let known = orbit_proto::state::KnownRoles {
+        capabilities: vec![
+            FIREWALL_SNAPSHOT_CAPABILITY.into(),
+            FIREWALL_GRANTS_CAPABILITY.into(),
+        ],
+        ..Default::default()
+    };
+    state.node_states.record_known_roles("a", known);
+    reports(state, "a").await;
+    let before = numbered("a").await;
+    assert_eq!(before.peer_addresses, Some(BTreeSet::new()));
+    let sent = orders(state);
+    reports(state, "a").await;
+    assert_eq!(orders(state), sent, "it has the current one");
+
+    db::insert_node("b", "203.0.113.8", &[], Utc::now())
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip("b", ip(11)).await.unwrap();
+    assert!(numbered("a").await.stale);
+    reports(state, "a").await;
+    let after = numbered("a").await;
+    assert_eq!(
+        after.peer_addresses,
+        Some(BTreeSet::from([[192, 168, 6, 10].into()]))
+    );
+    assert_eq!(
+        after.wanted.unwrap().revision,
+        before.wanted.unwrap().revision + 1
+    );
+    let runs = state.bus.agent().unwrap().runs();
+    let applied = runs
+        .iter()
+        .rfind(|run| run.kind == action::FIREWALL_APPLY)
+        .unwrap();
+    assert_eq!(
+        applied.params["snapshot"]["peer_addresses"],
+        json!(["192.168.6.10"])
+    );
+    assert_eq!(
+        applied.params["snapshot"]["revision"],
+        json!(after.wanted.unwrap().revision)
+    );
 }

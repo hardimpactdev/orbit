@@ -649,6 +649,168 @@ mod tests {
         assert!(!listeners.complete());
     }
 
+    /// A lane with one staged artifact, offered to the node at `from`.
+    fn offered(state: &Path, from: &[&str]) -> Arc<Lane> {
+        use orbit_bulk::identity::Principal;
+        use orbit_bulk::ticket::{Kind, Mode, Ticket};
+        use orbit_proto::bulk::SignedTicket;
+
+        let hub = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let silent: orbit_agent::lane::Ask =
+            Box::new(|_| Box::pin(async { Err(Error::Transport("no Hub".into())) }));
+        let key = HubKey::new(Some(hub.verifying_key().to_bytes()));
+        let lane = Lane::new("a", silent, key, state);
+        let file = state.join("export");
+        std::fs::write(&file, b"export").unwrap();
+        let artifact = Stored::of(&mut std::fs::File::open(&file).unwrap(), 6).unwrap();
+        lane.stage("transfer-1", &file, &artifact).unwrap();
+        let ticket = Ticket {
+            v: Ticket::version(),
+            ticket_id: "t".into(),
+            artifact_id: "transfer-1".into(),
+            kind: Kind::InstanceExport,
+            mode: Mode::PeerPull,
+            write_once: false,
+            source: Principal::Node("a".into()),
+            dest: Principal::Node("b".into()),
+            sha256: Some(artifact.sha256),
+            max_bytes: 6,
+            issued_at: orbit_bulk::now(),
+            expires_at: orbit_bulk::now() + 600,
+            peer_endpoints: Vec::new(),
+        };
+        let offer = Offer {
+            ticket: SignedTicket(ticket.sign(&hub)),
+            from: from.iter().map(|ip| ip.parse().unwrap()).collect(),
+        };
+        let path = lane.staged().dir("transfer-1").unwrap().join(OFFER);
+        std::fs::write(path, json!(offer).to_string()).unwrap();
+        lane
+    }
+
+    /// The node's first address opens the port at once, with no restart. When the address changes during a transfer, new
+    /// connections to the former one stop, the transfer goes on, and its early release ends it.
+    #[test]
+    #[ignore = "requires root and ip, and makes disposable network namespaces"]
+    fn a_transfer_goes_on_over_an_address_change_in_a_real_kernel() {
+        use std::os::fd::AsRawFd as _;
+        use std::process::Command;
+
+        use crate::executor::firewall::tests::{release_for_real, send_for_real, snapshot};
+
+        let run = |args: &str| {
+            let mut command = Command::new("ip");
+            assert!(
+                command.args(args.split(' ')).status().unwrap().success(),
+                "{args}"
+            );
+        };
+        // SAFETY: unshare takes only flags and changes the calling test thread's namespace.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        let own = std::fs::read_link("/proc/thread-self/ns/net").unwrap();
+        let mut peer = Command::new("unshare")
+            .args(["--net", "sleep", "60"])
+            .spawn()
+            .unwrap();
+        let there = format!("/proc/{}/ns/net", peer.id());
+        while std::fs::read_link(&there).is_ok_and(|ns| ns == own) {
+            std::thread::yield_now();
+        }
+        run("link set lo up");
+        run(&format!(
+            "link add eth9 type veth peer eth0 netns {}",
+            peer.id()
+        ));
+        run("address add 192.168.6.10/24 dev eth9");
+        run("address add 192.168.7.10/24 dev eth9");
+        run("link set eth9 up");
+        let file = std::fs::File::open(&there).unwrap();
+        let within = |work: &(dyn Fn() -> Option<std::net::TcpStream> + Sync)| {
+            std::thread::scope(|scope| {
+                let there = scope.spawn(|| {
+                    // SAFETY: file is a live network namespace descriptor, and only this thread moves into it.
+                    assert_eq!(
+                        unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) },
+                        0
+                    );
+                    work()
+                });
+                there.join().unwrap()
+            })
+        };
+        within(&|| {
+            run("address add 192.168.6.11/24 dev eth0");
+            run("address add 192.168.7.11/24 dev eth0");
+            run("link set eth0 up");
+            None
+        });
+        let [former, new] = [[192, 168, 6, 10], [192, 168, 7, 10]].map(Ipv4Addr::from);
+        let connect = |ip: Ipv4Addr| {
+            let to = SocketAddrV4::new(ip, 4460).into();
+            within(&|| std::net::TcpStream::connect_timeout(&to, Duration::from_millis(400)).ok())
+        };
+
+        let ctx = crate::executor::tests::ctx();
+        let roles = &ctx.roles;
+        std::fs::create_dir_all(&roles.state).unwrap();
+        let lane = offered(Path::new(&roles.state), &["192.168.6.11", "192.168.7.11"]);
+        let send = |revision, own: &[Ipv4Addr]| {
+            let mut next = snapshot(revision, Vec::new(), Vec::new());
+            next.peer_addresses = own.iter().copied().collect();
+            send_for_real(roles, next);
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let settle = || tokio::time::sleep(Duration::from_millis(300));
+            // It starts on a node that nobody could dial yet.
+            send(1, &[]);
+            let serving = tokio::spawn(serve(Arc::clone(&lane), roles.clone()));
+            settle().await;
+            assert!(connect(former).is_none());
+            send(2, &[former]);
+            settle().await;
+            assert!(
+                connect(former).is_some(),
+                "the first address opens the port"
+            );
+            serving.abort();
+            let _ = serving.await;
+
+            // The same listeners and grants, with a server that answers what it reads.
+            let (mut listeners, echo) = listeners();
+            let mut follow = || {
+                assert!(listeners.follow(&addresses(roles), &echo));
+                readmit(&lane, roles).unwrap();
+            };
+            follow();
+            let running = connect(former).unwrap();
+            running.set_nonblocking(true).unwrap();
+            let mut running = tokio::net::TcpStream::from_std(running).unwrap();
+            assert!(echoes(&mut running).await);
+            send(3, &[new]);
+            follow();
+            settle().await;
+            // Somebody else listens there now. It is the firewall that keeps the peer out.
+            let _other = std::net::TcpListener::bind((former, 4460)).unwrap();
+            assert!(connect(former).is_none() && connect(new).is_some());
+            for _ in 0..20 {
+                assert!(echoes(&mut running).await, "the transfer goes on");
+            }
+            release_for_real(roles, "bulk:transfer-1");
+            let ended = tokio::time::timeout(Duration::from_secs(1), echoes(&mut running)).await;
+            assert!(
+                !ended.unwrap_or(false) && connect(new).is_none(),
+                "released early"
+            );
+        });
+        let _ = peer.kill();
+        let _ = peer.wait();
+        let _ = std::fs::remove_dir_all(&roles.state);
+    }
+
     #[test]
     fn bulk_never_binds_a_wildcard() {
         let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);

@@ -5,6 +5,9 @@
 //! needs it longest. It goes early only when the last owner releases it. The interface is the one that holds the
 //! destination, looked up each time.
 //!
+//! When the node's addresses change, an owner asks for others and leaves the former tuples behind. That is no release: they
+//! close for new connections, and the ones that run go on until their owner releases them ([`End::Moved`]).
+//!
 //! An owner that ends by itself stays on record for as long as another one keeps the tuple: it released nothing, so the
 //! connection it opened goes on when that other one does.
 //!
@@ -13,11 +16,13 @@
 //!
 //! On a shared host there are none: `ufw` decides there.
 
+use std::collections::btree_map::Entry;
 use std::net::Ipv4Addr;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
-use orbit_firewall::policy::grants::Grant;
+use orbit_firewall::Failure;
+use orbit_firewall::policy::grants::{self, Grant};
 use sha2::Digest as _;
 use tokio::sync::Notify;
 
@@ -48,6 +53,8 @@ pub(crate) struct Tuple {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum End {
     Until(DateTime<Utc>),
+    /// As [`Self::Until`], but its owner reaches the node at another address by now. It lets nobody in.
+    Moved(DateTime<Utc>),
     /// The Hub has yet to say whether the release it belongs to serves.
     Unsettled,
     /// It belongs to the release that serves.
@@ -56,7 +63,7 @@ pub(crate) enum End {
 
 impl End {
     fn passed(self, now: DateTime<Utc>) -> bool {
-        matches!(self, Self::Until(until) if until <= now)
+        matches!(self, Self::Until(until) | Self::Moved(until) if until <= now)
     }
 }
 
@@ -78,7 +85,8 @@ pub(super) struct Held {
 }
 
 impl Held {
-    /// Gives `owner` exactly `tuples` until `end`. Answers the tuples that nobody owns any more.
+    /// Gives `owner` exactly `tuples` until `end`. A former tuple of its with an end of its own is left behind
+    /// ([`End::Moved`]). Answers the others that nobody owns any more.
     pub(super) fn hold(&mut self, owner: &str, tuples: &[Tuple], end: End) -> Vec<Tuple> {
         for &tuple in tuples {
             let at = self.grants.iter().position(|held| held.tuple == tuple);
@@ -89,25 +97,42 @@ impl Held {
                 });
                 self.grants.len() - 1
             });
-            let owners = &mut self.grants[at].owners;
-            // A repeated order says nothing new about the release that serves.
-            if !(end == End::Unsettled && owners.get(owner) == Some(&End::Settled)) {
-                owners.insert(owner.to_owned(), end);
+            self.grants[at].owners.insert(owner.to_owned(), end);
+        }
+        for held in &mut self.grants {
+            if let Some(end) = held.owners.get_mut(owner)
+                && let End::Until(until) = *end
+                && !tuples.contains(&held.tuple)
+            {
+                *end = End::Moved(until);
             }
         }
-        self.drop_owners(|name, tuple| name == owner && !tuples.contains(tuple))
+        self.drop_owners(|name, tuple, end| {
+            name == owner && !tuples.contains(tuple) && !matches!(end, End::Moved(_))
+        })
+    }
+
+    /// Says that another release than the settled one may serve from now on, for the owners that start with `all`.
+    fn unsettle(&mut self, all: &str) {
+        for held in &mut self.grants {
+            for (owner, end) in &mut held.owners {
+                if owner.starts_with(all) && *end == End::Settled {
+                    *end = End::Unsettled;
+                }
+            }
+        }
     }
 
     /// Takes the owners that `gone` names off every tuple. Answers the tuples that nobody owns any more.
     pub(super) fn release(&mut self, gone: impl Fn(&str) -> bool) -> Vec<Tuple> {
-        self.drop_owners(|owner, _| gone(owner))
+        self.drop_owners(|owner, _, _| gone(owner))
     }
 
-    fn drop_owners(&mut self, gone: impl Fn(&str, &Tuple) -> bool) -> Vec<Tuple> {
+    fn drop_owners(&mut self, gone: impl Fn(&str, &Tuple, End) -> bool) -> Vec<Tuple> {
         let mut left = Vec::new();
         self.grants.retain_mut(|held| {
             let tuple = held.tuple;
-            held.owners.retain(|owner, _| !gone(owner, &tuple));
+            held.owners.retain(|owner, end| !gone(owner, &tuple, *end));
             if held.owners.is_empty() {
                 left.push(tuple);
             }
@@ -122,8 +147,8 @@ impl Held {
             .retain(|held| held.owners.values().any(|end| !end.passed(now)));
     }
 
-    /// The tuples that are open at `now`, each with the time left.
-    fn open(&self, now: DateTime<Utc>) -> Vec<(Tuple, Option<std::time::Duration>)> {
+    /// The tuples that are open at `now`, each with its end.
+    fn open(&self, now: DateTime<Utc>) -> Vec<(Tuple, Option<grants::End>)> {
         let mut out = Vec::new();
         for held in &self.grants {
             let mut last = None;
@@ -132,14 +157,17 @@ impl Held {
                 match end {
                     End::Until(until) => last = last.max(Some(*until)),
                     End::Unsettled | End::Settled => stays = true,
+                    End::Moved(_) => {}
                 }
             }
             if stays {
                 out.push((held.tuple, None));
-            } else if let Some(left) = last.and_then(|until| (until - now).to_std().ok())
+            } else if let Some(until) = last
+                && let Ok(left) = (until - now).to_std()
                 && !left.is_zero()
             {
-                out.push((held.tuple, Some(left)));
+                let at_ms = until.timestamp_millis();
+                out.push((held.tuple, Some(grants::End { at_ms, left })));
             }
         }
         out
@@ -161,7 +189,7 @@ impl Held {
         out
     }
 
-    /// The Instances whose split worker release has an unsettled grant.
+    /// The Instances with a grant that is no more, or not yet, known to belong to the release that serves.
     pub(super) fn unsettled(&self) -> BTreeSet<u64> {
         self.owners()
             .filter(|(_, end, _)| *end == End::Unsettled)
@@ -188,33 +216,81 @@ impl<N: Copy> HostFirewall<'_, N> {
 
     /// The grants every table loaded now takes along. One whose address the node does not hold yet is left out: nobody
     /// could reach it either.
-    pub(super) fn grants(&self, held: &Held) -> Vec<Grant> {
-        let mut interfaces = BTreeMap::new();
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be told which interface holds an address. That is not the same as none: without the grant, a table
+    /// would take away what it opened.
+    pub(super) fn grants(&self, held: &Held) -> Result<Vec<Grant>, Failure> {
+        let mut interfaces = Interfaces::new();
         let mut out = Vec::new();
-        for (tuple, left) in held.open(Utc::now()) {
-            let holder = interfaces.entry(tuple.destination).or_insert_with(|| {
-                (self.holder)(tuple.destination).unwrap_or_else(|error| {
-                    tracing::warn!(%error, "cannot look up the interface of a grant");
-                    None
-                })
-            });
-            if let Some(interface) = holder {
-                out.push(Grant {
-                    interface: interface.clone(),
-                    source: tuple.source,
-                    destination: tuple.destination,
-                    port: tuple.port,
-                    left,
-                });
+        for (tuple, end) in held.open(Utc::now()) {
+            out.extend(self.grant_of(tuple, end, &mut interfaces)?);
+        }
+        Ok(out)
+    }
+
+    fn grant_of(
+        &self,
+        tuple: Tuple,
+        end: Option<grants::End>,
+        interfaces: &mut Interfaces,
+    ) -> Result<Option<Grant>, Failure> {
+        let Tuple {
+            source,
+            destination,
+            port,
+        } = tuple;
+        let interface = match interfaces.get(&destination) {
+            Some(known) => known.clone(),
+            None => {
+                let pinned = self.pinned.lock().unwrap_or_else(PoisonError::into_inner);
+                let found = match pinned.get(&destination) {
+                    Some(known) => known.clone(),
+                    None => (self.holder)(destination)?,
+                };
+                interfaces.insert(destination, found.clone());
+                found
+            }
+        };
+        Ok(interface.map(|interface| Grant {
+            interface,
+            source,
+            destination,
+            port,
+            end,
+        }))
+    }
+
+    /// Looks up the interfaces of every grant on record once, for all tables of one change. So when the change has to be
+    /// put back, no failed lookup stands in the way. Dropping the answer ends that.
+    pub(super) fn pin_interfaces(&self) -> Result<Pinned<'_>, String> {
+        let mut found = Interfaces::new();
+        for (tuple, _) in self.held_grants()?.open(Utc::now()) {
+            if let Entry::Vacant(first) = found.entry(tuple.destination) {
+                first.insert((self.holder)(tuple.destination).map_err(|e| e.to_string())?);
             }
         }
-        out
+        *self.pinned.lock().unwrap_or_else(PoisonError::into_inner) = found;
+        Ok(Pinned(&self.pinned))
+    }
+}
+
+/// The interface that holds each of the node's addresses, None for one that none holds.
+pub(super) type Interfaces = BTreeMap<Ipv4Addr, Option<String>>;
+
+pub(super) struct Pinned<'a>(&'a Mutex<Interfaces>);
+
+impl Drop for Pinned<'_> {
+    fn drop(&mut self) {
+        let mut pinned = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pinned.clear();
     }
 }
 
 impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// Changes the grants, one element for each tuple that opens or closes, and ends the connections of the tuples that
-    /// `change` answers. When the kernel refuses, everything stays as it was.
+    /// `change` answers. When the kernel refuses, or the node's addresses cannot be read, everything stays as it was.
     pub(super) fn change_grants(
         &self,
         change: impl FnOnce(&mut Held) -> Vec<Tuple>,
@@ -234,32 +310,47 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             return write_json(&path, &held);
         }
         let stored = self.settled(None)?;
-        let revocation = if closed.is_empty() {
-            None
-        } else {
-            Some(self.start_revoking(&stored)?)
-        };
+        let text = |error: Failure| error.to_string();
+        // Everything that can fail to be read is read before anything changes.
+        let [opened, put_back] = [&held, &former].map(|held| self.grants(held));
+        let (opened, put_back) = (opened.map_err(text)?, put_back.map_err(text)?);
+        let mut interfaces = Interfaces::new();
+        let mut gone = Vec::new();
+        for tuple in closed {
+            gone.extend(self.grant_of(tuple, None, &mut interfaces).map_err(text)?);
+        }
+        if !gone.is_empty() {
+            // One that was left behind lets nobody in any more, but once did.
+            let live = self.live(&stored)?;
+            let before = live.with_grants(&gone).map_err(text)?;
+            let after = live.without_grants(&gone).map_err(text)?;
+            self.start_revoking(before, after)?;
+        }
         write_json(&path, &held)?;
-        let load = || {
-            let firewall = self.confirmed_firewall(&stored);
-            firewall.sync_grants().map_err(|error| error.to_string())
+        let load = |grants| {
+            let mut firewall = self.confirmed_firewall(&stored);
+            firewall.grants = Ok(grants);
+            firewall.sync_grants().map_err(text)
         };
-        if let Err(error) = load() {
-            return Err(match write_json(&path, &former).and_then(|()| load()) {
+        if let Err(error) = load(opened) {
+            let undone = write_json(&path, &former).and_then(|()| load(put_back));
+            return Err(match undone {
                 Ok(_) => error,
                 Err(restore) => format!("{error}; restore: {restore}"),
             });
         }
-        if let Some(revocation) = revocation {
-            self.revoke(&stored, &revocation, |flow| {
-                closed.iter().any(|tuple| {
-                    flow.source.ip() == tuple.source
-                        && flow.addressed.ip() == tuple.destination
-                        && flow.addressed.port() == tuple.port.get()
-                })
-            });
-        }
+        // Also what an earlier change left unfinished.
+        self.revoke(&stored);
         Ok(())
+    }
+
+    /// Takes back that the grants whose owners start with `all` belong to the release that serves: another one is about to.
+    /// Until the Hub settles them again they stay open, and the node reports them.
+    pub(super) fn unsettle_grants(&self, all: &str) -> Result<(), String> {
+        self.change_grants(|held| {
+            held.unsettle(all);
+            Vec::new()
+        })
     }
 
     /// Gives `owner` exactly `tuples` until `end`. A shared host takes none.
@@ -376,6 +467,11 @@ pub(crate) fn release_all(
     gone: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     HostFirewall::system(settings).release_grants(gone)
+}
+
+/// [`HostFirewall::unsettle_grants`].
+pub(crate) fn unsettle(settings: &roles::Settings, all: &str) -> Result<(), String> {
+    HostFirewall::system(settings).unsettle_grants(all)
 }
 
 /// [`HostFirewall::settle_grants`].

@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 use super::observe_tests::{Namespace, run};
 use super::*;
 use crate::conntrack::refused;
-use crate::policy::{HostPolicy, grants::Grant};
+use crate::policy::{
+    HostPolicy,
+    grants::{End, Grant},
+};
 use crate::rules;
 use crate::store::Firewall;
 
@@ -53,17 +56,23 @@ fn firewall(policy: HostPolicy) -> Firewall<NodeNetfilter> {
         rules: Vec::new(),
         policy,
         emergency: None,
-        grants: Vec::new(),
+        grants: Ok(Vec::new()),
     }
 }
 
+/// The peer's grant that ends in `left`, or stays.
 fn grant(port: u16, left: Option<Duration>) -> Grant {
+    let since = std::time::UNIX_EPOCH.elapsed().unwrap();
+    let end = |left: Duration| End {
+        at_ms: i64::try_from((since + left).as_millis()).unwrap(),
+        left,
+    };
     Grant {
         interface: "wg0".into(),
         source: PEER,
         destination: OWN,
         port: port.try_into().unwrap(),
-        left,
+        end: left.map(end),
     }
 }
 
@@ -84,7 +93,8 @@ fn the_kernel_ends_a_grant_with_no_agent_running() {
 
     let limit = Duration::from_secs(3);
     let opened = Instant::now();
-    firewall.grants = vec![grant(4460, Some(limit)), grant(4461, None)];
+    let granted = [grant(4460, Some(limit)), grant(4461, None)];
+    firewall.grants = Ok(granted.to_vec());
     assert!(firewall.sync_grants().unwrap());
     assert!(!firewall.sync_grants().unwrap(), "a repeat changes nothing");
     assert!(reaches(&lab.peer, (OWN, 4460)) && reaches(&lab.peer, (OWN, 4461)));
@@ -108,7 +118,9 @@ fn the_kernel_ends_a_grant_with_no_agent_running() {
     );
 
     // A new table takes along what is left of it, and the one that stays is part of the table.
-    firewall.grants[0].left = Some(limit.saturating_sub(opened.elapsed()));
+    let mut less = granted;
+    less[0].end.as_mut().unwrap().left -= opened.elapsed();
+    firewall.grants = Ok(less.to_vec());
     firewall.policy.ssh_ports.push(2222);
     assert!(firewall.sync().unwrap() && reaches(&lab.peer, (OWN, 4460)));
     assert!(firewall.observe().unwrap().in_sync);
@@ -119,14 +131,29 @@ fn the_kernel_ends_a_grant_with_no_agent_running() {
 
     // One that the kernel just took out can still be granted anew and taken away, and an end can move.
     for left in [Some(limit), Some(limit * 100), None] {
-        firewall.grants = vec![grant(4460, left)];
+        firewall.grants = Ok(vec![grant(4460, left)]);
         assert!(firewall.sync_grants().unwrap(), "{left:?}");
         let live = firewall.netfilter.read(&firewall.table).unwrap().elements;
         assert_eq!(live.len(), 1);
         let held = live[0].1.expires_ms.map(|ms| ms.div_ceil(1000));
         assert_eq!(held, left.map(|left| left.as_secs()));
+        assert_eq!(live[0].1.comment.is_some(), left.is_some());
+        assert!(!firewall.sync_grants().unwrap(), "the kernel tells its end");
     }
-    firewall.grants.clear();
+    // A deadline moves by a second, later and back.
+    let base = grant(4460, Some(Duration::from_secs(600)));
+    for seconds in [0, 1, 0] {
+        let mut moved = base.clone();
+        let end = moved.end.as_mut().unwrap();
+        end.at_ms += seconds * 1000;
+        end.left += Duration::from_secs(seconds.unsigned_abs());
+        firewall.grants = Ok(vec![moved]);
+        assert!(firewall.sync_grants().unwrap());
+        let live = firewall.netfilter.read(&firewall.table).unwrap().elements;
+        let left = live[0].1.expires_ms.unwrap();
+        assert_eq!(left.div_ceil(1000), 600 + seconds.unsigned_abs());
+    }
+    firewall.grants = Ok(Vec::new());
     assert!(firewall.sync_grants().unwrap() && !reaches(&lab.peer, (OWN, 4460)));
 }
 
@@ -171,6 +198,20 @@ impl Stream {
     }
 }
 
+impl Stream {
+    /// Whether nothing arrives any more. What was on its way or waits to be read says nothing about that.
+    fn ended(&mut self) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut buf = vec![0; 1 << 16];
+        while Instant::now() < until {
+            if self.client.read(&mut buf).is_err() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[test]
 #[ignore = "requires root, ip and nft, and makes disposable network namespaces"]
 fn revoked_connection_is_deleted_on_host_and_docker_paths() {
@@ -184,7 +225,7 @@ fn revoked_connection_is_deleted_on_host_and_docker_paths() {
         source: "192.0.2.2".into(),
     };
     firewall.rules = vec![allow(1, "15432"), allow(2, "8000"), allow(3, "8000:8001")];
-    firewall.grants = vec![grant(4460, None), grant(4461, None)];
+    firewall.grants = Ok(vec![grant(4460, None), grant(4461, None)]);
     assert!(firewall.sync().unwrap());
     let here = |port| TcpListener::bind(("0.0.0.0", port)).unwrap();
     let published = lab
@@ -218,17 +259,20 @@ fn revoked_connection_is_deleted_on_host_and_docker_paths() {
             .collect::<Vec<_>>()
     };
     let before = NodeNetfilter.read(&firewall.table).unwrap();
-    firewall.grants.remove(0);
+    firewall.grants = Ok(vec![grant(4461, None)]);
     assert!(firewall.sync_grants().unwrap());
     assert!(granted.runs(), "a table alone ends no connection");
     assert_eq!(end(&before, &firewall), [4460]);
-    assert!(!granted.runs() && other.runs() && docker.runs() && twice.runs());
+    assert!(granted.ended(), "granted");
+    assert!(other.runs(), "other");
+    assert!(docker.runs(), "docker");
+    assert!(twice.runs(), "twice");
 
     let before = NodeNetfilter.read(&firewall.table).unwrap();
     firewall.rules.retain(|rule| rule.id == 3);
     assert!(firewall.sync().unwrap());
     assert_eq!(end(&before, &firewall), [15432]);
-    assert!(!docker.runs());
+    assert!(docker.ended());
     // Another rule still admits this one.
     assert!(twice.runs() && other.runs());
     to_hub.write_all(b"ping").unwrap();

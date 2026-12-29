@@ -105,7 +105,7 @@ sequenceDiagram
           end
           Note over N: On success, save the snapshot atomically<br/>with the policy it rendered as
           %%> - a failed save returns `firewall.store_failed` and loads the former table again, so the revision the node reports is the one its table comes from
-          %%> - then the node ends the open connections that the change takes the access from: the ones that no exposure, operator rule or grant admits any more. When that fails, the change still succeeds: the answer's `diagnostics` say so, the node shows the drift `firewall.revoking`, and it tries again with its next change or start
+          %%> - then the node ends the open connections that the change takes the access from: the ones that no exposure, operator rule or grant admits any more. When that fails, the change still succeeds: the answer's `diagnostics` say so, the node shows the drift `firewall.revoking`, and it tries again with its next change, repair or start, for exactly these connections
         end
       end
       alt offline, order failed or Node refused the change

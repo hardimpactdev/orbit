@@ -18,8 +18,8 @@
 
 use crate::operations::JobError;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::collections::{BTreeSet, btree_map::Entry};
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -861,31 +861,46 @@ pub(crate) async fn settle_rebind(
     }
 }
 
-/// How long the Hub waits before it follows another report about the same Instance's grants.
+/// How long the Hub waits after one try to settle an Instance's grants before a report starts the next. A node reports
+/// more often than that.
 const SETTLE_AGAIN: Duration = Duration::from_secs(60);
 
 /// Settles what `worker` reports as unsettled: an Operation was interrupted before it could, its order was lost, or the
 /// worker took the grants over from an earlier agent. An Operation that still runs settles its own Instance at its end, and
 /// none can start in between.
 pub fn settle_reported_grants(state: AppState, worker: String, instances: BTreeSet<u64>) {
-    static ASKED: Mutex<BTreeMap<(String, u64), Instant>> = Mutex::new(BTreeMap::new());
+    settle_reported_at(&state, &worker, instances, Instant::now());
+}
+
+/// [`settle_reported_grants`] for a report that arrives at `now`.
+pub(crate) fn settle_reported_at(
+    state: &AppState,
+    worker: &str,
+    instances: BTreeSet<u64>,
+    now: Instant,
+) {
     for id in instances {
         let key = Key::new(ResourceKind::Instance, id.to_string());
         let Ok(claim) = state.locks.try_claim([key]) else {
             continue;
         };
         {
-            let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
-            asked.retain(|_, at| at.elapsed() < SETTLE_AGAIN);
-            if asked.insert((worker.clone(), id), Instant::now()).is_some() {
-                continue;
-            }
+            let mut tried = state
+                .grants_tried
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tried.retain(|_, at| now.saturating_duration_since(*at) < SETTLE_AGAIN);
+            match tried.entry((worker.to_owned(), id)) {
+                // The time counts from the try, not from the reports since.
+                Entry::Occupied(_) => continue,
+                Entry::Vacant(first) => first.insert(now),
+            };
         }
-        let (state, worker) = (state.clone(), worker.clone());
+        let (state, worker) = (state.clone(), worker.to_owned());
         laravel::task::spawn(async move {
             let _claim = claim;
             if let Err(error) = settle_reported(&state, &worker, id).await {
-                tracing::warn!(instance = id, %worker, %error, "the worker's grants stay unsettled until its next report");
+                tracing::warn!(instance = id, %worker, %error, "the worker's grants stay unsettled until a later report");
             }
         });
     }

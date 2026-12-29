@@ -88,7 +88,7 @@ fn enforce_firewall(kernel: &Kernel, policy: policy::HostPolicy) -> Firewall<&Ke
         rules: Vec::new(),
         policy,
         emergency: None,
-        grants: Vec::new(),
+        grants: Ok(Vec::new()),
     }
 }
 
@@ -526,13 +526,17 @@ fn an_element_that_expires_is_no_difference_and_one_that_stays_is() {
     assert!(!fw.observe().unwrap().in_sync);
 }
 
-fn granted(last: u8, left: Option<u64>) -> Grant {
+/// A grant that ends `at` seconds from now, or stays.
+fn granted(last: u8, at: Option<u64>) -> Grant {
     Grant {
         interface: "wg0".into(),
         source: [10, 44, 0, last].into(),
         destination: [10, 44, 0, 1].into(),
         port: 4460.try_into().unwrap(),
-        left: left.map(std::time::Duration::from_secs),
+        end: at.map(|at| grants::End {
+            at_ms: i64::try_from(at * 1000).unwrap(),
+            left: std::time::Duration::from_secs(at),
+        }),
     }
 }
 
@@ -542,32 +546,80 @@ fn grant_change_does_not_replace_the_table() {
     let mut firewall = firewall(&kernel);
     firewall.policy = policy::HostPolicy::enforce();
     assert!(firewall.sync().unwrap());
+    let later = |mut grant: Grant, seconds| {
+        grant.end.as_mut().unwrap().left -= std::time::Duration::from_secs(seconds);
+        grant
+    };
     for (grants, changes) in [
         (vec![granted(2, Some(60))], 1),
         (vec![granted(2, Some(60)), granted(3, None)], 2),
-        // A repeat finds them as they are. Another end changes that one alone.
-        (vec![granted(2, Some(59)), granted(3, None)], 2),
-        (vec![granted(2, Some(600)), granted(3, None)], 3),
-        (vec![granted(3, None)], 4),
+        // A repeat finds them as they are, however much of the time is over.
+        (vec![later(granted(2, Some(60)), 25), granted(3, None)], 2),
+        // Another end changes that one alone, a second later or earlier.
+        (vec![granted(2, Some(61)), granted(3, None)], 3),
+        (vec![granted(2, Some(60)), granted(3, None)], 4),
+        (vec![granted(3, None)], 5),
         // One whose time is over is none.
-        (vec![granted(3, None), granted(4, Some(0))], 4),
-        (vec![], 5),
+        (vec![granted(3, None), granted(4, Some(0))], 5),
+        (vec![], 6),
     ] {
         let before = kernel.changes.get();
-        firewall.grants = grants;
+        firewall.grants = Ok(grants);
         assert_eq!(firewall.sync_grants().unwrap(), changes > before);
         assert_eq!((kernel.changes.get(), kernel.replaces.get()), (changes, 1));
         assert!(firewall.observe().unwrap().in_sync);
     }
     // Only one that stays belongs to the table. A repair brings the others back all the same, on their own.
-    firewall.grants = vec![granted(5, Some(60))];
+    firewall.grants = Ok(vec![granted(5, Some(60))]);
     assert!(firewall.observe().unwrap().in_sync);
     assert!(firewall.sync().unwrap() && !firewall.sync().unwrap());
-    assert_eq!((kernel.changes.get(), kernel.replaces.get()), (6, 1));
-    firewall.grants = vec![granted(5, None)];
+    assert_eq!((kernel.changes.get(), kernel.replaces.get()), (7, 1));
+    firewall.grants = Ok(vec![granted(5, None)]);
     assert!(!firewall.observe().unwrap().in_sync);
     assert!(firewall.sync().unwrap() && kernel.replaces.get() == 2);
     // A table of another build has no set for them.
     kernel.tables.borrow_mut()[0].sets.clear();
     assert!(firewall.sync_grants().unwrap() && kernel.replaces.get() == 3);
+}
+
+/// What nobody could work out is no empty list: nothing is loaded without them, and nothing is taken out.
+#[test]
+fn unknown_grants_leave_the_table_and_its_elements_alone() {
+    let kernel = Kernel::default();
+    let mut firewall = enforce_firewall(&kernel, policy::HostPolicy::enforce());
+    firewall.grants = Ok(vec![granted(2, Some(60))]);
+    firewall.sync().unwrap();
+    let before = kernel.tables.borrow().clone();
+    firewall.grants = Err("network.read_failed".into());
+    firewall.policy.ssh_ports.push(2222);
+    for failed in [
+        firewall.sync(),
+        firewall.sync_grants(),
+        firewall.reload().map(|()| true),
+    ] {
+        assert_eq!(failed.unwrap_err().code, "network.read_failed");
+    }
+    assert!(firewall.observe().is_err() && firewall.plan().is_err());
+    assert_eq!(*kernel.tables.borrow(), before);
+}
+
+/// A table that is judged later says the same, and a connection it let in for a while never counts as refused by it.
+#[test]
+fn a_live_table_is_kept_whole_and_changes_by_its_grants_alone() {
+    let kernel = Kernel::default();
+    let mut firewall = enforce_firewall(&kernel, policy::HostPolicy::enforce());
+    firewall.grants = Ok(vec![granted(2, Some(60)), granted(3, None)]);
+    firewall.sync().unwrap();
+    let live = firewall.netfilter.read(&firewall.table).unwrap();
+    let kept: Live = serde_json::from_value(json!(live)).unwrap();
+    assert_eq!(kept, live);
+
+    let without = live.without_grants(&[granted(2, None)]).unwrap();
+    assert_eq!(without.elements, live.elements[1..]);
+    let again = without.with_grants(&[granted(2, None)]).unwrap();
+    assert_eq!(again.elements.len(), 2);
+    assert_eq!(live.with_temporary_of(&without).elements, without.elements);
+    let mut later = without;
+    later.let_in(&firewall.plan().unwrap().0.unwrap());
+    assert_eq!(later.elements.len(), 2);
 }

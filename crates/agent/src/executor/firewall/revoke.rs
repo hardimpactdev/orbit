@@ -1,17 +1,20 @@
 //! Ends the connections that lost their access.
 //!
 //! The table lets every established connection go on, so a change of it takes nothing from those it once let in. After a
-//! confirmed change and after an early release, the agent has the kernel forget the ones that no exposure, operator rule or
-//! other grant admits any more ([`orbit_firewall::conntrack`]). Only what this change closed counts: a grant that ended by
-//! itself, or a closed emergency opening, ends no connection, now or with a later change.
+//! confirmed change and after an early release, the agent has the kernel forget the ones that the change took the access
+//! from and that no exposure, operator rule or other grant admits any more ([`orbit_firewall::conntrack`]). A grant that
+//! ended by itself, or a closed emergency opening, ends no connection, now or with a later change.
 //!
-//! [`Candidates::revoking`] is on record before the access goes, and until its connections are gone. When the kernel fails
-//! at that, or the agent stops in between, the new table stays, the node reports it, and the next start or change goes on.
-//! What the table admitted before is not known by then, so everything counts that it refuses now.
+//! [`Pending`] is on record before the access goes, and until its connections are gone: the table before and after the
+//! change, and from the moment the kernel's connections could be read, those that lost their access, each by its id. When
+//! the kernel fails at that, or the agent stops in between, the new table stays, the node reports it, and the next start,
+//! change or repair goes on with exactly these. One that was let in again meanwhile stays.
 
 use std::net::SocketAddr;
 
+use orbit_firewall::Failure;
 use orbit_firewall::conntrack::{Connections, Flow, refused};
+use orbit_firewall::policy::HostPolicy;
 use orbit_firewall::store::{Live, Netfilter};
 
 use super::*;
@@ -24,90 +27,129 @@ impl<N: Observer + Connections> Kernel for N {}
 /// Both ends of a TCP connection, the node's own first.
 pub(crate) type Ends = (SocketAddr, SocketAddr);
 
-/// What a change that takes access away starts from. None for `before` when an earlier one is unfinished.
-pub(super) struct Revocation {
-    before: Option<Live>,
+/// The access that went, in `firewall/revoking.json` until its connections are gone.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Pending {
+    /// Connections that lost their access.
+    flows: Vec<Flow>,
+    /// Changes that took access away, while the kernel's connections could not be read yet.
+    changes: Vec<Change>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Change {
+    before: Live,
+    /// The table right after it, with everyone in it who was let in for a while since. Those lost nothing by this change.
+    after: Live,
+}
+
+fn text(error: Failure) -> String {
+    error.to_string()
+}
+
+impl<N: Copy> HostFirewall<'_, N> {
+    fn revoking_path(&self) -> PathBuf {
+        Path::new(&self.roles.state).join("firewall/revoking.json")
+    }
+
+    /// Whether connections that lost their access may still run.
+    pub(super) fn is_revoking(&self) -> bool {
+        self.revoking_path().exists()
+    }
 }
 
 impl<N: Kernel + Copy> HostFirewall<'_, N> {
-    /// Records that access is about to go, with the table that still admits it. Taken before the kernel changes.
-    pub(super) fn start_revoking(&self, confirmed: &Stored) -> Result<Revocation, String> {
-        let revocation = self.look_before(confirmed)?;
-        self.record(|candidates| candidates.revoking = true)?;
-        Ok(revocation)
+    /// The table as the kernel holds it now.
+    pub(super) fn live(&self, stored: &Stored) -> Result<Live, String> {
+        let table = self.confirmed_firewall(stored).table;
+        Netfilter::read(&self.netfilter, &table).map_err(text)
     }
 
-    /// The first half of [`Self::start_revoking`], for a change that is not confirmed yet.
-    pub(super) fn look_before(&self, confirmed: &Stored) -> Result<Revocation, String> {
-        let before = if self.candidates()?.revoking {
-            None
-        } else {
-            let table = self.confirmed_firewall(confirmed).table;
-            Some(Netfilter::read(&self.netfilter, &table).map_err(|error| error.to_string())?)
-        };
-        Ok(Revocation { before })
+    /// Records that a change takes away what `before` admits and `after` does not. [`Self::revoke`] ends it.
+    pub(super) fn start_revoking(&self, before: Live, after: Live) -> Result<(), String> {
+        let path = self.revoking_path();
+        let mut pending: Pending = read_json(&path)?.unwrap_or_default();
+        pending.changes.push(Change { before, after });
+        write_json(&path, &pending)
     }
 
-    /// Ends the connections among those that `closed` names which lost their access. Answers why some may still run: the
-    /// table is the new one all the same.
-    pub(super) fn revoke(
-        &self,
-        stored: &Stored,
-        revocation: &Revocation,
-        closed: impl Fn(&Flow) -> bool,
-    ) -> Option<String> {
-        let before = revocation.before.as_ref();
-        let ended = self
-            .end_refused(stored, before, |flow| before.is_none() || closed(flow))
-            .and_then(|()| self.record(|candidates| candidates.revoking = false));
+    /// Ends the connections of every change on record, once `stored` is the confirmed policy and loaded. Answers why some
+    /// may still run: the table is the new one all the same.
+    pub(super) fn revoke(&self, stored: &Stored) -> Option<String> {
+        let path = self.revoking_path();
+        let ended = read_json(&path).and_then(|pending| match pending {
+            Some(pending) => self.end(stored, pending),
+            None => Ok(()),
+        });
         let error = ended.err()?;
-        tracing::warn!(%error, "connections that lost their access may still run; the next change or start tries again");
+        tracing::warn!(%error, "connections that lost their access may still run; the next change, repair or start tries again");
         Some(error)
     }
 
-    /// Goes on with what an earlier change or run left unfinished.
-    pub(super) fn finish_revoking(&self, stored: &Stored) {
-        match self.candidates() {
-            Ok(candidates) if candidates.revoking => {
-                self.revoke(stored, &Revocation { before: None }, |_| true);
+    fn end(&self, stored: &Stored, mut pending: Pending) -> Result<(), String> {
+        let path = self.revoking_path();
+        // On a shared host `ufw` decides, and ends nothing either.
+        if stored.mode == Some(PolicyMode::Enforce) {
+            let firewall = self.confirmed_firewall(stored);
+            if let Err(error) = self.identify(&firewall.policy, &mut pending) {
+                if let Ok((Some(loaded), _)) = firewall.plan() {
+                    for change in &mut pending.changes {
+                        change.after.let_in(&loaded);
+                    }
+                    write_json(&path, &pending)?;
+                }
+                return Err(error);
             }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "cannot read the firewall candidates"),
+            // From here on a connection is known by itself, whatever is let in or ends later.
+            write_json(&path, &pending)?;
+            let ended = self.still_refused(&firewall, pending.flows)?;
+            pending.flows = ended;
+            write_json(&path, &pending)?;
+            tracing::info!(
+                connections = pending.flows.len(),
+                "ending connections that lost their access"
+            );
+            self.netfilter.end(&pending.flows).map_err(text)?;
         }
+        fs::remove_file(&path)
+            .map_err(|error| format!("firewall.store_failed: {}: {error}", path.display()))
     }
 
-    fn end_refused(
-        &self,
-        stored: &Stored,
-        before: Option<&Live>,
-        closed: impl Fn(&Flow) -> bool,
-    ) -> Result<(), String> {
-        // On a shared host `ufw` decides, and ends nothing either.
-        if stored.mode != Some(PolicyMode::Enforce) {
+    /// Turns the changes on record into the connections they took the access from.
+    fn identify(&self, host: &HostPolicy, pending: &mut Pending) -> Result<(), String> {
+        if pending.changes.is_empty() {
             return Ok(());
         }
-        let text = |error: orbit_firewall::Failure| error.to_string();
-        let firewall = self.confirmed_firewall(stored);
-        let now = Netfilter::read(&self.netfilter, &firewall.table).map_err(text)?;
-        let mut flows = self.netfilter.flows().map_err(text)?;
-        flows.retain(closed);
-        if flows.is_empty() {
-            return Ok(());
-        }
+        let flows = self.netfilter.flows().map_err(text)?;
         let mut paths = self.netfilter.paths().map_err(text)?;
-        let mut ended =
-            refused(flows, &firewall.policy, before, &now, &mut *paths).map_err(text)?;
-        if ended.is_empty() {
-            return Ok(());
+        let mut found = Vec::new();
+        for Change { before, after } in &pending.changes {
+            let lost = refused(flows.clone(), host, Some(before), after, &mut *paths);
+            found.extend(lost.map_err(text)?);
         }
-        // The kernel can have taken it up at one of the Hub's packets, and then calls the Hub its client.
-        let hub = (self.to_hub)()?;
-        ended.retain(|flow| !hub.contains(&(flow.addressed, flow.source)));
-        tracing::info!(
-            connections = ended.len(),
-            "ending connections that lost their access"
-        );
-        self.netfilter.end(&ended).map_err(text)
+        for flow in found {
+            if !pending.flows.contains(&flow) {
+                pending.flows.push(flow);
+            }
+        }
+        pending.changes.clear();
+        Ok(())
+    }
+
+    /// Those of `flows` that the loaded table does not let in again, without the agent's own connections to the Hub: the
+    /// kernel can have taken one up at one of the Hub's packets, and then calls the Hub its client.
+    fn still_refused(&self, firewall: &Firewall<N>, flows: Vec<Flow>) -> Result<Vec<Flow>, String> {
+        if flows.is_empty() {
+            return Ok(flows);
+        }
+        let now = Netfilter::read(&self.netfilter, &firewall.table).map_err(text)?;
+        let mut paths = self.netfilter.paths().map_err(text)?;
+        let mut ended = refused(flows, &firewall.policy, None, &now, &mut *paths).map_err(text)?;
+        if !ended.is_empty() {
+            let hub = (self.to_hub)()?;
+            ended.retain(|flow| !hub.contains(&(flow.addressed, flow.source)));
+        }
+        Ok(ended)
     }
 }
 

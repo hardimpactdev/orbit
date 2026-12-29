@@ -72,6 +72,7 @@ fn element(last: u8, port: u16) -> Element {
         key: vec![10, 44, 0, last, 10, 44, 0, 1, 6, 0, 0, 0, high, low, 0, 0],
         packets: Some(3),
         expires_ms: Some(TIMEOUT_MS - 5000),
+        comment: None,
     }
 }
 

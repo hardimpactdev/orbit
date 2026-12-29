@@ -354,7 +354,7 @@ fn nothing_an_operator_or_exposure_allows_opens_strict_ssh_to_another_source() {
         ],
         policy: strict(exposures),
         emergency: None,
-        grants: Vec::new(),
+        grants: Ok(Vec::new()),
     };
     firewall.policy.ssh_ports = vec![22, 2222];
     let (closed, rules) = firewall.plan().unwrap();
@@ -496,7 +496,7 @@ fn an_operators_deny_comes_before_an_exposure() {
         rules: Vec::new(),
         policy: strict(vec![exposure("web", Zone::Wan, Path::Host)]),
         emergency: None,
-        grants: Vec::new(),
+        grants: Ok(Vec::new()),
     };
     let verdict = |firewall: &Firewall<()>| {
         let table = firewall.plan().unwrap().0.unwrap();

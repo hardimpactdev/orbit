@@ -401,7 +401,11 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
             .map_err(|e| invalid(&e))?,
         stale: r.try_get::<i64>(18)? != 0,
         conflict: r.try_get::<i64>(19)? != 0,
-        peer_addresses: json(r, 20)?,
+        peer_addresses: r
+            .try_get::<Option<String>>(20)?
+            .map(|addresses| serde_json::from_str(&addresses))
+            .transpose()
+            .map_err(|e| invalid(&e))?,
     })
 }
 

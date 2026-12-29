@@ -44,7 +44,7 @@
       "    %%> - without an answer within 20 seconds the node loads the former table again and fails with `firewall.unconfirmed`",
       "    Note over N: Save the snapshot<br/>End the connections it admitted",
       "    %%> - only the ones that no exposure, other rule or grant still admits, also to a container's published port. The node's own connection to the Hub is never one of them",
-      "    %%> - when that fails the rule is gone all the same: the node shows the drift `firewall.revoking` and tries again with its next change or start",
+      "    %%> - when that fails the rule is gone all the same: the node shows the drift `firewall.revoking` and tries again with its next change, repair or start, for exactly these connections",
       "  end",
       "  alt removed or already gone",
       "    N-->>GW: Receipt: removed<br/>or rule_absent",

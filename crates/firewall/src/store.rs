@@ -11,15 +11,16 @@ use std::collections::BTreeSet;
 
 use orbit_proto::firewall::Applied;
 pub use orbit_proto::firewall::Report;
+use serde::{Deserialize, Serialize};
 
 use crate::Failure;
 pub use crate::nft::Rule as LiveRule;
-use crate::nft::{Chain, Element, Ruleset, Set};
+use crate::nft::{Chain, Element, Ruleset, Set, SetKind};
 use crate::policy::{self, grants, grants::Grant};
 use crate::rules::{self, FirewallRule, Verdict};
 
 /// What the kernel holds of one table, read back.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Live {
     /// Whether the table exists.
     pub present: bool,
@@ -36,6 +37,59 @@ pub struct Live {
     /// The packets each rule counted since the table was loaded, in the order of `rules`; none for a rule without a
     /// counter. [`matches`] ignores them.
     pub packets: Vec<Option<u64>>,
+}
+
+impl Live {
+    fn is_timed(&self, set: &str) -> bool {
+        let mut sets = self.sets.iter();
+        sets.any(|known| known.name == set && known.kind == SetKind::Timed)
+    }
+
+    /// This table with `grants` open as well.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.input_invalid` for a bad interface name.
+    pub fn with_grants(&self, grants: &[Grant]) -> Result<Self, Failure> {
+        let mut out = self.without_grants(grants)?;
+        out.elements.extend(grants::elements(grants)?);
+        Ok(out)
+    }
+
+    /// This table without `grants`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_grants`].
+    pub fn without_grants(&self, grants: &[Grant]) -> Result<Self, Failure> {
+        let closed = grants::elements(grants)?;
+        let mut out = self.clone();
+        out.elements
+            .retain(|(set, held)| !closed.iter().any(|(of, e)| of == set && e.key == held.key));
+        Ok(out)
+    }
+
+    /// This table with the temporary elements of `other`. A new table carries them all along, so one that is gone by then
+    /// ended by itself.
+    #[must_use]
+    pub fn with_temporary_of(&self, other: &Self) -> Self {
+        let mut out = self.clone();
+        out.elements.retain(|(set, _)| !self.is_timed(set));
+        let theirs = other.elements.iter();
+        out.elements
+            .extend(theirs.filter(|(set, _)| self.is_timed(set)).cloned());
+        out
+    }
+
+    /// Lets in whom a temporary element of `loaded` lets in, beside everyone else.
+    pub fn let_in(&mut self, loaded: &Ruleset) {
+        for (set, element) in &loaded.elements {
+            let mut held = self.elements.iter();
+            if self.is_timed(set) && !held.any(|(of, held)| of == set && held.key == element.key) {
+                self.elements.push((set.clone(), element.clone()));
+            }
+        }
+    }
 }
 
 /// How the store reaches the kernel: the node's netlink in production, a double in the tests.
@@ -86,8 +140,9 @@ pub struct Firewall<N> {
     pub policy: policy::HostPolicy,
     /// What is left of an emergency opening, which every load of the table takes along.
     pub emergency: Option<policy::emergency::Opening>,
-    /// The temporary grants with the time each has left, which every load of the table takes along.
-    pub grants: Vec<Grant>,
+    /// The temporary grants with the time each has left, which every load of the table takes along. When they could not be
+    /// worked out, no table is loaded or compared: without them it would take away what they opened.
+    pub grants: Result<Vec<Grant>, Failure>,
 }
 
 /// How the node's own policy answers a rule an operator adds.
@@ -151,6 +206,10 @@ impl<N> Firewall<N> {
         Ok((self.ruleset()?, rules::order(&self.rules)))
     }
 
+    fn granted(&self) -> Result<Vec<(String, Element)>, Failure> {
+        grants::elements(self.grants.as_ref().map_err(Clone::clone)?)
+    }
+
     /// The table the policy and rules render as; `None` only in [`policy::PolicyMode::Coexist`] with no operator rules
     /// and no Orbit Cluster LAN allow rules.
     fn ruleset(&self) -> Result<Option<Ruleset>, Failure> {
@@ -166,7 +225,7 @@ impl<N> Firewall<N> {
             if let Some(emergency) = &self.emergency {
                 ruleset.elements.extend(emergency.elements()?);
             }
-            ruleset.elements.extend(grants::elements(&self.grants)?);
+            ruleset.elements.extend(self.granted()?);
         }
         Ok(Some(ruleset))
     }
@@ -260,7 +319,7 @@ impl<N: Netfilter> Firewall<N> {
     }
 
     fn place_grants(&self, live: &Live) -> Result<bool, Failure> {
-        let wanted = grants::elements(&self.grants)?;
+        let wanted = self.granted()?;
         let held: Vec<&Element> = live
             .elements
             .iter()
@@ -270,7 +329,7 @@ impl<N: Netfilter> Firewall<N> {
         let add: Vec<Element> = wanted
             .iter()
             .map(|(_, element)| element)
-            .filter(|element| !held.iter().any(|held| lasts_as_long(held, element)))
+            .filter(|element| !held.iter().any(|held| is_same(held, element)))
             .cloned()
             .collect();
         let remove: Vec<Element> = held
@@ -340,15 +399,12 @@ impl<N: Netfilter> Firewall<N> {
     }
 }
 
-/// Whether the kernel's element `held` is `wanted` with the same end. Both count down, and are read a moment apart.
-fn lasts_as_long(held: &Element, wanted: &Element) -> bool {
-    const APART_MS: u64 = 2_000;
+/// Whether the kernel's element `held` is `wanted`, with the same end. The time left says nothing about that: both count
+/// down, and are read a moment apart.
+fn is_same(held: &Element, wanted: &Element) -> bool {
     held.key == wanted.key
-        && match (held.expires_ms, wanted.expires_ms) {
-            (None, None) => true,
-            (Some(held), Some(wanted)) => held.abs_diff(wanted) <= APART_MS,
-            _ => false,
-        }
+        && held.comment == wanted.comment
+        && held.expires_ms.is_some() == wanted.expires_ms.is_some()
 }
 
 /// Chain dump order is immaterial. Rule order within each chain affects packet verdicts.

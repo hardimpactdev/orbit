@@ -676,8 +676,23 @@ fn remove_device(project: &str, container: &str, device: &str) -> Result<(), Act
     .map_err(|f| ActionError::from(incus::incus_error(f)))
 }
 
-/// Attaches the proxy devices of release `sha`'s services and lets the web node reach them. The grants stay unsettled, and
-/// open, until the Hub knows which release the web node serves ([`settle_grants`]).
+/// Lets the web node reach the `services` of release `sha` of Instance `id`. From here on another release may come to serve,
+/// also one without any service. So all grants of the Instance are unsettled, and stay open, until the Hub knows which
+/// release the web node serves ([`settle_grants`]).
+fn open_services(
+    s: &Settings,
+    id: u64,
+    sha: &str,
+    services: &[ExposedService],
+) -> Result<(), ActionError> {
+    grants::unsettle(s, &grant_prefix(id))?;
+    for (owner, tuple) in service_grants(id, sha, services)? {
+        grants::grant(s, &owner, &[tuple], End::Unsettled)?;
+    }
+    Ok(())
+}
+
+/// Attaches the proxy devices of release `sha`'s services and lets the web node reach them ([`open_services`]).
 fn install_exposed_services(
     node: &Node<'_>,
     sha: &str,
@@ -707,10 +722,7 @@ fn install_exposed_services(
         })
         .map_err(incus::incus_error)?;
     }
-    for (owner, tuple) in service_grants(node.id(), sha, services)? {
-        grants::grant(node.s(), &owner, &[tuple], End::Unsettled)?;
-    }
-    Ok(())
+    open_services(node.s(), node.id(), sha, services)
 }
 
 /// Settles the grants of the Instance's worker releases by `live`, the release its web node at `web` really serves. A release that
@@ -1830,6 +1842,36 @@ mod tests {
         let error = split_worker_cutover(&ctx, &params).unwrap_err();
         assert!(error.message().contains("commit"), "{error}");
         assert!(!std::path::Path::new(&ctx.roles.state).exists());
+    }
+
+    /// Also for a release without any service, whose former release may have had some.
+    #[test]
+    fn every_prepared_release_unsettles_the_instances_grants() {
+        let ctx = crate::executor::tests::ctx();
+        let folder = std::path::Path::new(&ctx.roles.state).join("firewall");
+        std::fs::create_dir_all(&folder).unwrap();
+        let grant = |instance: u64| {
+            json!({
+                "source": "10.44.0.2", "destination": "10.44.0.1", "port": 20_000 + instance,
+                "owners": {format!("split-svc:{instance}:aaaaaaaaaaaa:ssr:10.44.0.2"): "settled"},
+            })
+        };
+        let path = folder.join("grants.json");
+        std::fs::write(&path, json!({"grants": [grant(7), grant(70)]}).to_string()).unwrap();
+        open_services(&ctx.roles, 7, &"b".repeat(40), &[]).unwrap();
+        let held: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let ends = |at: usize| {
+            held["grants"][at]["owners"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+        };
+        assert_eq!(
+            (ends(0), ends(1)),
+            (Some(&json!("unsettled")), Some(&json!("settled")))
+        );
+        let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
 
     #[test]

@@ -46,16 +46,17 @@ pub struct Numbered {
     /// The node said it holds something this Hub never sent it. That stands, whatever the node says before or after, until
     /// an operator's converge gives out a higher number.
     pub conflict: bool,
-    /// The node's addresses that `wanted` named for its peers. Its digest leaves them out
-    /// ([`orbit_proto::firewall::Snapshot::digest`]).
-    pub peer_addresses: BTreeSet<Ipv4Addr>,
+    /// The node's addresses that `wanted` named for its peers, none of them while no peer could reach it. Its digest leaves
+    /// them out ([`orbit_proto::firewall::Snapshot::digest`]). None while its agent takes none.
+    pub peer_addresses: Option<BTreeSet<Ipv4Addr>>,
 }
 
 impl Numbered {
     /// Whether `wanted` is the number of this `content`.
     #[must_use]
     pub fn names(&self, content: &Snapshot) -> bool {
-        self.peer_addresses == content.peer_addresses
+        let addresses = self.peer_addresses.iter().flatten();
+        addresses.eq(&content.peer_addresses)
             && self
                 .wanted
                 .is_some_and(|wanted| wanted.digest == content.digest())
@@ -132,7 +133,7 @@ pub enum Lan<'a> {
 /// the change is committed, or with the node's next report, whatever becomes of the VPN's own publication.
 ///
 /// The addresses a node's peers dial depend on what every other node can reach, so each of these changes marks every node
-/// that was given some.
+/// whose agent takes them, also one that nobody could reach so far.
 ///
 /// A change that takes a member away calls this before it does.
 pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
@@ -147,7 +148,7 @@ pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
              SELECT node, cluster_id FROM cluster_nodes UNION SELECT node, cluster_id FROM cluster_departures
          )
          UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND (
-             firewall_peer_addresses != '[]' OR name IN (
+             firewall_peer_addresses IS NOT NULL OR name IN (
                  SELECT node FROM lan WHERE cluster_id = ?1
                      OR cluster_id IN (SELECT cluster_id FROM lan WHERE node = ?2)
                      OR node = ?3
@@ -341,7 +342,7 @@ const FORMER_REVISIONS: i64 = 100;
 pub async fn number(
     node: &str,
     wanted: Applied,
-    peer_addresses: &BTreeSet<Ipv4Addr>,
+    peer_addresses: Option<&BTreeSet<Ipv4Addr>>,
     change: Option<&Change>,
 ) -> Result<()> {
     let revision = i64::try_from(wanted.revision)
@@ -350,7 +351,9 @@ pub async fn number(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| laravel::Error::msg(format!("serialize the firewall change: {e}")))?;
-    let addresses = serde_json::to_string(peer_addresses)
+    let addresses = peer_addresses
+        .map(serde_json::to_string)
+        .transpose()
         .map_err(|e| laravel::Error::msg(format!("serialize the peer addresses: {e}")))?;
     super::transaction(async |_| {
         // The same number comes again with the same content only.

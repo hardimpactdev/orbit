@@ -31,8 +31,17 @@ pub struct Grant {
     pub destination: Ipv4Addr,
     /// The TCP port.
     pub port: NonZeroU16,
-    /// The time until the kernel ends it. None for one that stays.
-    pub left: Option<Duration>,
+    /// When it ends. None for one that stays.
+    pub end: Option<End>,
+}
+
+/// The end of a grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct End {
+    /// In milliseconds since the epoch. The element carries it, since the time it has left counts down.
+    pub at_ms: i64,
+    /// The time until then, after which the kernel ends the grant.
+    pub left: Duration,
 }
 
 impl Grant {
@@ -42,8 +51,8 @@ impl Grant {
             return Err("firewall.input_invalid".into());
         }
         let expires_ms = self
-            .left
-            .map(|left| u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+            .end
+            .map(|end| u64::try_from(end.left.as_millis()).unwrap_or(u64::MAX));
         if expires_ms == Some(0) {
             return Ok(None);
         }
@@ -57,6 +66,7 @@ impl Grant {
             key,
             packets: None,
             expires_ms,
+            comment: self.end.map(|end| format!("until {}", end.at_ms)),
         }))
     }
 }
@@ -116,18 +126,20 @@ mod tests {
 
     #[test]
     fn grant_binds_interface_source_destination_and_port() {
+        let end = |left| Some(End { at_ms: 7, left });
         let grant = Grant {
             interface: "wg0".into(),
             source: [10, 44, 0, 2].into(),
             destination: [10, 44, 0, 1].into(),
             port: NonZeroU16::new(4460).unwrap(),
-            left: Some(Duration::from_secs(9)),
+            end: end(Duration::from_secs(9)),
         };
         let element = grant.element().unwrap().unwrap();
         let mut key = b"wg0".to_vec();
         key.resize(16, 0);
         key.extend([10, 44, 0, 2, 10, 44, 0, 1, 0x11, 0x6c, 0, 0]);
         assert_eq!((&element.key, element.expires_ms), (&key, Some(9000)));
+        assert_eq!(element.comment.as_deref(), Some("until 7"));
         let other = |change: fn(&mut Grant)| {
             let mut other = grant.clone();
             change(&mut other);
@@ -141,8 +153,11 @@ mod tests {
         ] {
             assert_ne!(changed.unwrap().key, element.key);
         }
-        assert_eq!(other(|g| g.left = None).unwrap().expires_ms, None);
-        assert_eq!(other(|g| g.left = Some(Duration::ZERO)), None);
+        assert_eq!(other(|g| g.end = None).unwrap().expires_ms, None);
+        assert_eq!(
+            other(|g| g.end.as_mut().unwrap().left = Duration::ZERO),
+            None
+        );
         let bad = Grant {
             interface: "wg0*".into(),
             ..grant

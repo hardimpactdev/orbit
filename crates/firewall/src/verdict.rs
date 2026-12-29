@@ -299,7 +299,7 @@ mod tests {
             source: [192, 168, 6, 11].into(),
             destination: [192, 168, 6, 10].into(),
             port: 4460.try_into().unwrap(),
-            left: None,
+            end: None,
         };
         let rules = [
             rule(1, rules::Verdict::Allow, "8000:8010", "203.0.113.0/24"),

@@ -571,9 +571,17 @@ impl<'a> Queue<'a> {
             }
         };
         let next = snapshot.applied();
-        if change.is_some() || numbered.stale || numbered.conflict || numbered.wanted != Some(next)
+        // An agent that begins to take the addresses is told apart from then on, also while there are none.
+        let known = self.state.node_states.known_roles(self.node);
+        let takes_addresses = known.supports(FIREWALL_GRANTS_CAPABILITY);
+        let addresses = takes_addresses.then_some(&snapshot.peer_addresses);
+        if change.is_some()
+            || numbered.stale
+            || numbered.conflict
+            || numbered.wanted != Some(next)
+            || numbered.peer_addresses.as_ref() != addresses
         {
-            fdb::number(self.node, next, &snapshot.peer_addresses, change)
+            fdb::number(self.node, next, addresses, change)
                 .await
                 .map_err(db_err)?;
         }

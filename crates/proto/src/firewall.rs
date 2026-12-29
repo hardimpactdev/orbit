@@ -303,9 +303,11 @@ impl FirewallState {
     }
 
     /// Whether the agent has something to do by itself: load the confirmed table again, or try a changed one once. A
-    /// waiting one counts too: it is another change's, which has its turn, or one that a crash left behind.
+    /// waiting one counts too: it is another change's, which has its turn, or one that a crash left behind. So do
+    /// connections that lost their access and may still run.
     pub fn repairs_itself(&self) -> bool {
         self.in_sync != Some(true)
+            || self.revoking
             || matches!(
                 self.unconfirmed,
                 Some(Unconfirmed::Untried | Unconfirmed::Waiting)

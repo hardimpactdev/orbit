@@ -30,7 +30,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::facts::{Moved, Part};
-use super::revoke::Revocation;
+use orbit_firewall::store::Live;
+
 use super::*;
 
 /// What was tried since the node's facts were last confirmed, in `firewall/candidates.json`.
@@ -50,9 +51,6 @@ pub(super) struct Candidates {
     /// The confirmed policy is being saved, in more than one file. `rules.json` comes last and alone counts until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) keeping: bool,
-    /// Access went, and connections it had let in may still run ([`super::revoke`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) revoking: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,13 +450,14 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         next: &Stored,
         tried: Facts,
     ) -> Result<Changed, String> {
+        let _pinned = self.pin_interfaces()?;
         if next.table() == confirmed.table() {
             let loaded = self
                 .load_exactly(next, confirmed, false, None)
                 .and_then(|loaded| self.keep(next).map(|()| loaded))
                 .map_err(|error| self.failed(confirmed, next, error))?;
             self.record(|candidates| candidates.reverted = Some(tried))?;
-            self.finish_revoking(next);
+            self.revoke(next);
             return Ok(loaded);
         }
         let Some(applied) = next.applied() else {
@@ -466,7 +465,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
                 "the Hub confirms a snapshot, and this node has yet to receive one",
             ));
         };
-        let revocation = self.look_before(confirmed)?;
+        let before = self.live(confirmed)?;
         self.record(|candidates| {
             candidates.waiting = Some(Waiting {
                 mode: next.mode.unwrap_or_default(),
@@ -485,7 +484,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         // Nothing but the kernel changed so far.
         let ended = match tried_out {
             Ok(changed) => self
-                .take_on(confirmed, next, changed, until + self.settle, &revocation)
+                .take_on(confirmed, next, changed, until + self.settle, &before)
                 .map_err(|error| {
                     let mode = next.mode.unwrap_or_default();
                     let until = Instant::now() + self.settle;
@@ -518,7 +517,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         next: &Stored,
         changed: bool,
         until: Instant,
-        revocation: &Revocation,
+        before: &Live,
     ) -> Result<Changed, String> {
         let mut added = ClusterLanSync::default();
         // A host that stopped being shared can still have rules left from then.
@@ -529,11 +528,13 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         if !added.stale.is_empty() {
             self.start_cleaning(confirmed)?;
         }
-        self.record(|candidates| candidates.revoking = true)?;
+        // The kernel holds `next`, so nobody comes in by the former table any more.
+        let after = self.live(next)?;
+        self.start_revoking(before.with_temporary_of(&after), after)?;
         self.keep(next)?;
         let mut changed = self.clean(added, confirmed, Some(until))?;
         // The new policy is saved. Connections that cannot be ended yet are no reason to give it up.
-        if let Some(error) = self.revoke(next, revocation, |_| true) {
+        if let Some(error) = self.revoke(next) {
             let what = "connections that lost their access may still run";
             changed.diagnostics.push(format!("{what}: {error}"));
         }
@@ -593,7 +594,9 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         }
         // Before its first snapshot the node has nothing the Hub could confirm.
         if settled.is_none() || confirmed.revision == 0 {
-            return self.load_confirmed(&confirmed).map(drop);
+            self.load_confirmed(&confirmed)?;
+            self.revoke(&confirmed);
+            return Ok(());
         }
         self.change(&Sent::Nothing, mode, Part::New).map(drop)
     }
@@ -631,6 +634,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         done.and_then(|done| {
             self.keep(&next)?;
             self.record(|candidates| candidates.reverted = Some(tried))?;
+            self.revoke(&next);
             Ok(done)
         })
         .map_err(|error| self.failed(&confirmed, &next, error))

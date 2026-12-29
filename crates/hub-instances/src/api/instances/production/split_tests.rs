@@ -46,6 +46,10 @@ enum SplitWebFailure {
 struct SplitFakeConfig {
     web_failure: SplitWebFailure,
     fail_worker_activate_commit: Option<String>,
+    /// How many of the next settlements get lost.
+    lost_settlements: usize,
+    /// How many of the next reads of the web node fail once a settlement got lost.
+    failed_readbacks: usize,
 }
 
 #[derive(Default)]
@@ -180,6 +184,10 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
                         "aborted": true,
                         "restored": st.worker_live,
                     })),
+                    "settle_grants" if st.config.lost_settlements > 0 => {
+                        st.config.lost_settlements -= 1;
+                        Err(orbit_proto::ActionError::from("the worker did not answer"))
+                    }
                     "settle_grants" => Ok(json!({"settled": params["live"]})),
                     other => Err(orbit_proto::ActionError::from(format!(
                         "unexpected cutover phase {other}"
@@ -250,6 +258,10 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
                         "exposed_services": exposed,
                     }))
                 } else {
+                    if st.config.lost_settlements == 0 && st.config.failed_readbacks > 0 {
+                        st.config.failed_readbacks -= 1;
+                        return Err(orbit_proto::ActionError::from("web readback timed out"));
+                    }
                     if st.web_unreachable_now {
                         return Err(orbit_proto::ActionError::from("web readback timed out"));
                     }
@@ -1700,4 +1712,55 @@ async fn an_interrupted_deploy_is_settled_after_a_hub_restart(app: Application) 
     // An Instance that is gone serves nothing.
     reports(id + 1000);
     assert_eq!(settled(3).await, Value::Null);
+}
+
+fn split_lost_settlement_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
+                make_split_agent_with(SplitFakeConfig {
+                    lost_settlements: 1,
+                    failed_readbacks: 1,
+                    ..Default::default()
+                }),
+            ),
+        );
+    })
+}
+
+/// The order after a release gets lost, and the web node is away for one report. The worker goes on reporting every 25
+/// seconds, more often than the Hub tries.
+#[laravel::test(app = split_lost_settlement_app)]
+async fn steady_reports_settle_a_lost_order_once_the_web_node_is_back(app: Application) {
+    use crate::operations::production::settle_reported_at;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+    keeps_grants(&s, "worker");
+    let id = setup_split_instance().await;
+    // This release has no service at all, so the worker has nothing new that waits for the Hub.
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    assert_eq!(settlements(agent).len(), 1, "sent, and lost");
+
+    let reads = || {
+        let runs = agent.runs();
+        find_runs(&runs, "web", action::INSTANCE_RELEASE_READ).len()
+    };
+    let start = std::time::Instant::now();
+    let (first, instance) = (reads(), u64::try_from(id).unwrap());
+    let mut tries = Vec::new();
+    for report in 0..7 {
+        let now = start + std::time::Duration::from_secs(report * 25);
+        settle_reported_at(&s, "worker", [instance].into(), now);
+        // Its work ends before the next report comes.
+        let key = crate::locks::Key::new(crate::locks::ResourceKind::Instance, id.to_string());
+        let wait = Some(std::time::Duration::from_secs(10));
+        drop(s.locks.claim([key], wait).await.unwrap());
+        tries.push((reads() - first, settlements(agent).len() - 1));
+    }
+    // Tried at 0 s, when the web node is away, then at 75 s, the first report a minute later, and at 150 s.
+    let expected = [(1, 0), (1, 0), (1, 0), (2, 1), (2, 1), (2, 1), (3, 2)];
+    assert_eq!(tries, expected);
+    assert_eq!(settlements(agent).pop().unwrap().0, COMMIT_1);
 }

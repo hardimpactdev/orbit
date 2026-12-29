@@ -22,6 +22,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -412,6 +413,8 @@ struct HostFirewall<'a, N> {
     sync_ufw_cluster_lan: SyncUfw,
     zones: ReadZones,
     holder: Holder,
+    /// What [`Self::pin_interfaces`] looked up for the change that runs.
+    pinned: Mutex<grants::Interfaces>,
     /// Reads the agent's own connections to the Hub, which no change may end.
     to_hub: &'a (dyn Fn() -> Result<BTreeSet<Ends>, String> + Sync),
     /// Answers once the Hub confirmed the snapshot of the loaded table over a new connection, or when its time is over.
@@ -434,6 +437,7 @@ impl<'a, N> HostFirewall<'a, N> {
             sync_ufw_cluster_lan: orbit_firewall::ufw_shim::sync_cluster_lan,
             zones: orbit_firewall::netread::zones,
             holder: |ip| orbit_firewall::netread::ipv4_address_owner(ip, ""),
+            pinned: Mutex::default(),
             to_hub: &revoke::to_hub,
             confirm: &confirm::ask,
             limit: orbit_proto::firewall::confirm::LIMIT,
@@ -808,7 +812,7 @@ impl<N: Copy> HostFirewall<'_, N> {
                 Err(error) => tracing::warn!(%error, "cannot read the LAN database policy"),
             }
         }
-        let grants = if policy.mode == PolicyMode::Enforce {
+        let held = if policy.mode == PolicyMode::Enforce {
             self.held_grants().unwrap_or_else(|error| {
                 tracing::warn!(%error, "cannot read the temporary grants");
                 grants::Held::default()
@@ -822,7 +826,7 @@ impl<N: Copy> HostFirewall<'_, N> {
             rules: stored.rules.clone(),
             policy,
             emergency: self.opening(),
-            grants: self.grants(&grants),
+            grants: self.grants(&held),
         }
     }
 
@@ -924,10 +928,10 @@ impl<N: Copy> HostFirewall<'_, N> {
         if mode == PolicyMode::Enforce {
             fw.grants = self.grants(&held);
         }
-        let grants = fw.grants.iter().map(|grant| {
-            let left = grant
-                .left
-                .map_or("stays".into(), |left| format!("{}s left", left.as_secs()));
+        let grants = fw.grants.iter().flatten().map(|grant| {
+            let left = grant.end.map_or("stays".into(), |end| {
+                format!("{}s left", end.left.as_secs())
+            });
             let (interface, source) = (&grant.interface, grant.source);
             let (destination, port) = (grant.destination, grant.port);
             format!("{interface} {source} -> {destination}:{port}/tcp ({left})")
@@ -1062,6 +1066,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             sync_ufw_cluster_lan: self.sync_ufw_cluster_lan,
             zones: self.zones,
             holder: self.holder,
+            pinned: Mutex::default(),
             to_hub: self.to_hub,
             confirm: self.confirm,
             limit: self.limit,
@@ -1074,7 +1079,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             }
             // Rules that `ufw` does not delete must not keep the agent from starting: it reports them and goes on.
             let loaded = host.hold(&confirmed)?;
-            host.finish_revoking(&confirmed);
+            host.revoke(&confirmed);
             Ok(loaded.changed)
         };
         let changed = load(&base)?;
@@ -1250,7 +1255,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             unconfirmed: self.standing(&stored, detected.unwrap_or(mode)),
             emergency_open,
             unsettled: self.held_grants()?.unsettled(),
-            revoking: self.candidates()?.revoking,
+            revoking: self.is_revoking(),
         }))
     }
 
@@ -1281,10 +1286,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             Some(listener) => records.insert(slug.to_owned(), listener),
             None => records.remove(slug),
         };
-        let revocation = match listener {
-            None if mode == PolicyMode::Enforce => Some(self.start_revoking(&stored)?),
-            _ => None,
-        };
+        let before = self.live(&stored)?;
         let mut firewall = self.confirmed_firewall(&stored);
         let previous = std::mem::take(&mut firewall.policy.lan_databases);
         if mode == PolicyMode::Enforce {
@@ -1294,6 +1296,10 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
                 .extend(records.values().copied().collect::<BTreeSet<_>>());
         }
         firewall.sync().map_err(|error| error.to_string())?;
+        if listener.is_none() && mode == PolicyMode::Enforce {
+            let after = self.live(&stored)?;
+            self.start_revoking(before.with_temporary_of(&after), after)?;
+        }
         let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
         let saved = orbit_host::file_publish(
             &self.lan_databases_path(),
@@ -1310,9 +1316,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             })?;
             return Err(format!("save LAN database policy: {error}"));
         }
-        if let Some(revocation) = revocation {
-            self.revoke(&stored, &revocation, |_| true);
-        }
+        self.revoke(&stored);
         Ok(listener)
     }
 }
@@ -1547,12 +1551,13 @@ fn as_root(
 }
 
 /// The files whose change is news about the firewall, for the observer.
-pub(crate) fn watched(roles: &roles::Settings) -> [String; 4] {
+pub(crate) fn watched(roles: &roles::Settings) -> [String; 5] {
     [
         "rules.json",
         "candidates.json",
         "emergency.json",
         "grants.json",
+        "revoking.json",
     ]
     .map(|name| format!("{}/firewall/{name}", roles.state))
 }
@@ -1769,6 +1774,8 @@ pub(crate) mod tests {
         /// The connections that run.
         pub(super) flows: Shared<Vec<Flow>>,
         pub(super) fail_end: Shared<bool>,
+        pub(super) fail_flows: Shared<bool>,
+        pub(super) holder: Holder,
         /// The agent's own connections to its Hub.
         pub(super) to_hub: Box<dyn Fn() -> Result<BTreeSet<Ends>, String> + Send + Sync>,
         pub(super) fail_replace: Shared<bool>,
@@ -1873,6 +1880,9 @@ pub(crate) mod tests {
 
     impl Connections for &TestKernel {
         fn flows(&self) -> Result<Vec<Flow>, Failure> {
+            if self.fail_flows.get() {
+                return Err(Failure::from("firewall.read_failed"));
+            }
             Ok(self.flows.borrow().clone())
         }
 
@@ -1889,6 +1899,26 @@ pub(crate) mod tests {
             self.flows.borrow_mut().retain(|flow| !flows.contains(flow));
             Ok(())
         }
+    }
+
+    /// What the Hub sends the node this test runs on, whose kernel takes it for real.
+    pub(crate) fn send_for_real(roles: &roles::Settings, snapshot: Snapshot) {
+        let host = HostFirewall {
+            confirm: &|_, _| Ok(()),
+            ..HostFirewall::system_with(roles, NodeNetfilter, None)
+        };
+        host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+        host.apply_snapshot(&only(snapshot)).unwrap();
+    }
+
+    /// Ends for real what `owner` was granted.
+    pub(crate) fn release_for_real(roles: &roles::Settings, owner: &str) {
+        let host = HostFirewall {
+            to_hub: &|| Ok(BTreeSet::new()),
+            ..HostFirewall::system_with(roles, NodeNetfilter, None)
+        };
+        host.release_grants(|name| name == owner).unwrap();
+        assert!(!host.is_revoking());
     }
 
     /// The addresses of a test node: on `wg0`, on its LAN and public.
@@ -1951,6 +1981,8 @@ pub(crate) mod tests {
                 changes: Shared::default(),
                 flows: Shared::default(),
                 fail_end: Shared::default(),
+                fail_flows: Shared::default(),
+                holder,
                 to_hub: Box::new(|| Ok(BTreeSet::new())),
                 fail_replace: Shared::default(),
                 fail_read: Shared::default(),
@@ -1989,7 +2021,8 @@ pub(crate) mod tests {
                 process_ports_ready: |_| false,
                 sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
                 zones: |_| panic!("only strict access needs zones"),
-                holder,
+                holder: self.holder,
+                pinned: Mutex::default(),
                 to_hub: &*self.to_hub,
                 confirm: &*self.confirm,
                 limit: orbit_proto::firewall::confirm::LIMIT,
@@ -2143,7 +2176,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn snapshot(
+    pub(in crate::executor) fn snapshot(
         revision: u64,
         rules: Vec<FirewallRule>,
         cluster_lan: Vec<ClusterLanAllow>,
@@ -2191,6 +2224,7 @@ pub(crate) mod tests {
             key: vec![10, 44, 0, 2, 10, 44, 0, 1, 6, 0, 0, 0, 0x1f, 0x90, 0, 0],
             packets: Some(1),
             expires_ms: Some(1000),
+            comment: None,
         };
         ("host_flows", element)
     }
@@ -3098,6 +3132,7 @@ pub(crate) mod tests {
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             zones: |_| panic!("only strict access needs zones"),
             holder,
+            pinned: Mutex::default(),
             to_hub: &|| panic!("a preview ends nothing"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
@@ -3166,6 +3201,7 @@ pub(crate) mod tests {
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             zones: |_| panic!("only strict access needs zones"),
             holder,
+            pinned: Mutex::default(),
             to_hub: &|| panic!("a preview ends nothing"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
@@ -3233,6 +3269,7 @@ pub(crate) mod tests {
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             zones: |_| panic!("only strict access needs zones"),
             holder,
+            pinned: Mutex::default(),
             to_hub: &|| panic!("a preview ends nothing"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
@@ -3324,6 +3361,7 @@ pub(crate) mod tests {
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             zones: |_| panic!("only strict access needs zones"),
             holder,
+            pinned: Mutex::default(),
             to_hub: &|| panic!("a preview ends nothing"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,
@@ -3450,6 +3488,7 @@ pub(crate) mod tests {
             sync_ufw_cluster_lan: |_, _, _, _| Ok(ClusterLanSync::default()),
             zones: |_| panic!("only strict access needs zones"),
             holder,
+            pinned: Mutex::default(),
             to_hub: &|| panic!("a preview ends nothing"),
             confirm: &|_, _| panic!("a preview asks nobody"),
             limit: std::time::Duration::ZERO,

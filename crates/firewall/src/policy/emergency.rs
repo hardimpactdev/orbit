@@ -43,6 +43,7 @@ impl Opening {
                 key,
                 packets: None,
                 expires_ms: Some(left),
+                comment: None,
             };
             (set.to_owned(), element)
         };

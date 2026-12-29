@@ -9,6 +9,8 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 
+use serde::{Deserialize, Serialize};
+
 use crate::Failure;
 use crate::nl::{self, Writer};
 use crate::policy::{HostPolicy, Protocol};
@@ -41,7 +43,7 @@ const EXPECTED: u32 = 1;
 const DST_NAT: u32 = 1 << 5;
 
 /// One TCP or UDP connection the kernel tracks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flow {
     /// TCP or UDP.
     pub protocol: Protocol,

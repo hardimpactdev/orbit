@@ -63,7 +63,7 @@ fn two_owners_of_one_tuple_keep_it_until_the_last_leaves() {
     host.release_grants(|owner| owner == "bulk:two").unwrap();
     assert_eq!(open(&kernel), []);
     assert!(kernel.flows.borrow().is_empty(), "nobody needs it any more");
-    assert!(!host.candidates().unwrap().revoking);
+    assert!(!host.is_revoking());
 }
 
 /// Whoever ended by itself released nothing, whatever is said about it later.
@@ -105,6 +105,184 @@ fn a_grant_that_ended_by_itself_ends_no_connection() {
     assert_eq!(*kernel.flows.borrow(), running);
 }
 
+/// The kernel holds each deadline to the owner that needs it longest, also when they are a second apart.
+#[test]
+fn a_tuple_ends_with_its_latest_owner_to_the_second() {
+    let now = Utc::now();
+    let [sooner, later] = [600, 601].map(|s| End::Until(now + chrono::TimeDelta::seconds(s)));
+    for (first, second) in [(sooner, later), (later, sooner)] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = enforced(&kernel, &roles);
+        let shared = tuple([192, 168, 6, 11], LAN, 4460);
+        host.grant("bulk:first", &[shared], first).unwrap();
+        host.grant("bulk:second", &[shared], second).unwrap();
+        assert_eq!(open(&kernel), [(shared, Some(601))]);
+        // Nothing changes while the end does not.
+        let changes = kernel.changes.get();
+        std::thread::sleep(Duration::from_millis(20));
+        host.grant("bulk:second", &[shared], second).unwrap();
+        host.reload().unwrap();
+        assert_eq!(kernel.changes.get(), changes);
+        let latest = if first == later {
+            "bulk:first"
+        } else {
+            "bulk:second"
+        };
+        host.release_grants(|owner| owner == latest).unwrap();
+        assert_eq!(open(&kernel), [(shared, Some(600))]);
+        assert_eq!(kernel.changes.get(), changes + 1);
+    }
+}
+
+/// A new address of the node is no early release. Only new connections to the former one stop.
+#[test]
+fn a_transfer_goes_on_when_the_nodes_address_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    let peer = [192, 168, 6, 11];
+    let [former, new] = [LAN, OWN[2].into()].map(|own| tuple(peer, own, 4460));
+    let running = to_host("192.168.6.11:50000", "192.168.6.10:4460");
+    let offer = |tuple| host.grant("bulk:one", &[tuple], until(600)).unwrap();
+    let change = |revision| {
+        let next = snapshot(revision, vec![deny(revision, "25")], Vec::new());
+        host.apply_snapshot(&only(next)).unwrap();
+    };
+    for release in [false, true] {
+        offer(former);
+        kernel.flows.set(vec![running.clone()]);
+        offer(new);
+        assert_eq!(
+            open(&kernel),
+            [(new, Some(600))],
+            "nobody new at the former address"
+        );
+        assert!(!host.is_revoking());
+        change(if release { 3 } else { 2 });
+        host.release_grants(|owner| owner == "bulk:other").unwrap();
+        kernel
+            .host(&roles)
+            .restore(|| panic!("the mode is known"))
+            .unwrap();
+        assert_eq!(*kernel.flows.borrow(), std::slice::from_ref(&running));
+        if release {
+            // Its owner is done with all of it, the former address included.
+            host.release_grants(|owner| owner == "bulk:one").unwrap();
+            assert!(kernel.flows.borrow().is_empty() && open(&kernel).is_empty());
+        }
+        // Back at the former address it is let in there again.
+        offer(former);
+        assert_eq!(open(&kernel), [(former, Some(600))]);
+    }
+}
+
+fn unreadable(_: Ipv4Addr) -> Result<Option<String>, orbit_firewall::Failure> {
+    Err(orbit_firewall::Failure::new(
+        "network.read_failed",
+        "try again",
+    ))
+}
+
+/// Not to know which interface holds an address is not the same as that none does.
+#[test]
+fn a_failed_interface_lookup_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    let [one, two] = [11, 12].map(|last| tuple([192, 168, 6, last], LAN, 4460));
+    host.grant("bulk:one", &[one], until(600)).unwrap();
+    let blind = HostFirewall {
+        holder: unreadable,
+        ..kernel.host(&roles)
+    };
+    let next = only(snapshot(2, vec![deny(9, "25")], Vec::new()));
+    let before = (kernel.ruleset(), fs::read(host.grants_path()).unwrap());
+    let unread = |error: String| assert!(error.contains("network.read_failed"), "{error}");
+    unread(blind.grant("bulk:two", &[two], until(600)).unwrap_err());
+    unread(blind.release_grants(|_| true).unwrap_err());
+    unread(blind.apply_snapshot(&next).unwrap_err().to_string());
+    unread(blind.reload().unwrap_err());
+    assert_eq!(
+        (kernel.ruleset(), fs::read(host.grants_path()).unwrap()),
+        before
+    );
+    assert_eq!(
+        blind.look(None).unwrap().unwrap().in_sync,
+        None,
+        "nobody can tell"
+    );
+
+    // The next try finds the address.
+    host.grant("bulk:two", &[two], until(600)).unwrap();
+    host.apply_snapshot(&next).unwrap();
+    assert_eq!(open(&kernel), [(one, Some(600)), (two, Some(600))]);
+}
+
+/// An address that no interface holds yet gets its grant once one does, and holds up no other meanwhile.
+#[test]
+fn an_absent_address_gets_its_grant_when_it_comes_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let host = enforced(&kernel, &roles);
+    let peer = [192, 168, 6, 11];
+    let [here, absent] = [LAN, Ipv4Addr::new(203, 0, 113, 1)].map(|own| tuple(peer, own, 4460));
+    host.grant("bulk:one", &[here, absent], until(600)).unwrap();
+    assert_eq!(open(&kernel), [(here, Some(600))]);
+    kernel.reboot();
+    kernel
+        .host(&roles)
+        .restore(|| panic!("the mode is known"))
+        .unwrap();
+    assert_eq!(open(&kernel), [(here, Some(600))]);
+    let up = HostFirewall {
+        holder: |_| Ok(Some("eth0".into())),
+        ..kernel.host(&roles)
+    };
+    let replaces = kernel.replaces.get();
+    up.reload().unwrap();
+    assert_eq!(open(&kernel), [(here, Some(600)), (absent, Some(600))]);
+    assert_eq!(kernel.replaces.get(), replaces);
+}
+
+/// Once a changed table is loaded, it can be put back whatever the node's network answers by then.
+#[test]
+fn a_table_is_put_back_with_its_grants_when_the_lookup_fails_meanwhile() {
+    static LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn once(_: Ipv4Addr) -> Result<Option<String>, orbit_firewall::Failure> {
+        match LOOKUPS.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(Some("eth0".into())),
+            _ => unreadable(LAN),
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::confirmed_by(|_| Err("no answer".into()));
+    let host = enforced(&kernel, &roles);
+    let peer = tuple([192, 168, 6, 11], LAN, 4460);
+    host.grant("bulk:one", &[peer], until(600)).unwrap();
+    let table = |kernel: &TestKernel| kernel.ruleset().rules;
+    let before = table(&kernel);
+    let once = HostFirewall {
+        holder: once,
+        ..kernel.host(&roles)
+    };
+    let next = only(snapshot(2, vec![deny(9, "25")], Vec::new()));
+    let error = once.apply_snapshot(&next).unwrap_err().to_string();
+    assert!(
+        error.contains("firewall.unconfirmed") && !error.contains("restore"),
+        "{error}"
+    );
+    assert_eq!(
+        (table(&kernel), open(&kernel)),
+        (before, vec![(peer, Some(600))])
+    );
+}
+
 #[test]
 fn grant_change_does_not_replace_the_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -121,9 +299,10 @@ fn grant_change_does_not_replace_the_table() {
     let lan = tuple([192, 168, 6, 11], LAN, 4460);
     let wireguard = tuple([10, 44, 0, 2], WIREGUARD, 4460);
     let missing = tuple([10, 44, 0, 2], Ipv4Addr::new(203, 0, 113, 1), 4460);
+    let end = until(600);
     let grant = |owner: &'static str, tuples: Vec<Tuple>| {
         let host = kernel.host(&roles);
-        move || host.grant(owner, &tuples, until(600)).unwrap()
+        move || host.grant(owner, &tuples, end).unwrap()
     };
     assert_eq!(changed(&grant("bulk:one", vec![lan])), 1);
     assert_eq!(changed(&grant("bulk:one", vec![lan])), 0, "a repeat");
@@ -292,7 +471,9 @@ fn services(port: u16, web: [u8; 4]) -> Vec<ExposedService> {
     ]
 }
 
+/// What the worker does with the firewall when it prepares release `sha`.
 fn prepare(host: &HostFirewall<'_, &TestKernel>, sha: &str, services: &[ExposedService]) {
+    host.unsettle_grants(&split::grant_prefix(7)).unwrap();
     for (owner, tuple) in split::service_grants(7, sha, services).unwrap() {
         host.grant(&owner, &[tuple], End::Unsettled).unwrap();
     }
@@ -387,9 +568,10 @@ fn settled_live_release_grant_is_permanent() {
         assert_eq!(unsettled(&host), [70], "another Instance's is not touched");
         assert_eq!(*kernel.flows.borrow(), std::slice::from_ref(&to_next));
     }
-    // A late repeat of the prepare order does not make it unsettled again.
+    // A late repeat of the prepare order opens nothing new. It only has the Hub settle once more.
     prepare(&host, NEXT, &next);
-    assert_eq!(unsettled(&host), [70]);
+    assert_eq!(unsettled(&host), [7, 70]);
+    assert_eq!(served(&kernel, WEB), [20_085, 20_091, 24_085]);
 
     // A rollback opens the retained release beside the live one, and the settlement turns them round.
     prepare(&host, FORMER, &former);
@@ -417,6 +599,42 @@ fn an_abandoned_candidate_loses_its_grant_once_the_hub_settles_it() {
     settle(&host, None);
     assert!(served(&kernel, WEB).is_empty());
     assert!(unsettled(&host).is_empty() && kernel.owners(&roles).is_empty());
+}
+
+/// A release without any service has no grant that could wait for the Hub. The former one's do.
+#[test]
+fn the_last_service_that_goes_is_settled_after_a_lost_order_and_a_restart() {
+    for switched in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = enforced(&kernel, &roles);
+        let former = services(20_084, WEB);
+        prepare(&host, FORMER, &former);
+        settle(&host, Some((FORMER, Some(&former))));
+        assert!(unsettled(&host).is_empty());
+        let changes = kernel.changes.get();
+        prepare(&host, NEXT, &[]);
+        assert_eq!(kernel.changes.get(), changes, "they stay as they are");
+        // The Hub's order is lost, and the worker restarts.
+        kernel.reboot();
+        kernel
+            .host(&roles)
+            .restore(|| panic!("the mode is known"))
+            .unwrap();
+        assert_eq!(
+            (served(&kernel, WEB), unsettled(&host)),
+            (vec![20_084, 24_084], vec![7])
+        );
+        if switched {
+            settle(&host, Some((NEXT, Some(&[]))));
+            assert!(served(&kernel, WEB).is_empty());
+        } else {
+            settle(&host, Some((FORMER, Some(&former))));
+            assert_eq!(served(&kernel, WEB), [20_084, 24_084]);
+        }
+        assert!(unsettled(&host).is_empty());
+    }
 }
 
 #[test]
@@ -648,6 +866,109 @@ fn an_interrupted_deletion_finishes_after_a_restart() {
                 .unwrap();
         }
         assert!(kernel.flows.borrow().is_empty() && !revoking());
+    }
+}
+
+/// What failed is tried again for exactly the connections that lost their access. One whose grant ended by itself before,
+/// or meanwhile, goes on, and so does one that is let in again.
+#[test]
+fn a_retry_ends_only_what_the_failed_change_revoked() {
+    let allow = |id, port: &str| FirewallRule {
+        action: orbit_proto::firewall::Verdict::Allow,
+        ..deny(id, port)
+    };
+    for (unread, by_change) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = enforced(&kernel, &roles);
+        let send = |revision, rules| {
+            let next = only(snapshot(revision, rules, Vec::new()));
+            host.apply_snapshot(&next).unwrap()
+        };
+        let peer = |last| tuple([192, 168, 6, last], LAN, 4460);
+        let from = |last: u8| to_host(&format!("192.168.6.{last}:50000"), "192.168.6.10:4460");
+        let visit = |port: u16| to_host("198.51.100.9:50000", &format!("192.0.2.1:{port}"));
+        send(2, vec![allow(1, "8000"), allow(2, "8001")]);
+        // The first ends before the change, and the second between the failure and the retry.
+        host.grant("bulk:before", &[peer(21)], until(1)).unwrap();
+        host.grant("bulk:meanwhile", &[peer(22)], until(2)).unwrap();
+        host.grant("bulk:released", &[peer(23)], until(600))
+            .unwrap();
+        kernel
+            .flows
+            .set(vec![from(21), from(22), from(23), visit(8000), visit(8001)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        let failing = if unread {
+            &kernel.fail_flows
+        } else {
+            &kernel.fail_end
+        };
+        failing.set(true);
+        send(3, Vec::new());
+        host.release_grants(|owner| owner == "bulk:released")
+            .unwrap();
+        // Let in after the failure, and ended by itself before the retry.
+        host.grant("bulk:since", &[peer(24)], until(1)).unwrap();
+        kernel.flows.borrow_mut().push(from(24));
+        assert!(host.is_revoking() && kernel.flows.borrow().len() == 6);
+        std::thread::sleep(Duration::from_millis(1100));
+        // The kernel took the ended ones out.
+        let mut table = kernel.ruleset();
+        table.elements.clear();
+        kernel.table.replace(Some(table));
+
+        failing.set(false);
+        if by_change {
+            send(4, vec![allow(2, "8001")]);
+            assert_eq!(
+                *kernel.flows.borrow(),
+                [from(21), from(22), visit(8001), from(24)],
+                "unread: {unread}"
+            );
+        } else {
+            kernel
+                .host(&roles)
+                .restore(|| panic!("the mode is known"))
+                .unwrap();
+            assert_eq!(
+                *kernel.flows.borrow(),
+                [from(21), from(22), from(24)],
+                "unread: {unread}"
+            );
+        }
+        assert!(!host.is_revoking());
+        assert_eq!(host.held().unwrap().revision, if by_change { 4 } else { 3 });
+    }
+}
+
+/// Any change goes on with what an earlier one left, also one that only opens something. So does the agent's upkeep.
+#[test]
+fn a_new_grant_or_a_repair_finishes_an_earlier_deletion() {
+    for by_grant in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = enforced(&kernel, &roles);
+        let [gone, new] = [11, 12].map(|last| tuple([192, 168, 6, last], LAN, 4460));
+        host.grant("bulk:one", &[gone], until(600)).unwrap();
+        kernel
+            .flows
+            .set(vec![to_host("192.168.6.11:50000", "192.168.6.10:4460")]);
+        kernel.fail_end.set(true);
+        host.release_grants(|_| true).unwrap();
+        let state = || host.look(None).unwrap().unwrap();
+        assert!(state().revoking && state().repairs_itself());
+        kernel.fail_end.set(false);
+        let replaces = kernel.replaces.get();
+        if by_grant {
+            host.grant("bulk:two", &[new], until(600)).unwrap();
+            assert_eq!(open(&kernel), [(new, Some(600))]);
+        } else {
+            host.repair(|| Some(PolicyMode::Enforce)).unwrap();
+        }
+        assert!(kernel.flows.borrow().is_empty() && !state().revoking);
+        assert_eq!(kernel.replaces.get(), replaces);
     }
 }
 
