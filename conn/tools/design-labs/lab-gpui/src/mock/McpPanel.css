@@ -323,45 +323,61 @@
 .mcp-call-body > :is(p, details, .mcp-notice):not(.name-value-empty) {
   margin: 4px 8px;
 }
-/* The name has a fixed share, so the dividers line up; its type gives way first. */
+/* The name has a fixed share, so the dividers line up. A type without room wraps out of sight before the name is
+   shortened; the tooltip has it too. */
 .mcp-argument-name {
   display: flex;
+  box-sizing: border-box;
   flex: 0 0 40%;
+  flex-wrap: wrap;
+  align-content: flex-start;
   align-items: baseline;
-  gap: 6px;
+  gap: 8px 6px;
   min-width: 0;
+  height: calc(var(--bar-control) - 2px);
+  padding-top: 3.5px;
+  overflow: hidden;
+  line-height: 20px;
   white-space: nowrap;
 }
-.mcp-argument-name > code {
-  flex: none;
-  max-width: calc(100% - 12px);
+.mcp-argument-name > span {
+  display: flex;
+  min-width: 0;
+}
+.mcp-argument-name code {
   overflow: hidden;
+  font: 12px/20px "SF Mono", ui-monospace, Menlo, monospace;
   text-overflow: ellipsis;
 }
 .mcp-argument-name > small {
-  min-width: 0;
-  overflow: hidden;
+  flex: none;
   color: var(--muted);
   font-size: 12px;
-  text-overflow: ellipsis;
+  /* Lower than the name's line, so that the name's place does not depend on it. */
+  line-height: 14px;
 }
 .mcp-required {
   flex: none;
-  margin-left: -4px;
+  margin-left: 2px;
   color: var(--native-errorForeground);
 }
 .mcp-argument-box:has(> textarea:focus) {
   outline: 1px solid var(--native-focus);
 }
+/* Name, type and what is typed stand on one baseline; what is no text, in the middle of the container. */
+.mcp-argument-box.mcp-argument-box {
+  align-items: baseline;
+}
+.mcp-argument-box > :is(.panel-bar-divider, .lab-checkbox, .mcp-choice) {
+  align-self: center;
+}
 /* Three rows and more: the name and the divider stay at the first. */
-.mcp-argument-box[data-tall] {
+.mcp-argument-box.mcp-argument-box[data-tall] {
   align-items: flex-start;
   height: auto;
 }
-.mcp-argument-box[data-tall] > .mcp-argument-name {
-  margin-top: 4px;
-}
 .mcp-argument-box[data-tall] > .panel-bar-divider {
+  align-self: flex-start;
   margin-top: 6px;
 }
 .mcp-argument-box > textarea[class] {
@@ -371,7 +387,7 @@
   width: 0;
   min-height: calc(3 * 18px + 8px);
   max-height: calc(12 * 18px + 8px);
-  padding: 4px 8px 4px 0;
+  padding: 4.5px 8px 3.5px 0;
   border: 0;
   outline: 0;
   resize: none;
@@ -400,7 +416,7 @@
   min-width: 0;
   height: var(--control-inner);
   margin-left: -6px;
-  padding: 0 6px;
+  padding: 1px 6px 0;
   border-radius: var(--control-inner-corner);
   font: 12px/20px "SF Mono", ui-monospace, Menlo, monospace;
   text-align: left;
@@ -463,24 +479,10 @@
   color: var(--ink);
 }
 .mcp-lab .mcp-server > label {
-  display: block;
+  display: grid;
+  gap: 4px;
   color: var(--muted);
   font-size: 12px;
-}
-.mcp-lab .mcp-server input:not([type="checkbox"]) {
-  display: block;
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  margin-top: 4px;
-  padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ink);
-  font:
-    12px/18px ui-monospace,
-    monospace;
 }
 .mcp-empty {
   padding: 16px;
@@ -571,32 +573,16 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 6px;
+  gap: var(--control-inset);
   color: var(--muted);
   font-size: 12px;
 }
-.mcp-pair {
-  display: grid;
-  align-items: center;
-  width: 100%;
-  grid-template-columns: auto 1fr 1fr auto;
-  gap: 5px;
+.mcp-pairs > .name-value-row {
+  align-self: stretch;
 }
-.mcp-secret {
-  position: relative;
-  min-width: 0;
-}
-.mcp-lab .mcp-secret[data-clearable] input {
-  padding-right: 30px;
-}
-.mcp-secret .tool {
-  position: absolute;
-  top: calc(50% + 2px);
-  right: 3px;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--control-inner-corner);
-  transform: translateY(-50%);
+/* As far from the containers as a label is. */
+.mcp-pairs > .mcp-check {
+  margin-top: 4px;
 }
 .mcp-check {
   display: inline-flex;

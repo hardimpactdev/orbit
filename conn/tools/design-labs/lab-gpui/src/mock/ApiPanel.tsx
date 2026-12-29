@@ -35,7 +35,7 @@ import {
   respond,
 } from "./apiFixture";
 import type { Request } from "./browserFixture";
-import { TextBox } from "./TextBox";
+import { TextBox, TextLine } from "./TextBox";
 import { initialProcesses, WebToolbar, type PanelId } from "./WebToolbar";
 import "./DataSyntax.css";
 import "./ApiPanel.css";
@@ -110,12 +110,10 @@ function AuthEditor({ auth, onChange }: { auth: ApiAuth; onChange: (auth: ApiAut
   const field = (key: "token" | "username" | "password" | "apiKeyName" | "apiKeyValue", label: string, placeholder = "") => (
     <label className="la-auth-field">
       <span>{label}</span>
-      <input
+      <TextLine
         type={key === "password" ? "password" : "text"}
         value={auth[key]}
         placeholder={placeholder}
-        spellCheck={false}
-        autoComplete="off"
         onChange={(event) => onChange({ ...auth, [key]: event.target.value })}
       />
     </label>

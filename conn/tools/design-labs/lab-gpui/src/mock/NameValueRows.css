@@ -12,7 +12,7 @@
 .name-value-row:has(> input:focus) {
   outline: 1px solid var(--native-focus);
 }
-.name-value-row > input[type="text"] {
+.name-value-row > input:not([type="checkbox"]) {
   flex: 1;
   width: 0;
   min-width: 0;
@@ -34,6 +34,10 @@
 }
 .name-value-row > input[data-off] {
   color: color-mix(in srgb, var(--muted) 75%, transparent);
+}
+/* Two of them stand as close as in a bar's container. */
+.name-value-row > button + button {
+  margin-left: -6px;
 }
 /* Its place is always there; it shows while the row is hovered or has the focus. */
 .name-value-row > button {

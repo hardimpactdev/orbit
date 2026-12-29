@@ -20,7 +20,7 @@ import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
 import { MarkdownText } from "../../../lab-ios/src/components/Markdown";
 import { formatMs } from "../../../lab-shared/formatMs";
 import { Checkbox } from "./Checkbox";
-import { Icon, Tool } from "./Icon";
+import { Icon } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
 import { Menu, type MenuEntry } from "./Menu";
@@ -57,7 +57,7 @@ import {
   type Pair,
   type Transport,
 } from "./mcpFixture";
-import { TextBox } from "./TextBox";
+import { TextBox, TextLine } from "./TextBox";
 import "./DataSyntax.css";
 import "./NameValueRows.css";
 import "./McpPanel.css";
@@ -129,23 +129,24 @@ function Edit({
   value,
   placeholder,
   secret,
+  part,
   onSave,
 }: {
   name: string;
   value: string;
   placeholder: string;
   secret?: boolean;
+  /** Which part of a row of name and value it is; without it, it is a field of its own. */
+  part?: "name" | "value";
   onSave: (value: string) => void;
 }) {
-  return (
-    <input
-      aria-label={name}
-      type={secret ? "password" : "text"}
-      autoComplete="off"
-      placeholder={placeholder}
-      {...useEdit(value, onSave)}
-    />
-  );
+  const props = {
+    "aria-label": name,
+    type: secret ? "password" : "text",
+    placeholder,
+    ...useEdit(value, onSave),
+  };
+  return part ? <input autoComplete="off" spellCheck={false} data-field={part} {...props} /> : <TextLine {...props} />;
 }
 const Empty = ({ children }: { children: ReactNode }) => (
   <div className="mcp-empty" role="status">
@@ -175,31 +176,48 @@ function PairEditor({
     <div className="mcp-pairs">
       <span>{field === "header" ? "Headers" : "Environment variables"}</span>
       {pairs.map((pair) => (
-        <div key={pair.id} className="mcp-pair">
+        <PanelBarGroup key={pair.id} className="name-value-row" role="group" aria-label={pair.name || `New ${field}`}>
           <Checkbox
             aria-label={"Enable " + (pair.name || field)}
             checked={pair.enabled}
             onChange={(e) => patch(pair.id, { enabled: e.target.checked })}
           />
-          <Edit name={field + " name"} placeholder="Name" value={pair.name} onSave={(name) => patch(pair.id, { name })} />
-          <span className="mcp-secret" data-clearable={!!pair.value || undefined}>
-            <Edit
-              name={"Replace value for " + (pair.name || field)}
-              placeholder={pair.value ? "Saved value" : "Value"}
-              value=""
-              secret={!reveal}
-              onSave={(value) => patch(pair.id, { value })}
-            />
-            {pair.value && (
-              <Tool label="Clear saved value" icon="clear-circle" onClick={() => patch(pair.id, { value: "" })} />
-            )}
-          </span>
-          <Tool
-            label={"Remove " + (pair.name || field)}
-            icon="close"
-            onClick={() => change(pairs.filter((p) => p.id !== pair.id))}
+          <PanelBarDivider />
+          <Edit
+            part="name"
+            name={field + " name"}
+            placeholder="Name"
+            value={pair.name}
+            onSave={(name) => patch(pair.id, { name })}
           />
-        </div>
+          <PanelBarDivider />
+          <Edit
+            part="value"
+            name={"Replace value for " + (pair.name || field)}
+            placeholder={pair.value ? "Saved value" : "Value"}
+            value=""
+            secret={!reveal}
+            onSave={(value) => patch(pair.id, { value })}
+          />
+          {pair.value && (
+            <button
+              type="button"
+              aria-label="Clear saved value"
+              data-tip="Clear saved value"
+              onClick={() => patch(pair.id, { value: "" })}
+            >
+              <Icon name="clear-circle" />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={"Remove " + (pair.name || field)}
+            data-tip={"Remove " + field}
+            onClick={() => change(pairs.filter((p) => p.id !== pair.id))}
+          >
+            <Icon name="close" />
+          </button>
+        </PanelBarGroup>
       ))}
       <button
         type="button"
@@ -453,9 +471,14 @@ function Argument({
   return (
     <div className="mcp-argument" data-invalid={!!error || undefined}>
       <Box className="panel-bar-group name-value-row mcp-argument-box" data-tall={field.type === "json" || undefined}>
-        <span className="mcp-argument-name" data-tip={field.description ?? undefined}>
-          <code>{field.name}</code>
-          {field.required && <span className="mcp-required">*</span>}
+        <span
+          className="mcp-argument-name"
+          data-tip={[field.type, field.required && "required", field.description].filter(Boolean).join(" · ")}
+        >
+          <span>
+            <code>{field.name}</code>
+            {field.required && <span className="mcp-required">*</span>}
+          </span>
           <small>{field.type}</small>
         </span>
         <PanelBarDivider />

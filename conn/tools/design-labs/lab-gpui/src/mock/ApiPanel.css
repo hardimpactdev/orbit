@@ -171,13 +171,3 @@
   color: var(--la-muted);
   font-size: 12px;
 }
-.lab-api .la-auth-field input {
-  width: 100%;
-  height: var(--bar-control);
-  padding: 0 calc(var(--field-pad) - 1px);
-  border: 1px solid var(--line);
-  border-radius: var(--control-corner);
-  background: var(--raised);
-  color: var(--la-text);
-  font: 12px/16px var(--la-mono);
-}

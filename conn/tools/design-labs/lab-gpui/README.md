@@ -89,7 +89,7 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 | Database | connection, as wide as fits; refresh, disconnect; play (Run query). Tables: search. Results: Rows, Structure |
 | Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
 | Terminal | no bar: clear and restart float over the first row, which is centred on them |
-| MCP | servers; transport and address; reload, connect. No line under it. Then the sections, with the server's name at the end; the list's search beside Overview and Playground, with form or JSON and play (Call tool) at the end; Result, with an error after it, and JSON, with time and copy at the end. An argument is a container as in the names with values: name and type, then its value |
+| MCP | servers; transport and address; reload, connect. No line under it. Then the sections, with the server's name at the end; the list's search beside Overview and Playground, with form or JSON and play (Call tool) at the end; Result, with an error after it, and JSON, with time and copy at the end. An argument is a container as in the names with values: name and type, then its value, on one baseline; a type without room goes, and is in the name's tooltip |
 | API | saved requests; method and address; play (Send request). Then the request's tabs, and at the end what adds a row, or the body's size and format; the response's tabs, with the status after Response, and on that tab time, size, raw and copy at the end |
 | Devices | title; refresh, manage. A screen: what is open; its controls |
 | Tasks, Pull requests | [Board](#board), [Overview](#overview) |
@@ -108,7 +108,7 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Bar button** (`PanelBarButton`) | 24px with 8px corners in a container, 28px with 10px corners on the bar itself, 16px icon, 13/20 medium; a fill only while hovered, pressed, open or on |
 | **Main action** (`PanelBarButton primary`) | its own 28px button with 10px corners, accent fill, never in a container |
 | **Play button** (`PanelBarPlay`) | the main action of a panel that runs something: only a 16px play icon in a 28px square, 1px right of its middle so it looks centred. Its tooltip has its name and shortcut. While it runs, a spinner in the same square and what it is doing in the tooltip; off, 35% |
-| **Tabs** (`PanelBarTabs`) | 28px, 10px corners, 8px at the sides of the word, 4px apart, the chosen one filled; a count 11px muted. In API, MCP and Database `underline`: 14px, 8px apart, a 2px line as wide as the tab on the bar's line, no fill, and the row is 4px higher, above the words. A state after the word is an 18px badge in its colour |
+| **Tabs** (`PanelBarTabs`) | 28px, 10px corners, 8px at the sides of the word, 4px apart, the chosen one filled; a count 11px muted. In API, MCP, Database and the task and pull request details `underline`: 14px, 8px apart, a 2px line as wide as the tab on the bar's line, no fill, and the row is 4px higher, above the words. A state after the word is an 18px badge in its colour |
 | **Figures** (`PanelBarFigures`) | a time, a size: 13/20 muted, 8px apart, 8px before the containers at the end of a row of tabs. In a narrow panel the last one goes first |
 | **Button** (`Button`) | outside a bar. On a detail page 28px with 10px corners, elsewhere a 32px pill; 1px line, control fill, 13/20 medium, 12px at the sides, optional 14px muted icon 6px before the words, a chevron after them when it opens a menu |
 | **Icon button** (`IconButton`) | a Button's height and corners, 1px line, control fill, 16px muted icon, tooltip. "⋯", filters, the file list, close |
@@ -116,7 +116,7 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Menu** (`Menu`) | 12px corners, 4px padding, 4px under its button, 184 to 320px wide (264px when it hangs from a button's left edge); items 28px with 8px corners and 8px at the sides, 13/20; hints and headings 12/20 muted; a check at the end of a chosen item; a line with 4px around it between groups; what cannot be undone comes last, in red |
 | **Search** (`PanelBarSearch`) | a container with a 15px icon, 13/20; Escape empties it and leaves it. In a menu it is a 32px pill (`SearchField`) |
 | **Names with values** (`NameValueRows`) | every row is a container, 4px from the sides and from the next: checkbox, name (40%), value, with a line between them, and a button that removes the row while it is hovered or has the focus. The button that adds one is on the bar over it |
-| **Text box** (`TextBox`) | text of more than one line as a container: 12/18 monospace, 3 to 12 rows high with its text |
+| **Text box** (`TextBox`), **text line** (`TextLine`) | text in a container of its own, 12px monospace, 10px from its edge: 3 to 12 rows high with its text, or one line of 28px under its label |
 | **Checkbox** (`Checkbox`) | 14px, 5px corners: a 1px muted line, or filled with the text colour and a 12px check. In a list or a form; a setting has a switch, and a task in written text shows its state icon |
 | **Text area** (`TextArea`) | 12px corners, 1px line, control fill, 8px and 12px padding, 14/20 |
 | **Task box** (`StateToggle`) | the icon of passed or waiting, 24px to click |

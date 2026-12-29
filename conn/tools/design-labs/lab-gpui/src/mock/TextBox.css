@@ -34,3 +34,25 @@
 .text-box > textarea::-webkit-scrollbar-track {
   margin-block: 6px;
 }
+/* A bar's container with one line. `[class]` and `[type]` are there for the panels that style all their inputs. */
+.text-line[class][type] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--bar-control);
+  padding: 0 calc(var(--field-pad) - 1px);
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  outline: 0;
+  background: var(--raised);
+  color: var(--ink);
+  font: 12px/20px "SF Mono", ui-monospace, Menlo, monospace;
+}
+.text-line[class][type]:focus {
+  outline: 1px solid var(--native-focus);
+}
+.text-line::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
