@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 use super::{Context, role, roles};
 
 mod audit;
+pub(crate) mod boot;
 pub(crate) mod confirm;
 pub(crate) mod emergency;
 mod facts;
@@ -420,6 +421,8 @@ struct HostFirewall<'a, N> {
     limit: std::time::Duration,
     /// How long `ufw` has for its part once the Hub answered ([`transaction::SETTLE`]).
     settle: std::time::Duration,
+    /// The systemd that runs the boot unit, for the agent itself. A command on the console leaves the unit alone.
+    systemd: Option<boot::Systemd<'a>>,
 }
 
 impl<'a, N> HostFirewall<'a, N> {
@@ -438,6 +441,7 @@ impl<'a, N> HostFirewall<'a, N> {
             confirm: &confirm::ask,
             limit: orbit_proto::firewall::confirm::LIMIT,
             settle: transaction::SETTLE,
+            systemd: None,
             wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
                 .config(),
             etc_ssh: PathBuf::from("/etc/ssh"),
@@ -448,14 +452,14 @@ impl<'a, N> HostFirewall<'a, N> {
 
 impl<'a> HostFirewall<'a, NodeNetfilter> {
     fn system(roles: &'a roles::Settings) -> Self {
-        Self::system_with(
-            roles,
-            NodeNetfilter,
-            std::env::var("ORBIT_SSH_PORT")
-                .ok()
-                .and_then(|raw| raw.parse::<u16>().ok())
-                .filter(|&p| p > 0),
-        )
+        let ssh_port_env = std::env::var("ORBIT_SSH_PORT")
+            .ok()
+            .and_then(|raw| raw.parse::<u16>().ok())
+            .filter(|&p| p > 0);
+        Self {
+            systemd: boot::Systemd::system(),
+            ..Self::system_with(roles, NodeNetfilter, ssh_port_env)
+        }
     }
 }
 
@@ -979,6 +983,12 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         }
     }
 
+    /// Keeps what stands beside the policy table as the node's mode asks: the observation table and the boot unit.
+    fn settle_beside(&self) {
+        self.install_observation();
+        self.settle_boot_unit();
+    }
+
     /// Saves `stored` for this agent and one from before snapshots, and writes only what differs. The rules and the
     /// revision are one file, which comes last: until it is written, the node reports no revision it does not hold.
     fn keep(&self, stored: &Stored) -> Result<(), String> {
@@ -1038,7 +1048,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
     ) -> Result<bool, String> {
         let _turn = self.turn(confirm::TURN)?;
         let restored = self.restore_in_turn(probe, install);
-        self.install_observation();
+        self.settle_beside();
         restored
     }
 
@@ -1067,6 +1077,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             confirm: self.confirm,
             limit: self.limit,
             settle: self.settle,
+            systemd: self.systemd.clone(),
         };
         let load = |host: &Self| {
             let confirmed = host.settled(mode)?;
@@ -1106,7 +1117,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
     ) -> Result<(), String> {
         let _turn = self.turn(confirm::TURN)?;
         let changed = self.change(sent, mode, part);
-        self.install_observation();
+        self.settle_beside();
         changed.map(drop)
     }
 
@@ -1118,7 +1129,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             turn => turn?,
         };
         let repaired = self.upkeep(mode);
-        self.install_observation();
+        self.settle_beside();
         repaired
     }
 
@@ -1252,6 +1263,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             emergency_open,
             unsettled: self.held_grants()?.unsettled(),
             revoking: self.is_revoking(),
+            boot: (mode == PolicyMode::Enforce).then(|| self.boot_unit()),
         }))
     }
 
@@ -1548,15 +1560,18 @@ fn as_root(
 }
 
 /// The files whose change is news about the firewall, for the observer.
-pub(crate) fn watched(roles: &roles::Settings) -> [String; 5] {
-    [
+pub(crate) fn watched(roles: &roles::Settings) -> Vec<String> {
+    let kept = [
         "rules.json",
         "candidates.json",
         "emergency.json",
         "grants.json",
         "revoking.json",
     ]
-    .map(|name| format!("{}/firewall/{name}", roles.state))
+    .map(|name| format!("{}/firewall/{name}", roles.state));
+    kept.into_iter()
+        .chain(boot::watched(&roles.prefix))
+        .collect()
 }
 
 /// Whether the recorded emergency opening has time left. No file changes when it ends.
@@ -2041,6 +2056,7 @@ pub(crate) mod tests {
                 confirm: &*self.confirm,
                 limit: orbit_proto::firewall::confirm::LIMIT,
                 settle: transaction::SETTLE,
+                systemd: None,
                 wg_config: self
                     .wg_config
                     .clone()
@@ -3137,6 +3153,7 @@ pub(crate) mod tests {
 
         let before = dir_snapshot(dir.path());
         let ro_host = HostFirewall {
+            systemd: None,
             roles: &s,
             netfilter: PanicNetfilter,
             wg_config: wg_config.clone(),
@@ -3205,6 +3222,7 @@ pub(crate) mod tests {
 
         let before = dir_snapshot(dir.path());
         let ro_host = HostFirewall {
+            systemd: None,
             roles: &s,
             netfilter: PanicNetfilter,
             wg_config: dir.path().join("wireguard.conf"),
@@ -3272,6 +3290,7 @@ pub(crate) mod tests {
         let before = dir_snapshot(root.path());
         let (roles, ssh_port_env) = load_render_settings(&etc, &state, |_| None).unwrap();
         let ro_host = HostFirewall {
+            systemd: None,
             roles: &roles,
             netfilter: PanicNetfilter,
             wg_config: root.path().join("wg.conf"),
@@ -3363,6 +3382,7 @@ pub(crate) mod tests {
 
         let ufw_active = || Ok(PolicyMode::Coexist);
         let ro_host = HostFirewall {
+            systemd: None,
             roles: &s,
             netfilter: PanicNetfilter,
             wg_config: dir.path().join("wireguard.conf"),
@@ -3489,6 +3509,7 @@ pub(crate) mod tests {
         let wg_config = root.path().join("wg.conf");
         fs::write(&wg_config, "[Interface]\nListenPort = notaport\n").unwrap();
         let ro_host = HostFirewall {
+            systemd: None,
             roles: &roles,
             netfilter: PanicNetfilter,
             wg_config: wg_config.clone(),

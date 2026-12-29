@@ -218,6 +218,11 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             }
             Ok(std::process::ExitCode::SUCCESS)
         }
+        cli::LinuxAction::FirewallRestore => {
+            init_host_command_tracing();
+            executor::firewall::boot::command().map_err(anyhow::Error::msg)?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
         cli::LinuxAction::FirewallEmergency(minutes) => {
             init_host_command_tracing();
             print!(

@@ -10,7 +10,7 @@
 //!    transient unit `<prefix>-agent-remove.service` outside the agent's cgroup
 //!    (`orbit-agent node-remove-finish <plan>`), as `agent_install` does for self-updates.
 //! 3. Inside that transient unit, [`finish`] stops the agent unit first and verifies it is no
-//!    longer active before removing the unit file, reloading systemd, and deleting the agent's
+//!    longer active before removing the unit file and the firewall's boot unit, reloading systemd, and deleting the agent's
 //!    credentials, config, and state folder (`seal.key` and `journal/`). If stopping fails or the
 //!    unit stays active, no state is deleted so the still-running agent remains consistent and
 //!    retryable.
@@ -73,6 +73,11 @@ pub struct Plan {
     pub unit: String,
     /// The unit file (`/etc/systemd/system/<unit>`).
     pub unit_file: PathBuf,
+    /// The unit that loads the firewall before the network starts ([`super::firewall::boot`]). It goes in any case, also
+    /// when the firewall tables stay.
+    pub boot_unit: String,
+    /// Its unit file.
+    pub boot_unit_file: PathBuf,
     /// The agent environment file (`/etc/<prefix>/agent.env`).
     pub env_file: PathBuf,
     /// The node's NATS credentials file (`ORBIT_NATS_CREDENTIALS`).
@@ -101,6 +106,8 @@ impl Plan {
         Ok(Self {
             unit: ctx.agent_unit.clone(),
             unit_file: PathBuf::from("/etc/systemd/system").join(&ctx.agent_unit),
+            boot_unit: super::firewall::boot::unit(&ctx.roles.prefix),
+            boot_unit_file: super::firewall::boot::file(&ctx.roles.prefix),
             env_file: etc_dir.join("agent.env"),
             nats_credentials: ctx.nats_credentials.clone(),
             etc_dir,
@@ -368,6 +375,20 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
     }
 
     let mut errors = Vec::new();
+    let has_boot_unit = plan.boot_unit_file.exists();
+    if has_boot_unit {
+        for (step, done) in [
+            ("stop", host.stop(&plan.boot_unit)),
+            ("disable", host.disable(&plan.boot_unit)),
+        ] {
+            if !done {
+                errors.push(format!("{step} {}", plan.boot_unit));
+            }
+        }
+        if let Err(err) = remove_file_if_present(&plan.boot_unit_file) {
+            errors.push(format!("remove {}: {err}", plan.boot_unit_file.display()));
+        }
+    }
     if plan.unit_file.exists() && !host.disable(&plan.unit) {
         errors.push(format!("disable {}", plan.unit));
     }
@@ -378,6 +399,9 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
         errors.push("systemctl daemon-reload".into());
     }
     host.reset_failed(&plan.unit);
+    if has_boot_unit {
+        host.reset_failed(&plan.boot_unit);
+    }
     for table in &plan.firewall_tables {
         if let Err(err) = host.remove_firewall_table(table) {
             errors.push(format!("remove firewall table {table}: {err}"));
@@ -477,9 +501,12 @@ mod tests {
             fs::write(&nats_credentials, b"SUFAKE\n").unwrap();
 
             let plan_file = plan_path(&state);
+            let boot_unit = super::super::firewall::boot::unit("orbit");
             let plan = Plan {
                 unit,
                 unit_file,
+                boot_unit_file: unit_dir.join(&boot_unit),
+                boot_unit,
                 env_file,
                 nats_credentials,
                 etc_dir,
@@ -870,6 +897,59 @@ mod tests {
         assert_eq!(host_fail.calls, ["stop orbit-agent.service"]);
 
         let _ = fs::remove_dir_all(&ctx.roles.state);
+    }
+
+    /// Without its agent and state the unit could only fail at every boot, so it goes also when the tables stay. The unit of
+    /// another installation on the node does not.
+    #[test]
+    fn finish_deletes_the_firewall_boot_unit_also_when_the_tables_stay() {
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.agent_unit = "orbit-alt-agent.service".into();
+        ctx.roles.prefix = "orbit-alt".into();
+        for firewall in [FirewallCleanup::Keep, FirewallCleanup::Remove] {
+            let plan = Plan::from_context(&ctx, firewall).unwrap();
+            assert_eq!(plan.boot_unit, "orbit-alt-agent-firewall.service");
+            assert_eq!(
+                plan.boot_unit_file,
+                Path::new("/etc/systemd/system/orbit-alt-agent-firewall.service")
+            );
+        }
+
+        let f = Fixture::failed_setup_node();
+        assert!(f.plan.firewall_tables.is_empty());
+        let other = f
+            .plan
+            .boot_unit_file
+            .with_file_name("orbit-alt-agent-firewall.service");
+        for file in [&f.plan.boot_unit_file, &other] {
+            fs::write(file, b"[Unit]\n").unwrap();
+        }
+        let mut host = FakeHost::healthy(vec![f.seal_path.clone()]);
+        finish(&f.plan, &f.plan_file, &mut host).unwrap();
+        assert_eq!(
+            host.calls,
+            [
+                "stop orbit-agent.service",
+                "is_active orbit-agent.service",
+                "stop orbit-agent-firewall.service",
+                "disable orbit-agent-firewall.service",
+                "disable orbit-agent.service",
+                "daemon-reload",
+                "reset-failed orbit-agent.service",
+                "reset-failed orbit-agent-firewall.service",
+            ]
+        );
+        assert!(!f.plan.boot_unit_file.exists() && other.exists());
+
+        // An agent that goes on running keeps it.
+        let f = Fixture::failed_setup_node();
+        fs::write(&f.plan.boot_unit_file, b"[Unit]\n").unwrap();
+        let mut host = FakeHost {
+            stop_ok: false,
+            ..FakeHost::healthy(Vec::new())
+        };
+        finish(&f.plan, &f.plan_file, &mut host).unwrap_err();
+        assert!(f.plan.boot_unit_file.exists());
     }
 
     #[test]

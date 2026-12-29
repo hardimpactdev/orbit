@@ -150,7 +150,7 @@ If the preview fails, you decline the policy, or startup fails, use the printed 
 
 1. Run `systemctl show --property=LoadState --value orbit-agent.service`. Unless it returns `not-found`, run `systemctl stop orbit-agent.service` and wait for it to finish, even if the agent is between restarts. If either command fails, stop here.
 2. Under `/opt/orbit-agent`, unlink only the new `current` symlink. If the backup contains the same commit folder, move the replacement aside and restore that folder. Move the saved `current` directory or symlink back if present.
-3. Restore the saved unit to `/etc/systemd/system/orbit-agent.service` and any saved seed and environment to `/etc/orbit` with their original permissions. If there was no previous unit, disable and remove only the unit you installed. Keep any newly issued credentials private for retry. Restoring local files cannot reverse a key change on the Hub.
+3. Restore the saved unit to `/etc/systemd/system/orbit-agent.service` and any saved seed and environment to `/etc/orbit` with their original permissions. If there was no previous unit, disable and remove the unit you installed, and `orbit-agent-firewall.service` if the agent installed it: it would load the agent's saved firewall at every boot. Keep any newly issued credentials private for retry. Restoring local files cannot reverse a key change on the Hub.
 4. Run `systemctl daemon-reload`. If the previous service was running, run `systemctl restart orbit-agent.service` and check `systemctl is-active orbit-agent.service`.
 
 ## Flow

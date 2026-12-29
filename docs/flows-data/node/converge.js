@@ -257,6 +257,7 @@
       "      %%> - waits up to 60 seconds for another firewall change on the node, then fails with `firewall.busy`",
       "      %%> - a table equal to the confirmed one needs no confirmation. A converge that an operator starts (`retry_firewall`) also tries the node's roles and ports again that the Hub did not confirm before. Any other converge leaves them and takes only the snapshot",
       "      %%> - installs the observation table of `firewall:audit` when it is missing or differs; a failure there is only logged",
+      "      %%> - on a node in `Enforce` mode, installs and enables `orbit-agent-firewall.service`, which loads the confirmed table before the network starts at the next boot, and removes it on a shared host. A failure there is logged and shows as the drift `firewall.boot_unit_missing` or `firewall.boot_unit_disabled`",
       "      opt The table differs from the confirmed one",
       "        Note over N: Record and load the changed table<br/>the confirmed one stays saved",
       "        %%> What it does:",
