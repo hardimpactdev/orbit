@@ -263,17 +263,22 @@ export function PanelBarField({
   );
 }
 
-/** The search over a list, in a bar of its own or beside the list's buttons. Escape empties and leaves it. */
+/** The search over a list, in a bar of its own or beside the list's buttons. Escape empties and leaves it;
+ *  `clearable` adds an X that empties it and stays. */
 export function PanelBarSearch({
   label,
   placeholder = label,
   value,
   onChange,
+  disabled,
+  clearable,
 }: {
   label: string;
   placeholder?: string;
   value: string;
   onChange: (value: string) => void;
+  disabled?: boolean;
+  clearable?: boolean;
 }) {
   return (
     <PanelBarField
@@ -281,12 +286,24 @@ export function PanelBarSearch({
       aria-label={label}
       placeholder={placeholder}
       value={value}
+      disabled={disabled}
       onChange={(event) => onChange(event.target.value)}
       onKeyDown={(event) => {
         if (event.key !== "Escape") return;
         onChange("");
         event.currentTarget.blur();
       }}
-    />
+    >
+      {clearable && value && (
+        <PanelBarButton
+          icon="close"
+          label="Clear search"
+          onClick={(event) => {
+            event.currentTarget.parentElement!.querySelector("input")!.focus();
+            onChange("");
+          }}
+        />
+      )}
+    </PanelBarField>
   );
 }

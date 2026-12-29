@@ -9,6 +9,7 @@ import {
   PanelBar,
   PanelBarButton,
   PanelBarGroup,
+  PanelBarSearch,
   PanelBarSelector,
   PanelBarSpacer,
   PanelBarText,
@@ -490,6 +491,67 @@ function nodeStatus(node: OrbitMacNode): Status {
 
 type ScreenTarget = { key: string; label: string; kind: "mac" | "vm" };
 
+/** Whether every word of the search is in what a row says about itself: its name, type, state and Mac. */
+function searcher(query: string) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return (...said: string[]) => {
+    const text = said.join(" ").toLowerCase();
+    return words.every((word) => text.includes(word));
+  };
+}
+
+const deviceWords = (device: DeviceSummary) => [
+  device.name,
+  device.platform === "ios" ? "iOS simulator" : "Android emulator",
+  device.booted ? "Running" : "Stopped",
+];
+
+/** The list's bar: the search, refresh and Manage. The panel's heading is read, not drawn. */
+function ListBar({
+  query,
+  onQuery,
+  disabled,
+}: {
+  query: string;
+  onQuery: (query: string) => void;
+  /** There is nothing to search. */
+  disabled?: boolean;
+}) {
+  return (
+    <>
+      <h2 className="dev-sr">Devices</h2>
+      <PanelBar label="Devices toolbar">
+        <PanelBarSearch
+          label="Search devices"
+          value={disabled ? "" : query}
+          onChange={onQuery}
+          disabled={!!disabled}
+          clearable
+        />
+        <PanelBarGroup>
+          <PanelBarButton icon="refresh" label="Refresh devices" />
+          <PanelBarButton
+            icon="settings"
+            label="Manage device nodes"
+            data-tip="Manage"
+            onClick={() => navigateDevicesState("manage")}
+          >
+            <span className="dev-collapse">Manage</span>
+          </PanelBarButton>
+        </PanelBarGroup>
+      </PanelBar>
+    </>
+  );
+}
+
+function NoMatch({ query }: { query: string }) {
+  return (
+    <p className="dev-note" role="status">
+      No devices match “{query.trim()}”
+    </p>
+  );
+}
+
 export function DevicesPanel() {
   const urlState = useSyncExternalStore(subscribeDevicesUrl, readDevicesStateParam);
   const view = useLabChoice(
@@ -566,6 +628,10 @@ export function DevicesPanel() {
     "connected",
     view === "stream" || view === "stream-tools",
   );
+
+  // What the list is searched for. It stays while a device or a Mac is open.
+  const [search, setSearch] = useState("");
+  const found = searcher(search);
 
   // Orbit-managed Mac node state (new model)
   const [orbitNodes, setOrbitNodes] = useState<OrbitMacNode[]>(INITIAL_ORBIT_NODES);
@@ -1322,6 +1388,7 @@ export function DevicesPanel() {
 
     return (
       <div className="devices-panel">
+        <ListBar query={search} onQuery={setSearch} disabled />
         <div className="dev-scroll" data-center="true">
           <div className="dev-hero">
             <span className="dev-tile" data-size="lg" aria-hidden="true">
@@ -1422,25 +1489,18 @@ export function DevicesPanel() {
       (d) => d.hostId === "node-3" && d.platform === "android",
     );
 
+    const xcode = found(studioNode.name, "iOS simulator", "Needs Xcode");
+    const screen = studioNode.screen && found(studioNode.name, "Screen Mac desktop", "Ready");
+    const working = studioAndroid.filter((device) => found(studioNode.name, ...deviceWords(device)));
+
     return (
       <div className="devices-panel">
-        <PanelBar line label="Devices toolbar">
-          <BackButton />
-          <PanelBarText className="dev-bar-title">{studioNode.name}</PanelBarText>
-          <StatusLabel {...simulatorsStatus(studioNode)} />
-          <PanelBarSpacer />
-          <PanelBarButton
-            icon="settings"
-            label="Manage device nodes"
-            data-tip="Manage"
-            onClick={() => navigateDevicesState("manage")}
-          >
-            <span className="dev-collapse">Manage</span>
-          </PanelBarButton>
-        </PanelBar>
+        <ListBar query={search} onQuery={setSearch} />
 
         <div className="dev-scroll">
           <div className="dev-stack">
+            {!xcode && !screen && !working.length && <NoMatch query={search} />}
+            {xcode && (
             <div className="dev-card" role="region" aria-label="Xcode required">
               <div className="dev-row" data-align="start">
                 <span className="dev-tile" data-tone="warning">
@@ -1483,15 +1543,20 @@ export function DevicesPanel() {
                     >
                       Manage nodes
                     </button>
+                    <button type="button" className="dev-btn" onClick={() => navigateDevicesState("list")}>
+                      Back to devices
+                    </button>
                   </div>
                 </div>
               </div>
             </div>
+            )}
 
+            {(screen || working.length > 0) && (
             <section className="dev-section" aria-label={`Still working on ${studioNode.name}`}>
               <SectionHeader icon="apple" title={`Still working on ${studioNode.name}`} />
               <div className="dev-card">
-                {studioNode.screen && (
+                {screen && (
                   <ScreenRow
                     sub="Mac desktop · Ready"
                     onOpen={() =>
@@ -1499,7 +1564,7 @@ export function DevicesPanel() {
                     }
                   />
                 )}
-                {studioAndroid.map((device) => (
+                {working.map((device) => (
                   <DeviceRow
                     key={device.id}
                     device={device}
@@ -1511,6 +1576,7 @@ export function DevicesPanel() {
                 ))}
               </div>
             </section>
+            )}
           </div>
         </div>
       </div>
@@ -1799,6 +1865,7 @@ export function DevicesPanel() {
     const isStarting = loadingVariant === "starting device";
     return (
       <div className="devices-panel">
+        {loadingVariant === "finding devices" && <ListBar query={search} onQuery={setSearch} disabled />}
         <DeviceLoadingView
           icon={isStarting ? "apple" : "phone"}
           name={isStarting ? "iPhone 16 Pro" : "Devices"}
@@ -2010,19 +2077,44 @@ export function DevicesPanel() {
           if (a.booted !== b.booted) return a.booted ? -1 : 1;
           return a.name.localeCompare(b.name);
         });
-    const deviceRows = (hostId: string, only?: DeviceSummary["platform"]) =>
-      devicesOn(hostId)
-        .filter((d) => !only || d.platform === only)
-        .map((device) => (
-        <DeviceRow
-          key={device.id}
-          device={device}
-          subtitle={deviceSubtitle(device)}
-          canPowerOff={device.booted}
-          onOpen={() => openDevice(device)}
-          onPowerOff={() => powerOffDevice(device)}
-        />
-      ));
+    const deviceRow = (device: DeviceSummary) => (
+      <DeviceRow
+        key={device.id}
+        device={device}
+        subtitle={deviceSubtitle(device)}
+        canPowerOff={device.booted}
+        onOpen={() => openDevice(device)}
+        onPowerOff={() => powerOffDevice(device)}
+      />
+    );
+
+    // What the search leaves: each Mac's rows, the Macs that are off and the virtual machines.
+    const shownNodes = activeNodes
+      .map((node) => ({
+        node,
+        away:
+          !node.online &&
+          found(
+            node.name,
+            "Offline",
+            node.screen ? "Mac desktop" : "",
+            node.simulators ? "iOS simulator Android emulator" : "",
+          ),
+        xcode: node.online && node.simulators && !node.iosReady && found(node.name, "iOS simulator", "Needs Xcode"),
+        screen: node.online && node.screen && found(node.name, "Screen Mac desktop", "Ready"),
+        devices:
+          node.online && node.simulators
+            ? devicesOn(node.id).filter(
+                (device) =>
+                  (node.iosReady || device.platform === "android") && found(node.name, ...deviceWords(device)),
+              )
+            : [],
+      }))
+      .filter((shown) => shown.away || shown.xcode || shown.screen || shown.devices.length || found(shown.node.name));
+    const shownOff = offNodes.filter((node) => found(node.name, "Mac", "Off", "Online"));
+    const shownVms = vms.filter((vm) =>
+      found(vm.label, "Mac desktop virtual machine", "Screen ready", vm.host, vm.current ? "this thread" : ""),
+    );
 
     const sectionMenu = (node: OrbitMacNode) => {
       const menuOpen = openNodeMenu === node.id;
@@ -2088,24 +2180,12 @@ export function DevicesPanel() {
 
     return (
       <div className="devices-panel" onClick={() => openNodeMenu && setOpenNodeMenu(null)}>
-        <PanelBar line label="Devices toolbar">
-          <PanelBarText className="dev-bar-title">Devices</PanelBarText>
-          <PanelBarSpacer />
-          <PanelBarGroup>
-            <PanelBarButton icon="refresh" label="Refresh devices" />
-            <PanelBarButton
-              icon="settings"
-              label="Manage device nodes"
-              onClick={() => navigateDevicesState("manage")}
-            >
-              Manage
-            </PanelBarButton>
-          </PanelBarGroup>
-        </PanelBar>
+        <ListBar query={search} onQuery={setSearch} />
 
         <div className="dev-scroll" aria-label="Device list">
           <div className="dev-stack">
-            {activeNodes.map((node) => {
+            {!shownNodes.length && !shownOff.length && !shownVms.length && <NoMatch query={search} />}
+            {shownNodes.map(({ node, away, xcode, screen, devices }) => {
               const status = nodeStatus(node);
               const on = [node.screen && "Screen", node.simulators && "simulators"].filter(Boolean);
               return (
@@ -2124,7 +2204,7 @@ export function DevicesPanel() {
                   />
 
                   <div className="dev-card">
-                    {!node.online ? (
+                    {away ? (
                       // Collapsed: one row while the Mac is away.
                       <div className="dev-row">
                         <span className="dev-tile">
@@ -2140,7 +2220,7 @@ export function DevicesPanel() {
                       </div>
                     ) : (
                       <>
-                        {node.simulators && !node.iosReady && (
+                        {xcode && (
                           <div className="dev-row">
                             <span className="dev-tile" data-tone="warning">
                               <Icon name="warning" />
@@ -2164,13 +2244,13 @@ export function DevicesPanel() {
                             </div>
                           </div>
                         )}
-                        {node.screen && (
+                        {screen && (
                           <ScreenRow
                             sub="Mac desktop · Ready"
                             onOpen={() => openScreen({ key: node.id, label: node.name, kind: "mac" })}
                           />
                         )}
-                        {node.simulators && deviceRows(node.id, node.iosReady ? undefined : "android")}
+                        {devices.map(deviceRow)}
                       </>
                     )}
                   </div>
@@ -2179,9 +2259,9 @@ export function DevicesPanel() {
             })}
 
             {/* Macs with both switches off stay below the others. */}
-            {offNodes.length > 0 && (
+            {shownOff.length > 0 && (
               <div className="dev-card" data-variant="dashed">
-                {offNodes.map((node) => (
+                {shownOff.map((node) => (
                   <div key={node.id} className="dev-row">
                     <span className="dev-tile">
                       <Icon name="apple" />
@@ -2207,6 +2287,7 @@ export function DevicesPanel() {
             )}
 
             {/* Mac VMs have no switches: a running one shares its screen. */}
+            {shownVms.length > 0 && (
             <section className="dev-section" aria-label="Virtual Machines">
               <SectionHeader
                 icon="desktop"
@@ -2219,7 +2300,7 @@ export function DevicesPanel() {
                 }
               />
               <div className="dev-card">
-                {vms.map((vm) => (
+                {shownVms.map((vm) => (
                   <div key={vm.key} className="dev-row">
                     <span className="dev-tile">
                       <Icon name="desktop" />
@@ -2242,6 +2323,7 @@ export function DevicesPanel() {
                 ))}
               </div>
             </section>
+            )}
           </div>
         </div>
       </div>

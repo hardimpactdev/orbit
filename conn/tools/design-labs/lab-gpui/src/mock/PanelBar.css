@@ -117,6 +117,14 @@
   color: var(--muted);
   opacity: 1;
 }
+/* A button at its end stands in it as in a group. */
+.panel-bar-field:has(> .panel-bar-button) {
+  padding-right: 1px;
+}
+.panel-bar-field:has(> input:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
 .panel-bar-field:focus-within,
 .panel-bar-group:has(> .panel-bar-field:focus-within) {
   outline: 1px solid var(--native-focus);

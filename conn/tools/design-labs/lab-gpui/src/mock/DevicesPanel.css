@@ -1861,7 +1861,8 @@
 }
 
 /* Read, not drawn: it takes no room in the bar. */
-.dev-bar-state {
+.dev-bar-state,
+.devices-panel .dev-sr {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -1932,6 +1933,11 @@
 @container devices (max-width: 480px) {
   .dev-collapse {
     display: none;
+  }
+
+  /* In a bar it is then a square like any icon. */
+  .devices-panel .panel-bar .panel-bar-button[data-text]:has(> .dev-collapse) {
+    padding: 0;
   }
 }
 
