@@ -379,8 +379,9 @@ fn judge(records: &Records, node: &str, table: &Table, needed: &[Opening]) -> Re
     Ok(())
 }
 
-/// [`judge`] for connections that nothing opens for the Operation. What another one holds open ends with that one, so only a record
-/// or an operator's rule counts. One without a consumer has to be let through from wherever it comes.
+/// [`judge`] for those of the `existing` connections that lead to `node`. Nothing opens them for the Operation. What another one holds
+/// open ends with that one, so only a record or an operator's rule counts. One without a consumer has to be let through from
+/// wherever it comes.
 fn judge_existing(
     records: &Records,
     node: &str,
@@ -389,7 +390,8 @@ fn judge_existing(
 ) -> Result<(), JobError> {
     let mut rules = table.clone();
     rules.snapshot.exposures.clear();
-    for opening in existing {
+    let to_node = existing.iter().filter(|o| o.node == node && o.leaves());
+    for opening in to_node {
         let table = if records.opens(opening) {
             table
         } else {

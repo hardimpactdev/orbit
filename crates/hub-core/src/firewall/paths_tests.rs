@@ -1153,3 +1153,56 @@ async fn a_lan_resolver_can_give_another_answer(app: Application) {
         succeeded(&opens(upstream).await, upstream);
     }
 }
+
+/// Each node answers for its own ports alone, also when the serving node and the backend both have yet to confirm theirs.
+#[laravel::test(app = app)]
+async fn a_public_backend_is_asked_for_its_own_port_alone(app: Application) {
+    let state = fleet(&app).await;
+    connected(&state, "edge", 14, Access::Strict).await;
+    db::sql("UPDATE nodes SET host = '203.0.113.9' WHERE name = 'strict'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    refresh(&state).await;
+    let web = [
+        (80, Protocol::Tcp),
+        (443, Protocol::Tcp),
+        (443, Protocol::Udp),
+    ];
+    // Neither node reported since this Hub started, so both are asked. The role opens the same ports on the way in.
+    let serves = async |moves: bool| {
+        let op = run(&state, move |state| async move {
+            let route = draft("edge", "public", "http://203.0.113.9:9000").await;
+            if moves {
+                open_moving_routes(&state, "dev", "edge", &[route]).await?;
+            } else {
+                open_route(&state, &route).await?;
+            }
+            assert_eq!(public(&state, "edge"), web);
+            assert_eq!(public(&state, "strict"), []);
+            let held = held_paths::list().await.unwrap();
+            assert!(held.iter().all(|held| held.opening.node == "edge"));
+            Ok(json!({}))
+        })
+        .await;
+        assert_eq!(held_paths::list().await.unwrap(), []);
+        refresh(&state).await;
+        assert_eq!(public(&state, "edge"), []);
+        op
+    };
+    rule("strict", "allow", "9000", "any").await;
+    for moves in [false, true] {
+        succeeded(&serves(moves).await, "the backend admits everyone");
+    }
+    rule("strict", "deny", "9000", "198.51.100.7").await;
+    for moves in [false, true] {
+        failed(&serves(moves).await, NOT_OPEN, "denies 9000/tcp");
+    }
+    // What the serving node allows on that port is no word of the backend.
+    statement("DELETE FROM firewall_rules").await;
+    rule("edge", "allow", "9000", "any").await;
+    for moves in [false, true] {
+        failed(&serves(moves).await, NOT_OPEN, "node strict has strict");
+    }
+}
