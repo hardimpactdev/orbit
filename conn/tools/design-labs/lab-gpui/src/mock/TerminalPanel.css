@@ -12,16 +12,17 @@
 .desktop[data-panels="separate"] .lab-terminal {
   background: var(--side);
 }
-/* The machine is what the bar is about, as an address is. */
-.lab-terminal .panel-bar-text {
-  color: var(--ink);
+/* Clear and Restart stand over the terminal, `--control-inset` from the card's top and right edge. */
+.desktop .lab-terminal > .panel-bar-float {
+  top: var(--control-inset);
+  right: var(--control-inset);
 }
-/* The first row starts as far under the bar as a page does, and only whole rows show. */
+/* The first row is centred on the two buttons, so they read as one; only whole rows show. */
 .terminal-view {
   box-sizing: border-box;
   flex: 1;
   min-height: 0;
-  padding: calc(var(--list-space) - var(--control-inset)) 0 12px;
+  padding: calc(var(--control-inset) + (var(--bar-control) - 18px) / 2) 0 12px;
 }
 .terminal-screen {
   box-sizing: border-box;

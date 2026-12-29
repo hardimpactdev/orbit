@@ -1,11 +1,10 @@
-// The Terminal panel (`?panel=terminal`), from GPUI `conn-panel-terminal/src/lib.rs`. What floats over the
-// first row there, the machine's name, Clear and Restart, stands in the shared bar. Conn names only a remote
-// machine; the local one goes by "This Mac", as in Conn's Devices. The output is invented
-// (`terminalFixture.ts`) and nothing can be typed.
+// The Terminal panel (`?panel=terminal`), from GPUI `conn-panel-terminal/src/lib.rs`. Clear and Restart float
+// over the first row, as there; the machine is not named, and only screen readers hear it. The output is
+// invented (`terminalFixture.ts`) and nothing can be typed.
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { observeResize } from "../../../lab-shared/observeResize";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
-import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarText } from "./PanelBar";
+import { PanelBarButton, PanelBarFloat } from "./PanelBar";
 import { FOLDER, MACHINE, output, prompt, type Line } from "./terminalFixture";
 import "./TerminalPanel.css";
 
@@ -82,27 +81,22 @@ export function TerminalPanel() {
   const text = note(session, remote);
   const machine = remote ? MACHINE : "This Mac";
   return (
-    <div className="lab-terminal">
-      <PanelBar label="Terminal toolbar">
-        <PanelBarGroup wide role="group" aria-label={`Terminal on ${machine}`}>
-          <PanelBarText>{machine}</PanelBarText>
-        </PanelBarGroup>
-        <PanelBarGroup>
-          <PanelBarButton icon="clean" label="Clear terminal" onClick={() => setScreen("prompt")} />
-          <PanelBarButton
-            icon="refresh"
-            label="Restart terminal"
-            onClick={() => {
-              writeChoice(choice, "running");
-              setScreen("starting");
-              clearTimeout(timer.current);
-              timer.current = window.setTimeout(() => setScreen("prompt"), 350);
-            }}
-          />
-        </PanelBarGroup>
-      </PanelBar>
+    <div className="lab-terminal panel-bar-view">
+      <PanelBarFloat label="Terminal toolbar">
+        <PanelBarButton icon="clean" label="Clear terminal" onClick={() => setScreen("prompt")} />
+        <PanelBarButton
+          icon="refresh"
+          label="Restart terminal"
+          onClick={() => {
+            writeChoice(choice, "running");
+            setScreen("starting");
+            clearTimeout(timer.current);
+            timer.current = window.setTimeout(() => setScreen("prompt"), 350);
+          }}
+        />
+      </PanelBarFloat>
       <div className="terminal-view">
-      <div ref={view} className="terminal-screen" role="group" aria-label="Terminal" tabIndex={0}>
+      <div ref={view} className="terminal-screen" role="group" aria-label={`Terminal on ${machine}`} tabIndex={0}>
         {!blank && screen === "output" && output(shell).map((line, index) => (
           <div key={index}>
             <Pieces line={line} />
