@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use laravel::db::Row;
 use serde::{Deserialize, Serialize};
 
-use orbit_proto::firewall::{Applied, Snapshot};
+use orbit_proto::firewall::exposure::Access;
+use orbit_proto::firewall::{Applied, Digest, Snapshot};
 use uuid::Uuid;
 
 use super::{Result, opt_time, sql, time, ts};
@@ -49,6 +50,36 @@ pub struct Numbered {
     /// The node's addresses that `wanted` named for its peers, none of them while no peer could reach it. Its digest leaves
     /// them out ([`orbit_proto::firewall::Snapshot::digest`]). None while its agent takes none.
     pub peer_addresses: Option<BTreeSet<Ipv4Addr>>,
+    /// The access the Hub gives the node.
+    pub access: Access,
+    /// The [`Snapshot::strict_digest`] of `wanted`. None while the node's agent takes no exposures.
+    pub exposures: Option<Digest>,
+}
+
+/// The access a node's row names.
+pub(super) fn access(name: &str) -> Result<Access> {
+    match name {
+        "legacy" => Ok(Access::Legacy),
+        "strict" => Ok(Access::Strict),
+        other => Err(laravel::Error::msg(format!(
+            "stored firewall access {other:?}"
+        ))),
+    }
+}
+
+/// Gives `node` another access. No route does yet.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn set_access(node: &str, access: Access) -> Result<()> {
+    let name = match access {
+        Access::Legacy => "legacy",
+        Access::Strict => "strict",
+    };
+    sql("UPDATE nodes SET firewall_access = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(name)
+        .statement()
+        .await?;
+    Ok(())
 }
 
 impl Numbered {
@@ -57,6 +88,10 @@ impl Numbered {
     pub fn names(&self, content: &Snapshot) -> bool {
         let addresses = self.peer_addresses.iter().flatten();
         addresses.eq(&content.peer_addresses)
+            // An agent that takes no exposures misses none.
+            && content
+                .strict_digest()
+                .is_none_or(|exposures| self.exposures == Some(exposures))
             && self
                 .wanted
                 .is_some_and(|wanted| wanted.digest == content.digest())
@@ -340,13 +375,46 @@ pub async fn fail(id: i64, code: &str) -> Result<()> {
 /// How many revisions back a node may still hold one and have it confirmed. It misses as many changes in a row before.
 const FORMER_REVISIONS: i64 = 100;
 
-/// Gives `node` the number `wanted` with the `peer_addresses` of that snapshot, and saves the rule change it carries out.
+/// What a numbered snapshot holds that a legacy digest leaves out.
+#[derive(Debug, Clone, Default)]
+pub struct Beside<'a> {
+    /// The addresses its peers dial. None while the node's agent takes none.
+    pub peer_addresses: Option<&'a BTreeSet<Ipv4Addr>>,
+    /// The [`Snapshot::strict_digest`]. None while the node's agent takes no exposures.
+    pub exposures: Option<Digest>,
+}
+
+/// [`number`], unless the row of `node` is no longer as it was `read`: a change of the LAN records can have marked it since, and a
+/// number built from older records would take that mark away. Answers whether it gave the number.
+pub async fn number_unless_changed(
+    node: &str,
+    read: &Numbered,
+    wanted: Applied,
+    beside: Beside<'_>,
+    change: Option<&Change>,
+) -> Result<bool> {
+    super::transaction(async |_| {
+        let now = super::get_node(node).await?;
+        if now.is_none_or(|now| now.firewall != *read) {
+            return Ok(false);
+        }
+        number(node, wanted, beside, change).await?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Gives `node` the number `wanted`, with what lies `beside` its digest, and saves the rule change it carries out.
 pub async fn number(
     node: &str,
     wanted: Applied,
-    peer_addresses: Option<&BTreeSet<Ipv4Addr>>,
+    beside: Beside<'_>,
     change: Option<&Change>,
 ) -> Result<()> {
+    let Beside {
+        peer_addresses,
+        exposures,
+    } = beside;
     let revision = i64::try_from(wanted.revision)
         .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))?;
     let change = change
@@ -374,7 +442,7 @@ pub async fn number(
             .await?;
         sql(
             "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
-                 firewall_conflict = 0, firewall_peer_addresses = ?5
+                 firewall_conflict = 0, firewall_peer_addresses = ?5, firewall_exposures = ?6
              WHERE name = ?1",
         )?
         .bind(node)
@@ -382,6 +450,7 @@ pub async fn number(
         .bind(wanted.digest.to_string())
         .bind(&change)
         .bind(&addresses)
+        .bind(exposures.map(|digest| format!("{revision} {digest}")))
         .update()
         .await?;
         super::realtime::updated(super::realtime::Record::Node(node)).await

@@ -174,5 +174,6 @@ pub async fn migrate() -> laravel::Result<()> {
         .migrate(|name| tracing::info!(migration = name, "applying migration"))
         .await?;
     // The core migration may already be recorded even when an extension migration just ran.
-    crate::db::transaction(async |tx| schema_migration::migrate(tx).await).await
+    crate::db::transaction(async |tx| schema_migration::migrate(tx).await).await?;
+    crate::db::kept_access::take_in().await
 }

@@ -124,7 +124,7 @@ A second table, `inet orbit_firewall_observe`, records which peer reached which 
 
 #### Legacy and strict access
 
-A snapshot's `access` says what the node's own policy opens beside the operator rules. The Hub sends `legacy`, and a missing `access` means the same. A legacy table ignores source sets and exposures.
+A snapshot's `access` says what the node's own policy opens beside the operator rules. The Hub sends `legacy`, and a missing `access` means the same. A legacy table ignores source sets and exposures. The Hub sends them all the same, so a node already holds [what it would open](#what-the-hub-declares) under strict access.
 
 A `strict` table closes everything but what is declared:
 
@@ -138,11 +138,37 @@ A `strict` table closes everything but what is declared:
 
 Both keep loopback, established connections, ICMP, DHCP, WireGuard UDP on the hub, the message bus on WireGuard, private DNS on the LAN, [temporary grants](#temporary-grants), the Instance bridge's own rules, Docker egress, the emergency opening and the operator rules. On a strict node, an operator's allow or an exposure that covers a port `sshd` listens on opens it to nobody else: the operator's rule stays and opens the other ports it names.
 
-- **Source sets.** `source_sets` gives each name its IPv4 and IPv6 addresses, without networks. Each one becomes two nftables sets, `source_<name>_ipv4` and `source_<name>_ipv6`. Rules see host addresses, so Instances behind one node share its address.
+- **Source sets.** `source_sets` gives each name its IPv4 and IPv6 addresses, without networks. Each one becomes two nftables sets, `source_<name>_ipv4` and `source_<name>_ipv6`. Rules see host addresses, so Instances behind one node share its address. The Hub gives ports with the same members one set.
 - **Exposures.** An exposure only allows. It has a `name`, a `zone`, a `source` (`"any"` or `{"set": "<name>"}`), a `destination` (`"any"` or `{"address": "<IPv4>"}`), a `port`, a `protocol` and a `path`. All of them must match. `path` is `host` for the node itself, or `docker` for a container's published port, matched by the address and port the client used before Docker's DNAT. An operator's deny comes first. A node holds up to 256 exposures and 32 source sets of 1,024 addresses.
 - **Zones.** A zone is an interface: `wireguard`, `incus` (the Instance bridge), `cluster_lan` (the one that holds the node's recorded `lan_address`) or `wan` (the one of the default route, looked up apart for IPv4 and IPv6). On a node with one network card, `cluster_lan` and `wan` are the same interface, so name a source or a destination to keep a LAN exposure off the internet. Any other interface is in no zone, and strict opens no exposure there.
 - **When zones are looked up.** The agent resolves them when it applies a snapshot, and when an operator converges the node. It saves them with the confirmed policy, so a reboot or a lost route does not change the table. At boot the table is loaded [before the network starts](#load-the-table-before-the-network-starts), when none of these interfaces has to exist: rules match an interface by its name.
 - **What is refused.** A strict snapshot with an empty `admin` set, an unknown set name or a zone without an interface is refused before the kernel changes. On a shared host with an active `ufw`, access has no effect: `ufw` decides there.
+
+##### What the Hub declares
+
+The Hub derives each Linux node's source sets and exposures from its own records. Rules name nodes, not Instances: the network ACL of an Instance and the login of each service still decide which Instance gets in. What a node has of itself it reaches without its own firewall, so it needs no exposure.
+
+| Service | Who gets in | From |
+| --- | --- | --- |
+| SSH (the `admin` set) | The node that runs the Hub, and every node with a grant to it | WireGuard |
+| Web ports, HTTPS also over UDP | Everyone, on a node with a web role | WireGuard and the Instance bridge |
+| | The Cluster's Router and the ingress nodes on the same LAN | The LAN |
+| | Everyone, on an `ingress` node and on one that serves a public Route itself | The internet |
+| Private DNS, NATS and the message bus | Everyone, on the node with that role | WireGuard |
+| Database servers | The nodes whose Instances attach one, worker nodes included | The network of the attachment |
+| Node Processes | The nodes whose Instances attach one, and those whose Routes proxy to one | The network of the address they use |
+| Mailpit | The `app-dev` nodes | WireGuard |
+| Reverb | The nodes whose Instances were given that listener | The network of its address |
+| Conn Server, port 3773 over TCP and UDP | The nodes in its host's `accessible_by` | WireGuard |
+| The services of an enabled extension | The nodes the extension names | WireGuard |
+
+- **Kept current.** Every five seconds the Hub reads its records once, derives all nodes from them and compares each with what it numbered last. Only a node whose content changed gets a new revision. A node that is away gets it with its next report. A node that is removed or gets another address leaves every set.
+- **Sent again.** A node that stays connected and does not take a revision gets the same one again, after 10 seconds at first and at most five minutes apart. That revision can be the one that takes access away. A revision conflict and a rule change that waits for its answer are left alone.
+- **Addresses and names.** An address on record only counts while its node still has it. When a node loses its LAN address, what was attached over the LAN opens nothing, on WireGuard neither. Two Clusters can use the same LAN address, so an address in a Route's upstream only means a node on the proxy's own LAN. For the same reason a port on the LAN only admits consumers on the LAN of its node: when the worker of a split Instance is in another Cluster than its web side, its LAN address is left out. A node outside every Cluster is left out too when another node on that LAN has the same address. A name counts as the address that the private DNS answers the proxy. A name it does not know opens nothing.
+- **Containers.** A port that a Docker container publishes on the address its consumers dial, or on every address, is a `docker` path. A container that publishes the same port on another address of the node leaves this one to the node's own listener.
+- **Roles.** A role opens its ports from the start of its installation. When the installation fails they close, unless the role was active before. A role that was active keeps its ports until its removal succeeds.
+- **Reverb.** The Hub records which listener the web side and the worker side of an Instance were given. A listener whose removal failed admits only the nodes that still have it. Before the Hub sends an order that can change a side's listener, it marks the side as unresolved. The node's confirmation settles it. After a lost answer the mark stays: only the last confirmed listener lets the side in, and the Hub logs the Instance. The next deploy or attachment change that succeeds settles it. After a Hub rollback, an earlier release can give out listeners without recording them. The next start of a release that does works them out from the Operations, and marks a side where they allow more than one. A node with such a listener must not get strict access before that.
+- **Extensions.** The Hub asks only the enabled ones. When one does not answer, every node keeps the revision it has.
 
 #### Load the table before the network starts
 

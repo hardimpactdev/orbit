@@ -61,6 +61,8 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 test-fixtures = []
 
 [dev-dependencies]
+# What a strict node checks of a snapshot, so a derived one is one it takes.
+orbit-firewall = { path = "../firewall" }
 # A real bus server in the tests' own process.
 orbit-bus = { path = "../orbit-bus" }
 tracing-subscriber.workspace = true

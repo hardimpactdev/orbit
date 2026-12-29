@@ -1,12 +1,15 @@
 //! A node's firewall as an agent that takes snapshots keeps it, for tests ([`crate::bus::fake::Agent::keep_firewall`]).
 
 use chrono::Utc;
+use orbit_proto::firewall::exposure::Access;
 use orbit_proto::firewall::{
     Applied, Apply, FirewallRule, FirewallState, LiveRule, PolicyMode, Report, SNAPSHOT_PARAM,
     Snapshot,
 };
 use orbit_proto::state::NodeState;
-use orbit_proto::{ActionError, FIREWALL_SNAPSHOT_CAPABILITY, action, rpc};
+use orbit_proto::{
+    ActionError, FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action, rpc,
+};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
@@ -159,6 +162,21 @@ pub fn announce(state: &AppState, node: &str) {
             ..Default::default()
         },
     );
+}
+
+/// The agent of `node` can also render strict access, and the Hub gives it that.
+pub async fn announce_strict(state: &AppState, node: &str) {
+    let capabilities = [FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY];
+    state.node_states.record_known_roles(
+        node,
+        orbit_proto::state::KnownRoles {
+            capabilities: capabilities.map(str::to_owned).into(),
+            ..Default::default()
+        },
+    );
+    crate::db::firewall::set_access(node, Access::Strict)
+        .await
+        .expect("the node is on record");
 }
 
 /// The state report `node` sends now: a healthy firewall with the snapshot the test agent keeps for it.
