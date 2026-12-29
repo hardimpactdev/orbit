@@ -610,7 +610,7 @@ async fn queued_task_edit_save_and_start_recovered_once(_app: Application) {
     .statement()
     .await
     .unwrap();
-    let caller = orbit_extension::Caller::Node("operator".into());
+    let caller = orbit_extension::testing::caller("operator");
     let created = tasks::create(
         Some(tasks::Reader {
             host: &*host,

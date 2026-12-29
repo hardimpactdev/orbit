@@ -161,6 +161,7 @@ fn the_context_names_platform_and_boundaries() {
     let macos = context::render(&Facts {
         runner: Some(crate::runner::Runner {
             hint_node: Some("nick-vm".into()),
+            hint_id: None,
             vm_template: "macos-dev".into(),
         }),
         root: Some("apps/web/public".into()),
@@ -308,7 +309,7 @@ async fn a_provisioned_instance_keeps_its_platform_when_the_runner_changes(_app:
     let linux = task(None, "Linux", None).await;
     instance(linux.id).await;
     tasks_store::sql(
-        "INSERT INTO task_project_runners (project_id, node, vm_template) VALUES (1, 'nick-vm', 'macos-dev')",
+        "INSERT INTO task_project_runners (project_id, node, vm_template) VALUES (1, (SELECT id FROM nodes WHERE name = 'nick-vm'), 'macos-dev')",
     )
     .unwrap()
     .statement()
@@ -325,12 +326,14 @@ async fn a_provisioned_instance_keeps_its_platform_when_the_runner_changes(_app:
     // A macOS Instance stays macOS, on the node and template it was cloned with, after the runner goes.
     let macos = task(None, "macOS", None).await;
     instance(macos.id).await;
-    tasks_store::sql("UPDATE instances SET node = 'mac-1' WHERE id = ?1")
-        .unwrap()
-        .bind(macos.id + 100)
-        .statement()
-        .await
-        .unwrap();
+    tasks_store::sql(
+        "UPDATE instances SET node = (SELECT id FROM nodes WHERE name = 'mac-1') WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(macos.id + 100)
+    .statement()
+    .await
+    .unwrap();
     tasks_store::sql(
         "INSERT INTO instance_vm_templates (instance_id, template) VALUES (?1, 'sonoma')",
     )

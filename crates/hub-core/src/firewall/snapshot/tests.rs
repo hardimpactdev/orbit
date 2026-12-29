@@ -289,7 +289,7 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     assert!(ahead.revision > backup.revision);
     db::sql(
         "INSERT INTO firewall_rules (id, node, action, port, protocol, source, status, drift, created_at, updated_at, held)
-         VALUES (?1, 'n1', 'allow', '8080', 'tcp', 'any', 'active', 'in_sync', ?2, ?2, 1)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'n1'), 'allow', '8080', 'tcp', 'any', 'active', 'in_sync', ?2, ?2, 1)",
     )
     .unwrap()
     .bind(revoked.rule)

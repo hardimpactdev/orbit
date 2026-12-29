@@ -76,7 +76,7 @@ macro_rules! with_reach {
     ($query:literal) => {
         concat!(
             "WITH reach(node) AS (
-                SELECT ?1 UNION SELECT serving FROM node_access WHERE consumer = ?1
+                SELECT id FROM nodes WHERE name = ?1 UNION SELECT serving FROM node_access WHERE consumer = (SELECT id FROM nodes WHERE name = ?1)
             ),
             envs(environment_id) AS (
                 SELECT environment_id FROM conn_environments

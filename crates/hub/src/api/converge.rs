@@ -188,9 +188,8 @@ pub(crate) async fn admit_fleet(
     agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
     // Keep host adoption in the Conn Server worker, even on a retry or FIFO resume.
-    let mut input = json!({"nodes": names, "full": false, "agent_fleet": true});
-    let mut admitted =
-        admit_operation(state, MANY, input.clone(), names, None, false, None).await?;
+    let input = json!({"nodes": names, "full": false, "agent_fleet": true});
+    let mut admitted = admit_operation(state, MANY, input, names, None, false, None).await?;
     if let Some(pin) = agent_pin {
         if admitted.operation.status == db::Status::Running {
             let now = chrono::Utc::now();
@@ -206,14 +205,14 @@ pub(crate) async fn admit_fleet(
                 .await?;
             }
         } else {
-            // Persist the deferred pin in `operations.params` so a restart while queued preserves it.
-            input["deferred_agent_pin"] = json!(pin);
-            db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")?
+            // Persist the deferred pin in `operations.params` so a restart while queued preserves it. It joins what is
+            // stored, which names the nodes by their identities.
+            db::sql("UPDATE operations SET params = json_set(params, '$.deferred_agent_pin', json(?2)) WHERE id = ?1")?
                 .bind(admitted.operation.id.to_string())
-                .bind(input.to_string())
+                .bind(json!(pin).to_string())
                 .update()
                 .await?;
-            admitted.operation.input = input;
+            admitted.operation.input["deferred_agent_pin"] = json!(pin);
             admitted.deferred_agent_pin = Some(pin);
         }
     }
@@ -263,7 +262,7 @@ async fn admit_operation(
     deferred_agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
     ensure_no_hub_release().await?;
-    ensure_no_node_claim(state, names)?;
+    ensure_no_node_claim(state, names).await?;
     let mut targets = Vec::with_capacity(names.len());
     let mut batch_singletons = HashMap::new();
     for name in names {
@@ -323,7 +322,7 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     }
     // Before the comparison: a converge under way may still send the settings a newer change replaced, and the last
     // report says nothing about them yet.
-    ensure_no_node_claim(state, &[name.to_owned()])?;
+    ensure_no_node_claim(state, &[name.to_owned()]).await?;
     ensure_no_running_node_operation(name).await?;
     let records = db::tools::list(name).await?;
     let report = state.node_states.latest(name);
@@ -408,7 +407,7 @@ async fn admit_provider_template(
     })?;
     if let Some(open) = db::sql(
         "SELECT id FROM operations
-         WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.converge' AND status IN ('queued', 'running')
            AND json_extract(params, '$.provider_template.name') = ?2
            AND json_extract(params, '$.provider_template.provider_clis') = ?3
          ORDER BY rowid LIMIT 1",
@@ -803,12 +802,12 @@ mod tests {
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
               VALUES (1, 'p', 'p', 'PPP', 'laravel', 'public', 't', 't')",
             "INSERT INTO instances (id, project_id, node, name, status, kind, address, created_at, updated_at) VALUES
-              (3, 1, 'n1', 'default', 'active', 'development', '10.253.0.30', 't', 't'),
-              (4, 1, 'n1', 'feat', 'active', 'development', '10.253.0.40', 't', 't'),
-              (5, 1, 'n1', 'new', 'creating', 'development', NULL, 't', 't'),
-              (6, 1, 'n1', 'gone', 'destroying', 'development', '10.253.0.60', 't', 't'),
-              (7, 1, 'n1', 'live', 'active', 'production', '10.253.0.70', 't', 't'),
-              (8, 1, 'n2', 'other', 'active', 'development', '10.253.0.80', 't', 't')",
+              (3, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', 'development', '10.253.0.30', 't', 't'),
+              (4, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'feat', 'active', 'development', '10.253.0.40', 't', 't'),
+              (5, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'new', 'creating', 'development', NULL, 't', 't'),
+              (6, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'gone', 'destroying', 'development', '10.253.0.60', 't', 't'),
+              (7, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'live', 'active', 'production', '10.253.0.70', 't', 't'),
+              (8, 1, (SELECT id FROM nodes WHERE name = 'n2'), 'other', 'active', 'development', '10.253.0.80', 't', 't')",
         ] {
             db::sql(query).unwrap().statement().await.unwrap();
         }
@@ -2782,7 +2781,7 @@ mod tests {
         // While a converge holds n1, neither another converge nor a role change starts.
         let claim = state
             .locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &["n1".into()])
+            .try_claim([orbit_hub_core::testing::node_lock("n1").await])
             .unwrap();
         let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -3217,10 +3216,7 @@ mod tests {
             );
             let claim = state
                 .locks
-                .try_claim_all(
-                    crate::locks::ResourceKind::Node,
-                    std::slice::from_ref(&first),
-                )
+                .try_claim([orbit_hub_core::testing::node_lock(&first).await])
                 .unwrap();
             let err = crate::operations::converge::run((*state).clone(), vec![target], false)
                 .await
@@ -3287,7 +3283,10 @@ mod tests {
             );
             let claim = state
                 .locks
-                .try_claim_all(crate::locks::ResourceKind::Node, &[a.clone(), b.clone()])
+                .try_claim([
+                    orbit_hub_core::testing::node_lock(&a).await,
+                    orbit_hub_core::testing::node_lock(&b).await,
+                ])
                 .unwrap();
             let error = crate::operations::converge::run((*state).clone(), targets, false)
                 .await

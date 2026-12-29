@@ -404,7 +404,7 @@ pub(super) fn persist_retained(
     // authenticated verified bytes with valid owner-only security attributes.
     match open_child_dir_nofollow(root_fd.as_fd(), &op_dir_name, euid) {
         Ok(existing_fd) => {
-            verify_retained_dir(existing_fd.as_fd(), binding, format, Some(archive))
+            verify_retained_dir(existing_fd.as_fd(), binding, format, Some(archive), None)
                 .map_err(|err| format!("refusing to overwrite existing retained entry: {err}"))?;
             return Ok(paths);
         }
@@ -467,11 +467,10 @@ pub(super) fn persist_retained(
                 .map_err(|open_err| {
                     format!("retained destination collision for {op_dir_name}: {open_err}")
                 })?;
-            verify_retained_dir(existing_fd.as_fd(), binding, format, Some(archive)).map_err(
-                |verify_err| {
+            verify_retained_dir(existing_fd.as_fd(), binding, format, Some(archive), None)
+                .map_err(|verify_err| {
                     format!("refusing to overwrite conflicting retained entry: {verify_err}")
-                },
-            )?;
+                })?;
             Ok(paths)
         }
         Err(err) => Err(format!("publish retained signing entry: {err}")),
@@ -483,10 +482,13 @@ pub(super) fn persist_retained(
 /// Verifies owner-only permissions, absence of symlinks/hardlinks, complete binding equality,
 /// `.sha256` sidecar equality, exact byte length, archive format magic, and constant-time SHA-256
 /// digest before returning the verified bytes. Fails closed on any anomaly.
+///
+/// `former_scope` is what a binding recorded for the same caller before nodes had identities.
 pub(super) fn load_and_verify_retained(
     storage_root: &Path,
     expected: &RetainedBinding,
     format: ArchiveFormat,
+    former_scope: Option<&str>,
 ) -> Result<(Vec<u8>, RetainedArtifactPaths), SignError> {
     validate_storage_root_path(storage_root)?;
     validate_single_component(&expected.artifact_filename).map_err(|err| {
@@ -521,8 +523,8 @@ pub(super) fn load_and_verify_retained(
         }
     };
 
-    let archive =
-        verify_retained_dir(op_fd.as_fd(), expected, format, None).map_err(|err| match err {
+    let archive = verify_retained_dir(op_fd.as_fd(), expected, format, None, former_scope)
+        .map_err(|err| match err {
             VerifyError::Unavailable(msg) => SignError::TransferFailed {
                 code: error_code::OUTPUT_UNAVAILABLE,
                 message: msg,
@@ -554,6 +556,7 @@ fn verify_retained_dir(
     expected: &RetainedBinding,
     format: ArchiveFormat,
     expected_bytes: Option<&[u8]>,
+    former_scope: Option<&str>,
 ) -> Result<Vec<u8>, VerifyError> {
     let euid = current_euid();
 
@@ -564,6 +567,11 @@ fn verify_retained_dir(
         .map_err(|err| VerifyError::Tampered(format!("retained binding.json is invalid: {err}")))?;
     validate_binding_receipt_keys(&binding_value, &expected.receipt)?;
     name_recorded_target(&mut binding_value, &expected.receipt);
+    if let Some(former) = former_scope
+        && binding_value["caller_scope"] == *former
+    {
+        binding_value["caller_scope"] = expected.caller_scope.as_str().into();
+    }
     let stored_binding: RetainedBinding = serde_json::from_value(binding_value)
         .map_err(|err| VerifyError::Tampered(format!("retained binding.json is invalid: {err}")))?;
     if !stored_binding.matches(expected) {

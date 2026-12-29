@@ -5,9 +5,9 @@
 use laravel::db::Transaction;
 
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    tx.query("CREATE TABLE nodes (name TEXT PRIMARY KEY)")
-        .statement()
-        .await?;
+    for statement in orbit_extension::testing::NODES {
+        tx.query(statement).statement().await?;
+    }
     tx.query("CREATE TABLE extension_switches (slug TEXT PRIMARY KEY, enabled_at TEXT NOT NULL)")
         .statement()
         .await?;
@@ -29,7 +29,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "CREATE TABLE instances (
         id              INTEGER PRIMARY KEY,
         project_id      INTEGER NOT NULL,
-        node            TEXT NOT NULL DEFAULT 'linux-1',
+        node            TEXT NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001',
         name            TEXT NOT NULL DEFAULT '',
         branch          TEXT,
         root            TEXT,

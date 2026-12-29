@@ -5,13 +5,17 @@
 //! A short one ends `failed` with `operation.interrupted`, its records released for a retry, and never held a secret in
 //! the database.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
-use orbit_proto::action;
+use orbit_bus_client::{Client, client::Serving};
+use orbit_bus_proto::{fleet as subjects, order::Order};
+use orbit_proto::{ActionResult, action};
 use serde_json::{Map, Value, json};
 
 use crate::api::tests::{FP, TestState, assert_operations_hold_none_of, call, finished, state};
@@ -19,7 +23,9 @@ use crate::bus::fake::{Agent, Run};
 use crate::db::{
     self, databases as ddb, instances as idb, routes as rdb, tools as tdb, websockets as wdb,
 };
+use crate::live_bus::LiveBus;
 use crate::operations;
+use crate::presence::Transport;
 
 /// A node whose Reverb listener never gets the websocket registry.
 const UNREACHABLE_LISTENER: &str = "10.0.0.66";
@@ -2118,7 +2124,7 @@ fn online_node_remove_deletes_removed_roles_and_websocket_nodes_when_node_remove
             wdb::node_records().await.unwrap().is_empty(),
             "websocket_nodes must be cleared when websocket role.remove succeeds"
         );
-        let raw_ws_rows: i64 = db::sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = 'n'")
+        let raw_ws_rows: i64 = db::sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = (SELECT id FROM nodes WHERE name = 'n')")
             .unwrap()
             .scalar()
             .await
@@ -2463,6 +2469,241 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
         }
         assert_operations_hold_none_of(&secrets).await;
     }));
+}
+
+/// The node `n` on nothing but the message bus, across two Hubs: each has a bus of its own, and the agent keeps its journal.
+#[derive(Clone, Default)]
+struct OnBus {
+    /// The result of each order that ran, by its id.
+    journal: Arc<Mutex<HashMap<String, ActionResult>>>,
+    /// Each order that came, also again: its id and action.
+    came: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+impl OnBus {
+    /// Gives the fleet of [`fleet`] a bus on its node `db2`, which is not up yet.
+    async fn bus(state: &TestState) -> LiveBus {
+        LiveBus::down(state, "10.44.0.21").await
+    }
+
+    /// The agent comes to `bus`. With `answers` it says how its orders ended; without, the Hub never hears of `instance.create`.
+    async fn joins(&self, state: &TestState, bus: &LiveBus, answers: bool) -> (Client, Serving) {
+        let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
+        let client = bus.enroll(state, "n").await;
+        let agent = self.clone();
+        let subject = subjects::to_node("n", subjects::ORDER);
+        let serving = client.serve_calls(&subject, move |request| {
+            let now = Utc::now().timestamp();
+            let order = Order::verify(&request.payload, hub.as_bytes(), "n", now);
+            let agent = agent.clone();
+            async move {
+                let order = order?;
+                let (id, kind) = (order.order_id, order.kind);
+                agent.came.lock().unwrap().push((id.clone(), kind.clone()));
+                let params = serde_json::from_slice(&order.params).unwrap();
+                let nil = uuid::Uuid::nil();
+                let done = agent
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .entry(id)
+                    .or_insert_with(|| match answer(&kind, &params) {
+                        Ok(output) => ActionResult::success(nil, output),
+                        Err(error) => ActionResult::failure(nil, error),
+                    })
+                    .clone();
+                if !answers && kind == action::INSTANCE_CREATE {
+                    std::future::pending::<()>().await;
+                }
+                Ok(serde_json::to_vec(&done).unwrap().into())
+            }
+        });
+        let serving = tokio::time::timeout(LIMIT, serving).await.unwrap().unwrap();
+        (client, serving)
+    }
+
+    fn creates(&self) -> Vec<String> {
+        let came = self.came.lock().unwrap();
+        let creates = came
+            .iter()
+            .filter(|(_, kind)| kind == action::INSTANCE_CREATE);
+        creates.map(|(id, _)| id.clone()).collect()
+    }
+}
+
+/// The first Hub sends `instance.create` to `n` over the bus and stops once the agent carried it out, before it hears of that. The
+/// next one starts with nothing in memory. Hands `then` that Hub, the agent, the Operation and the Instance.
+fn create_cut_off(then: impl AsyncFnOnce(&TestState, &Arc<Agent>, OnBus, uuid::Uuid, i64)) {
+    let (_dir, path) = crate::app::test_database();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let (nats, node) = (Agent::new(answer), OnBus::default());
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&nats));
+    let (operation, instance) = laravel::testing::__run(first.scope(async || {
+        let state = state(&first).await;
+        fleet(&nats).await;
+        for (name, address) in [("n", "10.44.0.22"), ("db2", "10.44.0.21")] {
+            db::access::set_address(name, Some(address)).await.unwrap();
+        }
+        db::set_role("db2", "bus", "active", Utc::now()).await.unwrap();
+        let project = json!({
+            "slug": "crm", "type": "laravel-app", "repository_url": "https://github.com/acme/crm.git",
+            "root": "public", "default_branch": "main",
+        });
+        let (st, res) = call(&state, Method::POST, "/api/v1/projects", Some(project)).await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+        crate::presence::test_go_offline(&state, "n", Utc::now()).await;
+        let mut bus = OnBus::bus(&state).await;
+        bus.start().await;
+        laravel::task::spawn(crate::bus_link::follow((*state).clone()));
+        within("the bus", async || crate::bus_link::usable(&state).await.is_some()).await;
+        let _agent = node.joins(&state, &bus, false).await;
+        within("the node", async || state.presence.transport("n") == Some(Transport::Bus)).await;
+        let body = json!({"project": "crm", "node": "n", "name": "default"});
+        let (st, res) = call(&state, Method::POST, "/api/v1/instances", Some(body)).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        within("the order", async || !node.creates().is_empty()).await;
+        let id: uuid::Uuid = res["data"]["id"].as_str().unwrap().parse().unwrap();
+        let op = db::get_operation(id).await.unwrap().unwrap();
+        (id, op.input["instance_id"].as_i64().unwrap())
+    }));
+    let bootstrap = Arc::default();
+    let second =
+        crate::app::testing_on_changed(&path, &key, Arc::clone(&nats), bootstrap, |state| {
+            state.presence = Default::default();
+        });
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        assert!(!state.presence.is_online("n"));
+        then(&state, &nats, node, operation, instance).await;
+    }));
+}
+
+async fn within(what: &str, reached: impl AsyncFn() -> bool) {
+    let waits = async {
+        while !reached().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let ended = tokio::time::timeout(LIMIT, waits).await;
+    ended.unwrap_or_else(|_| panic!("{what} takes too long"));
+}
+
+/// Whether the NATS agent got an order of `operation`.
+fn over_nats(nats: &Agent, operation: uuid::Uuid) -> bool {
+    let id = operation.to_string();
+    nats.wire_orders()
+        .iter()
+        .any(|sent| sent.order.id.starts_with(&id))
+}
+
+/// The job resumes before the Hub is on the bus. It waits for the node, sends its order again there, and the journal answers.
+#[test]
+fn instance_create_on_the_bus_recovers_its_result_after_a_hub_restart() {
+    create_cut_off(async |state, nats, node, operation, instance| {
+        let sent = node.creates();
+        // The Hub's start gets to the bus only after the jobs.
+        operations::resume(state).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut bus = OnBus::bus(state).await;
+        laravel::task::spawn(crate::bus_link::follow((**state).clone()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let op = db::get_operation(operation).await.unwrap().unwrap();
+        assert!(op.status.is_open(), "{op:?}");
+        let i = idb::get(instance).await.unwrap().unwrap();
+        assert_ne!(i.status, idb::status::FAILED);
+        bus.start().await;
+        let _agent = node.joins(state, &bus, true).await;
+
+        let done = operations::wait_settled(state, operation, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        let i = idb::get(instance).await.unwrap().unwrap();
+        assert_eq!(i.status, idb::status::ACTIVE);
+        let creates = node.creates();
+        assert!(creates.len() > sent.len(), "the order came again");
+        assert!(creates.iter().all(|id| *id == sent[0]));
+        let journal = node.journal.lock().unwrap();
+        assert_eq!(
+            journal
+                .keys()
+                .filter(|id| id.contains(".instance.create."))
+                .count(),
+            1
+        );
+        assert!(!over_nats(nats, operation));
+    });
+}
+
+/// The bus stays away. The create waits for a while and then fails as for any node that is offline, and the nodes on NATS never
+/// wait at all.
+#[test]
+fn instance_create_gives_up_on_a_bus_that_stays_away_and_nats_goes_on() {
+    create_cut_off(async |state, nats, node, operation, instance| {
+        let _bus = OnBus::bus(state).await;
+        crate::presence::test_seen("db2", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        laravel::task::spawn(crate::bus_link::follow((**state).clone()));
+        let began = tokio::time::Instant::now();
+        operations::resume(state).await.unwrap();
+
+        let ping = async |s, node: &'static str| {
+            let job = move |s: crate::AppState| async move {
+                operations::require_online(&s, node).await?;
+                operations::send_action(&s, node, action::PING, json!({})).await
+            };
+            let op = operations::start(s, node, "node.action", json!({"kind": "ping"}), job).await;
+            operations::wait_settled(s, op.unwrap().id, LIMIT)
+                .await
+                .unwrap()
+        };
+        let done = ping(state, "db2").await;
+        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+        // One that was never on the bus is offline at once.
+        db::insert_node("gone", "gone", &[], Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            ping(state, "gone").await.error_code.as_deref(),
+            Some("node.offline")
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "nobody waited for the bus"
+        );
+        assert!(
+            db::get_operation(operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                .is_open()
+        );
+
+        let done = operations::wait_settled(state, operation, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(done.status, db::Status::Failed);
+        assert_eq!(done.error_code.as_deref(), Some("node.offline"), "{done:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(12),
+            "{:?}",
+            began.elapsed()
+        );
+        let i = idb::get(instance).await.unwrap().unwrap();
+        assert_eq!(i.status, idb::status::FAILED);
+        assert!(!over_nats(nats, operation) && node.creates().len() == 1);
+        // The time after the start is over, so the next job does not wait again.
+        let again = tokio::time::Instant::now();
+        assert_eq!(
+            ping(state, "n").await.error_code.as_deref(),
+            Some("node.offline")
+        );
+        assert!(again.elapsed() < Duration::from_secs(2));
+    });
 }
 
 /// The attachments travel in the `instance.create` order, which the node carries out before the setup steps: a Hub

@@ -48,6 +48,7 @@
       "  %%> - one call stays open for at most two hours: for an order that takes longer the Hub calls again after each hour, and the node joins the call to the action that runs",
       "  %%> - the node refuses an order that was changed, has expired, is for another node, or is not signed by the Hub it pinned",
       "  %%> - the Hub calls again with the same order after a lost answer, and the node's journal answers what already ran; the steps below show an order on NATS",
+      "  %%> - after a Hub start a resumed job waits up to 2 minutes for a node that is known from the bus, as the Hub gets there after its jobs resume; then the node counts as offline (`node.offline`). A node on NATS alone never waits",
       "  %%> - the record keeps the order as unfinished until its node says that it ended, whether or not its Operation still waits; the Hub asks the node about those that nobody waits for",
       "  %%> - what a failed action says is kept only for an order whose parameters do no more than name things; for every other order the error code and the failed step, when they are the Orbit Agent's own, and the typed evidence stay, as the words may quote a secret in any form; a failed `instance.exec` keeps its redacted output and gets a fixed message",
       "  %%> - a cancellation goes first: until the node answered it, the Hub does not send the order again",

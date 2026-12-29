@@ -590,7 +590,7 @@ async fn tasks_runner_web_lab_releases_obsolete_mac_queue_reservations(app: Appl
     assert_eq!(status, StatusCode::OK, "{body}");
     let holder = super::todo_task(&s, project).await;
     super::wake_bind_on(MAC, project, &holder, "running", "active", "awake").await;
-    db::sql("UPDATE task_instances SET host = ?1, slot_taken_at = ?2 WHERE task_id = ?3")
+    db::sql("UPDATE task_instances SET host = (SELECT id FROM nodes WHERE name = ?1), slot_taken_at = ?2 WHERE task_id = ?3")
         .unwrap()
         .bind(MAC)
         .bind(Utc::now().to_rfc3339())
@@ -766,7 +766,7 @@ async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_
 /// The automatic retry the start of a task waits for: its kind, attempts and node.
 async fn start_retry(task: &Value) -> Option<(i64, Option<String>)> {
     let row =
-        db::sql("SELECT attempts, node FROM task_retries WHERE task_id = ?1 AND kind = 'start'")
+        db::sql("SELECT attempts, COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM task_retries WHERE task_id = ?1 AND kind = 'start'")
             .unwrap()
             .bind(task["id"].as_i64().unwrap())
             .select_one()

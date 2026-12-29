@@ -4,7 +4,7 @@
 //! restart of the Hub, and never to the other one. A node keeps its results per order, but only what reaches it can be
 //! recognized, so an order that waits on one transport and goes out on the other could run twice.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use uuid::Uuid;
 
 use super::{Result, sql};
@@ -35,11 +35,11 @@ pub async fn pin(id: &str, node: &str, reached: Option<Transport>) -> Result<Tra
         Transport::Bus => BUS,
     });
     // One statement decides, so of two calls at once the second finds what the first one saved.
-    sql("INSERT INTO order_transports (order_id, node, transport) VALUES (?1, ?2, CASE
+    sql("INSERT INTO order_transports (order_id, node, transport) VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), CASE
              WHEN ?3 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM operations WHERE id = ?3 AND orders_pinned = 1)
              THEN 'nats'
              ELSE coalesce(?4,
-                 (SELECT transport FROM order_transports WHERE node = ?2 ORDER BY rowid DESC LIMIT 1),
+                 (SELECT transport FROM order_transports WHERE node = (SELECT id FROM nodes WHERE name = ?2) ORDER BY rowid DESC LIMIT 1),
                  'nats')
              END)
          ON CONFLICT (order_id, node) DO NOTHING")?
@@ -58,7 +58,7 @@ pub async fn pin(id: &str, node: &str, reached: Option<Transport>) -> Result<Tra
 /// # Errors
 /// The records cannot be read.
 pub async fn pinned(id: &str, node: &str) -> Result<Option<Transport>> {
-    let saved = sql("SELECT transport FROM order_transports WHERE order_id = ?1 AND node = ?2")?
+    let saved = sql("SELECT transport FROM order_transports WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2)")?
         .bind(id)
         .bind(node)
         .scalar::<String>()
@@ -97,7 +97,7 @@ pub async fn begin(
 ) -> Result<bool> {
     let held = sql("UPDATE order_transports
          SET unfinished_until = max(coalesce(unfinished_until, 0), ?3), secrets = max(secrets, ?4), kind = ?5
-         WHERE order_id = ?1 AND node = ?2 AND transport = 'bus' RETURNING secrets")?
+         WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2) AND transport = 'bus' RETURNING secrets")?
     .bind(id)
     .bind(node)
     .bind(until.timestamp())
@@ -106,6 +106,23 @@ pub async fn begin(
     .scalar::<bool>()
     .await?;
     held.ok_or_else(|| laravel::Error::msg(format!("order {id} is not pinned to the message bus")))
+}
+
+/// Whether `node` is known from the bus: its last order went there, or it got a certificate for it after `since`.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn known_on_bus(node: &str, since: DateTime<Utc>) -> Result<bool> {
+    let known = sql(
+        "SELECT coalesce(n.bus_certified_at >= ?2, 0) OR coalesce((SELECT t.transport = 'bus'
+             FROM order_transports t WHERE t.node = n.id ORDER BY t.rowid DESC LIMIT 1), 0)
+         FROM nodes n WHERE n.name = ?1",
+    )?
+    .bind(node)
+    .bind(since.to_rfc3339_opts(SecondsFormat::Micros, true))
+    .scalar::<bool>()
+    .await?;
+    Ok(known.unwrap_or(false))
 }
 
 /// What the records know of an order that was sent over the bus.
@@ -122,7 +139,7 @@ pub struct Sent {
 /// # Errors
 /// The records cannot be read.
 pub async fn sent(id: &str, node: &str) -> Result<Sent> {
-    let row = sql("SELECT kind, secrets FROM order_transports WHERE order_id = ?1 AND node = ?2")?
+    let row = sql("SELECT kind, secrets FROM order_transports WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2)")?
         .bind(id)
         .bind(node)
         .select_one()
@@ -141,7 +158,7 @@ pub async fn sent(id: &str, node: &str) -> Result<Sent> {
 /// The records cannot be written.
 pub async fn ended(id: &str, node: &str, until: Option<i64>) -> Result<()> {
     sql("UPDATE order_transports SET unfinished_until = NULL
-         WHERE order_id = ?1 AND node = ?2 AND (?3 IS NULL OR unfinished_until = ?3)")?
+         WHERE order_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2) AND (?3 IS NULL OR unfinished_until = ?3)")?
     .bind(id)
     .bind(node)
     .bind(until)
@@ -157,7 +174,7 @@ pub async fn ended(id: &str, node: &str, until: Option<i64>) -> Result<()> {
 /// The records cannot be read.
 pub async fn unfinished(now: DateTime<Utc>) -> Result<Vec<Unfinished>> {
     sql(
-        "SELECT order_id, node, unfinished_until FROM order_transports WHERE unfinished_until > ?1",
+        "SELECT order_id, (SELECT name FROM nodes WHERE id = node), unfinished_until FROM order_transports WHERE unfinished_until > ?1",
     )?
     .bind((now - FORGOTTEN).timestamp())
     .select()
@@ -243,6 +260,29 @@ mod tests {
             pin(&order().await, "n2", None).await.unwrap(),
             Transport::Nats
         );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_is_known_from_the_bus_by_its_last_order_or_a_fresh_certificate(
+        _app: laravel::Application,
+    ) {
+        node("n1").await;
+        let now = Utc::now();
+        let day = now - TimeDelta::hours(24);
+        assert!(!known_on_bus("n1", day).await.unwrap() && !known_on_bus("x", day).await.unwrap());
+        for (transport, known) in [(ON_NATS, false), (ON_BUS, true), (ON_NATS, false)] {
+            pin(&order().await, "n1", transport).await.unwrap();
+            assert_eq!(known_on_bus("n1", day).await.unwrap(), known);
+        }
+        db::set_nats_key("n1", "key").await.unwrap();
+        for (at, known) in [(day - TimeDelta::seconds(1), false), (now, true)] {
+            assert!(
+                db::bus_access::certified("n1", "key", None, at)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(known_on_bus("n1", day).await.unwrap(), known);
+        }
     }
 
     /// An Operation runs while the Hub is updated. Its orders may be under way already, and nothing says so.
@@ -348,9 +388,11 @@ mod tests {
         node("n1").await;
         let id = order().await;
         pin(&id, "n1", ON_BUS).await.unwrap();
-        db::transaction(async |_| db::node_settings::rename("n1", "n3").await)
-            .await
-            .unwrap();
+        db::transaction(async |_| {
+            db::node_settings::rename(db::node_ids::require("n1").await?, "n3").await
+        })
+        .await
+        .unwrap();
         assert_eq!(pin(&id, "n3", ON_NATS).await.unwrap(), Transport::Bus);
     }
 }

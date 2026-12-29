@@ -42,7 +42,7 @@ pub struct Effective {
 
 pub async fn get(platform: &str, node: Option<&str>) -> Result<Effective> {
     let row = sql("SELECT node IS NOT NULL, preferences FROM tool_preferences
-                  WHERE platform = ?1 AND (node = ?2 OR node IS NULL)
+                  WHERE platform = ?1 AND (node = (SELECT id FROM nodes WHERE name = ?2) OR node IS NULL)
                   ORDER BY node IS NOT NULL DESC LIMIT 1")?
     .bind(platform)
     .bind(node)
@@ -83,7 +83,7 @@ pub async fn put(platform: &str, node: Option<&str>, preferences: &Preferences) 
     let value = serde_json::to_string(preferences)
         .map_err(|_| laravel::Error::msg("could not encode tool preferences"))?;
     sql(
-        "INSERT INTO tool_preferences (platform, node, preferences) VALUES (?1, ?2, ?3)
+        "INSERT INTO tool_preferences (platform, node, preferences) VALUES (?1, COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), ?3)
          ON CONFLICT DO UPDATE SET preferences = excluded.preferences",
     )?
     .bind(platform)
@@ -95,7 +95,7 @@ pub async fn put(platform: &str, node: Option<&str>, preferences: &Preferences) 
 }
 
 pub async fn reset(platform: &str, node: Option<&str>) -> Result<()> {
-    sql("DELETE FROM tool_preferences WHERE platform = ?1 AND node IS ?2")?
+    sql("DELETE FROM tool_preferences WHERE platform = ?1 AND CASE WHEN ?2 IS NULL THEN node IS NULL ELSE node = (SELECT id FROM nodes WHERE name = ?2) END")?
         .bind(platform)
         .bind(node)
         .statement()

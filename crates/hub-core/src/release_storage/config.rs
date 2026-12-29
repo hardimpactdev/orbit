@@ -323,7 +323,7 @@ pub async fn is_configured() -> Result<bool, ConfigError> {
 pub async fn load_config() -> Result<Option<ReleaseStorageConfig>, ConfigError> {
     let row = db::sql(
         "SELECT endpoint, region, bucket, access_key_id, secret_access_key_ciphertext,
-                max_releases_per_artifact, updated_at, updated_by_node
+                max_releases_per_artifact, updated_at, (SELECT name FROM nodes WHERE id = updated_by_node)
          FROM release_artifact_storage
          WHERE id = 1",
     )
@@ -399,7 +399,7 @@ pub async fn configured_max_releases() -> usize {
 pub async fn load_status() -> Result<ReleaseStorageStatus, ConfigError> {
     let active_publications_count = active_publications_count().await?;
     let row = db::sql(
-        "SELECT endpoint, region, bucket, max_releases_per_artifact, updated_at, updated_by_node
+        "SELECT endpoint, region, bucket, max_releases_per_artifact, updated_at, (SELECT name FROM nodes WHERE id = updated_by_node)
          FROM release_artifact_storage
          WHERE id = 1",
     )
@@ -518,7 +518,7 @@ pub async fn configure(
         "INSERT INTO release_artifact_storage
             (id, endpoint, region, bucket, access_key_id, secret_access_key_ciphertext,
              max_releases_per_artifact, updated_at, updated_by_node)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE((SELECT id FROM nodes WHERE name = ?8), ?8))
          ON CONFLICT (id) DO UPDATE SET
             endpoint = excluded.endpoint,
             region = excluded.region,

@@ -40,7 +40,7 @@ async fn with_instance() {
          VALUES (1, 'A', 'a', 'AAA', 'laravel-app', 'none', 'public',
                  '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');
          INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-         VALUES (5, 1, 'n1', 'default', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');",
+         VALUES (5, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');",
     )
     .unwrap()
     .unprepared()

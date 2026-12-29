@@ -21,7 +21,7 @@ async fn fixture() -> NodeFacts {
 }
 
 fn runner() -> runner::Runner {
-    runner::Runner::from_columns(None, Some("base".into())).unwrap()
+    runner::Runner::from_columns(None, None, Some("base".into())).unwrap()
 }
 
 fn at(seconds: i64) -> DateTime<Utc> {
@@ -35,7 +35,7 @@ async fn request(node: &str, id: &str, seconds: i64) {
 
 async fn request_template(node: &str, template: &str, id: &str, seconds: i64) {
     store::sql("INSERT INTO operations (id, node, kind, status, params, created_at)
-        VALUES (?1, ?2, 'node.converge', 'queued', json_object('provider_template', json_object('name', ?4)), ?3)")
+        VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), 'node.converge', 'queued', json_object('provider_template', json_object('name', ?4)), ?3)")
         .unwrap().bind(id).bind(node).bind(store::ts(at(seconds))).bind(template).statement().await.unwrap();
 }
 
@@ -63,7 +63,7 @@ async fn turn_among(nodes: &[NodeFacts], id: &str) -> bool {
 /// A requested task whose own runner names `template`, and `node` as its hint.
 async fn requested_on(node: Option<&str>, template: &str) -> (i64, runner::Runner) {
     let task = requested(1).await;
-    store::sql("UPDATE tasks SET runner_node = ?2, runner_template = ?3 WHERE id = ?1")
+    store::sql("UPDATE tasks SET runner_node = (SELECT id FROM nodes WHERE name = ?2), runner_template = ?3 WHERE id = ?1")
         .unwrap()
         .bind(task)
         .bind(node)
@@ -71,8 +71,12 @@ async fn requested_on(node: Option<&str>, template: &str) -> (i64, runner::Runne
         .statement()
         .await
         .unwrap();
-    let runner =
-        runner::Runner::from_columns(node.map(str::to_owned), Some(template.to_owned())).unwrap();
+    let runner = runner::Runner::from_columns(
+        node.map(orbit_extension::testing::node_id),
+        node.map(str::to_owned),
+        Some(template.to_owned()),
+    )
+    .unwrap();
     (task, runner)
 }
 
@@ -217,7 +221,7 @@ async fn provider_template_waiting_holds_nothing_and_reserves_only_against_later
 }
 
 async fn park(task: i64) {
-    store::sql("UPDATE task_instances SET host = 'nick' WHERE task_id = ?1")
+    store::sql("UPDATE task_instances SET host = (SELECT id FROM nodes WHERE name = 'nick') WHERE task_id = ?1")
         .unwrap()
         .bind(task)
         .statement()
@@ -230,6 +234,7 @@ async fn park(task: i64) {
 async fn provider_template_holds_one_mac_while_another_keeps_taking_tasks(_app: Application) {
     let node = fixture().await;
     let other = NodeFacts {
+        id: orbit_extension::testing::node_id("studio"),
         name: "studio".into(),
         ..node.clone()
     };
@@ -315,7 +320,7 @@ async fn provider_template_not_verified_for_the_approved_set_only_waits_for_its_
     settle("refresh", "failed").await;
     assert_eq!(next(nodes).await, None);
 
-    let runner = runner::Runner::from_columns(None, Some("base".into())).unwrap();
+    let runner = runner::Runner::from_columns(None, None, Some("base".into())).unwrap();
     assert!(
         runner
             .waits_for(nodes)
@@ -425,6 +430,7 @@ async fn provider_template_withdrawn_on_two_macs_refreshes_the_free_one_beside_a
         ..fixture().await
     };
     let other = NodeFacts {
+        id: orbit_extension::testing::node_id("mini"),
         name: "mini".into(),
         ..withdrawn.clone()
     };
@@ -478,6 +484,7 @@ async fn provider_template_oldest_refresh_takes_a_shared_turn_whoever_checks_fir
 ) {
     let node = fixture().await;
     let mac = |name: &str| NodeFacts {
+        id: orbit_extension::testing::node_id(name),
         name: name.into(),
         ..node.clone()
     };
@@ -504,6 +511,7 @@ async fn provider_template_oldest_refresh_takes_a_shared_turn_whoever_checks_fir
 async fn provider_template_keeps_its_place_on_a_mac_that_shares_no_held_work(_app: Application) {
     let node = fixture().await;
     let studio = NodeFacts {
+        id: orbit_extension::testing::node_id("studio"),
         name: "studio".into(),
         vm_templates: vec!["other".into()],
         ..node.clone()
@@ -531,6 +539,7 @@ async fn provider_template_keeps_its_place_on_a_mac_that_shares_no_held_work(_ap
 async fn provider_template_yields_only_shared_work_while_another_mac_is_held(_app: Application) {
     let node = fixture().await;
     let studio = NodeFacts {
+        id: orbit_extension::testing::node_id("studio"),
         name: "studio".into(),
         vm_templates: vec!["base".into(), "other".into()],
         max_concurrent_vms: 2,
@@ -594,8 +603,8 @@ async fn provider_template_ignores_stale_records_and_waits_for_open_mac_work(_ap
     // Stale refreshes and CLI installs claim nothing.
     store::sql(
         "INSERT INTO operations (id, node, kind, status, params, created_at) VALUES
-        ('old','nick','node.converge','cancelled','{\"provider_template\":{}}','2020-01-01'),
-        ('cli','nick','node.converge','running','{\"provider_cli\":true}','2020-01-01')",
+        ('old',(SELECT id FROM nodes WHERE name = 'nick'),'node.converge','cancelled','{\"provider_template\":{}}','2020-01-01'),
+        ('cli',(SELECT id FROM nodes WHERE name = 'nick'),'node.converge','running','{\"provider_cli\":true}','2020-01-01')",
     )
     .unwrap()
     .statement()
@@ -604,11 +613,11 @@ async fn provider_template_ignores_stale_records_and_waits_for_open_mac_work(_ap
     assert!(turn(&node, "refresh").await);
     assert!(!turn(&node, "refresh").await);
     // Open Mac work keeps a held refresh from being sent.
-    store::sql("INSERT INTO operations (id, node, kind, status, params) VALUES ('live','nick','instance.wake','running','{}')")
+    store::sql("INSERT INTO operations (id, node, kind, status, params) VALUES ('live',(SELECT id FROM nodes WHERE name = 'nick'),'instance.wake','running','{}')")
         .unwrap().statement().await.unwrap();
     assert!(!idle(&node).await);
     settle("live", "failed").await;
-    store::sql("INSERT INTO capacity_reservations VALUES ('cli','nick')")
+    store::sql("INSERT INTO capacity_reservations VALUES ('cli',(SELECT id FROM nodes WHERE name = 'nick'))")
         .unwrap()
         .statement()
         .await
@@ -632,7 +641,7 @@ async fn provider_template_ignores_stale_records_and_waits_for_open_mac_work(_ap
 async fn provider_template_tells_a_removed_failed_vm_from_one_that_may_remain(_app: Application) {
     let node = fixture().await;
     store::sql(
-        "INSERT INTO instances (id, project_id, node, status) VALUES (7, 1, 'nick', 'failed')",
+        "INSERT INTO instances (id, project_id, node, status) VALUES (7, 1, (SELECT id FROM nodes WHERE name = 'nick'), 'failed')",
     )
     .unwrap()
     .statement()
@@ -660,7 +669,7 @@ async fn provider_template_tells_a_removed_failed_vm_from_one_that_may_remain(_a
     ] {
         store::sql(
             "INSERT INTO operations (id, node, kind, status, params, error_code)
-            VALUES (?1, 'nick', 'instance.create', 'running', '{\"instance_id\":7}', ?2)",
+            VALUES (?1, (SELECT id FROM nodes WHERE name = 'nick'), 'instance.create', 'running', '{\"instance_id\":7}', ?2)",
         )
         .unwrap()
         .bind(id)

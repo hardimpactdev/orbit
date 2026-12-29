@@ -71,9 +71,9 @@ fn parse(fields: &Map<String, Value>) -> HostResult<Parsed> {
 /// start on.
 pub(crate) async fn check(project: i64, fields: &Map<String, Value>) -> HostResult<ScheduledTask> {
     let checked = async {
-        let task = parse(fields)?;
+        let mut task = parse(fields)?;
         tasks::check_ready(project, &task.brief, &task.objectives).await?;
-        if let Some(runner) = &task.runner {
+        if let Some(runner) = &mut task.runner {
             runner::check_override(project, runner).await?;
         }
         let host = laravel::resolve::<dyn Host>()
@@ -103,10 +103,10 @@ pub(crate) async fn create(project: i64, run: &str, task: &ScheduledTask) -> Hos
             title,
             brief,
             objectives,
-            runner,
+            mut runner,
             excluded_changes,
         } = parse(&fields)?;
-        if let Some(runner) = &runner {
+        if let Some(runner) = &mut runner {
             runner::check_override(project, runner).await?;
         }
         let id = tasks::insert_task(NewTask {

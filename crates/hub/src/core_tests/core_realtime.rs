@@ -216,7 +216,7 @@ async fn node_rename_publishes_the_scrubbed_pair_only_after_commit(app: Applicat
     drain(&s, |_, _| std::future::ready(true)).await;
 
     let rollback: db::Result<()> = db::transaction(async |_| {
-        db::node_settings::rename("dev", "rolled-back").await?;
+        db::node_settings::rename(db::node_ids::require("dev").await?, "rolled-back").await?;
         assert_eq!(drain(&s, |_, _| std::future::ready(true)).await, 0);
         Err(laravel::Error::msg("roll back the rename"))
     })

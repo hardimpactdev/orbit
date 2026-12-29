@@ -3035,6 +3035,7 @@ fn wake_recording_app() -> Application {
 /// timer.
 #[laravel::test(app = wake_recording_app)]
 async fn a_finished_copy_wakes_its_defaults_automatic_deployment(_app: Application) {
+    db::insert_node("dev", "h", &[], Utc::now()).await.unwrap();
     let op = running_copy(41, 902).await;
     finish(&op).await;
     let woken = WOKEN.lock().unwrap().clone();

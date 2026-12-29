@@ -146,26 +146,26 @@ fn template() -> &'static [u8] {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(&format!(
             "PRAGMA foreign_keys = ON;
-             INSERT INTO nodes (name, host, platform, agent, wireguard_ip, nats_key, seal_key, created_at) VALUES
-               ('gateway', 'h', 'linux', 1, '{ADDRESS}', '{AGENT_KEY}', 'seal', '2026-12-18 00:00:00+00:00'),
-               ('edge', 'e', 'linux', 1, '10.44.0.2', 'UEDGE', 'seal-2', '2026-12-18 00:00:00+00:00');
+             INSERT INTO nodes (id, name, host, platform, agent, wireguard_ip, nats_key, seal_key, created_at) VALUES
+               ('00000000-0000-4000-8000-000000000001', 'gateway', 'h', 'linux', 1, '{ADDRESS}', '{AGENT_KEY}', 'seal', '2026-12-18 00:00:00+00:00'),
+               ('00000000-0000-4000-8000-000000000002', 'edge', 'e', 'linux', 1, '10.44.0.2', 'UEDGE', 'seal-2', '2026-12-18 00:00:00+00:00');
              INSERT INTO node_roles (node, role, status, created_at) VALUES
-               ('gateway', 'gateway', 'active', '2026-12-18 00:00:00+00:00'), ('edge', 'vpn', 'active', '2026-12-18 00:00:00+00:00');
-             INSERT INTO node_access (consumer, serving, created_at) VALUES ('edge', 'gateway', '2026-12-18 00:00:00+00:00');
+               ((SELECT id FROM nodes WHERE name = 'gateway'), 'gateway', 'active', '2026-12-18 00:00:00+00:00'), ((SELECT id FROM nodes WHERE name = 'edge'), 'vpn', 'active', '2026-12-18 00:00:00+00:00');
+             INSERT INTO node_access (consumer, serving, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'edge'), (SELECT id FROM nodes WHERE name = 'gateway'), '2026-12-18 00:00:00+00:00');
              INSERT INTO vpn (id, address, listen_port, domain, hub_node, updated_at)
-               VALUES (1, '10.44.0.2/24', 51820, 'orbit', 'edge', '2026-12-18 00:00:00+00:00');
+               VALUES (1, '10.44.0.2/24', 51820, 'orbit', (SELECT id FROM nodes WHERE name = 'edge'), '2026-12-18 00:00:00+00:00');
              INSERT INTO conn_node_environments
                  (node, environment_id, label, url, admin_session, created_at, updated_at)
-               VALUES ('gateway', 'env', 'l', 'u', 's', '2026-12-18 00:00:00+00:00', '2026-12-18 00:00:00+00:00');
+               VALUES ((SELECT id FROM nodes WHERE name = 'gateway'), 'env', 'l', 'u', 's', '2026-12-18 00:00:00+00:00', '2026-12-18 00:00:00+00:00');
              INSERT INTO conn_node_held_sessions (node, consumer, label, status, created_at, updated_at)
-               VALUES ('gateway', 'edge', 'held', 'issuing', '2026-12-18 00:00:00+00:00', '2026-12-18 00:00:00+00:00');
-             INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, 'gateway', 'm.orbit', 'd');
+               VALUES ((SELECT id FROM nodes WHERE name = 'gateway'), (SELECT id FROM nodes WHERE name = 'edge'), 'held', 'issuing', '2026-12-18 00:00:00+00:00', '2026-12-18 00:00:00+00:00');
+             INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, (SELECT id FROM nodes WHERE name = 'gateway'), 'm.orbit', 'd');
              INSERT INTO operations (id, node, kind, params, status, created_at)
-               VALUES ('past', 'gateway', 'node.converge', '{{}}', 'succeeded', '2026-12-18 00:00:00+00:00');
+               VALUES ('past', (SELECT id FROM nodes WHERE name = 'gateway'), 'node.converge', '{{}}', 'succeeded', '2026-12-18 00:00:00+00:00');
              INSERT INTO operations (id, node, kind, params, status, created_at)
                VALUES ('former', 'hub', 'node.remove', '{{}}', 'succeeded', '2026-12-18 00:00:00+00:00');
              INSERT INTO private_dns_records (kind, name, address, requester)
-               VALUES ('record', 'app.test', '10.44.0.7', 'gateway');
+               VALUES ('record', 'app.test', '10.44.0.7', (SELECT id FROM nodes WHERE name = 'gateway'));
              INSERT INTO activities (request_id, command, method, path, status, target_node, created_at)
                VALUES ('r', 'c', 'GET', '/', 'ok', 'gateway', '2026-12-18 00:00:00+00:00');
              PRAGMA journal_mode = DELETE;"
@@ -295,12 +295,12 @@ fn refused(result: Result<String>, code: &str) {
 }
 
 /// Another machine enrolled under the name the serving node left.
-const NODE_HUB: &str = "INSERT INTO nodes (name, host, platform, agent, created_at)
-     VALUES ('gateway', 'h', 'linux', 1, '2026-12-18 00:00:00+00:00')";
+const NODE_HUB: &str = "INSERT INTO nodes (id, name, host, platform, agent, created_at)
+     VALUES ('00000000-0000-4000-8000-000000000003', 'gateway', 'h', 'linux', 1, '2026-12-18 00:00:00+00:00')";
 
 /// An Operation the fleet admits on the node under its former name.
 const OPEN_WORK: &str = "INSERT INTO operations (id, node, kind, params, status, created_at)
-     VALUES ('work', 'gateway', 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')";
+     VALUES ('work', (SELECT id FROM nodes WHERE name = 'gateway'), 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')";
 
 #[test]
 fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
@@ -335,22 +335,46 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     );
     for (query, expected) in [
         (
-            "SELECT role || status FROM node_roles WHERE node = 'hub'",
+            "SELECT role || status FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = 'hub')",
             "hubactive",
         ),
         (
             "SELECT nats_key || wireguard_ip FROM nodes WHERE name = 'hub'",
             "UAGENT10.44.0.1",
         ),
-        ("SELECT serving FROM node_access", "hub"),
-        ("SELECT node FROM conn_node_environments", "hub"),
-        ("SELECT node FROM conn_node_held_sessions", "hub"),
-        ("SELECT node FROM metrics_stack", "hub"),
-        ("SELECT node FROM operations WHERE id = 'past'", "hub"),
-        ("SELECT requester FROM private_dns_records", "hub"),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = serving) FROM node_access",
+            "hub",
+        ),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = node) FROM conn_node_environments",
+            "hub",
+        ),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = node) FROM conn_node_held_sessions",
+            "hub",
+        ),
+        (
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM metrics_stack",
+            "hub",
+        ),
+        (
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM operations WHERE id = 'past'",
+            "hub",
+        ),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = requester) FROM private_dns_records",
+            "hub",
+        ),
         ("SELECT target_node FROM activities", "gateway"),
-        ("SELECT hub_node FROM vpn", "edge"),
-        ("SELECT node FROM node_roles WHERE role = 'vpn'", "edge"),
+        (
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = hub_node), hub_node) FROM vpn",
+            "edge",
+        ),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = node) FROM node_roles WHERE role = 'vpn'",
+            "edge",
+        ),
         (
             "SELECT CAST(COUNT(*) AS TEXT) FROM nodes WHERE name = 'gateway'",
             "0",
@@ -413,7 +437,7 @@ fn a_rollback_restores_a_started_or_cut_off_move() {
     // What the Hub recorded since stays.
     f.exec(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-            VALUES ('since', 'hub', 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')",
+            VALUES ('since', (SELECT id FROM nodes WHERE name = 'hub'), 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')",
     );
     f.rename.host.calls.clear();
     refused(run(f.rename.rollback()), "hub_rename.operations_open");
@@ -425,7 +449,7 @@ fn a_rollback_restores_a_started_or_cut_off_move() {
     f.exec("UPDATE operations SET status = 'succeeded'");
     run(f.rename.rollback()).unwrap();
     assert_eq!(
-        f.one("SELECT node FROM operations WHERE id = 'since'"),
+        f.one("SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM operations WHERE id = 'since'"),
         "gateway"
     );
     f.exec("DELETE FROM operations WHERE id = 'since'");
@@ -449,18 +473,16 @@ fn a_rollback_restores_a_started_or_cut_off_move() {
 #[test]
 fn a_taken_name_or_open_work_refuses_before_anything_changes() {
     for (statement, code) in [
-        ("INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('Hub', 'h', 'linux', 0, '2026-12-18 00:00:00+00:00')", "node Hub"),
-        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ('edge', 'hub', 'pending', '2026-12-18 00:00:00+00:00')", "role of node edge"),
+        ("INSERT INTO nodes (id, name, host, platform, agent, created_at) VALUES ('00000000-0000-4000-8000-000000000004', 'Hub', 'h', 'linux', 0, '2026-12-18 00:00:00+00:00')", "node Hub"),
+        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'edge'), 'hub', 'pending', '2026-12-18 00:00:00+00:00')", "role of node edge"),
         ("INSERT INTO vpn_peers VALUES ('hub', '10.44.0.9', 'k', '2026-12-18 00:00:00+00:00')", "VPN peer hub"),
         ("INSERT INTO private_dns_records (kind, name, address) VALUES ('record', 'hub.orbit', '10.44.0.7')", "private DNS record hub.orbit"),
-        ("UPDATE metrics_stack SET node = 'hub'", "a record in metrics_stack"),
-        ("INSERT INTO private_dns_records (kind, name, address, requester) VALUES ('record', 'x.test', '10.44.0.7', 'hub')", "a record in private_dns_records"),
-        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ('gateway', 'vpn', 'failed', '2026-12-18 00:00:00+00:00')", "hub_rename.vpn_hub"),
-        ("UPDATE vpn SET hub_node = 'gateway'", "hub_rename.vpn_hub"),
+        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'gateway'), 'vpn', 'failed', '2026-12-18 00:00:00+00:00')", "hub_rename.vpn_hub"),
+        ("UPDATE vpn SET hub_node = (SELECT id FROM nodes WHERE name = 'gateway')", "hub_rename.vpn_hub"),
         ("INSERT INTO hub_broker_handoff VALUES (1, 'op', 'nats://a:1', 'nats://a:1', '2026-12-18 00:00:00+00:00')", "hub_rename.broker_moving"),
         ("UPDATE nodes SET wireguard_ip = '10.44.0.8' WHERE name = 'gateway'", "hub_rename.other_host"),
         ("INSERT INTO operations (id, node, kind, params, status, created_at)
-          VALUES ('op', 'gateway', 'tool.install', '{}', 'queued', '2026-12-18 00:00:00+00:00')", "hub_rename.operations_open"),
+          VALUES ('op', (SELECT id FROM nodes WHERE name = 'gateway'), 'tool.install', '{}', 'queued', '2026-12-18 00:00:00+00:00')", "hub_rename.operations_open"),
         ("INSERT INTO operations (id, node, kind, params, status, created_at)
           VALUES ('op', '*', 'node.converge', '{\"nodes\":[\"edge\",\"gateway\"]}', 'running', '2026-12-18 00:00:00+00:00')", "node.converge op"),
     ] {
@@ -713,7 +735,7 @@ fn a_move_that_meets_late_work_leaves_the_agent_at_it() {
 
 /// An order that the serving node got over the message bus and has not finished, whose Operation is over or never was.
 const ON_BUS: &str = "INSERT INTO order_transports (order_id, node, transport, unfinished_until)
-     SELECT 'firewall-1', name, 'bus', 4102444800 FROM nodes WHERE nats_key = 'UAGENT'";
+     SELECT 'firewall-1', id, 'bus', 4102444800 FROM nodes WHERE nats_key = 'UAGENT'";
 const OFF_BUS: &str = "UPDATE order_transports SET unfinished_until = NULL";
 
 /// No Operation is open and NATS holds nothing, but the Agent works on an order from the message bus.
@@ -743,7 +765,10 @@ fn work_from_the_message_bus_is_never_renamed_away_under() {
     // It ended. The order keeps its transport under the new name.
     f.exec(OFF_BUS);
     run(f.rename.start()).unwrap();
-    assert_eq!(f.one("SELECT node FROM order_transports"), "hub");
+    assert_eq!(
+        f.one("SELECT n.name FROM order_transports t JOIN nodes n ON n.id = t.node"),
+        "hub"
+    );
 
     // The way back, before the Hub stops and just as it stops.
     f.rename.host.calls.clear();
@@ -759,33 +784,40 @@ fn work_from_the_message_bus_is_never_renamed_away_under() {
     assert_eq!(f.names(), names);
 }
 
-/// The WireGuard hub's records name their node, so neither way renames a node that has become it.
+/// Neither way renames a node that has become the WireGuard hub.
 #[test]
 fn the_wireguard_hub_is_never_renamed() {
     let mut f = Fixture::prepared();
     run(f.rename.start()).unwrap();
     f.exec(
-        "UPDATE node_roles SET node = 'hub' WHERE role = 'vpn'; UPDATE vpn SET hub_node = 'hub'",
+        "UPDATE node_roles SET node = (SELECT id FROM nodes WHERE name = 'hub') WHERE role = 'vpn'; UPDATE vpn SET hub_node = (SELECT id FROM nodes WHERE name = 'hub')",
     );
     let before = f.records();
     refused(run(f.rename.rollback()), "hub_rename.vpn_hub");
     assert_eq!(f.records(), before);
     run(f.rename.confirm()).unwrap();
-    assert_eq!(f.one("SELECT hub_node FROM vpn"), "hub");
+    assert_eq!(
+        f.one(
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = hub_node), hub_node) FROM vpn"
+        ),
+        "hub"
+    );
 }
 
-/// Operations a removed node called `hub` left keep its name both ways; the serving node's own move with it.
+/// Operations a removed node called `hub` left stay that node's both ways; the serving node's own show its name.
 #[test]
 fn a_rollback_leaves_the_history_of_a_former_hub_alone() {
     let mut f = Fixture::prepared();
     run(f.rename.start()).unwrap();
     f.exec(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES ('since', 'hub', 'node.converge', '{}', 'succeeded', '2026-12-18 00:00:00+00:00')",
+         VALUES ('since', (SELECT id FROM nodes WHERE name = 'hub'), 'node.converge', '{}', 'succeeded', '2026-12-18 00:00:00+00:00')",
     );
     run(f.rename.rollback()).unwrap();
     for (id, node) in [("former", "hub"), ("past", "gateway"), ("since", "gateway")] {
-        let query = format!("SELECT node FROM operations WHERE id = '{id}'");
+        let query = format!(
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM operations WHERE id = '{id}'"
+        );
         assert_eq!(f.one(&query), node, "{id}");
     }
 }
@@ -794,7 +826,7 @@ fn a_rollback_leaves_the_history_of_a_former_hub_alone() {
 fn a_serving_node_of_another_name_keeps_it_and_only_the_user_rotates() {
     let mut f = Fixture::prepared();
     f.exec("PRAGMA foreign_keys = OFF; DELETE FROM conn_node_held_sessions; DELETE FROM conn_node_environments;
-            DELETE FROM node_access; DELETE FROM node_roles WHERE node = 'gateway'; DELETE FROM metrics_stack;
+            DELETE FROM node_access; DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = 'gateway'); DELETE FROM metrics_stack;
             UPDATE nodes SET name = 'beast' WHERE name = 'gateway'");
     let env = f.rename.host.hub_env.clone();
     set_env_value(&env, SERVING_NODE, "beast").unwrap();

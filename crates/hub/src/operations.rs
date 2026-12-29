@@ -28,9 +28,6 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
     Some(match op.kind.as_str() {
         kind::NODE_ADD => {
             let target: Target = serde_json::from_value(op.input.clone()).ok()?;
-            if state.locks.has_node_claim(&op.node) {
-                return None;
-            }
             let started = op.created_at;
             let check_in_deadline = started + state.node_add_timeout;
             let job: Job = Box::pin(node_add(s, target, started, check_in_deadline));
@@ -52,16 +49,13 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
                     .is_some_and(|(m, p)| db::tools::is_core_tool(m, p))
                 && op.input.get("deferred_update").is_some() =>
         {
-            if state.locks.has_node_claim(&op.node) {
-                return None;
-            }
             let deferred: tools::DeferredUpdate =
                 serde_json::from_value(op.input["deferred_update"].clone()).ok()?;
-            let held = vec![crate::locks::Key::new(
-                crate::locks::ResourceKind::Node,
-                &op.node,
-            )];
-            Resumed::from(Box::pin(tools::write_deferred_update(s, deferred, held)) as Job)
+            let node = op.node.clone();
+            Resumed::from(Box::pin(async move {
+                let node = db::node_ids::require(&node).await.map_err(db_err)?;
+                tools::write_deferred_update(s, deferred, vec![crate::locks::Key::node(node)]).await
+            }) as Job)
         }
         crate::hub_release::KIND => crate::hub_release::job(&s, op).into(),
         crate::provider_rollout::KIND => {
@@ -158,6 +152,7 @@ mod resume_tests {
             (Outcome::Failed, "hub.release_prepare_failed"),
             (Outcome::SwitchedBack, "hub.release_switched_back"),
         ] {
+            orbit_hub_core::testing::ensure_node("hub").await;
             let (mut op, _) = records::admit(
                 "hub",
                 records::Admission {
@@ -340,20 +335,5 @@ mod resume_tests {
         delivery_op.input = json!({});
         assert!(resumable(&state, &delivery_op).is_none());
         // node.add and node.converge hold their node; a held node cannot resume beside another job.
-        let held = state
-            .locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &["n1".into()])
-            .unwrap();
-        let mut on_n1 = node_add.clone();
-        on_n1["name"] = json!("n1");
-        assert!(resumable(&state, &op(kind::NODE_ADD, on_n1)).is_none());
-        assert!(
-            resumable(
-                &state,
-                &op(kind::NODE_CONVERGE, json!({"roles": null, "full": false}))
-            )
-            .is_none()
-        );
-        drop(held);
     }
 }

@@ -17,6 +17,7 @@
       "  C->>G: List Operations<br/>GET /api/v1/operations",
       "  %%> Request:",
       "  %%> - `GET /api/v1/operations`, parameters `node`, `kind`, `status`, `limit`, `cursor`",
+      "  %%> - `node` finds what the node that has the name now did, also under another name. When no node has it, it finds what the nodes that are gone did under it. `*` finds the fleet converges",
       "  %%> - MCP: `tools/call operation-list`",
       "  Note over G: Check WireGuard peer and query<br/>WireGuard peer · status · limit · cursor",
       "  %%> Validation:",

@@ -1733,7 +1733,7 @@ async fn task_teardown_safety_merged_parked_mac_completes_without_wake_or_slot(_
     .unwrap();
     tasks_store::sql(
         "INSERT INTO task_instances (task_id,name,host,slot_taken_at)
-        VALUES (11,'one','mini','t'),(12,'two','mini','t')",
+        VALUES (11,'one',(SELECT id FROM nodes WHERE name = 'mini'),'t'),(12,'two',(SELECT id FROM nodes WHERE name = 'mini'),'t')",
     )
     .unwrap()
     .statement()

@@ -12,9 +12,9 @@ use laravel::db::Transaction;
 /// go once NATS carries no orders any more.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for sql in [
-        "CREATE TABLE order_transports (
+        "CREATE TABLE \"order_transports\" (
             order_id TEXT NOT NULL,
-            node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
+            node TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
             transport TEXT NOT NULL CHECK (transport IN ('nats', 'bus')),
             kind TEXT,
             unfinished_until INTEGER,

@@ -149,11 +149,16 @@ async fn find_node(node: &str) -> ApiResult<Membership> {
         .ok_or_else(|| ApiError::not_found("Node not found."))
 }
 
-fn claim(state: &AppState, id: i64, node: Option<&str>) -> ApiResult<Claim> {
-    let keys = std::iter::once(Key::new(ResourceKind::Cluster, id.to_string()))
-        .chain(node.map(|node| Key::new(ResourceKind::Node, node)));
+async fn claim(state: &AppState, id: i64, node: Option<&str>) -> ApiResult<Claim> {
+    let mut keys = vec![Key::new(ResourceKind::Cluster, id.to_string())];
+    if let Some(node) = node {
+        let node = db::node_ids::find(node)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Node not found."))?;
+        keys.push(Key::node(node));
+    }
     state.locks.try_claim(keys).map_err(|key| match key.0 {
-        ResourceKind::Node => {
+        ResourceKind::Node(_) => {
             ApiError::conflict("node.busy", "Another change is running on the Node.")
         }
         _ => ApiError::conflict(
@@ -218,7 +223,7 @@ async fn update(
     body: Bytes,
 ) -> ApiResult {
     let id = cluster_id(&id)?;
-    let _held = claim(&state, id, None)?;
+    let _held = claim(&state, id, None).await?;
     mutate(receipt, async || {
         let cluster = find(id).await?;
         if cluster
@@ -258,7 +263,7 @@ async fn destroy(
     receipt: Option<Extension<ClusterKey>>,
 ) -> ApiResult {
     let id = cluster_id(&id)?;
-    let _held = claim(&state, id, None)?;
+    let _held = claim(&state, id, None).await?;
     mutate(receipt, async || {
         let cluster = find(id).await?;
         if !cluster.nodes.is_empty() {
@@ -328,7 +333,7 @@ async fn set_state(
     desired: State,
     receipt: Option<Extension<ClusterKey>>,
 ) -> ApiResult<Response> {
-    let claim = claim(state, id, None)?;
+    let claim = claim(state, id, None).await?;
     let cluster = find(id).await?;
     let status = cluster.router_status.as_deref();
     let allowed = match desired {
@@ -411,7 +416,7 @@ async fn router_set(
     receipt: Option<Extension<ClusterKey>>,
 ) -> ApiResult<Response> {
     let id = cluster_id(&id)?;
-    let claim = claim(&state, id, None)?;
+    let claim = claim(&state, id, None).await?;
     let cluster = find(id).await?;
     if cluster.mode == Mode::Direct {
         return Err(direct_mode_active());
@@ -449,7 +454,7 @@ async fn router_unset(
         ));
     }
     let id = cluster_id(&id)?;
-    let claim = claim(&state, id, None)?;
+    let claim = claim(&state, id, None).await?;
     let cluster = find(id).await?;
     // A Cluster stuck between Routers (a dead Router) recovers through a forced unset: it ends inactive without one.
     let stuck = jobs::stuck(&cluster);
@@ -526,7 +531,7 @@ async fn admit(
     params: Value,
     receipt: Option<Extension<ClusterKey>>,
 ) -> ApiResult<(db::Operation, Held)> {
-    let nodes = super::nodes::claim_node_operation(state, &cluster.nodes)?;
+    let nodes = super::nodes::claim_node_operation(state, &cluster.nodes).await?;
     let id = cluster.id;
     let op = transaction(async || {
         for member in &cluster.nodes {
@@ -589,7 +594,7 @@ async fn mode_set(
         }
     };
     let id = cluster_id(&id)?;
-    let claim = claim(&state, id, None)?;
+    let claim = claim(&state, id, None).await?;
     let cluster = find(id).await?;
     if cluster.state != State::Active {
         return Err(ApiError::conflict(
@@ -704,7 +709,7 @@ async fn node_add(
     receipt: Option<Extension<ClusterKey>>,
 ) -> ApiResult<Response> {
     let id = cluster_id(&id)?;
-    let held = claim(&state, id, Some(&node))?;
+    let held = claim(&state, id, Some(&node)).await?;
     let cluster = find(id).await?;
     check_membership_transition(&cluster)?;
     let member = find_node(&node).await?;
@@ -763,7 +768,7 @@ async fn node_remove(
     body: Bytes,
 ) -> ApiResult<Response> {
     let id = cluster_id(&id)?;
-    let held = claim(&state, id, Some(&node))?;
+    let held = claim(&state, id, Some(&node)).await?;
     let cluster = find(id).await?;
     check_membership_transition(&cluster)?;
     if object(&body, &["force"])?.get("force") != Some(&Value::Bool(true)) {
@@ -817,7 +822,8 @@ async fn start_membership(
 ) -> ApiResult<Response> {
     // The Cluster and member are already locked. Keep the Router locked through cutover too.
     let router = router.to_owned();
-    let router_claim = super::nodes::claim_node_operation(state, std::slice::from_ref(&router))?;
+    let router_claim =
+        super::nodes::claim_node_operation(state, std::slice::from_ref(&router)).await?;
     let candidate = super::nodes::find_node(&router).await?;
     super::require_online_at_request(state, &candidate, || {
         ApiError::conflict("node.unreachable", "The Router Node is offline.")

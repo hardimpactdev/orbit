@@ -147,7 +147,7 @@ pub(crate) async fn save(profile: &Profile) -> Result<()> {
 
 /// The id of the profile `node` is bound to.
 pub(crate) async fn binding(node: &str) -> Result<Option<i64>> {
-    sql("SELECT p.id FROM conn_profile_bindings b JOIN conn_profiles p ON p.id = b.profile_id WHERE b.node = ?1")?
+    sql("SELECT p.id FROM conn_profile_bindings b JOIN conn_profiles p ON p.id = b.profile_id WHERE b.node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node.to_owned())
         .scalar::<i64>()
         .await
@@ -156,7 +156,7 @@ pub(crate) async fn binding(node: &str) -> Result<Option<i64>> {
 
 /// Binds `node` to one profile. A node belongs to one profile, so this replaces any earlier binding.
 pub(crate) async fn bind(node: &str, profile_id: i64, now: &str) -> Result<()> {
-    sql("INSERT INTO conn_profile_bindings (node, profile_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+    sql("INSERT INTO conn_profile_bindings (node, profile_id, created_at, updated_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?3)
          ON CONFLICT (node) DO UPDATE SET profile_id = excluded.profile_id, updated_at = excluded.updated_at")?
     .bind(node.to_owned())
     .bind(profile_id)

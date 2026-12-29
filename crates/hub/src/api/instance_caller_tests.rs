@@ -1367,7 +1367,7 @@ async fn devices_vouch_refuses_an_instance_its_host_cannot_vouch_for(app: Applic
 
     // The Instance moves to another host, then back.
     let place = async |node: &str| {
-        db::sql("UPDATE instances SET node = ?2 WHERE id = ?1")
+        db::sql("UPDATE instances SET node = (SELECT id FROM nodes WHERE name = ?2) WHERE id = ?1")
             .unwrap()
             .bind(f.shop)
             .bind(node)
@@ -1405,7 +1405,7 @@ async fn devices_vouch_refuses_an_instance_its_host_cannot_vouch_for(app: Applic
 #[laravel::test(app = crate::app::testing)]
 async fn devices_vouch_admits_a_linux_host_only(app: Application) {
     let f = device_fleet(&app).await;
-    db::sql("DELETE FROM node_roles WHERE node = 'sabre'")
+    db::sql("DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = 'sabre')")
         .unwrap()
         .statement()
         .await

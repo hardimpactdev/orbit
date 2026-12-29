@@ -105,7 +105,7 @@ pub async fn record(node: &str, p: &Progress) -> Result<bool> {
         let held = sql(
             "SELECT p.state, p.seconds, p.orders FROM operations o
              LEFT JOIN operation_progress p ON p.operation_id = o.id AND p.phase = ?3
-             WHERE o.id = ?1 AND o.node = ?2 AND o.status = 'running'",
+             WHERE o.id = ?1 AND o.node IN ((SELECT id FROM nodes WHERE name = ?2), ?2) AND o.status = 'running'",
         )?
         .bind(id.to_string())
         .bind(node)
@@ -345,6 +345,7 @@ mod tests {
             [
                 "2026_12_28_990000_conn_pending_instance_revocations",
                 "2026_12_28_990000_firewall_peer_addresses",
+                db::hub_names::MIGRATION,
                 "2026_12_28_990000_order_transports"
             ]
         );

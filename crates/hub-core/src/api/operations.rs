@@ -515,6 +515,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn operation_show_returns_compact_summary_and_growing_backoff(app: Application) {
         let s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let created_at = Utc::now() - TimeDelta::seconds(65);
         let long_text = "a".repeat(513);
         let max_ok = "b".repeat(512);
@@ -588,6 +589,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn operation_show_answers_every_stored_shape_as_before(app: Application) {
         let s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let show = async |op: &Operation| {
             let (status, body) = call(
                 &s,
@@ -674,6 +676,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn operation_show_answers_the_shared_node_action_fixtures(app: Application) {
         let s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let fixtures: Value = serde_json::from_str(NODE_ACTION_ANSWERS).unwrap();
         let stored_inputs = [
             ("teardown", json!({"kind": "instance.destroy"})),
@@ -743,6 +746,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn failed_job_has_a_code_independent_of_its_message(app: Application) {
         let s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let op = crate::operations::start(&s, "n1", "node.action", json!({}), |_| async {
             Err("other.code: failed to run".into())
         })
@@ -762,6 +766,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn cancellation_refuses_an_operation_that_finished(app: Application) {
         let s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let mut op = crate::operations::record("n1", "node.action", json!({}))
             .await
             .unwrap();

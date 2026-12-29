@@ -751,7 +751,7 @@ async fn stop_commands(state: &AppState, i: &Instance) -> ApiResult<()> {
             &op.node,
             &order,
             wait,
-            operations::call_retry_window(state, &op.node),
+            operations::call_retry_window(state, &op.node).await?,
         )
         .await
         .map_err(|_| ApiError::conflict("node.offline", "the node did not cancel a command"))?

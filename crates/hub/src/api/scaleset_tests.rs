@@ -4971,7 +4971,7 @@ async fn seed_incident_quarantined_proof(
     let input = incident_proof_input(run_id);
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, error, error_code, created_at, finished_at)
-         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, 'scaleset.correlation_mismatch', ?6, ?6)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, 'failed', ?5, 'scaleset.correlation_mismatch', ?6, ?6)",
     )
     .unwrap()
     .bind(op_id.to_string())

@@ -57,6 +57,13 @@ const GONE: Duration = Duration::from_millis(if cfg!(any(test, feature = "test-f
 } else {
     30_000
 });
+/// How long after a start of the Hub its jobs wait for a node that is known from the bus. The Hub finds a bus that runs within
+/// seconds, and an agent that lost it too connects again soon.
+const FIRST_LOOK: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-fixtures")) {
+    5
+} else {
+    120
+});
 /// How long a caller that goes on either way waits for the bus to know its change.
 const TELL: Duration = Duration::from_secs(5);
 
@@ -124,6 +131,8 @@ pub struct Link {
     waits: std::sync::Mutex<HashMap<(String, String), usize>>,
     /// Somebody gave up waiting for an order.
     abandoned: tokio::sync::Notify,
+    /// When the Hub began to look for the bus after its start.
+    began: std::sync::OnceLock<Instant>,
     /// How often a bus ended the Hub's connection because it stops.
     shut: tokio::sync::watch::Sender<u64>,
     /// Tests: how long one call for an order may stay open.
@@ -176,6 +185,13 @@ impl Link {
     /// Returns once somebody stopped to wait for an order since the last time.
     pub(crate) async fn abandoned(&self) {
         self.abandoned.notified().await;
+    }
+
+    /// Whether the Hub started so lately, `asked` being when somebody began to wait, that a node may be on the bus which the Hub did
+    /// not see there yet. The time counts from when it began to look for the bus, as its start may take a while before that.
+    fn first_look(&self, asked: Instant) -> bool {
+        let began = self.began.get().copied().unwrap_or(asked);
+        began.elapsed() < FIRST_LOOK
     }
 
     /// A receiver that changes whenever the bus itself says that it stops. The network going away does not change it.
@@ -272,7 +288,7 @@ fn parse_configured(text: &str, network: WireGuardNetwork) -> anyhow::Result<Opt
 /// The records could not be read, or that node has no address in the network.
 pub async fn endpoint(state: &AppState) -> db::Result<Option<Endpoint>> {
     let holder = db::sql(
-        "SELECT n.name, n.wireguard_ip FROM node_roles r JOIN nodes n ON n.name = r.node
+        "SELECT n.name, n.wireguard_ip FROM node_roles r JOIN nodes n ON n.id = r.node
          WHERE r.role = 'bus' AND r.status = 'active'",
     )?
     .select_one()
@@ -352,6 +368,7 @@ fn tuning() -> Tuning {
 /// Keeps the Hub on the bus the records name, wherever and whenever it runs. Never ends, and nothing depends on it: a fleet
 /// without a bus, or with one that is down, is served by NATS alone.
 pub async fn follow(state: AppState) {
+    state.bus_link.began.get_or_init(Instant::now);
     let mut said = String::new();
     loop {
         let started = async {
@@ -588,6 +605,27 @@ async fn note_shutdowns(state: &AppState, client: &Client) {
 /// nobody, and false when it is back, as after a restart. The time in which the Hub still goes there from another bus does not count.
 pub async fn stays_away(state: &AppState) -> bool {
     away_for(state, GONE).await
+}
+
+/// Whether `node`, which nobody has right now, may only be unseen because the Hub just started: the records name a bus, and the
+/// node got its last order there or asked for a certificate to connect lately. A node on NATS alone did neither.
+pub(crate) async fn may_show_up(state: &AppState, node: &str) -> db::Result<bool> {
+    if !state.bus_link.first_look(Instant::now()) {
+        return Ok(false);
+    }
+    let since = Utc::now() - NODE_CERTIFICATE;
+    // A holder without a usable address is no bus.
+    Ok(db::order_transports::known_on_bus(node, since).await?
+        && matches!(endpoint(state).await, Ok(Some(_))))
+}
+
+/// Returns once `node` is online, or the time after the start is over in which it may still show up.
+pub(crate) async fn shows_up(state: &AppState, node: &str) {
+    let asked = Instant::now();
+    let mut changes = state.presence.changes();
+    while !state.presence.is_online(node) && state.bus_link.first_look(asked) {
+        let _ = tokio::time::timeout(Duration::from_millis(500), changes.changed()).await;
+    }
 }
 
 /// Returns once the Hub dialed the bus that the records name for `limit` without a connection in all that time. That says nothing
@@ -985,7 +1023,7 @@ mod tests {
     /// The app of `node` got one ticket, for the bus at `address`, that ends in `seconds`.
     async fn ticket(node: &str, address: &str, seconds: i64) {
         let now = Utc::now();
-        db::sql("DELETE FROM bus_tickets WHERE node = ?1")
+        db::sql("DELETE FROM bus_tickets WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
             .unwrap()
             .bind(node)
             .statement()

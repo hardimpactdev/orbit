@@ -299,7 +299,7 @@ async fn a_switched_repository_hides_the_old_observation_at_once(_app: Applicati
     let host = fake("awake").await;
     let reader = Reader {
         host: &*host,
-        caller: &Caller::Node("operator".into()),
+        caller: &orbit_extension::testing::caller("operator"),
     };
     let full = page(reader, json!({})).await;
     let summary = page(reader, json!({"view": "summary"})).await;
@@ -388,7 +388,7 @@ async fn a_task_sums_its_known_usage_and_counts_its_objectives(_app: Application
     let host = fake("awake").await;
     let reader = Reader {
         host: &*host,
-        caller: &Caller::Node("operator".into()),
+        caller: &orbit_extension::testing::caller("operator"),
     };
     let summary = page(reader, json!({"view": "summary"})).await;
     for shown in [&show(id).await.unwrap(), &summary["data"][0]] {

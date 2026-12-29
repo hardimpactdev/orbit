@@ -25,7 +25,7 @@
 //! which would lose what the Hub did since; the snapshot is for a database that turns out damaged.
 //!
 //! A serving node of any other name keeps it, and only the NATS user rotates. One that is also the WireGuard hub is
-//! refused: the `vpn` role and `vpn.hub_node` name their node, and this command leaves both alone.
+//! refused: this command leaves the `vpn` role and `vpn.hub_node` alone.
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -46,6 +46,13 @@ use serde::{Deserialize, Serialize};
 use crate::hub_release::{self, broker_config};
 
 pub(crate) const COMMAND: &str = "hub-rename";
+
+/// Which way the serving node and the Hub's NATS user move.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Forth,
+    Back,
+}
 
 const USAGE: &str = "usage: orbit-hub hub-rename <check|prepare|start|rollback|confirm>
 
@@ -561,7 +568,7 @@ impl<H: Host> Rename<H> {
         self.record(journal, Stage::Starting)?;
         self.verify_snapshot(journal).await?;
 
-        self.shift(journal, records::Way::Forth).await?;
+        self.shift(journal, Way::Forth).await?;
         set_names(journal, &journal.to)?;
         if journal.agent.is_some() {
             self.host.add_node(&journal.to).await?;
@@ -573,21 +580,21 @@ impl<H: Host> Rename<H> {
     }
 
     /// Moves the node's records and the Hub's NATS user one way.
-    async fn shift(&self, journal: &Journal, way: records::Way) -> Result<()> {
+    async fn shift(&self, journal: &Journal, way: Way) -> Result<()> {
         let (phase, role) = match way {
-            records::Way::Forth => (Phase::Active, HUB_ROLE),
-            records::Way::Back => (Phase::Admitted, LEGACY_HUB_ROLE),
+            Way::Forth => (Phase::Active, HUB_ROLE),
+            Way::Back => (Phase::Admitted, LEGACY_HUB_ROLE),
         };
         if !journal.renames() {
             return self.set_phase(phase).await;
         }
         let (mut old, mut new) = (journal.from.clone(), journal.to.clone());
-        if way == records::Way::Back {
+        if way == Way::Back {
             std::mem::swap(&mut old, &mut new);
         }
         let role = journal.renames_role.then_some(role);
         let address = self.address.clone();
-        self.db(async move || records::apply(way, &old, &new, &address, role, phase).await)
+        self.db(async move || records::apply(&old, &new, &address, role, phase).await)
             .await
             .context("rename the serving node")
     }
@@ -673,24 +680,13 @@ impl<H: Host> Rename<H> {
         Ok(())
     }
 
-    /// Refuses to take the new name away from records that the way back would touch or meet.
+    /// Refuses to take the new name away from the WireGuard hub.
     async fn refuse_reverse(&self, journal: &Journal) -> Result<()> {
-        let (from, to) = (journal.from.clone(), journal.to.clone());
-        let (vpn_hub, left) = self
-            .db(async move || {
-                Ok((
-                    records::is_vpn_hub(&to).await?,
-                    records::leftovers(&from).await?,
-                ))
-            })
+        let to = journal.to.clone();
+        let vpn_hub = self
+            .db(async move || records::is_vpn_hub(&to).await)
             .await?;
         ensure!(!vpn_hub, vpn_hub_refusal(&journal.to));
-        ensure!(
-            left.is_empty(),
-            "hub_rename.name_taken: {} is not free: {}. Remove it or give it another name first",
-            journal.from,
-            left.join(", ")
-        );
         Ok(())
     }
 
@@ -736,7 +732,7 @@ impl<H: Host> Rename<H> {
             }
             self.record(journal, Stage::RollingBack)?;
             if reverses {
-                self.shift(journal, records::Way::Back).await
+                self.shift(journal, Way::Back).await
             } else {
                 self.set_phase(Phase::Admitted).await
             }
