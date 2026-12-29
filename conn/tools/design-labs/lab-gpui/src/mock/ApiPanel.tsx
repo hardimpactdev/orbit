@@ -1,6 +1,6 @@
 // The API add-on (`apps/gpui/panels/api`): its request bar, editor and response, over the toolbar
 // Conn docks under it. Sends are answered by `apiFixture.ts`.
-import { useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
@@ -11,13 +11,11 @@ import {
   PanelBarButton,
   PanelBarField,
   PanelBarDivider,
-  PanelBarFloat,
   PanelBarGroup,
   PanelBarPlay,
   PanelBarSpacer,
   PanelBarTabs,
   PanelBarText,
-  panelBarView,
 } from "./PanelBar";
 import {
   API_METHODS,
@@ -288,30 +286,8 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
     ...(response.error ? [response.error] : []),
     ...(response.truncated ? ["The body is larger than 20 MB; the panel shows the first 20 MB."] : []),
   ];
-  const tools: ReactElement[] = [];
-  if (tab === "body" && !empty && formatted) {
-    if (hasRaw)
-      tools.push(
-        <PanelBarButton key="raw" className="la-raw" label={raw ? "Show formatted" : "Show raw"} onClick={() => setRaw(!raw)}>
-          {raw ? "Show formatted" : "Show raw"}
-        </PanelBarButton>,
-      );
-    tools.push(
-      <PanelBarButton
-        key="copy"
-        icon={copied ? "check" : "copy"}
-        label={copied ? "Copied" : "Copy response"}
-        onClick={() => {
-          void navigator.clipboard?.writeText(shown).then(() => {
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1400);
-          });
-        }}
-      />,
-    );
-  }
   return (
-    <div className="la-response">
+    <div className="la-response" data-tab={tab}>
       <PanelBar line label="Response sections">
         <PanelBarTabs
           underline
@@ -320,15 +296,36 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
           active={tab === "body" ? "Response" : "Headers"}
           onPick={(name) => setTab(name === "Response" ? "body" : "headers")}
         />
-        <PanelBarSpacer />
         {response.error ? null : (
           <PanelBarText className="la-meta">
             <span className="la-badge" data-tone={statusTone(response.status)}>
               {response.status}
             </span>
-            <span>{formatMs(response.durationMs)}</span>
-            <span>{formatBytes(response.size)}</span>
+            <span data-about="body">{formatMs(response.durationMs)}</span>
+            <span data-about="body">{formatBytes(response.size)}</span>
           </PanelBarText>
+        )}
+        {!empty && formatted && (
+          <PanelBarGroup role="group" aria-label="Response body" data-about="body">
+            {hasRaw && (
+              <PanelBarButton
+                icon="code"
+                label={raw ? "Show formatted" : "Show raw"}
+                aria-pressed={raw}
+                onClick={() => setRaw(!raw)}
+              />
+            )}
+            <PanelBarButton
+              icon={copied ? "check" : "copy"}
+              label={copied ? "Copied" : "Copy response"}
+              onClick={() => {
+                void navigator.clipboard?.writeText(shown).then(() => {
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 1400);
+                });
+              }}
+            />
+          </PanelBarGroup>
         )}
       </PanelBar>
       <div className="la-response-content">
@@ -338,24 +335,21 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
             <span>{notice}</span>
           </div>
         ))}
-        <div {...panelBarView(tools, "la-response-view")}>
-          {tools.length > 0 && <PanelBarFloat label="Response actions">{tools}</PanelBarFloat>}
-          <div className="la-response-body panel-bar-scroller">
-            {tab === "headers" ? (
-              response.headers.map((header, index) => (
-                <div key={`${header.name}-${index}`} className="la-header-row">
-                  <span>{header.name}</span>
-                  <span>{header.value}</span>
-                </div>
-              ))
-            ) : empty ? (
-              <p className="la-note">
-                {response.status} {response.statusText}: the response has no body.
-              </p>
-            ) : (
-              <pre className="panel-bar-flow">{shown}</pre>
-            )}
-          </div>
+        <div className="la-response-body panel-bar-scroller">
+          {tab === "headers" ? (
+            response.headers.map((header, index) => (
+              <div key={`${header.name}-${index}`} className="la-header-row">
+                <span>{header.name}</span>
+                <span>{header.value}</span>
+              </div>
+            ))
+          ) : empty ? (
+            <p className="la-note">
+              {response.status} {response.statusText}: the response has no body.
+            </p>
+          ) : (
+            <pre>{shown}</pre>
+          )}
         </div>
       </div>
     </div>

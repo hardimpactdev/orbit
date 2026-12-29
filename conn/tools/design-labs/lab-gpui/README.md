@@ -90,7 +90,7 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 | Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
 | Terminal | no bar: clear and restart float over the first row, which is centred on them |
 | MCP | servers; transport and address; reload, connect. Then the sections; the list's search beside Overview, Playground and play (Call tool); Result, JSON |
-| API | saved requests; method and address; play (Send request). Then the request's and the response's tabs |
+| API | saved requests; method and address; play (Send request). Then the request's tabs, with what adds a row; the response's tabs, with status, time and size, and raw and copy, which are only about the body |
 | Devices | title; refresh, manage. A screen: what is open; its controls |
 | Tasks, Pull requests | [Board](#board), [Overview](#overview) |
 
@@ -114,9 +114,10 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Inline icon button** (`InlineIconButton`) | 24px circle, no line, no fill, 14px muted icon. Only beside a value: edit, copy, add a reaction |
 | **Menu** (`Menu`) | 12px corners, 4px padding, 4px under its button, 184 to 320px wide (264px when it hangs from a button's left edge); items 28px with 8px corners and 8px at the sides, 13/20; hints and headings 12/20 muted; a check at the end of a chosen item; a line with 4px around it between groups; what cannot be undone comes last, in red |
 | **Search** (`PanelBarSearch`) | a container with a 15px icon, 13/20; Escape empties it and leaves it. In a menu it is a 32px pill (`SearchField`) |
+| **Names with values** (`NameValueRows`) | on trial in API: every row is a container, 4px from the sides and from the next: checkbox, name (40%), value, with a line between them, and a button that removes the row while it is hovered or has the focus. The button that adds one is on the bar over it |
 | **Checkbox** (`Checkbox`) | 14px, 5px corners: a 1px muted line, or filled with the text colour and a 12px check. In a list or a form; a setting has a switch, and a task in written text shows its state icon |
 | **Text area** (`TextArea`) | 12px corners, 1px line, control fill, 8px and 12px padding, 14/20 |
-| **Checkbox** (`Checkbox`) | the icon of passed or waiting, 24px to click |
+| **Task box** (`StateToggle`) | the icon of passed or waiting, 24px to click |
 | **Prompt** (`usePrompt`) | under the title: 12px corners, 1px line, 12px padding and gap, at most 560px wide; the question 14/20, then what it does (primary or destructive) and "Not now". Its result replaces it on one line, with a passed icon |
 | **Property** (`Property`) | see [Properties](#properties) |
 | **Row** (`Row`) | 14/20, 12px above and below, so 44px with one line; icon in the property icons' column, words where the property labels start, second lines 13/20 muted, its end 13/20 muted on the right inset; a line from inset to inset above it, except above a first row without a toolbar |

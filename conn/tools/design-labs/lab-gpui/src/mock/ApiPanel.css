@@ -107,8 +107,7 @@
   flex: 1;
   min-height: 0;
 }
-.la-response-content,
-.la-response-view {
+.la-response-content {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -119,12 +118,7 @@
   min-height: 0;
   overflow: auto;
 }
-/* "Show raw" is wider than the icon buttons the shared room counts. */
-.la-response-view:has(.la-raw) {
-  --float-room: 164px;
-}
 .la-response-body pre {
-  --flow-pad: var(--la-text-x);
   margin: 0;
   padding: 12px var(--la-text-x);
   font-family: var(--la-mono);
@@ -234,10 +228,25 @@
   color: var(--la-muted);
   opacity: 0.7;
 }
+/* One line at the end of the row. What has no room wraps out of sight: the size first, then the time. */
 .panel-bar .la-meta {
   display: flex;
-  flex: none;
+  flex: 1;
+  flex-wrap: wrap;
+  align-content: flex-start;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  min-width: 48px;
+  height: 20px;
+  padding-right: 4px;
   font-variant-numeric: tabular-nums;
+}
+/* As high as the text beside it, so it stays centred without any. */
+.la-meta > .la-badge {
+  margin-block: 1px;
+}
+/* The headers' tab has nothing to do with the body. Its places stay, so nothing moves. */
+.la-response[data-tab="headers"] [data-about="body"] {
+  visibility: hidden;
 }
