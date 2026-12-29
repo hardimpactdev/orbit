@@ -72,6 +72,8 @@ use incus::{exec, exec_in, push_file};
 use orbit_incus::Session;
 
 pub use attach::connection_environment;
+#[cfg(test)]
+pub(crate) use conn::test_container_status;
 pub use conn::{session_issue, session_revoke};
 pub use dev_env::dev_env;
 pub use environment::sync_environment;

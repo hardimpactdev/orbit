@@ -1671,7 +1671,7 @@
             }
           },
           "502": {
-            "description": "The node identity could not be revoked (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Its grants stay removed, the removal does not start and its claim is released, so the node stays usable. Retry the request to finish.",
+            "description": "The node identity could not be revoked (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Its grants stay removed, the removal does not start and its claim is released, so the node stays usable. Retry the request to finish. Sessions on an asleep Instance do not fail the removal: they are revoked before the Instance is recorded awake.",
             "content": {
               "application/json": {
                 "schema": {
