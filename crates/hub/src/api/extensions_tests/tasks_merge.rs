@@ -136,6 +136,8 @@ struct GitHub {
     merge_status: StatusCode,
     break_merge_response: bool,
     enqueue_error: Option<Value>,
+    /// GitHub queues the pull request but its answer names no entry, so Orbit cannot tell.
+    enqueue_unclear: bool,
     /// How GitHub answers the rules of the base branch, in place of the live ones.
     rules: Option<(StatusCode, String)>,
     /// How GitHub answers the base branch's own protection, in place of [`GitHub::required_checks`].
@@ -143,6 +145,8 @@ struct GitHub {
     /// Parts of the answer to a `QueueTarget` read, by JSON pointer below `data`.
     target_patch: Vec<(&'static str, Value)>,
     target_reads: usize,
+    /// The queue events of each pull request, oldest first, as `QueueTarget` answers them.
+    timeline: HashMap<u64, Vec<Value>>,
     /// Pauses this `QueueTarget` read, counted from one, while a test changes GitHub or the Hub.
     pause_target: Option<(
         usize,
@@ -152,6 +156,25 @@ struct GitHub {
     )>,
     /// The published head's workflow run and those of other work.
     ci: actions::Actions,
+}
+
+impl GitHub {
+    /// Adds a queue event of pull request `number` after its others.
+    fn queue_event(&mut self, number: u64, mut event: Value) {
+        let events = self.timeline.entry(number).or_default();
+        event["id"] = json!(format!("QE_{number}_{}", events.len()));
+        events.push(event);
+    }
+
+    /// Takes pull request `number` out of the queue as GitHub itself does, naming `reason` and `head` in its timeline.
+    fn evict(&mut self, number: u64, reason: Option<&str>, head: Option<&str>) {
+        self.queued.retain(|&queued| queued != number);
+        self.queue_event(
+            number,
+            json!({"__typename": "RemovedFromMergeQueueEvent", "reason": reason,
+                "beforeCommit": head.map(|head| json!({"oid": head}))}),
+        );
+    }
 }
 
 /// Whether a paused read answers what GitHub showed before the change or after it.
@@ -727,14 +750,16 @@ async fn queue_target(github: &MockGitHub, variables: &Value) -> Json<Value> {
             .then(|| json!({"id": format!("MQE_{number}")}));
         let mut data = json!({
             "repository": {
-                "nameWithOwner": "hardimpactdev/orbit", "defaultBranchRef": {"name": "main"},
+                "nameWithOwner": "hardimpactdev/orbit",
+                "defaultBranchRef": {"name": "main", "target": {"oid": github.tip.unwrap_or(BASE)}},
                 "mergeQueue": queue
             },
             "node": {
                 "state": pull["state"].as_str().unwrap().to_uppercase(), "isDraft": pull["draft"],
                 "headRefOid": pull["head"]["sha"], "baseRefName": pull["base"]["ref"],
                 "baseRepository": {"nameWithOwner": pull["base"]["repo"]["full_name"]},
-                "mergeQueue": pull_queue, "mergeQueueEntry": entry
+                "mergeQueue": pull_queue, "mergeQueueEntry": entry,
+                "timelineItems": {"nodes": github.timeline.get(&number).cloned().unwrap_or_default()}
             }
         });
         for (pointer, value) in &github.target_patch {
@@ -832,8 +857,12 @@ async fn graphql(
             assert_eq!(input["expectedHeadOid"], pull["head"]["sha"]);
             assert!(!github.queued.contains(&number));
             github.queued.push(number);
+            github.queue_event(number, json!({"__typename": "AddedToMergeQueueEvent"}));
         }
         _ => panic!("an ineligible PR reached the queue: {number}"),
+    }
+    if github.enqueue_unclear {
+        return Json(json!({"data": {"enqueuePullRequest": null}}));
     }
     Json(json!({"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id": format!("MQ_{number}")}}}}))
 }

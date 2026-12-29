@@ -253,12 +253,20 @@ async fn orbit_policy_unreadable_blocks() {
 async fn a_queue_target_needs_every_field_and_keeps_an_absent_queue_apart() {
     let complete = json!({
         "repository": {
-            "nameWithOwner": "org/app", "defaultBranchRef": {"name": "main"}, "mergeQueue": {"id": "MQ_1"}
+            "nameWithOwner": "org/app", "defaultBranchRef": {"name": "main", "target": {"oid": HEAD}},
+            "mergeQueue": {"id": "MQ_1"}
         },
         "node": {
             "state": "OPEN", "isDraft": false, "headRefOid": HEAD, "baseRefName": "main",
             "baseRepository": {"nameWithOwner": "org/app"},
-            "mergeQueue": {"id": "MQ_1"}, "mergeQueueEntry": null
+            "mergeQueue": {"id": "MQ_1"}, "mergeQueueEntry": null,
+            "timelineItems": {"nodes": [
+                {"__typename": "AddedToMergeQueueEvent", "id": "A1"},
+                {"__typename": "RemovedFromMergeQueueEvent", "id": "R1", "reason": "MERGE_CONFLICT",
+                    "beforeCommit": {"oid": HEAD}},
+                {"__typename": "RemovedFromMergeQueueEvent", "id": "R2", "reason": null, "beforeCommit": null},
+                {"__typename": "ReopenedEvent", "id": "O1"}
+            ]}
         }
     });
     let reply = std::sync::Arc::new(std::sync::Mutex::new(json!({"data": complete})));
@@ -278,9 +286,18 @@ async fn a_queue_target_needs_every_field_and_keeps_an_absent_queue_apart() {
     ))
     .await;
     let client = mock.client("");
+    let event = |id: &str, change| QueueEvent {
+        id: id.into(),
+        change,
+    };
+    let removed = |reason: Option<&str>, head: Option<&str>| QueueChange::Removed {
+        reason: reason.map(Into::into),
+        head: head.map(Into::into),
+    };
     let expected = QueueTarget {
         repository: "org/app".into(),
         default_branch: Some("main".into()),
+        default_tip: Some(HEAD.into()),
         branch_queue: Some("MQ_1".into()),
         base_repository: Some("org/app".into()),
         base_branch: "main".into(),
@@ -289,6 +306,12 @@ async fn a_queue_target_needs_every_field_and_keeps_an_absent_queue_apart() {
         draft: false,
         pull_queue: Some("MQ_1".into()),
         queued: false,
+        events: vec![
+            event("A1", QueueChange::Added),
+            event("R1", removed(Some("MERGE_CONFLICT"), Some(HEAD))),
+            event("R2", removed(None, None)),
+            event("O1", QueueChange::Reopened),
+        ],
     };
     assert_eq!(
         client.queue_target("PR_42", "main").await,

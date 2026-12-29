@@ -1,0 +1,677 @@
+//! How often one of Orbit's own pull requests enters the merge queue of `main` again after GitHub evicted it for a merge
+//! conflict (`task/publish-and-merge`): once per head and tip of `main`.
+//!
+//! GitHub evicts clean work too, when it was tested on top of a predecessor that failed, and can keep answering that a
+//! conflicting head is mergeable. Only the queue's own validation tells the two apart, so an evicted head gets one more
+//! entry on each tip, and a second eviction holds that pair. What decides is kept apart from the last dequeue in
+//! [`state`], which every accepted queue request clears.
+//!
+//! [`read`] takes the pull request's membership, head, queue events and the tip from one GitHub answer. The order of the
+//! events decides, never a time.
+
+use chrono::{SecondsFormat, Utc};
+use laravel::db::{Query, default_connection};
+use orbit_extension::{HostResult, Refusal};
+use orbit_proto::instance_check::Commit;
+use serde_json::json;
+
+use super::{
+    Error, github_error,
+    state::{self, Told},
+};
+use crate::github::{QueueChange, QueueEvent, QueueTarget};
+
+/// GitHub's reason for a pull request it could not merge onto the group before it.
+pub(super) const CONFLICT: &str = "MERGE_CONFLICT";
+/// The `reason` in the details of a [`spent`] refusal.
+const SPENT: &str = "conflict_reentry_spent";
+
+/// What GitHub shows of a pull request at one head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Entry {
+    Queued,
+    /// It is not queued and nothing about how it left keeps it out.
+    Open(Ticket),
+}
+
+/// Leave for one queue request, which [`Ticket::claim`] records before GitHub is asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Ticket {
+    /// The tip of `main` whose one further entry this is, for a head evicted for a merge conflict.
+    again: Option<Commit>,
+    /// The newest queue event before the request.
+    seen: Option<String>,
+}
+
+/// The head Orbit last queued, or saw queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Member {
+    seen: Option<String>,
+    /// Whether GitHub accepted the request or showed the head queued. An unconfirmed one may never have entered.
+    confirmed: bool,
+}
+
+/// What the Hub recorded about one head.
+#[derive(Debug, Clone, Copy)]
+struct Records<'a> {
+    /// The head's own membership.
+    member: Option<&'a Member>,
+    told: Told<'a>,
+    /// Whether GitHub evicted the head for a merge conflict before.
+    evicted: bool,
+}
+
+/// How the live head last left the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    /// Nothing shows that this head was in the queue since it last could enter.
+    None,
+    /// It was, and GitHub does not say why it left.
+    Unknown,
+    /// GitHub's reason, as its `dequeued` delivery spells it.
+    Left(&'static str),
+}
+
+/// GitHub's known removal reasons in the spelling of its `dequeued` delivery. The timeline may use another case, and names
+/// red checks its own way. Anything else, `UNKNOWN_REMOVAL_REASON` too, says nothing.
+fn known(reason: Option<&str>) -> Option<&'static str> {
+    const REASONS: [(&str, &str); 14] = [
+        (CONFLICT, CONFLICT),
+        (state::MANUAL, state::MANUAL),
+        ("CI_FAILURE", "CI_FAILURE"),
+        ("FAILED_CHECKS", "CI_FAILURE"),
+        ("CI_TIMEOUT", "CI_TIMEOUT"),
+        ("CHECKS_TIMED_OUT", "CI_TIMEOUT"),
+        ("MERGE", "MERGE"),
+        ("MERGED", "MERGE"),
+        ("ALREADY_MERGED", "ALREADY_MERGED"),
+        ("QUEUE_CLEARED", "QUEUE_CLEARED"),
+        ("ROLL_BACK", "ROLL_BACK"),
+        ("BRANCH_PROTECTIONS", "BRANCH_PROTECTIONS"),
+        ("GIT_TREE_INVALID", "GIT_TREE_INVALID"),
+        ("INVALID_MERGE_COMMIT", "INVALID_MERGE_COMMIT"),
+    ];
+    let reason = reason?.trim();
+    REASONS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(reason))
+        .map(|&(_, known)| known)
+}
+
+/// How `head` last left the queue.
+fn exit(head: &Commit, events: &[QueueEvent], records: Records<'_>) -> Exit {
+    let Records {
+        member,
+        told,
+        evicted,
+    } = records;
+    let confirmed = member.is_some_and(|member| member.confirmed);
+    // An event past the bounded window is older than everything in it.
+    let since = member.map(|member| {
+        let seen = events
+            .iter()
+            .position(|event| Some(&event.id) == member.seen.as_ref());
+        &events[seen.map_or(0, |at| at + 1)..]
+    });
+    let ended = since.is_some_and(|since| !since.is_empty());
+    let last = events.last().map(|event| &event.change);
+    let (reason, named) = match last {
+        Some(QueueChange::Reopened) => return Exit::None,
+        Some(QueueChange::Removed { reason, head }) => (reason.as_deref(), head.as_deref()),
+        // GitHub has not shown the removal yet.
+        Some(QueueChange::Added) if ended => return Exit::Unknown,
+        Some(QueueChange::Added) | None => {
+            return if confirmed || told != Told::Nothing || evicted {
+                Exit::Unknown
+            } else {
+                Exit::None
+            };
+        }
+    };
+    if confirmed && !ended {
+        // The newest removal is older than this membership.
+        return Exit::Unknown;
+    }
+    if named != Some(head.as_str()) && !ended && told == Told::Nothing {
+        // An earlier head's.
+        return Exit::None;
+    }
+    let told = match told {
+        Told::RemovedFor(reason) => Some(reason),
+        Told::Nothing | Told::Removed => None,
+    };
+    known(reason)
+        .or_else(|| known(told))
+        .map_or(Exit::Unknown, Exit::Left)
+}
+
+/// Decides what `live` means for pull request `number` at `head`, and records what it shows of how the head left.
+///
+/// # Errors
+///
+/// Refuses while a manual dequeue, red CI, an unexplained removal or a spent re-entry keeps the head out.
+pub(super) async fn read(
+    project: i64,
+    number: u64,
+    head: &Commit,
+    live: &QueueTarget,
+) -> HostResult<Entry> {
+    let pull = id(number)?;
+    let events = &live.events;
+    let newest = events.last().map(|event| event.id.clone());
+    let member = member(project, pull, head).await?;
+    if live.queued {
+        let added = events
+            .iter()
+            .rev()
+            .find(|event| event.change == QueueChange::Added)
+            .map(|event| event.id.clone());
+        // Until GitHub shows this entry, what was newest before the request stays the mark.
+        let seen = match member {
+            Some(member) if added.is_none() || added != newest => member.seen,
+            _ => added,
+        };
+        let member = Member {
+            seen,
+            confirmed: true,
+        };
+        remember(project, pull, head, member).await?;
+        return Ok(Entry::Queued);
+    }
+    let recorded = state::read(project, number).await?;
+    let told = recorded.told(head);
+    let mut evicted = evicted(project, pull, head).await?;
+    let exit = exit(
+        head,
+        events,
+        Records {
+            member: member.as_ref(),
+            told,
+            evicted,
+        },
+    );
+    let shown = events.iter().any(|event| {
+        matches!(&event.change, QueueChange::Removed { reason, head: Some(named) }
+            if named == head.as_str() && known(reason.as_deref()) == Some(CONFLICT))
+    });
+    if !evicted && (shown || exit == Exit::Left(CONFLICT)) {
+        record(project, number, head).await?;
+        evicted = true;
+    }
+    if let Some(hold) = recorded.settled_hold(head) {
+        return Err(hold);
+    }
+    match exit {
+        Exit::None => {}
+        Exit::Unknown => return Err(state::dequeue_pending(head)),
+        // What the lost, late or still missing delivery would have recorded.
+        Exit::Left(reason) => {
+            if told != Told::RemovedFor(reason) && (told != Told::Nothing || state::holds(reason)) {
+                state::record_dequeue(project, number, head, Some(reason)).await?;
+            }
+            if let Some(hold) = state::read(project, number).await?.settled_hold(head) {
+                return Err(hold);
+            }
+        }
+    }
+    let again = if evicted {
+        let tip = live
+            .default_tip
+            .as_deref()
+            .and_then(Commit::parse)
+            .ok_or_else(|| github_error(Error::Response))?;
+        if reentered(project, pull, head, &tip).await? {
+            return Err(spent(head, &tip));
+        }
+        Some(tip)
+    } else {
+        None
+    };
+    Ok(Entry::Open(Ticket {
+        again,
+        seen: newest,
+    }))
+}
+
+impl Ticket {
+    /// Records the queue request for `head` before GitHub is asked, and spends the re-entry it needs. Whatever becomes of
+    /// the request, that pair never gets another one.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when another pass spent the re-entry first.
+    pub(super) async fn claim(self, project: i64, number: u64, head: &Commit) -> HostResult<()> {
+        let pull = id(number)?;
+        if let Some(tip) = &self.again {
+            let claimed = sql("INSERT OR IGNORE INTO task_conflict_reentries
+                    (project_id, pull_request, head_sha, base_sha, spent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)")?
+            .bind(project)
+            .bind(pull)
+            .bind(head.as_str())
+            .bind(tip.as_str())
+            .bind(now())
+            .update()
+            .await
+            .map_err(error)?
+                > 0;
+            if !claimed {
+                return Err(spent(head, tip));
+            }
+        }
+        let member = Member {
+            seen: self.seen,
+            confirmed: false,
+        };
+        remember(project, pull, head, member).await
+    }
+}
+
+/// Records that GitHub accepted the request [`Ticket::claim`] recorded.
+pub(super) async fn entered(project: i64, number: u64, head: &Commit) -> HostResult<()> {
+    execute(
+        sql("UPDATE task_queue_memberships SET confirmed = 1
+             WHERE project_id = ?1 AND pull_request = ?2 AND head_sha = ?3")?
+        .bind(project)
+        .bind(id(number)?)
+        .bind(head.as_str()),
+    )
+    .await
+}
+
+/// Records that GitHub evicted `head` for a merge conflict.
+pub(super) async fn record(project: i64, number: u64, head: &Commit) -> HostResult<()> {
+    execute(
+        sql(
+            "INSERT OR IGNORE INTO task_conflict_evictions (project_id, pull_request, head_sha, recorded_at)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .bind(project)
+        .bind(id(number)?)
+        .bind(head.as_str())
+        .bind(now()),
+    )
+    .await
+}
+
+/// The Project's open pull requests with a recorded conflict eviction.
+pub(super) async fn pulls(project: i64) -> HostResult<Vec<u64>> {
+    let rows = sql(
+        "SELECT DISTINCT e.pull_request FROM task_conflict_evictions e
+         LEFT JOIN task_pull_state s ON s.project_id = e.project_id AND s.pull_request = e.pull_request
+         WHERE e.project_id = ?1 AND COALESCE(s.open, 1) = 1 ORDER BY e.pull_request",
+    )?
+    .bind(project)
+    .select()
+    .await
+    .map_err(error)?;
+    rows.iter()
+        .map(|row| {
+            let number = row.try_get::<i64>(0).map_err(error)?;
+            u64::try_from(number).map_err(|_| invalid())
+        })
+        .collect()
+}
+
+/// Forgets a pull request that merged.
+pub(super) async fn forget(project: i64, number: u64) -> HostResult<()> {
+    let pull = id(number)?;
+    for statement in [
+        "DELETE FROM task_queue_memberships WHERE project_id = ?1 AND pull_request = ?2",
+        "DELETE FROM task_conflict_evictions WHERE project_id = ?1 AND pull_request = ?2",
+        "DELETE FROM task_conflict_reentries WHERE project_id = ?1 AND pull_request = ?2",
+    ] {
+        execute(sql(statement)?.bind(project).bind(pull)).await?;
+    }
+    Ok(())
+}
+
+/// The refusal of a head whose one re-entry on `tip` was used. The task's conflict refusal points to the round that
+/// repairs a conflict once GitHub reports it.
+fn spent(head: &Commit, tip: &Commit) -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.conflict",
+        format!(
+            "GitHub removed head {} from the merge queue for a merge conflict, and its one re-entry on main at {} is spent. A new commit or a newer main decides again; use task:resolve-conflicts if the conflict is real.",
+            head.as_str(),
+            tip.as_str()
+        ),
+    )
+    .with_details(json!({"reason": SPENT, "head": head.as_str(), "base": tip.as_str()}))
+}
+
+/// The head and tip of a [`spent`] refusal.
+pub(super) fn spent_pair(refusal: &Refusal) -> Option<(&str, &str)> {
+    let details = refusal
+        .details
+        .as_ref()
+        .filter(|details| details["reason"] == SPENT)?;
+    Some((details["head"].as_str()?, details["base"].as_str()?))
+}
+
+async fn member(project: i64, pull: i64, head: &Commit) -> HostResult<Option<Member>> {
+    sql("SELECT seen_event, confirmed FROM task_queue_memberships
+         WHERE project_id = ?1 AND pull_request = ?2 AND head_sha = ?3")?
+    .bind(project)
+    .bind(pull)
+    .bind(head.as_str())
+    .select_one()
+    .await
+    .map_err(error)?
+    .map(|row| {
+        Ok(Member {
+            seen: row.try_get(0).map_err(error)?,
+            confirmed: row.try_get::<i64>(1).map_err(error)? == 1,
+        })
+    })
+    .transpose()
+}
+
+async fn remember(project: i64, pull: i64, head: &Commit, member: Member) -> HostResult<()> {
+    execute(
+        sql(
+            "INSERT INTO task_queue_memberships
+                (project_id, pull_request, head_sha, seen_event, confirmed, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (project_id, pull_request) DO UPDATE SET
+                head_sha = excluded.head_sha, seen_event = excluded.seen_event, confirmed = excluded.confirmed,
+                recorded_at = excluded.recorded_at",
+        )?
+        .bind(project)
+        .bind(pull)
+        .bind(head.as_str())
+        .bind(member.seen)
+        .bind(i64::from(member.confirmed))
+        .bind(now()),
+    )
+    .await
+}
+
+async fn evicted(project: i64, pull: i64, head: &Commit) -> HostResult<bool> {
+    let found: Option<i64> = sql("SELECT COUNT(*) FROM task_conflict_evictions
+         WHERE project_id = ?1 AND pull_request = ?2 AND head_sha = ?3")?
+    .bind(project)
+    .bind(pull)
+    .bind(head.as_str())
+    .scalar()
+    .await
+    .map_err(error)?;
+    Ok(found.unwrap_or(0) > 0)
+}
+
+async fn reentered(project: i64, pull: i64, head: &Commit, tip: &Commit) -> HostResult<bool> {
+    let found: Option<i64> = sql("SELECT COUNT(*) FROM task_conflict_reentries
+         WHERE project_id = ?1 AND pull_request = ?2 AND head_sha = ?3 AND base_sha = ?4")?
+    .bind(project)
+    .bind(pull)
+    .bind(head.as_str())
+    .bind(tip.as_str())
+    .scalar()
+    .await
+    .map_err(error)?;
+    Ok(found.unwrap_or(0) > 0)
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn id(number: u64) -> HostResult<i64> {
+    i64::try_from(number).map_err(|_| invalid())
+}
+
+fn invalid() -> Refusal {
+    error(laravel::Error::msg("merge queue eviction"))
+}
+
+fn error(_: laravel::Error) -> Refusal {
+    Refusal::new(
+        500,
+        "internal",
+        "Could not access the pull request's merge queue evictions.",
+    )
+}
+
+fn sql(text: &'static str) -> HostResult<Query<'static>> {
+    Ok(default_connection().map_err(error)?.query(text))
+}
+
+async fn execute(query: Query<'_>) -> HostResult<()> {
+    query.statement().await.map_err(error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::Application;
+
+    use super::*;
+
+    fn commit(byte: char) -> Commit {
+        Commit::parse(&byte.to_string().repeat(40)).unwrap()
+    }
+
+    fn event(id: &str, change: QueueChange) -> QueueEvent {
+        QueueEvent {
+            id: id.into(),
+            change,
+        }
+    }
+
+    fn removed(id: &str, reason: Option<&str>, head: Option<&Commit>) -> QueueEvent {
+        event(
+            id,
+            QueueChange::Removed {
+                reason: reason.map(Into::into),
+                head: head.map(|head| head.as_str().to_owned()),
+            },
+        )
+    }
+
+    fn added(id: &str) -> QueueEvent {
+        event(id, QueueChange::Added)
+    }
+
+    fn queued_after(seen: &str) -> Member {
+        Member {
+            seen: Some(seen.into()),
+            confirmed: true,
+        }
+    }
+
+    #[test]
+    fn only_a_removal_of_this_head_explains_how_it_left() {
+        let (x, y) = (commit('a'), commit('b'));
+        let conflict = Exit::Left(CONFLICT);
+        let r = |head| removed("r1", Some("merge_conflict"), head);
+        let known = queued_after("a1");
+        let old = queued_after("r1");
+        let tried = Member {
+            confirmed: false,
+            ..queued_after("r1")
+        };
+        for (case, events, member, told, exit) in [
+            ("nothing happened", vec![], None, Told::Nothing, Exit::None),
+            (
+                "named",
+                vec![added("a1"), r(Some(&x))],
+                None,
+                Told::Nothing,
+                conflict,
+            ),
+            (
+                "an earlier head's",
+                vec![added("a1"), r(Some(&y))],
+                None,
+                Told::Nothing,
+                Exit::None,
+            ),
+            (
+                "nobody's",
+                vec![added("a1"), r(None)],
+                None,
+                Told::Nothing,
+                Exit::None,
+            ),
+            (
+                "known member",
+                vec![added("a1"), r(None)],
+                Some(&known),
+                Told::Nothing,
+                conflict,
+            ),
+            ("told", vec![r(None)], None, Told::Removed, conflict),
+            // The mark left the bounded window, so everything in it is newer.
+            (
+                "past the window",
+                vec![r(None)],
+                Some(&known),
+                Told::Nothing,
+                conflict,
+            ),
+            (
+                "not shown yet",
+                vec![added("a1")],
+                Some(&known),
+                Told::Nothing,
+                Exit::Unknown,
+            ),
+            (
+                "no events yet",
+                vec![],
+                None,
+                Told::RemovedFor(CONFLICT),
+                Exit::Unknown,
+            ),
+            (
+                "older than the entry",
+                vec![r(Some(&x))],
+                Some(&old),
+                Told::RemovedFor(CONFLICT),
+                Exit::Unknown,
+            ),
+            // A request without an answer may never have entered: the older removal still decides.
+            (
+                "never entered",
+                vec![r(Some(&x))],
+                Some(&tried),
+                Told::Nothing,
+                conflict,
+            ),
+            (
+                "entered after all",
+                vec![r(None), added("a2")],
+                Some(&tried),
+                Told::Nothing,
+                Exit::Unknown,
+            ),
+            (
+                "the newest of two",
+                vec![
+                    r(Some(&x)),
+                    added("a2"),
+                    removed("r2", Some("MANUAL"), None),
+                ],
+                Some(&tried),
+                Told::RemovedFor(CONFLICT),
+                Exit::Left(state::MANUAL),
+            ),
+            (
+                "no reason",
+                vec![removed("r1", None, Some(&x))],
+                None,
+                Told::Nothing,
+                Exit::Unknown,
+            ),
+            (
+                "the delivery's reason",
+                vec![removed("r1", None, Some(&x))],
+                None,
+                Told::RemovedFor(CONFLICT),
+                conflict,
+            ),
+            (
+                "reopened",
+                vec![r(Some(&x)), event("o1", QueueChange::Reopened)],
+                Some(&known),
+                Told::Nothing,
+                Exit::None,
+            ),
+        ] {
+            let records = Records {
+                member,
+                told,
+                evicted: false,
+            };
+            assert_eq!(super::exit(&x, &events, records), exit, "{case}");
+        }
+    }
+
+    async fn project() {
+        default_connection()
+            .unwrap()
+            .query(
+                "INSERT INTO projects (id, name, slug, code, source_access)
+                 VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+            )
+            .statement()
+            .await
+            .unwrap();
+    }
+
+    /// GitHub shows the entry of an unanswered request before its event: the removal from before the request never
+    /// explains how that entry ended.
+    #[laravel::test(app = crate::tests::app)]
+    async fn an_entry_ahead_of_its_event_keeps_the_mark_of_its_request(_app: Application) {
+        project().await;
+        let head = commit('a');
+        let events = [added("a1"), removed("r1", Some(CONFLICT), Some(&head))];
+        let asked = Member {
+            confirmed: false,
+            ..queued_after("r1")
+        };
+        remember(1, 5, &head, asked).await.unwrap();
+        for (events, mark) in [
+            (events.to_vec(), "r1"),
+            ([&events[..], &[added("a2")]].concat(), "a2"),
+        ] {
+            let mut live = QueueTarget::default();
+            live.queued = true;
+            live.events = events;
+            assert_eq!(read(1, 5, &head, &live).await.unwrap(), Entry::Queued);
+            assert_eq!(member(1, 5, &head).await.unwrap(), Some(queued_after(mark)));
+        }
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn a_claimed_pair_stays_spent_through_every_dequeue_cleanup(_app: Application) {
+        project().await;
+        let (head, tip) = (commit('a'), commit('c'));
+        let ticket = || Ticket {
+            again: Some(tip.clone()),
+            seen: None,
+        };
+        record(1, 5, &head).await.unwrap();
+        state::record_dequeue(1, 5, &head, Some(CONFLICT))
+            .await
+            .unwrap();
+        // Two passes that both read the pair as open.
+        let (first, second) =
+            tokio::join!(ticket().claim(1, 5, &head), ticket().claim(1, 5, &head));
+        assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+
+        state::release_dequeue(1, 5).await.unwrap();
+        state::observe(1, 5, &commit('b')).await.unwrap();
+        let refused = ticket().claim(1, 5, &head).await.unwrap_err();
+        assert_eq!(refused.code, "tasks.pr_merge.conflict");
+        assert_eq!(spent_pair(&refused), Some((head.as_str(), tip.as_str())));
+        assert_eq!(pulls(1).await.unwrap(), [5]);
+        state::closed(1, 5).await.unwrap();
+        assert_eq!(pulls(1).await.unwrap(), Vec::<u64>::new());
+
+        // Only its merge ends it.
+        state::remove(1, 5).await.unwrap();
+        ticket().claim(1, 5, &head).await.unwrap();
+        assert!(!evicted(1, 5, &head).await.unwrap());
+    }
+}

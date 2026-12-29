@@ -7,7 +7,7 @@ use orbit_extension::{HostResult, Refusal, task_merge::FailedCheck};
 use orbit_proto::instance_check::Commit;
 
 /// GitHub's dequeue reason for a pull request someone took out of the queue by hand.
-const MANUAL: &str = "MANUAL";
+pub(super) const MANUAL: &str = "MANUAL";
 /// A refused squash merge uses the same head-scoped hold as a manual dequeue.
 pub(super) const DIRECT_MERGE_REFUSED: &str = "DIRECT_MERGE_REFUSED";
 /// A permanently refused merge-queue enqueue holds that head until a new commit or reopen.
@@ -16,6 +16,7 @@ pub(super) const ENQUEUE_REFUSED: &str = "ENQUEUE_REFUSED";
 /// The reason a destroyed merge group gives when it took the pull request out of the queue, until the pull request's
 /// own dequeue names a more specific one.
 const GROUP_DEQUEUED: &str = "dequeued";
+const DEQUEUE_PENDING: &str = "tasks.pr_merge.dequeue_pending";
 /// The failure recorded when GitHub evicts a pull request for red CI without naming the check.
 pub(super) const MERGE_QUEUE_CHECK: &str = "merge_queue";
 
@@ -47,6 +48,23 @@ pub(super) fn enqueue_refused(head: &Commit, details: Option<serde_json::Value>)
     }
 }
 
+/// The wait of a head that left the merge queue for a reason GitHub has not given.
+pub(super) fn dequeue_pending(head: &Commit) -> Refusal {
+    Refusal::conflict(
+        DEQUEUE_PENDING,
+        format!(
+            "Head {} left the merge queue and GitHub has not yet said why. Its pull request dequeue event decides; a new \
+             commit or reopening the pull request also ends the wait.",
+            head.as_str()
+        ),
+    )
+}
+
+/// Whether a dequeue for `reason` holds its head.
+pub(super) fn holds(reason: &str) -> bool {
+    matches!(reason, MANUAL | "CI_FAILURE" | "CI_TIMEOUT")
+}
+
 /// The recorded admission hold of one pull request. Its head's first red check is recorded too, as audit evidence only:
 /// admission reads live checks, so a rerun that turns them green admits the head.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -57,6 +75,15 @@ pub(super) struct PullState {
     pub reason: Option<String>,
     /// The merge group GitHub last destroyed with the pull request in it.
     pub group_sha: Option<String>,
+}
+
+/// What deliveries said of a head's removal from the merge queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Told<'a> {
+    Nothing,
+    /// It was removed, without a reason.
+    Removed,
+    RemovedFor(&'a str),
 }
 
 impl PullState {
@@ -115,17 +142,27 @@ impl PullState {
             ));
         }
         if self.reason.as_deref() == Some(GROUP_DEQUEUED) {
-            return Some(Refusal::conflict(
-                "tasks.pr_merge.dequeue_pending",
-                format!(
-                    "GitHub destroyed the merge group of head {} and has not yet said why it left the merge queue. \
-                     Its pull request dequeue event decides; a new commit or reopening the pull request also ends the \
-                     wait.",
-                    head.as_str()
-                ),
-            ));
+            return Some(dequeue_pending(head));
         }
         None
+    }
+
+    /// [`Self::hold`] without the wait for a dequeue's reason: for Orbit's own repository GitHub's queue events give it
+    /// ([`super::eviction::read`]).
+    pub(super) fn settled_hold(&self, head: &Commit) -> Option<Refusal> {
+        self.hold(head).filter(|hold| hold.code != DEQUEUE_PENDING)
+    }
+
+    /// What deliveries said of GitHub removing `head` from its merge queue.
+    pub(super) fn told(&self, head: &Commit) -> Told<'_> {
+        if self.sha.as_deref() != Some(head.as_str()) {
+            return Told::Nothing;
+        }
+        match self.reason.as_deref() {
+            Some(DIRECT_MERGE_REFUSED | ENQUEUE_REFUSED) => Told::Nothing,
+            None | Some(GROUP_DEQUEUED) => Told::Removed,
+            Some(reason) => Told::RemovedFor(reason),
+        }
     }
 }
 
@@ -400,7 +437,8 @@ pub(super) async fn remove(project: i64, pull: u64) -> HostResult<()> {
             .bind(project)
             .bind(number(pull)?),
     )
-    .await
+    .await?;
+    super::eviction::forget(project, pull).await
 }
 
 #[cfg(test)]

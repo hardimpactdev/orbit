@@ -12,10 +12,13 @@ use serde_json::json;
 use super::{
     Author, Ci, Commit, Error, GITHUB_ACTIONS_APP_ID, Host, HostResult, PullRequest, QueueState,
     REQUIRED_CHECKS, Refusal, Repository, TaskReviews, admissible, auto_merge_enabled,
-    dependency_group, github_error, mutation_error, not_ready, outside_author, outside_task,
-    reactive, same_repository,
+    dependency_group,
+    eviction::{self, Entry},
+    github_error, mutation_error, not_ready, outside_author, outside_task, reactive,
+    same_repository,
 };
 use crate::{
+    github::QueueTarget,
     model::HoldReason,
     problem::{self, Decision},
 };
@@ -56,8 +59,13 @@ pub(super) async fn protects(host: &dyn Host, repository: &Repository) -> HostRe
     if is_orbit(&repository.name) {
         return Ok(true);
     }
+    names(host, repository.project).await
+}
+
+/// Whether Project `project` names Orbit's repository.
+pub(super) async fn names(host: &dyn Host, project: i64) -> HostResult<bool> {
     Ok(host
-        .project_by_id(repository.project)
+        .project_by_id(project)
         .await?
         .and_then(|project| project.github_repository)
         .is_some_and(|name| is_orbit(&name)))
@@ -191,13 +199,31 @@ pub(super) async fn waits(reviews: &dyn TaskReviews, task: i64) -> HostResult<bo
     ))
 }
 
-/// Whether `pull` is in the merge queue of `main` at `head` or may enter it. Its head, base and queue and the queue of
-/// `main` come from one read. Never [`QueueState::Unavailable`]: without that queue it refuses.
+/// Whether `pull` is in the merge queue of `main` at `head` or may enter it, also after GitHub removed it
+/// ([`eviction::read`]). Never [`QueueState::Unavailable`]: without that queue it refuses.
 pub(super) async fn queue(
     repository: &Repository,
     pull: &PullRequest,
     head: &Commit,
 ) -> HostResult<QueueState> {
+    Ok(match entry(repository, pull, head).await? {
+        Entry::Queued => QueueState::Queued,
+        Entry::Open(_) => QueueState::Available,
+    })
+}
+
+async fn entry(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<Entry> {
+    let live = main_queue(repository, pull, head).await?;
+    eviction::read(repository.project, pull.number, head, &live).await
+}
+
+/// The merge queue of `main` with `pull` at `head`, refused unless the pull request would enter that queue. Its head, base,
+/// queue and queue events, the queue of `main` and its tip come from one read.
+pub(super) async fn main_queue(
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<QueueTarget> {
     let live = repository
         .github
         .queue_target(&pull.node_id, BRANCH)
@@ -220,19 +246,15 @@ pub(super) async fn queue(
             ),
         ));
     }
-    let Some(main) = live.branch_queue else {
+    if live.branch_queue.is_none() {
         return Err(wrong_queue("has no merge queue"));
-    };
-    if live.pull_queue.as_ref() != Some(&main) {
+    }
+    if live.pull_queue != live.branch_queue {
         return Err(wrong_queue(
             "has another merge queue than the pull request would enter",
         ));
     }
-    Ok(if live.queued {
-        QueueState::Queued
-    } else {
-        QueueState::Available
-    })
+    Ok(live)
 }
 
 /// Everything admission rests on, read again right before the queue request. Nothing `pull` or an earlier read showed
@@ -243,7 +265,7 @@ pub(super) async fn confirm(
     pull: &PullRequest,
     head: &Commit,
     gate: Gate<'_>,
-) -> HostResult<QueueState> {
+) -> HostResult<Entry> {
     let live = repository.pull_any(pull.number).await?;
     if live.node_id != pull.node_id || live.user != pull.user {
         return Err(outside_author());
@@ -258,12 +280,12 @@ pub(super) async fn confirm(
     if now != *head {
         return Err(head_changed());
     }
-    let queue = queue(repository, &live, head).await?;
+    let entry = entry(repository, &live, head).await?;
     // GitHub was read for the last time. What the Hub itself records can have changed meanwhile.
     auto_merge_enabled(host, repository.project).await?;
     target(host, repository, &live).await?;
     gate.still_admits(host, repository, &live, &ci).await?;
-    Ok(queue)
+    Ok(entry)
 }
 
 impl Gate<'_> {

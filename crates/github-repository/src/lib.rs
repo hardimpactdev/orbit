@@ -667,8 +667,8 @@ impl RepositoryClient {
         })
     }
 
-    /// Reads the pull request with node ID `id` and this repository's merge queue for `branch` in one request, so both
-    /// answers are from the same moment. Requires Pull requests read.
+    /// Reads the pull request with node ID `id`, its latest queue events and this repository's merge queue for `branch` in
+    /// one request, so all answers are from the same moment. Requires Pull requests read.
     ///
     /// # Errors
     ///
@@ -708,6 +708,30 @@ impl RepositoryClient {
         #[derive(Deserialize)]
         struct Named {
             name: String,
+            #[serde(deserialize_with = "Option::deserialize")]
+            target: Option<Object>,
+        }
+        #[derive(Deserialize)]
+        struct Object {
+            oid: String,
+        }
+        #[derive(Deserialize)]
+        struct Timeline {
+            nodes: Vec<Event>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum Event {
+            #[serde(rename = "AddedToMergeQueueEvent")]
+            Added { id: String },
+            #[serde(rename = "RemovedFromMergeQueueEvent", rename_all = "camelCase")]
+            Removed {
+                id: String,
+                reason: Option<String>,
+                before_commit: Option<Object>,
+            },
+            #[serde(rename = "ReopenedEvent")]
+            Reopened { id: String },
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -727,17 +751,26 @@ impl RepositoryClient {
             merge_queue: Option<QueueNode>,
             #[serde(deserialize_with = "Option::deserialize")]
             merge_queue_entry: Option<QueueNode>,
+            timeline_items: Timeline,
         }
 
         let body = Request {
             query:
                 "query QueueTarget($id: ID!, $owner: String!, $name: String!, $branch: String!) {
                 repository(owner: $owner, name: $name) {
-                    nameWithOwner defaultBranchRef { name } mergeQueue(branch: $branch) { id }
+                    nameWithOwner defaultBranchRef { name target { oid } } mergeQueue(branch: $branch) { id }
                 }
                 node(id: $id) { ... on PullRequest {
                     state isDraft headRefOid baseRefName baseRepository { nameWithOwner }
                     mergeQueue { id } mergeQueueEntry { id }
+                    timelineItems(last: 20, itemTypes: [
+                        ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, REOPENED_EVENT
+                    ]) { nodes {
+                        __typename
+                        ... on AddedToMergeQueueEvent { id }
+                        ... on RemovedFromMergeQueueEvent { id reason beforeCommit { oid } }
+                        ... on ReopenedEvent { id }
+                    } }
                 } }
             }",
             variables: Variables {
@@ -757,9 +790,40 @@ impl RepositoryClient {
             Some(node) if node.id.is_empty() => Err(Error::Response),
             node => Ok(node.map(|node| node.id)),
         };
+        let (default_branch, default_tip) = repository
+            .default_branch_ref
+            .map(|branch| (branch.name, branch.target.map(|target| target.oid)))
+            .unzip();
+        let events = pull
+            .timeline_items
+            .nodes
+            .into_iter()
+            .map(|event| match event {
+                Event::Added { id } => QueueEvent {
+                    id,
+                    change: QueueChange::Added,
+                },
+                Event::Removed {
+                    id,
+                    reason,
+                    before_commit,
+                } => QueueEvent {
+                    id,
+                    change: QueueChange::Removed {
+                        reason,
+                        head: before_commit.map(|commit| commit.oid),
+                    },
+                },
+                Event::Reopened { id } => QueueEvent {
+                    id,
+                    change: QueueChange::Reopened,
+                },
+            })
+            .collect();
         Ok(QueueTarget {
             repository: repository.name_with_owner,
-            default_branch: repository.default_branch_ref.map(|branch| branch.name),
+            default_branch,
+            default_tip: default_tip.flatten(),
             branch_queue: node(repository.merge_queue)?,
             base_repository: pull.base_repository.map(|base| base.name_with_owner),
             base_branch: pull.base_ref_name,
@@ -768,6 +832,7 @@ impl RepositoryClient {
             draft: pull.is_draft,
             pull_queue: node(pull.merge_queue)?,
             queued: node(pull.merge_queue_entry)?.is_some(),
+            events,
         })
     }
 
@@ -1255,13 +1320,15 @@ pub enum QueueState {
 }
 
 /// A pull request and one branch's merge queue, as GitHub shows both at the same moment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QueueTarget {
     /// The queried repository in GitHub's own owner/name form.
     pub repository: String,
     /// The repository's default branch, if it has one.
     pub default_branch: Option<String>,
+    /// The commit SHA that branch points to.
+    pub default_tip: Option<String>,
     /// The ID of the queried branch's merge queue, if it has one.
     pub branch_queue: Option<String>,
     /// The repository the pull request merges into, absent when GitHub can no longer resolve it.
@@ -1278,6 +1345,41 @@ pub struct QueueTarget {
     pub pull_queue: Option<String>,
     /// Whether the pull request is in that merge queue.
     pub queued: bool,
+    /// The pull request's last 20 queue and reopen events, oldest first.
+    pub events: Vec<QueueEvent>,
+}
+
+/// One event on a pull request that says how it entered or left a merge queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "callers build events to test their decisions"
+)]
+pub struct QueueEvent {
+    /// The GraphQL ID of the event.
+    pub id: String,
+    /// What happened.
+    pub change: QueueChange,
+}
+
+/// What a [`QueueEvent`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "admission must decide every queue event explicitly"
+)]
+pub enum QueueChange {
+    /// The pull request entered a merge queue.
+    Added,
+    /// The pull request left a merge queue.
+    Removed {
+        /// GitHub's own word for why, if it gives one.
+        reason: Option<String>,
+        /// The commit GitHub names for the removal, if any.
+        head: Option<String>,
+    },
+    /// The pull request was closed, which takes it out of any queue, and opened again.
+    Reopened,
 }
 
 /// A merge queue request failure with bounded, redacted diagnostics from GitHub.

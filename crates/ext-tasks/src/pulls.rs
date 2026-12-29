@@ -25,6 +25,7 @@ use crate::github::{
 };
 
 mod attribution;
+mod eviction;
 mod orbit;
 mod reactive;
 mod red_ci;
@@ -686,10 +687,13 @@ async fn eligible_with(
         ));
     }
     let hosted = carried.is_some_and(|carried| carried.hosted_pending);
-    if let Some(hold) = state::read(repository.project, pull.number)
-        .await?
-        .hold(&head)
-    {
+    let recorded = state::read(repository.project, pull.number).await?;
+    let hold = if ci_gate == CiGate::Orbit {
+        recorded.settled_hold(&head)
+    } else {
+        recorded.hold(&head)
+    };
+    if let Some(hold) = hold {
         return Err(hold);
     }
     if pull.mergeable == Some(false) {
@@ -1342,10 +1346,14 @@ async fn enqueue(
         return Err(conflicted(pull.number));
     }
     auto_merge_enabled(host, repository.project).await?;
-    if orbit::protects(host, repository).await?
-        && orbit::confirm(host, repository, pull, &head, gate).await? == QueueState::Queued
-    {
-        return Ok(());
+    let guarded = orbit::protects(host, repository).await?;
+    if guarded {
+        match orbit::confirm(host, repository, pull, &head, gate).await? {
+            eviction::Entry::Queued => return Ok(()),
+            eviction::Entry::Open(ticket) => {
+                ticket.claim(repository.project, pull.number, &head).await?;
+            }
+        }
     }
     // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
     match repository
@@ -1354,7 +1362,12 @@ async fn enqueue(
         .await
     {
         // A new queue cycle: what GitHub said when it last dequeued the head no longer applies.
-        Ok(_) => state::release_dequeue(repository.project, pull.number).await,
+        Ok(_) => {
+            if guarded {
+                eviction::entered(repository.project, pull.number, &head).await?;
+            }
+            state::release_dequeue(repository.project, pull.number).await
+        }
         Err(failure) if failure.error == Error::GraphQl => {
             // Mergeability can be unknown on the first read or change as the base advances.
             // Use an author-compatible reread so standalone trusted-author PRs reach the permanent
@@ -1372,10 +1385,16 @@ async fn enqueue(
                 return Err(conflicted(pull.number));
             }
             // The base branch's merge queue may have been turned off since the queue read.
-            match admission_queue(host, repository, pull, &head).await {
-                Ok(QueueState::Unavailable) => return Err(merge_queue_unavailable()),
-                Err(refusal) if reactive::RECORDED.contains(&refusal.code) => return Err(refusal),
-                _ => {}
+            if guarded {
+                // Only whether the queue is still there: the refused request already spent what it needed.
+                match orbit::main_queue(repository, pull, &head).await {
+                    Err(refusal) if reactive::RECORDED.contains(&refusal.code) => {
+                        return Err(refusal);
+                    }
+                    _ => {}
+                }
+            } else if let Ok(QueueState::Unavailable) = queue_state(repository, pull, &head).await {
+                return Err(merge_queue_unavailable());
             }
             if is_permanent_enqueue_refusal(&failure) {
                 state::record_dequeue(
