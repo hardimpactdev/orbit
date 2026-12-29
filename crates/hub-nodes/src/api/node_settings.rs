@@ -1,8 +1,9 @@
 //! `node:update`, `node:settings`, and `node:role:relocate`.
 //!
-//! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A node's name is its agent's NATS identity
-//!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
-//!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key. Setting
+//! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A name is what people and the private DNS call
+//!   the node, and no more: everything else holds its identity, so a rename writes one column, and the agent keeps its
+//!   sessions, credentials and work ([`crate::node_rename`]). [`check_rename`] says which node keeps its name. The WireGuard
+//!   key is set only for an operator device: a Linux node's agent makes its own key. Setting
 //!   `wireguard_ip` or `wireguard_public_key` needs Hub authority; a grant to the node is not enough.
 //! - `dns_server_override` names the node's private resolver: the active `dns` holder's WireGuard address or its
 //!   recorded `lan_ip`, never another address. `null` clears it back to the holder's WireGuard address. A change
@@ -32,6 +33,7 @@ use super::{
 use crate::{
     AppState, access,
     db::{self, node_settings as sdb},
+    node_rename::Renaming,
     operations::cluster_routes::RouteChanges,
 };
 
@@ -563,8 +565,8 @@ async fn update_node(
     // A value equal to the stored one is no change.
     let name = requested_name.filter(|n| *n != current.name);
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
-    // The name is the node's identity and its platform decides what enrollment admits (`nodes/whoami/enroll` takes
-    // Linux and macOS peers), so only Hub authority changes either. A grant to the node is not enough.
+    // The name is what everybody finds the node by and its platform decides what enrollment admits (`nodes/whoami/enroll`
+    // takes Linux and macOS peers), so only Hub authority changes either. A grant to the node is not enough.
     if name.is_some() || platform.is_some() {
         super::require_access(state, caller, &access::Scope::Hub).await?;
     }
@@ -713,33 +715,8 @@ async fn update_node(
         }
     }
     if let Some(new) = name {
-        check_rename(&current)?;
-        if state.serving_node.as_deref() == Some(node) {
-            return Err(ApiError::conflict(
-                "node.serving_host",
-                "The Hub's serving host cannot be renamed.",
-            ));
-        }
-        if db::node_ids::taken(new, current.id).await? {
-            return Err(ApiError::validation(
-                "name",
-                format!("The name [{new}] is already registered."),
-            ));
-        }
-        // The trigger refuses it too, but only after this node's sessions are revoked for its new identity.
-        if db::hub_rename::reserves(new).await? {
-            return Err(ApiError::conflict(
-                db::hub_rename::NAME_RESERVED,
-                db::hub_rename::NAME_RESERVED_MESSAGE,
-            ));
-        }
-        // A job that waits or runs knows its nodes by the names they had when it began, with or without a Node lock.
-        if sdb::has_open_operation(current.id).await? {
-            return Err(ApiError::conflict(
-                "operation.target_busy",
-                "Another Operation owns this target.",
-            ));
-        }
+        // Before anything that a refusal by the transaction cannot undo.
+        check_rename(state, &current, new, address.as_deref()).await?;
     }
     let caddy_ports_changed = settings.as_ref().is_some_and(|next| {
         next.caddy_http_port != current.settings.caddy_http_port
@@ -834,7 +811,7 @@ async fn update_node(
         }
         _ => None,
     };
-    if name.is_some() || address.is_some() || key.is_some() {
+    if address.is_some() || key.is_some() {
         if db::node_removal::claimed(&current.name).await? {
             return Err(ApiError::conflict(
                 "node.removing",
@@ -858,6 +835,10 @@ async fn update_node(
     let mut committed_lan_ip_none =
         lan_ip.map_or_else(|| current.lan_ip.is_none(), |next| next.is_none());
     let mut mac_switched = false;
+    let mut renaming = match name {
+        Some(_) => Some(Renaming::begin(state).await),
+        None => None,
+    };
     let router_refresh = super::transaction(async || {
         let fresh = find_node(&current.name).await?;
         if requested_name.is_none() && !mac_switches {
@@ -867,8 +848,10 @@ async fn update_node(
         if platform.is_some() {
             check_platform_change(&fresh)?;
         }
-        if name.is_some() {
-            check_rename(&fresh)?;
+        if let Some(new) = name {
+            // An Operation is recorded in a transaction too, under the node's name then: one that came before this is found here,
+            // and one that comes after it does not find the node under its former name.
+            check_rename(state, &fresh, new, address.as_deref()).await?;
         }
         if let Some(p) = platform {
             sdb::set_platform(&fresh.name, p).await?;
@@ -1011,12 +994,22 @@ async fn update_node(
         if let Some((next, _)) = resolver {
             sdb::set_dns_server_override(&current.name, next).await?;
         }
-        if let Some(new) = name {
-            sdb::rename(current.id, new).await?;
+        if let (Some(new), Some(renaming)) = (name, renaming.take()) {
+            renaming.rename(current.id, new).await?;
+            // The private DNS has the name too. This goes with the commit: a repeat of the request would find nothing to do.
+            let state = state.clone();
+            laravel::db::after_commit(move || async move {
+                crate::vpn::refresh(&state).await;
+                Ok(())
+            })
+            .await?;
         }
         Ok(router_refresh)
     })
-    .await?;
+    .await;
+    // Not taken when the transaction ended before the rename.
+    drop(renaming);
+    let router_refresh = router_refresh?;
     if !unchanged {
         crate::extensions::firewall_changed(renamed.clone());
     }
@@ -1026,17 +1019,7 @@ async fn update_node(
     {
         reconcile(state.clone(), renamed.clone());
     }
-    if name.is_some()
-        && let Some(wire) = db::node_wire::of(&renamed).await?
-        && let Err(error) = crate::nats_auth::disconnect_node(state, &wire).await
-    {
-        tracing::warn!(
-            node = %current.name,
-            %error,
-            "disconnecting the node's NATS connections after rename failed"
-        );
-    }
-    if name.is_some() || address.is_some() || key.is_some() {
+    if address.is_some() || key.is_some() {
         crate::bus_link::reidentified(state, &current.name).await;
     }
     // The `dns` holder's `lan_ip` is a listen address of the private DNS: a change or a clear republishes it.
@@ -1052,7 +1035,7 @@ async fn update_node(
     }
     // A repeated `wireguard_ip` whose refresh is unfinished resends the peers too: an earlier hub update may have
     // failed.
-    if key.is_some() || address.is_some() || name.is_some() || dns_lan_changed || wireguard_retry {
+    if key.is_some() || address.is_some() || dns_lan_changed || wireguard_retry {
         crate::vpn::refresh(state).await;
     } else if cluster_lan_changed {
         crate::vpn::refresh_peers(state).await;
@@ -1523,14 +1506,82 @@ fn check_platform_change(node: &db::Node) -> ApiResult<()> {
     Ok(())
 }
 
-fn check_rename(node: &db::Node) -> ApiResult<()> {
+/// Refuses the name `new` for `node`, which has the WireGuard address `address` after this request or else keeps its own.
+async fn check_rename(
+    state: &AppState,
+    node: &db::Node,
+    new: &str,
+    address: Option<&str>,
+) -> ApiResult<()> {
     let name = &node.name;
-    if node.has_checked_in() {
+    if state.is_serving_node(name) {
         return Err(ApiError::conflict(
-            "node.rename_managed",
+            "node.serving_host",
+            "The Hub's serving host cannot be renamed.",
+        ));
+    }
+    if db::hub_rename::is_vpn_hub(name).await? {
+        return Err(ApiError::conflict(
+            "node.vpn_hub",
+            format!("Node {name} is the WireGuard hub and keeps its name."),
+        ));
+    }
+    if db::node_removal::claimed(name).await? {
+        return Err(ApiError::conflict(
+            "node.removing",
+            format!("Node {name} is being removed."),
+        ));
+    }
+    let wire = db::node_wire::of_id(node.id).await?;
+    if wire.is_some_and(|wire| wire.legacy.is_some()) {
+        return Err(ApiError::conflict(
+            "node.identity_not_migrated",
             format!(
-                "node {name}'s agent connects as {name}: its name is the agent's NATS identity and stays"
+                "The agent on node {name} still connects by a name. Update it and wait until it moved to the node's identity."
             ),
+        ));
+    }
+    if db::node_ids::taken(new, node.id).await? {
+        return Err(ApiError::validation(
+            "name",
+            format!("The name [{new}] is already registered."),
+        ));
+    }
+    if db::hub_rename::reserves(new).await? {
+        return Err(ApiError::conflict(
+            db::hub_rename::NAME_RESERVED,
+            db::hub_rename::NAME_RESERVED_MESSAGE,
+        ));
+    }
+    if db::hub_rename::is_hub_name(new) {
+        return Err(ApiError::conflict(
+            db::hub_rename::NAME_RESERVED,
+            "This name is reserved for the Hub's own node.",
+        ));
+    }
+    // The private DNS answers for the node's name and everything below it.
+    let domain = db::vpn::settings().await?.map(|vpn| vpn.domain);
+    let below: Vec<String> = [
+        Some(format!("*.{new}")),
+        domain.map(|domain| format!("*.{new}.{domain}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let below: Vec<&str> = below.iter().map(String::as_str).collect();
+    let address = address.or(node.wireguard_ip.as_deref());
+    let claims = db::hub_rename::name_claims(new, &below, address).await?;
+    if !claims.is_empty() {
+        return Err(ApiError::conflict(
+            "node.name_conflict",
+            format!("The name [{new}] is not free: {}.", claims.join(", ")),
+        ));
+    }
+    // A job that waits or runs knows its nodes by the names they had when it began, with or without a Node lock.
+    if !db::hub_rename::open_operations(name).await?.is_empty() {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            "Another Operation owns this target.",
         ));
     }
     Ok(())

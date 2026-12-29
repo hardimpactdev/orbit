@@ -398,6 +398,9 @@ impl From<laravel::Error> for ApiError {
                 return Self::conflict(code, message);
             }
         }
+        if text.contains(crate::db::node_ids::UNKNOWN) {
+            return Self::not_found("Node not found.");
+        }
         tracing::error!(%err, "database error");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

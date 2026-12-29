@@ -1688,7 +1688,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Changes a node's name, platform, LAN address, operator-device WireGuard public key, per-node role settings, or private resolver override. Answers at once; no Operation runs. A `dns_server_override` change re-converges only that node's WireGuard peer before answering.",
+        "description": "Changes a node's name, platform, LAN address, operator-device WireGuard public key, per-node role settings, or private resolver override. Answers at once; no Operation runs. A new name is saved whole or not at all, and changes only what the node is called: its `id`, credentials, connections, roles, grants and records stay as they are, and its agent does not restart. Its private DNS names move to the new name, and the former ones stop answering. A `dns_server_override` change re-converges only that node's WireGuard peer before answering.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -1706,7 +1706,7 @@
                   "name": {
                     "type": "string",
                     "pattern": "^[A-Za-z0-9_-]{1,63}$",
-                    "description": "A new name. Only for a node whose agent never connected."
+                    "description": "A new name that no node has in any spelling, and no VPN peer, Route or private DNS record claims. It needs Hub access. The Hub's own node, the node with the `vpn` role and a node that is being removed keep their names."
                   },
                   "platform": {
                     "type": "string",
@@ -1805,7 +1805,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed`, `node.rename_managed` or `node.name_reserved`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. A member of an active Cluster in Router mode, other than its Router, changes its `lan_ip` and `wireguard_ip` while the Cluster stays active, and the active Router changes its own `lan_ip`; a Route owner without a resulting WireGuard address keeps its `lan_ip`, and the active Router keeps its `lan_ip` while a member that serves private Routes has no WireGuard address (`cluster.lan_ip_required`). `cluster.router_change_required` refuses any address or Caddy port change while a Router change is unfinished or in an active direct-mode Cluster, a Caddy port change in an active Cluster with a Router (also beside an address change), and a `wireguard_ip` change of the active Router (also beside a `lan_ip`). A Linux node whose agent manages its WireGuard address refuses a `wireguard_ip` (`node.wireguard_ip_managed`). `cluster.router_busy` means another routing or membership change of the Cluster is running. A `dns_server_override` change needs exactly one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`) and a managed Linux VPN peer (`node.dns_server_override_unmanaged`); a `lan_ip` resolver needs the node online (`node.offline`). The `dns` node keeps its `lan_ip` while a node resolves there (`node.dns_server_override_in_use`). Enabling Remote Control while an Instance or transfer reserves port 3780 on the Mac returns `remote_control.port_in_use`. Enabling `devices` while one reserves port 3790 returns `devices.port_in_use`. The existing route stays in place until the reservation is released.",
+            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). A platform change can be refused with `node.platform_managed`. A name change is refused while an Operation that is on the node or names it, moves a role or releases the Hub is queued or running (`operation.target_busy`), when the node holds the `vpn` role (`node.vpn_hub`) or is being removed (`node.removing`), when the node's agent does not connect by the node's `id` yet (`node.identity_not_migrated`), when the name is reserved for the Hub's own node (`node.name_reserved`), and when a VPN peer, Route or private DNS record already claims it (`node.name_conflict`). WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. A member of an active Cluster in Router mode, other than its Router, changes its `lan_ip` and `wireguard_ip` while the Cluster stays active, and the active Router changes its own `lan_ip`; a Route owner without a resulting WireGuard address keeps its `lan_ip`, and the active Router keeps its `lan_ip` while a member that serves private Routes has no WireGuard address (`cluster.lan_ip_required`). `cluster.router_change_required` refuses any address or Caddy port change while a Router change is unfinished or in an active direct-mode Cluster, a Caddy port change in an active Cluster with a Router (also beside an address change), and a `wireguard_ip` change of the active Router (also beside a `lan_ip`). A Linux node whose agent manages its WireGuard address refuses a `wireguard_ip` (`node.wireguard_ip_managed`). `cluster.router_busy` means another routing or membership change of the Cluster is running. A `dns_server_override` change needs exactly one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`) and a managed Linux VPN peer (`node.dns_server_override_unmanaged`); a `lan_ip` resolver needs the node online (`node.offline`). The `dns` node keeps its `lan_ip` while a node resolves there (`node.dns_server_override_in_use`). Enabling Remote Control while an Instance or transfer reserves port 3780 on the Mac returns `remote_control.port_in_use`. Enabling `devices` while one reserves port 3790 returns `devices.port_in_use`. The existing route stays in place until the reservation is released.",
             "content": {
               "application/json": {
                 "schema": {
@@ -33748,9 +33748,14 @@
             ],
             "description": "Whether the OS reports that a reboot is required. Null when the node has not reported state yet."
           },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The node's identity. The Hub sets it once. It stays the same when the node gets another name, address or key, and no other node ever has it."
+          },
           "name": {
             "type": "string",
-            "description": "Unique node name."
+            "description": "What the node is called. No two nodes share a name, and `node-update` can change it."
           },
           "host": {
             "type": "string",

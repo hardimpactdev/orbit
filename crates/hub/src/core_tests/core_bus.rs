@@ -428,10 +428,10 @@ async fn a_lost_holder_is_removed_and_replaced(app: Application) {
     tokio::time::timeout(LIMIT, cut).await.unwrap().unwrap();
 }
 
-/// A device gets another name, and then another one. What was open on the bus under the former name is cut once the request
-/// answers, and nothing is renamed while the Hub cannot reach the bus.
+/// A device gets another name, and then another one, also while the Hub cannot reach the bus. Its connection to the bus is of its
+/// identity, so it goes on, and a ticket counts under either name.
 #[laravel::test(app = with_bus_hook)]
-async fn a_renamed_device_leaves_the_bus_and_comes_back_as_itself(app: Application) {
+async fn a_renamed_device_stays_on_the_bus(app: Application) {
     let s: AppState = (*state(&app).await).clone();
     db::access::insert_operator_node("laptop", "10.44.0.13", "macos", Utc::now())
         .await
@@ -444,15 +444,11 @@ async fn a_renamed_device_leaves_the_bus_and_comes_back_as_itself(app: Applicati
     bus.start().await;
     laravel::task::spawn(bus_link::follow(s.clone()));
     until(&s, true).await;
-    let settings = async |node: &str, body: Value| {
+    let rename = async |node: &str, new: &str| {
         let path = format!("/api/v1/nodes/{node}");
-        app.patch(&path).with_ip(SERVING_IP).json(body).await
-    };
-    // The connection it had is gone. The device is still itself, so its ticket lets it in again.
-    let back = async |client: &orbit_bus_client::Client| {
-        let mut status = client.status();
-        let again = status.wait_for(|now| now.connected.is_some() && now.reconnect_count > 0);
-        tokio::time::timeout(LIMIT, again).await.unwrap().unwrap();
+        let body = json!({"name": new});
+        let renamed = app.patch(&path).with_ip(SERVING_IP).json(body).await;
+        assert_eq!(renamed.status(), StatusCode::OK, "{}", renamed.text());
     };
     let on = async |node: &str| {
         let ticket = grant(&app, &s, LAPTOP, node).await.unwrap();
@@ -462,24 +458,24 @@ async fn a_renamed_device_leaves_the_bus_and_comes_back_as_itself(app: Applicati
             .unwrap();
         client
     };
+    let stays = |client: &Client| {
+        let status = client.status().borrow().clone();
+        assert!(status.connected.is_some());
+        assert_eq!(status.reconnect_count, 0);
+    };
     let first = on("laptop").await;
-    let renamed = settings("laptop", json!({"name": "desk"})).await;
-    assert_eq!(renamed.status(), StatusCode::OK, "{}", renamed.text());
-    back(&first).await;
-
-    // A ticket to its new name counts at once, not only when the Hub looks again.
+    rename("laptop", "desk").await;
+    // The bus has everything that the records say.
+    bus_link::sync(&s).await.unwrap();
     let second = on("desk").await;
     bus.reachable(false);
-    let refused = settings("desk", json!({"name": "tower"})).await;
-    assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(refused.json()["error"]["code"], "node_access.revoke_failed");
-    assert!(second.status().borrow().connected.is_some());
-    assert!(db::get_node("desk").await.unwrap().is_some());
+    rename("desk", "tower").await;
     bus.reachable(true);
     until(&s, true).await;
-    let renamed = settings("desk", json!({"name": "tower"})).await;
-    assert_eq!(renamed.status(), StatusCode::OK, "{}", renamed.text());
-    back(&second).await;
+    bus_link::sync(&s).await.unwrap();
+    for client in [&first, &second] {
+        stays(client);
+    }
 }
 
 /// A device is replaced by another one of the same name before the fleet has a bus. The Hub connects to the first holder at

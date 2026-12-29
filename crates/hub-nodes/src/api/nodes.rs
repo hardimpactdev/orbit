@@ -96,6 +96,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
     let mut out = json!({
+        "id": n.id.to_string(),
         "name": n.name,
         "host": n.host,
         "roles": n.roles,

@@ -26,6 +26,10 @@ pub async fn find(name: &str) -> Result<Option<NodeId>> {
         .transpose()
 }
 
+/// The code of an Operation refused because it names a node that nobody has, or has any more: the node was renamed or removed
+/// after the request found it.
+pub const UNKNOWN: &str = "node.not_found";
+
 /// [`find`], where a missing node is a fault of the caller.
 pub async fn require(name: &str) -> Result<NodeId> {
     find(name)
@@ -115,12 +119,23 @@ fn targets<'a>(kind: &str, input: &'a mut Value) -> Vec<&'a mut String> {
         .collect()
 }
 
+/// The identity an Operation holds for the node it calls `name`. It is read in the transaction that records the Operation, so
+/// one that was admitted under a name its node just gave up is refused ([`UNKNOWN`]) and never finds the name's next node.
+async fn recorded(name: &str) -> Result<String> {
+    match find(name).await? {
+        Some(id) => Ok(id.to_string()),
+        None => Err(laravel::Error::msg(format!(
+            "{UNKNOWN}: node {name} not found"
+        ))),
+    }
+}
+
 /// What `operations.node` holds for `node`: its identity, or [`kinds::CONVERGE_MANY`] as it is.
 async fn stored(node: &str) -> Result<String> {
     if node == kinds::CONVERGE_MANY {
         return Ok(node.to_owned());
     }
-    Ok(require(node).await?.to_string())
+    recorded(node).await
 }
 
 /// `op`'s node and input as the database holds them. An Operation on a node nobody has is refused: its name could be
@@ -128,7 +143,7 @@ async fn stored(node: &str) -> Result<String> {
 pub(super) async fn store(op: &Operation) -> Result<(String, Value)> {
     let mut input = op.input.clone();
     for target in targets(&op.kind, &mut input) {
-        *target = require(target).await?.to_string();
+        *target = recorded(target).await?;
     }
     Ok((stored(&op.node).await?, input))
 }

@@ -177,35 +177,303 @@ async fn a_wireguard_key_change_needs_hub_authority(app: Application) {
     assert_eq!(crate::api::tests::operation_count().await, 0);
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn a_managed_node_keeps_its_name_and_its_own_key(app: Application) {
-    let state = state(&app).await;
-    node("n1", &[]).await;
-    crate::presence::test_heartbeat("n1", Utc::now())
+/// A node whose agent has connected, at the WireGuard address `address`.
+async fn managed(state: &TestState, name: &str, address: &str) -> db::Node {
+    node(name, &[]).await;
+    db::access::set_address(name, Some(address)).await.unwrap();
+    let (nats_key, _) = crate::nats_auth::issue_node_key();
+    db::set_nats_key(name, &nats_key).await.unwrap();
+    state
+        .presence
+        .test_heartbeat(name, Utc::now())
         .await
         .unwrap();
-    let (status, res) = patch(&state, "n1", json!({"name": "n9"})).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{res}");
-    assert_eq!(res["error"]["code"], "node.rename_managed");
-    let (status, res) = patch(&state, "n1", json!({"wireguard_public_key": key(2)})).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{res}");
-    assert_eq!(res["error"]["code"], "node.wireguard_key_managed");
-    assert!(db::get_node("n1").await.unwrap().is_some());
+    db::get_node(name).await.unwrap().unwrap()
 }
 
-/// The serving node is refused as any managed node once its agent has connected, and as the serving host without one.
+/// Refuses the name `new` for `node` with `status` and `code`, and changes nothing.
+async fn keeps_its_name(state: &TestState, node: &str, new: &str, status: StatusCode, code: &str) {
+    let before = db::get_node(node).await.unwrap().unwrap();
+    let (answered, res) = patch(state, node, json!({"name": new})).await;
+    assert_eq!(answered, status, "{node} -> {new}: {res}");
+    assert_eq!(res["error"]["code"], code, "{node} -> {new}: {res}");
+    let after = db::get_node(node).await.unwrap().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.nats_key, before.nats_key);
+}
+
 #[laravel::test(app = crate::app::testing)]
-async fn the_managed_serving_node_answers_rename_managed(app: Application) {
+async fn a_managed_node_takes_a_new_name_and_stays_who_it_is(app: Application) {
+    let state = state(&app).await;
+    let before = managed(&state, "n1", "10.44.0.5").await;
+    assert!(
+        state
+            .node_states
+            .accept_order("n1", Some(uuid::Uuid::nil()), 7)
+    );
+    let connection = state.presence.connection("n1");
+    assert!(connection.is_some());
+
+    let (status, res) = patch(&state, "n1", json!({"name": "n9"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["id"], before.id.to_string());
+    assert_eq!(res["data"]["name"], "n9");
+    assert_eq!(res["data"]["online"], true);
+    let after = db::get_node("n9").await.unwrap().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.nats_key, before.nats_key);
+    assert_eq!(after.seal_key, before.seal_key);
+    assert_eq!(after.wireguard_ip, before.wireguard_ip);
+
+    // Everything in memory is the node's under its new name, and nothing is left for whoever gets the former one.
+    assert_eq!(state.presence.connection("n9"), connection);
+    assert!(state.presence.last_agent("n1").is_none());
+    assert!(
+        !state
+            .node_states
+            .accept_order("n9", Some(uuid::Uuid::nil()), 7)
+    );
+    assert!(
+        state
+            .node_states
+            .accept_order("n1", Some(uuid::Uuid::nil()), 1)
+    );
+    let (status, _) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, res) = patch(&state, "n9", json!({"wireguard_public_key": key(2)})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.wireguard_key_managed");
+}
+
+/// Another spelling of its own name is a new name too, and nobody else's.
+#[laravel::test(app = crate::app::testing)]
+async fn a_node_can_change_the_spelling_of_its_name(app: Application) {
+    let state = state(&app).await;
+    let before = managed(&state, "n1", "10.44.0.5").await;
+    let (status, res) = patch(&state, "n1", json!({"name": "N1"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(db::node_ids::require("N1").await.unwrap(), before.id);
+    assert!(state.presence.is_online("N1"));
+}
+
+/// The Hub's environment names its serving node, with and without an agent.
+#[laravel::test(app = crate::app::testing)]
+async fn the_serving_node_keeps_its_name(app: Application) {
     use crate::api::tests::SERVING_NODE;
     let state = state(&app).await;
-    let (_, res) = patch(&state, SERVING_NODE, json!({"name": "hub"})).await;
-    assert_eq!(res["error"]["code"], "node.serving_host", "{res}");
+    let refused = (StatusCode::CONFLICT, "node.serving_host");
+    keeps_its_name(&state, SERVING_NODE, "hub", refused.0, refused.1).await;
     crate::presence::test_heartbeat(SERVING_NODE, Utc::now())
         .await
         .unwrap();
-    let (status, res) = patch(&state, SERVING_NODE, json!({"name": "hub"})).await;
+    keeps_its_name(&state, SERVING_NODE, "hub", refused.0, refused.1).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_node_whose_agent_still_has_a_name_keeps_it(app: Application) {
+    use crate::db::node_wire::{Phase, test_legacy};
+    let state = state(&app).await;
+    let node = managed(&state, "n1", "10.44.0.5").await;
+    let conflict = StatusCode::CONFLICT;
+    for phase in [None, Some(Phase::Migrating), Some(Phase::CuttingOver)] {
+        test_legacy("n1", phase).await;
+        keeps_its_name(&state, "n1", "n9", conflict, "node.identity_not_migrated").await;
+        assert!(state.presence.is_online("n1"));
+    }
+    assert!(
+        db::node_wire::finish_cutover(node.id, "n1").await.unwrap(),
+        "the agent came as its identity"
+    );
+    let (status, res) = patch(&state, "n1", json!({"name": "n9"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_wireguard_hub_and_a_node_that_goes_keep_their_names(app: Application) {
+    let state = state(&app).await;
+    managed(&state, "n1", "10.44.0.5").await;
+    let conflict = StatusCode::CONFLICT;
+    for status in ["active", "pending", "failed"] {
+        db::set_role("n1", "vpn", status, Utc::now()).await.unwrap();
+        keeps_its_name(&state, "n1", "n9", conflict, "node.vpn_hub").await;
+    }
+    db::sql("DELETE FROM node_roles")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    vpn_domain().await;
+    db::sql("UPDATE vpn SET hub_node = (SELECT id FROM nodes WHERE name = 'n1')")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    keeps_its_name(&state, "n1", "n9", conflict, "node.vpn_hub").await;
+    db::sql("UPDATE vpn SET hub_node = NULL")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let refused = db::node_removal::claim("n1", false, Utc::now())
+        .await
+        .unwrap();
+    assert!(refused.is_none());
+    keeps_its_name(&state, "n1", "n9", conflict, "node.removing").await;
+}
+
+/// Ends `op` as its job would.
+async fn ends(mut op: db::Operation) {
+    crate::operations::conclude(&mut op, Ok(json!({})));
+    db::finish_operation(&op).await.unwrap();
+}
+
+/// The VPN settings with the domain `mesh`.
+async fn vpn_domain() {
+    db::sql(
+        "INSERT INTO vpn (id, address, listen_port, domain, imported_domains, updated_at)
+         VALUES (1, '10.44.0.1/24', 51820, 'mesh', '[]', '2026-01-01T00:00:00Z')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_name_that_something_else_has_is_refused(app: Application) {
+    let state = state(&app).await;
+    managed(&state, "n1", "10.44.0.5").await;
+    node("web", &[]).await;
+    vpn_domain().await;
+    let taken = StatusCode::UNPROCESSABLE_ENTITY;
+    for name in ["web", "WEB"] {
+        keeps_its_name(&state, "n1", name, taken, "validation.failed").await;
+    }
+    let conflict = StatusCode::CONFLICT;
+    for name in ["Hub", orbit_proto::LEGACY_HUB_ROLE] {
+        keeps_its_name(&state, "n1", name, conflict, "node.name_reserved").await;
+    }
+    db::vpn::insert_peer(
+        &db::vpn::Peer {
+            name: "Phone".into(),
+            address: "10.44.0.90".parse().unwrap(),
+            public_key: key(5),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    for (n, domain) in ["plain", "under.mesh", "*.below", "*.deep.mesh"]
+        .iter()
+        .enumerate()
+    {
+        db::sql(
+            "INSERT INTO routes (node, domain, publication, status, created_at, updated_at)
+             VALUES ((SELECT id FROM nodes WHERE name = 'web'), ?1, 'private', 'active', ?2, ?2)",
+        )
+        .unwrap()
+        .bind(*domain)
+        .bind(format!("2026-01-01 00:00:0{n}+00:00"))
+        .statement()
+        .await
+        .unwrap();
+    }
+    for (kind, name, address) in [
+        ("record", "nas.mesh", "10.44.0.91"),
+        ("suffix", "lab", "10.44.0.91"),
+        // It already answers with the node itself.
+        ("record", "free.mesh", "10.44.0.5"),
+    ] {
+        db::sql("INSERT INTO private_dns_records (kind, name, address, requester) VALUES (?1, ?2, ?3, '')")
+            .unwrap()
+            .bind(kind)
+            .bind(name)
+            .bind(address)
+            .statement()
+            .await
+            .unwrap();
+    }
+    for name in ["phone", "plain", "Under", "below", "deep", "nas", "lab"] {
+        keeps_its_name(&state, "n1", name, conflict, "node.name_conflict").await;
+    }
+    let (status, res) = patch(&state, "n1", json!({"name": "free"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn open_work_keeps_the_name_it_was_given(app: Application) {
+    let state = state(&app).await;
+    managed(&state, "n1", "10.44.0.5").await;
+    node("n2", &[]).await;
+    let busy = (StatusCode::CONFLICT, "operation.target_busy");
+    // On the node or with it in its input, waiting or running.
+    for (on, input) in [
+        ("n1", json!({})),
+        ("n2", json!({"worker_node": "n1"})),
+        ("n2", json!({"nodes": ["n2", "n1"]})),
+        ("n2", json!({"plan": {"left": ["n1"]}})),
+    ] {
+        for waiting in [true, false] {
+            let op = if waiting {
+                crate::operations::record_waiting(on, "node.action", input.clone()).await
+            } else {
+                crate::operations::record(on, "node.action", input.clone()).await
+            };
+            let op = op.unwrap();
+            keeps_its_name(&state, "n1", "n9", busy.0, busy.1).await;
+            ends(op).await;
+        }
+    }
+    crate::operations::record("n2", "node.action", json!({"worker_node": "n2"}))
+        .await
+        .unwrap();
+    let (status, res) = patch(&state, "n1", json!({"name": "n9"})).await;
+    assert_eq!(status, StatusCode::OK, "work on another node: {res}");
+}
+
+/// An Operation that is admitted beside a rename comes before it, and refuses it, or after it, and does not find the node under
+/// its former name. It never runs on a node that has the name by then.
+#[laravel::test(app = crate::app::testing)]
+async fn an_operation_and_a_rename_never_pass_each_other(app: Application) {
+    let state = state(&app).await;
+    let node = managed(&state, "n1", "10.44.0.5").await;
+    // The rename passed its first checks, and waits for an event that is being taken in.
+    let event = state.presence.names().await;
+    let rename = patch(&state, "n1", json!({"name": "n9", "tags": ["late"]}));
+    let admission = async {
+        while !state.locks.has_node_claim(node.id) {
+            tokio::task::yield_now().await;
+        }
+        // Whoever asks next waits behind the rename once that waits.
+        let short = std::time::Duration::from_millis(20);
+        while let Ok(names) = tokio::time::timeout(short, state.presence.names()).await {
+            drop(names);
+        }
+        let input = json!({"worker_node": "n1"});
+        let op = crate::operations::record("n1", "node.action", input).await;
+        drop(event);
+        op.unwrap()
+    };
+    let ((status, res), op) = tokio::join!(rename, admission);
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
-    assert_eq!(res["error"]["code"], "node.rename_managed");
+    assert_eq!(res["error"]["code"], "operation.target_busy");
+    let kept = db::get_node("n1").await.unwrap().unwrap();
+    assert!(kept.tags.is_empty(), "a refused rename saves nothing else");
+    assert!(state.presence.is_online("n1"));
+    assert!(state.presence.last_agent("n9").is_none());
+
+    ends(op).await;
+    let (status, res) = patch(&state, "n1", json!({"name": "n9"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    for (on, input) in [("n1", json!({})), ("n9", json!({"worker_node": "n1"}))] {
+        let late = crate::operations::record(on, "node.action", input).await;
+        let late = crate::api::ApiError::from(late.unwrap_err());
+        assert_eq!(
+            (late.status(), late.code),
+            (StatusCode::NOT_FOUND, "not_found")
+        );
+    }
 }
 
 /// While `orbit-hub hub-rename` holds a name, no enrollment and no rename gives it to another node.
@@ -239,7 +507,9 @@ async fn a_name_the_hubs_node_may_need_back_is_refused(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn a_managed_node_after_credential_rotation_keeps_its_name_and_platform(app: Application) {
+async fn a_managed_node_after_credential_rotation_keeps_its_platform_and_can_be_renamed(
+    app: Application,
+) {
     let state = state(&app).await;
     node("n1", &[]).await;
     let (nats_key, _) = crate::nats_auth::issue_node_key();
@@ -253,18 +523,14 @@ async fn a_managed_node_after_credential_rotation_keeps_its_name_and_platform(ap
     assert!(rotated.seal_key.is_none());
     assert_eq!(rotated.version.as_deref(), Some("0.1.0"));
 
-    for (body, code) in [
-        (json!({"platform": "macos"}), "node.platform_managed"),
-        (json!({"name": "n9"}), "node.rename_managed"),
-    ] {
-        let (status, res) = patch(&state, "n1", body).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{res}");
-        assert_eq!(res["error"]["code"], code);
-    }
-    let current = db::get_node("n1").await.unwrap().unwrap();
+    let (status, res) = patch(&state, "n1", json!({"platform": "macos"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.platform_managed");
+    let (status, res) = patch(&state, "n1", json!({"name": "n9"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let current = db::get_node("n9").await.unwrap().unwrap();
     assert_eq!(current.nats_key, rotated.nats_key);
     assert_eq!(current.platform, "linux");
-    assert!(db::get_node("n9").await.unwrap().is_none());
 }
 
 #[laravel::test(app = crate::app::testing)]

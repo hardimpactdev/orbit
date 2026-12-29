@@ -1270,6 +1270,13 @@ pub mod fake {
                 .clone()
         }
 
+        /// The node called `old` got the name `new`: its agent has the key it had.
+        pub fn renamed(&self, old: &str, new: &str) {
+            let mut keys = self.keys.lock().expect("fake agent lock poisoned");
+            let key = keys.remove(old).expect("the node has a seal key");
+            keys.insert(new.to_owned(), key);
+        }
+
         /// The node's public seal key, made on first use, as the agent's first start makes it.
         pub fn seal_key(&self, node: &str) -> String {
             self.keys
