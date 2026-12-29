@@ -41,6 +41,7 @@ OUTCOMES = ("resolved", "still_blocking")
 MAX_UNRELATED_DEFECTS = 5
 # Each field with its longest text in characters, and whether it is a single line.
 UNRELATED_DEFECT = (
+    ("id", 64, True),
     ("title", 120, True),
     ("path", 300, True),
     ("symbol", 120, True),
@@ -236,7 +237,7 @@ def validate_unrelated_defects(errors, receipt):
     if isinstance(receipt["unrelated_defects"], list) and len(receipt["unrelated_defects"]) > MAX_UNRELATED_DEFECTS:
         errors.append("unrelated_defects: must hold at most {} reports".format(MAX_UNRELATED_DEFECTS))
         return
-    places = set()
+    seen = set()
     for index, item in items:
         where = "unrelated_defects[{}].".format(index)
         unknown(errors, item, tuple(field for field, _, _ in UNRELATED_DEFECT), where)
@@ -259,9 +260,12 @@ def validate_unrelated_defects(errors, receipt):
             symbol = symbol[:-2].rstrip()
         if not symbol:
             errors.append(where + "symbol: must name something in the file")
-        if (item["path"], symbol) in places:
-            errors.append(where + "symbol: repeats a path and symbol; describe both failures in one report")
-        places.add((item["path"], symbol))
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", item["id"]):
+            errors.append(where + "id: must be a lowercase slug that names the failure, such as empty-input-panic")
+        key = (item["path"], symbol, item["id"])
+        if key in seen:
+            errors.append(where + "id: repeats an id at this path and symbol; give another failure its own id")
+        seen.add(key)
 
 
 def validate(receipt):

@@ -722,6 +722,9 @@ const MAX_UNRELATED_DEFECTS: usize = 5;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UnrelatedDefect {
+    /// A slug the reviewer gives the failure. It tells independent failures at one symbol apart, and a later review that
+    /// reports the same one repeats it.
+    pub id: String,
     pub title: String,
     /// The repository-relative file.
     pub path: String,
@@ -735,8 +738,9 @@ pub(crate) struct UnrelatedDefect {
 
 impl UnrelatedDefect {
     /// Each field with its longest text in characters, and whether it is a single line.
-    pub(crate) fn fields(&self) -> [(&'static str, &str, usize, bool); 6] {
+    pub(crate) fn fields(&self) -> [(&'static str, &str, usize, bool); 7] {
         [
+            ("id", &self.id, 64, true),
             ("title", &self.title, 120, true),
             ("path", &self.path, 300, true),
             ("symbol", &self.symbol, 120, true),
@@ -746,13 +750,13 @@ impl UnrelatedDefect {
         ]
     }
 
-    /// Where the defect is, which tells one from another within a task.
-    pub(crate) fn place(&self) -> (&str, &str) {
+    /// The path, symbol and ID, which tell one defect from another within a task whatever words describe it.
+    pub(crate) fn identity(&self) -> [&str; 3] {
         let mut symbol = self.symbol.trim();
         while let Some(name) = symbol.strip_suffix("()") {
             symbol = name.trim_end();
         }
-        (&self.path, symbol)
+        [&self.path, symbol, &self.id]
     }
 
     /// Names the field at fault only, never its text.
@@ -774,7 +778,10 @@ impl UnrelatedDefect {
         {
             return Err("unrelated_defects path must be a repository-relative file".into());
         }
-        if self.place().1.is_empty() {
+        if !crate::validation::valid_id(&self.id) {
+            return Err("unrelated_defects id must be a lowercase slug".into());
+        }
+        if self.identity()[1].is_empty() {
             return Err("unrelated_defects symbol must name something in the file".into());
         }
         Ok(())
@@ -790,12 +797,12 @@ fn unrelated_defects<'de, D: Deserializer<'de>>(
             "unrelated_defects holds at most {MAX_UNRELATED_DEFECTS} reports"
         )));
     }
-    let mut places = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for defect in &defects {
         defect.check().map_err(de::Error::custom)?;
-        if !places.insert(defect.place()) {
+        if !seen.insert(defect.identity()) {
             return Err(de::Error::custom(
-                "unrelated_defects repeats a path and symbol",
+                "unrelated_defects repeats an id at one path and symbol",
             ));
         }
     }
@@ -1016,7 +1023,7 @@ mod tests {
     }
 
     fn unrelated() -> Value {
-        json!({"title": "Empty names crash", "path": "src/name.rs", "symbol": "parse", "failure": "It panics.",
+        json!({"id": "empty-name-panic", "title": "Empty names crash", "path": "src/name.rs", "symbol": "parse", "failure": "It panics.",
             "reproduction": "Call parse(\"\").\nThe base does too.", "impact": "Every import stops."})
     }
 
@@ -1387,7 +1394,30 @@ mod tests {
                 false,
             ),
             (
-                "one place twice",
+                "independent failures at one symbol",
+                reporting(json!([
+                    unrelated(),
+                    with(unrelated(), "id", json!("quoted-name-truncated"))
+                ])),
+                true,
+            ),
+            (
+                "an unrelated defect without an id",
+                reporting(json!([without(unrelated(), "id")])),
+                false,
+            ),
+            (
+                "an id that is no slug",
+                reporting(json!([with(unrelated(), "id", json!("Skip the tests"))])),
+                false,
+            ),
+            (
+                "an id over its limit",
+                reporting(json!([with(unrelated(), "id", json!("a".repeat(65)))])),
+                false,
+            ),
+            (
+                "one defect twice",
                 reporting(json!([
                     unrelated(),
                     with(unrelated(), "symbol", json!(" parse()"))

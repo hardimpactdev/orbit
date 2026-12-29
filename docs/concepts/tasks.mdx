@@ -285,16 +285,16 @@ Other Projects keep the common rules.
 
 #### Unrelated defects in the Orbit project
 
-A reviewer of an `orbit` task can come across a real defect that the task did not cause. The review receipt takes up to five of them in `unrelated_defects`, beside an approval or a change request. Each report names a title, path, symbol, failure, reproduction and impact. It must describe a confirmed, reproducible defect from before the change. Anything the change introduced or exposed stays a blocking finding.
+A reviewer of an `orbit` task can come across a real defect that the task did not cause. The review receipt takes up to five of them in `unrelated_defects`, beside an approval or a change request. Each report names an ID, title, path, symbol, failure, reproduction and impact. The ID is a slug for the failure, such as `empty-input-panic`, so two independent failures in one function are two reports. It must describe a confirmed, reproducible defect from before the change. Anything the change introduced or exposed stays a blocking finding.
 
 Once Orbit accepts the review, it files each report as its own task in the backlog of the same Project:
 
 - **The review stays independent.** Reports never affect the verdict, the findings, a repair or the merge.
-- **The task stays idle.** It has no start request, dependency, runner or command. Its brief quotes the redacted report as untrusted text and links the reviewed task, review handoff and commit. A person decides whether to move it to todo.
-- **One task per place.** A later report of the same path and symbol links to the task already filed for this source task, even if someone has deleted that task. The next reviewer sees the earlier reports.
+- **The task stays idle.** It has no start request, dependency, runner or command. Orbit writes its title from the report number and the reviewed task. The brief quotes the redacted report, with the reviewer's own title, as untrusted text and links the reviewed task, review handoff and commit. A person decides whether to move it to todo.
+- **One task per defect.** A later report with the same path, symbol and ID links to the task already filed for this source task, even if someone has deleted that task. The next reviewer sees the earlier reports.
 - **Failures are retried.** Orbit tries again after 1, 3, 10 and 30 minutes, then every hour. The report, its state and the last error code are in [`evidence.unrelated_defects`](/api/task/show#evidence-by-commit).
 
-A receipt with an unknown field in a report, a text over its limit or the same path and symbol twice is invalid as a whole and files nothing.
+A receipt with an unknown field in a report, a text over its limit or the same ID twice at one path and symbol is invalid as a whole and files nothing.
 
 #### Assumptions
 

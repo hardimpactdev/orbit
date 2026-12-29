@@ -5,8 +5,9 @@
 //! review. It runs right after the review and on the retries tick ([`crate::retries::scheduled`]), which also covers a
 //! restart between the two.
 //!
-//! A report is untrusted text. The Hub alone chooses the new task's Project, status, mode, objective and frame, and quotes
-//! the report inside it. Nothing here logs a report's text.
+//! A report is untrusted text. The Hub alone chooses the new task's Project, title, status, mode, objective and frame, and
+//! quotes the report, its title included, inside the brief. A task title reaches the implementer's instruction and the
+//! pull request, so no reported text is ever part of one. Nothing here logs a report's text.
 
 use std::fmt::Write as _;
 
@@ -33,12 +34,12 @@ const PASS: i64 = 50;
 /// The most lines of one report field the filed brief quotes. The source task keeps the whole report.
 const QUOTED_LINES: usize = 40;
 
-/// The most earlier reports a later reviewer is shown.
-const SHOWN: usize = 20;
+/// The most earlier reports a later reviewer is shown, and the most characters of each one's failure.
+const SHOWN: usize = 50;
+const SHOWN_FAILURE: usize = 160;
 
-fn place(defect: &UnrelatedDefect) -> String {
-    let (path, symbol) = defect.place();
-    Sha256::digest(json!([path, symbol]).to_string())
+fn identity(defect: &UnrelatedDefect) -> String {
+    Sha256::digest(json!(defect.identity()).to_string())
         .iter()
         .fold(String::new(), |mut hex, byte| {
             let _ = write!(hex, "{byte:02x}");
@@ -48,7 +49,7 @@ fn place(defect: &UnrelatedDefect) -> String {
 
 /// `defect` without credentials, each field within its limit and without control characters.
 fn redacted(defect: &UnrelatedDefect) -> UnrelatedDefect {
-    let [title, path, symbol, failure, reproduction, impact] =
+    let [id, title, path, symbol, failure, reproduction, impact] =
         defect.fields().map(|(_, text, max, line)| {
             let text = orbit_redact::redact_credentials(text);
             let text: String = text
@@ -68,6 +69,7 @@ fn redacted(defect: &UnrelatedDefect) -> UnrelatedDefect {
             }
         });
     UnrelatedDefect {
+        id,
         title,
         path,
         symbol,
@@ -88,12 +90,12 @@ pub(crate) async fn record(
         let report = serde_json::to_string(&redacted(defect))
             .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
         sql(
-            "INSERT INTO task_review_defects (task_id, handoff_id, place, report, next_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT (handoff_id, place) DO NOTHING",
+            "INSERT INTO task_review_defects (task_id, handoff_id, defect, report, next_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT (handoff_id, defect) DO NOTHING",
         )?
         .bind(task)
         .bind(handoff)
-        .bind(place(defect))
+        .bind(identity(defect))
         .bind(report)
         .bind(ts(now))
         .statement()
@@ -168,10 +170,10 @@ async fn failed(report: i64, error: &Refusal, now: DateTime<Utc>) -> HostResult<
     Ok(())
 }
 
-/// Files `report`, or links it to the task its place already has, in the caller's transaction.
+/// Files `report`, or links it to the task its defect already has, in the caller's transaction.
 async fn file(report: i64, now: DateTime<Utc>) -> HostResult<()> {
     let Some(row) = sql(
-        "SELECT d.task_id, d.place, d.report, d.handoff_id, h.commit_sha, t.project_id
+        "SELECT d.task_id, d.defect, d.report, d.handoff_id, h.commit_sha, t.project_id
          FROM task_review_defects d
          JOIN task_handoffs h ON h.id = d.handoff_id AND h.task_id = d.task_id AND h.kind = 'review'
          JOIN tasks t ON t.id = d.task_id
@@ -185,17 +187,18 @@ async fn file(report: i64, now: DateTime<Utc>) -> HostResult<()> {
         return Ok(());
     };
     let task: i64 = row.try_get(0).map_err(database_error)?;
-    let place: String = row.try_get(1).map_err(database_error)?;
+    let identity: String = row.try_get(1).map_err(database_error)?;
     let text: String = row.try_get(2).map_err(database_error)?;
     let source = Source {
+        report,
         task,
         handoff: row.try_get(3).map_err(database_error)?,
         commit: row.try_get(4).map_err(database_error)?,
     };
     let filed = sql("SELECT filed_task_id FROM task_review_defects
-         WHERE task_id = ?1 AND place = ?2 AND filed_at IS NOT NULL ORDER BY id LIMIT 1")?
+         WHERE task_id = ?1 AND defect = ?2 AND filed_at IS NOT NULL ORDER BY id LIMIT 1")?
     .bind(task)
-    .bind(&place)
+    .bind(&identity)
     .scalar::<Option<i64>>()
     .await
     .map_err(database_error)?;
@@ -223,6 +226,8 @@ async fn file(report: i64, now: DateTime<Utc>) -> HostResult<()> {
 
 /// The accepted review a report came from.
 struct Source {
+    /// The number of the report, as the source task shows it.
+    report: i64,
     task: i64,
     handoff: i64,
     commit: String,
@@ -236,7 +241,10 @@ async fn create(
 ) -> HostResult<i64> {
     let id = tasks::insert_task(NewTask {
         project_id,
-        title: defect.title.clone(),
+        title: format!(
+            "Unrelated defect {} from the review of task {}",
+            source.report, source.task
+        ),
         brief: brief(defect, source),
         status: TaskStatus::Backlog,
         mode: TaskMode::Automated,
@@ -265,6 +273,8 @@ async fn create(
 fn brief(defect: &UnrelatedDefect, source: &Source) -> String {
     let mut quoted = String::new();
     for (name, text) in [
+        ("ID", &defect.id),
+        ("Title", &defect.title),
         ("Path", &defect.path),
         ("Symbol", &defect.symbol),
         ("Observed failure", &defect.failure),
@@ -283,6 +293,7 @@ fn brief(defect: &UnrelatedDefect, source: &Source) -> String {
         }
     }
     let Source {
+        report,
         task,
         handoff,
         commit,
@@ -299,6 +310,7 @@ fn brief(defect: &UnrelatedDefect, source: &Source) -> String {
          - Fix only this defect, in the component that owns it.\n\n\
          ## Source\n\
          - Task: [task {task}](orbit://task/{task})\n\
+         - Report: {report}\n\
          - Review handoff: {handoff}\n\
          - Reviewed commit: {commit}\n"
     )
@@ -308,7 +320,7 @@ fn brief(defect: &UnrelatedDefect, source: &Source) -> String {
 pub(crate) async fn view(task: i64) -> HostResult<Vec<Value>> {
     sql(
         "SELECT d.report, d.handoff_id, h.commit_sha, d.filed_task_id, d.filed_at, d.attempts, d.next_at, d.last_error,
-                d.created_at
+                d.created_at, d.id
          FROM task_review_defects d JOIN task_handoffs h ON h.id = d.handoff_id WHERE d.task_id = ?1 ORDER BY d.id",
     )?
     .bind(task)
@@ -327,6 +339,7 @@ pub(crate) async fn view(task: i64) -> HostResult<Vec<Value>> {
             (None, Some(_)) => "failed",
             (None, None) => "pending",
         });
+        view["report_id"] = json!(row.try_get::<i64>(9).map_err(db)?);
         view["handoff_id"] = json!(row.try_get::<i64>(1).map_err(db)?);
         view["commit"] = json!(row.try_get::<String>(2).map_err(db)?);
         view["task_id"] = json!(row.try_get::<Option<i64>>(3).map_err(db)?);
@@ -340,10 +353,10 @@ pub(crate) async fn view(task: i64) -> HostResult<Vec<Value>> {
     .collect()
 }
 
-/// The places `task`'s reviews already reported, the newest first and one quoted line each, for its next reviewer.
+/// The defects `task`'s reviews already reported, the newest first and one quoted line each, for its next reviewer.
 pub(crate) async fn reported(task: i64) -> HostResult<Vec<String>> {
     let rows = sql("SELECT report FROM task_review_defects
-         WHERE id IN (SELECT min(id) FROM task_review_defects WHERE task_id = ?1 GROUP BY place)
+         WHERE id IN (SELECT min(id) FROM task_review_defects WHERE task_id = ?1 GROUP BY defect)
          ORDER BY id DESC LIMIT ?2")?
     .bind(task)
     .bind(i64::try_from(SHOWN).unwrap_or(i64::MAX))
@@ -354,9 +367,11 @@ pub(crate) async fn reported(task: i64) -> HostResult<Vec<String>> {
     for row in rows {
         let text: String = row.try_get(0).map_err(database_error)?;
         if let Ok(defect) = serde_json::from_str::<UnrelatedDefect>(&text) {
+            let failure: String = defect.failure.chars().take(SHOWN_FAILURE).collect();
             lines.push(
-                json!({"path": defect.path, "symbol": defect.symbol, "title": defect.title})
-                    .to_string(),
+                json!({"id": defect.id, "path": defect.path, "symbol": defect.symbol,
+                    "title": defect.title, "failure": failure})
+                .to_string(),
             );
         }
     }

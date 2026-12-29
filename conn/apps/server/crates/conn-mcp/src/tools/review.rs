@@ -43,10 +43,11 @@ fn catalog() -> Value {
                             "failure":{"type":"string","pattern":"\\S","description":"The material failure someone can observe."}}},
                     "category":{"type":"string","enum":["regression","destructive","failure_state","race","contract","validation","outcome_missing","docs","other"]},"description":text}}},
             "unrelated_defects":{"type":"array","maxItems":5,"description":"Optional, beside either verdict, and only when the review policy in your prompt asks for it. Defects outside this task that you confirmed, that anyone can reproduce and that were there before the change. They never block and are no objective evidence. What the change introduced or exposed belongs in blocking_findings. No speculation, style, missing tests or credentials. Orbit files each one separately, so do not mention them in title or body.",
-                "items":{"type":"object","additionalProperties":false,"required":["title","path","symbol","failure","reproduction","impact"],
-                    "properties":{"title":{"type":"string","pattern":"\\S","maxLength":120,"description":"The defect in one line."},
+                "items":{"type":"object","additionalProperties":false,"required":["id","title","path","symbol","failure","reproduction","impact"],
+                    "properties":{"id":{"type":"string","maxLength":64,"pattern":"^[a-z0-9]+(-[a-z0-9]+)*$","description":"A slug you choose that names the failure, such as empty-input-panic. Independent failures at one symbol are separate reports with their own id. For a defect the prompt lists as already reported, repeat its path, symbol and id."},
+                        "title":{"type":"string","pattern":"\\S","maxLength":120,"description":"The defect in one line."},
                         "path":{"type":"string","pattern":"\\S","maxLength":300,"description":"The repository-relative file."},
-                        "symbol":{"type":"string","pattern":"\\S","maxLength":120,"description":"The function, type, key or heading in that file, never a line number. Report each path and symbol once."},
+                        "symbol":{"type":"string","pattern":"\\S","maxLength":120,"description":"The function, type, key or heading in that file, never a line number."},
                         "failure":{"type":"string","pattern":"\\S","maxLength":1000,"description":"The failure you confirmed."},
                         "reproduction":{"type":"string","pattern":"\\S","maxLength":2000,"description":"The input or steps that show it, and the evidence that the base has it too."},
                         "impact":{"type":"string","pattern":"\\S","maxLength":500,"description":"Who or what it affects."}}}},
@@ -1470,7 +1471,7 @@ mod tests {
         let file = repo.0.join(".git/orbit/receipts/round.json");
         let stored =
             || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
-        let defect = json!({"title":"Empty names crash","path":"src/name.rs","symbol":"parse","failure":"It panics.","reproduction":"parse(\"\")\nThe base does too.","impact":"Every import stops."});
+        let defect = json!({"id":"empty-name-panic","title":"Empty names crash","path":"src/name.rs","symbol":"parse","failure":"It panics.","reproduction":"parse(\"\")\nThe base does too.","impact":"Every import stops."});
         let approved =
             json!({"verdict":"approved","blocking_findings":[],"title":"Title","body":"Body"});
         let changes = json!({"verdict":"changes_requested","blocking_findings":[{"id":"F1","category":"race","description":"Racy.","resolution_condition":"One writer."}]});
@@ -1485,6 +1486,12 @@ mod tests {
             );
             assert_eq!(with, plain);
         }
+        // Independent failures at one symbol are separate reports.
+        let mut other = defect.clone();
+        other["id"] = json!("quoted-name-truncated");
+        other["failure"] = json!("It drops the rest of a quoted name.");
+        send(&helper, &approved, json!([defect, other])).unwrap();
+        assert_eq!(stored()["unrelated_defects"], json!([defect, other]));
 
         // It takes no route, command or status, and is no way out of naming a blocker.
         std::fs::remove_file(&file).unwrap();
@@ -1504,7 +1511,7 @@ mod tests {
             (
                 &approved,
                 json!([defect, defect]),
-                "repeats a path and symbol",
+                "repeats an id at this path and symbol",
             ),
             (&approved, json!(vec![&defect; 6]), "at most 5 reports"),
             (&blockless, json!([defect]), "at least one blocking finding"),

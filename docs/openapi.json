@@ -45564,10 +45564,12 @@
           },
           "unrelated_defects": {
             "type": "array",
-            "description": "Each defect outside the task that an accepted review reported, with its redacted report. Orbit files one Backlog task per path and symbol. Reports never affect the review. Always empty for a subtask.",
+            "description": "Each defect outside the task that an accepted review reported, with its redacted report. Orbit files one Backlog task per path, symbol and `id`. Reports never affect the review. Always empty for a subtask.",
             "items": {
               "type": "object",
               "required": [
+                "report_id",
+                "id",
                 "title",
                 "path",
                 "symbol",
@@ -45585,8 +45587,17 @@
                 "created_at"
               ],
               "properties": {
+                "report_id": {
+                  "type": "integer",
+                  "description": "The report's number, which the filed task's title names."
+                },
+                "id": {
+                  "type": "string",
+                  "description": "The slug the reviewer gave the failure. With the path and symbol it identifies the defect within this task."
+                },
                 "title": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "The reviewer's own title. The filed task has a title Orbit wrote."
                 },
                 "path": {
                   "type": "string",
@@ -45627,7 +45638,7 @@
                     "integer",
                     "null"
                   ],
-                  "description": "The Backlog task filed for this path and symbol. Null until it is filed, and after someone deleted it."
+                  "description": "The Backlog task filed for this defect. Null until it is filed, and after someone deleted it."
                 },
                 "filed_at": {
                   "type": [
