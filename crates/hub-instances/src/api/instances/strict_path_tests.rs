@@ -19,6 +19,8 @@ use crate::operations;
 
 const COMMIT: &str = "2222222222222222222222222222222222222222";
 const NEXT: &str = "3333333333333333333333333333333333333333";
+/// Its build fails on the worker, after the preparation container got its access.
+const BROKEN: &str = "4444444444444444444444444444444444444444";
 const GIB: u64 = 1 << 30;
 
 /// Every node answers as far as the Hub reads it. A create gets no container, so it fails after its order.
@@ -34,7 +36,7 @@ fn creating_app() -> Application {
                 "container": format!("instance-{}", params["instance_id"]), "address": "10.253.0.30",
                 "branch": "main", "commit": COMMIT, "container_from": "image",
                 "seed": {"snapshot": format!("seed-{COMMIT}")}, "steps": [], "units": [], "started": [],
-                "conn": {"environment_id": "env-1"}, "mail": {}, "phases": {},
+                "conn": {"environment_id": format!("env-{}", params["instance_id"])}, "mail": {}, "phases": {},
             })
         })
     })
@@ -73,6 +75,12 @@ fn answer(s: &mut crate::AppState, create: fn(&Value) -> Value) {
                 json!({"live": live, "old": old, "address": "10.253.0.9", "artifact": "sha256:0"})
             }
             action::INSTANCE_CREATE => create(params),
+            action::INSTANCE_SPLIT_WORKER_PREPARE if params["commit"] == BROKEN => {
+                return Err(orbit_proto::ActionError::coded(
+                    "deployment.step_failed",
+                    "refused by the test",
+                ));
+            }
             action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
                 if params["schedules"].to_string().contains("not-a-calendar") =>
             {
@@ -361,8 +369,28 @@ async fn a_create_stops_at_a_deny_in_front_of_a_path_on_record(app: Application)
     assert_eq!(admitted(&s), ["10.44.0.11"]);
 }
 
-/// The setup steps ran and the Instance's Schedules do not install. The create attached nothing by then, so its path ends with it.
-/// A retry that succeeds hands the path over to the attachment without another revision.
+fn broken_schedule(enabled: bool) -> Value {
+    json!({
+        "name": "broken", "environments": ["development"], "enabled": enabled,
+        "spec": {"command": "true", "calendar": "not-a-calendar", "timeout_seconds": 60},
+    })
+}
+
+/// Project `blog` gets a Schedule that no Instance can install, so a create fails after its container is made.
+async fn schedule_that_fails(s: &TestState) {
+    let path = "/api/v1/projects/blog/schedules";
+    let (status, res) = call(s, Method::POST, path, Some(broken_schedule(true))).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+}
+
+async fn retire_schedule(s: &TestState) {
+    let path = "/api/v1/projects/blog/schedules/broken";
+    let (status, res) = call(s, Method::PUT, path, Some(broken_schedule(false))).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+}
+
+/// The setup steps ran and the Instance's Schedules do not install. The attachment stays on record for a retry and opens nothing.
+/// A retry that succeeds hands the path over to it without another revision.
 #[laravel::test(app = creating_app)]
 async fn a_create_that_fails_late_leaves_no_way_to_its_databases(app: Application) {
     let s = state(&app).await;
@@ -373,13 +401,7 @@ async fn a_create_that_fails_late_leaves_no_way_to_its_databases(app: Applicatio
     takes_instances(&s, "other").await;
     refresh(&s).await;
     assert_eq!(admitted(&s), ["10.44.0.11"]);
-    let schedule = json!({
-        "name": "broken", "environments": ["development"],
-        "spec": {"command": "true", "calendar": "not-a-calendar", "timeout_seconds": 60},
-    });
-    let schedules = "/api/v1/projects/blog/schedules";
-    let (status, res) = call(&s, Method::POST, schedules, Some(schedule.clone())).await;
-    assert_eq!(status, StatusCode::CREATED, "{res}");
+    schedule_that_fails(&s).await;
 
     let body =
         json!({"project": "blog", "node": "other", "name": "default", "databases": ["shop"]});
@@ -390,17 +412,12 @@ async fn a_create_that_fails_late_leaves_no_way_to_its_databases(app: Applicatio
     let id = done["input"]["instance_id"].as_i64().unwrap();
     let failed = idb::get(id).await.unwrap().unwrap();
     assert_eq!(failed.status, "failed");
-    assert!(!failed.environment.contains_key("DB_PASSWORD"));
-    assert_eq!(ddb::targets(id).await.unwrap(), []);
+    assert_eq!(ddb::targets(id).await.unwrap().len(), 1);
     assert_eq!(held_paths::list().await.unwrap(), []);
     refresh(&s).await;
     assert_eq!(admitted(&s), ["10.44.0.11"]);
 
-    let mut retired = schedule;
-    retired["enabled"] = json!(false);
-    let path = format!("{schedules}/broken");
-    let (status, res) = call(&s, Method::PUT, &path, Some(retired)).await;
-    assert_eq!(status, StatusCode::OK, "{res}");
+    retire_schedule(&s).await;
     let done = operate(&s, "/api/v1/instances", body).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(done["input"]["instance_id"], id);
@@ -414,28 +431,91 @@ async fn a_create_that_fails_late_leaves_no_way_to_its_databases(app: Applicatio
     assert_eq!(admitted(&s), ["10.44.0.11", "10.44.0.13"]);
 }
 
-/// The Hub restarts after the node made the container. The create that goes on still attaches what it was asked to.
+/// The failed create left the database's lines in the container. A retry that does not name the database, a deploy and a copy still
+/// know of them: the node takes them out for each seed, and the copy drops them.
 #[laravel::test(app = creating_app)]
-async fn a_create_that_goes_on_after_its_container_attaches_its_databases(app: Application) {
+async fn a_retry_without_the_database_keeps_its_credentials_out_of_the_seed_and_the_copies(
+    app: Application,
+) {
     let s = state(&app).await;
     fleet(&s, true).await;
     database("shop", "data", 5432, "10.44.0.10", None).await;
-    let id = instance_on("web", "shop", "laravel-app", "creating").await;
-    let input = json!({"instance_id": id, "databases": [{"slug": "shop", "prefix": "DB"}]});
-    let op = operations::record("web", "instance.create", input)
-        .await
-        .unwrap();
-    let made = json!({"container": "instance-1", "databases": [], "phases": {}});
-    db::put_operation_step(op.id, "create.container", &made, Utc::now())
-        .await
-        .unwrap();
-    operations::resume(&s, |s, op| operations::resumable(s, op).map(Into::into))
-        .await
-        .unwrap();
-    let done = finished(&s, &op.id.to_string()).await;
+    takes_instances(&s, "other").await;
+    schedule_that_fails(&s).await;
+    let mut body = json!({"project": "blog", "node": "other", "name": "default"});
+    body["databases"] = json!(["shop"]);
+    let done = operate(&s, "/api/v1/instances", body.clone()).await;
+    assert_eq!(done["error_code"], "schedule.calendar_invalid", "{done}");
+    let id = done["input"]["instance_id"].as_i64().unwrap();
+    let last = |kind: &str| {
+        let run = runs(&s).into_iter().rfind(|run| run.kind == kind);
+        run.unwrap().params
+    };
+    let written = last(action::INSTANCE_CREATE)["attachments"].take();
+    let lines = written["environment"].as_array().unwrap().clone();
+    let password = json!({"key": "DB_PASSWORD", "value": "synthetic"});
+    assert!(lines.contains(&password) && lines.len() == 6);
+    refresh(&s).await;
+    assert_eq!(admitted(&s), Vec::<String>::new());
+    assert_eq!(held_paths::list().await.unwrap(), []);
+
+    // What the node writes with the attachments is what it takes out around the seed, for the retry and for the next commit.
+    retire_schedule(&s).await;
+    body.as_object_mut().unwrap().remove("databases");
+    let done = operate(&s, "/api/v1/instances", body.clone()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    assert!(positions(&s, action::INSTANCE_CREATE).is_empty());
-    assert_eq!(ddb::targets(id).await.unwrap()[0].prefix, "DB");
+    assert_eq!(done["input"]["instance_id"], id);
+    assert_eq!(last(action::INSTANCE_CREATE)["attachments"], written);
+    let done = deploy(&s, id, NEXT).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let deployed = last(action::INSTANCE_DEPLOY)["attachments"].take();
+    let taken_out = deployed["environment"].as_array().unwrap();
+    assert!(lines.iter().all(|line| taken_out.contains(line)));
+    assert_eq!(deployed["access"], written["access"]);
+    assert_eq!(admitted(&s), ["10.44.0.13"]);
+
+    body["name"] = json!("feature");
+    let done = operate(&s, "/api/v1/instances", body).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let copy = done["input"]["instance_id"].as_i64().unwrap();
+    assert_ne!(copy, id);
+    let order = last(action::INSTANCE_CREATE);
+    assert_eq!(
+        (&order["instance_id"], &order["attachments"]),
+        (&json!(copy), &Value::Null)
+    );
+    let environment = &order["environment"];
+    assert!(
+        !environment["content"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic")
+    );
+    let names = |list: &str| environment["merge"][list].as_array().unwrap().clone();
+    assert!(
+        lines
+            .iter()
+            .all(|line| names("drop").contains(&line["key"]))
+    );
+    for credential in ["DB_USERNAME", "DB_PASSWORD"] {
+        assert!(names("guard").contains(&json!(credential)));
+    }
+    assert_eq!(ddb::targets(copy).await.unwrap(), []);
+}
+
+/// An Instance that was active and failed in its removal still has its container, so it keeps its paths until it is gone.
+#[laravel::test(app = creating_app)]
+async fn an_instance_that_failed_in_its_removal_keeps_its_paths(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    database("shop", "data", 5432, "10.44.0.10", None).await;
+    takes_instances(&s, "other").await;
+    let done = create(&s, "other").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let id = done["input"]["instance_id"].as_i64().unwrap();
+    idb::set_status(id, "failed", Utc::now()).await.unwrap();
+    refresh(&s).await;
+    assert_eq!(admitted(&s), ["10.44.0.13"]);
 }
 
 /// The Node Process is on record from before the deploy, which proves nothing. A sleeping default is not even woken.
@@ -626,15 +706,9 @@ async fn a_deploy_judges_every_service_on_record_at_one_address(app: Application
     }
 }
 
-/// The web node runs a database server itself, and so does the worker node. Each side reaches its own over the Instance bridge
-/// and the other one at the private address, in its `.env` and its access alike, whichever order carries them.
-#[laravel::test(app = app)]
-async fn each_side_of_a_split_release_gets_the_database_host_that_it_reaches(app: Application) {
-    let s = state(&app).await;
-    fleet(&s, true).await;
-    let agent = s.bus.agent().unwrap();
-    agent.keep_firewall("web", fake::Node::default());
-    fake::announce_strict(&s, "web").await;
+/// A split Instance with the database `shop` on its web node and `reports` on its worker node, each published on the bridge and on
+/// the private address of its node.
+async fn split_with_databases(s: &TestState) -> i64 {
     let id = production("shop", Some("worker")).await;
     let bridge = Some("10.253.0.1");
     for (slug, node, port, address, prefix) in [
@@ -647,11 +721,128 @@ async fn each_side_of_a_split_release_gets_the_database_host_that_it_reaches(app
             .await
             .unwrap();
         let path = format!("/api/v1/instances/{id}/database-connections/{slug}");
-        let (status, res) = call(&s, Method::PUT, &path, Some(json!({"prefix": prefix}))).await;
+        let (status, res) = call(s, Method::PUT, &path, Some(json!({"prefix": prefix}))).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        let done = finished(s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
     }
+    id
+}
+
+/// What the containers on the worker node have, from the orders they got: the hosts and ports in the `.env` of the live and of the
+/// retained release, and the one ACL that they and the preparation share.
+#[derive(Default)]
+struct Worker {
+    acl: Vec<(String, u64)>,
+    candidate: Vec<(String, u64)>,
+    live: Vec<(String, u64)>,
+    retained: Vec<(String, u64)>,
+}
+
+impl Worker {
+    /// Carries out `run`, as the node does. Neither release may lose a server by it.
+    fn take(&mut self, run: &Run) {
+        let access = || {
+            let endpoints = run.params["access"]["endpoints"].as_array().unwrap();
+            let pair = |e: &Value| {
+                (
+                    e["address"].as_str().unwrap().into(),
+                    e["port"].as_u64().unwrap(),
+                )
+            };
+            endpoints.iter().map(pair).collect()
+        };
+        let dialed = || {
+            let env = run.params["environment"].as_str().unwrap();
+            let value = |key: &str| {
+                env.lines()
+                    .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            };
+            let server = |prefix: &str| {
+                let port = value(&format!("{prefix}_PORT")).unwrap().trim_matches('"');
+                let host = value(&format!("{prefix}_HOST")).unwrap();
+                (host.to_owned(), port.parse().unwrap())
+            };
+            ["DB", "REPORTS"].map(server).to_vec()
+        };
+        match (run.kind.as_str(), run.params["phase"].as_str()) {
+            (action::INSTANCE_SPLIT_WORKER_PREPARE, _) => {
+                self.acl = access();
+                self.candidate = dialed();
+            }
+            (action::INSTANCE_SPLIT_WORKER_CUTOVER, Some("rollback_prepare")) => {
+                self.candidate = self.retained.clone();
+            }
+            (action::INSTANCE_SPLIT_WORKER_CUTOVER, Some("activate_candidate")) => {
+                self.retained = std::mem::replace(&mut self.live, self.candidate.clone());
+            }
+            (action::INSTANCE_RELEASE_ENVIRONMENT, _) => self.live = dialed(),
+            (action::INSTANCE_CONNECTION_ENVIRONMENT, _) => self.acl = access(),
+            _ => {}
+        }
+        for server in self.live.iter().chain(&self.retained) {
+            assert!(self.acl.contains(server), "{server:?} after {run:?}");
+        }
+    }
+}
+
+/// The running releases of a worker share one ACL with the next one, and keep the `.env` of their own time. No order may take a
+/// server from them: not a sync, not a preparation, also one that fails, and not a rollback. The first release is as an earlier Hub
+/// made it, with every server that is not on the web node at its private address.
+#[laravel::test(app = app)]
+async fn the_live_and_the_retained_worker_keep_reaching_their_databases(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, false).await;
+    let id = split_with_databases(&s).await;
+    let mut worker = Worker::default();
+    let mut seen = 0;
+    let mut follow = || {
+        let runs = runs(&s);
+        for run in runs[seen..].iter().filter(|run| run.node == "worker") {
+            worker.take(run);
+        }
+        seen = runs.len();
+        (worker.live.clone(), worker.retained.clone())
+    };
+    let sync = async || {
+        let op = operations::record("web", "proof.sync", json!({})).await;
+        let ran = operations::run_and_wait(&s, op.unwrap(), move |state| {
+            operations::production::sync_environment(state, id)
+        });
+        assert_eq!(ran.await.unwrap().status, db::Status::Succeeded);
+    };
+    let done = deploy(&s, id, COMMIT).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let private = vec![
+        ("10.44.0.11".to_owned(), 5432),
+        ("10.44.0.12".to_owned(), 5433),
+    ];
+    assert_eq!(follow(), (private.clone(), vec![]));
+    sync().await;
+    follow();
+    let done = deploy(&s, id, BROKEN).await;
+    assert_eq!(done["error_code"], "deployment.step_failed", "{done}");
+    assert_eq!(follow(), (private.clone(), vec![]));
+    let done = deploy(&s, id, NEXT).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    sync().await;
+    assert_eq!(follow(), (private.clone(), private.clone()));
+    let path = format!("/api/v1/instances/{id}/rollback");
+    let done = operate(&s, &path, json!({})).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(follow(), (private.clone(), private));
+}
+
+/// The web node runs a database server itself, and so does the worker node. The web side reaches its own over the Instance bridge.
+/// The worker reaches both at their private addresses, in its `.env` and its access alike, whichever order carries them.
+#[laravel::test(app = app)]
+async fn each_side_of_a_split_release_gets_the_database_host_that_it_reaches(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    let agent = s.bus.agent().unwrap();
+    agent.keep_firewall("web", fake::Node::default());
+    fake::announce_strict(&s, "web").await;
+    let id = split_with_databases(&s).await;
     let sent = |kind: &str, node: &str| {
         let mut runs = runs(&s).into_iter();
         let run = runs.rfind(|run| run.kind == kind && run.node == node);
@@ -661,12 +852,12 @@ async fn each_side_of_a_split_release_gets_the_database_host_that_it_reaches(app
         {"address": "10.253.0.1", "port": 5432}, {"address": "10.44.0.12", "port": 5433},
     ]);
     let worker_access = json!([
-        {"address": "10.253.0.1", "port": 5433}, {"address": "10.44.0.11", "port": 5432},
+        {"address": "10.44.0.11", "port": 5432}, {"address": "10.44.0.12", "port": 5433},
     ]);
     let attached = action::INSTANCE_CONNECTION_ENVIRONMENT;
     for (node, access, host) in [
         ("web", &web_access, "10.44.0.12"),
-        ("worker", &worker_access, "10.253.0.1"),
+        ("worker", &worker_access, "10.44.0.12"),
     ] {
         let params = sent(attached, node);
         assert_eq!(params["access"]["endpoints"], *access, "{node}");
@@ -689,7 +880,7 @@ async fn each_side_of_a_split_release_gets_the_database_host_that_it_reaches(app
         hosts.map(str::to_owned).collect::<Vec<_>>()
     };
     let on_web = ["DB_HOST=10.253.0.1", "REPORTS_HOST=10.44.0.12"];
-    let on_worker = ["DB_HOST=10.44.0.11", "REPORTS_HOST=10.253.0.1"];
+    let on_worker = ["DB_HOST=10.44.0.11", "REPORTS_HOST=10.44.0.12"];
     let web = sent(action::INSTANCE_SPLIT_WEB_DEPLOY, "web");
     let worker = sent(action::INSTANCE_SPLIT_WORKER_PREPARE, "worker");
     assert_eq!(web["access"]["endpoints"], web_access);

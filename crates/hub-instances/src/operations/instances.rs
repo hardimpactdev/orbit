@@ -571,10 +571,10 @@ async fn create_phases(
         return create_vm(state, &i, template, files, work).await;
     }
     let mut seed_carrier = None;
-    let (container_step, attachments) = match load_step(STEP_CREATE_CONTAINER).await? {
+    let container_step = match load_step(STEP_CREATE_CONTAINER).await? {
         Some(saved) => {
             work.resume(&saved);
-            (saved, plan_attachments(state, &i, databases).await?)
+            saved
         }
         None => {
             let mut seed_source = None;
@@ -724,6 +724,9 @@ async fn create_phases(
                     .await
                     .map_err(db_err)?;
             }
+            // The container holds them from here on, also when a later phase fails the create: a retry, the next seed and the
+            // copies go by this record. A failed create opens no path with it (`firewall::exposures`).
+            attachments.record(id).await?;
             let mut phases = made["phases"].clone();
             add_phase(&mut phases, "prep", &prep);
             let saved = json!({
@@ -745,7 +748,7 @@ async fn create_phases(
             });
             let saved = with_fleet(saved, &made["fleet"]);
             record_step(STEP_CREATE_CONTAINER, &saved).await?;
-            (saved, attachments)
+            saved
         }
     };
 
@@ -807,8 +810,6 @@ async fn create_phases(
         "seconds": work.seconds(&phases),
     });
     let out = with_fleet(out, &container_step["fleet"]);
-    // The Instance is complete. A create that failed before this attaches nothing, so the paths it opened end with it.
-    attachments.record(id).await?;
     // Keep the upload available for retries until the container result and remaining create phases have succeeded.
     if let Some(name) = seed_archive.as_ref().and_then(|a| a["name"].as_str()) {
         crate::objects::discard_seed(state, seed_carrier, &i.node, name).await;
@@ -1024,7 +1025,7 @@ struct Attachments {
     /// The order's `attachments`: every key to write in `.env` and the container's whole access; null for none.
     /// Secrets.
     order: Value,
-    /// What the Hub stores once every phase of the create succeeded: each attachment and the `.env` values.
+    /// What the Hub stores once the node made the container: each attachment and the `.env` values.
     targets: Vec<(String, i64)>,
     values: Map<String, Value>,
     /// The nodes of the database servers.
@@ -1067,7 +1068,9 @@ impl Attachments {
 }
 
 /// Reads each database the create attaches and its server, and works out what the node writes before the setup steps:
-/// each database's keys in `.env` and the container's access to every attached server.
+/// each database's keys in `.env` and the container's access to every attached server. That is each of `databases`, and what
+/// an earlier try of the create left in the container and on record: the node has to know of those too, to give them access
+/// and to keep them out of the seed.
 async fn plan_attachments(
     state: &AppState,
     i: &Instance,
@@ -1080,16 +1083,20 @@ async fn plan_attachments(
         nodes: Vec::new(),
         summaries: Vec::new(),
     };
+    let mut databases = databases.to_vec();
+    for target in ddb::targets(i.id).await.map_err(db_err)? {
+        if databases.iter().all(|spec| spec.prefix != target.prefix) {
+            databases.push(AttachDatabase {
+                slug: target.database.slug,
+                prefix: target.prefix,
+            });
+        }
+    }
     if databases.is_empty() {
         return Ok(out);
     }
-    let mut prefixes: Vec<String> = ddb::targets(i.id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|t| t.prefix)
-        .collect();
-    for spec in databases {
+    let mut prefixes = Vec::new();
+    for spec in &databases {
         let d = ddb::get_database(&spec.slug)
             .await
             .map_err(db_err)?

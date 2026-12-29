@@ -281,10 +281,15 @@ pub struct Records {
     held: Vec<Held>,
 }
 
-/// Each Instance with every node it runs on.
+/// Each Instance with every node it runs on. One whose create failed runs nothing, whatever it has on record for a retry. One
+/// that failed later, in its removal, was active and counts.
 macro_rules! runs_on {
     () => {
-        "(SELECT i.id, n.name AS consumer FROM instances i JOIN nodes n ON n.id IN (i.node, i.worker_node))"
+        "(SELECT i.id, n.name AS consumer FROM instances i JOIN nodes n ON n.id IN (i.node, i.worker_node)
+          WHERE NOT (i.status = 'failed' AND COALESCE((
+              SELECT o.status IN ('failed', 'cancelled') FROM operations o
+              WHERE o.kind = 'instance.create' AND json_extract(o.params, '$.instance_id') = i.id
+              ORDER BY o.rowid DESC LIMIT 1), 0)))"
     };
 }
 

@@ -11,7 +11,7 @@
 //! and port), and for the websocket app the hosts line `reverb.<suffix>` and the authority that signed Reverb's listener.
 //! A server on the Instance's own node is reached at the Instance bridge's address, one on another node at that node's
 //! private address (Orbit reaches its servers over WireGuard). The stored values are those of the Instance's own node. The
-//! worker of a split Instance is on another one, so what goes there names each server as that node reaches it
+//! worker of a split Instance is on another one, where a server on the Instance's node answers at its private address
 //! ([`WorkerView`]).
 //!
 //! A server or listener on a node with strict access admits a consumer only once its firewall says so. The way opens with
@@ -233,10 +233,11 @@ pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Val
 }
 
 /// How the containers on an Instance's worker node reach the database servers whose hosts the Instance stores for its own
-/// node. Only a server on one of the two nodes differs: the bridge address is that of the node itself, and the other one needs
-/// the server's private address.
+/// node. Only a server on that node differs, stored at its bridge address, which leads nowhere from the worker. Every other one,
+/// also on the worker's node itself, keeps the private address: the live and the retained release have it in their `.env`, and
+/// they share one ACL with the next one.
 struct WorkerView {
-    /// The host and port for the Instance's node, and the host for the worker's.
+    /// The bridge address and port of each server on the Instance's node, and its private address.
     hosts: Vec<(String, i64, String)>,
 }
 
@@ -249,11 +250,6 @@ impl WorkerView {
         for server in ddb::list_servers_on_node(node).await? {
             if let (Some(bridge), Some(address)) = (server.bridge_address, server.address) {
                 hosts.push((bridge, server.port, address));
-            }
-        }
-        for server in ddb::list_servers_on_node(worker_node).await? {
-            if let (Some(bridge), Some(address)) = (server.bridge_address, server.address) {
-                hosts.push((address, server.port, bridge));
             }
         }
         Ok(Self { hosts })
