@@ -14,6 +14,7 @@ use futures::future::BoxFuture;
 use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
 use orbit_broker_handoff::{self as h, SourceRestart, marker};
+use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
 use orbit_proto::hub_switch::{BrokerHandoffStage, BrokerHandoffStep};
 use orbit_proto::{ActionError, LEGACY_HUB_ROLE, action};
 use serde_json::{Value, json};
@@ -36,6 +37,8 @@ const RETIRE_FAILS: u8 = 1;
 const CONFIRM_FAILS: u8 = 2;
 /// The second agent's `hub_switch.execute` fails, before the cutover.
 const EXECUTE_FAILS: u8 = 3;
+/// The source refuses its fence, after the cutover: its broker still runs.
+const FENCE_REFUSED: u8 = 4;
 
 fn agent(mode: u8) -> Arc<Agent> {
     let retire_failed = AtomicBool::new(false);
@@ -43,6 +46,9 @@ fn agent(mode: u8) -> Arc<Agent> {
         Ok(match kind {
             action::BROKER_HANDOFF_STAGE if params["side"].get("source").is_some() => {
                 json!({"certificate_sha256": CERT, "replay": false})
+            }
+            action::BROKER_SOURCE_FENCE if mode == FENCE_REFUSED => {
+                return Err(ActionError::coded("broker.fence_failed", "it still runs"));
             }
             action::BROKER_SOURCE_FENCE => {
                 json!({"stopped": 4242, "replay": false, "manifest": {}, "switched": true})
@@ -282,6 +288,22 @@ struct Restart {
     key: String,
     agent: Arc<Agent>,
     host: Arc<FakeHost>,
+    /// The nodes with strict access.
+    strict: &'static [&'static str],
+}
+
+/// The agents of `nodes` say that they can render strict access, as their first reports do, and the Hub gives them that.
+async fn announce(s: &TestState, nodes: &[&str]) {
+    for node in nodes {
+        fake::announce_strict(s, node).await;
+    }
+}
+
+/// The names of the exposures in the snapshot that `node` holds.
+fn exposed(agent: &Agent, node: &str) -> Vec<String> {
+    let held = agent.firewall(node, |f| f.held.clone());
+    let exposures = held.map(|held| held.exposures).unwrap_or_default();
+    exposures.into_iter().map(|e| e.name).collect()
 }
 
 impl Restart {
@@ -296,6 +318,7 @@ impl Restart {
             key: Encrypter::generate_key(Cipher::Aes256Cbc),
             agent,
             host,
+            strict: &[],
         }
     }
 
@@ -307,6 +330,10 @@ impl Restart {
             let s = state(&app).await;
             set_test_host(&s, self.host.clone());
             fleet(&self.agent, local).await;
+            for node in self.strict {
+                self.agent.keep_firewall(node, fake::Node::default());
+            }
+            announce(&s, self.strict).await;
             let (status, reply) = relocate(&s, if local { SERVING } else { "src" }).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
             assert_eq!(reply["data"]["kind"], "node.role_relocate", "{reply}");
@@ -363,6 +390,7 @@ impl Restart {
                     .await
                     .unwrap();
             }
+            announce(&s, self.strict).await;
             crate::operations::resume(&s).await.unwrap();
             work(&s).await
         }))
@@ -476,6 +504,129 @@ fn nats_relocate_resumes_cleanly_after_the_hub_restart_from_a_managed_source() {
         assert_eq!(run.host.restarts.load(Ordering::SeqCst), 1);
         assert_key_never_recorded(&run.agent).await;
     });
+}
+
+const BROKER: &str = "broker-4222-tcp-wireguard";
+const HANDOFF: &str = "broker-handoff-4290-tcp-wireguard";
+
+/// Between a source and a destination with strict access, the store's port is open to the destination alone and only while
+/// the store moves, and the destination admits the fleet before it takes over.
+#[test]
+fn nats_relocate_opens_the_handoff_and_the_new_broker_before_it_uses_them() {
+    let mut run = Restart::new(agent(OK), |_| FakeHost::managed());
+    run.strict = &["src", "dst"];
+    let id = run.first(false);
+    let runs = run.agent.runs();
+    let at = |node: &str, kind: &str| {
+        let found = runs.iter().position(|r| r.node == node && r.kind == kind);
+        found.unwrap_or_else(|| panic!("{node}: {kind}"))
+    };
+    // Where `node` first got a snapshot with this exposure, and who may use it.
+    let opens = |node: &str, name: &str| {
+        let sent = runs.iter().enumerate().filter(|(_, r)| r.node == node);
+        let mut sent = sent.filter(|(_, r)| r.kind == action::FIREWALL_APPLY);
+        let (at, run) = sent
+            .find(|(_, r)| r.params["snapshot"]["exposures"].to_string().contains(name))
+            .unwrap_or_else(|| panic!("{node}: {name}"));
+        (at, run.params["snapshot"]["source_sets"][name].clone())
+    };
+    let (opened, consumers) = opens("src", HANDOFF);
+    assert_eq!(consumers, json!([DESTINATION]));
+    assert!(opened < at("src", action::BROKER_HANDOFF_STAGE));
+    let (opened, consumers) = opens("dst", BROKER);
+    assert_eq!(
+        consumers,
+        Value::Null,
+        "everyone on WireGuard dials the broker"
+    );
+    assert!(opened < at("dst", action::BROKER_PASSIVE_INSTALL));
+    assert!(!exposed(&run.agent, "dst").contains(&HANDOFF.to_owned()));
+
+    // The next Hub gets as far as the source's retirement: every agent confirmed the new broker.
+    run.agent.hold_kind(action::BROKER_RETIRE);
+    run.again(async |s| {
+        refresh(s).await;
+        assert!(exposed(&run.agent, "src").contains(&BROKER.to_owned()));
+        run.agent.wait_for_held_receipt().await;
+        refresh(s).await;
+        // The former broker keeps its port until the relocation ends.
+        assert_eq!(exposed(&run.agent, "src"), [BROKER]);
+        s.bus.release_held();
+        let done = finished(s, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        refresh(s).await;
+        assert_eq!(exposed(&run.agent, "src"), Vec::<String>::new());
+        assert_eq!(exposed(&run.agent, "dst"), [BROKER]);
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+    });
+}
+
+/// A strict source that does not open the store's port stops the relocation before anything is staged.
+#[laravel::test(app = with_agent::<OK>)]
+async fn nats_relocate_fails_when_the_source_does_not_open_the_handoff(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    set_test_host(&s, FakeHost::managed());
+    fleet(&agent, false).await;
+    agent.keep_firewall("src", fake::Node::default());
+    agent.firewall("src", |f| f.fails = Some("firewall.apply_failed"));
+    announce(&s, &["src"]).await;
+    let (status, reply) = relocate(&s, "src").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    // Nothing was staged, so no agent has a switch to roll back.
+    for never in [
+        action::BROKER_HANDOFF_STAGE,
+        action::HUB_SWITCH_PREPARE,
+        action::HUB_SWITCH_ROLLBACK,
+        action::BROKER_SOURCE_FENCE,
+    ] {
+        assert_eq!(count(&agent, never), 0, "{never}");
+    }
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!(
+        nats_holders().await,
+        [("src".to_owned(), "active".to_owned())]
+    );
+    // Its broker stays open to the fleet.
+    agent.firewall("src", |f| f.fails = None);
+    refresh(&s).await;
+    assert_eq!(exposed(&agent, "src"), [BROKER]);
+}
+
+/// The source refuses its fence after the cutover moved the role: the Hub and the fleet still dial its broker, so the source
+/// with strict access goes on admitting them although the relocation failed.
+#[laravel::test(app = with_agent::<FENCE_REFUSED>)]
+async fn nats_relocate_leaves_a_broker_that_was_not_fenced_open(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    set_test_host(&s, FakeHost::managed());
+    fleet(&agent, false).await;
+    for node in ["src", "dst"] {
+        agent.keep_firewall(node, fake::Node::default());
+    }
+    announce(&s, &["src", "dst"]).await;
+    let (status, reply) = relocate(&s, "src").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["error_code"], "broker.fence_failed", "{done}");
+    assert_eq!(
+        nats_holders().await,
+        [("dst".to_owned(), "active".to_owned())]
+    );
+    assert!(bdb::get().await.unwrap().is_none(), "the old broker stays");
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    // The store no longer moves.
+    assert_eq!(exposed(&agent, "src"), [BROKER]);
+    assert_eq!(exposed(&agent, "dst"), [BROKER]);
+    // Once the destination is the stored broker, nobody dials the former one.
+    let url = bdb::BrokerSettings::new(bdb::BrokerOwner::External, URL, URL).unwrap();
+    bdb::finish_handoff(&url).await.unwrap();
+    refresh(&s).await;
+    assert_eq!(exposed(&agent, "src"), Vec::<String>::new());
 }
 
 /// The local agentless serving Hub is the source: its side runs in-process on the real handoff primitives (masked,

@@ -234,6 +234,25 @@ pub async fn open(operation: Uuid) -> Result<Vec<Open>> {
     .collect()
 }
 
+/// Whether an order of `operation` may have reached `node`: one was about to go out ([`pin`]), whatever became of it. An Operation
+/// from a Hub that saved no transports may have sent one that nothing tells of. An order that brings a firewall up to date
+/// alone is no Operation's.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn may_have_reached(operation: Uuid, node: &str) -> Result<bool> {
+    let reached = sql(
+        "SELECT NOT EXISTS (SELECT 1 FROM operations WHERE id = ?1 AND orders_pinned = 1)
+             OR EXISTS (SELECT 1 FROM order_transports WHERE order_id > ?1 || '.' AND order_id < ?1 || '/'
+                 AND node = (SELECT id FROM nodes WHERE name = ?2))",
+    )?
+    .bind(operation.to_string())
+    .bind(node)
+    .scalar::<bool>()
+    .await?;
+    Ok(reached.unwrap_or(true))
+}
+
 /// Whether an Operation that has not ended sent an order to `node` over NATS. It may send it again, or go on with what it left.
 ///
 /// # Errors
@@ -472,6 +491,33 @@ mod tests {
         assert!(
             matches!(&*on_nats, [order] if order.node == "n2" && order.transport == Transport::Nats)
         );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_operation_reached_only_the_nodes_it_had_an_order_for(_app: laravel::Application) {
+        node("n1").await;
+        node("n2").await;
+        for transport in [ON_NATS, ON_BUS] {
+            let (id, other) = (order().await, order().await);
+            let of = |id: &str| operation(id).unwrap();
+            pin(&other, "n1", transport).await.unwrap();
+            let lone = format!("firewall-{}", Uuid::new_v4());
+            pin(&lone, "n1", transport).await.unwrap();
+            assert!(!may_have_reached(of(&id), "n1").await.unwrap());
+            pin(&id, "n1", transport).await.unwrap();
+            ended(&id, "n1", None).await.unwrap();
+            assert!(may_have_reached(of(&id), "n1").await.unwrap());
+            assert!(!may_have_reached(of(&id), "n2").await.unwrap());
+        }
+        // Nothing tells what an Operation from before the records sent.
+        let old = operation(&order().await).unwrap();
+        sql("UPDATE operations SET orders_pinned = 0 WHERE id = ?1")
+            .unwrap()
+            .bind(old.to_string())
+            .statement()
+            .await
+            .unwrap();
+        assert!(may_have_reached(old, "n1").await.unwrap());
     }
 
     #[laravel::test(app = crate::testing::testing)]

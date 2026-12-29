@@ -503,12 +503,13 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
                 .map_err(|e| format!("role {role}: {e}"))?
         );
     }
-    // A development node takes the fleet's Mailpit with `app-dev`.
+    // A development node takes the fleet's Mailpit with `app-dev`. Its containers send there at once.
     if role == "app-dev"
         && let Some(target) = development_mail::target()
             .await
             .map_err(|e| format!("role {role}: {e}"))?
     {
+        orbit_hub_core::firewall::paths::open_mail(state, node, target).await?;
         params["mail_target"] = json!(target);
     }
     // The role being added counts: its Caddy needs the PKI from its first install.
@@ -943,3 +944,7 @@ pub async fn node_pool_expand(state: AppState, node: String, pool: String, size:
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "role_tests.rs"]
+mod role_tests;

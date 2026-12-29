@@ -282,6 +282,16 @@ pub async fn handoff() -> Result<Option<BrokerSettings>> {
     .map_err(|err| laravel::Error::msg(format!("pending NATS broker handoff: {err:#}")))
 }
 
+/// The node that the pending handoff moves the broker away from: the source of its relocation. None without one.
+pub async fn handoff_source() -> Result<Option<String>> {
+    sql(
+        "SELECT n.name FROM hub_broker_handoff h JOIN operations o ON o.id = h.operation_id
+         JOIN nodes n ON n.id = json_extract(o.params, '$.from') WHERE h.id = 1",
+    )?
+    .scalar()
+    .await
+}
+
 /// Makes the handoff's destination the stored broker and ends the handoff, in one transaction. Runs only once the
 /// old broker is fenced and the destination accepts connections.
 pub async fn finish_handoff(settings: &BrokerSettings) -> Result<()> {

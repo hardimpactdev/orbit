@@ -36,6 +36,7 @@ use crate::{
     db::{self, Operation},
     locks::Claim,
 };
+use orbit_hub_core::firewall::paths;
 
 pub use orbit_hub_core::operations::kinds::ROLE_RELOCATE as KIND;
 
@@ -105,8 +106,9 @@ pub(crate) trait Playbook: Sync {
     }
 
     /// Whether the engine puts the role on the target with [`Self::install`] (by default `role.add`) while it prepares,
-    /// and takes it off with `role.remove` in a rollback. A playbook that stages its target itself answers false: the engine then never
-    /// sends either order, so a rollback cannot remove what the target held before.
+    /// and takes it off with `role.remove` in a rollback, once an order may have reached the target. A
+    /// playbook that stages its target itself answers false: the engine then never sends either order, so a rollback
+    /// cannot remove what the target held before.
     fn installs_role(&self) -> bool {
         true
     }
@@ -379,6 +381,10 @@ impl Movement {
                 require_online(state, from).await?;
             }
             require_online(state, to).await?;
+            if self.playbook.moves_row() {
+                // Before the first step: a resumed job may reach neither node while the fleet is between the two.
+                paths::open_moving_role(state, role, from, to).await?;
+            }
         }
         record_step(PREPARING, &json!({})).await?;
         let target = if self.playbook.installs_role() {
@@ -432,7 +438,13 @@ impl Movement {
                 return Ok(());
             }
             self.playbook.rollback(self).await?;
-            if !self.playbook.installs_role() {
+            // Its install is the first order that the target gets. Without one there is nothing to take off, and a
+            // `role.remove` would clean up a host that the relocation never touched.
+            if !self.playbook.installs_role()
+                || !db::order_transports::may_have_reached(self.id, &self.to)
+                    .await
+                    .map_err(db_err)?
+            {
                 return Ok(());
             }
             let mut out = send_step(
