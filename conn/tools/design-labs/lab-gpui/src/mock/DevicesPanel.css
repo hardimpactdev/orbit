@@ -28,6 +28,9 @@
   --dev-inline: max(var(--dev-gutter), calc((100% - var(--dev-content-max)) / 2));
   --dev-pad: 12px;
   --dev-tile-size: 32px;
+  /* In the list a tile stands this far inside its card, and its corners run parallel to the card's. */
+  --dev-tile-inset: 6px;
+  --dev-tile-corner: calc(var(--control-corner) - var(--dev-tile-inset));
   --dev-text-x: calc(var(--dev-pad) + var(--dev-tile-size) + 12px);
   --dev-card-radius: 12px;
   --dev-field-radius: 8px;
@@ -967,7 +970,7 @@
   flex: none;
   width: var(--dev-tile-size);
   height: var(--dev-tile-size);
-  border-radius: 8px;
+  border-radius: var(--dev-tile-corner);
   background: var(--dev-tile-fill);
   color: var(--dev-behind, var(--dev-card));
 }
@@ -1000,7 +1003,8 @@
 .dev-tile[data-size="lg"] {
   width: 48px;
   height: 48px;
-  border-radius: 12px;
+  /* In no card, so in the proportion of its size: 48 to a row's 32. */
+  border-radius: calc(var(--dev-tile-corner) * 1.5);
 }
 
 .dev-tile[data-size="lg"] .icon {
@@ -1868,7 +1872,7 @@
 /* The list, its Needs Xcode state and the manage page: cards from the search's left edge to Manage's right edge
    at any width, 12px apart and 12px under the bar's containers. A row is a 32px tile with 6px around it. */
 .devices-panel .panel-bar + .dev-scroll[data-list] {
-  --dev-pad: 6px;
+  --dev-pad: var(--dev-tile-inset);
   --dev-text-x: calc(2 * var(--dev-pad) + var(--dev-tile-size));
   --dev-card-radius: var(--control-corner);
   padding: calc(12px - var(--control-inset)) var(--control-inset) var(--control-inset);
