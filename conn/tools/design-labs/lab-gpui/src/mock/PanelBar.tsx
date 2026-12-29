@@ -11,6 +11,7 @@ import {
   type Ref,
 } from "react";
 import { Icon } from "./Icon";
+import { Pill, type Tone } from "./Pill";
 import "./PanelBar.css";
 
 const classes = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
@@ -73,9 +74,9 @@ export function PanelBarTabs<T extends string>({
 }: {
   label: string;
   underline?: boolean;
-  /** `name` is what a tab shows where that is not its `id`, `tone` makes its count a badge in the colour of a
+  /** `name` is what a tab shows where that is not its `id`, `tone` makes its count a pill in the colour of a
    *  state, and `label` says both in full where the count alone does not. */
-  tabs: readonly { id: T; name?: string; count?: number | string | undefined; tone?: string | undefined; label?: string | undefined }[];
+  tabs: readonly { id: T; name?: string; count?: number | string | undefined; tone?: Tone | undefined; label?: string | undefined }[];
   active: T;
   onPick: (tab: T) => void;
 }) {
@@ -114,7 +115,7 @@ export function PanelBarTabs<T extends string>({
           onClick={() => onPick(id)}
         >
           {name}
-          {count !== undefined && <small data-tone={tone}>{count}</small>}
+          {count !== undefined && (tone ? <Pill tone={tone}>{count}</Pill> : <small>{count}</small>)}
         </PanelBarButton>
       ))}
     </span>
