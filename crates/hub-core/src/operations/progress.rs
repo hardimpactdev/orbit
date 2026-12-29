@@ -348,6 +348,7 @@ mod tests {
                 db::hub_names::MIGRATION,
                 "2026_12_28_990000_order_transports",
                 "2026_12_29_100000_firewall_exposures",
+                "2026_12_29_110000_firewall_held_paths",
             ]
         );
 

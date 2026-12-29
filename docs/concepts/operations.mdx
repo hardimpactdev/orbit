@@ -210,6 +210,7 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `schedule.run` | The Project schedule's `manual` run is `failed`, with `error_code` `operation.interrupted`. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The rule is `failed` when the node does not hold the change, or when it was never sent. |
 | `provider.check` | Nothing changes. Its task and the items it remembers are one write, so both exist or neither does. |
+| any | The [firewall paths](/architecture#what-the-hub-declares) it opened close, also for an Operation that a restored database backup held running. |
 | any | A Process still `creating` without a resumed `instance.create` or `instance.deploy` is `failed`. |
 
 Protected-port `firewall.allow` repeats complete synchronously and record a succeeded Operation.

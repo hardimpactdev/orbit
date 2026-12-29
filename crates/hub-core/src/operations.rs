@@ -422,6 +422,8 @@ tokio::task_local! {
     pub(crate) static RESUMED: bool;
     /// The step scope of the sub-job the current job runs ([`in_step_scope`]).
     static STEP_SCOPE: String;
+    /// The Operation of a job that sends no orders of its own ([`run_local`]).
+    static LOCAL: Uuid;
 }
 
 /// Runs `job` in the step scope `scope` (letters, digits and `-`): its recorded steps ([`load_step`], [`record_step`])
@@ -463,6 +465,11 @@ pub async fn run_part<F: Future>(began: bool, part: F) -> F::Output {
 /// The Operation the current job runs for; none outside an Operation.
 pub fn current_operation() -> Option<Uuid> {
     STEPS.try_with(|s| s.operation).ok()
+}
+
+/// [`current_operation`], or the one a job of [`run_local`] runs for.
+pub fn running_operation() -> Option<Uuid> {
+    current_operation().or_else(|| LOCAL.try_with(|id| *id).ok())
 }
 
 /// The result of `step` previously recorded for the current Operation, if it already finished.
@@ -1027,7 +1034,7 @@ pub fn run_local(
     laravel::task::spawn(async move {
         let _op_lock = OperationLockGuard { locks, id };
         let _guard = guard;
-        finish(&mut op, job.await, settle_release).await;
+        finish(&mut op, LOCAL.scope(id, job).await, settle_release).await;
     });
 }
 
@@ -1291,6 +1298,7 @@ pub async fn resume(
     resumable: fn(&AppState, &Operation) -> Option<Resumed>,
 ) -> crate::db::Result<()> {
     interrupt::release_restored().await?;
+    db::held_paths::end_left().await?;
     db::conn::release_orphaned_node_ports().await?;
     let running = db::open_operations_ordered().await?;
     // Every open Operation restores its per-resource holds and persisted FIFO node order

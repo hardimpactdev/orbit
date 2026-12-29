@@ -417,6 +417,30 @@ pub(super) fn outdated(node: &db::Node, records: &Records) -> bool {
     numbered.change.is_none() && !numbered.conflict && numbered.exposures != wanted.strict_digest()
 }
 
+/// What `node` holds, when it settled on the revision that `records` give: it said that it applied the snapshot the Hub numbered
+/// last, and nothing would change that one. The node can be away. None when it may have yet to hear of something.
+///
+/// # Errors
+///
+/// When the records do not read.
+pub(super) async fn held_by(
+    state: &AppState,
+    node: &db::Node,
+    records: &Records,
+) -> Result<Option<Snapshot>, JobError> {
+    let numbered = &node.firewall;
+    let reported = state.node_states.latest(&node.name);
+    let reported = reported.and_then(|report| report.firewall?.applied);
+    let took = state.firewall_attempts.took(&node.name);
+    let holds = numbered.wanted.is_some() && [reported, took].contains(&numbered.wanted);
+    if !holds || numbered.stale || numbered.conflict || numbered.change.is_some() {
+        return Ok(None);
+    }
+    let rules = fdb::list(Some(&node.name)).await.map_err(db_err)?;
+    let content = content(state, &node.name, &rules, None, None, Some(records)).await?;
+    Ok(numbered.names(&content).then_some(content))
+}
+
 /// Whether `node` was sent what the Hub wants and, by its own word, does not hold it, and it is time to send that again.
 /// What a node holds that this Hub never sent it, and a rule change, stay with their own senders.
 pub(super) fn outstanding(state: &AppState, node: &db::Node) -> bool {
@@ -433,6 +457,37 @@ pub(super) fn outstanding(state: &AppState, node: &db::Node) -> bool {
             && last.at.elapsed() >= wait(attempts.first_wait, last.tries)
     });
     numbered.change.is_none() && !numbered.conflict && !holds && due
+}
+
+/// [`deliver`], and answers the snapshot only once `node` itself said that it applied it, which is what the Hub wants now.
+///
+/// # Errors
+///
+/// Why the node does not hold it, or could not be asked.
+pub(super) async fn confirm(state: &AppState, node: &str) -> Result<Snapshot, JobError> {
+    let queue = Queue::enter(state, node).await?;
+    require_online(state, node).await?;
+    let known = state.node_states.known_roles(node);
+    if !takes(state, &queue.record().await?) || !known.supports(FIREWALL_STRICT_CAPABILITY) {
+        return Err(unsupported(node));
+    }
+    let snapshot = queue.prepare(None, false, None).await?;
+    let snapshot = snapshot.ok_or_else(|| conflict(node))?;
+    let wanted = Some(snapshot.applied());
+    if queue.applied() != wanted {
+        let apply = Apply {
+            snapshot: snapshot.clone(),
+            adds: None,
+        };
+        queue.send_alone(apply).await?;
+        if queue.ask().await?.applied != wanted {
+            return Err(JobError::coded(
+                REVISION_MISMATCH,
+                format_args!("node {node} did not apply the firewall revision the Hub sent it"),
+            ));
+        }
+    }
+    Ok(snapshot)
 }
 
 /// [`deliver`], with the Cluster of `node` as `planned` in place of its record: opens the node to a Router before the

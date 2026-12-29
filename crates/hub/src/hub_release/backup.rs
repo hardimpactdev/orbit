@@ -573,6 +573,107 @@ mod tests {
         assert_eq!(integrity, "ok");
     }
 
+    /// The backup is taken while the Hub serves, so it holds the paths of the Operations that run then. None of them runs again.
+    #[tokio::test]
+    async fn a_restore_ends_the_paths_of_the_operations_it_ends() {
+        use orbit_hub_core::db::held_paths;
+        use orbit_hub_core::firewall::exposures::{Opening, Records, refresh};
+        use orbit_hub_core::firewall::fake;
+        use orbit_hub_core::operations::interrupt;
+        use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        // The node keeps its firewall while the Hub stops, restores and starts.
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+        let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
+        let ports = || -> Vec<u16> {
+            let held = agent.firewall("data", |f| f.held.clone()).unwrap();
+            held.exposures.iter().map(|e| e.port.get()).collect()
+        };
+        let starts = async |state: &crate::AppState| {
+            fake::announce_strict(state, "data").await;
+            let now = chrono::Utc::now();
+            let online = crate::presence::test_come_online(state, "data", now).await;
+            online.unwrap();
+        };
+
+        let app = hub();
+        let operation = app
+            .scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                let now = chrono::Utc::now();
+                let settings = orbit_proto::RoleSettings::default();
+                for (name, address) in [("data", "10.44.0.10"), ("dev", "10.44.0.11")] {
+                    let at = Some(address);
+                    db::insert_node_with_settings(name, address, &[], &settings, at, now).await?;
+                }
+                db::set_nats_key("data", "synthetic-data").await?;
+                db::record_seal_key("data", &agent.seal_key("data")).await?;
+                agent.keep_firewall("data", fake::Node::default());
+                starts(&state).await;
+                for port in [5432, 5433] {
+                    let op = operations::record("dev", "proof.path", serde_json::json!({})).await?;
+                    let opening = Opening {
+                        node: "data".into(),
+                        consumer: Some("dev".into()),
+                        service: "database".into(),
+                        zone: Zone::Wireguard,
+                        port,
+                        protocol: Protocol::Tcp,
+                        path: Path::Docker,
+                        at: None,
+                    };
+                    held_paths::hold(op.id, &[opening]).await?;
+                }
+                refresh(&state).await;
+                assert_eq!(ports(), [5432, 5433]);
+                snapshot_with_keys(&target, ["test app key", "test seed"])
+                    .await
+                    .unwrap();
+                let admission = Admission {
+                    commit: FIRST,
+                    trigger: Trigger::Rollback,
+                    previous: SECOND,
+                    restore_from: Some(target.clone()),
+                };
+                let (op, _) = records::admit("data", admission).await?;
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>(op.id)
+            })
+            .await
+            .unwrap();
+        drop(app);
+        restore(&path, &target, operation).await.unwrap();
+        let held = "SELECT count(*) FROM firewall_held_paths";
+        let restored = open_database(&path).unwrap();
+        let held: i64 = restored.query_row(held, [], |row| row.get(0)).unwrap();
+        assert_eq!(held, 2, "the backup holds them");
+        restored.close().unwrap();
+
+        for start in 1..=2 {
+            let app = hub();
+            app.scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                starts(&state).await;
+                interrupt::release_restored().await?;
+                assert_eq!(held_paths::list().await?, [], "start {start}");
+                operations::resume(&state).await?;
+                let records = Records::load(&state, None).await.unwrap();
+                let derived = records.derive(records.node("data").unwrap());
+                assert_eq!(derived.exposures, [], "start {start}");
+                refresh(&state).await;
+                assert_eq!(ports(), Vec::<u16>::new(), "start {start}");
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn explicit_restore_preserves_the_live_release_operation_and_can_restore_the_exact_original()
      {

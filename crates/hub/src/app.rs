@@ -836,7 +836,10 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
 
 /// What strict access needs, keyed by the identity of a node: no release before the identities had it.
 #[cfg(test)]
-pub(crate) const ON_IDENTITIES: &str = "2026_12_29_100000_firewall_exposures";
+pub(crate) const ON_IDENTITIES: [&str; 2] = [
+    "2026_12_29_100000_firewall_exposures",
+    "2026_12_29_110000_firewall_held_paths",
+];
 
 /// Migrates as a release without the migrations `names` did, which had not given nodes their identities either, nor kept
 /// what is keyed by them: the transport of an order, and what strict access needs. Until [`to_present_names`], another
@@ -851,11 +854,8 @@ pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<(
     .migrate(|_| {})
     .await?;
     let identities = orbit_hub_core::db::node_ids::upgrade::MIGRATION;
-    let left_out = [
-        identities,
-        "2026_12_28_990000_order_transports",
-        ON_IDENTITIES,
-    ];
+    let left_out = [identities, "2026_12_28_990000_order_transports"];
+    let left_out = left_out.into_iter().chain(ON_IDENTITIES);
     let names: std::collections::BTreeSet<_> = names.iter().copied().chain(left_out).collect();
     for name in names {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?

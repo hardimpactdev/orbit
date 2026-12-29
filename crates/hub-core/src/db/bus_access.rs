@@ -255,6 +255,9 @@ mod tests {
         run("DROP TABLE node_roles_served").await;
         run("DELETE FROM migrations WHERE migration = '2026_12_29_100000_firewall_exposures'")
             .await;
+        run("DROP TABLE firewall_held_paths").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_29_110000_firewall_held_paths'")
+            .await;
         crate::testing::before_node_ids().await;
         // A later column of the same table, so that both come back in their order.
         run("ALTER TABLE nodes DROP COLUMN firewall_peer_addresses").await;

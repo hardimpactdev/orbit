@@ -1,0 +1,195 @@
+//! Opens a new path before an Operation uses it.
+//!
+//! [`open`] records the path for the running Operation and, for each `strict` node it leads to, waits until that node said
+//! it applied the snapshot that opens it. The path ends with the Operation (`db::held_paths`); by then the Hub's records
+//! name what the Operation set up. A `legacy` node admits the path anyway, so nothing waits for it, and it gets the
+//! exposure with the next derivation. A path that ended closes with the next derivation too.
+
+use std::collections::BTreeSet;
+
+use orbit_proto::firewall::Snapshot;
+use orbit_proto::firewall::exposure::Access;
+use orbit_proto::rpc;
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::exposures::{EndpointNode, Opening, Records};
+use super::{admission, snapshot};
+use crate::AppState;
+use crate::db::held_paths;
+use crate::operations::{self, JobError, db_err};
+
+/// A strict node does not let a connection through that an Operation is about to use, or did not say so.
+pub const NOT_OPEN: &str = "firewall.path_not_open";
+/// Something outside an Operation asked for a path to a strict node. Nothing would close it.
+pub const NO_OPERATION: &str = "firewall.path_without_operation";
+
+/// Opens `openings` for the running Operation and waits for every strict node they lead to: until it said it applied the
+/// snapshot, and only when that snapshot lets the connection through. An operator's deny comes before an exposure.
+///
+/// # Errors
+///
+/// [`NOT_OPEN`] when a strict node does not confirm it, or would still drop it. The Operation's end takes the path back.
+/// [`NO_OPERATION`] outside an Operation, when one of the nodes is strict.
+pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    open_beside(state, openings, Vec::new(), &records).await
+}
+
+/// [`open`], and checks as well the paths in `recorded`, which the Operation uses and does not open, because `records` give
+/// them already. A node that settled on `records` is judged by the snapshot it holds and can be away. Any other one may have
+/// yet to hear of them, so they wait for it.
+pub(crate) async fn open_beside(
+    state: &AppState,
+    openings: Vec<Opening>,
+    recorded: Vec<Opening>,
+    records: &Records,
+) -> Result<(), JobError> {
+    let operation = operation_for(records, &openings)?;
+    let mut needed = Vec::new();
+    for name in strict(records, &recorded) {
+        let node = records.node(&name).ok_or("a strict node is on record")?;
+        match snapshot::held_by(state, node, records).await? {
+            Some(held) => judge(records, &name, &held, &recorded)?,
+            None => needed.extend(recorded.iter().filter(|o| o.node == name).cloned()),
+        }
+    }
+    // Nothing is opened, or waited for, when nobody could come through.
+    for opening in openings.iter().filter(|o| is_strict(records, o)) {
+        let sources = records.sources(opening);
+        sources.map_err(|why| not_open(&opening.node, &why))?;
+    }
+    hold(records, operation, &openings).await?;
+    needed.extend(openings);
+    let nodes = strict(records, &needed);
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let records = Records::load(state, None).await?;
+    for node in &nodes {
+        let snapshot = snapshot::confirm(state, node).await.map_err(|error| {
+            if error.code() == rpc::CANCELLED {
+                return error;
+            }
+            not_open(node, &format!("{} ({error})", error.code()))
+        })?;
+        judge(&records, node, &snapshot, &needed)?;
+    }
+    Ok(())
+}
+
+/// Keeps `openings` that are in use until the running Operation ended, whatever the records say by then. Nothing new is used,
+/// so nothing waits for their nodes.
+///
+/// # Errors
+///
+/// [`NO_OPERATION`] outside an Operation, when one of the nodes is strict.
+pub async fn keep(state: &AppState, openings: Vec<Opening>) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let operation = operation_for(&records, &openings)?;
+    hold(&records, operation, &openings).await
+}
+
+/// Opens what a container on `consumer` needs for its whole `access` (`operations::attach::access`). `known` names the nodes
+/// that its attachments lead to.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn open_access(
+    state: &AppState,
+    consumer: &str,
+    access: &Value,
+    known: &[EndpointNode],
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let (recorded, new) = records
+        .endpoints(consumer, access, known)
+        .into_iter()
+        .partition(|opening| records.opens(opening));
+    open_beside(state, new, recorded, &records).await
+}
+
+/// Closes the running Operation's paths to `service` before it ends. Their nodes close them with the next derivation, or, when
+/// they are away, with their next report.
+///
+/// # Errors
+///
+/// When the records do not write.
+pub async fn close(service: &str) -> Result<(), JobError> {
+    if let Some(operation) = operations::running_operation() {
+        held_paths::close(operation, service)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+fn is_strict(records: &Records, opening: &Opening) -> bool {
+    let node = records.node(&opening.node);
+    opening.leaves() && node.is_some_and(|node| node.firewall.access == Access::Strict)
+}
+
+/// The strict nodes that `openings` lead to.
+fn strict(records: &Records, openings: &[Opening]) -> BTreeSet<String> {
+    let strict = openings.iter().filter(|o| is_strict(records, o));
+    strict.map(|opening| opening.node.clone()).collect()
+}
+
+/// The running Operation, which `openings` end with. Without one only legacy nodes are fine: they need none.
+fn operation_for(records: &Records, openings: &[Opening]) -> Result<Option<Uuid>, JobError> {
+    let operation = operations::running_operation();
+    if operation.is_none() && openings.iter().any(|o| is_strict(records, o)) {
+        return Err(JobError::coded(
+            NO_OPERATION,
+            "only an Operation opens a path to a strict node",
+        ));
+    }
+    Ok(operation)
+}
+
+/// Records those of `openings` that let someone in for `operation`.
+async fn hold(
+    records: &Records,
+    operation: Option<Uuid>,
+    openings: &[Opening],
+) -> Result<(), JobError> {
+    let Some(operation) = operation else {
+        return Ok(());
+    };
+    let used = |o: &&Opening| o.leaves() && records.sources(o).is_ok();
+    let used: Vec<Opening> = openings.iter().filter(used).cloned().collect();
+    held_paths::hold(operation, &used)
+        .await
+        .map_err(|error| db_err(error).into())
+}
+
+fn not_open(node: &str, why: &str) -> JobError {
+    JobError::coded(
+        NOT_OPEN,
+        format_args!("node {node} has strict access and did not open the path: {why}"),
+    )
+}
+
+/// Checks that the `snapshot` the strict `node` holds lets every one of the `needed` connections to it through.
+fn judge(
+    records: &Records,
+    node: &str,
+    snapshot: &Snapshot,
+    needed: &[Opening],
+) -> Result<(), JobError> {
+    let to_node = needed.iter().filter(|o| o.node == node && o.leaves());
+    for opening in to_node {
+        records
+            .sources(opening)
+            .and_then(|from| {
+                admission::admits(snapshot, opening, &from, records.own_address(opening))
+            })
+            .map_err(|why| not_open(node, &why))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "paths_tests.rs"]
+mod tests;

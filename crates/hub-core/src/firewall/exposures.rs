@@ -4,11 +4,12 @@
 //!
 //! - [`Records`] is one read of everything the derivation uses. Each kind of record has one function, which names the
 //!   [`Opening`]s of one node: [`web`], [`dns`], [`broker`], [`databases`], [`processes`], [`mailpit`], [`reverb`],
-//!   [`conn_server`] and [`extensions`].
+//!   [`conn_server`], [`extensions`], and [`held`] for the paths that running Operations opened ([`super::paths`]).
 //! - Consumers are nodes. An Instance leaves its node with the node's own address, on WireGuard and on the LAN. One on the
 //!   same node comes over the Instance bridge, which the node's own policy guards.
 //! - Nothing marks the nodes a changed record touches. [`supervise`] derives every node again and compares it with what the
-//!   Hub numbered last, so no writer can forget one, and only a node whose content changed gets a new revision.
+//!   Hub numbered last, so no writer can forget one, and only a node whose content changed gets a new revision. An
+//!   Operation does not wait for a turn: it opens its path itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -21,11 +22,13 @@ use orbit_proto::firewall::exposure::{
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::{BUS_ROLE, HUB_ROLE, MAILPIT_SMTP_PORT, is_hub_role};
+use uuid::Uuid;
 
 use super::HubPorts;
 use crate::AppState;
 use crate::db::clusters::Cluster;
 use crate::db::databases::Network;
+use crate::db::held_paths::{self, Held};
 use crate::db::websockets::{NodeRecord, UnresolvedListener};
 use crate::db::{self, Node, sql};
 use crate::operations::attach::REVERB_PORT;
@@ -53,12 +56,22 @@ pub struct Opening {
     pub port: u16,
     pub protocol: Protocol,
     pub path: Path,
+    /// The address the consumer dials, when its caller knows it. None is the node's own in the zone.
+    pub at: Option<IpAddr>,
 }
 
 impl Opening {
     /// Whether it leads to another node. What a node has of itself it reaches without its own firewall.
-    fn leaves(&self) -> bool {
+    pub(super) fn leaves(&self) -> bool {
         self.consumer.as_ref() != Some(&self.node)
+    }
+
+    /// Whether whoever gets in through `self` gets in through `other` too.
+    fn is_within(&self, other: &Self) -> bool {
+        let port = |o: &Self| (o.zone, o.port, o.protocol, o.path);
+        self.node == other.node
+            && port(self) == port(other)
+            && (other.consumer.is_none() || other.consumer == self.consumer)
     }
 
     /// The exposure's name on the node.
@@ -79,18 +92,23 @@ impl Opening {
     }
 }
 
-/// The record that needs a port open: a role, a Route, an attachment.
+/// What needs a port open.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Reason(pub String);
+pub enum Reason {
+    /// A record of the Hub: a role, a Route, an attachment.
+    Record(String),
+    /// A running Operation, which uses the path or is about to.
+    Operation(Uuid),
+}
 
 /// What one record opens.
 type Entry = (Opening, Reason);
 
-/// What one kind of record opens on a node.
+/// What one kind of record opens on a node, or what the running Operations do.
 type Kind = fn(&Records, &Node) -> Vec<Entry>;
 
-/// Every kind of record.
-const KINDS: [Kind; 9] = [
+/// Every kind but the paths that Operations hold.
+const RECORDED: [Kind; 9] = [
     web,
     dns,
     broker,
@@ -260,6 +278,7 @@ pub struct Records {
     extensions: Vec<(&'static str, orbit_extension::NodeExposure)>,
     /// What the private DNS answers. None while the fleet has no VPN.
     names: Option<Names>,
+    held: Vec<Held>,
 }
 
 /// Each Instance with every node it runs on.
@@ -429,6 +448,7 @@ impl Records {
             ports: state.firewall_ports,
             extensions: Vec::new(),
             names,
+            held: held_paths::list().await?,
         })
     }
 
@@ -445,7 +465,8 @@ impl Records {
     #[must_use]
     pub fn derive(&self, node: &Node) -> Derived {
         let mut ports: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-        for (opening, reason) in KINDS.into_iter().flat_map(|kind| kind(self, node)) {
+        let kinds = RECORDED.into_iter().chain([held as Kind]);
+        for (opening, reason) in kinds.flat_map(|kind| kind(self, node)) {
             if opening.leaves() {
                 ports
                     .entry(opening.name())
@@ -610,6 +631,12 @@ impl Records {
             })
     }
 
+    /// Whether the address of `consumer` on the LAN of `node` is there, and its own alone.
+    fn is_known_on_lan(&self, consumer: &str, node: &Node) -> bool {
+        self.node(consumer)
+            .is_some_and(|c| self.shares_lan(c, node) && !self.doubled(c, node))
+    }
+
     /// The way of `consumer` to `port` of `node`, at the address `at` that a record gives its service. None when the node no
     /// longer has that address, and for a consumer that is not on the LAN of it: the worker of an Instance can be in another
     /// Cluster than its web side, where its LAN address is somebody else's.
@@ -622,8 +649,8 @@ impl Records {
     ) -> Option<Opening> {
         let zone = Self::zone(node, at)?;
         if zone == Zone::ClusterLan
-            && !(self.reaches(consumer, node, at)
-                && self.node(consumer).is_some_and(|c| !self.doubled(c, node)))
+            && node.name != consumer
+            && !self.is_known_on_lan(consumer, node)
         {
             return None;
         }
@@ -694,6 +721,139 @@ impl Records {
         Some((opening, &published.process))
     }
 
+    /// The openings that a container on `consumer` needs for its whole `access` (`operations::attach::access`). An endpoint is an
+    /// address and a port, which two Clusters can both use, so `known` names the nodes of those that a record or the change
+    /// itself leads to. Any other one is the nearest node there. What answers on the consumer's own node is reached over its
+    /// Instance bridge and needs none, and an address that no node has leads out of the fleet.
+    #[must_use]
+    pub fn endpoints(
+        &self,
+        consumer: &str,
+        access: &serde_json::Value,
+        known: &[EndpointNode],
+    ) -> Vec<Opening> {
+        let mut out = Vec::new();
+        for endpoint in access["endpoints"].as_array().into_iter().flatten() {
+            let port = endpoint["port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok());
+            let (Some(at), Some(port)) = (endpoint["address"].as_str(), port) else {
+                continue;
+            };
+            let known = known.iter().find(|k| k.address == at && k.port == port);
+            let nodes = match known {
+                Some(known) => self.node(&known.node).into_iter().collect(),
+                None => self.nearest(consumer, at, port),
+            };
+            let others = nodes.into_iter().filter(|node| node.name != consumer);
+            out.extend(others.map(|node| {
+                let (service, path) = self
+                    .answers(node, at, port)
+                    .unwrap_or((PROCESS, Path::Host));
+                // At an address that the node does not have, nobody gets in anywhere ([`Self::sources`]).
+                let zone = Self::zone(node, at).unwrap_or(Zone::Wireguard);
+                Opening {
+                    consumer: Some(consumer.to_owned()),
+                    path,
+                    at: at.parse().ok(),
+                    ..everyone(&node.name, service, zone, port, Protocol::Tcp)
+                }
+            }));
+        }
+        out
+    }
+
+    /// The nodes that `consumer` can mean by `at`: the nearest, and of those the ones where a record says that something answers
+    /// on `port`. More than one only outside a Cluster, where no record tells them apart.
+    fn nearest(&self, consumer: &str, at: &str, port: u16) -> Vec<&Node> {
+        let ranked = self.at(at).filter_map(|node| {
+            let distance = self.distance(consumer, node, at)?;
+            Some(((distance, self.answers(node, at, port).is_none()), node))
+        });
+        let ranked: Vec<_> = ranked.collect();
+        let nearest = ranked.iter().map(|(rank, _)| *rank).min();
+        let nearest = ranked.iter().filter(|(rank, _)| Some(*rank) == nearest);
+        nearest.map(|(_, node)| *node).collect()
+    }
+
+    /// How near `node` is to `consumer` at its address `at`. None in another Cluster: that LAN is not the one of `consumer`.
+    fn distance(&self, consumer: &str, node: &Node, at: &str) -> Option<Distance> {
+        if node.name == consumer || node.wireguard_ip.as_deref() == Some(at) {
+            return Some(Distance::Unique);
+        }
+        match (self.cluster_of(consumer), self.cluster_of(&node.name)) {
+            (Some(a), Some(b)) => (a == b).then_some(Distance::SameCluster),
+            _ if self.reaches(consumer, node, at) => Some(Distance::SameLan),
+            _ => Some(Distance::Unknown),
+        }
+    }
+
+    /// What a record says answers on TCP `port` of `node` at `at`, and whether that is a container.
+    fn answers(&self, node: &Node, at: &str, port: u16) -> Option<(&'static str, Path)> {
+        let serves = |server: &DatabaseServer| {
+            let addresses = [&server.address, &server.lan_address];
+            server.node == node.name
+                && server.port == port
+                && addresses.into_iter().flatten().any(|own| own == at)
+        };
+        let listens = |l: &NodeRecord| l.node == node.name && l.address == at;
+        if self.servers.iter().any(serves) {
+            Some((DATABASE, Path::Docker))
+        } else if port == REVERB_PORT && self.listeners.iter().any(listens) {
+            Some((REVERB, Path::Host))
+        } else {
+            let published = self.publishes(node, at, port);
+            published.map(|_| (PROCESS, Path::Docker))
+        }
+    }
+
+    /// Whether a record already gives `opening`, whatever the running Operations hold.
+    #[must_use]
+    pub fn opens(&self, opening: &Opening) -> bool {
+        self.node(&opening.node).is_some_and(|node| {
+            let mut entries = RECORDED.into_iter().flat_map(|kind| kind(self, node));
+            entries.any(|(open, _)| opening.is_within(&open))
+        })
+    }
+
+    /// The addresses that have to get through `opening`: its consumer's, or, when it is for everyone on WireGuard or on the LAN,
+    /// those of the Hub and of every node with an agent there. Empty for everyone in another zone.
+    ///
+    /// # Errors
+    ///
+    /// Why nobody can get in: the consumer has no address in the zone, or the node none that the consumer dials.
+    pub(super) fn sources(&self, opening: &Opening) -> Result<Vec<IpAddr>, String> {
+        let zone = opening.zone;
+        let node = self.node(&opening.node);
+        let node = node.ok_or_else(|| "it is not on record".to_owned())?;
+        if let Some(at) = opening.at.filter(|at| address(node, zone) != Some(*at)) {
+            return Err(format!("it does not have the address {at}"));
+        }
+        // An address on another LAN is somebody else's on this one.
+        let there = |other: &Node| {
+            let near = zone != Zone::ClusterLan || self.shares_lan(other, node);
+            address(other, zone).filter(|_| near)
+        };
+        if let Some(consumer) = &opening.consumer {
+            let found = self.node(consumer).and_then(there);
+            return found.map(|ip| vec![ip]).ok_or_else(|| {
+                let zone = zone.as_str();
+                format!("node {consumer} has no address in its zone {zone}")
+            });
+        }
+        let everyone = self.fleet.nodes.iter().filter(|other| {
+            (other.agent || self.hub.as_ref() == Some(&other.name))
+                && other.name != node.name
+                && !self.fleet.removing.contains(&other.name)
+        });
+        Ok(everyone.filter_map(there).collect())
+    }
+
+    /// The address of the node of `opening` in its zone.
+    pub(super) fn own_address(&self, opening: &Opening) -> Option<IpAddr> {
+        address(self.node(&opening.node)?, opening.zone)
+    }
+
     /// The transport ports of the broker, from everyone on WireGuard.
     fn broker_openings(&self, node: &str) -> Vec<Opening> {
         let ports = self.ports.transport();
@@ -713,6 +873,26 @@ impl Records {
         let port = orbit_proto::firewall::BUS_PORT.get();
         vec![everyone(node, "bus", Zone::Wireguard, port, Protocol::Udp)]
     }
+}
+
+/// How a node at an address relates to the one that dials it, the nearest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Distance {
+    /// The node itself, or an address that only one node has.
+    Unique,
+    SameCluster,
+    /// One private /24, and at least one of them is in no Cluster.
+    SameLan,
+    /// At least one of them is in no Cluster, and no record shows a LAN they share.
+    Unknown,
+}
+
+/// The node behind an endpoint of a container's access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointNode {
+    pub node: String,
+    pub address: String,
+    pub port: u16,
 }
 
 const WEB: &str = "web";
@@ -747,11 +927,12 @@ fn everyone(node: &str, service: &str, zone: Zone, port: u16, protocol: Protocol
         port,
         protocol,
         path: Path::Host,
+        at: None,
     }
 }
 
 fn record(name: impl Into<String>) -> Reason {
-    Reason(name.into())
+    Reason::Record(name.into())
 }
 
 /// The node's own Caddy: from WireGuard and the Instance bridge with a web role, on the LAN from the Router of its Cluster
@@ -1031,6 +1212,22 @@ impl Records {
     }
 }
 
+/// The paths that running Operations opened on the node. On its LAN they open to a consumer only what a record could.
+fn held(records: &Records, node: &Node) -> Vec<Entry> {
+    let admits = |opening: &Opening| match &opening.consumer {
+        Some(consumer) if opening.zone == Zone::ClusterLan => {
+            records.is_known_on_lan(consumer, node)
+        }
+        _ => true,
+    };
+    records
+        .held
+        .iter()
+        .filter(|held| held.opening.node == node.name && admits(&held.opening))
+        .map(|held| (held.opening.clone(), Reason::Operation(held.operation)))
+        .collect()
+}
+
 /// Asks every enabled extension what its services use.
 async fn declared(
     state: &AppState,
@@ -1126,4 +1323,4 @@ async fn bring(state: &AppState, node: &str, records: &Records) {
 
 #[cfg(test)]
 #[path = "exposures_tests.rs"]
-mod tests;
+pub(super) mod tests;

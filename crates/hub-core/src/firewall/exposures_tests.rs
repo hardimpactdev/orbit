@@ -14,7 +14,7 @@ use crate::firewall::fake;
 use crate::presence;
 use crate::testing::{SERVING_IP, SERVING_NODE, TestState, instance_on, record_serving};
 
-fn app() -> Application {
+pub(in crate::firewall) fn app() -> Application {
     crate::testing::testing_with(|state| {
         let agent = Agent::new(|_, _| Ok(json!({})));
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -23,7 +23,7 @@ fn app() -> Application {
 }
 
 /// A node at `10.44.0.<last>` on WireGuard, with these roles.
-async fn node(name: &str, last: u8, roles: &[&str]) {
+pub(in crate::firewall) async fn node(name: &str, last: u8, roles: &[&str]) {
     let settings = orbit_proto::RoleSettings::default();
     let address = format!("10.44.0.{last}");
     let now = Utc::now();
@@ -35,7 +35,7 @@ async fn node(name: &str, last: u8, roles: &[&str]) {
     }
 }
 
-async fn lan(name: &str, last: u8) {
+pub(in crate::firewall) async fn lan(name: &str, last: u8) {
     db::node_settings::set_lan_ip(name, Some([192, 168, 6, last].into()))
         .await
         .unwrap();
@@ -82,7 +82,12 @@ fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 /// An active PostgreSQL server on `node`, with one database.
-async fn database(node: &str, port: i64, address: &str, lan: Option<&str>) -> i64 {
+pub(in crate::firewall) async fn database(
+    node: &str,
+    port: i64,
+    address: &str,
+    lan: Option<&str>,
+) -> i64 {
     let now = Utc::now();
     let slug = format!("pg-{node}-{port}");
     let server = ddb::upsert_server(&slug, "pgsql", node, "18", port, now)
@@ -118,7 +123,7 @@ async fn works_on(instance: i64, worker: &str) {
 }
 
 /// A Docker Process of the node itself that publishes `ports`.
-async fn process(node: &str, name: &str, ports: &[&str]) -> i64 {
+pub(in crate::firewall) async fn process(node: &str, name: &str, ports: &[&str]) -> i64 {
     let spec = json!({"image": "example.test/app:1", "ports": ports});
     let new = db::processes::NewProcess {
         node: node.into(),
@@ -637,6 +642,104 @@ async fn an_upstream_on_a_shared_lan_address_is_in_the_cluster_of_its_route(app:
     assert!(records.proxied("outside", upstream).is_none());
 }
 
+/// Two Clusters have a service at the same LAN address and port: a database server in one, a Process in the other.
+#[laravel::test(app = app)]
+async fn an_endpoint_on_a_shared_lan_address_is_in_the_cluster_of_its_consumer(app: Application) {
+    let state = crate::testing::state(&app).await;
+    let now = Utc::now();
+    for (cluster, consumer, backend, last) in [
+        ("one", "dev-one", "a-cache", 10),
+        ("two", "dev-two", "z-service", 20),
+        ("three", "dev-three", "elsewhere", 30),
+    ] {
+        let fields = Fields {
+            name: cluster.into(),
+            tld: Some(cluster.into()),
+        };
+        let cluster = db::clusters::insert(&fields, now).await.unwrap();
+        // The third Cluster has no node at the address.
+        let address = if last == 30 { 41 } else { 40 };
+        for (name, last, address) in [(consumer, last, 30), (backend, last + 1, address)] {
+            node(name, last, &[]).await;
+            lan(name, address).await;
+            db::clusters::add_member(cluster, name, now).await.unwrap();
+        }
+    }
+    database("a-cache", 6379, "10.44.0.11", Some("192.168.6.40")).await;
+    process("z-service", "service", &["192.168.6.40:6379:80"]).await;
+    let records = Records::load(&state, None).await.unwrap();
+    let access = json!({"endpoints": [{"address": "192.168.6.40", "port": 6379}]});
+    let found = |consumer: &str, known: &[EndpointNode]| {
+        let openings = records.endpoints(consumer, &access, known).into_iter();
+        let found = openings.map(|o| (o.node, o.service, o.path));
+        found.collect::<Vec<_>>()
+    };
+    let at = |node: &str, service: &str| vec![(node.to_owned(), service.to_owned(), Path::Docker)];
+    assert_eq!(found("dev-one", &[]), at("a-cache", "database"));
+    assert_eq!(found("dev-two", &[]), at("z-service", "process"));
+    assert_eq!(found("dev-three", &[]), []);
+    // What the attachment itself leads to comes first. On another Cluster's LAN nobody gets in.
+    let known = EndpointNode {
+        node: "z-service".into(),
+        address: "192.168.6.40".into(),
+        port: 6379,
+    };
+    let known = [known];
+    assert_eq!(found("dev-one", &known), at("z-service", "process"));
+    let elsewhere = records.endpoints("dev-one", &access, &known);
+    assert!(records.sources(&elsewhere[0]).is_err());
+    let own = records.endpoints("dev-two", &access, &known);
+    assert_eq!(records.sources(&own[0]), Ok(vec![[192, 168, 6, 30].into()]));
+}
+
+/// What an endpoint needs open: a listener of the node itself also before its role is active, nothing on the consumer's own
+/// node, and nothing that anyone could use at an address the node lost.
+#[laravel::test(app = app)]
+async fn an_endpoint_names_what_answers_there(app: Application) {
+    let state = crate::testing::state(&app).await;
+    for (name, last) in [("dev", 10), ("events", 11), ("data", 12)] {
+        node(name, last, &[]).await;
+    }
+    db::set_role("events", "websocket", "pending", Utc::now())
+        .await
+        .unwrap();
+    let listener = NodeRecord {
+        node: "events".into(),
+        epoch: "epoch".into(),
+        revision: 1,
+        address: "10.44.0.11".into(),
+        bridge_address: None,
+        applied_at: Utc::now(),
+    };
+    db::websockets::record_node(&listener).await.unwrap();
+    database("data", 5432, "10.44.0.12", None).await;
+    let records = Records::load(&state, None).await.unwrap();
+    let access = json!({"endpoints": [
+        {"address": "10.44.0.11", "port": REVERB_PORT},
+        {"address": "10.44.0.12", "port": 5432},
+        {"address": "198.51.100.7", "port": 5432},
+    ]});
+    let found = |consumer: &str| {
+        let openings = records.endpoints(consumer, &access, &[]).into_iter();
+        let found = openings.map(|o| (o.node, o.service, o.port, o.path));
+        found.collect::<Vec<_>>()
+    };
+    let listener = ("events".into(), REVERB.into(), 8443, Path::Host);
+    let server = ("data".into(), DATABASE.into(), 5432, Path::Docker);
+    assert_eq!(found("dev"), [listener.clone(), server]);
+    assert_eq!(found("data"), [listener]);
+
+    let lost = json!({"endpoints": [{"address": "192.168.6.12", "port": 5432}]});
+    let known = [EndpointNode {
+        node: "data".into(),
+        address: "192.168.6.12".into(),
+        port: 5432,
+    }];
+    let openings = records.endpoints("dev", &lost, &known);
+    let refused = records.sources(&openings[0]).unwrap_err();
+    assert!(refused.contains("192.168.6.12"), "{refused}");
+}
+
 #[laravel::test(app = app)]
 async fn conn_server_admits_the_nodes_with_a_grant_to_its_host(app: Application) {
     let state = crate::testing::state(&app).await;
@@ -660,7 +763,12 @@ async fn conn_server_admits_the_nodes_with_a_grant_to_its_host(app: Application)
 }
 
 /// A connected node whose agent keeps snapshots with exposures.
-async fn connected(state: &TestState, name: &str, last: u8, access: Access) {
+pub(in crate::firewall) async fn connected(
+    state: &TestState,
+    name: &str,
+    last: u8,
+    access: Access,
+) {
     node(name, last, &[]).await;
     let agent = state.bus.agent().unwrap();
     // Only an enrolled node confirms a snapshot.
@@ -768,7 +876,7 @@ async fn removal_and_readdressing_update_every_set(app: Application) {
 }
 
 /// Reports what the node holds, and waits for the work that starts.
-async fn reports(state: &TestState, node: &str) {
+pub(in crate::firewall) async fn reports(state: &TestState, node: &str) {
     let report = fake::report(state, node);
     presence::test_report(state, report, Utc::now())
         .await

@@ -191,7 +191,9 @@ fn former(path: &Path) {
         // These tests are about the identities alone. What builds on them has its own
         // (`what_builds_on_the_identities_survives_the_way_back`).
         let done = "INSERT INTO migrations (migration, batch) VALUES (?1, 0)";
-        db.execute(done, [app::ON_IDENTITIES]).unwrap();
+        for name in app::ON_IDENTITIES {
+            db.execute(done, [name]).unwrap();
+        }
         db.execute_batch(&format!(
             "INSERT INTO nodes (name, host, wireguard_ip, created_at) VALUES
                 ('n1', '10.44.0.5', '10.44.0.5', '{AT}'), ('n2', '10.44.0.6', '10.44.0.6', '{AT}'),
@@ -291,20 +293,30 @@ pub(super) fn undo(path: &Path) {
     }));
 }
 
+/// The next start also makes what builds on the identities, which [`former`] leaves out.
+fn build_on_identities(db: &Connection) {
+    for name in app::ON_IDENTITIES {
+        let forget = "DELETE FROM migrations WHERE migration = ?1";
+        db.execute(forget, [name]).unwrap();
+    }
+}
+
 /// A deploy that does not stay undoes the identities with every later table in place. Their keys follow, back and forth.
 #[test]
 fn what_builds_on_the_identities_survives_the_way_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.db");
     former(&path);
-    let forget = "DELETE FROM migrations WHERE migration = ?1";
-    open(&path).execute(forget, [app::ON_IDENTITIES]).unwrap();
+    build_on_identities(&open(&path));
     start(&path).unwrap();
     let db = open(&path);
     db.execute_batch(
         "INSERT INTO node_roles (node, role, status, created_at)
              SELECT id, 'proof', 'active', 't' FROM nodes WHERE name = 'n1';
          INSERT INTO node_roles_served (node, role) SELECT id, 'proof' FROM nodes WHERE name = 'n1';
+         INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path)
+             SELECT 'o', a.id, b.id, 's', 'wireguard', 1, 'tcp', 'host' FROM nodes a, nodes b
+             WHERE a.name = 'n1' AND b.name = 'n2';
          INSERT INTO websocket_apps (id, name, app_id, key, secret, credential_generation, created_at, revision)
              SELECT 7001, 'chat', '1', 'k', 's', 1, 't', 1;
          INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at)
@@ -320,7 +332,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let rows = |db: &Connection| {
         texts(
             db,
-            "SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
+            "SELECT node || ' ' || consumer_node FROM firewall_held_paths
+             UNION ALL SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
              UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets
              UNION ALL SELECT side FROM websocket_unresolved_listeners
              UNION ALL SELECT listener_node || ' ' || side FROM websocket_unattached_listeners",
@@ -333,7 +346,10 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     drop(db);
     undo(&path);
     let db = open(&path);
-    assert_eq!(rows(&db), ["n1 proof", "n1 n2", "web", "n1 worker"]);
+    assert_eq!(
+        rows(&db),
+        ["n1 n2", "n1 proof", "n1 n2", "web", "n1 worker"]
+    );
     sound(&db);
     drop(db);
     start(&path).unwrap();
@@ -350,11 +366,7 @@ fn a_failed_role_counts_as_served_only_when_an_operation_shows_that_it_ran() {
     let path = dir.path().join("hub.db");
     former(&path);
     let db = open(&path);
-    db.execute(
-        "DELETE FROM migrations WHERE migration = ?1",
-        [app::ON_IDENTITIES],
-    )
-    .unwrap();
+    build_on_identities(&db);
     db.execute("DELETE FROM node_roles", []).unwrap();
     // Each role on `n1` with its status, whether it ran, and its Operations: kind, node, status and params.
     type Did = (&'static str, &'static str, &'static str, &'static str);
@@ -462,8 +474,7 @@ fn a_converge_shows_that_a_role_ran_on_its_own_node_alone() {
     let path = dir.path().join("hub.db");
     former(&path);
     let db = open(&path);
-    let forget = "DELETE FROM migrations WHERE migration = ?1";
-    db.execute(forget, [app::ON_IDENTITIES]).unwrap();
+    build_on_identities(&db);
     db.execute("DELETE FROM node_roles", []).unwrap();
     let converged = |roles: serde_json::Value, unchanged: serde_json::Value| {
         json!({"status": "converged", "unchanged": unchanged, "observed_at": null, "roles": roles,

@@ -1,0 +1,159 @@
+//! What a strict table does with one connection, judged from the Hub's side as the node judges it
+//! (`orbit_firewall::policy`): SSH first, for the `admin` set alone; then the operator rules in their order; then the
+//! exposures. The rules know no zone, the exposures do.
+
+use std::net::IpAddr;
+
+use orbit_proto::firewall::exposure::{ADMIN_SET, Destination, Path, Protocol, Source, Zone};
+use orbit_proto::firewall::{FirewallRule, Snapshot, Transport, Verdict};
+
+use super::exposures::Opening;
+use super::{contains, ordered, overlap};
+use crate::db::firewall::Rule;
+
+/// An operator rule, as the Hub records it or as a snapshot carries it.
+pub trait Filter {
+    fn id(&self) -> i64;
+    fn allows(&self) -> bool;
+    /// One port or a range `first:last`.
+    fn port(&self) -> &str;
+    /// `tcp`, `udp` or `any`.
+    fn protocol(&self) -> &str;
+    /// `any`, an address or a CIDR.
+    fn source(&self) -> &str;
+}
+
+impl Filter for Rule {
+    fn id(&self) -> i64 {
+        self.id
+    }
+    fn allows(&self) -> bool {
+        self.action == "allow"
+    }
+    fn port(&self) -> &str {
+        &self.port
+    }
+    fn protocol(&self) -> &str {
+        &self.protocol
+    }
+    fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+impl Filter for FirewallRule {
+    fn id(&self) -> i64 {
+        i64::try_from(self.id).unwrap_or(i64::MAX)
+    }
+    fn allows(&self) -> bool {
+        self.action == Verdict::Allow
+    }
+    fn port(&self) -> &str {
+        &self.port
+    }
+    fn protocol(&self) -> &str {
+        match self.protocol {
+            Transport::Tcp => "tcp",
+            Transport::Udp => "udp",
+            Transport::Any => "any",
+        }
+    }
+    fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+/// The internet and the Instance bridge speak IPv4 at least, so a rule for all of it is one for everyone.
+const EVERYONE: &str = "0.0.0.0/0";
+
+/// What the first of the `ordered` rules that matches everything from `source` says about it; none when no rule does.
+fn ruled(rules: &[FirewallRule], port: &str, protocol: &str, source: &str) -> Option<bool> {
+    let mut matching = rules.iter().filter(|rule| {
+        let covers = rule.source == source || contains(&rule.source, source);
+        covers && overlap(rule.protocol(), rule.port(), protocol, port)
+    });
+    matching.next().map(Filter::allows)
+}
+
+/// Whether an exposure of `snapshot` lets a connection from `source`, or from everyone, through `opening` at the address `at`.
+fn exposed(
+    snapshot: &Snapshot,
+    opening: &Opening,
+    source: Option<IpAddr>,
+    at: Option<IpAddr>,
+) -> bool {
+    snapshot.exposures.iter().any(|exposure| {
+        let to = match exposure.destination {
+            Destination::Any => true,
+            Destination::Address(own) => at == Some(IpAddr::V4(own)),
+        };
+        let from = match &exposure.source {
+            Source::Any => true,
+            Source::Set(set) => source.is_some_and(|ip| {
+                let members = snapshot.source_sets.get(set);
+                members.is_some_and(|members| members.contains(&ip))
+            }),
+        };
+        exposure.zone == opening.zone
+            && exposure.port.get() == opening.port
+            && exposure.protocol == opening.protocol
+            && exposure.path == opening.path
+            && to
+            && from
+    })
+}
+
+/// Whether the strict table that `snapshot` gives lets a connection through `opening`, from each of `sources` or, with
+/// none, from everyone in its zone. `own` is the node's address there.
+///
+/// # Errors
+///
+/// What stops it, for the caller's error text.
+pub(super) fn admits(
+    snapshot: &Snapshot,
+    opening: &Opening,
+    sources: &[IpAddr],
+    own: Option<IpAddr>,
+) -> Result<(), String> {
+    let protocol = match opening.protocol {
+        Protocol::Tcp => "tcp",
+        Protocol::Udp => "udp",
+    };
+    let number = opening.port.to_string();
+    let port = format!("{number}/{protocol}");
+    if opening.path == Path::Host && port == "22/tcp" {
+        let admin = snapshot.source_sets.get(ADMIN_SET);
+        let every = |ip: &IpAddr| admin.is_some_and(|admin| admin.contains(ip));
+        let named = opening.zone == Zone::Wireguard && !sources.is_empty();
+        return if named && sources.iter().all(every) {
+            Ok(())
+        } else {
+            Err(format!("only the admin set reaches SSH on {port}"))
+        };
+    }
+    let rules = ordered(snapshot.rules.clone());
+    let from: Vec<Option<IpAddr>> = if sources.is_empty() {
+        vec![None]
+    } else {
+        sources.iter().copied().map(Some).collect()
+    };
+    for ip in from {
+        let source = ip.map_or(EVERYONE.to_owned(), |ip| ip.to_string());
+        let who = if ip.is_some() { &source } else { "everyone" };
+        // A deny for some of everyone is the operator's choice; only one for all of them closes the port.
+        match ruled(&rules, &number, protocol, &source) {
+            Some(true) => {}
+            Some(false) => return Err(format!("an operator rule denies {port} to {who}")),
+            None if exposed(snapshot, opening, ip, opening.at.or(own)) => {}
+            None => {
+                let zone = opening.zone.as_str();
+                return Err(format!("nothing opens {port} on {zone} to {who}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "admission_tests.rs"]
+mod tests;

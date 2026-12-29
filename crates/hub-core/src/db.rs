@@ -29,6 +29,7 @@ pub mod extensions;
 pub mod firewall;
 pub mod github;
 pub mod github_auth;
+pub mod held_paths;
 pub mod hub_key;
 pub mod hub_names;
 pub mod hub_rename;
@@ -1300,6 +1301,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         return Ok(());
     }
     schedules::finish_operation_run(op).await?;
+    held_paths::end(op.id).await?;
     // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
     if let Some(settled) = op.status.settled_phase() {
         sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?
@@ -1706,14 +1708,18 @@ pub async fn unreleased_restored_operations(code: &str) -> Result<Vec<Operation>
     Ok(operations.into_iter().map(|(_, op)| op).collect())
 }
 
-/// Records that a startup released the records of restored Operation `id` ([`unreleased_restored_operations`]).
+/// Records that a startup released the records of restored Operation `id` ([`unreleased_restored_operations`]). The paths it
+/// held end here, as they do with every other Operation ([`finish_operation_in_tx`]).
 pub async fn mark_restored_operation_released(id: Uuid, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
-        .bind(id.to_string())
-        .bind(ts(now))
-        .update()
-        .await?;
-    Ok(())
+    crate::db::transaction(async |_| {
+        sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
+            .bind(id.to_string())
+            .bind(ts(now))
+            .update()
+            .await?;
+        held_paths::end(id).await
+    })
+    .await
 }
 
 /// The newest Operation of `kind` for Instance `instance_id`, if any.
