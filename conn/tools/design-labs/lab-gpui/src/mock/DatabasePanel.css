@@ -132,78 +132,23 @@
   min-width: 0;
   min-height: 0;
 }
-/* The whole block over the tabs is the query: 3 rows, up to 12 with its text, and never the larger part of a
-   low panel. Its colours lie under a textarea whose own letters are clear, letter on letter: both wrap alike,
-   and neither draws a scrollbar, which would narrow the one and not the other. The first row's text is level
-   with the tables' search. */
-.lab-db-editor {
-  --row: 18px;
-  --row-inset: 9px;
-  /* 1px lower than centred: so it shares the baseline of the tables' search in the Mac's system font, which
-     stands that much lower than a stand-in font measures. */
-  --row-drop: 1px;
-  position: relative;
-  display: flex;
-  flex: 0 1 auto;
-  box-sizing: border-box;
+/* The whole block over the tabs is the query, never the larger part of a low panel. Its first row's text is level
+   with the tables' search. It draws no scrollbar. */
+.lab-db-main > .code-field {
+  --code-font: "JetBrains Mono", ui-monospace, monospace;
   min-height: calc(3 * var(--row) + 2 * var(--row-inset) + 1px);
-  max-height: 45%;
-  overflow: hidden;
+  max-height: min(45%, 12 * var(--row) + 2 * var(--row-inset) + 1px);
   border-bottom: 1px solid var(--list-line);
-}
-.lab-db-editor > :is(pre, textarea) {
-  box-sizing: border-box;
-  margin: 0;
-  padding: calc(var(--row-inset) + var(--row-drop)) var(--db-text-x) calc(var(--row-inset) - var(--row-drop));
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  tab-size: 4;
   scrollbar-width: none;
-  font: 12px/var(--row) "JetBrains Mono", ui-monospace, monospace;
 }
-.lab-db-editor > pre {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  color: var(--ink);
-  pointer-events: none;
-}
-.lab-db-editor > pre code {
-  padding: 0;
-  background: none;
-  font: inherit;
-}
-/* Only the cursor shows that it has the focus. */
-.lab-db .lab-db-editor > textarea {
-  position: relative;
-  field-sizing: content;
-  width: 100%;
-  min-height: 0;
-  max-height: calc(12 * var(--row) + 2 * var(--row-inset));
-  /* The cursor's row keeps the space under it also where the query scrolls. */
-  scroll-padding-block: calc(var(--row-inset) + var(--row-drop)) calc(var(--row-inset) - var(--row-drop));
-  border: 0;
-  border-radius: 0;
-  outline: 0;
-  resize: none;
-  background: none;
-  color: transparent;
-  caret-color: var(--ink);
-}
-.lab-db-editor > textarea::placeholder {
-  color: var(--muted);
-}
-.lab-db-editor > textarea::selection {
-  background: color-mix(in srgb, var(--native-focus) 25%, transparent);
-}
-.lab-db-editor .hljs-keyword,
-.lab-db-editor .hljs-built_in {
+.lab-db-main .code-field .hljs-keyword,
+.lab-db-main .code-field .hljs-built_in {
   color: light-dark(#8340a1, #c792dc);
 }
-.lab-db-editor .hljs-string {
+.lab-db-main .code-field .hljs-string {
   color: light-dark(#427329, #98c379);
 }
-.lab-db-editor .hljs-number {
+.lab-db-main .code-field .hljs-number {
   color: light-dark(#995620, #dca778);
 }
 .lab-db-results {

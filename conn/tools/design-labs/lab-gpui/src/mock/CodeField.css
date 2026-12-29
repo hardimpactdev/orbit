@@ -1,0 +1,59 @@
+/* The colours lie under a textarea whose own letters are clear, letter on letter. Both are as high as their text
+   and the block scrolls them as one, so they cannot drift apart, and a scrollbar narrows both alike. Without
+   colours the letters are the textarea's own. */
+.code-field {
+  --row: 18px;
+  --row-inset: 9px;
+  /* 1px lower than centred: so a search beside it shares its baseline in the Mac's system font, which stands that
+     much lower than a stand-in font measures. */
+  --row-drop: 1px;
+  display: grid;
+  /* As high as the text, also where the block is lower. */
+  grid-auto-rows: minmax(max-content, 1fr);
+  flex: 0 1 auto;
+  box-sizing: border-box;
+  max-height: calc(12 * var(--row) + 2 * var(--row-inset));
+  overflow: hidden auto;
+  /* The cursor's row keeps the space around it also where the text scrolls. */
+  scroll-padding-block: calc(var(--row-inset) + var(--row-drop)) calc(var(--row-inset) - var(--row-drop));
+}
+.code-field > :is(pre, textarea[spellcheck]) {
+  display: block;
+  grid-area: 1 / 1;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: calc(3 * var(--row) + 2 * var(--row-inset));
+  margin: 0;
+  /* The text starts where the words of the tabs over and under it do. */
+  padding: calc(var(--row-inset) + var(--row-drop)) calc(var(--control-inset) + 8px) calc(var(--row-inset) - var(--row-drop));
+  overflow: hidden;
+  color: var(--ink);
+  font: 12px/var(--row) var(--code-font, "SF Mono", ui-monospace, Menlo, monospace);
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.code-field > pre {
+  pointer-events: none;
+}
+/* Only the cursor shows that it has the focus. */
+.code-field > textarea[spellcheck] {
+  position: relative;
+  field-sizing: content;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  resize: none;
+  background: none;
+  caret-color: var(--ink);
+}
+.code-field[data-coloured] > textarea[spellcheck] {
+  color: transparent;
+}
+.code-field > textarea::placeholder {
+  color: var(--muted);
+}
+.code-field > textarea::selection {
+  background: color-mix(in srgb, var(--native-focus) 25%, transparent);
+}

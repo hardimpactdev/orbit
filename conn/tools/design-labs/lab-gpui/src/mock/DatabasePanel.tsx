@@ -1,4 +1,4 @@
-import { type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import {
   browseTableSql,
   connectionTarget,
@@ -7,7 +7,6 @@ import {
   type DatabaseDriver,
 } from "../../../lab-shared/databaseApi";
 import vaultIcon from "../../../lab-shared/images/vault-icon.png";
-import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
 import { labDatabaseRun } from "../database";
 import {
   describeTable,
@@ -17,6 +16,7 @@ import {
   type LabQueryReply,
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
+import { CodeField } from "./CodeField";
 import { Icon } from "./Icon";
 import { PanelBar, PanelBarButton, PanelBarFigures, PanelBarGroup, PanelBarPlay, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
 import { EmptyState, EmptyStateList } from "./EmptyState";
@@ -447,13 +447,6 @@ function DatabaseWorkspace({
     };
   });
   const worker = useRef<Worker | null>(null);
-  const field = useRef<HTMLTextAreaElement>(null);
-  const colours = useRef<HTMLPreElement>(null);
-  // The query's colours lie under its textarea and scroll with it.
-  const follow = () => {
-    if (colours.current) colours.current.scrollTop = field.current!.scrollTop;
-  };
-  useLayoutEffect(follow);
   // Dispose the query worker when its connection leaves the panel.
   useEffect(() => () => worker.current?.terminate(), []);
   function run(statement: string) {
@@ -530,21 +523,13 @@ function DatabaseWorkspace({
           </div>
         </aside>
         <div className="lab-db-main">
-          <div className="lab-db-editor">
-            <pre ref={colours} aria-hidden="true">
-              <HighlightedCode language="sql" code={sql} />
-              {"\u200b"}
-            </pre>
-            <textarea
-              ref={field}
-              aria-label="SQL query"
-              spellCheck={false}
-              placeholder="select * from users limit 100"
-              value={sql}
-              onScroll={follow}
-              onChange={(e) => setSql(e.target.value)}
-            />
-          </div>
+          <CodeField
+            language="sql"
+            aria-label="SQL query"
+            placeholder="select * from users limit 100"
+            value={sql}
+            onChange={(e) => setSql(e.target.value)}
+          />
           <PanelBar line underLine label="Database result toolbar">
             <PanelBarTabs
               underline
