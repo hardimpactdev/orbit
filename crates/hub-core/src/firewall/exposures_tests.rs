@@ -1488,6 +1488,20 @@ async fn an_enabled_extension_declares_the_ports_of_its_services(app: Applicatio
         assert_eq!(exporter().await, docker, "{address}");
         db::processes::delete_process(id).await.unwrap();
     }
+
+    // An Operation can replace what a record stands for, so what it uses stays open until it ended.
+    let uses = EXPORTER.lock().unwrap().exposures.clone();
+    let op = crate::operations::record("watched", "proof.path", json!({})).await;
+    let replaced = crate::operations::run_and_wait(&state, op.unwrap(), move |state| async move {
+        crate::firewall::paths::open_extension(&state, &uses).await?;
+        declare(Some(&[]));
+        assert_eq!(only(open(&state, "watched").await, "exporter"), host);
+        Ok(json!({}))
+    });
+    let replaced = replaced.await.unwrap();
+    assert_eq!(replaced.status, db::Status::Succeeded, "{replaced:?}");
+    let hub = pairs(&[("exporter-9100-tcp-wireguard", SERVING_NODE)]);
+    assert_eq!(exporter().await, hub);
     db::extensions::set("exporter", false).await.unwrap();
     assert_eq!(exporter().await, []);
 }

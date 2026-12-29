@@ -1202,7 +1202,10 @@ fn extensions(records: &Records, node: &Node) -> Vec<Entry> {
 
 impl Records {
     /// One opening for each consumer that an extension names, the Hub's own node included when it asks for it.
-    fn extension_openings(&self, declared: &orbit_extension::NodeExposure) -> Vec<Opening> {
+    pub(super) fn extension_openings(
+        &self,
+        declared: &orbit_extension::NodeExposure,
+    ) -> Vec<Opening> {
         let hub = self.hub.as_ref().filter(|_| declared.hub);
         let consumers = declared.consumers.iter().chain(hub);
         if let Some(host) = declared.host() {

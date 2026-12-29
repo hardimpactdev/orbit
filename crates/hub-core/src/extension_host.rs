@@ -1472,6 +1472,24 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn open_node_exposures(
+        &self,
+        exposures: Vec<orbit_extension::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::firewall::paths::open_extension(&self.state, &exposures)
+                .await
+                .map_err(|error| {
+                    let code = match error.code() {
+                        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
+                        _ => crate::firewall::paths::NOT_OPEN,
+                    };
+                    Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
+                })
+        })
+    }
+
     fn metrics_exporter_converge<'a>(
         &'a self,
         node: &'a str,

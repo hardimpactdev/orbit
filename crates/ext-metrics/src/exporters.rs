@@ -11,7 +11,7 @@ use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
     CADDY_METRICS_PORT, CaddyMetricsListener, DockerProcess, DockerRestart, DockerStartup,
     DockerVolume, ExporterConverge, HOST_ROOT, Host, HostInspection, HostResult,
-    NODE_EXPORTER_PORT, NodeFacts, Refusal, StartProcess,
+    NODE_EXPORTER_PORT, NodeExposure, NodeFacts, Refusal, StartProcess,
 };
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -261,6 +261,115 @@ pub(super) async fn disable(
     .await
 }
 
+/// The ports of the exporters `on` the node of `placement`, for Prometheus on `scraper` and for the Hub, which probes them. That of
+/// its Caddy metrics is for Prometheus alone.
+fn exposed(placement: &Exporters, on: &[Exporter], scraper: Option<&str>) -> Vec<NodeExposure> {
+    let expose = |service, port, hub| NodeExposure {
+        node: placement.node.clone(),
+        service,
+        port,
+        consumers: scraper.map(str::to_owned).into_iter().collect(),
+        hub,
+    };
+    let exporters = on.iter().map(|exporter| match exporter {
+        Exporter::Node => expose("node-exporter", placement.port, true),
+        Exporter::Cadvisor => expose("cadvisor", CADVISOR_PORT, true),
+    });
+    let caddy = placement.caddy_metrics_port;
+    exporters
+        .chain(caddy.map(|port| expose("caddy-metrics", port, false)))
+        .collect()
+}
+
+/// Whether `node` has the Process `name` and its container was made. One whose image never came has nothing to reach.
+async fn made(host: &dyn Host, node: &str, name: &str) -> HostResult<bool> {
+    let process = host.process(node, name).await?;
+    Ok(process.is_some_and(|process| process.status == "active"))
+}
+
+/// The ports that `placement` serves on its node, of which `facts` are what the Hub knows now: those of a native or external
+/// exporter while it is enrolled, and that of a container once it was made. None when it is disabled, or when the node no longer
+/// has the address it listens on.
+async fn served(
+    host: &dyn Host,
+    placement: &Exporters,
+    facts: Option<&NodeFacts>,
+    scraper: Option<&str>,
+) -> HostResult<Vec<NodeExposure>> {
+    let address = facts.and_then(|node| node.wireguard_address);
+    if !placement.enabled || address != Some(placement.address) {
+        return Ok(Vec::new());
+    }
+    let containers: &[_] = match placement.mode {
+        ExporterMode::Docker => &Exporter::ALL,
+        ExporterMode::Host if placement.docker_available => &[Exporter::Cadvisor],
+        ExporterMode::Host | ExporterMode::External => &[],
+    };
+    let mut on = Vec::new();
+    if placement.mode != ExporterMode::Docker {
+        on.push(Exporter::Node);
+    }
+    for exporter in containers {
+        if made(host, &placement.node, &exporter.name(placement)).await? {
+            on.push(*exporter);
+        }
+    }
+    Ok(exposed(placement, &on, scraper))
+}
+
+/// What the exporters serve now, to the Hub and to Prometheus once its container was made.
+pub(super) async fn exposures(
+    host: &dyn Host,
+    db: &Connection,
+    nodes: &[NodeFacts],
+) -> HostResult<Vec<NodeExposure>> {
+    let scraper = match store::stack(db).await? {
+        Some(stack) if made(host, &stack.node, &Workload::Prometheus.name(&stack)).await? => {
+            Some(stack.node)
+        }
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for placement in store::exporters(db).await? {
+        let facts = nodes.iter().find(|node| node.name == placement.node);
+        out.extend(served(host, &placement, facts, scraper.as_deref()).await?);
+    }
+    Ok(out)
+}
+
+/// Opens the ports of `on` and the Caddy metrics of `placement` before they are probed or scraped, recorded or not.
+async fn open(
+    host: &dyn Host,
+    db: &Connection,
+    placement: &Exporters,
+    on: &[Exporter],
+) -> HostResult<()> {
+    // The node of a deployment that did not finish can be gone. Nobody scrapes from there.
+    let scraper = match store::stack(db).await? {
+        Some(stack) => host.node(&stack.node).await?.map(|node| node.name),
+        None => None,
+    };
+    host.open_node_exposures(exposed(placement, on, scraper.as_deref()))
+        .await
+}
+
+/// Opens every exporter to Prometheus on `scraper`, which reads them as soon as it runs. The Hub reads them already.
+pub(super) async fn open_to_scraper(
+    host: &dyn Host,
+    db: &Connection,
+    scraper: &str,
+) -> HostResult<()> {
+    let mut exposures = Vec::new();
+    for placement in store::exporters(db).await? {
+        let facts = host.node(&placement.node).await?;
+        exposures.extend(served(host, &placement, facts.as_ref(), Some(scraper)).await?);
+    }
+    for exposure in &mut exposures {
+        exposure.hub = false;
+    }
+    host.open_node_exposures(exposures).await
+}
+
 fn not_found(node: &str) -> Refusal {
     Refusal::new(404, "not_found", format!("Node {node} not found."))
 }
@@ -301,6 +410,8 @@ async fn select_external(
         // cleanup before probing to avoid mistaking that managed exporter for an external one.
         uninstall(host, old).await?;
     }
+    let mut selected = placement(node, address, ExporterMode::External, port);
+    open(host, db, &selected, &[Exporter::Node]).await?;
     let unavailable = || {
         Refusal::conflict(
             "metrics.exporter_not_running",
@@ -312,7 +423,6 @@ async fn select_external(
     if !matches!(probe(&client, endpoint).await, Runtime::Running) {
         return Err(unavailable());
     }
-    let mut selected = placement(node, address, ExporterMode::External, port);
     if let Some(old) = &existing {
         if same_managed_endpoint.is_none() {
             uninstall(host, old).await?;
@@ -330,16 +440,24 @@ async fn install_docker(
     address: Ipv4Addr,
 ) -> HostResult<()> {
     let mut selected = placement(node, address, ExporterMode::Docker, DOCKER_PORT);
-    if let Some(old) = existing {
-        if old.address != address {
+    open(host, db, &selected, &Exporter::ALL).await?;
+    let mut native = false;
+    if let Some(old) = &existing {
+        if old.address == address {
+            native = old.mode == ExporterMode::Host;
+        } else {
             store::reject_exporters(db, node).await?;
-            uninstall(host, &old).await?;
-        } else if old.mode == ExporterMode::Host {
-            host.metrics_exporter_remove(node).await?;
+            uninstall(host, old).await?;
         }
-        selected.deployment = old.deployment;
+        selected.deployment.clone_from(&old.deployment);
+    } else {
+        // Names the Processes for a retry or a disable. The exporters count once both run.
+        let started = Exporters {
+            enabled: false,
+            ..selected.clone()
+        };
+        store::select_exporters(db, &started).await?;
     }
-    store::select_exporters(db, &selected).await?;
     for exporter in Exporter::ALL {
         let running = match exporter {
             Exporter::Node => RunningProcess::Keep,
@@ -347,7 +465,11 @@ async fn install_docker(
         };
         ensure_process(host, &selected, exporter, running).await?;
     }
-    Ok(())
+    // The native exporter has a port of its own, so it serves until its successors do.
+    if native {
+        host.metrics_exporter_remove(node).await?;
+    }
+    store::select_exporters(db, &selected).await
 }
 
 pub(super) async fn scraper(host: &dyn Host, db: &Connection) -> HostResult<Option<Ipv4Addr>> {
@@ -395,6 +517,9 @@ async fn converge_host(
     } else {
         None
     };
+    selected.caddy_metrics_port = caddy_metrics.map(|listener| listener.port);
+    // Before the order, which moves a native exporter that already serves to the new settings.
+    open(host, db, &selected, &[Exporter::Node]).await?;
     let result = host
         .metrics_exporter_converge(
             node,
@@ -407,9 +532,9 @@ async fn converge_host(
         .await?;
     verify_native_exporter(node, SocketAddrV4::new(address, port)).await?;
     selected.docker_available = result.docker_available;
-    selected.caddy_metrics_port = caddy_metrics
-        .filter(|_| result.caddy_metrics_configured)
-        .map(|listener| listener.port);
+    selected.caddy_metrics_port = selected
+        .caddy_metrics_port
+        .filter(|_| result.caddy_metrics_configured);
     if result.docker_available
         && existing.as_ref().is_some_and(|old| {
             old.address != address || (old.mode == ExporterMode::Host && !old.docker_available)
@@ -428,6 +553,7 @@ async fn converge_host(
     }
     if result.docker_available {
         remove_process(host, &selected, Exporter::Node).await?;
+        open(host, db, &selected, &[Exporter::Cadvisor]).await?;
         ensure_process(host, &selected, Exporter::Cadvisor, running_cadvisor).await?;
     } else {
         for exporter in Exporter::ALL {
@@ -445,6 +571,11 @@ async fn configure_listener(
     selected: &mut Exporters,
     listener: Option<CaddyMetricsListener>,
 ) -> HostResult<()> {
+    if let Some(listener) = listener {
+        let mut wanted = selected.clone();
+        wanted.caddy_metrics_port = Some(listener.port);
+        open(host, db, &wanted, &[]).await?;
+    }
     let configured = host
         .metrics_caddy_configure(&selected.node, listener)
         .await?;

@@ -421,7 +421,7 @@ pub trait Extension: Send + Sync + 'static {
 
     /// The node ports this extension's services use now, from its own records. `nodes` are all nodes. The Hub asks only
     /// while the switch is on, and again every few seconds: an answer leaves out what is no longer used. After an error
-    /// the nodes keep what they have.
+    /// the nodes keep what they have. An extension opens a port it has yet to record with [`Host::open_node_exposures`].
     fn node_exposures<'a>(
         &'a self,
         _nodes: &'a [NodeFacts],

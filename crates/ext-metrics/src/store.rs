@@ -29,6 +29,7 @@ pub(super) enum ExporterMode {
     External,
 }
 
+#[derive(Clone)]
 pub(super) struct Exporters {
     pub node: String,
     pub deployment: String,

@@ -1459,6 +1459,13 @@ impl Host for Fake {
         unreachable!("docker_process_state")
     }
 
+    fn open_node_exposures(
+        &self,
+        exposures: Vec<orbit_extension::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        unreachable!("open_node_exposures")
+    }
+
     fn metrics_exporter_converge<'a>(
         &'a self,
         node: &'a str,
