@@ -582,7 +582,19 @@ function FieldsList({ name, fields, schema }: { name: string; fields: readonly M
 }
 
 /** What the item is, then its parts, each under a row with its name. */
-function Overview({ item, kind, fields }: { item: Entry; kind: Catalog; fields: readonly McpField[] }) {
+function Overview({
+  item,
+  kind,
+  fields,
+  server,
+  change,
+}: {
+  item: Entry;
+  kind: Catalog;
+  fields: readonly McpField[];
+  server: Draft;
+  change: (patch: Partial<Draft>) => void;
+}) {
   const exampleInputs = [...new Set(item.inputSchema?.examples?.map(json))];
   return (
     <div className="mcp-overview mcp-scroll data-syntax">
@@ -610,7 +622,13 @@ function Overview({ item, kind, fields }: { item: Entry; kind: Catalog; fields: 
           <p className="mcp-part-none">This {nouns[kind]} takes no arguments.</p>
         ))}
       {exampleInputs.length > 0 && (
-        <details key={item.name}>
+        <details
+          open={!server.examplesClosed}
+          onToggle={(event) => {
+            const examplesClosed = !event.currentTarget.open;
+            if (examplesClosed !== !!server.examplesClosed) change({ examplesClosed });
+          }}
+        >
           <summary className="mcp-part-name">
             Example inputs <small>{exampleInputs.length}</small>
             <Icon name="chevron-right" />
@@ -777,7 +795,7 @@ function Item({
         )}
       </PanelBar>
       {detail === "Overview" ? (
-        <Overview item={item} kind={kind} fields={fields} />
+        <Overview item={item} kind={kind} fields={fields} server={server} change={change} />
       ) : (
         <>
           <form

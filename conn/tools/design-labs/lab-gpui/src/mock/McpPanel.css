@@ -1,5 +1,5 @@
 .mcp-lab {
-  /* From the edge of a part to its text. The lines in it run from edge to edge. */
+  /* From the edge of a part to its text, and to the lines between what it lists. */
   --part-pad: 12px;
   display: flex;
   flex-direction: column;
@@ -203,8 +203,9 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-/* What an item is, then its parts. A line under each block and each row, from edge to edge; the first name is as
-   far under the line of the tabs as a field's is under the one above it. */
+/* What an item is, then its parts. A line over each part, from edge to edge, and one as wide as the text over
+   each field, so that nothing ends with a line. The first name is as far under the line of the tabs as a
+   field's is under the one above it. */
 .mcp-overview {
   --field-space: 14px;
   flex: 1;
@@ -212,14 +213,20 @@
   font-size: 12px;
   line-height: 18px;
 }
+.mcp-overview > * + * {
+  border-top: 1px solid var(--list-line);
+}
 .mcp-item-summary,
 .mcp-field {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: var(--field-space) var(--part-pad);
-  border-bottom: 1px solid var(--list-line);
+  margin-inline: var(--part-pad);
+  padding-block: var(--field-space);
   overflow-wrap: anywhere;
+}
+.mcp-field {
+  border-top: 1px solid var(--list-line);
 }
 .mcp-overview p {
   margin: 0;
@@ -257,7 +264,6 @@
   gap: 6px;
   margin: 0;
   padding: 10px var(--part-pad);
-  border-bottom: 1px solid var(--list-line);
   color: inherit;
   font: inherit;
   list-style: none;
@@ -281,7 +287,7 @@ summary.mcp-part-name:hover {
   transform: rotate(90deg);
 }
 .mcp-overview pre {
-  margin: 12px var(--part-pad);
+  margin: 0 var(--part-pad) 12px;
   padding: 8px 12px;
   border-radius: 8px;
   background: var(--raised);
@@ -531,8 +537,7 @@ summary.mcp-part-name:hover {
   gap: 12px;
 }
 .mcp-server > .mcp-info {
-  margin-inline: calc(-1 * var(--part-pad));
-  padding: 0 var(--part-pad) var(--part-pad);
+  padding: 0 0 var(--part-pad);
   border-bottom: 1px solid var(--list-line);
 }
 .mcp-pairs {

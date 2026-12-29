@@ -444,6 +444,8 @@ export interface Draft {
   seq: number;
   calls: Record<string, Exchange>;
   values: Record<string, Record<string, string>>;
+  /** The example inputs are open until they are closed, for every tool. */
+  examplesClosed?: boolean;
   prLabels: readonly string[];
 }
 export function draft(name = "", transport: Transport = "HTTP", url = ""): Draft {
