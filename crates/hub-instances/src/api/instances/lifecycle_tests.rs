@@ -591,6 +591,61 @@ async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(a
 
     s.bus.release_held();
     super::tests::settle(&s, &task_op["data"]).await;
+
+    // 5. A pending wake on `b` holds its slot before its Instance is awake.
+    let mut transfer = async |slots: u16| {
+        b_settings.task_slots = Some(slots);
+        db::node_settings::set_settings("b", &b_settings)
+            .await
+            .unwrap();
+        post(
+            &s,
+            &format!("/api/v1/instances/{task_a2}/transfer"),
+            Some(json!({"node": "b"})),
+        )
+        .await
+    };
+    crate::operations::record(
+        "b",
+        crate::operations::kinds::INSTANCE_WAKE,
+        json!({"instance_id": holder_b}),
+    )
+    .await
+    .unwrap();
+    let full = (
+        StatusCode::TOO_MANY_REQUESTS,
+        orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+    );
+    let (status, res) = transfer(1).await;
+    assert_eq!((status, code(&res)), full, "{res}");
+
+    // 6. With a `nested_fleet` on the Project the wake holds two slots and the copy needs two.
+    let fleet =
+        serde_json::from_value(json!({"api": "http://10.0.0.1:8080", "nodes": ["n"]})).unwrap();
+    db::nested_fleets::set(def.project_id, Some(&fleet))
+        .await
+        .unwrap();
+    let (status, res) = transfer(3).await;
+    assert_eq!((status, code(&res)), full, "{res}");
+    // A nested copy never moves, whether the destination is full or not.
+    db::nested_fleets::mark(task_a2, false).await.unwrap();
+    for slots in [3, 4] {
+        let (status, res) = transfer(slots).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(code(&res), "instance.nested_fleet_transfer_unsupported");
+    }
+    db::sql("DELETE FROM instance_nested")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
+    let (status, op) = transfer(4).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(idb::incoming_linux_task_slots("b").await.unwrap(), 2);
+    s.bus.release_held();
+    super::tests::settle(&s, &op["data"]).await;
 }
 
 /// The receipt of an export, which names the bulk lane when it was staged there.

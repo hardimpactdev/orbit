@@ -16,7 +16,7 @@
       "    Note over G: Hub stays on its serving host",
       "  else app-dev Instance cannot move",
       "    G-->>C: 409 or 429 with no Operation",
-      "    Note over G: Copy on a third Node, nested fleet, enabled replica, awake task copy, busy Instance, or no task slots",
+      "    Note over G: Copy on a third Node, nested fleet, enabled replica, awake task copy, busy Instance, or too few free task slots for all task copies (2 each with nested_fleet, else 1)",
       "  else app-prod Instance cannot move",
       "    G-->>C: 409 with no Operation",
       "    Note over G: Worker on the source (role.relocate_worker_host), web and worker would share a Node (role.relocate_consolidation), Project already on the destination, no live release, or busy Instance",

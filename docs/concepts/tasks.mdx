@@ -206,7 +206,7 @@ An idle automated task can also park with `check_failed`, `publish_failed`, `rev
 
 Orbit checks whether a task can park after work finishes, at Hub startup and when the node's agent returns. An operator can also request [`instance:sleep`](/api/instance/sleep). A failed park leaves the slot held and adds no attention flag. A successful park frees capacity for other tasks.
 
-- **Linux** freezes the container, preserving the agents' Conn threads. If its memory does not fit in swap, the container stays awake and keeps its task slot.
+- **Linux** freezes the container, preserving the agents' Conn threads. If its memory does not fit in swap, the container stays awake and keeps its task slots.
 - **macOS** stops the VM with `vmpal stop`. The VM keeps its disk and pinned `host`. Its running slot returns to the shared Mac pool.
 
 Before sleep, Orbit reads usage and saves agent history in Hub. Later parks and awake teardown refresh each conversation and its directly delegated threads. A failed or partial capture preserves earlier history and lets parking proceed. For a parked Instance, [completion](/api/task/complete#unsaved-work) can use that snapshot without waking the task, unless the published commit may not be all of its work.
@@ -343,7 +343,7 @@ After the initial implementer turn, the task pauses in `interactive.phase: idle`
 
 ### Website preview on Linux
 
-An interactive Linux task gets one restricted, writable copy of the Project's development `default`, like an automated task, and core places it the same way: on an opted-in Linux node with a free task slot, the default's or one holding a ready replica. The copy counts against that node's `task_slots`, and when every eligible node is full the start waits in the Linux first-in, first-out queue like any other Linux task. See [`task:start`](/api/task/start).
+An interactive Linux task gets one restricted, writable copy of the Project's development `default`, like an automated task, and core places it the same way: on an opted-in Linux node with enough free task slots, the default's or one holding a ready replica. The copy [counts against that node's `task_slots`](/api/node/update#task-slots), two when the Project has a nested fleet and otherwise one. When no eligible node has room, the start waits in the Linux first-in, first-out queue like any other Linux task. See [`task:start`](/api/task/start).
 
 The copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}`, such as `https://task-42-<uuid>.orbit`. The name is the task's stable reserved Instance name under the Hub's configured private suffix, and its Route belongs to the task's copy alone. `interactive.preview.url` appears only once the copy is active and its Route is live. Every turn edits the same copy, so the same URL shows each change. The copy may sleep between turns and wakes on the next request. A [`task:turn`](/api/task/turn) sent while the copy is asleep wakes it and is refused `409 tasks.instance_waking`; send the same turn again once it is awake.
 

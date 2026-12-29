@@ -970,7 +970,12 @@ async fn set_nested_fleet(p: &Project, fleet: Option<&NestedFleet>) -> ApiResult
             ),
         ));
     }
-    Ok(db::nested_fleets::set(p.id, fleet).await?)
+    db::nested_fleets::set(p.id, fleet).await?;
+    if fleet.is_none() {
+        // The Project's task Instances and its waiting starts take fewer `task_slots` now.
+        crate::extensions::linux_task_capacity_changed().await?;
+    }
+    Ok(())
 }
 
 async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project> {
