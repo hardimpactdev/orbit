@@ -188,4 +188,72 @@ describe("window.__connPanel.handleToolCall", () => {
     expect(owner.tabs.find((tab) => tab.id === owner.activeTabId)?.url).toBe(url);
     expect(state.byOwner[DEFAULT_OWNER_KEY].tabs[0]?.url).toBe("");
   });
+
+  /** Every send waits for its own `answer`, which arrives as the body. */
+  function heldSends() {
+    const held: Array<(body: string) => void> = [];
+    globalThis.fetch = (async () => {
+      const body = await new Promise<string>((resolve) => held.push(resolve));
+      const response: ApiResponsePayload = {
+        error: null,
+        status: 200,
+        statusText: "OK",
+        url: "",
+        headers: [],
+        body,
+        bodyEncoding: "text",
+        size: body.length,
+        truncated: false,
+        durationMs: 1,
+      };
+      return new Response(JSON.stringify(response));
+    }) as typeof fetch;
+    useApiPanelStore.getState().setBridge({ url: "http://127.0.0.1:49999", token: "t" });
+    return { answer: (index: number, body: string) => held[index]!(body) };
+  }
+  const activeId = () => useApiPanelStore.getState().byOwner[DEFAULT_OWNER_KEY].activeTabId!;
+  const shownBody = (id: string) => useApiPanelStore.getState().results[id]?.response?.body;
+
+  test("answers in any order stay with their own request", async () => {
+    const sends = heldSends();
+    const store = useApiPanelStore.getState();
+    const first = activeId();
+    const one = handleToolCall("api_request", { url: "https://a.test/1" });
+    store.addTab(DEFAULT_OWNER_KEY);
+    const second = activeId();
+    expect(second).not.toBe(first);
+    expect(useApiPanelStore.getState().results[second]).toBeUndefined();
+    const two = handleToolCall("api_request", { url: "https://a.test/2" });
+    sends.answer(1, "two");
+    await two;
+    expect([shownBody(first), shownBody(second)]).toEqual([undefined, "two"]);
+    store.selectTab(DEFAULT_OWNER_KEY, first);
+    sends.answer(0, "one");
+    await one;
+    expect([shownBody(first), shownBody(second)]).toEqual(["one", "two"]);
+    expect(useApiPanelStore.getState().byOwner[DEFAULT_OWNER_KEY].tabs.map((t) => t.url)).toEqual([
+      "https://a.test/1",
+      "https://a.test/2",
+    ]);
+  });
+
+  test("a late answer never replaces that of a newer send, nor returns to a deleted request", async () => {
+    const sends = heldSends();
+    const id = activeId();
+    const old = handleToolCall("api_request", { url: "https://a.test/old" });
+    const newer = handleToolCall("api_request", { url: "https://a.test/new" });
+    sends.answer(1, "new");
+    await newer;
+    sends.answer(0, "old");
+    // The agent still gets the answer to its own call.
+    expect(await old).toMatchObject({ body: "old" });
+    expect(shownBody(id)).toBe("new");
+    expect(useApiPanelStore.getState().results[id].sending).toBe(false);
+
+    const last = handleToolCall("api_request", { url: "https://a.test/gone" });
+    useApiPanelStore.getState().closeTab(DEFAULT_OWNER_KEY, id);
+    sends.answer(2, "gone");
+    await last;
+    expect(useApiPanelStore.getState().results).toEqual({});
+  });
 });

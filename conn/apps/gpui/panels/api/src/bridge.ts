@@ -9,6 +9,7 @@ import type {
   ApiRequestToolArgs,
   ApiRequestToolResult,
   ApiResponsePayload,
+  ApiResult,
   BodyMode,
   ConnPanelBridgeConfig,
   ConnPanelContext,
@@ -299,7 +300,7 @@ export async function handleToolCall(
   }
 
   const store = useApiPanelStore.getState();
-  const { tabId, draft } = store.applyAgentRequest({
+  const { draft } = store.applyAgentRequest({
     method,
     url,
     headers,
@@ -315,30 +316,35 @@ export async function handleToolCall(
     };
   }
 
-  const prev = useApiPanelStore.getState().results[tabId];
-  useApiPanelStore.getState().setResult(tabId, {
-    response: prev?.response ?? null,
-    sending: true,
-    via: prev?.via ?? null,
-  });
-
-  const outcome = await sendApiRequest(draft);
-  useApiPanelStore.getState().setResult(tabId, {
-    response: outcome.response,
-    sending: false,
-    via: outcome.via,
-  });
-
+  const response = await sendDraft(draft);
   return {
-    status: outcome.response.status,
-    statusText: outcome.response.statusText,
-    url: outcome.response.url,
-    headers: outcome.response.headers,
-    body: outcome.response.body,
-    durationMs: outcome.response.durationMs,
-    size: outcome.response.size,
-    error: outcome.response.error,
+    status: response.status,
+    statusText: response.statusText,
+    url: response.url,
+    headers: response.headers,
+    body: response.body,
+    durationMs: response.durationMs,
+    size: response.size,
+    error: response.error,
   };
+}
+
+/** Sends a draft and keeps the answer as its request's. An answer that arrives after the request
+ * was sent again, or deleted, replaces nothing. */
+async function sendDraft(draft: ApiRequestDraft): Promise<ApiResponsePayload> {
+  const { results, setResult } = useApiPanelStore.getState();
+  const previous = results[draft.id];
+  const underWay: ApiResult = {
+    response: previous?.response ?? null,
+    sending: true,
+    via: previous?.via ?? null,
+  };
+  setResult(draft.id, underWay);
+  const { response, via } = await sendApiRequest(draft);
+  if (useApiPanelStore.getState().results[draft.id] === underWay) {
+    setResult(draft.id, { response, sending: false, via });
+  }
+  return response;
 }
 
 /** Sends the active owner's selected draft, read from the store at call time so a draft an
@@ -348,19 +354,8 @@ export async function sendActiveDraft(): Promise<boolean> {
   const bucket = state.byOwner[state.activeOwnerKey];
   const draft = bucket?.tabs.find((tab) => tab.id === bucket.activeTabId) ?? bucket?.tabs[0];
   if (!draft || draft.url.trim() === "") return false;
-  const previous = state.results[draft.id];
-  if (previous?.sending) return false;
-  state.setResult(draft.id, {
-    response: previous?.response ?? null,
-    sending: true,
-    via: previous?.via ?? null,
-  });
-  const outcome = await sendApiRequest(draft);
-  useApiPanelStore.getState().setResult(draft.id, {
-    response: outcome.response,
-    sending: false,
-    via: outcome.via,
-  });
+  if (state.results[draft.id]?.sending) return false;
+  await sendDraft(draft);
   return true;
 }
 
