@@ -85,7 +85,7 @@ pub(super) fn matches(rule: &impl Filter, port: u16, protocol: Protocol, source:
 }
 
 /// Whether everything from `source` is in `network`.
-pub(super) fn within(source: &str, network: &str) -> bool {
+fn within(source: &str, network: &str) -> bool {
     source == network || contains(network, source)
 }
 

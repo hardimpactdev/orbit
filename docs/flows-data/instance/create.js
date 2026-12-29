@@ -69,7 +69,7 @@
       "      Note over G: Open the way to each database server<br/>from the Instance's node",
       "      %%> What it does:",
       "      %%> - before the order goes out, because it writes the attachments and runs the setup steps, such as a migration, before it answers",
-      "      %%> - a server on a node with strict access has to admit this node by then, otherwise the create fails with `firewall.path_not_open` and nothing runs; the path closes with a failed create",
+      "      %%> - a server on a node with strict access has to admit this node by then, also when another Instance here uses it already, otherwise the create fails with `firewall.path_not_open` and nothing runs; the path closes with a failed create",
       "    end",
       "    G->>N: Publish instance.create order<br/>orbit.agent.{node}.orders",
       "    %%> What it does:",

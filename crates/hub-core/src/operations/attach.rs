@@ -542,23 +542,19 @@ impl Change {
         accesses: &[(&str, &Value)],
     ) -> Result<(), super::JobError> {
         let records = Records::load(state, None).await?;
-        let (mut openings, mut recorded) = (Vec::new(), Vec::new());
+        let mut openings = Vec::new();
         for (consumer, access) in accesses {
             let endpoints = access["endpoints"].as_array().into_iter().flatten();
             for endpoint in endpoints {
                 let written = self.writes(stored, endpoint);
                 let access = json!({"endpoints": [endpoint]});
-                for opening in records.endpoints(consumer, &access) {
-                    if written || !records.opens(&opening) {
-                        openings.push(opening);
-                    } else if self.forget.is_empty() {
-                        // What stays after a detach was in use before it.
-                        recorded.push(opening);
-                    }
-                }
+                let mut needed = records.endpoints(consumer, &access);
+                // What is open and stays as it is was in use before this change.
+                needed.retain(|opening| written || !records.opens(opening));
+                openings.extend(needed);
             }
         }
-        paths::open_beside(state, openings, recorded, &records).await
+        paths::open(state, openings).await
     }
 }
 

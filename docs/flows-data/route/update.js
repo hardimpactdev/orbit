@@ -44,6 +44,7 @@
       "    %%> What it does:",
       "    %%> - an upstream that is a Node Process on another node: that node's firewall admits the serving node; a public Route: the serving node's web ports are open to everyone",
       "    %%> - a node with strict access has to report the revision that opens it, otherwise the Operation fails with `firewall.path_not_open` and nothing is sent",
+      "    %%> - an upstream port on another node with strict access that no Node Process publishes needs an operator rule or another exposure, otherwise the Operation fails the same way",
       "      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders",
       "    %%> What it does:",
       "    %%> - publishes the node's full Route set over NATS JetStream (`route.caddy_converge`, 30 s timeout)",

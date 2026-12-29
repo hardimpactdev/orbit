@@ -339,6 +339,100 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     sound(&db);
 }
 
+/// A role that is not `active` when the Hub begins to remember which ones ran: its Operations tell.
+#[test]
+fn a_failed_role_counts_as_served_only_when_an_operation_shows_that_it_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    former(&path);
+    let db = open(&path);
+    db.execute(
+        "DELETE FROM migrations WHERE migration = ?1",
+        [app::ON_IDENTITIES],
+    )
+    .unwrap();
+    db.execute("DELETE FROM node_roles", []).unwrap();
+    // Each role on `n1` with its status, whether it ran, and its Operations: kind, node, status and params.
+    type Did = (&'static str, &'static str, &'static str, &'static str);
+    let add = |status| ("node.role_add", "n1", status, "{}");
+    let node: Did = ("node.add", "n1", "succeeded", r#"{"roles":["at-start"]}"#);
+    let removal = r#"{"previous":"active"}"#;
+    let roles: [(&str, &str, bool, Vec<Did>); 9] = [
+        ("runs", "active", true, vec![]),
+        // The node's own enrollment succeeded, and says nothing of a role that came later.
+        ("later", "failed", false, vec![node, add("failed")]),
+        ("at-start", "failed", true, vec![node, add("failed")]),
+        (
+            "stuck",
+            "failed",
+            true,
+            vec![("node.role_remove", "n1", "failed", removal)],
+        ),
+        (
+            "again",
+            "failed",
+            false,
+            vec![
+                add("succeeded"),
+                ("node.role_remove", "n1", "succeeded", removal),
+                add("failed"),
+            ],
+        ),
+        (
+            "moved-in",
+            "failed",
+            true,
+            vec![("node.role_relocate", "n1", "succeeded", r#"{"from":"n2"}"#)],
+        ),
+        (
+            "moved-out",
+            "failed",
+            false,
+            vec![
+                add("succeeded"),
+                ("node.role_relocate", "n2", "succeeded", r#"{"from":"n1"}"#),
+                add("failed"),
+            ],
+        ),
+        ("leaving", "removing", true, vec![]),
+        ("never", "failed", false, vec![]),
+    ];
+    let mut count = 0;
+    for (role, status, _, operations) in &roles {
+        let insert =
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n1', ?1, ?2, ?3)";
+        db.execute(insert, [role, status, AT]).unwrap();
+        for (kind, on, status, params) in operations {
+            count += 1;
+            let mut params: serde_json::Value = serde_json::from_str(params).unwrap();
+            if *kind != "node.add" {
+                params["role"] = serde_json::json!(role);
+            }
+            db.execute(
+                "INSERT INTO operations (id, node, kind, params, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                [
+                    format!("op-{count}"),
+                    (*on).to_owned(),
+                    (*kind).to_owned(),
+                    params.to_string(),
+                    (*status).to_owned(),
+                    format!("2026-12-19 00:00:{count:02}+00:00"),
+                ],
+            )
+            .unwrap();
+        }
+    }
+    drop(db);
+    start(&path).unwrap();
+    let served = texts(
+        &open(&path),
+        "SELECT role FROM node_roles_served ORDER BY role",
+    );
+    let mut expected: Vec<&str> = roles.iter().filter(|r| r.2).map(|r| r.0).collect();
+    expected.sort_unstable();
+    assert_eq!(served, expected);
+}
+
 /// Every row of every table, and every index, view and trigger.
 fn contents(db: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();

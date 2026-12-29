@@ -482,3 +482,62 @@ async fn a_create_opens_the_path_to_its_databases_first(app: Application) {
     refresh(&s, None).await;
     assert_eq!(admitted(&s), Vec::<String>::new());
 }
+
+/// Another Instance of the node uses the database already, so the path is on record. An operator's deny in front of it stops
+/// a new Instance all the same. Without one the database's node has nothing to confirm and can be away.
+#[laravel::test(app = app::<5>)]
+async fn a_create_stops_at_a_deny_in_front_of_a_path_on_record(app: Application) {
+    let s = state(&app).await;
+    let id = fleet(&s).await;
+    let now = Utc::now();
+    db::set_role("web", "app-dev", "active", now).await.unwrap();
+    let done = change(&s, Method::PUT, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s, None).await;
+    crate::api::instances::tests::project(&s, "blog", "laravel-app").await;
+    let create = async || {
+        let body =
+            json!({"project": "blog", "node": "web", "name": "default", "databases": ["shop"]});
+        let (status, res) = call(&s, Method::POST, "/api/v1/instances", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        finished(&s, res["data"]["id"].as_str().unwrap()).await
+    };
+    let rule = db::firewall::NewRule {
+        node: "data",
+        action: "deny",
+        port: "5000:6000",
+        protocol: "any",
+        source: "10.44.0.8/29",
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, now).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    // The node takes the rule and stays settled on what the Hub wants.
+    orbit_hub_core::firewall::snapshot::deliver(&s, "data")
+        .await
+        .unwrap();
+    let done = create().await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert!(positions(&s, action::INSTANCE_CREATE).is_empty());
+
+    db::firewall::delete(deny).await.unwrap();
+    orbit_hub_core::firewall::snapshot::deliver(&s, "data")
+        .await
+        .unwrap();
+    let project = db::projects::get_project("blog").await.unwrap().unwrap().id;
+    let failed = idb::by_name(project, "default").await.unwrap().unwrap();
+    db::sql("DELETE FROM instances WHERE id = ?1")
+        .unwrap()
+        .bind(failed.id)
+        .statement()
+        .await
+        .unwrap();
+    s.presence.forget("data");
+    create().await;
+    assert_eq!(positions(&s, action::INSTANCE_CREATE).len(), 1);
+}

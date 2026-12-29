@@ -3912,6 +3912,67 @@ fn position(
         .unwrap_or_else(|| panic!("{node} {kind}: {orders:?}"))
 }
 
+/// A public Route whose creation failed is on no Caddy. It moves with a development Instance and opens nothing, on neither
+/// node. The same Route once it serves opens the destination before the import.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_failed_public_route_opens_nothing_when_its_instance_moves(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    for (node, host) in [("a", "10.44.0.21"), ("b", "10.44.0.22")] {
+        dev_node(node, host, true).await;
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        db::access::set_address(node, Some(host)).await.unwrap();
+        agent.keep_firewall(node, fake::Node::default());
+        fake::announce_strict(&s, node).await;
+    }
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let now = Utc::now();
+    let route = db::routes::NewRoute {
+        domain: "shop.example.test".into(),
+        node: "a".into(),
+        publication: "public".into(),
+        upstream: None,
+        instance_id: Some(id),
+        web_root: None,
+    };
+    let route = db::routes::insert(&route, now).await.unwrap().unwrap();
+    db::routes::set_status(route, "failed", now).await.unwrap();
+    refresh(&s, None).await;
+    let transfer = async |to: &str| {
+        let before = agent.runs().len();
+        let uri = format!("/api/v1/instances/{id}/transfer");
+        let (status, res) = post(&s, &uri, Some(json!({"node": to}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        refresh(&s, None).await;
+        agent.runs().split_off(before)
+    };
+    let public = |run: &crate::bus::fake::Run| {
+        run.kind == action::FIREWALL_APPLY && run.params["snapshot"].to_string().contains("-wan")
+    };
+    let ran = transfer("b").await;
+    assert!(!ran.iter().any(public));
+
+    let moved = db::routes::get(route).await.unwrap().unwrap();
+    assert_eq!(
+        (moved.node.as_str(), moved.status.as_str()),
+        ("b", "failed")
+    );
+    db::routes::set_status(route, "active", now).await.unwrap();
+    refresh(&s, None).await;
+    let ran = transfer("a").await;
+    let opened = ran.iter().position(|run| run.node == "a" && public(run));
+    let imported = ran
+        .iter()
+        .position(|run| run.kind == action::INSTANCE_TRANSFER_IMPORT);
+    assert!(opened.unwrap() < imported.unwrap());
+}
+
 /// The first public Route a strict node is to serve itself: it opens its web ports to everyone before anything moves there,
 /// and the former node keeps its own until its Caddy let go.
 #[laravel::test(app = production_transfer_app)]

@@ -60,6 +60,11 @@ pub struct Opening {
 }
 
 impl Opening {
+    /// Whether it leads to another node. What a node has of itself it reaches without its own firewall.
+    pub(super) fn leaves(&self) -> bool {
+        self.consumer.as_ref() != Some(&self.node)
+    }
+
     /// Whether `other` is the same port, whoever uses it.
     fn is_port_of(&self, other: &Self) -> bool {
         let key = |o: &Self| {
@@ -456,8 +461,7 @@ impl Records {
         let mut ports: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
         let kinds = RECORDED.into_iter().chain([held as Kind]);
         for (opening, reason) in kinds.flat_map(|kind| kind(self, node)) {
-            // A node needs no opening for itself.
-            if opening.consumer.as_ref() != Some(&node.name) {
+            if opening.leaves() {
                 ports
                     .entry(opening.name())
                     .or_default()
@@ -535,13 +539,13 @@ impl Records {
         hub.into_iter().chain(granted)
     }
 
-    /// Whether the services of `role` run on `node`, or are about to. A role that is `pending` or `removing` has a running
-    /// Operation, which ends that. One that `failed` counts when it was active before: its removal failed, or an install
-    /// over it did, and what ran may still run. One whose first install failed never served. The Hub's own host holds the
-    /// Hub's role whether or not it is recorded.
+    /// Whether the services of `role` run on `node`, or are about to. A `pending` role has a running Operation, which ends
+    /// that. One that is `removing` or `failed` counts when it was active before: what ran may still run. One whose first
+    /// install failed never served, also while it is removed. The Hub's own host holds the Hub's role whether or not it is
+    /// recorded.
     fn holds(&self, node: &Node, role: &str) -> bool {
         let served = |held: &db::Role| {
-            held.status != "failed"
+            !["removing", "failed"].contains(&held.status.as_str())
                 || self
                     .served
                     .contains(&(node.name.clone(), held.role.clone()))
@@ -706,7 +710,25 @@ impl Records {
             .collect()
     }
 
+    /// The way to an `upstream` on another node whose port no Process publishes. No record gives it, so nothing opens it for
+    /// the Route: another exposure or an operator's rule has to be there.
+    pub(super) fn unrecorded_upstream(&self, route_node: &str, upstream: &str) -> Option<Opening> {
+        let (opening, process) = self.reached(route_node, upstream)?;
+        process.is_none().then_some(opening)
+    }
+
     fn proxied<'a>(&'a self, route_node: &str, upstream: &str) -> Option<(Opening, &'a str)> {
+        let (opening, process) = self.reached(route_node, upstream)?;
+        Some((opening, process?))
+    }
+
+    /// The connection from the node of a Route to an `upstream` at the address of a node, and the Process that publishes
+    /// its port.
+    fn reached<'a>(
+        &'a self,
+        route_node: &str,
+        upstream: &str,
+    ) -> Option<(Opening, Option<&'a str>)> {
         let url: url::Url = upstream.parse().ok()?;
         let host: Ipv4Addr = url.host_str()?.parse().ok()?;
         let port = url.port_or_known_default()?;
@@ -720,19 +742,23 @@ impl Records {
             published.node == node.name
                 && published.port == port
                 && (published.address == host || published.address.is_unspecified())
-        })?;
-        Some((
-            Opening {
-                node: node.name.clone(),
-                consumer: Some(route_node.to_owned()),
-                service: PROCESS.into(),
-                zone: Self::zone(node, &at),
-                port,
-                protocol: Protocol::Tcp,
-                path: Path::Docker,
-                at: Some(host.into()),
+        });
+        let opening = Opening {
+            node: node.name.clone(),
+            consumer: Some(route_node.to_owned()),
+            service: PROCESS.into(),
+            zone: Self::zone(node, &at),
+            port,
+            protocol: Protocol::Tcp,
+            path: match published {
+                Some(_) => Path::Docker,
+                None => Path::Host,
             },
-            &published.process,
+            at: Some(host.into()),
+        };
+        Some((
+            opening,
+            published.map(|published| published.process.as_str()),
         ))
     }
 

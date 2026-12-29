@@ -59,7 +59,7 @@ async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Js
         audit: audit.as_ref().map_err(String::as_str),
     };
     let rules = db::firewall::list(Some(&n.name)).await?;
-    let mut out = preview::of(&n, &records.derive(&n), rules, &context);
+    let mut out = preview::of(&records.derive(&n), rules, &context);
     let numbered = &n.firewall;
     let applied = reported.as_ref().and_then(|f| f.applied);
     out["node"] = json!(n.name);

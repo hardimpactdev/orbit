@@ -30,7 +30,7 @@ sequenceDiagram
     %%> - Conn Server, `3773` TCP and UDP: from the nodes in `accessible_by`
     %%> - extensions, while they are on: exporter ports for Prometheus and the Hub, the AI router's port for the nodes that send it requests and the Hub
     %%> - the paths a running Operation holds, and those of an attachment that failed after it may have written the Instance's environment
-    %%> - a role that is being added or removed counts; one that `failed` counts only when it was active before
+    %%> - a role that is being added counts; one that is being removed or `failed` counts only when it was active before
     %%> - a node on its way out is in no set; a port nobody could use is left out
     GW->>N: Read the audit<br/>firewall.audit
     alt the agent answers
@@ -50,7 +50,7 @@ sequenceDiagram
     Note over GW: Compare rules and exposures<br/>widens · blocks
     %%> What it does:
     %%> - for each rule the node holds, names the exposures it opens to others or keeps consumers out of; a rule behind one that decides already does neither
-    %%> - a rule knows no interface: an allow for a public network widens a private web port to the internet, unless another exposure admits that network already
+    %%> - a rule knows no interface: an allow for a public network widens a private web port to the internet, unless exposures or earlier rules decide for all of that network already
     %%> - lists the rules that failed or are not finished on their own
     GW-->>C: 200 access · admin · exposures<br/>rules · unfinished rules · closed flows
     %%> Result:

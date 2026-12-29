@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use orbit_proto::firewall::Snapshot;
 use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
 use orbit_proto::rpc;
 use serde_json::Value;
@@ -36,21 +37,29 @@ pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobErr
     open_beside(state, openings, Vec::new(), &records).await
 }
 
-/// [`open`], and waits as well for the paths that `records` gave already, unless their node settled on those records: it
-/// may have yet to hear of one. A path that was in use before needs nothing of its node, which can be away.
-pub(crate) async fn open_beside(
+/// [`open`], and checks as well the paths in `recorded`, which the Operation uses and does not open: those that `records`
+/// gave already, and those that something else has to give. A node that settled on `records` is judged by the snapshot it
+/// holds and can be away. Any other one may have yet to hear of them, so they wait for it.
+async fn open_beside(
     state: &AppState,
     openings: Vec<Opening>,
     recorded: Vec<Opening>,
     records: &Records,
 ) -> Result<(), JobError> {
-    let mut recorded = recorded;
-    recorded.retain(|opening| {
-        records
-            .node(&opening.node)
-            .is_none_or(|node| !snapshot::settled_on(state, node, records))
-    });
-    let nodes = openings.iter().chain(&recorded);
+    let openings: Vec<Opening> = openings.into_iter().filter(Opening::leaves).collect();
+    let (settled, waits): (Vec<Opening>, Vec<Opening>) = recorded
+        .into_iter()
+        .filter(Opening::leaves)
+        .partition(|opening| {
+            let node = records.node(&opening.node);
+            node.is_some_and(|node| snapshot::settled_on(state, node, records))
+        });
+    for node in strict(settled.iter().map(|opening| opening.node.as_str())).await? {
+        let held = snapshot::held_by(state, &node).await?;
+        let needed: Vec<&Opening> = settled.iter().collect();
+        judge(records, &node, &held, &needed)?;
+    }
+    let nodes = openings.iter().chain(&waits);
     let strict = strict(nodes.map(|opening| opening.node.as_str())).await?;
     match operations::running_operation() {
         _ if openings.is_empty() => {}
@@ -69,7 +78,7 @@ pub(crate) async fn open_beside(
         return Ok(());
     }
     let records = Records::load(state, None).await?;
-    let needed: Vec<&Opening> = openings.iter().chain(&recorded).collect();
+    let needed: Vec<&Opening> = openings.iter().chain(&waits).collect();
     for node in &strict {
         confirm(state, &records, node, &needed).await?;
     }
@@ -79,6 +88,7 @@ pub(crate) async fn open_beside(
 /// Keeps `openings` that are in use until the running Operation ended, whatever its records say by then. Nothing new is
 /// used, so nothing waits for their nodes.
 async fn keep(openings: Vec<Opening>) -> Result<(), JobError> {
+    let openings: Vec<Opening> = openings.into_iter().filter(Opening::leaves).collect();
     match operations::running_operation() {
         Some(operation) => held_paths::hold(operation, &openings)
             .await
@@ -115,10 +125,11 @@ pub async fn open_route(
 ) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
     let mut openings = upstream.map_or_else(Vec::new, |url| records.upstream(node, url));
+    let unrecorded = upstream.and_then(|url| records.unrecorded_upstream(node, url));
     if public && let Some(node) = records.node(node) {
         openings.extend(super::exposures::public_web(&records, node));
     }
-    open(state, openings).await
+    open_beside(state, openings, unrecorded.into_iter().collect(), &records).await
 }
 
 /// Opens the way from both ends of a relocation to the `upstreams` of the Routes that move with it, and the web ports of
@@ -138,16 +149,18 @@ pub async fn open_moving_routes(
         let upstreams = upstreams.iter();
         upstreams
             .flat_map(|upstream| records.upstream(end, upstream))
-            // An upstream on the end itself is reached there without the firewall.
-            .filter(|opening| opening.node != end)
             .collect()
     };
     keep(from_end(from)).await?;
     let mut openings = from_end(to);
+    let unrecorded = upstreams
+        .iter()
+        .filter_map(|upstream| records.unrecorded_upstream(to, upstream))
+        .collect();
     if let Some(node) = records.node(to) {
         openings.extend(super::exposures::public_web(&records, node));
     }
-    open(state, openings).await
+    open_beside(state, openings, unrecorded, &records).await
 }
 
 /// Opens the web ports of `to` from everywhere, before a public Route that `from` serves itself moves there, and keeps
@@ -294,24 +307,35 @@ async fn confirm(
     node: &str,
     needed: &[&Opening],
 ) -> Result<(), JobError> {
-    let not_open = |why: String| {
-        JobError::coded(
-            NOT_OPEN,
-            format_args!("node {node} has strict access and did not open the path: {why}"),
-        )
-    };
     let snapshot = snapshot::confirm(state, node).await.map_err(|error| {
         if error.code() == rpc::CANCELLED {
             return error;
         }
-        not_open(format!("{} ({error})", error.code()))
+        not_open(node, &format!("{} ({error})", error.code()))
     })?;
+    judge(records, node, &snapshot, needed)
+}
+
+fn not_open(node: &str, why: &str) -> JobError {
+    JobError::coded(
+        NOT_OPEN,
+        format_args!("node {node} has strict access and did not open the path: {why}"),
+    )
+}
+
+/// Checks that the `snapshot` the strict `node` holds lets every one of the `needed` connections to it through.
+fn judge(
+    records: &Records,
+    node: &str,
+    snapshot: &Snapshot,
+    needed: &[&Opening],
+) -> Result<(), JobError> {
     for opening in needed.iter().filter(|opening| opening.node == node) {
         let own = records.own_address(opening);
         records
             .sources(opening)
-            .and_then(|sources| admission::admits(&snapshot, opening, &sources, own))
-            .map_err(not_open)?;
+            .and_then(|sources| admission::admits(snapshot, opening, &sources, own))
+            .map_err(|why| not_open(node, &why))?;
     }
     Ok(())
 }

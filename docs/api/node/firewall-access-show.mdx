@@ -63,7 +63,7 @@ Each entry of `closed_flows.items` needs an explanation or a [firewall rule](/ap
 | Metrics exporters | The node that runs Prometheus, and the Hub. |
 | AI router | The nodes that send it model requests, and the Hub. |
 
-A role that is being added counts already, and one that failed counts only when it was active before.
+A role that is being added counts already. One that failed or is being removed counts only when it was active before.
 
 A rule names nodes, not Instances: all Instances on a node share its address. An Instance's own network access and the login of each service still apply.
 
@@ -73,7 +73,7 @@ A rule names nodes, not Instances: all Instances on a node share its address. An
 
 ## Your firewall rules
 
-`rules` holds the rules the node has, in the order it checks them. A rule `widens` an exposure when it lets others reach the port too. Rules name no interface, so an allow for a public network opens a private web port to the internet. A rule `blocks` an exposure when it keeps consumers out. A deny comes before every exposure, so a `blocks` is worth a look before the node becomes strict. A rule that changes no exposure has no effects; an allow for another port still opens that one.
+`rules` holds the rules the node has, in the order it checks them. A rule `widens` an exposure when it lets others reach the port too. Rules name no interface, so an allow for a public network opens a private web port to the internet. A rule `blocks` an exposure when it keeps consumers out. A deny comes before every exposure, so a `blocks` is worth a look before the node becomes strict. A rule has no effect on a port when earlier rules, or the exposures themselves, decide for its whole source already. A rule that changes no exposure has no effects; an allow for another port still opens that one.
 
 `unfinished_rules` holds the rules that failed or are still being changed. `on_node` says whether the node holds them now.
 

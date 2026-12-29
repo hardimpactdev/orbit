@@ -67,6 +67,7 @@ sequenceDiagram
       G->>G: Update affected Instance connections
     else ingress
       G->>G: Open each Node Process behind the moving Routes to the target as well, and the target's web ports to everyone, a node with strict access has to report it first (firewall.path_not_open)
+      %%> An upstream port on another node with strict access that no Node Process publishes needs an operator rule or another exposure, otherwise the relocation fails the same way.
       T->>T: Stage public proxy Routes in Caddy
       T->>T: Verify public HTTPS reaches this Node
       T-->>G: Routes ready

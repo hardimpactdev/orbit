@@ -9,17 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use orbit_proto::BUS_ROLE;
-use orbit_proto::firewall::BUS_PORT;
+use ipnet::IpNet;
 use orbit_proto::firewall::audit::{Audit, Flow, FlowPath, Protocol, Status};
-use orbit_proto::firewall::exposure::{Destination, Exposure, Source, Zone};
+use orbit_proto::firewall::exposure::{Destination, Source, Zone};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::admission::{matches, on_port, within};
+use super::admission::{matches, on_port};
 use super::exposures::{Declared, Derived};
 use super::ordered;
-use crate::db::Node;
 use crate::db::firewall::{Rule, status};
 
 /// What a preview needs beside the records it is about.
@@ -47,9 +45,9 @@ pub enum Effect {
     Blocks,
 }
 
-/// The preview of `node` without what identifies it. `rules` are all rules on record.
+/// The preview of a node without what identifies it. `rules` are all rules on record.
 #[must_use]
-pub fn of(node: &Node, derived: &Derived, rules: Vec<Rule>, context: &Context<'_>) -> Value {
+pub fn of(derived: &Derived, rules: Vec<Rule>, context: &Context<'_>) -> Value {
     let rules = ordered(rules);
     let held: Vec<&Rule> = rules
         .iter()
@@ -73,7 +71,7 @@ pub fn of(node: &Node, derived: &Derived, rules: Vec<Rule>, context: &Context<'_
                 "on_node": rule.held,
             }))
             .collect::<Vec<_>>(),
-        "closed_flows": closed(node, derived, &held, context),
+        "closed_flows": closed(derived, &held, context),
     })
 }
 
@@ -120,7 +118,7 @@ fn operator_rule(rule: &Rule, held: &[&Rule], derived: &Derived, network: &str) 
 }
 
 /// What `rule`, at its place among the rules the node `held`, does to an exposure; none when it leaves it as it is.
-/// `every` has all exposures of the node: a rule adds nothing to what another one of them admits already.
+/// `every` has all exposures of the node: a rule adds nothing to what they admit already.
 fn effect(
     rule: &Rule,
     held: &[&Rule],
@@ -128,72 +126,109 @@ fn effect(
     every: &[Declared],
     network: &str,
 ) -> Option<Effect> {
-    let Exposure { port, protocol, .. } = declared.exposure;
-    let port = port.get();
-    if !on_port(rule, port, protocol) {
+    let of = &declared.exposure;
+    let port = of.port.get();
+    if !on_port(rule, port, of.protocol) {
         return None;
     }
-    let source = rule.source.as_str();
-    let before = || held.iter().take_while(|other| other.id != rule.id);
-    // Whether an earlier rule already decides for everyone from `source`.
-    let decided = |source: &str| before().any(|earlier| matches(*earlier, port, protocol, source));
+    let source = networks(&rule.source);
+    let network = networks(network);
+    // Whom the earlier rules decide for already, each for a part of it or for more.
+    let mut decided: Vec<IpNet> = held
+        .iter()
+        .take_while(|other| other.id != rule.id)
+        .filter(|other| on_port(**other, port, of.protocol))
+        .flat_map(|other| networks(&other.source))
+        .collect();
     if rule.action == "deny" {
         let reached = match &declared.consumers {
-            Some(consumers) => consumers
-                .values()
-                .map(IpAddr::to_string)
-                .any(|consumer| within(&consumer, source) && !decided(&consumer)),
-            None => {
-                // Only the fleet's own addresses come in on WireGuard.
-                let elsewhere = declared.exposure.zone == Zone::Wireguard
-                    && !within(source, network)
-                    && !within(network, source);
-                !elsewhere && !decided(source)
-            }
+            Some(consumers) => meet(&source, &addresses(consumers)),
+            // Only the fleet's own addresses come in on WireGuard.
+            None if of.zone == Zone::Wireguard => meet(&source, &network),
+            None => source,
         };
-        return reached.then_some(Effect::Blocks);
+        return anyone_left(&reached, &decided).then_some(Effect::Blocks);
     }
-    let everywhere = declared.consumers.is_none() && declared.exposure.zone == Zone::Wan;
-    let widens = !everywhere && !decided(source) && !covered(source, declared, every, network);
-    widens.then_some(Effect::Widens)
-}
-
-/// Whether the exposures of the port of `declared` let in everyone from `source` already, on whichever interface that
-/// comes in. A rule for it then opens nothing new.
-fn covered(source: &str, declared: &Declared, every: &[Declared], network: &str) -> bool {
-    let of = &declared.exposure;
-    let mut same = every.iter().filter(|other| {
+    if declared.consumers.is_none() && of.zone == Zone::Wan {
+        return None;
+    }
+    let mut reached = source;
+    let same = every.iter().filter(|other| {
         let e = &other.exposure;
         (e.port, e.protocol, e.path) == (of.port, of.protocol, of.path)
     });
-    // An address tells the interface only when it is of the fleet's network or a public one. A private one can be on the
-    // LAN or on any other network of the node.
-    same.any(|other| match (&other.consumers, other.exposure.zone) {
-        (Some(consumers), _) => consumers.values().any(|ip| ip.to_string() == source),
-        (None, Zone::Wireguard) => within(source, network),
-        (None, Zone::Wan) => is_public(source),
-        (None, Zone::Incus | Zone::ClusterLan) => false,
-    })
+    for other in same {
+        match (&other.consumers, other.exposure.zone) {
+            (Some(consumers), _) => decided.extend(addresses(consumers)),
+            (None, Zone::Wireguard) => decided.extend(&network),
+            // Public addresses come in from the WAN alone. A private one can be on the LAN or on any other network.
+            (None, Zone::Wan) => reached = meet(&reached, &private()),
+            (None, Zone::Incus | Zone::ClusterLan) => {}
+        }
+    }
+    anyone_left(&reached, &decided).then_some(Effect::Widens)
 }
 
-/// Whether `source` is an address or a CIDR of the public internet.
-fn is_public(source: &str) -> bool {
-    const ELSEWHERE: [&str; 10] = [
+/// The networks of a rule's source: `any` is everyone of both families.
+fn networks(source: &str) -> Vec<IpNet> {
+    let everyone = ["0.0.0.0/0", "::/0"];
+    let texts = if source == "any" {
+        &everyone[..]
+    } else {
+        &[source][..]
+    };
+    let read = |text: &&str| {
+        let net = text.parse::<IpNet>().ok();
+        net.or_else(|| Some(text.parse::<IpAddr>().ok()?.into()))
+    };
+    texts.iter().filter_map(read).map(|n| n.trunc()).collect()
+}
+
+fn addresses(consumers: &BTreeMap<String, IpAddr>) -> Vec<IpNet> {
+    consumers.values().copied().map(IpNet::from).collect()
+}
+
+/// The networks that are not on the public internet.
+fn private() -> Vec<IpNet> {
+    [
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
         "100.64.0.0/10",
         "169.254.0.0/16",
-        "127.0.0.0/8",
         "fc00::/7",
         "fe80::/10",
-        "::1",
-        "224.0.0.0/3",
-    ];
-    source != "any"
-        && !ELSEWHERE
-            .iter()
-            .any(|network| within(source, network) || within(network, source))
+    ]
+    .into_iter()
+    .flat_map(networks)
+    .collect()
+}
+
+/// What is in both. Of two networks that share an address, one holds the other.
+fn meet(a: &[IpNet], b: &[IpNet]) -> Vec<IpNet> {
+    let inner = |a: &IpNet, b: &IpNet| {
+        if a.contains(b) {
+            Some(*b)
+        } else {
+            b.contains(a).then_some(*a)
+        }
+    };
+    a.iter()
+        .flat_map(|a| b.iter().filter_map(|b| inner(a, b)))
+        .collect()
+}
+
+/// Whether `source` has an address that is in none of `taken`, also when only several of them together hold all of it.
+fn anyone_left(source: &[IpNet], taken: &[IpNet]) -> bool {
+    source.iter().any(|net| {
+        if taken.iter().any(|other| other.contains(net)) {
+            return false;
+        }
+        let inside: Vec<IpNet> = taken.iter().copied().filter(|t| net.contains(t)).collect();
+        // One of them is longer than `net`, so it has halves.
+        let halves = || net.subnets(net.prefix_len() + 1).into_iter().flatten();
+        inside.is_empty() || halves().any(|half| anyone_left(&[half], &inside))
+    })
 }
 
 /// How strict access treats a flow.
@@ -206,7 +241,7 @@ enum Fate {
 }
 
 /// The flows that a strict table would no longer admit. An audit that was not read says why, and has no list.
-fn closed(node: &Node, derived: &Derived, held: &[&Rule], context: &Context<'_>) -> Value {
+fn closed(derived: &Derived, held: &[&Rule], context: &Context<'_>) -> Value {
     let unknown = |code: &str| {
         json!({
             "status": "unknown", "error_code": code, "items": null, "complete": false,
@@ -230,7 +265,7 @@ fn closed(node: &Node, derived: &Derived, held: &[&Rule], context: &Context<'_>)
     let items: Vec<Value> = items
         .iter()
         .filter_map(|flow| {
-            let fate = fate(node, derived, held, context, audit, flow);
+            let fate = fate(derived, held, context, audit, flow);
             if fate == Fate::Stays {
                 return None;
             }
@@ -252,7 +287,6 @@ fn closed(node: &Node, derived: &Derived, held: &[&Rule], context: &Context<'_>)
 
 /// What strict access does to `flow`. One that an operator's deny already drops is none of its doing.
 fn fate(
-    node: &Node,
     derived: &Derived,
     held: &[&Rule],
     context: &Context<'_>,
@@ -266,10 +300,9 @@ fn fate(
         let admin = derived.admin.values().any(|admin| *admin == source);
         return if admin { Fate::Stays } else { Fate::Closes };
     }
-    let bus = node.roles.iter().any(|held| held.role == BUS_ROLE) && port == BUS_PORT.get();
     let admitted = audit.wireguard_ports.as_deref();
     let udp = host && protocol == Protocol::Udp;
-    if udp && (bus || admitted.is_some_and(|ports| ports.contains(&port))) {
+    if udp && admitted.is_some_and(|ports| ports.contains(&port)) {
         return Fate::Stays;
     }
     let ruled = held

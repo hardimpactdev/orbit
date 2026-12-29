@@ -709,7 +709,11 @@ async fn metrics_discovers_an_offline_agentless_exporter_and_checks_its_endpoint
 
 /// The names of the exposures `EXPORTER` holds for Metrics, with who may use each one.
 fn metrics_exposures(agent: &Agent) -> Vec<(String, Vec<String>)> {
-    let held = agent.firewall(EXPORTER, |f| f.held.clone()).unwrap();
+    metrics_exposures_on(agent, EXPORTER)
+}
+
+fn metrics_exposures_on(agent: &Agent, node: &str) -> Vec<(String, Vec<String>)> {
+    let held = agent.firewall(node, |f| f.held.clone()).unwrap();
     let ours = held.exposures.iter().filter(|e| {
         ["node-exporter", "cadvisor", "caddy-metrics"]
             .iter()
@@ -849,6 +853,62 @@ async fn metrics_exporter_enrolls_and_answers_on_a_strict_node(app: Application)
     refresh(&state, None).await;
     assert_eq!(metrics_exposures(agent), []);
     server.abort();
+}
+
+/// Prometheus reads the exporter of its own node without that node's firewall. The Hub comes from elsewhere, so its way is
+/// checked.
+#[laravel::test(app = testing_exporters)]
+async fn metrics_exporter_enrolls_on_the_strict_node_of_its_scraper(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
+
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.keep_firewall(NODE, fake::Node::default());
+    fake::announce_strict(&state, NODE).await;
+    refresh(&state, None).await;
+    let put = || {
+        let docker = json!({"mode": "docker"});
+        app.request(Method::PUT, "/api/v1/metrics/exporters/services")
+            .json(docker)
+    };
+    let hub = SERVING_IP.to_string();
+    let rule = db::firewall::NewRule {
+        node: NODE,
+        action: "deny",
+        port: "19100",
+        protocol: "tcp",
+        source: &hub,
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    let refused = accepted(&put().await);
+    let failed = outcome(&app, &refused, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = refused["id"].as_str().unwrap().parse().unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(operation.error_code.as_deref(), Some(paths::NOT_OPEN));
+
+    db::firewall::delete(deny).await.unwrap();
+    settled(&app, &accepted(&put().await), "metrics.exporter_enable").await;
+    refresh(&state, None).await;
+    let open = metrics_exposures_on(agent, NODE);
+    let names: Vec<&str> = open.iter().map(|(name, _)| name.as_str()).collect();
+    let both = [
+        "cadvisor-19102-tcp-wireguard",
+        "node-exporter-19100-tcp-wireguard",
+    ];
+    assert_eq!(names, both);
+    assert!(open.iter().all(|(_, admitted)| *admitted == [hub.clone()]));
 }
 
 #[laravel::test(app = testing_exporters)]

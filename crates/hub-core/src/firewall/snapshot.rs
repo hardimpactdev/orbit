@@ -373,7 +373,7 @@ pub(super) fn outdated(node: &db::Node, records: &Records) -> bool {
 }
 
 /// Whether `node` said that it holds the snapshot the Hub numbered last, and `records` want no other one. A path they give
-/// is then open, or an operator's rule was in front of it before.
+/// is then on the node; whether an operator's rule is in front of it, the snapshot says ([`held_by`]).
 pub(super) fn settled_on(state: &AppState, node: &db::Node, records: &Records) -> bool {
     let numbered = &node.firewall;
     let reported = state.node_states.newest(&node.name);
@@ -384,6 +384,16 @@ pub(super) fn settled_on(state: &AppState, node: &db::Node, records: &Records) -
         && !numbered.conflict
         && (reported == numbered.wanted
             || state.firewall_attempts.took(&node.name) == numbered.wanted)
+}
+
+/// What a node that [settled](settled_on) holds: the content the Hub numbered last, without that number.
+///
+/// # Errors
+///
+/// When the records do not read.
+pub(super) async fn held_by(state: &AppState, node: &str) -> Result<Snapshot, JobError> {
+    let rules = fdb::list(Some(node)).await.map_err(db_err)?;
+    content(state, node, &rules, None, None).await
 }
 
 /// Whether `node` was sent what the Hub wants and, by its own word, does not hold it, and it is time to send that again.

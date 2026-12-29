@@ -739,6 +739,11 @@ async fn a_failed_role_counts_only_when_it_was_active(app: Application) {
         db::fail_role_add(node, role, now).await.unwrap();
     }
     assert_eq!(counts().await, (0, 0));
+    // Taking away what never ran opens nothing meanwhile.
+    for (node, role) in [("edge", "ingress"), ("dev", "app-dev")] {
+        db::set_role(node, role, "removing", now).await.unwrap();
+    }
+    assert_eq!(counts().await, (0, 0));
 
     for (node, role) in [("edge", "ingress"), ("dev", "app-dev")] {
         db::set_role(node, role, "active", now).await.unwrap();

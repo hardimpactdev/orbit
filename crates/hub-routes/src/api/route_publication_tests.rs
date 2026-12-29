@@ -1906,11 +1906,12 @@ fn a_route_to_a_process_on_a_strict_node_waits_for_its_firewall() {
             assert_eq!(status, StatusCode::ACCEPTED, "{res}");
             finished(&s, res["data"]["id"].as_str().unwrap()).await
         };
-        let create = |domain: &str| {
-            let body =
-                json!({"domain": domain, "node": "edge", "upstream": "http://10.44.0.10:3000"});
+        let proxy = |domain: &str, node: &str, port: u16| {
+            let upstream = format!("http://10.44.0.10:{port}");
+            let body = json!({"domain": domain, "node": node, "upstream": upstream});
             change(Method::POST, "/api/v1/routes".into(), body)
         };
+        let create = |domain: &str| proxy(domain, "edge", 3000);
 
         fails(Some("firewall.apply_failed"));
         let done = create("one.orbit").await;
@@ -1928,14 +1929,32 @@ fn a_route_to_a_process_on_a_strict_node_waits_for_its_firewall() {
             source: "10.44.0.11",
             label: None,
         };
-        let deny = db::firewall::insert(&rule, now).await.unwrap();
-        let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
-        let held = db::sql(hold).unwrap().bind(deny).statement().await;
-        held.unwrap();
+        let hold = async |rule: &db::firewall::NewRule<'_>| {
+            let id = db::firewall::insert(rule, now).await.unwrap();
+            let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+            let held = db::sql(hold).unwrap().bind(id).statement().await;
+            held.unwrap();
+            id
+        };
+        let deny = hold(&rule).await;
         let done = create("denied.orbit").await;
         assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
         assert_eq!(sent(), 0);
         db::firewall::delete(deny).await.unwrap();
+
+        // No Process publishes this port, so nothing opens it. An operator's rule can.
+        let done = proxy("unknown.orbit", "edge", 9000).await;
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert_eq!(sent(), 0);
+        let allow = db::firewall::NewRule {
+            action: "allow",
+            port: "9000",
+            ..rule
+        };
+        let allow = hold(&allow).await;
+        let done = proxy("known.orbit", "edge", 9000).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        db::firewall::delete(allow).await.unwrap();
 
         let done = create("two.orbit").await;
         assert_eq!(done["status"], "succeeded", "{done}");
@@ -1955,5 +1974,14 @@ fn a_route_to_a_process_on_a_strict_node_waits_for_its_firewall() {
         // The former port closes once nobody uses it.
         refresh(&s, None).await;
         assert_eq!(open(), ["process-7700-tcp-wireguard-docker"]);
+
+        // A proxy on the node itself does not pass its firewall.
+        db::set_role("services", "app-prod", "active", now)
+            .await
+            .unwrap();
+        let done = proxy("own.orbit", "services", 3000).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        refresh(&s, None).await;
+        assert!(!open().iter().any(|name| name.starts_with("process-3000")));
     }));
 }
