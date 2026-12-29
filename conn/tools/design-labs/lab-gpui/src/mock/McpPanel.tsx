@@ -57,7 +57,9 @@ import {
   type Pair,
   type Transport,
 } from "./mcpFixture";
+import { TextBox } from "./TextBox";
 import "./DataSyntax.css";
+import "./NameValueRows.css";
 import "./McpPanel.css";
 
 type Section = Catalog | "Log" | "Server";
@@ -367,90 +369,109 @@ function Result({ result, failed, children }: { result: Exchange | undefined; fa
   );
 }
 
-function FieldInput({
+function ArgumentValue({
   field,
   value,
   onChange,
+  ...described
 }: {
   field: McpField;
   value: string;
   onChange: (value: string) => void;
+  "aria-invalid": boolean;
+  "aria-describedby": string | undefined;
 }) {
+  const props = { "aria-label": field.name, "aria-description": field.description ?? undefined, ...described };
   switch (field.type) {
     case "boolean":
       return (
-        <Checkbox
-          checked={value === "true"}
-          onChange={(event) => onChange(String(event.target.checked))}
-          aria-label={field.name}
-        />
+        <Checkbox {...props} checked={value === "true"} onChange={(event) => onChange(String(event.target.checked))} />
       );
     case "enum":
       return (
-        <select
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          aria-label={field.name}
-        >
-          <option value="" disabled>
-            Choose…
-          </option>
-          {field.options.map((option) => (
-            <option key={option}>{option}</option>
-          ))}
-        </select>
+        <span className="mcp-choice">
+          <Menu
+            label={field.name}
+            align="start"
+            entries={field.options.map((option) => ({
+              label: option,
+              checked: option === value,
+              run: () => onChange(option),
+            }))}
+          >
+            {(opener) => (
+              <button type="button" {...props} data-empty={!value || undefined} {...opener}>
+                <span>{value || "Choose…"}</span>
+                <Icon name="chevron-down" />
+              </button>
+            )}
+          </Menu>
+        </span>
       );
     case "json":
       return (
         <textarea
+          {...props}
+          className="panel-bar-scroller"
           value={value}
           onChange={(event) => onChange(event.target.value)}
           placeholder="{}"
-          aria-label={field.name}
           spellCheck={false}
-          rows={3}
         />
       );
     default:
       return (
         <input
+          {...props}
+          type="text"
           value={value}
           onChange={(event) => onChange(event.target.value)}
           inputMode={field.type === "string" ? undefined : "decimal"}
-          aria-label={field.name}
+          autoComplete="off"
           spellCheck={false}
         />
       );
   }
 }
 
-function FieldsForm({
-  fields,
-  values,
+/** One argument in a container, as a header of a request is: its name and type, then its value. What is wrong
+ *  with it stands under it. */
+function Argument({
+  field,
+  value,
+  error,
   onChange,
 }: {
-  fields: readonly McpField[];
-  values: Readonly<Record<string, string>>;
-  onChange: (values: Record<string, string>) => void;
+  field: McpField;
+  value: string;
+  error: string | undefined;
+  onChange: (value: string) => void;
 }) {
+  const id = useId();
+  // A label would open the menu of a choice again as it closes
+  const Box = field.type === "enum" ? "div" : "label";
   return (
-    <div className="mcp-fields-form">
-      {fields.map((field) => (
-        <label key={field.name}>
-          <span className="mcp-field-label">
-            <span className="mcp-field-name" data-tip={field.description ?? undefined}>
-              <code>{field.name}</code>
-              {field.required && <span className="mcp-required">*</span>}
-            </span>
-            <span>{field.type}</span>
-          </span>
-          <FieldInput
-            field={field}
-            value={values[field.name] ?? field.defaultText}
-            onChange={(value) => onChange({ ...values, [field.name]: value })}
-          />
-        </label>
-      ))}
+    <div className="mcp-argument" data-invalid={!!error || undefined}>
+      <Box className="panel-bar-group name-value-row mcp-argument-box" data-tall={field.type === "json" || undefined}>
+        <span className="mcp-argument-name" data-tip={field.description ?? undefined}>
+          <code>{field.name}</code>
+          {field.required && <span className="mcp-required">*</span>}
+          <small>{field.type}</small>
+        </span>
+        <PanelBarDivider />
+        <ArgumentValue
+          field={field}
+          value={value}
+          onChange={onChange}
+          aria-invalid={!!error}
+          aria-describedby={error ? id : undefined}
+        />
+      </Box>
+      {error && (
+        <p id={id} role="alert">
+          {error}
+        </p>
+      )}
     </div>
   );
 }
@@ -578,8 +599,8 @@ function Item({
   const form = useId();
   const fields = fieldsFromSchema(schemaOf(item));
   const [calling, setCalling] = useState(false);
-  const editor = useId();
-  const [error, setError] = useState("");
+  /** What is wrong, and with which argument, if it is about one. */
+  const [error, setError] = useState<{ text: string; field?: string } | null>(null);
   const [text, setText] = useState<string | null>(null);
   const [held, setHeld] = useState<Record<string, string>>({});
   const timer = useRef(0);
@@ -591,11 +612,11 @@ function Item({
   latest.current = server;
 
   const setValues = (next: Record<string, string>) => {
-    setError("");
+    setError(null);
     change({ values: { ...server.values, [key]: next } });
   };
   function toggleEditor() {
-    setError("");
+    setError(null);
     if (text === null) {
       const next = toJson(fields, values);
       setText(next.text);
@@ -603,7 +624,7 @@ function Item({
       return;
     }
     const args = fromJson(text);
-    if (!args) return setError(NOT_AN_OBJECT);
+    if (!args) return setError({ text: NOT_AN_OBJECT });
     setValues({
       ...Object.fromEntries(
         fields.map(({ name, type }) => [
@@ -622,17 +643,20 @@ function Item({
     let args: Record<string, unknown> | undefined;
     if (text !== null) {
       args = fromJson(text);
-      if (!args) return setError(NOT_AN_OBJECT);
-      if (Object.keys(held).length) return setError(`Fix or discard the unfinished values first: ${Object.keys(held).join(", ")}.`);
+      if (!args) return setError({ text: NOT_AN_OBJECT });
+      if (Object.keys(held).length) return setError({ text: `Fix or discard the unfinished values first: ${Object.keys(held).join(", ")}.` });
     } else {
       const missing = fields.find((field) => field.required && !(values[field.name] ?? field.defaultText).trim());
-      if (missing) return setError(missing.name + " is required.");
-      const parsed = argumentsFromFields(fields, values);
-      if ("error" in parsed) return setError(parsed.error);
-      args = parsed.arguments;
+      if (missing) return setError({ field: missing.name, text: missing.name + " is required." });
+      args = {};
+      for (const field of fields) {
+        const parsed = argumentsFromFields([field], values);
+        if ("error" in parsed) return setError({ field: field.name, text: parsed.error });
+        Object.assign(args, parsed.arguments);
+      }
     }
     const input = item.inputSchema ? JSON.stringify(args) : item.field ? String(args[item.field.name] ?? "") : "";
-    setError("");
+    setError(null);
     setCalling(true);
     timer.current = window.setTimeout(() => {
       const next = invoke(kind, item, input);
@@ -691,18 +715,16 @@ function Item({
           >
             <div className="mcp-call-body panel-bar-scroller">
               {text !== null ? (
-                <div className="mcp-json-editor">
-                  <label htmlFor={editor}>Arguments (JSON object)</label>
-                  <textarea
-                    id={editor}
-                    rows={8}
-                    spellCheck={false}
+                <>
+                  <TextBox
+                    aria-label="Arguments (JSON object)"
                     value={text}
                     onChange={(event) => {
                       setText(event.target.value);
-                      setError("");
+                      setError(null);
                     }}
                   />
+                  {error && <Notice>{error.text}</Notice>}
                   {item.inputSchema && (
                     <details className="mcp-input-examples">
                       <summary>Input schema</summary>
@@ -711,14 +733,19 @@ function Item({
                       </pre>
                     </details>
                   )}
-                </div>
-              ) : fields.length > 0 ? (
-                <>
-                  <span className="mcp-form-title">Arguments</span>
-                  <FieldsForm fields={fields} values={values} onChange={setValues} />
                 </>
+              ) : fields.length > 0 ? (
+                fields.map((field) => (
+                  <Argument
+                    key={field.name}
+                    field={field}
+                    value={values[field.name] ?? field.defaultText}
+                    error={error?.field === field.name ? error.text : undefined}
+                    onChange={(value) => setValues({ ...values, [field.name]: value })}
+                  />
+                ))
               ) : (
-                <p>This {nouns[kind]} takes no arguments.</p>
+                <p className="name-value-empty">This {nouns[kind]} takes no arguments.</p>
               )}
               {Object.keys(held).length > 0 && (
                 <p role="status" className="mcp-field-warning">
@@ -741,7 +768,6 @@ function Item({
                   </button>
                 </div>
               ))}
-              {error && <Notice>{error}</Notice>}
             </div>
           </form>
           <Result key={key + server.seq} result={running || refused ? undefined : result} failed={!running && (!!refused || (!!result && call === "tool error"))}>

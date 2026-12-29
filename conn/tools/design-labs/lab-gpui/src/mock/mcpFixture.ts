@@ -78,6 +78,12 @@ const searchTasksSchema = {
       default: 10,
       examples: [3],
     },
+    order: {
+      type: "string",
+      description: "Which tasks come first.",
+      enum: ["newest", "oldest"],
+      default: "newest",
+    },
     include_pr: {
       type: "boolean",
       description:
@@ -358,7 +364,7 @@ function searchTasks(input: string): Exchange {
     return { method, params, error: "Search arguments must be a JSON object." };
   }
 
-  const { project, statuses, limit, include_pr } = parsed as Record<string, unknown>;
+  const { project, statuses, limit, order, include_pr } = parsed as Record<string, unknown>;
   const { limit: limitSchema, include_pr: includePrSchema } = searchTasksSchema.properties;
   if (typeof project !== "string" || !project.trim()) {
     return { method, params, error: "project is required and must be a non-empty string." };
@@ -392,7 +398,7 @@ function searchTasks(input: string): Exchange {
   }
 
   const projectName = project.trim().toLowerCase();
-  const matches = TASKS.filter(
+  const matches = (order === "oldest" ? TASKS.toReversed() : TASKS).filter(
     (task) =>
       task.project.toLowerCase() === projectName &&
       (statuses === undefined || statuses.includes(task.lane)),
