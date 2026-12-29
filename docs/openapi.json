@@ -45257,6 +45257,7 @@
           "deliveries",
           "reviews",
           "findings",
+          "unrelated_defects",
           "conversations",
           "usage"
         ],
@@ -45574,6 +45575,115 @@
                 },
                 "description": {
                   "type": "string"
+                },
+                "created_at": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "unrelated_defects": {
+            "type": "array",
+            "description": "Each defect outside the task that an accepted review reported, with its redacted report. Orbit files one Backlog task per path, symbol and `id`. Reports never affect the review. Always empty for a subtask.",
+            "items": {
+              "type": "object",
+              "required": [
+                "report_id",
+                "id",
+                "title",
+                "path",
+                "symbol",
+                "failure",
+                "reproduction",
+                "impact",
+                "handoff_id",
+                "commit",
+                "state",
+                "task_id",
+                "filed_at",
+                "attempts",
+                "next_attempt_at",
+                "error",
+                "created_at"
+              ],
+              "properties": {
+                "report_id": {
+                  "type": "integer",
+                  "description": "The report's number, which the filed task's title names."
+                },
+                "id": {
+                  "type": "string",
+                  "description": "The slug the reviewer gave the failure. With the path and symbol it identifies the defect within this task."
+                },
+                "title": {
+                  "type": "string",
+                  "description": "The reviewer's own title. The filed task has a title Orbit wrote."
+                },
+                "path": {
+                  "type": "string",
+                  "description": "The repository-relative file."
+                },
+                "symbol": {
+                  "type": "string",
+                  "description": "The function, type, key or heading in that file."
+                },
+                "failure": {
+                  "type": "string"
+                },
+                "reproduction": {
+                  "type": "string"
+                },
+                "impact": {
+                  "type": "string"
+                },
+                "handoff_id": {
+                  "type": "integer",
+                  "description": "The review that reported it."
+                },
+                "commit": {
+                  "type": "string",
+                  "description": "The reviewed commit."
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "filed",
+                    "failed"
+                  ],
+                  "description": "`failed` means the last attempt failed and Orbit tries again."
+                },
+                "task_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The Backlog task filed for this defect. Null until it is filed, and after someone deleted it."
+                },
+                "filed_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "attempts": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "How many attempts failed."
+                },
+                "next_attempt_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "When Orbit tries to file it (again)."
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The error code of the last failed attempt."
                 },
                 "created_at": {
                   "type": "string"

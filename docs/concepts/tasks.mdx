@@ -281,7 +281,20 @@ For tasks of the `orbit` Project, the brief's Proof section and each objective's
 - **The implementer** extends and runs the targeted Rust operation proofs, confirms that the filter matched tests, and fixes failures until they pass. Each delivery and repair reports the command, match count and result for every objective ID. Required native and offline checks still run. Live Bun lifecycle proofs run only on request, and deployment checks stay with their owner.
 - **The reviewer** checks that proof on the exact candidate. The prompt shows what the matching delivery claims, bounded and redacted, as untrusted claims apart from Orbit's verified observations. A required proof that failed, is missing, or was skipped, empty or stale blocks approval, and so does a weakened test or guard. Pending hosted checks, style, extra coverage and unrelated defects do not.
 
-Other Projects keep the common rules, and receipts keep the same fields.
+Other Projects keep the common rules.
+
+#### Unrelated defects in the Orbit project
+
+A reviewer of an `orbit` task can come across a real defect that the task did not cause. The review receipt takes up to five of them in `unrelated_defects`, beside an approval or a change request. Each report names an ID, title, path, symbol, failure, reproduction and impact. The ID is a slug for the failure, such as `empty-input-panic`, so two independent failures in one function are two reports. It must describe a confirmed, reproducible defect from before the change. Anything the change introduced or exposed stays a blocking finding.
+
+Once Orbit accepts the review, it files each report as its own task in the backlog of the same Project:
+
+- **The review stays independent.** Reports never affect the verdict, the findings, a repair or the merge.
+- **The task stays idle.** It has no start request, dependency, runner or command. Orbit writes its title from the report number and the reviewed task. The brief quotes the redacted report, with the reviewer's own title, as untrusted text and links the reviewed task, review handoff and commit. A person decides whether to move it to todo.
+- **One task per defect.** A later report with the same path, symbol and ID links to the task already filed for this source task, even if someone has deleted that task. The next reviewer sees the earlier reports.
+- **Failures are retried.** Orbit tries again after 1, 3, 10 and 30 minutes, then every hour. The report, its state and the last error code are in [`evidence.unrelated_defects`](/api/task/show#evidence-by-commit).
+
+A receipt with an unknown field in a report, a text over its limit or the same ID twice at one path and symbol is invalid as a whole and files nothing.
 
 #### Assumptions
 

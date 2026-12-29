@@ -151,7 +151,7 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
     let mut shown = show(&s, &task["id"]).await;
     assert_eq!(
         shown.as_object_mut().unwrap().remove("evidence").unwrap(),
-        json!({"checks": [], "deliveries": [], "reviews": [], "findings": [], "conversations": [], "usage": null})
+        json!({"checks": [], "deliveries": [], "reviews": [], "findings": [], "unrelated_defects": [], "conversations": [], "usage": null})
     );
     // A task that never published has no published revisions; the show-only list is still there.
     assert_eq!(
