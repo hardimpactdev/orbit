@@ -1,6 +1,7 @@
 //! The failures a job's redacted log excerpt names, each as a stable suite and identity. It reads the formats this
 //! repository's checks print: nextest, libtest, Conn for Mac's parallel test runner
 //! (`conn/apps/gpui/scripts/run-tests-parallel.py`), rustc, clippy, rustfmt, Python's unittest, Swift, TypeScript and Bun.
+//! For Laravel and Vite repositories it also reads Pest, PHPUnit, Vitest and the errors Vite stops on at startup.
 //! Anything else leaves the job incomplete, so nobody takes a bare exit code for an identity.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_FAILURES: usize = 64;
 /// The longest identity kept.
 const MAX_IDENTITY: usize = 240;
+/// The least a name that Pest cut to the terminal's width must still show of its test.
+const MIN_CUT_TITLE: usize = 12;
+/// How the error starts that `laravel-vite-plugin` throws when a job starts Vite's dev server.
+const HMR_IN_CI: &str = "Error: You should not run the Vite HMR server";
 /// Phrases of a GitHub or network outage while a runner fetches the repository. The 502 and 504 reasons are cut short:
 /// their full words read as a retired product name to the naming audit.
 const OUTAGES: [&str; 12] = [
@@ -79,6 +84,49 @@ struct Reader {
     python_seen: usize,
     bun_file: Option<String>,
     bun_seen: usize,
+    /// The tests Pest and PHPUnit name as failed since their last summary, as printed, and the one described now.
+    pest: BTreeSet<String>,
+    phpunit: BTreeSet<String>,
+    php: Option<(String, String)>,
+    /// The number of the last entry in PHPUnit's list of errors or failures, while such a list is read.
+    phpunit_list: Option<usize>,
+    vitest: Vitest,
+    vite: Vite,
+}
+
+/// One run of Vitest: its failures between dividers numbered from one, then its summary.
+#[derive(Default)]
+struct Vitest {
+    /// Failed tests, and the files of every failure, as printed.
+    tests: BTreeSet<String>,
+    files: BTreeSet<String>,
+    /// Whether it lists failed suites now, which its summary does not count as tests.
+    in_suites: bool,
+    /// The failures that share the error described now.
+    current: Vec<(String, String)>,
+    divider: usize,
+    /// The excerpt left out a part of the failures.
+    cut: bool,
+    summary: Option<VitestSummary>,
+}
+
+#[derive(Default)]
+struct VitestSummary {
+    files: usize,
+    tests: usize,
+    /// Errors outside every test, or leaks, which nothing here names.
+    others: bool,
+}
+
+/// An error that kept Vite or Vitest from starting.
+#[derive(Default)]
+struct Vite {
+    /// The suite whose heading announced an error that no line named yet.
+    announced: Option<&'static str>,
+    /// The configuration that did not load.
+    config: Option<String>,
+    /// The error whose stack is read now.
+    current: Option<(String, String)>,
 }
 
 /// Where [`super::excerpt_with_diagnostic_head`] left lines out.
@@ -127,9 +175,11 @@ fn runtime_thread(name: &str) -> bool {
 
 /// Reads `log`, a redacted excerpt that ends at the job's last error.
 pub(super) fn read(log: &str) -> Failures {
+    // Colors can split a credential, so it is whole for the redactor only without them.
+    let cleaned = log.lines().map(clean).collect::<Vec<_>>().join("\n");
     let mut reader = Reader::default();
-    for line in log.lines() {
-        reader.line(&clean(line));
+    for line in orbit_redact::redact_credentials(&cleaned).lines() {
+        reader.line(line);
     }
     reader.finish()
 }
@@ -145,6 +195,12 @@ impl Reader {
             self.before_gap.append(&mut self.unnamed);
             self.runner.results = None;
             self.runner.named = false;
+            self.php = None;
+            self.phpunit_list = None;
+            self.vitest.cut |= !self.vitest.files.is_empty();
+            self.vitest.current.clear();
+            self.short |= self.vite.announced.is_some();
+            self.vite = Vite::default();
             return;
         }
         if self.runner_line(line, text) {
@@ -155,15 +211,21 @@ impl Reader {
             || self.rustc_line(text)
             || self.python_line(text)
             || self.bun_line(text)
+            || self.pest_line(text)
+            || self.phpunit_line(text)
+            || self.php_location(text)
+            || self.vitest_line(text)
+            || self.vite_line(text)
         {
             return;
         }
         self.located_line(text);
     }
 
-    fn add(&mut self, suite: &str, identity: &str, file: Option<String>) {
+    fn add(&mut self, suite: &str, identity: &str, file: Option<String>) -> (String, String) {
         let key = (suite.to_owned(), bounded(identity));
-        self.found.entry(key).or_default().extend(file);
+        self.found.entry(key.clone()).or_default().extend(file);
+        key
     }
 
     fn runner_line(&mut self, line: &str, text: &str) -> bool {
@@ -557,6 +619,242 @@ impl Reader {
         false
     }
 
+    /// `FAILED  <class> > <test>   <exception>` for each failed test, then `Tests:    1 failed, 2 passed (3 assertions)`.
+    /// Laravel's `artisan test` prints PHPUnit's tests this way too.
+    fn pest_line(&mut self, text: &str) -> bool {
+        if let Some(rest) = text.strip_prefix("FAILED ")
+            && let Some((class, title)) = rest.trim_start().split_once(" > ")
+            && class_name(class)
+        {
+            // The exception stands apart, at the end of the line.
+            let title = match title.rsplit_once("  ") {
+                Some((title, exception)) if class_name(exception) => title,
+                _ => title,
+            }
+            .trim();
+            if let Some(shown) = title.strip_suffix('…') {
+                // "`<group>` → <test>": a group alone names no test.
+                let test = match shown.strip_prefix('`') {
+                    Some(group) => group.rsplit_once("` → ").map_or("", |(_, test)| test),
+                    None => shown,
+                };
+                self.short |= test.chars().count() < MIN_CUT_TITLE;
+            }
+            let test = format!("{class} > {title}");
+            self.php = Some(self.add("pest", &test, None));
+            self.pest.insert(test);
+            return true;
+        }
+        if text.starts_with("Tests:") && !text.contains(", Assertions: ") {
+            self.short |= self.pest.len() < count(text, " failed");
+            self.pest.clear();
+            self.php = None;
+            return true;
+        }
+        false
+    }
+
+    /// `There was 1 failure:`, `1) <class>::<test>` for each, then `Tests: 3, Assertions: 3, Failures: 1.`. Lists of
+    /// risky tests and warnings look the same.
+    fn phpunit_line(&mut self, text: &str) -> bool {
+        if (text.starts_with("There was ") || text.starts_with("There were "))
+            && text.ends_with(':')
+        {
+            let failed = [" error:", " errors:", " failure:", " failures:"]
+                .iter()
+                .any(|kind| text.ends_with(kind));
+            self.phpunit_list = failed.then_some(0);
+            self.php = None;
+            return true;
+        }
+        if let Some(last) = self.phpunit_list
+            && let Some((number, test)) = text.split_once(") ")
+            && number.parse() == Ok(last + 1)
+            && let test = without_data(test)
+            && let Some((class, method)) = test.split_once("::")
+            && class_name(class)
+            && !method.is_empty()
+        {
+            self.phpunit_list = Some(last + 1);
+            self.php = Some(self.add("phpunit", test, None));
+            self.phpunit.insert(test.to_owned());
+            return true;
+        }
+        if text.starts_with("Tests: ") && text.contains(", Assertions: ") {
+            let counted = value(text, " Errors: ") + value(text, " Failures: ");
+            self.short |= self.phpunit.len() < counted;
+            self.phpunit.clear();
+            self.phpunit_list = None;
+            self.php = None;
+            return true;
+        }
+        false
+    }
+
+    /// The files of the PHP failure read now: `at <file>:<line>`, `<n>   <file>:<line>` or `<file>:<line>`.
+    fn php_location(&mut self, text: &str) -> bool {
+        let Some(files) = self.php.as_ref().and_then(|key| self.found.get_mut(key)) else {
+            return false;
+        };
+        let place = text
+            .strip_prefix("at ")
+            .unwrap_or_else(|| text.trim_start_matches(|c: char| c.is_ascii_digit()))
+            .trim_start();
+        let Some(file) = located(place).filter(|file| file.ends_with(".php")) else {
+            return false;
+        };
+        if !file.starts_with("vendor/") && !file.contains("/vendor/") {
+            files.insert(file);
+        }
+        true
+    }
+
+    fn vitest_line(&mut self, text: &str) -> bool {
+        if text.starts_with("RUN  v") {
+            self.finish_vitest();
+            return true;
+        }
+        if text.starts_with('⎯') {
+            let words = text.trim_matches(['⎯', ' ']);
+            if let Some((number, _)) = words
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once('/'))
+            {
+                self.vitest.divider += 1;
+                self.vitest.cut |=
+                    number.parse() != Ok(self.vitest.divider) || self.vitest.current.is_empty();
+                self.vitest.current.clear();
+                return true;
+            }
+            self.vitest.in_suites = words.starts_with("Failed Suites ");
+            return self.vitest.in_suites || words.starts_with("Failed Tests ");
+        }
+        if let Some(rest) = text.strip_prefix("FAIL ")
+            && let Some((file, test)) = vitest_failure(rest)
+        {
+            let (label, path) = file;
+            let place = format!("{label}{path}");
+            let identity = match test {
+                Some(test) => format!("{place} > {test}"),
+                None => place.clone(),
+            };
+            let key = self.add("vitest", &identity, Some(repository_path(path)));
+            self.vitest.current.push(key);
+            self.vitest.files.insert(place);
+            if test.is_some() && !self.vitest.in_suites {
+                self.vitest.tests.insert(identity);
+            }
+            return true;
+        }
+        if text.starts_with("Test Files ") {
+            self.vitest.current.clear();
+            self.vitest.summary = Some(VitestSummary {
+                files: count(text, " failed"),
+                ..VitestSummary::default()
+            });
+            return true;
+        }
+        if let Some(summary) = &mut self.vitest.summary {
+            if text.starts_with("Tests ") {
+                summary.tests = count(text, " failed");
+                return true;
+            }
+            if text.starts_with("Errors ") || text.starts_with("Leaks ") {
+                summary.others = true;
+                return true;
+            }
+        }
+        // `❯ <function> <file>:<line>:<column>`
+        if !self.vitest.current.is_empty()
+            && let Some(frame) = text.strip_prefix("❯ ")
+        {
+            if let Some(file) = frame.rsplit(' ').next().and_then(source_file) {
+                for key in &self.vitest.current {
+                    self.found
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(file.clone());
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Compares what a run of Vitest named with what its summary counts.
+    fn finish_vitest(&mut self) {
+        let run = std::mem::take(&mut self.vitest);
+        self.short |= match run.summary {
+            Some(summary) => {
+                run.cut
+                    || summary.others
+                    || run.files.len() < summary.files
+                    || run.tests.len() < summary.tests
+            }
+            None => !run.files.is_empty(),
+        };
+    }
+
+    /// Vitest's `Startup Error`, or Vite's own words for an error before it serves or builds anything. It is the only
+    /// failure of its run, so nothing counts it.
+    fn vite_line(&mut self, text: &str) -> bool {
+        // Inside a test's failure the same words are that test's.
+        if self.php.is_some() || !self.vitest.current.is_empty() {
+            return false;
+        }
+        if let Some(path) = text.strip_prefix("failed to load config from ") {
+            self.vite.config = Some(repository_path(path));
+            return true;
+        }
+        let announced = match text {
+            "error when starting dev server:" | "error during build:" => Some("vite"),
+            _ if text.starts_with('⎯') && text.trim_matches(['⎯', ' ']) == "Startup Error" => {
+                Some("vitest")
+            }
+            _ => None,
+        };
+        if announced.is_some() {
+            self.short |= self.vite.announced.is_some();
+            self.vite.announced = announced;
+            self.vite.current = None;
+            return true;
+        }
+        if text.is_empty() {
+            self.vite.current = None;
+            return false;
+        }
+        if text.starts_with("Plugin: ") && self.vite.announced.is_some() {
+            return true;
+        }
+        let suite = self
+            .vite
+            .announced
+            .take()
+            .or_else(|| text.starts_with(HMR_IN_CI).then_some("vite"));
+        if let Some(suite) = suite {
+            if thrown(text) {
+                let config = self.vite.config.take();
+                self.vite.current = Some(self.add(suite, text, config));
+            } else {
+                self.short = true;
+            }
+            return true;
+        }
+        // `at <function> (<file>:<line>:<column>)`
+        if let Some(files) = self
+            .vite
+            .current
+            .as_ref()
+            .and_then(|key| self.found.get_mut(key))
+            && let Some(frame) = text.strip_prefix("at ")
+        {
+            let place = frame.rsplit([' ', '(']).next().unwrap_or(frame);
+            files.extend(source_file(place));
+            return true;
+        }
+        false
+    }
+
     /// `<file>:<line>:<column>: error: <text>`, `<file>(<line>,<column>): error <code>: <text>`, XCTest and Swift
     /// Testing.
     fn located_line(&mut self, text: &str) {
@@ -602,6 +900,10 @@ impl Reader {
             let package = self.crate_name.take().unwrap_or_default();
             self.name_tests(&package);
         }
+        self.finish_vitest();
+        // Failures that no summary counted, and a startup error that no line named.
+        self.short |=
+            !self.pest.is_empty() || !self.phpunit.is_empty() || self.vite.announced.is_some();
         // Errors that no `could not compile` line claimed belong to no known package.
         self.short |= !self.errors.is_empty() || self.found.len() > MAX_FAILURES;
         for ((_, identity), files) in &mut self.found {
@@ -668,6 +970,92 @@ fn clean(line: &str) -> String {
         }
     }
     text
+}
+
+/// Whether `name` is a PHP class, with or without its namespace.
+fn class_name(name: &str) -> bool {
+    let name = name.trim();
+    name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '\\')
+}
+
+/// PHPUnit's name of a test without the values of its data set, which are no part of the name and can hold anything:
+/// `test_a@admin with data ('x')`, or in older versions `test_a with data set "admin" ('x')`.
+fn without_data(test: &str) -> &str {
+    if let Some((name, _)) = test.split_once(" with data (") {
+        return name;
+    }
+    let Some(set) = test.find(" with data set ") else {
+        return test;
+    };
+    let named = if test[set..].starts_with(" with data set \"") {
+        test[set..].find("\" (").map(|end| end + 1)
+    } else {
+        test[set..].find(" (")
+    };
+    named.map_or(test, |end| &test[..set + end])
+}
+
+/// The project label and file, and the test, of `[|<project>| ]<file> > <test>` or `<file> [ <file> ]`.
+fn vitest_failure(text: &str) -> Option<((&str, &str), Option<&str>)> {
+    const SCRIPTS: [&str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"];
+    let text = text.trim();
+    let (place, rest) = match text.split_once(" > ") {
+        Some((place, test)) => (place, Some(without_attempt(test))),
+        None => (
+            text.split_once(" [ ").map_or(text, |(place, _)| place),
+            None,
+        ),
+    };
+    let start = place.rfind(' ').map_or(0, |space| space + 1);
+    let (label, file) = place.split_at(start);
+    SCRIPTS
+        .iter()
+        .any(|suffix| file.ends_with(suffix))
+        .then_some(((label, file), rest))
+}
+
+/// Vitest's name of a test without the attempts that failed, as in `(initial run)`, `(2nd retry)` or `(2 times)`.
+fn without_attempt(test: &str) -> &str {
+    match test
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+    {
+        Some((name, attempt))
+            if attempt == "initial run"
+                || [" retry", " repeat", " times", " in initial run"]
+                    .iter()
+                    .any(|end| attempt.ends_with(end)) =>
+        {
+            name
+        }
+        _ => test,
+    }
+}
+
+/// Whether `text` is a thrown error with its message, as in `TypeError: x is not a function`. A bundler's
+/// `Error: Build failed with 2 errors:` only announces others.
+fn thrown(text: &str) -> bool {
+    text.split_once(": ").is_some_and(|(kind, message)| {
+        let name = kind.split(" [").next().unwrap_or(kind);
+        name.ends_with("Error")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !message.trim().is_empty()
+            && !message.starts_with("Build failed with ")
+    })
+}
+
+/// The repository's file at `place` in a JavaScript stack. Vite runs its configuration from a bundled copy,
+/// `node_modules/.vite-temp/vite.config.ts.timestamp-<time>-<random>.mjs`.
+fn source_file(place: &str) -> Option<String> {
+    const BUNDLED: &str = "node_modules/.vite-temp/";
+    let file = located(place.strip_prefix("file://").unwrap_or(place))?;
+    if let Some((root, name)) = file.split_once(BUNDLED) {
+        return Some(format!("{root}{}", name.split(".timestamp-").next()?));
+    }
+    (!file.contains("node_modules/")).then_some(file)
 }
 
 /// A doctest's name holds its line, which moves with every edit above it.
