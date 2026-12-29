@@ -1135,18 +1135,17 @@ pub(super) fn prepare_feature(
         return Err(invalid());
     }
     let config = instance["config"].as_object_mut().ok_or_else(invalid)?;
-    prepare_feature_config(config, inner.is_some(), super::release_settings());
+    prepare_feature_config(config, inner.is_some());
     local
         .change("PUT", &path, Some(&instance), tag.as_deref(), deadline(60))
         .map_err(incus_error)?;
     Ok(())
 }
 
-fn prepare_feature_config(
-    config: &mut serde_json::Map<String, Value>,
-    nested: bool,
-    mut limits: BTreeMap<String, String>,
-) {
+/// A feature copy is a development container like any other: it gets the standard limits, whatever the node's size. A
+/// release's limits follow its host and have no part here.
+fn prepare_feature_config(config: &mut serde_json::Map<String, Value>, nested: bool) {
+    let mut limits = super::settings();
     // The stopped nested copy already has its own Project and node limits.
     if nested {
         for key in ["limits.memory", "limits.cpu"] {
