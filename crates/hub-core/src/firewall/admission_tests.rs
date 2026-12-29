@@ -28,6 +28,13 @@ fn snapshot(rules: Vec<FirewallRule>) -> Snapshot {
     snapshot
 }
 
+fn table(snapshot: Snapshot) -> Table {
+    Table {
+        snapshot,
+        ssh_ports: Some(BTreeSet::from([22])),
+    }
+}
+
 fn rule(id: u64, action: Verdict, port: &str, source: &str) -> FirewallRule {
     FirewallRule {
         id,
@@ -53,7 +60,7 @@ fn opening() -> Opening {
 
 fn judged(rules: Vec<FirewallRule>, opening: &Opening, source: [u8; 4]) -> Result<(), String> {
     admits(
-        &snapshot(rules),
+        &table(snapshot(rules)),
         opening,
         &[source.into()],
         Some(OWN.into()),
@@ -112,7 +119,7 @@ fn a_public_port_is_open_until_a_rule_denies_it_to_everyone() {
         let exposure = &mut snapshot.exposures[0];
         (exposure.zone, exposure.path) = (Zone::Wan, Path::Host);
         (exposure.source, exposure.destination) = (Source::Any, Destination::Any);
-        admits(&snapshot, &web, &[], None)
+        admits(&table(snapshot), &web, &[], None)
     };
     assert_eq!(public(vec![]), Ok(()));
     assert_eq!(
@@ -132,5 +139,55 @@ fn a_public_port_is_open_until_a_rule_denies_it_to_everyone() {
     ];
     assert!(public(behind).is_err());
     // An exposure for some is none for everyone.
-    assert!(admits(&snapshot(vec![]), &web, &[], None).is_err());
+    assert!(admits(&table(snapshot(vec![])), &web, &[], None).is_err());
+}
+
+/// The node drops SSH for everyone but the `admin` set before it looks at a rule or an exposure, on each port `sshd` has.
+#[test]
+fn every_ssh_port_is_the_admin_sets_alone() {
+    let mut held = snapshot(vec![rule(1, Verdict::Allow, "2000:4000", "any")]);
+    held.source_sets
+        .insert(ADMIN_SET.into(), BTreeSet::from([OTHER.into()]));
+    held.exposures[0].path = Path::Host;
+    held.exposures[0].port = NonZeroU16::new(2222).unwrap();
+    let table = |ports: Option<&[u16]>| Table {
+        snapshot: held.clone(),
+        ssh_ports: ports.map(|ports| ports.iter().copied().collect()),
+    };
+    let reaches = |table: &Table, port, zone, path, source: [u8; 4]| {
+        let opening = Opening {
+            port,
+            zone,
+            path,
+            ..opening()
+        };
+        admits(table, &opening, &[source.into()], Some(OWN.into()))
+    };
+    let both = table(Some(&[22, 2222]));
+    for port in [22, 2222] {
+        let refused = reaches(&both, port, Zone::Wireguard, Path::Host, EDGE);
+        assert!(refused.unwrap_err().contains("SSH"));
+        assert_eq!(
+            reaches(&both, port, Zone::Wireguard, Path::Host, OTHER),
+            Ok(())
+        );
+        assert!(reaches(&both, port, Zone::ClusterLan, Path::Host, OTHER).is_err());
+    }
+    // Any other port, and a container's, keep the usual order. So does 2222 where `sshd` does not have it.
+    assert_eq!(
+        reaches(&both, 3000, Zone::Wireguard, Path::Host, EDGE),
+        Ok(())
+    );
+    assert_eq!(
+        reaches(&both, 2222, Zone::Wireguard, Path::Docker, EDGE),
+        Ok(())
+    );
+    let one = table(Some(&[22]));
+    assert_eq!(
+        reaches(&one, 2222, Zone::Wireguard, Path::Host, EDGE),
+        Ok(())
+    );
+    // Without the node's word nobody knows.
+    let unsaid = reaches(&table(None), 3000, Zone::Wireguard, Path::Host, EDGE);
+    assert!(unsaid.unwrap_err().contains("agent"));
 }

@@ -47,6 +47,13 @@ fn mark(roles: &roles::Settings, role: &str) -> PathBuf {
     mark
 }
 
+/// The SSH ports that the node tells the Hub, in its state report and in its answer alike.
+fn ssh_ports(host: &HostFirewall<'_, &TestKernel>) -> Vec<u16> {
+    let state = host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
+    assert_eq!(host.list().unwrap().ssh_ports, state.ssh_ports);
+    state.ssh_ports.unwrap().into_iter().collect()
+}
+
 fn standing(host: &HostFirewall<'_, &TestKernel>) -> Option<Unconfirmed> {
     let state = host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
     state.unconfirmed
@@ -140,6 +147,7 @@ fn failed_role_removal_and_changed_ssh_port_stay_reverted_after_a_reboot() {
         host.repair(|| Some(PolicyMode::Enforce)).unwrap();
         assert_eq!(kernel.ruleset(), before);
         assert_eq!(standing(&host), Some(Unconfirmed::Reverted));
+        assert_eq!(ssh_ports(&host), [22], "the table's, not what `sshd` says");
     }
 }
 
@@ -489,6 +497,7 @@ fn a_failed_role_order_with_another_snapshot_waits_for_a_converge() {
             .unwrap();
         let text = orbit_firewall::format::ruleset(&kernel.ruleset());
         assert!(text.contains("tcp dport 2222 counter accept"), "{text}");
+        assert_eq!(ssh_ports(&host), [22, 2222]);
         let table = kernel.ruleset();
         assert!(opens(&table, "floor:bus") && opens(&table, "floor:role-https"));
         assert_eq!(standing(&host), Some(Unconfirmed::Reverted), "{how}");

@@ -464,8 +464,16 @@ impl Records {
     /// What `node` offers now.
     #[must_use]
     pub fn derive(&self, node: &Node) -> Derived {
+        self.derive_from(node, RECORDED.into_iter().chain([held as Kind]))
+    }
+
+    /// What `node` offers without the paths that Operations hold.
+    pub(super) fn derive_recorded(&self, node: &Node) -> Derived {
+        self.derive_from(node, RECORDED.into_iter())
+    }
+
+    fn derive_from(&self, node: &Node, kinds: impl Iterator<Item = Kind>) -> Derived {
         let mut ports: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-        let kinds = RECORDED.into_iter().chain([held as Kind]);
         for (opening, reason) in kinds.flat_map(|kind| kind(self, node)) {
             if opening.leaves() {
                 ports

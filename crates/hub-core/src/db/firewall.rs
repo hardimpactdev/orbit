@@ -54,6 +54,42 @@ pub struct Numbered {
     pub access: Access,
     /// The [`Snapshot::strict_digest`] of `wanted`. None while the node's agent takes no exposures.
     pub exposures: Option<Digest>,
+    /// What `wanted` held without the paths of running Operations.
+    pub recorded: Option<Recorded>,
+}
+
+/// The policy that a node's records alone give it. The paths that running Operations opened come and go with them, so two
+/// numbers with the same one differ in nothing that anybody decided about the node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recorded {
+    /// The digest of what every node uses: the operator rules, the transport ports and the Cluster LAN.
+    pub common: Digest,
+    /// The [`Snapshot::strict_digest`]. None while the node's agent takes no exposures.
+    pub strict: Option<Digest>,
+}
+
+impl std::fmt::Display for Recorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.common)?;
+        self.strict
+            .iter()
+            .try_for_each(|strict| write!(f, " {strict}"))
+    }
+}
+
+impl std::str::FromStr for Recorded {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        let (common, strict) = match text.split_once(' ') {
+            Some((common, strict)) => (common, Some(strict)),
+            None => (text, None),
+        };
+        Ok(Self {
+            common: common.parse()?,
+            strict: strict.map(str::parse).transpose()?,
+        })
+    }
 }
 
 /// The access a node's row names.
@@ -382,6 +418,8 @@ pub struct Beside<'a> {
     pub peer_addresses: Option<&'a BTreeSet<Ipv4Addr>>,
     /// The [`Snapshot::strict_digest`]. None while the node's agent takes no exposures.
     pub exposures: Option<Digest>,
+    /// None when nobody said.
+    pub recorded: Option<Recorded>,
 }
 
 /// [`number`], unless the row of `node` is no longer as it was `read`: a change of the LAN records can have marked it since, and a
@@ -414,6 +452,7 @@ pub async fn number(
     let Beside {
         peer_addresses,
         exposures,
+        recorded,
     } = beside;
     let revision = i64::try_from(wanted.revision)
         .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))?;
@@ -442,7 +481,8 @@ pub async fn number(
             .await?;
         sql(
             "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
-                 firewall_conflict = 0, firewall_peer_addresses = ?5, firewall_exposures = ?6
+                 firewall_conflict = 0, firewall_peer_addresses = ?5, firewall_exposures = ?6,
+                 firewall_recorded = ?7
              WHERE name = ?1",
         )?
         .bind(node)
@@ -451,6 +491,7 @@ pub async fn number(
         .bind(&change)
         .bind(&addresses)
         .bind(exposures.map(|digest| format!("{revision} {digest}")))
+        .bind(recorded.map(|recorded| format!("{revision} {recorded}")))
         .update()
         .await?;
         super::realtime::updated(super::realtime::Record::Node(node)).await

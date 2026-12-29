@@ -914,6 +914,7 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
             emergency_open: None,
             unsettled: Default::default(),
             revoking: false,
+            ssh_ports: None,
             wireguard_listen_port: NonZeroU16::new(port),
             applied: None,
         }),

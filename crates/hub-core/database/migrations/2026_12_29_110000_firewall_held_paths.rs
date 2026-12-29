@@ -1,9 +1,12 @@
 use laravel::db::Transaction;
 
-/// The paths that running Operations opened before they use them (`db::held_paths`). `consumer_node` NULL is everyone in the
-/// zone.
+/// - `firewall_held_paths`: the paths that running Operations opened before they use them (`db::held_paths`). `consumer_node`
+///   NULL is everyone in the zone.
+/// - `nodes.firewall_recorded`: the digests of the last numbered snapshot without those paths (`db::firewall::Recorded`), after
+///   the revision they are of, so a number that an earlier release gave since has none. A restore tells from it that a node is
+///   ahead of a backup by nothing but such paths.
 ///
-/// Additive only: a Hub rolled back to the previous release ignores the table. When that release ends an Operation, its paths
+/// Additive only: a Hub rolled back to the previous release ignores both. When that release ends an Operation, its paths
 /// go with the next start of a release that knows them (`db::held_paths::end_left`).
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for sql in [
@@ -19,6 +22,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             path TEXT NOT NULL
         )",
         "CREATE INDEX firewall_held_paths_operation ON firewall_held_paths (operation_id)",
+        "ALTER TABLE nodes ADD COLUMN firewall_recorded TEXT",
     ] {
         tx.query(sql).statement().await?;
     }

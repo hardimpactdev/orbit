@@ -2,6 +2,7 @@
 //! (`orbit_firewall::policy`): SSH first, for the `admin` set alone; then the operator rules in their order; then the
 //! exposures. The rules know no zone, the exposures do.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use orbit_proto::firewall::exposure::{ADMIN_SET, Destination, Path, Protocol, Source, Zone};
@@ -63,6 +64,14 @@ impl Filter for FirewallRule {
     }
 }
 
+/// The table a strict node holds.
+#[derive(Debug, Clone)]
+pub(super) struct Table {
+    pub snapshot: Snapshot,
+    /// The ports the node keeps for SSH, as it says itself: they are no part of the snapshot. None when its agent does not say.
+    pub ssh_ports: Option<BTreeSet<u16>>,
+}
+
 /// The internet and the Instance bridge speak IPv4 at least, so a rule for all of it is one for everyone.
 const EVERYONE: &str = "0.0.0.0/0";
 
@@ -103,14 +112,14 @@ fn exposed(
     })
 }
 
-/// Whether the strict table that `snapshot` gives lets a connection through `opening`, from each of `sources` or, with
+/// Whether the strict `table` lets a connection through `opening`, from each of `sources` or, with
 /// none, from everyone in its zone. `own` is the node's address there.
 ///
 /// # Errors
 ///
 /// What stops it, for the caller's error text.
 pub(super) fn admits(
-    snapshot: &Snapshot,
+    table: &Table,
     opening: &Opening,
     sources: &[IpAddr],
     own: Option<IpAddr>,
@@ -121,7 +130,15 @@ pub(super) fn admits(
     };
     let number = opening.port.to_string();
     let port = format!("{number}/{protocol}");
-    if opening.path == Path::Host && port == "22/tcp" {
+    let snapshot = &table.snapshot;
+    let ssh = if opening.path == Path::Host && opening.protocol == Protocol::Tcp {
+        let ports = table.ssh_ports.as_ref();
+        let ports = ports.ok_or("its agent does not say which ports are SSH's; update it first")?;
+        ports.contains(&opening.port)
+    } else {
+        false
+    };
+    if ssh {
         let admin = snapshot.source_sets.get(ADMIN_SET);
         let every = |ip: &IpAddr| admin.is_some_and(|admin| admin.contains(ip));
         let named = opening.zone == Zone::Wireguard && !sources.is_empty();

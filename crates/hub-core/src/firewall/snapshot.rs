@@ -40,12 +40,13 @@ use serde_json::json;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::exposures::{Fleet, Records};
+use super::admission::Table;
+use super::exposures::{Derived, Fleet, Records};
 use crate::AppState;
 use crate::db::{
     self,
     clusters::Cluster,
-    firewall::{self as fdb, Change, Ended, Outcome},
+    firewall::{self as fdb, Change, Ended, Outcome, Recorded},
 };
 use crate::locks::{Claim, Key, ResourceKind};
 use crate::operations::{
@@ -408,13 +409,21 @@ pub(super) async fn deliver_when_free(
     Ok(())
 }
 
-/// Whether the source sets and exposures that `records` give `node` differ from those the Hub numbered last. A node that
-/// waits for a rule change, or holds something this Hub never sent it, is its sender's or an operator's to bring on.
+/// Whether the source sets and exposures that `records` give `node` differ from those the Hub numbered last, or which of them
+/// Operations hold. A node that waits for a rule change, or holds something this Hub never sent it, is its sender's or an
+/// operator's to bring on.
 pub(super) fn outdated(node: &db::Node, records: &Records) -> bool {
     let numbered = &node.firewall;
-    let mut wanted = Snapshot::new(0, Vec::new(), records.transport(), Vec::new());
-    derive(&mut wanted, node, records);
-    numbered.change.is_none() && !numbered.conflict && numbered.exposures != wanted.strict_digest()
+    let digest = |derived| {
+        let mut wanted = Snapshot::new(0, Vec::new(), records.transport(), Vec::new());
+        fill(&mut wanted, node, &derived);
+        wanted.strict_digest()
+    };
+    let recorded = numbered.recorded.and_then(|recorded| recorded.strict);
+    numbered.change.is_none()
+        && !numbered.conflict
+        && (numbered.exposures != digest(records.derive(node))
+            || recorded != digest(records.derive_recorded(node)))
 }
 
 /// What `node` holds, when it settled on the revision that `records` give: it said that it applied the snapshot the Hub numbered
@@ -427,18 +436,23 @@ pub(super) async fn held_by(
     state: &AppState,
     node: &db::Node,
     records: &Records,
-) -> Result<Option<Snapshot>, JobError> {
+) -> Result<Option<Table>, JobError> {
     let numbered = &node.firewall;
     let reported = state.node_states.latest(&node.name);
-    let reported = reported.and_then(|report| report.firewall?.applied);
+    let reported = reported.and_then(|report| report.firewall);
+    let applied = reported.as_ref().and_then(|firewall| firewall.applied);
     let took = state.firewall_attempts.took(&node.name);
-    let holds = numbered.wanted.is_some() && [reported, took].contains(&numbered.wanted);
+    let holds = numbered.wanted.is_some() && [applied, took].contains(&numbered.wanted);
     if !holds || numbered.stale || numbered.conflict || numbered.change.is_some() {
         return Ok(None);
     }
     let rules = fdb::list(Some(&node.name)).await.map_err(db_err)?;
-    let content = content(state, &node.name, &rules, None, None, Some(records)).await?;
-    Ok(numbered.names(&content).then_some(content))
+    let (snapshot, _) = content(state, &node.name, &rules, None, None, Some(records)).await?;
+    let table = Table {
+        snapshot,
+        ssh_ports: reported.and_then(|firewall| firewall.ssh_ports),
+    };
+    Ok(numbered.names(&table.snapshot).then_some(table))
 }
 
 /// Whether `node` was sent what the Hub wants and, by its own word, does not hold it, and it is time to send that again.
@@ -459,12 +473,12 @@ pub(super) fn outstanding(state: &AppState, node: &db::Node) -> bool {
     numbered.change.is_none() && !numbered.conflict && !holds && due
 }
 
-/// [`deliver`], and answers the snapshot only once `node` itself said that it applied it, which is what the Hub wants now.
+/// [`deliver`], and answers the table only once `node` itself said that it applied the snapshot, which is what the Hub wants now.
 ///
 /// # Errors
 ///
 /// Why the node does not hold it, or could not be asked.
-pub(super) async fn confirm(state: &AppState, node: &str) -> Result<Snapshot, JobError> {
+pub(super) async fn confirm(state: &AppState, node: &str) -> Result<Table, JobError> {
     let queue = Queue::enter(state, node).await?;
     require_online(state, node).await?;
     let known = state.node_states.known_roles(node);
@@ -480,14 +494,18 @@ pub(super) async fn confirm(state: &AppState, node: &str) -> Result<Snapshot, Jo
             adds: None,
         };
         queue.send_alone(apply).await?;
-        if queue.ask().await?.applied != wanted {
-            return Err(JobError::coded(
-                REVISION_MISMATCH,
-                format_args!("node {node} did not apply the firewall revision the Hub sent it"),
-            ));
-        }
     }
-    Ok(snapshot)
+    let report = queue.ask().await?;
+    if report.applied != wanted {
+        return Err(JobError::coded(
+            REVISION_MISMATCH,
+            format_args!("node {node} did not apply the firewall revision the Hub sent it"),
+        ));
+    }
+    Ok(Table {
+        snapshot,
+        ssh_ports: report.ssh_ports,
+    })
 }
 
 /// [`deliver`], with the Cluster of `node` as `planned` in place of its record: opens the node to a Router before the
@@ -573,7 +591,7 @@ pub async fn current(state: &AppState, node: &db::Node) -> Result<bool, JobError
     if node.firewall.change.is_some() || rules.iter().any(|rule| rule.held.is_none()) {
         return Ok(false);
     }
-    let content = content(state, &node.name, &rules, None, None, None).await?;
+    let (content, _) = content(state, &node.name, &rules, None, None, None).await?;
     Ok(node.firewall.names(&content))
 }
 
@@ -753,7 +771,7 @@ impl<'a> Queue<'a> {
             ..change.clone()
         });
         let change = change.as_ref();
-        let mut snapshot = self.content(&rules, change, planned).await?;
+        let (mut snapshot, recorded) = self.content(&rules, change, planned).await?;
         snapshot.revision = match numbered.wanted {
             Some(wanted) if !conflict && numbered.names(&snapshot) => wanted.revision,
             wanted => {
@@ -773,10 +791,12 @@ impl<'a> Queue<'a> {
             || numbered.wanted != Some(next)
             || numbered.peer_addresses.as_ref() != addresses
             || numbered.exposures != exposures
+            || numbered.recorded != Some(recorded)
         {
             let beside = fdb::Beside {
                 peer_addresses: addresses,
                 exposures,
+                recorded: Some(recorded),
             };
             if self.records.is_some() {
                 // The node was asked meanwhile, and what changed since is not in these records.
@@ -799,7 +819,7 @@ impl<'a> Queue<'a> {
         rules: &[fdb::Rule],
         change: Option<&Change>,
         planned: Option<Cluster>,
-    ) -> Result<Snapshot, JobError> {
+    ) -> Result<(Snapshot, Recorded), JobError> {
         content(self.state, self.node, rules, change, planned, self.records).await
     }
 
@@ -811,7 +831,7 @@ impl<'a> Queue<'a> {
         change: Option<&Change>,
         planned: Option<Cluster>,
     ) -> Result<bool, JobError> {
-        let content = self.content(rules, change, planned).await?;
+        let (content, _) = self.content(rules, change, planned).await?;
         Ok(!numbered.names(&content))
     }
 
@@ -1105,6 +1125,7 @@ fn wire(rule: &fdb::Rule) -> Result<FirewallRule, JobError> {
 /// carried out, the transport ports and the node's Cluster LAN peers, with `planned` in place of that Cluster's record. An
 /// agent that can render strict access is told which access the node has, its LAN address, and the source sets and exposures
 /// that a legacy node ignores. One that keeps grants is told the addresses its peers dial. `read` is what a caller read already.
+/// Beside it, what the records alone give.
 async fn content(
     state: &AppState,
     node: &str,
@@ -1112,7 +1133,7 @@ async fn content(
     change: Option<&Change>,
     planned: Option<Cluster>,
     read: Option<&Records>,
-) -> Result<Snapshot, JobError> {
+) -> Result<(Snapshot, Recorded), JobError> {
     let rules = rules
         .iter()
         .filter(|rule| match change {
@@ -1153,20 +1174,25 @@ async fn content(
     // forgets it and reports another digest for the same revision. The port is fixed, so the `bus` node knows it anyway.
     let ports = TransportPorts { bus: None, ..ports };
     let mut snapshot = Snapshot::new(0, rules, ports, cluster_lan);
+    let mut recorded = Recorded {
+        common: snapshot.digest(),
+        strict: None,
+    };
     if let Some(records) = records
         && let Some(record) = records.node(node)
     {
-        derive(&mut snapshot, record, records);
+        fill(&mut snapshot, record, &records.derive_recorded(record));
+        recorded.strict = snapshot.strict_digest();
+        fill(&mut snapshot, record, &records.derive(record));
     }
     if known.supports(FIREWALL_GRANTS_CAPABILITY) {
         snapshot.peer_addresses = crate::bulk::peer_addresses(node, &nodes, &fleet.clusters);
     }
-    Ok(snapshot)
+    Ok((snapshot, recorded))
 }
 
-/// Fills in what only a strict node uses: its access, its LAN address, and what the Hub's records give it.
-fn derive(snapshot: &mut Snapshot, node: &db::Node, records: &Records) {
-    let derived = records.derive(node);
+/// Fills in what only a strict node uses: its access, its LAN address, and what the Hub `derived` for it.
+fn fill(snapshot: &mut Snapshot, node: &db::Node, derived: &Derived) {
     snapshot.access = Some(node.firewall.access);
     snapshot.lan_address = node.lan_ip.as_deref().and_then(crate::lan::private_host);
     snapshot.source_sets = derived.source_sets();

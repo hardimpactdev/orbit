@@ -2325,6 +2325,7 @@ mod tests {
             emergency_open: None,
             unsettled: Default::default(),
             revoking: false,
+            ssh_ports: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2364,6 +2365,7 @@ mod tests {
             emergency_open: None,
             unsettled: Default::default(),
             revoking: false,
+            ssh_ports: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2434,6 +2436,7 @@ mod tests {
                 emergency_open: None,
                 unsettled: Default::default(),
                 revoking: false,
+                ssh_ports: None,
                 wireguard_listen_port: None,
                 applied,
             });
@@ -2520,6 +2523,7 @@ mod tests {
                 emergency_open: None,
                 unsettled: Default::default(),
                 revoking: false,
+                ssh_ports: None,
                 wireguard_listen_port: None,
                 applied: None,
             });
@@ -2935,6 +2939,7 @@ mod tests {
             emergency_open: None,
             unsettled: Default::default(),
             revoking: false,
+            ssh_ports: None,
             wireguard_listen_port: None,
             applied: None,
         });

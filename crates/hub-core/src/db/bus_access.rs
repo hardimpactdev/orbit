@@ -245,6 +245,7 @@ mod tests {
             .unwrap();
         db::set_nats_key("mini", "its key").await.unwrap();
         // The later columns of the same table, so that all come back in their order.
+        run("ALTER TABLE nodes DROP COLUMN firewall_recorded").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_exposures").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_access").await;
         run("ALTER TABLE operations DROP COLUMN listeners_kept").await;

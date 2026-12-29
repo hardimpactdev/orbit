@@ -49,6 +49,10 @@ pub struct Report {
     /// The last snapshot the node applied. None from an agent that takes no snapshots, or before its first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Applied>,
+    /// The TCP ports that the table keeps for SSH: a strict one opens them to the `admin` set alone, whatever a rule or an
+    /// exposure says. None from an agent that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_ports: Option<BTreeSet<u16>>,
 }
 
 /// Allow or deny.
@@ -272,6 +276,10 @@ pub struct FirewallState {
     /// its next change or start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoking: bool,
+    /// The TCP ports that the table keeps for SSH: a strict one opens them to the `admin` set alone, whatever a rule or an
+    /// exposure says. None from an agent that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_ports: Option<BTreeSet<u16>>,
 }
 
 /// A table that the node's facts or orders ask for and the Hub has not confirmed.

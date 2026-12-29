@@ -41,6 +41,14 @@ fn way(node: &str, consumer: &str, port: u16) -> Opening {
     }
 }
 
+/// The way of `consumer` to the database server on `strict`.
+fn server(consumer: &str) -> Opening {
+    Opening {
+        service: "database".into(),
+        ..way("strict", consumer, 5432)
+    }
+}
+
 /// Runs `job` as an Operation of its own.
 async fn run<Fut>(state: &AppState, job: impl FnOnce(AppState) -> Fut) -> Operation
 where
@@ -203,6 +211,7 @@ async fn a_path_that_a_record_gives_by_then_stays_without_a_gap(app: Application
     assert_eq!(op.status, Status::Succeeded, "{op:?}");
     assert_eq!(paths().await, []);
     // The exposure is the same one, so the node gets no other revision.
+    reports(&state, "strict").await;
     let sent = orders(&state);
     refresh(&state).await;
     assert_eq!(orders(&state), sent);
@@ -261,6 +270,40 @@ async fn outside_an_operation_only_a_strict_node_refuses(app: Application) {
     keep(&state, fine()).await.unwrap();
     close("process").await.unwrap();
     assert_eq!((paths().await, orders(&state)), (vec![], sent));
+}
+
+/// Nor may it use a path that a record gives already: whether the node holds it is asked for an Operation alone.
+#[laravel::test(app = app)]
+async fn outside_an_operation_a_recorded_path_is_refused_too(app: Application) {
+    let state = fleet(&app).await;
+    let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 5432}]});
+    let shared = database("strict", 5432, "10.44.0.10", None).await;
+    let instance = instance_on("dev", "shop", "laravel-app", "active").await;
+    let attached = ddb::set_target(instance, "DB", shared, chrono::Utc::now()).await;
+    attached.unwrap();
+    // First the node has yet to hear of the path, then it holds it.
+    for settled in [false, true] {
+        if settled {
+            refresh(&state).await;
+            reports(&state, "strict").await;
+            assert_eq!(admitted(&state, "strict", DEV), [5432]);
+        }
+        let ran = state.bus.agent().unwrap().runs().len();
+        for refused in [
+            open_access(&state, "dev", &access, &[]).await,
+            open(&state, vec![server("dev")]).await,
+        ] {
+            assert_eq!(refused.unwrap_err().code(), NO_OPERATION, "{settled}");
+        }
+        assert_eq!(paths().await, []);
+        assert_eq!(state.bus.agent().unwrap().runs().len(), ran);
+    }
+    // The strict node's own containers go nowhere, and the legacy node asks for nothing.
+    open_access(&state, "strict", &access, &[]).await.unwrap();
+    database("legacy", 5432, "10.44.0.11", None).await;
+    let access = json!({"endpoints": [{"address": "10.44.0.11", "port": 5432}]});
+    open_access(&state, "dev", &access, &[]).await.unwrap();
+    assert_eq!(paths().await, []);
 }
 
 /// What a node has of itself it reaches without its firewall, and nobody waits for a node that admits everything anyway.
@@ -345,14 +388,26 @@ async fn a_recorded_path_on_a_settled_node_is_judged_while_it_is_away(app: Appli
     let instance = instance_on("dev", "shop", "laravel-app", "active").await;
     let now = chrono::Utc::now();
     ddb::set_target(instance, "DB", shared, now).await.unwrap();
+    // Through both entries, which agree.
     let uses = async |consumer: &'static str| {
-        run(&state, move |state| async move {
+        let accessed = run(&state, move |state| async move {
             let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 5432}]});
-            open_access(&state, consumer, &access, &[]).await?;
+            let used = open_access(&state, consumer, &access, &[]).await;
             assert_eq!(paths().await, []);
-            Ok(json!({}))
+            used.map(|()| json!({}))
         })
-        .await
+        .await;
+        let opened = run(&state, move |state| async move {
+            let used = open(&state, vec![server(consumer)]).await;
+            assert_eq!(paths().await, []);
+            used.map(|()| json!({}))
+        })
+        .await;
+        assert_eq!(
+            (opened.status, &opened.error),
+            (accessed.status, &accessed.error)
+        );
+        opened
     };
     // It has yet to hear of the path, so the Operation brings it the revision.
     assert_eq!(uses("dev").await.status, Status::Succeeded);
@@ -379,6 +434,34 @@ async fn a_recorded_path_on_a_settled_node_is_judged_while_it_is_away(app: Appli
     failed(&uses("dev").await, NOT_OPEN, "denies 5432/tcp");
     assert_eq!(uses("other").await.status, Status::Succeeded);
     assert_eq!(orders(&state), sent);
+}
+
+/// The node keeps each port that `sshd` has for its `admin` set, also one that an exposure and an operator open.
+#[laravel::test(app = app)]
+async fn an_ssh_port_of_the_node_is_no_open_path(app: Application) {
+    let state = fleet(&app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.firewall("strict", |f| f.ssh_ports = vec![2222]);
+    rule("strict", "allow", "2222", "any").await;
+    let opens = async |consumer: &'static str, port| {
+        run(&state, move |state| async move {
+            let opening = Opening {
+                path: Path::Host,
+                ..way("strict", consumer, port)
+            };
+            open(&state, vec![opening]).await?;
+            Ok(json!({}))
+        })
+        .await
+    };
+    failed(&opens("dev", 2222).await, NOT_OPEN, "SSH on 2222/tcp");
+    assert_eq!(paths().await, []);
+    assert_eq!(opens("dev", 2223).await.status, Status::Succeeded);
+    // A grant to the Hub makes it an administrator.
+    let now = chrono::Utc::now();
+    let granted = db::access::add_grant("dev", crate::testing::SERVING_NODE, now).await;
+    granted.unwrap();
+    assert_eq!(opens("dev", 2222).await.status, Status::Succeeded);
 }
 
 /// Lets the resumed Operation of the test below end.

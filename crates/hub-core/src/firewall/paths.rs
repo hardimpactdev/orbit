@@ -1,20 +1,20 @@
 //! Opens a new path before an Operation uses it.
 //!
-//! [`open`] records the path for the running Operation and, for each `strict` node it leads to, waits until that node said
-//! it applied the snapshot that opens it. The path ends with the Operation (`db::held_paths`); by then the Hub's records
+//! [`open`] saves a path that no record gives for the running Operation and, for each `strict` node it leads to, waits until
+//! that node said it applied the snapshot that opens it. The path ends with the Operation (`db::held_paths`); by then the Hub's records
 //! name what the Operation set up. A `legacy` node admits the path anyway, so nothing waits for it, and it gets the
 //! exposure with the next derivation. A path that ended closes with the next derivation too.
 
 use std::collections::BTreeSet;
 
-use orbit_proto::firewall::Snapshot;
 use orbit_proto::firewall::exposure::Access;
 use orbit_proto::rpc;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::admission::{self, Table};
 use super::exposures::{EndpointNode, Opening, Records};
-use super::{admission, snapshot};
+use super::snapshot;
 use crate::AppState;
 use crate::db::held_paths;
 use crate::operations::{self, JobError, db_err};
@@ -24,56 +24,59 @@ pub const NOT_OPEN: &str = "firewall.path_not_open";
 /// Something outside an Operation asked for a path to a strict node. Nothing would close it.
 pub const NO_OPERATION: &str = "firewall.path_without_operation";
 
-/// Opens `openings` for the running Operation and waits for every strict node they lead to: until it said it applied the
-/// snapshot, and only when that snapshot lets the connection through. An operator's deny comes before an exposure.
+/// Makes sure that the running Operation can use `openings`: each strict node they lead to lets the connection through, by its
+/// own word. An operator's deny comes before an exposure.
+///
+/// A path that no record gives is opened for the Operation and waits for its node to apply the snapshot with it. One that a
+/// record gives already opens nothing. A node that settled on the current records is judged by the table it holds and can be
+/// away. Any other one may have yet to hear of the path, so that waits for it too.
 ///
 /// # Errors
 ///
-/// [`NOT_OPEN`] when a strict node does not confirm it, or would still drop it. The Operation's end takes the path back.
+/// [`NOT_OPEN`] when a strict node does not confirm a path, or would still drop it. The Operation's end takes it back.
 /// [`NO_OPERATION`] outside an Operation, when one of the nodes is strict.
 pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    open_beside(state, openings, Vec::new(), &records).await
+    open_by(state, records, openings).await
 }
 
-/// [`open`], and checks as well the paths in `recorded`, which the Operation uses and does not open, because `records` give
-/// them already. A node that settled on `records` is judged by the snapshot it holds and can be away. Any other one may have
-/// yet to hear of them, so they wait for it.
-pub(crate) async fn open_beside(
+async fn open_by(
     state: &AppState,
+    records: Records,
     openings: Vec<Opening>,
-    recorded: Vec<Opening>,
-    records: &Records,
 ) -> Result<(), JobError> {
-    let operation = operation_for(records, &openings)?;
+    let operation = operation_for(&records, &openings)?;
+    let (recorded, new): (Vec<_>, Vec<_>) = openings
+        .into_iter()
+        .partition(|opening| records.opens(opening));
     let mut needed = Vec::new();
-    for name in strict(records, &recorded) {
+    for name in strict(&records, &recorded) {
         let node = records.node(&name).ok_or("a strict node is on record")?;
-        match snapshot::held_by(state, node, records).await? {
-            Some(held) => judge(records, &name, &held, &recorded)?,
+        match snapshot::held_by(state, node, &records).await? {
+            Some(table) => judge(&records, &name, &table, &recorded)?,
             None => needed.extend(recorded.iter().filter(|o| o.node == name).cloned()),
         }
     }
     // Nothing is opened, or waited for, when nobody could come through.
-    for opening in openings.iter().filter(|o| is_strict(records, o)) {
+    for opening in new.iter().filter(|o| is_strict(&records, o)) {
         let sources = records.sources(opening);
         sources.map_err(|why| not_open(&opening.node, &why))?;
     }
-    hold(records, operation, &openings).await?;
-    needed.extend(openings);
-    let nodes = strict(records, &needed);
+    hold(&records, operation, &new).await?;
+    needed.extend(new);
+    let nodes = strict(&records, &needed);
     if nodes.is_empty() {
         return Ok(());
     }
     let records = Records::load(state, None).await?;
     for node in &nodes {
-        let snapshot = snapshot::confirm(state, node).await.map_err(|error| {
+        let table = snapshot::confirm(state, node).await.map_err(|error| {
             if error.code() == rpc::CANCELLED {
                 return error;
             }
             not_open(node, &format!("{} ({error})", error.code()))
         })?;
-        judge(&records, node, &snapshot, &needed)?;
+        judge(&records, node, &table, &needed)?;
     }
     Ok(())
 }
@@ -103,11 +106,8 @@ pub async fn open_access(
     known: &[EndpointNode],
 ) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let (recorded, new) = records
-        .endpoints(consumer, access, known)
-        .into_iter()
-        .partition(|opening| records.opens(opening));
-    open_beside(state, new, recorded, &records).await
+    let openings = records.endpoints(consumer, access, known);
+    open_by(state, records, openings).await
 }
 
 /// Closes the running Operation's paths to `service` before it ends. Their nodes close them with the next derivation, or, when
@@ -171,20 +171,13 @@ fn not_open(node: &str, why: &str) -> JobError {
     )
 }
 
-/// Checks that the `snapshot` the strict `node` holds lets every one of the `needed` connections to it through.
-fn judge(
-    records: &Records,
-    node: &str,
-    snapshot: &Snapshot,
-    needed: &[Opening],
-) -> Result<(), JobError> {
+/// Checks that the `table` the strict `node` holds lets every one of the `needed` connections to it through.
+fn judge(records: &Records, node: &str, table: &Table, needed: &[Opening]) -> Result<(), JobError> {
     let to_node = needed.iter().filter(|o| o.node == node && o.leaves());
     for opening in to_node {
         records
             .sources(opening)
-            .and_then(|from| {
-                admission::admits(snapshot, opening, &from, records.own_address(opening))
-            })
+            .and_then(|from| admission::admits(table, opening, &from, records.own_address(opening)))
             .map_err(|why| not_open(node, &why))?;
     }
     Ok(())

@@ -176,6 +176,7 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     copy_fleet_rollout(&tx)?;
     copy_webhook_events(&tx)?;
     copy_nats_user(&tx)?;
+    copy_firewall_numbers(&tx)?;
     tx.commit()?;
     conn.close().map_err(|(_, err)| err)?;
     Ok(())
@@ -259,6 +260,42 @@ fn copy_nats_user(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             "DELETE FROM main.hub_nats_user;
              INSERT INTO main.hub_nats_user (id, phase, updated_at)
              SELECT id, phase, updated_at FROM live.hub_nats_user;",
+        )?;
+    }
+    Ok(())
+}
+
+/// A restore does not turn the nodes' firewalls back. Paths that Operations opened or closed since the backup gave a node higher
+/// numbers, which the Hub would take for somebody else's. So it keeps the numbers of each node whose policy is otherwise the one
+/// in the backup, and sends the next one without those paths. After any other change, such as a revoked rule, the node stays
+/// ahead: the backup must not undo that.
+fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let has = |schema: &str| {
+        tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('nodes', ?1) WHERE name = 'firewall_recorded')",
+            [schema],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if has("live")? && has("main")? {
+        // A digest that is not of the row's own revision says nothing: an earlier release gave that number.
+        tx.execute_batch(
+            "UPDATE main.nodes SET firewall_revision = l.firewall_revision, firewall_digest = l.firewall_digest,
+                 firewall_exposures = l.firewall_exposures, firewall_recorded = l.firewall_recorded
+             FROM live.nodes l
+             WHERE l.id = nodes.id AND l.firewall_revision > nodes.firewall_revision
+               AND nodes.firewall_change IS NULL AND l.firewall_change IS NULL
+               AND nodes.firewall_conflict = 0 AND l.firewall_conflict = 0
+               AND nodes.firewall_peer_addresses IS l.firewall_peer_addresses
+               AND nodes.firewall_recorded GLOB nodes.firewall_revision || ' *'
+               AND l.firewall_recorded GLOB l.firewall_revision || ' *'
+               AND substr(nodes.firewall_recorded, instr(nodes.firewall_recorded, ' '))
+                 = substr(l.firewall_recorded, instr(l.firewall_recorded, ' '));
+             INSERT INTO main.firewall_revisions (node, revision, digest)
+             SELECT r.node, r.revision, r.digest FROM live.firewall_revisions r
+             JOIN live.nodes l ON l.id = r.node JOIN main.nodes n ON n.id = r.node
+             WHERE n.firewall_revision = l.firewall_revision AND n.firewall_digest = l.firewall_digest
+             ON CONFLICT (node, revision) DO NOTHING;",
         )?;
     }
     Ok(())
@@ -573,9 +610,38 @@ mod tests {
         assert_eq!(integrity, "ok");
     }
 
+    /// What happens between the backup and the restore.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Since {
+        Nothing,
+        /// An Operation closes one of its paths early.
+        Closed,
+        /// It opens another one.
+        Opened,
+        /// It closes one, and a grant is revoked as well.
+        Revoked,
+    }
+
     /// The backup is taken while the Hub serves, so it holds the paths of the Operations that run then. None of them runs again.
     #[tokio::test]
     async fn a_restore_ends_the_paths_of_the_operations_it_ends() {
+        restored(Since::Nothing).await;
+    }
+
+    /// The node applied another revision since the backup, which differs in nothing but such a path.
+    #[tokio::test]
+    async fn a_restore_ends_the_paths_of_a_node_that_went_on_since() {
+        restored(Since::Closed).await;
+        restored(Since::Opened).await;
+    }
+
+    /// A policy that somebody decided since the backup is not the backup's to undo: an operator has to.
+    #[tokio::test]
+    async fn a_restore_leaves_a_node_with_another_policy_as_it_is() {
+        restored(Since::Revoked).await;
+    }
+
+    async fn restored(since: Since) {
         use orbit_hub_core::db::held_paths;
         use orbit_hub_core::firewall::exposures::{Opening, Records, refresh};
         use orbit_hub_core::firewall::fake;
@@ -589,15 +655,30 @@ mod tests {
         // The node keeps its firewall while the Hub stops, restores and starts.
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
         let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
-        let ports = || -> Vec<u16> {
-            let held = agent.firewall("data", |f| f.held.clone()).unwrap();
-            held.exposures.iter().map(|e| e.port.get()).collect()
+        let held = || agent.firewall("data", |f| f.held.clone()).unwrap();
+        let ports = || -> Vec<u16> { held().exposures.iter().map(|e| e.port.get()).collect() };
+        let reports = async |state: &crate::AppState| {
+            let report = fake::report(state, "data");
+            let now = chrono::Utc::now();
+            let taken = crate::presence::test_report(state, report, now).await;
+            taken.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let starts = async |state: &crate::AppState| {
             fake::announce_strict(state, "data").await;
             let now = chrono::Utc::now();
             let online = crate::presence::test_come_online(state, "data", now).await;
             online.unwrap();
+        };
+        let opening = |service: &str, port| Opening {
+            node: "data".into(),
+            consumer: Some("dev".into()),
+            service: service.into(),
+            zone: Zone::Wireguard,
+            port,
+            protocol: Protocol::Tcp,
+            path: Path::Docker,
+            at: None,
         };
 
         let app = hub();
@@ -613,26 +694,36 @@ mod tests {
                 db::set_nats_key("data", "synthetic-data").await?;
                 db::record_seal_key("data", &agent.seal_key("data")).await?;
                 agent.keep_firewall("data", fake::Node::default());
+                let serving = orbit_hub_core::testing::SERVING_NODE;
+                db::access::add_grant("dev", serving, now).await?;
                 starts(&state).await;
-                for port in [5432, 5433] {
-                    let op = operations::record("dev", "proof.path", serde_json::json!({})).await?;
-                    let opening = Opening {
-                        node: "data".into(),
-                        consumer: Some("dev".into()),
-                        service: "database".into(),
-                        zone: Zone::Wireguard,
-                        port,
-                        protocol: Protocol::Tcp,
-                        path: Path::Docker,
-                        at: None,
-                    };
-                    held_paths::hold(op.id, &[opening]).await?;
-                }
+                let op = operations::record("dev", "proof.path", serde_json::json!({})).await?;
+                let both = [opening("cache", 5432), opening("database", 5433)];
+                held_paths::hold(op.id, &both).await?;
                 refresh(&state).await;
                 assert_eq!(ports(), [5432, 5433]);
                 snapshot_with_keys(&target, ["test app key", "test seed"])
                     .await
                     .unwrap();
+                let backup = held().revision;
+                let left = match since {
+                    Since::Nothing => vec![5432, 5433],
+                    Since::Closed | Since::Revoked => {
+                        held_paths::close(op.id, "cache").await?;
+                        vec![5433]
+                    }
+                    Since::Opened => {
+                        held_paths::hold(op.id, &[opening("later", 5434)]).await?;
+                        vec![5432, 5433, 5434]
+                    }
+                };
+                if since == Since::Revoked {
+                    db::access::remove_grant("dev", serving).await?;
+                }
+                refresh(&state).await;
+                assert_eq!(ports(), left, "{since:?}");
+                let ahead = u64::from(since != Since::Nothing);
+                assert_eq!(held().revision, backup + ahead, "{since:?}");
                 let admission = Admission {
                     commit: FIRST,
                     trigger: Trigger::Rollback,
@@ -646,12 +737,13 @@ mod tests {
             .await
             .unwrap();
         drop(app);
+        let before = held();
         restore(&path, &target, operation).await.unwrap();
-        let held = "SELECT count(*) FROM firewall_held_paths";
-        let restored = open_database(&path).unwrap();
-        let held: i64 = restored.query_row(held, [], |row| row.get(0)).unwrap();
-        assert_eq!(held, 2, "the backup holds them");
-        restored.close().unwrap();
+        let count = "SELECT count(*) FROM firewall_held_paths";
+        let database = open_database(&path).unwrap();
+        let count: i64 = database.query_row(count, [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 2, "the backup holds them");
+        database.close().unwrap();
 
         for start in 1..=2 {
             let app = hub();
@@ -659,13 +751,23 @@ mod tests {
                 let state = app.resolve::<crate::AppState>().await;
                 starts(&state).await;
                 interrupt::release_restored().await?;
-                assert_eq!(held_paths::list().await?, [], "start {start}");
+                assert_eq!(held_paths::list().await?, [], "{since:?} {start}");
                 operations::resume(&state).await?;
                 let records = Records::load(&state, None).await.unwrap();
                 let derived = records.derive(records.node("data").unwrap());
-                assert_eq!(derived.exposures, [], "start {start}");
+                assert_eq!(derived.exposures, [], "{since:?} {start}");
+                reports(&state).await;
                 refresh(&state).await;
-                assert_eq!(ports(), Vec::<u16>::new(), "start {start}");
+                reports(&state).await;
+                let node = db::get_node("data").await?.unwrap();
+                if since == Since::Revoked {
+                    assert_eq!(held(), before, "{start}");
+                    assert!(node.firewall.conflict, "{start}");
+                } else {
+                    assert_eq!(ports(), Vec::<u16>::new(), "{since:?} {start}");
+                    assert!(held().revision > before.revision);
+                    assert!(!node.firewall.conflict, "{since:?} {start}");
+                }
                 laravel::db::default_connection()?.close().await;
                 Ok::<_, laravel::Error>(())
             })
