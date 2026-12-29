@@ -4,6 +4,9 @@
   --mcx-text: calc(12px - var(--control-inset));
   /* A table's outer cells, from where the table starts. */
   --mcx-edge: 12px;
+  /* A `roomy` table's space over and under its words, and the height of its headings' row, line included. */
+  --mcx-space: 12px;
+  --mcx-head: calc(2 * var(--mcx-space) + 10px);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -109,17 +112,18 @@
   white-space: nowrap;
 }
 /* `roomy`: words start under the drawn icon of the search over them, and end as far from the other side. A row is
-   as high as that gives over and under its words, from capital top to baseline: 42px and its line. */
+   as high as `--mcx-space` gives over and under its words, from capital top to baseline: a 20px line of them stands
+   5px into its own box at both ends. */
 .mcx .mcx-table[data-roomy] {
   --mcx-edge: calc(var(--control-inset) + var(--field-pad) + 2px);
 }
 .mcx .mcx-table[data-roomy] th {
-  height: 42px;
-  letter-spacing: 0.01em;
+  height: var(--mcx-head);
+  letter-spacing: 0.03em;
   text-transform: uppercase;
 }
 .mcx .mcx-table[data-roomy] td {
-  height: 43px;
+  height: calc(var(--mcx-head) + 1px);
 }
 /* A button takes neither from its heading by itself. */
 .mcx .mcx-table[data-roomy] th button {
@@ -128,16 +132,16 @@
 }
 /* With a second line, the same room over the first and under the second. */
 .mcx .mcx-table[data-roomy] td:has(> .mcx-row-detail) {
-  padding-block: 11px 12px;
+  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
 }
 .mcx .mcx-table[data-roomy] > .mcx-nothing {
-  padding-block: 11px;
+  padding-block: calc(var(--mcx-space) - 5px);
 }
 /* A page's own roomy table starts at the bar's line, so that its headings are as far under it as over their own,
    and they stay there while the rows scroll. What stands before the table keeps its space under the bar. */
 .mcx .mcx-body:has(> .mcx-table[data-roomy]) {
   padding-top: 0;
-  scroll-padding-top: 42px;
+  scroll-padding-top: var(--mcx-head);
 }
 .mcx .mcx-body:has(> .mcx-table[data-roomy]) > :first-child:not(.mcx-table) {
   margin-top: var(--control-inset);

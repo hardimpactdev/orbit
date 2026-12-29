@@ -74,8 +74,8 @@ Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px.
-`selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 16px over and under its words
-(42px and its line), starts them under the search's drawn icon and sets the headings in capitals. A page's
+`selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 12px (`--mcx-space`) over
+and under its words, starts them under the search's drawn icon and sets the headings in capitals. A page's
 own roomy table starts at the bar's line and its headings stick there. Routes and the Dashboard have it, to
 be judged there. A main action is a `PanelBarPlay` or a
 `PanelBarButton primary` in `actions`.
@@ -110,7 +110,7 @@ as it is.
 ```
 
 **Sections.** The Dashboard's own, in `dashboard.css`: a line between two, each a title and count on the
-page and one container of a lane's colour with a `roomy` table. A section shows at least four whole rows;
+page and one container of a lane's colour with a `roomy` table. A section shows at least five whole rows;
 when the window is too low for that, the page scrolls.
 
 **States.** `<Status state={stateOf(route.label)}>{route.label}</Status>`: a state in words (see

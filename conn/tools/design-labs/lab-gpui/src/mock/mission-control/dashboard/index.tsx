@@ -38,7 +38,7 @@ const gigabytes = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)}G`;
 const say = ({ words, state }: State) => <Status {...(state && { state })}>{words}</Status>;
 
 /** A pane scrolls its own rows, and fades out at the bottom while there are more. It tells its container how high
-   all of them are, and how high the least it may show is: four whole rows, and the fade over a fifth. */
+   all of them are, and how high the least it may show is: five whole rows, and the fade over a sixth. */
 function Pane({ children }: { children: ReactNode }) {
   const area = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -48,7 +48,7 @@ function Pane({ children }: { children: ReactNode }) {
     const sync = () => {
       const all = list.current!.getBoundingClientRect();
       const rows = list.current!.querySelectorAll("tbody tr");
-      const least = rows.length > 4 ? rows[3]!.getBoundingClientRect().bottom - all.top + 24 : all.height;
+      const least = rows.length > 5 ? rows[4]!.getBoundingClientRect().bottom - all.top + 24 : all.height;
       at.parentElement!.style.setProperty("--least", `${least}px`);
       at.parentElement!.style.setProperty("--all", `${all.height}px`);
       at.toggleAttribute("data-more", at.scrollHeight - at.clientHeight - at.scrollTop > 1);
