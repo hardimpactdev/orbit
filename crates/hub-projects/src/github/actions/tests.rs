@@ -1791,3 +1791,449 @@ async fn failed_attempt_attaches_redacted_excerpt_only_when_no_failure_identifie
     let decoded: orbit_extension::ci::FailedJob = serde_json::from_value(without_excerpt).unwrap();
     assert_eq!(decoded.excerpt, None);
 }
+
+/// Every failure `log` names as `suite|identity|files`, and whether those are all of them.
+fn named_failures(log: &str) -> (Vec<String>, bool) {
+    let read = failure_log::read(log);
+    let found = read
+        .found
+        .iter()
+        .map(|f| format!("{}|{}|{}", f.suite, f.identity, f.files.join(",")))
+        .collect();
+    (found, read.complete)
+}
+
+/// Pest, and Laravel's `artisan test`, head each failure with its class and test. Pest cuts the name to the terminal.
+#[test]
+fn pest_failures_name_each_test_and_its_files() {
+    let log = "  \u{1b}[41;1m FAILED \u{1b}[49;22m \u{1b}[1mTests\\Feature\\AdminUserCommandTest\u{1b}[22m \u{1b}[90m>\u{1b}[39m it signs the operator out everywhere, and the printed password works   \n  Failed asserting that two strings are identical.\n\n  at \u{1b}[32mtests/Feature/AdminUserCommandTest.php\u{1b}[39m:\u{1b}[32m51\u{1b}[39m\n  ➜  51▕ expect($a)->toBe($b);\n\n  1   tests/Feature/AdminUserCommandTest.php:51\n\n   FAILED  Tests\\Unit\\MoneyTest > `format` → it rounds > half   RuntimeException   \n  boom\n\n  at app/Money.php:12\n      +3 vendor frames \n  4   vendor/laravel/framework/src/Run.php:9\n  5   tests/Unit/MoneyTest.php:8\n\n\n  Tests:    2 failed, 1 skipped, 40 passed (99 assertions)\n  Duration: 0.06s\n";
+    let both = vec![
+        "pest|Tests\\Feature\\AdminUserCommandTest > it signs the operator out everywhere, and the printed password works|tests/Feature/AdminUserCommandTest.php".to_owned(),
+        "pest|Tests\\Unit\\MoneyTest > format → it rounds > half|app/Money.php,tests/Unit/MoneyTest.php".to_owned(),
+    ];
+    assert_eq!(named_failures(log), (both.clone(), true));
+    // More counted than named, a repeated name and a missing summary all leave failures unknown.
+    assert_eq!(
+        named_failures(&log.replace("2 failed", "3 failed")),
+        (both.clone(), false)
+    );
+    let (failures, _) = log.split_once("  Tests:").unwrap();
+    assert_eq!(named_failures(failures), (both.clone(), false));
+    assert_eq!(
+        named_failures(&format!(
+            "{failures}{}",
+            log.replace("2 failed", "3 failed")
+        )),
+        (both, false)
+    );
+    assert_eq!(
+        named_failures("  Tests:    1 failed, 2 passed (3 assertions)\n"),
+        (vec![], false)
+    );
+
+    // A summary the log stops inside counts nothing.
+    for summary in [
+        "Tests:  2 fai",
+        "Tests:",
+        "Tests:    2 failed, 1 skipped, 40 passed",
+        "Tests:    2 failed, 1 skipped, 40 passed (99 asser",
+    ] {
+        assert!(
+            !named_failures(&format!("{failures}{summary}\n")).1,
+            "{summary}"
+        );
+    }
+}
+
+/// `titles` failing in one class, as Pest prints them: a list with room for most names, then headings cut to `shown`.
+fn pest_log(list: &[&str], headings: &[&str]) -> String {
+    use std::fmt::Write as _;
+    let mut log = String::from("   FAIL  Tests\\Feature\\AdminTest - 1 todo\n");
+    for title in list {
+        writeln!(log, "  ⨯ {title}").unwrap();
+    }
+    log.push_str("  ✓ it signs the operator out of one device only   0.02s  \n");
+    for title in headings {
+        writeln!(
+            log,
+            "   FAILED  Tests\\Feature\\AdminTest > {title}   \n  at tests/Feature/AdminTest.php:5\n"
+        )
+        .unwrap();
+    }
+    writeln!(
+        log,
+        "  Tests:    {} failed, 1 passed (3 assertions)",
+        headings.len()
+    )
+    .unwrap();
+    log
+}
+
+/// A heading cut to the terminal's width names a test only through the list above it.
+#[test]
+fn a_cut_pest_heading_needs_the_whole_name_from_the_list() {
+    let named = |title: &str| {
+        format!("pest|Tests\\Feature\\AdminTest > {title}|tests/Feature/AdminTest.php")
+    };
+    let cut = "it signs the operator out ev…";
+    let whole = "it signs the operator out everywhere, and the printed password works";
+    // Alone it is shown to a person and decides nothing, however much of it is left.
+    assert_eq!(
+        named_failures(&pest_log(&[], &[cut])),
+        (vec![named(cut)], false)
+    );
+    for row in [format!("{whole}   0.02s  "), whole.to_owned()] {
+        assert_eq!(
+            named_failures(&pest_log(&[&row], &[cut])),
+            (vec![named(whole)], true)
+        );
+    }
+    assert_eq!(
+        named_failures(&pest_log(
+            &["a group → it does code in a nested place   0.02s"],
+            &["`a group` → it does `…  RuntimeException"]
+        )),
+        (
+            vec![named("a group → it does code in a nested place")],
+            true
+        )
+    );
+    // The list was cut too, or leaves open which of two tests a heading means.
+    let other = "it signs the operator out every night";
+    for (list, headings) in [
+        (
+            vec!["it signs the operator out everywhere, and the printed password wor… 0.03s"],
+            vec![cut],
+        ),
+        (vec![whole, other], vec![cut]),
+        (vec![whole, other], vec![cut, cut]),
+        (vec![whole], vec![cut, cut]),
+        (vec![whole], vec!["it signs the operator…", cut]),
+    ] {
+        assert!(
+            !named_failures(&pest_log(&list, &headings)).1,
+            "{list:?} {headings:?}"
+        );
+    }
+    // One whose own heading is whole is not what the cut one means.
+    let (found, complete) = named_failures(&pest_log(&[whole, other], &[cut, other]));
+    assert_eq!((found, complete), (vec![named(other), named(whole)], true));
+}
+
+/// Numbers and long names keep tests apart, also past the bound of an identity.
+#[test]
+fn tests_that_differ_only_in_a_number_or_past_the_bound_stay_apart() {
+    let long = "é".repeat(200);
+    let pairs = [
+        ("accepts 2024".to_owned(), "accepts 2025".to_owned()),
+        ("loads deadbeef01".to_owned(), "loads deadbeef02".to_owned()),
+        (format!("{long} a"), format!("{long} b")),
+    ];
+    for (a, b) in &pairs {
+        let vitest = format!(
+            "⎯⎯ Failed Tests 2 ⎯⎯\n FAIL  dates.test.ts > {a}\n⎯⎯[1/2]⎯\n FAIL  dates.test.ts > {b}\n⎯⎯[2/2]⎯\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n   Start at  21:57:07\n"
+        );
+        let pest = format!(
+            " FAILED  Tests\\DatesTest > {a}\n FAILED  Tests\\DatesTest > {b}\n Tests:  2 failed (2 assertions)\n"
+        );
+        let phpunit = format!(
+            "There were 2 failures:\n\n1) Tests\\DatesTest::test_a@{a} with data (1)\n\n2) Tests\\DatesTest::test_a@{b} with data (1)\n\nFAILURES!\nTests: 2, Assertions: 2, Failures: 2.\n"
+        );
+        for log in [vitest, pest, phpunit] {
+            let read = failure_log::read(&log);
+            assert_eq!((read.found.len(), read.complete), (2, true), "{log}");
+            assert!(read.found.iter().all(|f| f.identity.len() <= 240));
+            assert_eq!(read, failure_log::read(&log));
+            // The same name twice is one failure, not the two that the summary counts.
+            let same = failure_log::read(&log.replace(b.as_str(), a));
+            assert_eq!((same.found.len(), same.complete), (1, false), "{log}");
+        }
+    }
+}
+
+/// PHPUnit numbers its errors and failures under their own headings, and lists risky tests the same way.
+#[test]
+fn phpunit_failures_name_each_test_and_its_files() {
+    let log = "There was 1 error:\n\n1) Tests\\Unit\\MoneyTest::test_parses\nLogicException: bad\n\n/home/runner/work/shop/shop/app/Money.php:6\n/home/runner/work/shop/shop/vendor/acme/a/Run.php:7\n/home/runner/work/shop/shop/tests/Unit/MoneyTest.php:9\n\n--\n\nThere were 2 failures:\n\n1) Tests\\Unit\\MoneyTest::test_rows@a row with data ('synthetic-value')\nFailed asserting that 1 is identical to 0.\n\n/home/runner/work/shop/shop/tests/Unit/MoneyTest.php:8\n\n2) Tests\\Unit\\MoneyTest::test_rows with data set \"b (old)\" ('synthetic-value')\nFailed asserting that 1 is identical to 0.\n\n/home/runner/work/shop/shop/tests/Unit/MoneyTest.php:8\n\n--\n\nThere was 1 risky test:\n\n1) Tests\\Unit\\MoneyTest::test_risky\nThis test did not perform any assertions\n\nERRORS!\nTests: 6, Assertions: 4, Errors: 1, Failures: 2, PHPUnit Warnings: 1, Risky: 1.\n";
+    let all = vec![
+        "phpunit|Tests\\Unit\\MoneyTest::test_parses|app/Money.php,tests/Unit/MoneyTest.php".to_owned(),
+        "phpunit|Tests\\Unit\\MoneyTest::test_rows with data set \"b (old)\"|tests/Unit/MoneyTest.php".to_owned(),
+        "phpunit|Tests\\Unit\\MoneyTest::test_rows@a row|tests/Unit/MoneyTest.php".to_owned(),
+    ];
+    assert_eq!(named_failures(log), (all, true));
+    assert!(!named_failures(&log.replace("Failures: 2", "Failures: 3")).1);
+    assert!(!named_failures(log.split_once("ERRORS!").unwrap().0).1);
+    // A summary the log stops inside counts nothing.
+    let (failures, _) = log.split_once("Tests: 6").unwrap();
+    for summary in [
+        "Tests: 6, Asser",
+        "Tests: 6, Assertions: 4,",
+        "Tests: 6, Assertions: 4, Errors: 1, Failures:",
+        "Tests: 6, Assertions: 4, Errors: 1, Failures: 2",
+    ] {
+        assert!(
+            !named_failures(&format!("{failures}{summary}\n")).1,
+            "{summary}"
+        );
+    }
+    // The excerpt starts inside the list: what it still shows is not all.
+    let (found, complete) = named_failures(&log[log.find("There were 2").unwrap()..]);
+    assert_eq!((found.len(), complete), (2, false));
+
+    let one = "There was 1 failure:\n\n1) Tests\\Unit\\MoneyTest::test_adds\nFailed.\n\n/home/runner/work/shop/shop/tests/Unit/MoneyTest.php:5\n\nFAILURES!\nTests: 3, Assertions: 3, Failures: 1.\n";
+    assert_eq!(
+        named_failures(one),
+        (
+            vec!["phpunit|Tests\\Unit\\MoneyTest::test_adds|tests/Unit/MoneyTest.php".to_owned()],
+            true
+        )
+    );
+    // Warnings alone can fail a run, and name no failed test.
+    assert_eq!(
+        named_failures(
+            "There was 1 risky test:\n\n1) Tests\\Unit\\MoneyTest::test_risky\n\nOK, but there were issues!\nTests: 3, Assertions: 3, Risky: 1.\n"
+        ),
+        (vec![], false)
+    );
+}
+
+/// Vitest lists failed suites, then failed tests, with a numbered divider after each error, then counts both.
+#[test]
+fn vitest_failures_name_each_test_and_its_files() {
+    let log = " RUN  v5.1.2 /home/runner/work/shop/shop\n\n ❯ resources/js/money.test.ts (5 tests | 3 failed) 6ms\n\n⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  resources/js/broken.test.ts [ resources/js/broken.test.ts ]\nReferenceError: it is not defined\n ❯ resources/js/setup.ts:2:1\n\n⎯⎯⎯⎯⎯⎯[1/4]⎯\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  resources/js/money.test.ts > money > rounds > half\n FAIL  resources/js/money.test.ts > money > adds\nAssertionError: expected 1 to be 2 // Object.is equality\n ❯ check resources/js/money.ts:9:28\n ❯ run node_modules/vitest/dist/index.js:4:1\n ❯ listOnTimeout node:internal/timers:685:17\n\n⎯⎯⎯⎯⎯⎯[2/4]⎯\n\n FAIL  |unit| resources/js/flaky.test.ts > loads (initial run)\nError: one\n\n⎯⎯⎯⎯⎯⎯[3/4]⎯\n\n FAIL  |unit| resources/js/flaky.test.ts > loads (1st retry)\nError: two\n\n⎯⎯⎯⎯⎯⎯[4/4]⎯\n\n\n Test Files  3 failed | 1 passed (4)\n      Tests  3 failed | 2 passed (5)\n   Start at  21:57:07\n";
+    let all = vec![
+        "vitest|resources/js/broken.test.ts|resources/js/broken.test.ts,resources/js/setup.ts".to_owned(),
+        "vitest|resources/js/money.test.ts > money > adds|resources/js/money.test.ts,resources/js/money.ts".to_owned(),
+        "vitest|resources/js/money.test.ts > money > rounds > half|resources/js/money.test.ts,resources/js/money.ts".to_owned(),
+        "vitest||unit| resources/js/flaky.test.ts > loads|resources/js/flaky.test.ts".to_owned(),
+    ];
+    assert_eq!(named_failures(log), (all, true));
+    // Fewer named than counted, errors outside every test, no summary, and a list whose start or middle is gone.
+    let (head, rest) = log.split_once("⎯⎯⎯⎯⎯⎯[1/4]⎯\n").unwrap();
+    for short in [
+        log.replace("3 failed | 2 passed", "4 failed | 2 passed"),
+        log.replace("3 failed | 1 passed", "4 failed | 1 passed"),
+        log.replace("   Start at", "     Errors  1 error\n   Start at"),
+        log.split_once(" Test Files").unwrap().0.to_owned(),
+        log.split_once("      Tests").unwrap().0.to_owned(),
+        log.split_once(" | 2 passed").unwrap().0.to_owned(),
+        log.split_once("   Start at").unwrap().0.to_owned(),
+        log.replace(" | 1 passed (4)", ""),
+        log.replace("Failed Suites 1", "Failed Suites 2"),
+        rest.to_owned(),
+        format!(
+            "{head}... [backtrace omitted] ...\n{}",
+            &log[log.find(" FAIL  |unit|").unwrap()..]
+        ),
+    ] {
+        assert!(!named_failures(&short).1, "{short}");
+    }
+
+    // A file that does not load has no test to count, and a failed hook skips its tests.
+    for (name, identity, tests) in [
+        ("a.test.ts [ a.test.ts ]", "a.test.ts", "no tests"),
+        ("a.test.ts > hooked", "a.test.ts > hooked", "1 skipped (1)"),
+    ] {
+        let suite = format!(
+            "⎯⎯ Failed Suites 1 ⎯⎯\n\n FAIL  {name}\nError: x\n\n⎯⎯[1/1]⎯\n\n Test Files  1 failed (1)\n      Tests  {tests}\n   Start at  22:19:29\n"
+        );
+        assert_eq!(
+            named_failures(&suite),
+            (vec![format!("vitest|{identity}|a.test.ts")], true)
+        );
+        let (cut, _) = suite.split_once("      Tests").unwrap();
+        assert!(!named_failures(cut).1, "{cut}");
+    }
+}
+
+/// Vitest adds the attempts of a test that ran again to its name. A title may say something similar.
+#[test]
+fn only_the_attempts_vitest_adds_are_taken_off_a_name() {
+    let one = |test: &str| {
+        let (found, complete) = named_failures(&format!(
+            "⎯⎯ Failed Tests 1 ⎯⎯\n FAIL  a.test.ts > {test}\n⎯⎯[1/1]⎯\n Test Files  1 failed (1)\n      Tests  1 failed (1)\n   Start at  21:57:07\n"
+        ));
+        assert!(complete && found.len() == 1, "{found:?}");
+        found[0].split('|').nth(1).unwrap().to_owned()
+    };
+    for attempts in [
+        "initial run",
+        "1st retry",
+        "2nd repeat",
+        "11th retry",
+        "3rd retry of 1st repeat",
+        "initial run, 1st retry",
+        "2 times in 22nd retry",
+    ] {
+        assert_eq!(one(&format!("saves ({attempts})")), "a.test.ts > saves");
+    }
+    for title in [
+        "saves (with retry)",
+        "saves (without retry)",
+        "saves (no repeat)",
+        "saves (3 times)",
+        "saves (1th retry)",
+        "saves (0th retry)",
+        "saves (11st retry)",
+        "saves (retry)",
+        "saves (1 times in 1st retry)",
+        "saves (many times in initial run)",
+        "saves (initial run, then more)",
+    ] {
+        assert_eq!(one(title), format!("a.test.ts > {title}"));
+    }
+}
+
+/// A cut Pest heading of another run may be another test, so the history neither matches it nor counts as read.
+#[laravel::test(app = crate::app::testing)]
+async fn a_cut_pest_heading_never_matches_another_run() {
+    use orbit_extension::ci::FailureHistoryQuery;
+    store_app(TEST_KEY).await;
+    let cut = "it signs the operator out ev…";
+    let (mine, theirs) = (
+        "it signs the operator out everywhere, and the printed password works",
+        "it signs the operator out every night",
+    );
+    for (own, other, complete, matched) in [
+        (pest_log(&[], &[cut]), pest_log(&[], &[cut]), false, false),
+        (
+            pest_log(&[mine], &[cut]),
+            pest_log(&[], &[cut]),
+            false,
+            false,
+        ),
+        (
+            pest_log(&[mine], &[cut]),
+            pest_log(&[theirs], &[cut]),
+            true,
+            false,
+        ),
+        (
+            pest_log(&[mine], &[cut]),
+            pest_log(&[], &[mine]),
+            true,
+            true,
+        ),
+    ] {
+        crate::github::read_cache::resolve().await.unwrap().clear();
+        let mut pushed = run(50, 1, "completed", json!("failure"));
+        pushed["event"] = json!("push");
+        pushed["pull_requests"] = json!([]);
+        pushed["created_at"] = json!(Utc::now());
+        let mut red = red_job(200, 1, "Tests");
+        red["run_id"] = json!(50);
+        red["head_sha"] = json!(SHA);
+        let runs = client::sequence().push(pull_run(1)).push(pull_run(1));
+        let _http = orbit_api(
+            runs,
+            1,
+            &[red_job(100, 1, "Tests")],
+            &[(100, own), (200, other)],
+            &[],
+            Vec::new(),
+        )
+        .with(
+            &format!("{ORBIT_RUNS}/50/attempts/1/jobs?*"),
+            jobs_of(&[red]),
+        )
+        .with(
+            &format!("{ORBIT_RUNS}?*"),
+            json!({"total_count": 1, "workflow_runs": [pushed]}),
+        );
+        let read = failures::attempt(API, &orbit(), REPOSITORY, HEAD, 42, &[check(100, "Tests")])
+            .await
+            .unwrap();
+        let query = FailureHistoryQuery {
+            run: 42,
+            workflow: 7,
+            base_branch: "main".into(),
+            pull_request: 61,
+            head_branch: "task-61".into(),
+            head: serde_json::from_value(json!(HEAD)).unwrap(),
+            signatures: read.jobs[0]
+                .failures
+                .iter()
+                .map(|failure| failure.signature.clone())
+                .collect(),
+            since: Utc::now() - TimeDelta::hours(24),
+        };
+        let history = failures::history(API, &orbit(), REPOSITORY, &query)
+            .await
+            .unwrap();
+        assert_eq!(
+            (history.complete, !history.peers.is_empty()),
+            (complete, matched)
+        );
+    }
+}
+
+/// An error in Vite's configuration or a plugin stops the run before any test, so it is the job's only failure.
+#[test]
+fn vite_startup_errors_name_the_error_and_the_configuration() {
+    let hmr = "Error: You should not run the Vite HMR server in CI environments. You should build your assets for production instead.";
+    let stack = "    at ensureCommandShouldRunInEnvironment (file:///home/runner/work/shop/shop/node_modules/laravel-vite-plugin/dist/index.js:1468:11)\n";
+    for (log, suite) in [
+        (
+            format!("⎯⎯⎯⎯⎯⎯⎯ Startup Error ⎯⎯⎯⎯⎯⎯⎯⎯\n{hmr}\n{stack}"),
+            "vitest",
+        ),
+        (
+            format!("error when starting dev server:\n  Plugin: laravel\n  {hmr}\n{stack}"),
+            "vite",
+        ),
+        (format!("{hmr}\n{stack}"), "vite"),
+    ] {
+        assert_eq!(
+            named_failures(&log),
+            (vec![format!("{suite}|{hmr}|")], true)
+        );
+    }
+    // Vite runs a bundled copy of the configuration, whose name changes with every run.
+    let config = "failed to load config from /home/runner/work/shop/shop/vite.config.ts\n\n⎯⎯⎯⎯⎯⎯⎯ Startup Error ⎯⎯⎯⎯⎯⎯⎯⎯\nTypeError: plugin is not a function\n    at file:///home/runner/work/shop/shop/node_modules/.vite-temp/vite.config.ts.timestamp-1798581428911-8faeb85c599ad8.mjs:2:7\n";
+    let named = vec!["vitest|TypeError: plugin is not a function|vite.config.ts".to_owned()];
+    assert_eq!(named_failures(config), (named.clone(), true));
+    let (_, stack_only) = config.split_once('\n').unwrap();
+    assert_eq!(named_failures(stack_only), (named, true));
+
+    // Neither a heading, a bundler's count nor an exit code says what failed.
+    for log in [
+        "⎯⎯⎯⎯⎯⎯⎯ Startup Error ⎯⎯⎯⎯⎯⎯⎯⎯\n",
+        "error during build:\nError: Build failed with 2 errors:\n",
+        "npm error code 1\n##[error]Process completed with exit code 1.\n",
+    ] {
+        assert_eq!(named_failures(log), (vec![], false), "{log}");
+    }
+    // A failed test that prints the error is still that test's failure.
+    let test = format!(
+        " FAIL  resources/js/a.test.ts > starts\n{hmr}\n⎯⎯⎯[1/1]⎯\n Test Files  1 failed (1)\n      Tests  1 failed (1)\n   Start at  21:57:07\n"
+    );
+    assert_eq!(
+        named_failures(&test),
+        (
+            vec!["vitest|resources/js/a.test.ts > starts|resources/js/a.test.ts".to_owned()],
+            true
+        )
+    );
+}
+
+/// What the log prints goes into an identity only redacted and bounded.
+#[test]
+fn php_and_vite_identities_stay_bounded_and_hold_no_credential() {
+    // The color would hide the credential from a redactor that reads the raw log.
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    let (start, end) = secret.split_at(12);
+    let log = format!("⎯⎯⎯ Startup Error ⎯⎯⎯\nError: refused {start}\u{1b}[31m{end}\u{1b}[39m\n");
+    let (found, complete) = named_failures(&log);
+    assert!(complete && found.len() == 1, "{found:?}");
+    assert!(
+        !found[0].contains(end) && !found[0].contains(start),
+        "{found:?}"
+    );
+
+    let failed: String = (0..70)
+        .map(|n| format!(" FAILED  Tests\\ATest > it {n} {}\n", "é".repeat(300)))
+        .collect();
+    let read = failure_log::read(&format!("{failed} Tests:  70 failed (70 assertions)\n"));
+    assert_eq!((read.found.len(), read.complete), (64, false));
+    assert!(read.found.iter().all(|f| f.identity.len() <= 240));
+}
