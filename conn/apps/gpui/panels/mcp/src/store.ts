@@ -807,6 +807,8 @@ export const createMcpPanelStore = () =>
         setConnection(empty.connection);
         set({
           connectionNote: "The host replaced this server's session. Connect again to use it.",
+          // Its result goes with it, so the next session does not show it as its own.
+          ...(get().invocation.status === "done" && { invocation: empty.invocation }),
         });
       }
     }
