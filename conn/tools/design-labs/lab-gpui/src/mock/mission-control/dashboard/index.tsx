@@ -1,7 +1,6 @@
 // The Dashboard page: the fleet in one screen, a pane for each kind of record, and what needs attention.
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import {
-  Card,
   Copy,
   Detail,
   EmptyState,
@@ -37,25 +36,48 @@ const percent = (ratio: number) => `${Math.round(ratio * 100)}%`;
 const gigabytes = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)}G`;
 const say = ({ words, state }: State) => <Status {...(state && { state })}>{words}</Status>;
 
-/** A pane scrolls its own rows, and fades out at the bottom while there are more. It tells its container how high
-   all of them are, and how high the least it may show is: five whole rows, and the fade over a sixth. */
-function Pane({ children }: { children: ReactNode }) {
+/** Where the scrollbar ends over the line under its section: inside the container's corners. */
+const SCROLLBAR_END = 8;
+
+/**
+ * A section of the Dashboard: its title and count over one container with its table. Its rows scroll under their
+ * headings, from under the title to the grid's line, and the container's end comes into view after the last one.
+ * A native scrollbar would take width from the columns or stand beside the headings, so it draws its own.
+ */
+function Section({ title, count, children }: { title: string; count?: number; children: ReactNode }) {
   const area = useRef<HTMLDivElement>(null);
-  const list = useRef<HTMLDivElement>(null);
-  // Keeps the fade in step with the scroll position and the size, and the container's measures with the rows
+  const card = useRef<HTMLDivElement>(null);
+  const thumb = useRef<HTMLSpanElement>(null);
+  const grabbed = useRef<{ y: number; top: number; rate: number }>(null);
+  /** How far the rows move for each pixel of the scrollbar. */
+  const rate = useRef(1);
+  // Keeps the scrollbar in step with the scroll position and the size, and the section's measures with the rows
   useLayoutEffect(() => {
     const at = area.current!;
     const sync = () => {
-      const all = list.current!.getBoundingClientRect();
-      const rows = list.current!.querySelectorAll("tbody tr");
+      const all = card.current!.getBoundingClientRect();
+      const gap = parseFloat(getComputedStyle(card.current!).marginBottom);
+      const rows = card.current!.querySelectorAll("tbody tr");
+      // The least it may show: five whole rows and the top of a sixth
       const least = rows.length > 5 ? rows[4]!.getBoundingClientRect().bottom - all.top + 24 : all.height;
-      at.parentElement!.style.setProperty("--least", `${least}px`);
-      at.parentElement!.style.setProperty("--all", `${all.height}px`);
-      at.toggleAttribute("data-more", at.scrollHeight - at.clientHeight - at.scrollTop > 1);
+      at.style.setProperty("--least", `${least + gap}px`);
+      at.style.setProperty("--all", `${all.height + gap}px`);
+
+      const head = card.current!.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+      const hidden = at.scrollHeight - at.clientHeight;
+      const track = at.clientHeight - head - SCROLLBAR_END;
+      const size = Math.max(24, (track * (at.clientHeight - head)) / (at.scrollHeight - head));
+      // Only what scrolls takes the keyboard
+      if (hidden > 0) at.tabIndex = 0;
+      else at.removeAttribute("tabindex");
+      thumb.current!.hidden = hidden <= 0;
+      thumb.current!.style.height = `${size}px`;
+      thumb.current!.style.top = `${(track - size) * (at.scrollTop / (hidden || 1))}px`;
+      rate.current = hidden / Math.max(1, track - size);
     };
     const observer = new ResizeObserver(sync);
     observer.observe(at);
-    observer.observe(list.current!);
+    observer.observe(card.current!);
     at.addEventListener("scroll", sync, { passive: true });
     return () => {
       observer.disconnect();
@@ -63,9 +85,32 @@ function Pane({ children }: { children: ReactNode }) {
     };
   }, []);
   return (
-    <div className="mcx-dashboard-pane" ref={area}>
-      <div ref={list}>{children}</div>
-    </div>
+    <section className="mcx-group" aria-label={title}>
+      <div className="mcx-group-head">
+        <h3>{title}</h3>
+        {count !== undefined && <small>{count}</small>}
+      </div>
+      <div className="mcx-dashboard-pane" ref={area} role="group" aria-label={title}>
+        <div className="mcx-dashboard-scrollbar" aria-hidden="true">
+          <span
+            ref={thumb}
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.currentTarget.setPointerCapture(event.pointerId);
+              grabbed.current = { y: event.clientY, top: area.current!.scrollTop, rate: rate.current };
+            }}
+            onPointerMove={(event) => {
+              const from = grabbed.current;
+              if (from) area.current!.scrollTop = from.top + (event.clientY - from.y) * from.rate;
+            }}
+            onLostPointerCapture={() => (grabbed.current = null)}
+          />
+        </div>
+        <div className="mcx-card" ref={card}>
+          {children}
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -214,59 +259,45 @@ function Overview({ fleet, state, open }: { fleet: Fleet; state: string; open: P
   const attention = waiting || clear ? [] : pick(fleet.attention);
   return (
     <div className="mcx-dashboard" data-quiet={!attention.length || undefined} data-empty={empty || undefined}>
-      <Card title="Nodes" count={workers.length}>
-        <Pane>
-          <Table roomy label="Nodes" columns={workerColumns} rows={workers} rowId={id} detail={workerDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No nodes." />
-        </Pane>
-      </Card>
-      <Card title="Clients" count={clients.length}>
-        <Pane>
-          <Table roomy label="Clients" columns={clientColumns} rows={clients} rowId={id} detail={clientDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No clients." />
-        </Pane>
-      </Card>
-      <Card title="Projects" count={projects.length}>
-        <Pane>
-          <Table roomy label="Projects" columns={projectColumns} rows={projects} rowId={id} onOpen={(row) => open({ view: "projects", item: row.id })} empty="No projects." />
-        </Pane>
-      </Card>
-      <Card title="Instances" count={instances.length}>
-        <Pane>
-          <Table roomy label="Instances" columns={instanceColumns} rows={instances} rowId={id} onOpen={(row) => open({ view: "instances", item: row.id })} empty="No instances." />
-        </Pane>
-      </Card>
-      <Card title="Processes" {...(!waiting && { count: processes.length })}>
-        <Pane>
-          <Table
-            roomy
-            label="Processes"
-            columns={processColumns}
-            rows={processes}
-            rowId={id}
-            detail={processDetail}
-            onOpen={(row) => open({ view: "processes", item: row.id })}
-            empty={waiting ? "Checking processes…" : "No processes."}
-          />
-        </Pane>
-      </Card>
-      <Card title="Schedules" count={schedules.length}>
-        <Pane>
-          <Table roomy label="Schedules" columns={scheduleColumns} rows={schedules} rowId={id} detail={scheduleDetail} onOpen={(row) => open({ view: "schedules", item: row.id })} empty="No schedules." />
-        </Pane>
-      </Card>
-      <Card title="Needs attention" {...(!waiting && { count: attention.length })}>
-        <Pane>
-          <Table
-            roomy
-            label="Needs attention"
-            columns={attentionColumns}
-            rows={attention}
-            rowId={id}
-            detail={attentionDetail}
-            onOpen={(row) => open(row.to)}
-            empty={waiting ? "Checking processes…" : "Nothing needs attention."}
-          />
-        </Pane>
-      </Card>
+      <Section title="Nodes" count={workers.length}>
+        <Table roomy label="Nodes" columns={workerColumns} rows={workers} rowId={id} detail={workerDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No nodes." />
+      </Section>
+      <Section title="Clients" count={clients.length}>
+        <Table roomy label="Clients" columns={clientColumns} rows={clients} rowId={id} detail={clientDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No clients." />
+      </Section>
+      <Section title="Projects" count={projects.length}>
+        <Table roomy label="Projects" columns={projectColumns} rows={projects} rowId={id} onOpen={(row) => open({ view: "projects", item: row.id })} empty="No projects." />
+      </Section>
+      <Section title="Instances" count={instances.length}>
+        <Table roomy label="Instances" columns={instanceColumns} rows={instances} rowId={id} onOpen={(row) => open({ view: "instances", item: row.id })} empty="No instances." />
+      </Section>
+      <Section title="Processes" {...(!waiting && { count: processes.length })}>
+        <Table
+          roomy
+          label="Processes"
+          columns={processColumns}
+          rows={processes}
+          rowId={id}
+          detail={processDetail}
+          onOpen={(row) => open({ view: "processes", item: row.id })}
+          empty={waiting ? "Checking processes…" : "No processes."}
+        />
+      </Section>
+      <Section title="Schedules" count={schedules.length}>
+        <Table roomy label="Schedules" columns={scheduleColumns} rows={schedules} rowId={id} detail={scheduleDetail} onOpen={(row) => open({ view: "schedules", item: row.id })} empty="No schedules." />
+      </Section>
+      <Section title="Needs attention" {...(!waiting && { count: attention.length })}>
+        <Table
+          roomy
+          label="Needs attention"
+          columns={attentionColumns}
+          rows={attention}
+          rowId={id}
+          detail={attentionDetail}
+          onOpen={(row) => open(row.to)}
+          empty={waiting ? "Checking processes…" : "Nothing needs attention."}
+        />
+      </Section>
     </div>
   );
 }
