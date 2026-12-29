@@ -15,6 +15,8 @@
 //! as the applied one ([`Cleaning`]), and each start, repair and later change goes on with it: an address that lost its
 //! access must not keep it under the new one. Nothing else waits for that.
 //!
+//! Once a change is saved, the connections it takes the access from end ([`super::revoke`]).
+//!
 //! Two kinds of change need no confirmation: temporary grants and database listeners, which are kept in files of their
 //! own, and what a step that moves the node's own transport needs ([`HostFirewall::moving`]), since the path to the Hub
 //! may not exist then.
@@ -28,6 +30,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::facts::{Moved, Part};
+use super::revoke::loaded;
+use orbit_firewall::store::Live;
+
 use super::*;
 
 /// What was tried since the node's facts were last confirmed, in `firewall/candidates.json`.
@@ -213,7 +218,7 @@ impl<N: Copy> HostFirewall<'_, N> {
     }
 }
 
-impl<N: Observer + Copy> HostFirewall<'_, N> {
+impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// What the node confirmed last. A candidate that a crash or a restart cut off is put back first. A node without a
     /// confirmed policy takes the one its facts give once its mode is known: there is nothing to go back to yet.
     pub(super) fn settled(&self, probed: Option<PolicyMode>) -> Result<Stored, String> {
@@ -452,6 +457,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
                 .and_then(|loaded| self.keep(next).map(|()| loaded))
                 .map_err(|error| self.failed(confirmed, next, error))?;
             self.record(|candidates| candidates.reverted = Some(tried))?;
+            self.revoke(next);
             return Ok(loaded);
         }
         let Some(applied) = next.applied() else {
@@ -459,6 +465,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
                 "the Hub confirms a snapshot, and this node has yet to receive one",
             ));
         };
+        let before = self.live(confirmed)?;
         self.record(|candidates| {
             candidates.waiting = Some(Waiting {
                 mode: next.mode.unwrap_or_default(),
@@ -477,7 +484,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         // Nothing but the kernel changed so far.
         let ended = match tried_out {
             Ok(changed) => self
-                .take_on(confirmed, next, changed, until + self.settle)
+                .take_on(confirmed, next, changed, until + self.settle, before)
                 .map_err(|error| {
                     let mode = next.mode.unwrap_or_default();
                     let until = Instant::now() + self.settle;
@@ -502,14 +509,15 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         })
     }
 
-    /// Saves `next`, which the Hub confirmed and the kernel holds. On a shared host `ufw` takes its rules first, by
-    /// `until`, and drops the others afterwards.
+    /// Saves `next`, which the Hub confirmed and the kernel holds, and ends the connections it takes the access from. On a
+    /// shared host `ufw` takes its rules first, by `until`, and drops the others afterwards.
     fn take_on(
         &self,
         confirmed: &Stored,
         next: &Stored,
         changed: bool,
         until: Instant,
+        before: Live,
     ) -> Result<Changed, String> {
         let mut added = ClusterLanSync::default();
         // A host that stopped being shared can still have rules left from then.
@@ -520,8 +528,17 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         if !added.stale.is_empty() {
             self.start_cleaning(confirmed)?;
         }
+        // The kernel holds `next`, as it was read back when it was loaded. So nobody comes in by the former table any more,
+        // and nothing that the kernel fails at from here on is a reason to go back to it.
+        self.start_replacing(before, loaded(&self.confirmed_firewall(next))?)?;
         self.keep(next)?;
-        self.clean(added, confirmed, Some(until))
+        let mut changed = self.clean(added, confirmed, Some(until))?;
+        // The new policy is saved. Connections that cannot be ended yet are no reason to give it up.
+        if let Some(error) = self.revoke(next) {
+            let what = "connections that lost their access may still run";
+            changed.diagnostics.push(format!("{what}: {error}"));
+        }
+        Ok(changed)
     }
 
     /// Puts `confirmed` back after `next` failed with `error`, and answers the whole error.
@@ -577,7 +594,9 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         }
         // Before its first snapshot the node has nothing the Hub could confirm.
         if settled.is_none() || confirmed.revision == 0 {
-            return self.load_confirmed(&confirmed).map(drop);
+            self.load_confirmed(&confirmed)?;
+            self.revoke(&confirmed);
+            return Ok(());
         }
         self.change(&Sent::Nothing, mode, Part::New).map(drop)
     }
@@ -615,6 +634,7 @@ impl<N: Observer + Copy> HostFirewall<'_, N> {
         done.and_then(|done| {
             self.keep(&next)?;
             self.record(|candidates| candidates.reverted = Some(tried))?;
+            self.revoke(&next);
             Ok(done)
         })
         .map_err(|error| self.failed(&confirmed, &next, error))

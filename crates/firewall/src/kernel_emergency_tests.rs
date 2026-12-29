@@ -47,6 +47,7 @@ fn the_kernel_closes_an_emergency_opening_with_no_agent_running() {
         rules: vec![deny(1, "2222"), deny(2, "7001"), deny(3, "15432")],
         policy,
         emergency: None,
+        grants: Vec::new(),
     };
     assert!(firewall.sync().unwrap());
 

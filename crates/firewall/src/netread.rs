@@ -527,7 +527,8 @@ pub fn device_from<P: AsRef<[u8]>>(payloads: &[P]) -> Result<DeviceRead, &'stati
 
 #[cfg(target_os = "linux")]
 mod kernel {
-    use std::net::Ipv4Addr;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
@@ -832,6 +833,98 @@ mod kernel {
         Ok(None)
     }
 
+    /// The node's addresses, and the kernel's answers about where it sends a packet. Each question is asked once.
+    #[derive(Debug)]
+    pub struct Routes {
+        local: BTreeSet<IpAddr>,
+        links: BTreeMap<u32, String>,
+        asked: BTreeMap<(Option<IpAddr>, IpAddr), Option<String>>,
+    }
+
+    impl Routes {
+        /// # Errors
+        ///
+        /// `network.read_failed` for a failed or malformed dump.
+        pub fn read() -> Result<Self, Failure> {
+            let failed = |e| failed("network.read_failed", e);
+            let mut local = BTreeSet::new();
+            for payload in route_dump(RTM_GETADDR, &[0u8; 8])? {
+                if let Some((_, address)) = address(&payload).map_err(failed)? {
+                    local.extend(address.address.parse::<IpAddr>());
+                }
+            }
+            let mut links = BTreeMap::new();
+            for payload in route_dump(RTM_GETLINK, &[0u8; 16])? {
+                let (index, name, ..) = link(&payload).map_err(failed)?;
+                links.insert(index, name);
+            }
+            Ok(Self {
+                local,
+                links,
+                asked: BTreeMap::new(),
+            })
+        }
+
+        fn ask(&self, from: Option<IpAddr>, to: IpAddr) -> Result<Option<String>, Failure> {
+            let bytes = |ip: IpAddr| match ip {
+                IpAddr::V4(ip) => ip.octets().to_vec(),
+                IpAddr::V6(ip) => ip.octets().to_vec(),
+            };
+            let to = bytes(to);
+            let from = from.map(bytes).filter(|from| from.len() == to.len());
+            let bits = |ip: &[u8]| u8::try_from(ip.len() * 8).expect("small");
+            // struct rtmsg: family (AF_INET 2, AF_INET6 10), dst_len, src_len, and zeros.
+            let mut header = [0u8; 12];
+            header[0] = if to.len() == 4 { AF_INET } else { 10 };
+            header[1] = bits(&to);
+            header[2] = from.as_deref().map_or(0, bits);
+            let mut w = Writer::new();
+            w.begin(RTM_GETROUTE, nl::F_REQUEST | nl::F_ACK, seq(), &header);
+            w.bytes(1, &to); // RTA_DST
+            if let Some(from) = &from {
+                w.bytes(2, from); // RTA_SRC
+            }
+            w.end();
+            let answers = match dump(NETLINK_ROUTE, &w.finish()) {
+                Ok(answers) => answers.unwrap_or_default(),
+                // Nothing leads there.
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EACCES)
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(failed("network.read_failed", error)),
+            };
+            for (_, payload) in answers {
+                let attrs = nl::attrs(payload.get(12..).unwrap_or_default())
+                    .map_err(|e| failed("network.read_failed", e))?;
+                // RTA_OIF
+                if let Some(index) = nl::find(&attrs, 4).and_then(super::ne32) {
+                    return Ok(self.links.get(&index).cloned());
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    impl crate::conntrack::Paths for Routes {
+        fn local(&self) -> &BTreeSet<IpAddr> {
+            &self.local
+        }
+
+        fn towards(&mut self, from: Option<IpAddr>, to: IpAddr) -> Result<Option<String>, Failure> {
+            if let Some(known) = self.asked.get(&(from, to)) {
+                return Ok(known.clone());
+            }
+            let answer = self.ask(from, to)?;
+            self.asked.insert((from, to), answer.clone());
+            Ok(answer)
+        }
+    }
+
     /// The generic netlink family id of `name`, or None when the kernel has no such family.
     fn family(name: &str) -> Result<Option<u16>, Failure> {
         const GENL_ID_CTRL: u16 = 0x10;
@@ -891,7 +984,9 @@ mod kernel {
 }
 
 #[cfg(target_os = "linux")]
-pub use kernel::{classify_peer, device_read, ipv4_address_owner, link_read, process_peer, zones};
+pub use kernel::{
+    Routes, classify_peer, device_read, ipv4_address_owner, link_read, process_peer, zones,
+};
 
 #[cfg(test)]
 mod tests {

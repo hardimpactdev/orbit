@@ -649,6 +649,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
         }),
         catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
+        settle_split_grants: Some(
+            orbit_hub_instances::operations::production::settle_reported_grants,
+        ),
         wake_conn_server_rollout: Some(|state| {
             Box::pin(async move {
                 if let Ok(release) = crate::hub_release::service().await {

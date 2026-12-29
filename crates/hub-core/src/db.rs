@@ -259,6 +259,7 @@ pub async fn insert_node_with_settings(
         if added == 0 {
             return Ok(false);
         }
+        firewall::lan_changed(firewall::Lan::Peers).await?;
         realtime::created(Record::Node(name)).await?;
         for role in roles {
             sql("INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, 'pending', ?3)")?
@@ -303,6 +304,7 @@ pub async fn reenroll_node_with_settings(
             .bind(wireguard_ip)
             .update()
             .await?;
+        firewall::lan_changed(firewall::Lan::Peers).await?;
         sql("DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
             .bind(name)
             .delete()
@@ -406,12 +408,17 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
             .map_err(|e| invalid(&e))?,
         stale: r.try_get::<i64>(18)? != 0,
         conflict: r.try_get::<i64>(19)? != 0,
+        peer_addresses: r
+            .try_get::<Option<String>>(20)?
+            .map(|addresses| serde_json::from_str(&addresses))
+            .transpose()
+            .map_err(|e| invalid(&e))?,
     })
 }
 
 fn node_row(r: &Row) -> Result<Node> {
     Ok(Node {
-        id: NodeId::read(r, 20)?,
+        id: NodeId::read(r, 21)?,
         name: r.try_get(0)?,
         host: r.try_get(1)?,
         version: r.try_get(2)?,
@@ -433,7 +440,7 @@ fn node_row(r: &Row) -> Result<Node> {
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, id FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -450,7 +457,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, id FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags, firewall_revision, firewall_digest, firewall_change, firewall_stale, firewall_conflict, firewall_peer_addresses, id FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)

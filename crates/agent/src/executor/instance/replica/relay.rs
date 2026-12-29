@@ -2,19 +2,19 @@
 //! core.https_address. An established stream reaches only an upgraded migration websocket.
 use super::{ActionError, Part, Ticket, invalid, lan_error};
 #[cfg(not(test))]
-use crate::executor::firewall;
+use crate::executor::firewall::grants;
 use crate::executor::{
     bus::{RelayHold, Running},
+    firewall::grants::{End, REPLICA, Tuple},
     roles::Settings,
 };
 use futures::{Sink, SinkExt, Stream, StreamExt};
-use orbit_firewall::policy::LanPeerPort;
 use orbit_incus::Failure;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    net::{Ipv4Addr, TcpListener},
+    net::{IpAddr, Ipv4Addr, TcpListener},
     num::NonZeroU16,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -267,11 +267,11 @@ pub(super) fn bind(ip: Ipv4Addr, first: u16, reserved: &[u16]) -> Result<TcpList
         .ok_or_else(|| ActionError::coded("instance.replica_lan", "No free LAN migration port."))
 }
 
-fn grant((id, part): Key) -> String {
-    let prefix = crate::executor::firewall::REPLICA_LAN_PEER_PREFIX;
+/// The owner of the relay's grant.
+fn owner((id, part): Key) -> String {
     match part {
-        Part::Container => format!("{prefix}{id}"),
-        Part::Inner => format!("{prefix}{id}:inner"),
+        Part::Container => format!("{REPLICA}{id}"),
+        Part::Inner => format!("{REPLICA}{id}:inner"),
     }
 }
 
@@ -279,9 +279,9 @@ struct Permit(Option<Settings>, Key);
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(roles) = &self.0
-            && firewall::remove_lan_peer(roles, &grant(self.1)).is_err()
+            && grants::release(roles, &owner(self.1)).is_err()
         {
-            tracing::warn!(generation=%self.1.0, part=?self.1.1, "retry removing the replica LAN grant during cleanup");
+            tracing::warn!(generation=%self.1.0, part=?self.1.1, "retry releasing the replica grant during cleanup");
         }
     }
 }
@@ -322,7 +322,7 @@ fn close_part(roles: &Settings, id: Key, operation: Option<&str>) -> Result<bool
     if operation.is_none() {
         lock(&WAITERS).remove(&id);
     }
-    firewall::remove_lan_peer(roles, &grant(id))?;
+    grants::release(roles, &owner(id))?;
     Ok(was_active)
 }
 
@@ -369,14 +369,16 @@ pub(super) fn open(
     // Held before the Offer returns its ticket, until the relay thread ends.
     let hold = running.hold_relay().ok_or_else(restarting)?;
     if let Some(settings) = roles {
-        firewall::set_lan_peer(
-            settings,
-            &grant(id),
-            LanPeerPort {
-                source: peer,
-                port: NonZeroU16::new(addr.port()).ok_or_else(lan_error)?,
-            },
-        )?;
+        let IpAddr::V4(destination) = addr.ip() else {
+            return Err(lan_error());
+        };
+        let tuple = Tuple {
+            source: peer,
+            destination,
+            port: NonZeroU16::new(addr.port()).ok_or_else(lan_error)?,
+        };
+        let end = End::Until(chrono::Utc::now() + TRANSFER);
+        grants::grant(settings, &owner(id), &[tuple], end)?;
     }
     let permit = Permit(roles.cloned(), id);
     let (stop, cancelled) = oneshot::channel();
@@ -474,9 +476,10 @@ async fn serve(
         Ok::<_, io::Error>(())
     })
     .await??;
+    // Nobody else gets in without a listener. The grant goes after the streams, since releasing it ends them.
     drop(listener);
-    drop(permit);
     while work.join_next().await.is_some() {}
+    drop(permit);
     Ok(())
 }
 
@@ -667,24 +670,21 @@ async fn forward(
 }
 
 #[cfg(test)]
-mod firewall {
+mod grants {
     use super::*;
     use crate::executor::firewall::tests::TestKernel;
 
-    pub(super) fn set_lan_peer(
+    pub(super) fn grant(
         roles: &Settings,
-        key: &str,
-        peer: LanPeerPort,
+        owner: &str,
+        tuples: &[Tuple],
+        end: End,
     ) -> Result<(), String> {
-        TestKernel::default()
-            .set_lan_peer(roles, key, Some(peer))
-            .map(drop)
+        TestKernel::default().grant(roles, owner, tuples, end)
     }
 
-    pub(super) fn remove_lan_peer(roles: &Settings, key: &str) -> Result<(), String> {
-        TestKernel::default()
-            .set_lan_peer(roles, key, None)
-            .map(drop)
+    pub(super) fn release(roles: &Settings, owner: &str) -> Result<(), String> {
+        TestKernel::default().release(roles, owner)
     }
 }
 
@@ -702,12 +702,7 @@ mod tests {
         crate::executor::firewall::tests::TestKernel::default()
             .restore(&roles, || Ok(orbit_firewall::policy::PolicyMode::Enforce))
             .unwrap();
-        let grants = || {
-            serde_json::from_slice::<BTreeMap<String, LanPeerPort>>(
-                &std::fs::read(dir.path().join("lan_peers.json")).unwrap(),
-            )
-            .unwrap()
-        };
+        let grants = || crate::executor::firewall::tests::TestKernel::default().owners(&roles);
         let running = Running::default();
         let id = Uuid::new_v4();
         let secrets = BTreeMap::from([("control".into(), "c".into()), ("fs".into(), "f".into())]);
@@ -728,7 +723,7 @@ mod tests {
         };
         let root = start(Part::Container, "root");
         let inner = start(Part::Inner, "inner");
-        assert_eq!(grants()[&format!("replica:{id}")].port.get(), root);
+        assert_eq!(grants()[&format!("replica:{id}")][0].port.get(), root);
         let Source::Finished(Ok(()), receipt) =
             settled((id, Part::Container), "root", TRANSFER).unwrap()
         else {
@@ -737,7 +732,10 @@ mod tests {
         assert!(close(&roles, id, Some((Part::Container, "root"))).unwrap());
         receipt.consume();
         assert_eq!(grants().len(), 1);
-        assert_eq!(grants()[&format!("replica:{id}:inner")].port.get(), inner);
+        assert_eq!(
+            grants()[&format!("replica:{id}:inner")][0].port.get(),
+            inner
+        );
         assert!(lock(&ACTIVE).contains_key(&(id, Part::Inner)));
         assert!(matches!(
             settled((id, Part::Inner), "inner", TRANSFER).unwrap(),

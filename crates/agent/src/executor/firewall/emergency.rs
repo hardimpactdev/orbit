@@ -79,7 +79,7 @@ impl<N: Copy> HostFirewall<'_, N> {
     }
 }
 
-impl<N: Observer + Copy> HostFirewall<'_, N> {
+impl<N: Kernel + Copy> HostFirewall<'_, N> {
     /// Opens the confirmed table for `minutes`. A repeat starts the time again.
     pub(super) fn emergency_open(
         &self,

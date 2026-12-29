@@ -536,7 +536,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         conn_server_observation: conn_server_observation.as_ref(),
         provider_clis: provider_clis.as_ref(),
         bridge_address: bridge_address.as_deref(),
-        firewall: *firewall,
+        firewall: firewall.clone(),
         wireguard_peer: wireguard_peer.as_ref(),
         lan_addresses,
         wireguard: wireguard.as_ref().map(wireguard_facts),
@@ -1566,7 +1566,7 @@ fn compare_items(
             drift: reported.map(|r| r.drift.clone()).unwrap_or_default(),
         });
     }
-    if let Some(firewall) = observed.and_then(|state| state.firewall) {
+    if let Some(firewall) = observed.and_then(|state| state.firewall.as_ref()) {
         let snapshot = snapshot_drift(firewall.applied, desired, takes_snapshots);
         out.push(firewall_item(firewall, ports, snapshot));
     }
@@ -1639,7 +1639,7 @@ fn compare_items(
     out
 }
 
-fn transport_ports_mismatch(firewall: FirewallState, ports: TransportPorts) -> bool {
+fn transport_ports_mismatch(firewall: &FirewallState, ports: TransportPorts) -> bool {
     !firewall
         .transport_ports
         .is_some_and(|reported| ports.held_as(reported))
@@ -1663,7 +1663,7 @@ fn snapshot_drift(
 }
 
 fn firewall_item(
-    firewall: FirewallState,
+    firewall: &FirewallState,
     ports: Option<TransportPorts>,
     snapshot: Option<&str>,
 ) -> Item {
@@ -1683,6 +1683,9 @@ fn firewall_item(
     }
     if firewall.emergency_open.is_some() {
         drift.push("firewall.emergency_open".into());
+    }
+    if firewall.revoking {
+        drift.push("firewall.revoking".into());
     }
     if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
         drift.push("firewall.transport_ports_mismatch".into());
@@ -1828,7 +1831,7 @@ pub fn plan(
     let agent = agent.filter(|_| !full);
     let firewall = desired.transport_ports.is_some_and(|ports| {
         observed
-            .and_then(|state| state.firewall)
+            .and_then(|state| state.firewall.as_ref())
             .is_none_or(|firewall| {
                 transport_ports_mismatch(firewall, ports)
                     || (desired
@@ -2320,15 +2323,17 @@ mod tests {
             in_sync: Some(true),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
             wireguard_listen_port: None,
             applied: None,
         };
-        state.firewall = Some(healthy);
+        state.firewall = Some(healthy.clone());
         assert!(plan(&desired, Some(&state), None, false).is_empty());
 
         state.firewall = Some(FirewallState {
             detected_mode: Some(PolicyMode::Coexist),
-            ..healthy
+            ..healthy.clone()
         });
         let drift = items(&desired, Some(&state));
         assert_eq!(drift[0].family, "firewall");
@@ -2339,7 +2344,7 @@ mod tests {
 
         state.firewall = Some(FirewallState {
             transport_ports: Some(TransportPorts::bootstrap(NonZeroU16::new(4254).unwrap())),
-            ..healthy
+            ..healthy.clone()
         });
         let work = plan(&desired, Some(&state), None, false);
         assert!(work.firewall);
@@ -2357,11 +2362,13 @@ mod tests {
             in_sync: Some(true),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
             wireguard_listen_port: None,
             applied: None,
         };
-        let shown = |firewall| {
-            let item = firewall_item(firewall, None, None);
+        let shown = |firewall: FirewallState| {
+            let item = firewall_item(&firewall, None, None);
             assert!(!item.matches && !item.unverifiable);
             item.drift
         };
@@ -2373,7 +2380,7 @@ mod tests {
             let drift = shown(FirewallState {
                 unconfirmed: Some(unconfirmed),
                 in_sync: Some(in_sync),
-                ..healthy
+                ..healthy.clone()
             });
             assert_eq!(drift, ["firewall.unconfirmed"], "{unconfirmed:?}");
         }
@@ -2381,9 +2388,14 @@ mod tests {
             emergency_open: Some(EmergencyOpen {
                 until: Some(chrono::Utc::now()),
             }),
-            ..healthy
+            ..healthy.clone()
         };
-        assert_eq!(shown(open), ["firewall.emergency_open"]);
+        assert_eq!(shown(open.clone()), ["firewall.emergency_open"]);
+        let revoking = FirewallState {
+            revoking: true,
+            ..healthy.clone()
+        };
+        assert_eq!(shown(revoking), ["firewall.revoking"]);
         // A converge tries an unconfirmed table again. Only its time or the console ends an opening.
         assert!(!open.needs_reconcile());
     }
@@ -2420,6 +2432,8 @@ mod tests {
                 in_sync: Some(true),
                 unconfirmed: None,
                 emergency_open: None,
+                unsettled: Default::default(),
+                revoking: false,
                 wireguard_listen_port: None,
                 applied,
             });
@@ -2504,6 +2518,8 @@ mod tests {
                 in_sync: Some(true),
                 unconfirmed: None,
                 emergency_open: None,
+                unsettled: Default::default(),
+                revoking: false,
                 wireguard_listen_port: None,
                 applied: None,
             });
@@ -2917,6 +2933,8 @@ mod tests {
             in_sync: Some(false),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
             wireguard_listen_port: None,
             applied: None,
         });

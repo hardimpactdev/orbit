@@ -30,7 +30,9 @@ use orbit_proto::firewall::{
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::rpc::{self, FirewallList};
-use orbit_proto::{FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action};
+use orbit_proto::{
+    FIREWALL_GRANTS_CAPABILITY, FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action,
+};
 use serde_json::json;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -387,10 +389,7 @@ pub async fn current(state: &AppState, node: &db::Node) -> Result<bool, JobError
         return Ok(false);
     }
     let content = content(state, &node.name, &rules, None, None).await?;
-    Ok(node
-        .firewall
-        .wanted
-        .is_some_and(|wanted| wanted.digest == content.digest()))
+    Ok(node.firewall.names(&content))
 }
 
 /// Takes one state report of `node`, already recorded: the one trigger that catches a node up. The first report over a
@@ -564,18 +563,27 @@ impl<'a> Queue<'a> {
         });
         let change = change.as_ref();
         let mut snapshot = content(self.state, self.node, &rules, change, planned).await?;
-        let digest = snapshot.digest();
         snapshot.revision = match numbered.wanted {
-            Some(wanted) if !conflict && wanted.digest == digest => wanted.revision,
+            Some(wanted) if !conflict && numbered.names(&snapshot) => wanted.revision,
             wanted => {
                 let highest = |held: Option<Applied>| held.map_or(0, |held| held.revision);
                 highest(wanted).max(highest(applied)) + 1
             }
         };
         let next = snapshot.applied();
-        if change.is_some() || numbered.stale || numbered.conflict || numbered.wanted != Some(next)
+        // An agent that begins to take the addresses is told apart from then on, also while there are none.
+        let known = self.state.node_states.known_roles(self.node);
+        let takes_addresses = known.supports(FIREWALL_GRANTS_CAPABILITY);
+        let addresses = takes_addresses.then_some(&snapshot.peer_addresses);
+        if change.is_some()
+            || numbered.stale
+            || numbered.conflict
+            || numbered.wanted != Some(next)
+            || numbered.peer_addresses.as_ref() != addresses
         {
-            fdb::number(self.node, next, change).await.map_err(db_err)?;
+            fdb::number(self.node, next, addresses, change)
+                .await
+                .map_err(db_err)?;
         }
         Ok(Some(snapshot))
     }
@@ -589,7 +597,7 @@ impl<'a> Queue<'a> {
         planned: Option<Cluster>,
     ) -> Result<bool, JobError> {
         let content = content(self.state, self.node, rules, change, planned).await?;
-        Ok(numbered.wanted.map(|wanted| wanted.digest) != Some(content.digest()))
+        Ok(!numbered.names(&content))
     }
 
     async fn send(&self, apply: Apply) -> Result<OrderReceiptOutcome, JobError> {
@@ -873,7 +881,8 @@ fn wire(rule: &fdb::Rule) -> Result<FirewallRule, JobError> {
 
 /// What the Hub decides about `node`, not numbered yet: the rules the last acknowledged snapshot held, with `change`
 /// carried out, the transport ports and the node's Cluster LAN peers, with `planned` in place of that Cluster's record. An
-/// agent that can render strict access is told that the node has legacy access, and its LAN address.
+/// agent that can render strict access is told that the node has legacy access, and its LAN address. One that keeps grants
+/// is told the addresses its peers dial.
 async fn content(
     state: &AppState,
     node: &str,
@@ -923,6 +932,9 @@ async fn content(
         snapshot.lan_address = record
             .and_then(|record| record.lan_ip.as_deref())
             .and_then(crate::lan::private_host);
+    }
+    if known.supports(FIREWALL_GRANTS_CAPABILITY) {
+        snapshot.peer_addresses = crate::bulk::peer_addresses(node, &nodes, &clusters);
     }
     Ok(snapshot)
 }

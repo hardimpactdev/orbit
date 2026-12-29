@@ -42,6 +42,7 @@ pub(super) mod php_bridge;
 mod phpactor;
 pub(super) mod publish;
 mod release;
+pub(in crate::executor) use release::split;
 mod replica;
 pub(super) use replica::run as replicate;
 #[cfg(test)]

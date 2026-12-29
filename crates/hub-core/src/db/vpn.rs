@@ -241,7 +241,7 @@ pub async fn set_wireguard_ip(node: &str, address: Option<Ipv4Addr>) -> Result<(
         .bind(address.map(|a| a.to_string()))
         .statement()
         .await?;
-    Ok(())
+    super::firewall::lan_changed(super::firewall::Lan::Peers).await
 }
 
 /// The node that has this WireGuard address, if any.

@@ -281,7 +281,6 @@ impl Facts {
             bridge_input_ports,
             role_ports: self.role_ports(ports),
             lan_databases: Vec::new(),
-            lan_peers: Vec::new(),
             lan_dns: self.lan_dns.clone(),
             cluster_lan_allows: Vec::new(),
             isolates_peers: tunnel.isolated,

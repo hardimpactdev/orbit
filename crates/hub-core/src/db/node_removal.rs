@@ -294,11 +294,12 @@ pub async fn delete(node: &str, offline: bool) -> Result<bool> {
         super::conn::release_node_ports(node).await?;
         // A rollback (a record the node still owns) drops the queued event with the delete.
         realtime::deleted(Record::Node(node)).await?;
-        Ok(sql("DELETE FROM nodes WHERE name = ?1")?
+        let gone = sql("DELETE FROM nodes WHERE name = ?1")?
             .bind(node)
             .delete()
-            .await?
-            > 0)
+            .await?;
+        super::firewall::lan_changed(super::firewall::Lan::Peers).await?;
+        Ok(gone > 0)
     })
     .await
 }

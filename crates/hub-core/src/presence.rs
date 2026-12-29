@@ -1489,9 +1489,18 @@ async fn record_state(
         && node.agent
         && devices_starting(previous.as_ref())
         && !devices_starting(Some(&observed));
+    let unsettled = observed
+        .firewall
+        .as_ref()
+        .map(|held| held.unsettled.clone());
     let changed = state.node_states.record(observed, at);
     if queue_events {
         crate::firewall::snapshot::reported(state, node);
+        if let Some(instances) = unsettled.filter(|instances| !instances.is_empty())
+            && let Some(settle) = state.hooks.settle_split_grants
+        {
+            settle(state.clone(), node.name.clone(), instances);
+        }
     }
     if returned || devices_came_up {
         reconcile_mac(state, &node.name);
@@ -3601,6 +3610,8 @@ mod tests {
             in_sync: Some(true),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
             wireguard_listen_port: None,
             applied: None,
         });

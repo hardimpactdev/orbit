@@ -568,36 +568,33 @@ fn lan_database_forwarding_requires_original_private_destination_and_source_subn
 }
 
 #[test]
-fn lan_peer_input_rule_emits_32_for_private_ipv4_and_ignores_non_private() {
+fn one_rule_admits_every_grant_after_the_operator_rules_in_both_kinds_of_access() {
     let mut policy = HostPolicy::enforce();
-    let private_source = std::net::Ipv4Addr::new(192, 168, 6, 11);
-    let public_source = std::net::Ipv4Addr::new(203, 0, 113, 11);
-    let port = std::num::NonZeroU16::new(8444).unwrap();
-    policy.lan_peers.push(LanPeerPort {
-        source: private_source,
-        port,
-    });
-    policy.lan_peers.push(LanPeerPort {
-        source: public_source,
-        port,
-    });
-    let rules = floor_after("input", &policy);
-    let peer_rules: Vec<_> = rules
-        .iter()
-        .filter(|(comment, _, _)| comment == "floor:lan-peer")
-        .collect();
-    assert_eq!(peer_rules.len(), 1, "only private IPv4 peers emit a rule");
-    let (_, exprs, action) = &peer_rules[0];
-    assert_eq!(*action, Action::Accept);
-    assert!(exprs.contains(&cmp(CmpOp::EQ, private_source.octets())));
-    assert!(exprs.contains(&cmp(CmpOp::EQ, [Protocol::Tcp.number()])));
-    assert!(exprs.contains(&cmp(CmpOp::EQ, 8444u16.to_be_bytes())));
-    assert!(!exprs.contains(&cmp(CmpOp::EQ, public_source.octets())));
-    // Exact /32 host match needs no Bitwise mask expression.
-    assert!(
-        !exprs.iter().any(|e| matches!(e, Expr::Bitwise { .. })),
-        "exact /32 source match should not emit a subnet mask: {exprs:?}"
-    );
+    policy.wireguard_interface = Some("wg0".into());
+    let deny = Rule::new("orbit:rule-1", Action::Drop);
+    for strict in [
+        None,
+        Some(exposure::Strict {
+            source_sets: [("admin".into(), [IpAddr::from([10, 44, 0, 9])].into())].into(),
+            ..Default::default()
+        }),
+    ] {
+        policy.strict = strict;
+        let table = render_with_policy("t", std::slice::from_ref(&deny), &[], &policy).unwrap();
+        assert!(table.sets.contains(&grants::set()));
+        let at = |comment: &str| {
+            let mut found = table.rules.iter().enumerate();
+            let found = found.by_ref().filter(|(_, rule)| rule.comment == comment);
+            found.map(|(at, _)| at).collect::<Vec<_>>()
+        };
+        let [grant] = at("floor:grant")[..] else {
+            panic!("{:?}", at("floor:grant"));
+        };
+        assert!(at("orbit:rule-1")[0] < grant);
+        assert_eq!(table.rules[grant].chain, "input");
+    }
+    let coexist = render("t", &[deny], &[]).unwrap();
+    assert!(coexist.sets.is_empty() && coexist.rules.iter().all(|r| r.comment != "floor:grant"));
 }
 
 /// An address no policy names.
@@ -1114,6 +1111,7 @@ fn denied(emergency: Option<emergency::Opening>) -> Ruleset {
         rules: vec![deny(1, "22"), deny(2, "8080"), deny(3, "2222")],
         policy,
         emergency,
+        grants: Vec::new(),
     }
     .plan()
     .unwrap()

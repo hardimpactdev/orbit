@@ -547,11 +547,9 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, ActionError> {
             .map_err(incus::incus_error)?;
         }
     }
-    // Withdraw any private-LAN firewall rules opened for this Instance's split worker services.
-    crate::executor::firewall::remove_lan_peers_with_prefix(
-        s,
-        &super::split::split_lan_peer_prefix(id),
-    )?;
+    // End the grants of this Instance's split worker services.
+    let services = super::split::grant_prefix(id);
+    crate::executor::firewall::grants::release_all(s, |owner| owner.starts_with(&services))?;
     // Its sites answer 503 until the Hub withdraws them; the node forgets the release.
     let caddy = crate::executor::roles::caddy::node(s);
     orbit_caddy::block_on(caddy.switch_release(id, None))??;

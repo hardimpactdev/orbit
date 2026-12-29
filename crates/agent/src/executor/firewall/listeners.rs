@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -80,11 +80,54 @@ fn in_time(until: Instant) -> io::Result<()> {
     }
 }
 
+/// Both ends of every TCP connection that the process with the folder `process` holds, its own end first.
+///
+/// # Errors
+///
+/// Those of [`read`].
+pub(super) fn connected(process: &Path, until: Instant) -> io::Result<Vec<super::revoke::Ends>> {
+    let mut held = BTreeSet::new();
+    for file in fs::read_dir(process.join("fd"))? {
+        in_time(until)?;
+        // A descriptor can close at any point of this walk.
+        let target = fs::read_link(file?.path()).ok();
+        held.extend(target.and_then(|target| inode(target.to_str()?)));
+    }
+    let mut out = Vec::new();
+    for name in ["tcp", "tcp6"] {
+        let file = match File::open(process.join("net").join(name)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound && name == "tcp6" => continue,
+            Err(err) => return Err(err),
+        };
+        for line in BufReader::new(file).lines().skip(1) {
+            in_time(until)?;
+            let line = line?;
+            let bad = || io::Error::other(format!("unreadable line in net/{name}"));
+            let (address, port, _, inode) = socket(&line).ok_or_else(bad)?;
+            if held.contains(&inode) {
+                let remote = line.split_ascii_whitespace().nth(2).and_then(endpoint);
+                out.push((
+                    SocketAddr::new(address, port),
+                    remote.ok_or_else(bad)?.into(),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// `sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...`: the local address, port, state and
-/// inode. An IPv4 address in IPv6 form is the IPv4 address.
+/// inode.
 fn socket(line: &str) -> Option<(IpAddr, u16, &str, u64)> {
     let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-    let (address, port) = fields.get(1)?.split_once(':')?;
+    let (address, port) = endpoint(fields.get(1)?)?;
+    Some((address, port, fields.get(3)?, fields.get(9)?.parse().ok()?))
+}
+
+/// One end as the table prints it. An IPv4 address in IPv6 form is the IPv4 address.
+fn endpoint(text: &str) -> Option<(IpAddr, u16)> {
+    let (address, port) = text.split_once(':')?;
     // Each 32-bit word of the address is printed as a number, so its bytes are in host order.
     let words = address
         .as_bytes()
@@ -97,12 +140,7 @@ fn socket(line: &str) -> Option<(IpAddr, u16, &str, u64)> {
         [_, _, _, _] => IpAddr::from(Ipv6Addr::from(<[u8; 16]>::try_from(words.concat()).ok()?)),
         _ => return None,
     };
-    Some((
-        address.to_canonical(),
-        u16::from_str_radix(port, 16).ok()?,
-        fields.get(3)?,
-        fields.get(9)?.parse().ok()?,
-    ))
+    Some((address.to_canonical(), u16::from_str_radix(port, 16).ok()?))
 }
 
 /// Whether a process other than PID 1 holds every socket that listens at one of `paths`. systemd (PID 1) listens for a
