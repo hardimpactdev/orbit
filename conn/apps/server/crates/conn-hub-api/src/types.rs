@@ -1501,7 +1501,7 @@ pub struct TaskInsightsTurnFailuresRunsItem {
     ///What came of the failure. `observed`: not decided yet. `waiting`: its retry waits, or never ran because the task ended. `retried`: the retry was sent. `stopped`: it flagged the task. `settled`: the turn ended well all the same, as with a valid receipt. A later Hub can add words.
     pub outcome: ::std::string::String,
     pub project_id: i64,
-    ///Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `instance_unavailable`, `fatal` or `unknown`. A later Hub can add words. Orbit retries only `rate_limited`, `server_error` and `transport_lost`. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent.
+    ///Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `fatal` or `unknown`. Orbit adds what it finds itself: `instance_unavailable`, `stopped`, `stalled`, `unconfirmed`, `no_changes` and, for a flag no run raised, `dispatch_failed`. A later Hub can add words. Orbit continues a failed run only for `rate_limited`, `server_error` and `transport_lost`; a stalled turn and an unsent prompt have their own retries. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent.
     pub reason: ::std::string::String,
     ///When that turn or a later one of the task ended well. Null for a run that stopped the task.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
@@ -1740,7 +1740,7 @@ pub struct TaskTurnFailure {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub error_code: ::std::option::Option<::std::string::String>,
     pub failed_at: ::std::string::String,
-    ///Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `instance_unavailable`, `fatal` or `unknown`. A later Hub can add words. Orbit retries only `rate_limited`, `server_error` and `transport_lost`. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent.
+    ///Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `fatal` or `unknown`. Orbit adds what it finds itself: `instance_unavailable`, `stopped`, `stalled`, `unconfirmed`, `no_changes` and, for a flag no run raised, `dispatch_failed`. A later Hub can add words. Orbit continues a failed run only for `rate_limited`, `server_error` and `transport_lost`; a stalled turn and an unsent prompt have their own retries. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent.
     pub reason: ::std::string::String,
     ///The automatic retries spent on the consecutive failures up to this one.
     pub retries: i64,

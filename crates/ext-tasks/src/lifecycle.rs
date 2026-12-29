@@ -15,8 +15,12 @@ use orbit_extension::{
     task_groups::{PreparedInstance, TaskEnd},
     task_merge::PullRequestState,
 };
-use orbit_proto::instance::{
-    INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED, INSTANCE_VM_TEMPLATE_UNVERIFIED,
+use orbit_proto::{
+    conn::TurnFailureReason,
+    instance::{
+        INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED,
+        INSTANCE_VM_TEMPLATE_UNVERIFIED,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +29,9 @@ use crate::{
     model::{AttentionReason, TaskStatus},
     queue, runner,
     store::{self, Admission, Row},
-    tasks, teardown, wake, workflow,
+    tasks, teardown,
+    turn_failures::{self, TurnFailure},
+    wake, workflow,
 };
 
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
@@ -1150,6 +1156,7 @@ async fn turn_failed(
         )
         .await?
         {
+            turn_failures::flagged(id, None, &TurnFailure::dispatch(error), Utc::now()).await?;
             tasks::publish(tasks::UPDATED, id).await?;
         }
         Ok(())
@@ -2343,7 +2350,7 @@ async fn first_prepared_turn(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
             .await?
             .is_none_or(|task| task.attention.is_some());
         if !flagged {
-            crate::flag_attention(id, AttentionReason::TurnFailed, Some(&error.message)).await?;
+            crate::flag_turn_failed(id, &error.message, &TurnFailure::dispatch(error)).await?;
         }
     }
     sent
@@ -2387,7 +2394,8 @@ pub(crate) async fn flag_stranded(host: &dyn Host) -> HostResult<()> {
         };
         if store::stranded().await?.contains(&id) {
             tracing::warn!(task = id, "Flagging a running task that has no workflow");
-            crate::flag_attention(id, AttentionReason::TurnFailed, Some(STRANDED)).await?;
+            let failure = TurnFailure::only(TurnFailureReason::DispatchFailed);
+            crate::flag_turn_failed(id, STRANDED, &failure).await?;
         }
     }
     Ok(())
