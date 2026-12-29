@@ -27,7 +27,7 @@ When Orbit registers a new App through a manifest, it requests these permissions
 
 Rather than handing out broad credentials, the Hub signs a 9-minute RS256 App JWT in memory and mints a short-lived installation token (at most 1 hour) narrowed to one repository and only the permissions that step needs. Any token GitHub returns with extra permissions, a write permission when read-only was requested, or a lifetime longer than 1 hour is rejected and never used.
 
-Only one step uses Actions write access: running a task pull request's [unrelated failed jobs](/concepts/tasks#whose-a-failed-check-is) once more. That token is limited to one repository and to `actions: write`. Every Actions read still uses its own `actions: read` token.
+Orbit uses Actions write access only to rerun failed jobs after a [verified pre-checkout outage](/concepts/tasks#whose-a-failed-check-is). That token is limited to one repository and to `actions: write`. Every Actions read still uses its own `actions: read` token.
 
 ### Approve Actions write access
 
