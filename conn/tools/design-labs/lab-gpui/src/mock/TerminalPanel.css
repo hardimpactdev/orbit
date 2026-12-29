@@ -12,19 +12,22 @@
 .desktop[data-panels="separate"] .lab-terminal {
   background: var(--side);
 }
-/* The first row on screen stands beside the floating buttons, the second clear under them, and only
-   whole rows show. */
+/* The floating buttons are in the panel's own corner, as the containers of a bar are. The first row starts
+   beside them, the second is clear under them, and only whole rows show. */
 .terminal-view {
+  --float-inset: var(--control-inset);
   box-sizing: border-box;
   flex: 1;
   min-height: 0;
-  padding: calc(var(--float-inset) + var(--bar-control) / 2 - 7px) 0 12px;
+  padding: 15px 0 12px;
 }
 .terminal-screen {
   box-sizing: border-box;
   height: round(down, 100%, 18px);
   padding: 0 12px 0 16px;
   overflow: hidden auto;
+  /* Conn's terminal draws no scrollbar. */
+  scrollbar-width: none;
   color: var(--native-terminalForeground);
   cursor: text;
   font: 13px/18px "JetBrains Mono", ui-monospace, monospace;

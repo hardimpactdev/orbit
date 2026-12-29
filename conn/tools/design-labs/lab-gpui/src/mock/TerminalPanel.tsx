@@ -2,7 +2,7 @@
 // no bar: a remote machine's name, Clear and Restart float over the first row. The output is invented (`terminalFixture.ts`) and nothing can be typed.
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
-import { PanelBarButton, PanelBarFloat, PanelBarText, panelBarView, useFloatClearOfScrollbar } from "./PanelBar";
+import { PanelBarButton, PanelBarFloat, PanelBarText, panelBarView } from "./PanelBar";
 import { FOLDER, MACHINE, output, prompt, type Line } from "./terminalFixture";
 import "./TerminalPanel.css";
 
@@ -70,7 +70,6 @@ export function TerminalPanel() {
   useEffect(() => {
     if (view.current) view.current.scrollTop = view.current.scrollHeight;
   }, [session, screen, remote]);
-  useFloatClearOfScrollbar(view);
   const text = note(session, remote);
   const tools = [
     <PanelBarButton key="clear" icon="clean" label="Clear terminal" onClick={() => setScreen("prompt")} />,
