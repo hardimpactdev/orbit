@@ -763,24 +763,26 @@ function DesktopLab() {
           )}
           <strong className="title">{thread.title}</strong>
           <div className="spacer" />
-          <Tool
-            label="Toggle thread details"
-            icon="panel-menu"
-            aria-pressed={details}
-            onClick={() => setDetails(!details)}
-          />
-          <Tool
-            label="Toggle terminal"
-            icon="panel-bottom"
-            aria-pressed={terminal}
-            onClick={() => setTerminal(!terminal)}
-          />
-          <Tool
-            label="Toggle right panel"
-            icon="sidebar-right"
-            aria-pressed={!!panel}
-            onClick={() => navigate(thread.id, panel ? null : "Tasks")}
-          />
+          <span className="header-actions">
+            <Tool
+              label="Toggle thread details"
+              icon="panel-menu"
+              aria-pressed={details}
+              onClick={() => setDetails(!details)}
+            />
+            <Tool
+              label="Toggle terminal"
+              icon="panel-bottom"
+              aria-pressed={terminal}
+              onClick={() => setTerminal(!terminal)}
+            />
+            <Tool
+              label="Toggle right panel"
+              icon="sidebar-right"
+              aria-pressed={!!panel}
+              onClick={() => navigate(thread.id, panel ? null : "Tasks")}
+            />
+          </span>
         </header>
         {details && (
           <ThreadDetails

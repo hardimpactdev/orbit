@@ -190,10 +190,10 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 [Three cards](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff): the thread list, the thread and the right panel, on the outer shell.
 
 - **Cards:** 14px corners on all four, 4px from the window's edge and from each other, no line around them, all three with the same background. The gap is bare shell.
-- **Top bar:** 44px of bare shell over the cards, without a line. Everything in it is centred on its height. Its buttons are 28px with 10px corners and a 16px muted icon; hovered they have the hover fill, pressed the selected one, with the icon in the text colour.
+- **Top bar:** 44px of bare shell over the cards, without a line. Everything in it is centred on its height. Its buttons are 28px with 10px corners and a 16px muted icon, 4px apart; hovered they have the hover fill, pressed the selected one, with the icon in the text colour.
   - **Over the list:** the window's three buttons, then hide list at x 90px, and Settings, which ends 10px before the card's end.
-  - **Over the thread:** 20px from the card's start a 14px folder, the project, a slash, and the thread's title (14/20, the title medium, the rest muted); a subagent has its parent's title before its own. At the end thread details, terminal and right panel, 8px apart, the last one 10px before the card's end.
-  - **Over the panel:** its tabs, then add; at the end maximize and close, 4px apart, 11px before the card's end. A tab is 28px, 10px corners, 8px at the sides, 4px apart, at most 160px wide, 14/20, its icon in a 20px slot that shows a cross while the tab is hovered. The open one has the selected fill and the text colour.
+  - **Over the thread:** 20px from the card's start a 14px folder, the project, a slash, and the thread's title (14/20, the title medium, the rest muted); a subagent has its parent's title before its own. At the end thread details, terminal and right panel, the last one 11px before the card's end.
+  - **Over the panel:** its tabs, then add; at the end maximize and close, also 11px before the card's end, so that the last button stays in place when the panel opens. A tab is 28px, 10px corners, 8px at the sides, 4px apart, at most 160px wide, 14/20, its icon in a 20px slot that shows a cross while the tab is hovered. The open one has the selected fill and the text colour.
 - **Short divider:** 1 by 16px, in the middle of the gap and of the top bar, between two cards that stand side by side. It is decoration: the window is dragged through it.
 - **Widths:** the right panel 600px, at least 360px, at most 1000px and 70% of the window; the thread keeps at least 280px beside it. The panel gives way first, in a small window also below its 360px. The list's limits are the app's.
 - **Resizing:** drag the gap or up to 4px of the card on either side; only the pointer's shape says so. The handle stops at the limits and responds at once when it is dragged back.
@@ -201,7 +201,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 | State | |
 | --- | --- |
 | Only the thread and the list | [without a panel](http://127.0.0.1:5800/?thread=orbit-task-receipt), the thread's card runs to the window's edge less 4px |
-| List hidden | [without it](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.threadList=hidden), and [beside a panel](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff&state.shell.threadList=hidden): show list and Settings stand at x 90px in the thread's part of the top bar, 4px apart, and there is no divider before it |
+| List hidden | [without it](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.threadList=hidden), and [beside a panel](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff&state.shell.threadList=hidden): show list and Settings stand at x 90px in the thread's part of the top bar, and there is no divider before it |
 | Panel fills the window | [maximized](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff&state.shell.panel=maximized), 4px from every edge under the top bar; its tabs start after the window's buttons, and there is no divider |
 | Subagent open | [its breadcrumb](http://127.0.0.1:5800/?thread=server-cache-schema) |
 
@@ -209,7 +209,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** ⌘B list, ⌘J terminal, ⌘⌥B panel, ⌘, Settings. The gap takes the focus and moves 8px with ← and →; focus shows a 2px line in it.
 
-**Unlike the app:** the app has the separate cards and their gaps. Still different: its cards have 24px corners at the top and a half-pixel line around them, and the thread and the panel are darker than the list, whose fill (`thread_list_fill`) all three get. There are no dividers in its top bar. Its buttons and tabs there have 8px corners, "add" is 24px, and the buttons over the thread stand 4px apart.
+**Unlike the app:** the app has the separate cards and their gaps. Still different: its cards have 24px corners at the top and a half-pixel line around them, and the thread and the panel are darker than the list, whose fill (`thread_list_fill`) all three get. There are no dividers in its top bar. Its buttons and tabs there have 8px corners, and "add" is 24px.
 
 ### Thread list
 
