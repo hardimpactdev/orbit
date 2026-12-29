@@ -1851,7 +1851,7 @@
   height: 14px;
 }
 
-/* What stands in the bars: a page's title, the screen's status dot and its Dynamic switch. */
+/* What stands in the bars: a page's title, the screen's state and its Dynamic switch. */
 .panel-bar .dev-bar-title {
   color: var(--ink);
   font-size: 14px;
@@ -1873,25 +1873,14 @@
   color: var(--ink);
 }
 
-.dev-bar-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  margin: 0 4px 0 8px;
-  border-radius: 50%;
-  background: var(--dev-muted);
-}
-
-.dev-bar-dot[data-tone="success"] {
-  background: var(--dev-success);
-}
-
-.dev-bar-dot[data-tone="warning"] {
-  background: var(--dev-warning);
-}
-
-.dev-bar-dot[data-tone="error"] {
-  background: var(--dev-error);
+/* Read, not drawn: it takes no room in the bar. */
+.dev-bar-state {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .dev-bar-switch {

@@ -1660,7 +1660,6 @@ export function DevicesPanel() {
       ...vms.map((vm) => ({ key: vm.key, label: vm.label, kind: "vm" as const })),
     ];
     const connected = vmConnection === "connected";
-    const status = VM_STATUS[vmConnection];
     const notice =
       vmConnection === "TCC required"
         ? { text: "Screen Recording is not allowed for Orbit on this Mac.", error: true }
@@ -1674,13 +1673,10 @@ export function DevicesPanel() {
     return (
       <div className="devices-panel" onClick={() => menu && setMenu(null)}>
         <PanelBar line={!!notice} label="VM screen toolbar">
-          <i
-            className="dev-bar-dot"
-            data-tone={status.tone}
-            role="status"
-            aria-label={status.label}
-            data-tip={status.label}
-          />
+          {/* The screen under the bar shows the state; screen readers get it from here. */}
+          <span className="dev-bar-state" role="status">
+            {VM_STATUS[vmConnection]}
+          </span>
           <PanelBarGroup className="dev-bar-identity">
             <span className="dev-anchor" onClick={(e) => e.stopPropagation()}>
               <PanelBarButton
@@ -2621,9 +2617,9 @@ function BackButton() {
 }
 
 const VM_STATUS = {
-  connected: { tone: "success", label: "Connected" },
-  connecting: { tone: "warning", label: "Connecting" },
-  disconnected: { tone: "muted", label: "Disconnected" },
-  "TCC required": { tone: "error", label: "TCC required" },
+  connected: "Connected",
+  connecting: "Connecting",
+  disconnected: "Disconnected",
+  "TCC required": "TCC required",
 } as const;
 type VmConnection = keyof typeof VM_STATUS;
