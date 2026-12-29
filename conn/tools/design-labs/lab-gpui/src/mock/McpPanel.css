@@ -125,10 +125,6 @@
   min-height: 0;
   border-right: 1px solid var(--list-line);
 }
-/* As far down as the containers on the row of tabs beside it. */
-.mcp-items > .panel-bar {
-  padding-top: calc(2 * var(--control-inset));
-}
 .mcp-items-list {
   display: grid;
   flex: 1;
