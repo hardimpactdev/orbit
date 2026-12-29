@@ -253,6 +253,7 @@ mod tests {
         // The later columns of the same table, so that all come back in their order.
         run("ALTER TABLE nodes DROP COLUMN firewall_ahead").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_recorded").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_sources").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_exposures").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_access").await;
         run("ALTER TABLE operations DROP COLUMN listeners_kept").await;
@@ -261,10 +262,11 @@ mod tests {
         run("ALTER TABLE websocket_app_targets DROP COLUMN worker_listener_node").await;
         run("ALTER TABLE websocket_app_targets DROP COLUMN listener_node").await;
         run("DROP TABLE node_roles_served").await;
-        run("DELETE FROM migrations WHERE migration = '2026_12_29_100000_firewall_exposures'")
+        run("DROP TABLE wireguard_address_waits").await;
+        run("DELETE FROM migrations WHERE migration IN ('2026_12_29_100000_firewall_exposures', '2026_12_29_110000_wireguard_address_waits')")
             .await;
         run("DROP TABLE firewall_held_paths").await;
-        run("DELETE FROM migrations WHERE migration = '2026_12_29_110000_firewall_held_paths'")
+        run("DELETE FROM migrations WHERE migration = '2026_12_29_120000_firewall_held_paths'")
             .await;
         crate::testing::before_node_ids().await;
         // A later column of the same table, so that both come back in their order.

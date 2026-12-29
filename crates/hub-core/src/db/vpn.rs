@@ -236,12 +236,17 @@ pub async fn clear_peer_policy() -> Result<()> {
 }
 
 pub async fn set_wireguard_ip(node: &str, address: Option<Ipv4Addr>) -> Result<()> {
-    sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")?
-        .bind(node)
-        .bind(address.map(|a| a.to_string()))
-        .statement()
-        .await?;
-    super::firewall::lan_changed(super::firewall::Lan::Peers).await
+    let address = address.map(|a| a.to_string());
+    super::transaction(async |_| {
+        super::address_waits::moves(node, address.as_deref()).await?;
+        sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")?
+            .bind(node)
+            .bind(&address)
+            .statement()
+            .await?;
+        super::firewall::lan_changed(super::firewall::Lan::Peers).await
+    })
+    .await
 }
 
 /// The node that has this WireGuard address, if any.

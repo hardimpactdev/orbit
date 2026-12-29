@@ -774,6 +774,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                     exposures: None,
                     recorded: None,
                     ahead: None,
+                    sources: None,
                 },
             };
             let newest = state.node_states.newest(&n.name);

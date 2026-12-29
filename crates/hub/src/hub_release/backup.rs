@@ -285,6 +285,8 @@ fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
                  'revision', l.firewall_revision, 'digest', l.firewall_digest,
                  'exposures', substr(l.firewall_exposures, instr(l.firewall_exposures, ' ') + 1),
                  'peer_addresses', json(l.firewall_peer_addresses),
+                 'sources', json(CASE WHEN json_extract(l.firewall_sources, '$.revision') = l.firewall_revision
+                     THEN json_extract(l.firewall_sources, '$.addresses') END),
                  'recorded', substr(l.firewall_recorded, instr(l.firewall_recorded, ' ') + 1))
              FROM live.nodes l
              WHERE l.id = nodes.id AND l.firewall_revision > nodes.firewall_revision
@@ -459,7 +461,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live.db");
         let target = dir.path().join("backup");
-        let app = app::tool(path.to_str().unwrap(), None);
+        let app = app::tool(
+            path.to_str().unwrap(),
+            orbit_hub_core::access::WireGuardNetwork::testing(),
+        );
 
         app.scope(async || {
             db::sql("CREATE TABLE sample (n INTEGER)")?
@@ -556,7 +561,10 @@ mod tests {
         let live = dir.path().join(DATABASE);
         let source = dir.path().join("backup");
         let operation = Uuid::new_v4();
-        let app = app::tool(live.to_str().unwrap(), None);
+        let app = app::tool(
+            live.to_str().unwrap(),
+            orbit_hub_core::access::WireGuardNetwork::testing(),
+        );
         app.scope(async || {
             app::migrate().await?;
             snapshot_with_keys(&source, ["test app key", "test seed"])
@@ -620,6 +628,11 @@ mod tests {
         First,
         /// It closes one while it installs a role, which the backup has under way.
         Installing,
+        /// The node was away when a Cluster elsewhere changed, which marked it, and then came the backup. Once it is back,
+        /// nothing about it turned out to be different, and an Operation closes a path.
+        Away,
+        /// The same, but then the node itself joins that Cluster.
+        Joined,
     }
 
     /// The backup is taken while the Hub serves, so it holds the paths of the Operations that run then. None of them runs again.
@@ -637,11 +650,18 @@ mod tests {
         restored(Since::Installing).await;
     }
 
+    /// A change of the LAN records marks every node whose peers dial it, also one that it does not touch.
+    #[tokio::test]
+    async fn a_restore_ends_the_paths_of_a_node_that_a_change_elsewhere_marked() {
+        restored(Since::Away).await;
+    }
+
     /// A policy that somebody decided since the backup is not the backup's to undo: an operator has to.
     #[tokio::test]
     async fn a_restore_leaves_a_node_with_another_policy_as_it_is() {
         restored(Since::Revoked).await;
         restored(Since::Withdrawn).await;
+        restored(Since::Joined).await;
     }
 
     async fn restored(since: Since) {
@@ -674,6 +694,11 @@ mod tests {
         };
         let starts = async |state: &crate::AppState| {
             fake::announce_strict(state, "data").await;
+            // As every agent that can render strict access, it also keeps grants.
+            let mut known = state.node_states.known_roles("data");
+            let grants = orbit_proto::FIREWALL_GRANTS_CAPABILITY;
+            known.capabilities.push(grants.into());
+            state.node_states.record_known_roles("data", known);
             let now = chrono::Utc::now();
             let online = crate::presence::test_come_online(state, "data", now).await;
             online.unwrap();
@@ -726,10 +751,50 @@ mod tests {
                 if since == Since::Withdrawn {
                     db::access::add_grant("dev", serving, now).await?;
                 }
+                let marked = matches!(since, Since::Away | Since::Joined);
+                let elsewhere = if marked {
+                    crate::presence::test_go_offline(&state, "data", now).await;
+                    let fields = db::clusters::Fields {
+                        name: "elsewhere".into(),
+                        tld: Some("elsewhere".into()),
+                    };
+                    let cluster = db::clusters::insert(&fields, now).await?;
+                    for (name, last) in [("router", 20), ("member", 21)] {
+                        let address = format!("10.44.0.{last}");
+                        let at = Some(address.as_str());
+                        db::insert_node_with_settings(name, &address, &[], &settings, at, now)
+                            .await?;
+                        let lan = [192, 168, 6, last].into();
+                        db::node_settings::set_lan_ip(name, Some(lan)).await?;
+                        db::clusters::add_member(cluster, name, now).await?;
+                    }
+                    let active = db::clusters::State::Active;
+                    let router = Some("router");
+                    db::clusters::set_router(cluster, router, Some("active"), None, active, now)
+                        .await?;
+                    Some(cluster)
+                } else {
+                    None
+                };
+                let node = db::get_node("data").await?.unwrap();
+                assert_eq!(node.firewall.stale, marked, "{since:?}");
                 snapshot_with_keys(&target, ["test app key", "test seed"])
                     .await
                     .unwrap();
                 let backup = held().revision;
+                if marked {
+                    starts(&state).await;
+                    reports(&state).await;
+                    let node = db::get_node("data").await?.unwrap();
+                    assert!(!node.firewall.stale, "{since:?}");
+                    assert_eq!(held().revision, backup, "nothing changed for it");
+                }
+                if since == Since::Joined {
+                    let lan = [192, 168, 6, 10].into();
+                    db::node_settings::set_lan_ip("data", Some(lan)).await?;
+                    db::clusters::add_member(elsewhere.unwrap(), "data", now).await?;
+                    reports(&state).await;
+                }
                 let left = match since {
                     Since::Nothing => vec![5432, 5433],
                     Since::First => {
@@ -737,7 +802,17 @@ mod tests {
                         vec![5432, 5433]
                     }
                     Since::Opened => {
-                        held_paths::hold(op.id, &[opening("later", 5434)]).await?;
+                        // For a node that the backup does not know.
+                        let at = Some("10.44.0.12");
+                        db::insert_node_with_settings("new", "10.44.0.12", &[], &settings, at, now)
+                            .await?;
+                        let later = Opening {
+                            consumer: Some("new".into()),
+                            ..opening("later", 5434)
+                        };
+                        held_paths::hold(op.id, &[later]).await?;
+                        // The new node marked `data`, which its next report settles.
+                        reports(&state).await;
                         vec![5432, 5433, 5434]
                     }
                     _ => {
@@ -750,8 +825,12 @@ mod tests {
                 }
                 refresh(&state).await;
                 assert_eq!(ports(), left, "{since:?}");
-                let ahead = u64::from(since != Since::Nothing);
-                assert_eq!(held().revision, backup + ahead, "{since:?}");
+                if since == Since::Joined {
+                    assert!(held().revision > backup && !held().cluster_lan.is_empty());
+                } else {
+                    let ahead = u64::from(since != Since::Nothing);
+                    assert_eq!(held().revision, backup + ahead, "{since:?}");
+                }
                 let admission = Admission {
                     commit: FIRST,
                     trigger: Trigger::Rollback,
@@ -783,6 +862,18 @@ mod tests {
                 reports(&state).await;
                 interrupt::release_restored(&state).await?;
                 assert_eq!(held_paths::list().await?, [], "{since:?} {start}");
+                // Nobody else gets that node's address while `data` admits it as that one.
+                let waiting = async || {
+                    db::address_waits::waiting("10.44.0.12", "another")
+                        .await
+                        .unwrap()
+                };
+                let admits = since == Since::Opened && start == 1;
+                assert_eq!(
+                    waiting().await.len(),
+                    usize::from(admits),
+                    "{since:?} {start}"
+                );
                 operations::resume(&state).await?;
                 let records = Records::load(&state, None).await.unwrap();
                 let derived = records.derive(records.node("data").unwrap());
@@ -790,8 +881,9 @@ mod tests {
                 reports(&state).await;
                 refresh(&state).await;
                 reports(&state).await;
+                assert!(waiting().await.is_empty(), "{since:?} {start}");
                 let node = db::get_node("data").await?.unwrap();
-                if matches!(since, Since::Revoked | Since::Withdrawn) {
+                if matches!(since, Since::Revoked | Since::Withdrawn | Since::Joined) {
                     assert_eq!(held(), before, "{start}");
                     assert!(node.firewall.conflict, "{start}");
                 } else {
@@ -813,7 +905,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live.db");
         let target = dir.path().join("backup");
-        let app = app::tool(path.to_str().unwrap(), None);
+        let app = app::tool(
+            path.to_str().unwrap(),
+            orbit_hub_core::access::WireGuardNetwork::testing(),
+        );
         let operation = app
             .scope(async || {
                 app::migrate().await?;
@@ -964,7 +1059,10 @@ mod tests {
         for outcome in [Outcome::Verified, Outcome::SwitchedBack, Outcome::Failed] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(DATABASE);
-            let app = app::tool(path.to_str().unwrap(), None);
+            let app = app::tool(
+                path.to_str().unwrap(),
+                orbit_hub_core::access::WireGuardNetwork::testing(),
+            );
             app.scope(async || {
                 app::migrate().await?;
                 for name in ["hub", "test"] {

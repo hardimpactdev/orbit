@@ -2,7 +2,7 @@
 //! drift last read from the node.
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
@@ -58,6 +58,8 @@ pub struct Numbered {
     pub recorded: Option<Recorded>,
     /// What the Hub that a restore stopped gave the node after the backup, until this one decided about it.
     pub ahead: Option<Ahead>,
+    /// The WireGuard addresses in the source sets of `wanted`. None while the node's agent takes no exposures.
+    pub sources: Option<BTreeSet<IpAddr>>,
 }
 
 /// The number that a node got after the backup this database was restored from (`hub_release::backup`).
@@ -69,6 +71,8 @@ pub struct Ahead {
     pub exposures: Option<Digest>,
     /// As [`Numbered::peer_addresses`].
     pub peer_addresses: Option<BTreeSet<Ipv4Addr>>,
+    /// As [`Numbered::sources`].
+    pub sources: Option<BTreeSet<IpAddr>>,
     pub recorded: Recorded,
 }
 
@@ -123,6 +127,14 @@ impl std::str::FromStr for Recorded {
             strict: strict.map(str::parse).transpose()?,
         })
     }
+}
+
+/// `nodes.firewall_sources`: [`Numbered::sources`], and the revision they are of. An earlier release gives numbers too, without
+/// them.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Sources {
+    pub revision: u64,
+    pub addresses: BTreeSet<IpAddr>,
 }
 
 /// The access a node's row names.
@@ -453,6 +465,8 @@ pub struct Beside<'a> {
     pub exposures: Option<Digest>,
     /// None when nobody said.
     pub recorded: Option<Recorded>,
+    /// The WireGuard addresses in its source sets. None while the node's agent takes no exposures.
+    pub sources: Option<BTreeSet<IpAddr>>,
 }
 
 /// [`number`], unless the row of `node` is no longer as it was `read`: a change of the LAN records can have marked it since, and a
@@ -486,7 +500,17 @@ pub async fn number(
         peer_addresses,
         exposures,
         recorded,
+        sources,
     } = beside;
+    let sources = sources
+        .map(|addresses| {
+            serde_json::to_string(&Sources {
+                revision: wanted.revision,
+                addresses,
+            })
+        })
+        .transpose()
+        .map_err(|e| laravel::Error::msg(format!("serialize the firewall sources: {e}")))?;
     let revision = i64::try_from(wanted.revision)
         .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))?;
     let change = change
@@ -512,10 +536,12 @@ pub async fn number(
             .bind(revision.saturating_sub(FORMER_REVISIONS))
             .delete()
             .await?;
+        // What the last snapshot names and nobody has, before this one takes its place.
+        super::address_waits::unowned(node).await?;
         sql(
             "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
                  firewall_conflict = 0, firewall_peer_addresses = ?5, firewall_exposures = ?6,
-                 firewall_recorded = ?7, firewall_ahead = NULL
+                 firewall_recorded = ?7, firewall_ahead = NULL, firewall_sources = ?8
              WHERE name = ?1",
         )?
         .bind(node)
@@ -525,8 +551,10 @@ pub async fn number(
         .bind(&addresses)
         .bind(exposures.map(|digest| format!("{revision} {digest}")))
         .bind(recorded.map(|recorded| format!("{revision} {recorded}")))
+        .bind(&sources)
         .update()
         .await?;
+        super::address_waits::numbered(node).await?;
         super::realtime::updated(super::realtime::Record::Node(node)).await
     })
     .await
