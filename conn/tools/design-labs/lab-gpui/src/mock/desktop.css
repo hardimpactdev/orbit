@@ -2270,10 +2270,13 @@ dt {
 }
 .task-board {
   --board-pad: var(--control-inset);
-  --lane-pad: 6px;
-  --card-pad: 10px;
-  /* The words of the first lane: its title and its tasks', and the insights' over them. */
+  --lane-pad: var(--control-inset);
+  /* One left line per column: the project's mark, and every word. In the first it is that of the magnifier in the
+     bar, which is drawn 2px into its box. */
+  --card-pad: calc(var(--field-pad) + 2px - var(--lane-pad));
   --board-start: calc(var(--board-pad) + var(--lane-pad) + var(--card-pad));
+  /* A letter is drawn about this much into its box, so that its words start that much before the line. */
+  --letter-start: 0.055em;
   /* A card is as far from the page as a container is from the darkest surface, a lane 40% of that way. */
   --board-card: color-mix(in oklab, var(--bg) 92%, var(--ink));
   --board-lane: color-mix(in srgb, var(--board-card) 40%, var(--bg));
@@ -2353,10 +2356,10 @@ dt {
   min-height: 0;
   background: var(--board-lane);
   border-radius: var(--control-corner);
-  padding: var(--lane-pad) var(--lane-pad) 0;
+  padding: 3px var(--lane-pad) 0;
 }
 /* The lane's cards scroll under its fixed header and fade out where there is more to show. The
-   last card scrolls clear of the fade with the lane's 6px padding below it; keyboard focus
+   last card scrolls clear of the fade with the lane's own padding below it; keyboard focus
    scrolls a card clear of the fades. */
 .board-lane-cards {
   --fade-top: 0px;
@@ -2364,7 +2367,7 @@ dt {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding-bottom: 6px;
+  padding-bottom: var(--lane-pad);
   scroll-padding-block: 24px;
   mask-image: linear-gradient(
     to bottom,
@@ -2384,9 +2387,12 @@ dt {
   flex: none;
   height: 28px;
   min-height: 28px;
+  /* To the eye as far from the first card as from the lane's top: from a descender's end as from a capital's top,
+     which stands 3px further into its line. */
+  margin-block-end: 6px;
   color: var(--muted);
   /* Its title starts and its count ends where the cards' words do. */
-  padding: 0 var(--card-pad);
+  padding: 0 var(--card-pad) 0 calc(var(--card-pad) - var(--letter-start));
 }
 .board-card {
   display: grid;
@@ -2400,7 +2406,7 @@ dt {
   line-height: 20px;
 }
 .board-card + .board-card {
-  margin-block-start: 6px;
+  margin-block-start: var(--lane-pad);
 }
 .board-card small {
   font-size: 12px;
@@ -2411,6 +2417,11 @@ dt {
 }
 .board-card small {
   min-width: 0;
+}
+/* Its words start on the mark's edge by their drawn letters. */
+.board-card-title,
+.board-card-meta {
+  margin-inline-start: calc(-1 * var(--letter-start));
 }
 /* The card is a click target; its open button carries the keyboard focus and the card's name. */
 .board-card {

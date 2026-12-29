@@ -462,22 +462,27 @@ function audit(view, tones) {
     const lanes = [...board.querySelectorAll("section")].map((lane) => lane.getBoundingClientRect());
     const gaps = [lanes[0].left - edge.left + board.scrollLeft, lanes[0].top - edge.top, edge.bottom - lanes[0].bottom, ...lanes.slice(1).map((lane, i) => lane.left - lanes[i].right)];
     if (gaps.some((gap) => round(gap) !== 4)) fail("board", `gaps around the lanes: ${gaps.map(round).join(", ")}px, not 4px`, board);
-    // One left line per column: the lane's title and its tasks', and the insights' over them. With as many of those
-    // in a row as there are lanes, and room for all lanes, that is every column; otherwise the first.
+    // One left line per column: the project's marks, the lane's title and its tasks', and the insights' over them. In
+    // the first it is the drawn edge of the magnifier in the bar, 2/16 into its box. With as many insights in a row as
+    // there are lanes, and room for all lanes, they follow in every column; otherwise in the first.
+    // A letter is drawn about 0.055em into its box, so the box starts that much before the line.
     const start = (element) => {
       const words = document.createRange();
       words.selectNodeContents(element);
-      return words.getBoundingClientRect().left;
+      return words.getBoundingClientRect().left + 0.055 * parseFloat(getComputedStyle(element.parentElement ?? element).fontSize);
     };
+    const magnifier = root.querySelector(".task-board .panel-bar-field > .icon").getBoundingClientRect();
     const cells = [...root.querySelectorAll(".board-insights-grid > button")];
     const inRow = cells.filter((cell) => cell.offsetTop === cells[0].offsetTop).length;
     const all = inRow === lanes.length && board.scrollWidth <= board.clientWidth;
     for (const [i, lane] of [...board.querySelectorAll("section")].entries()) {
       const card = lane.querySelector(".board-card");
-      const line = card ? card.getBoundingClientRect().left + parseFloat(getComputedStyle(card).paddingLeft) : lanes[i].left + 16;
+      const line = card ? card.querySelector(".mark").getBoundingClientRect().left : lanes[i].left + 12;
+      if (i === 0 && Math.abs(line - magnifier.left - magnifier.width / 8) > 0.5) fail("board", `the first column starts ${round(line - magnifier.left - magnifier.width / 8)}px from the search's icon`, lane);
       const over = i === 0 || all ? cells.filter((_, at) => at % inRow === i).flatMap((cell) => [cell.querySelector(".board-metric-label"), cell.querySelector("strong")]) : [];
-      for (const words of [lane.querySelector("header").firstChild, ...over])
-        if (Math.abs(start(words) - line) > 0.5) fail("board", `starts ${round(start(words) - line)}px from its column's line`, words.parentElement);
+      const own = [lane.querySelector("header").firstChild, ...[...lane.querySelectorAll(".board-card-title, .board-card-meta")].map((words) => words.firstChild)];
+      for (const words of [...own, ...over.map((element) => element.firstChild)])
+        if (words && visible(words.parentElement) && Math.abs(start(words) - line) > 0.5) fail("board", `starts ${round(start(words) - line)}px from its column's line`, words.parentElement);
     }
   }
 

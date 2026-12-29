@@ -166,7 +166,7 @@ export function TaskInsights({ period, hidden }: { period: Period; hidden: reado
           className="board-insights-grid"
           style={
             {
-              gridTemplateColumns: `repeat(${columns}, minmax(136px,1fr))`,
+              gridTemplateColumns: `repeat(${columns}, minmax(132px,1fr))`,
               // A lone row stretches to 210px, so its sparklines take 42px more.
               "--spark-height": cards.length <= 2 ? "70px" : "53.75px",
             } as CSSProperties

@@ -667,7 +667,7 @@ function TaskBoard({
                                 </span>
                               </span>
                             </small>
-                            {t.title}
+                            <span className="board-card-title">{t.title}</span>
                           </button>
                           <CardMeta task={t} id={`board-card-meta-${t.id}`} onPr={onPr} />
                         </div>

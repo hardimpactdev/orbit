@@ -83,6 +83,10 @@
   outline: 1px solid var(--native-focus);
   outline-offset: -2px;
 }
+.board-metric-label,
+.board-metric-summary > strong {
+  margin-inline-start: calc(-1 * var(--letter-start));
+}
 .board-metric-label {
   font-size: 14px;
   line-height: 20px;
