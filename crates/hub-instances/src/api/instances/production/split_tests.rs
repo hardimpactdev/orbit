@@ -2003,10 +2003,11 @@ async fn a_rollback_gives_the_woken_worker_the_listener_of_today(app: Applicatio
     assert_eq!(params["environment"], json!({"set": [], "remove": []}));
     assert_eq!(listening.known().await, known("", "web worker", ""));
 
-    // Without its answer the rollback still serves, and the worker's side is open until a later change reaches it.
+    // Without its answer the rollback still serves. What the worker of the release before had is none of the woken one's, so it
+    // gets in nowhere until a later change reaches it.
     ROLLBACK_ACCESS.store(1, SeqCst);
     assert_eq!(release(&s, id, None).await["status"], "succeeded");
-    assert_eq!(listening.known().await, known("", "web worker", "worker"));
+    assert_eq!(listening.known().await, known("", "web", "worker"));
     assert_eq!(release(&s, id, Some(COMMIT_3)).await["status"], "succeeded");
     assert_eq!(listening.known().await, known("", "web worker", ""));
 }

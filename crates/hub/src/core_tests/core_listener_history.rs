@@ -243,10 +243,11 @@ fn what_no_record_tells_is_unresolved() {
     // One that ran while the role went can have picked either.
     let beside = change("instance.deploy", 5, "succeeded");
     assert_eq!(upgraded(&other, &history(beside)), "? ?");
-    // A rollback gave the web side the active one again, and woke a worker of before the last release.
+    // A rollback gave the web side the active one again, and woke the worker of before the last release, which has the one from
+    // its attachment.
     let mut rolled = history(change("instance.deploy", 7, "succeeded"));
     rolled.push(change("instance.rollback", 8, "succeeded"));
-    assert_eq!(upgraded(&other, &rolled), "b ?");
+    assert_eq!(upgraded(&other, &rolled), "b a");
     // Without Operations nothing says when it was given one, nor when the role failed.
     assert_eq!(upgraded(&other, &[]), "? ?");
     // The first release has yet to serve, so there is no container with a listener.
@@ -452,7 +453,7 @@ fn an_attachment_from_after_a_rollback_is_taken_in_by_the_next_upgrade() {
         // The next start has nothing left to take in.
         let marks =
             "SELECT listeners_kept || ' ' || COUNT(*) FROM operations GROUP BY listeners_kept";
-        assert_eq!(texts(&open(&path), marks), ["2 3"]);
+        assert_eq!(texts(&open(&path), marks), ["3 3"]);
         start(&path).unwrap();
         assert_eq!(admitted(&path, None), known);
     }
@@ -504,6 +505,126 @@ fn ambiguous_work_from_after_a_rollback_is_unresolved_and_keeps_what_was_certain
     assert_eq!(admitted(&path, Some((2, "new", &b))), settled);
     start(&path).unwrap();
     assert_eq!(admitted(&path, None), settled);
+}
+
+/// An earlier release rolled a split Instance back. The web side got the listener of that day, `a`. The worker that came back has
+/// the one of its own release, `b`, also when another release took its place meanwhile.
+#[test]
+fn a_rollback_of_an_earlier_release_wakes_the_worker_with_its_own_listener() {
+    let one = [("b", "active", 1)];
+    let two = [("a", "active", 4), ("b", "active", 1)];
+    let deployed = |hour| change("instance.deploy", hour, "succeeded");
+    let rolled_back = |hour| change("instance.rollback", hour, "succeeded");
+    let first = || vec![added("b", 1), attached(2), deployed(3)];
+    let second = || vec![added("a", 4), deployed(5)];
+    let split = sets("web", "worker", "");
+    let again = |path: &Path| {
+        assert_eq!(admitted(path, None), split);
+        start(path).unwrap();
+        assert_eq!(admitted(path, None), split, "after another start");
+    };
+    let fresh = || {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        (dir, path)
+    };
+
+    // Everything is from before the upgrade.
+    let (_dir, path) = fresh();
+    let mut all = first();
+    all.extend(second());
+    all.push(rolled_back(6));
+    before(&path, &two, &all);
+    start(&path).unwrap();
+    again(&path);
+    // Another rollback goes forward to the second release.
+    all.push(rolled_back(7));
+    assert_eq!(upgraded(&two, &all), "a a");
+
+    // The first release is on record. Then the earlier release serves again and does the rest.
+    for identities_undone in [true, false] {
+        let (_dir, path) = fresh();
+        before(&path, &one, &first());
+        start(&path).unwrap();
+        assert_eq!(admitted(&path, None), sets("", "web worker", ""));
+        if identities_undone {
+            undo(&path);
+        }
+        let column = if identities_undone { "name" } else { "id" };
+        open(&path)
+            .execute_batch(&format!(
+                "INSERT INTO node_roles (node, role, status, created_at)
+                     SELECT {column}, 'websocket', 'active', '{t}' FROM nodes WHERE name = 'a';
+                 INSERT INTO websocket_nodes (node, epoch, revision, address, applied_at)
+                     SELECT {column}, 'e', 1, host, '{t}' FROM nodes WHERE name = 'a';",
+                t = at(4),
+            ))
+            .unwrap();
+        let mut rest = second();
+        rest.push(rolled_back(6));
+        earlier(&path, !identities_undone, &rest);
+        start(&path).unwrap();
+        again(&path);
+    }
+
+    // Both releases are on record, and only the rollback is not.
+    let (_dir, path) = fresh();
+    let mut both = first();
+    both.extend(second());
+    before(&path, &two, &both);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), sets("web worker", "", ""));
+    undo(&path);
+    earlier(&path, false, &[rolled_back(6)]);
+    start(&path).unwrap();
+    again(&path);
+}
+
+/// The listener of a release that no longer serves is no answer for the worker that a rollback brought back, when nothing tells
+/// what that one was given.
+#[test]
+fn a_superseded_release_gives_a_woken_worker_no_listener() {
+    let two = [("a", "active", 3), ("b", "active", 1)];
+    let deployed = |hour| change("instance.deploy", hour, "succeeded");
+    // The first release ran while `a` came, so it can have either.
+    let history = [
+        added("b", 1),
+        attached(2),
+        added("a", 3),
+        deployed(3),
+        deployed(5),
+        change("instance.rollback", 6, "succeeded"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    before(&path, &two, &history);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), sets("web", "", "1 worker"));
+    // Nor is there one when the release that came back is from before everything on record.
+    let history = [
+        added("b", 1),
+        attached(2),
+        change("instance.rollback", 6, "succeeded"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    before(&path, &[("b", "active", 1)], &history);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), sets("", "web", "1 worker"));
+    // A rollback that failed can have left either release, and the one that served keeps its listener meanwhile.
+    let history = [
+        added("b", 1),
+        attached(2),
+        deployed(2),
+        added("a", 4),
+        deployed(5),
+        change("instance.rollback", 6, "failed"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    before(&path, &[("a", "active", 4), ("b", "active", 1)], &history);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), sets("web worker", "", "1 worker"));
 }
 
 fn sets(a: &str, b: &str, unresolved: &str) -> [String; 3] {

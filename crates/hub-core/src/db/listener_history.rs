@@ -8,8 +8,9 @@
 //!
 //! - [`Timeline`] is what one node's role can have been at any time, from its Operations and its status now.
 //! - [`Evidence::picks`] is every listener that a change in some span of time can have chosen.
-//! - [`Evidence::given`] goes back through the changes of one Instance until one that surely gave it a listener, or until the
-//!   first that a Hub finished which keeps them: what is on record holds from there.
+//! - [`Evidence::given`] follows the containers of one Instance through its changes ([`Container`]). A split Instance's worker has
+//!   two of them, the release that serves and the retained one, and a rollback trades their places. What is on record holds up to
+//!   the last change that a Hub finished which keeps it.
 //!
 //! One possible listener is an answer. Several are not: [`recover`] records that side as unresolved, and nobody guesses. The last
 //! listener that it had for certain, and can still have, stays on record beside that.
@@ -21,7 +22,7 @@ use laravel::db::{Row, Transaction};
 use serde_json::Value;
 
 use super::Result;
-use super::kept_access::{KEPT, RECORDED};
+use super::kept_access::{KEPT, RECORDED, TAKEN_IN};
 use super::websockets::Side;
 use crate::operations::{attach, kind, kinds};
 
@@ -291,6 +292,90 @@ struct Known {
     unresolved: bool,
 }
 
+/// What the listener of one container can be.
+#[derive(Debug, Clone)]
+struct Container {
+    can: BTreeSet<Listener>,
+    /// The last one it had for certain.
+    last: Option<Listener>,
+    /// `last` is from the release before it. It stays while this one is in doubt, and is none of its own when it comes back.
+    inherited: bool,
+    /// Nothing tells what it was given at all.
+    unknown: bool,
+}
+
+impl Container {
+    fn with(listener: Listener) -> Self {
+        Self {
+            can: BTreeSet::from([listener.clone()]),
+            last: Some(listener),
+            inherited: false,
+            unknown: false,
+        }
+    }
+
+    /// It surely took one of `gave`.
+    fn takes(&mut self, gave: BTreeSet<Listener>) {
+        if gave.len() == 1 {
+            self.last = gave.first().cloned();
+            self.inherited = false;
+        } else {
+            self.last = self.last.take().filter(|last| gave.contains(last));
+        }
+        self.can = gave;
+        self.unknown = false;
+    }
+
+    /// It may have taken one of `gave`. Then nothing is certain any more when it has to `forget`.
+    fn may_take(&mut self, gave: BTreeSet<Listener>, forget: bool) {
+        self.can.extend(gave);
+        if forget {
+            self.last = None;
+        }
+    }
+
+    /// The release that serves in place of this one, and surely took one of `gave`.
+    fn succeeded_by(&self, gave: BTreeSet<Listener>) -> Self {
+        let mut next = self.clone();
+        next.inherited = true;
+        next.takes(gave);
+        next
+    }
+
+    /// Either of two. What one of them had for certain is only certain when both had it.
+    fn or(&self, other: &Self) -> Self {
+        let both = |one: &Self| one.last.clone().filter(|_| !one.inherited);
+        Self {
+            can: self.can.union(&other.can).cloned().collect(),
+            last: both(self).filter(|last| both(other).as_ref() == Some(last)),
+            inherited: false,
+            unknown: self.unknown || other.unknown,
+        }
+    }
+
+    /// As it comes back into service.
+    fn revived(mut self) -> Self {
+        if self.inherited {
+            (self.last, self.inherited) = (None, false);
+        }
+        self
+    }
+
+    fn known(self) -> Known {
+        let unresolved = self.unknown || self.can.len() > 1;
+        let can = &self.can;
+        let last = self.last.filter(|last| can.contains(last)).flatten();
+        Known {
+            listener: if unresolved {
+                last
+            } else {
+                self.can.into_iter().next().flatten()
+            },
+            unresolved,
+        }
+    }
+}
+
 /// Everything the past choices follow from.
 #[derive(Debug)]
 struct Evidence {
@@ -340,169 +425,227 @@ impl Evidence {
         out
     }
 
-    /// What the container of `side` was given last. None when no Operation is left to take in that says anything about it, unless
-    /// this is the `first` time.
-    fn given(&self, attached: &Attached, side: Side, first: bool) -> Option<Known> {
-        let id = attached.instance;
-        let mut consumer = match (side, &attached.worker) {
-            (Side::Web, _) => attached.node.as_str(),
-            (Side::Worker, Some(worker)) => worker,
-            (Side::Worker, None) => return None,
-        };
-        let known = &attached.sides[usize::from(side == Side::Worker)];
-        let ours = |did: &&Did| did.span.1 >= attached.since && did.names_instance(id);
-        // Every listener it can have, until a change that surely gave it one; and the last one it had for certain.
-        let (mut can, mut settled) = (BTreeSet::new(), false);
-        let mut last: Option<Listener> = None;
-        if attached.unreleased {
-            // Without a release there is no container. One that ran may serve all the same, when its readback was lost.
-            can.insert(None);
-            let released = |did: &Did| {
-                [kinds::instances::DEPLOY, kinds::INSTANCE_ROLLBACK].contains(&did.kind.as_str())
-            };
-            settled = !self.did.iter().filter(ours).any(released);
+    /// The node that the web side ran on during each of `ours`, which are the newest first.
+    fn web_nodes<'a>(attached: &'a Attached, ours: &[&'a Did]) -> Vec<&'a str> {
+        let mut node = attached.node.as_str();
+        let mut nodes = Vec::with_capacity(ours.len());
+        for did in ours {
+            nodes.push(node);
+            match did.kind.as_str() {
+                kinds::INSTANCE_TRANSFER => node = &did.node,
+                // A node's Instances move with their role.
+                kinds::ROLE_RELOCATE
+                    if (did.is_for("app-dev") || did.is_for("app-prod")) && did.node == node =>
+                {
+                    node = did.from().unwrap_or(node);
+                }
+                _ => {}
+            }
         }
-        // A change that carried the access of an Instance without an attachment gave it none, except for the attachment itself.
-        let picks = |did: &Did, consumer: &str| {
-            if attached.recorded || did.kind == attach::kind::WEBSOCKET_ADD {
-                self.picks(consumer, &self.roles(did.span))
-            } else {
-                BTreeSet::from([None])
-            }
+        nodes
+    }
+
+    /// What the container that serves `side` was given last. None when no Operation is left to take in that says anything about
+    /// it, unless this is the `first` time.
+    fn given(&self, attached: &Attached, side: Side, first: bool) -> Option<Known> {
+        if side == Side::Worker && attached.worker.is_none() {
+            return None;
+        }
+        let known = &attached.sides[usize::from(side == Side::Worker)];
+        let ours: Vec<&Did> = self
+            .did
+            .iter()
+            .filter(|did| did.names_instance(attached.instance))
+            // This Hub goes on with one that it recorded and that still runs, and records what comes of it.
+            .filter(|did| !(did.kept == RECORDED && did.running))
+            .collect();
+        let nodes = Self::web_nodes(attached, &ours);
+
+        // Before its first attachment it had none. A production Instance has no container before its first release.
+        let mut live = Container::with(None);
+        let mut retained: Option<Container> = None;
+        let mut exists = !(attached.production && attached.unreleased);
+        // Whether the attachment was on record, as far as the changes say so.
+        let mut attachment = false;
+        // Without the Operation that attached it, nothing says when it got the one it has, only that it was attached since.
+        let attaches = |did: &&Did| {
+            did.kind == attach::kind::WEBSOCKET_ADD
+                && did.succeeded
+                && did.span.0 <= attached.since
+                && attached.since <= did.span.1
         };
-        // The worker releases that a rollback took out of service. What came before them counts again.
-        let mut rolled_back = 0;
-        let (mut news, mut kept) = (first, false);
-        for did in self.did.iter().filter(ours) {
-            // Everything before it is in what is on record.
-            if did.kept == KEPT {
-                kept = true;
-                break;
+        let mut untold = attached.recorded && !ours.iter().any(attaches);
+        let since = (attached.since, DateTime::<Utc>::MAX_UTC);
+        let (mut news, mut on_record) = (first, first);
+
+        for (did, web) in ours.iter().zip(&nodes).rev() {
+            let consumer = match (side, &attached.worker) {
+                (Side::Worker, Some(worker)) => worker.as_str(),
+                _ => web,
+            };
+            if untold && did.span.0 > attached.since {
+                untold = false;
+                if exists {
+                    live.takes(self.picks(consumer, &self.roles(since)));
+                }
             }
-            // This Hub goes on with it, and records what comes of it.
-            if did.kept == RECORDED && did.running {
-                continue;
+            attachment |= attached.recorded && did.span.1 >= attached.since;
+            // Everything before the first change that is not taken in yet is in what is on record. That says nothing of a retained
+            // release, which only the changes tell.
+            if did.kept < KEPT && !on_record {
+                on_record = true;
+                live = Container {
+                    unknown: known.unresolved,
+                    ..Container::with(known.listener.clone())
+                };
             }
-            let mut surely = did.succeeded;
-            let mut counts_again = false;
-            let gave = match did.kind.as_str() {
-                attach::kind::WEBSOCKET_REMOVE => {
-                    // The Instance is still attached, so this one failed, or came before the attachment.
-                    surely &= !attached.recorded;
+            let gives = |attachment: bool| {
+                if attachment {
+                    self.picks(consumer, &self.roles(did.span))
+                } else {
                     BTreeSet::from([None])
+                }
+            };
+            // The outcome of a change that is on record already is only looked at for what a release took with it. An uncertain one
+            // leaves nothing certain there.
+            let past = did.kept >= KEPT;
+            let mut relevant = true;
+            match did.kind.as_str() {
+                attach::kind::WEBSOCKET_REMOVE => {
+                    let gave = BTreeSet::from([None]);
+                    if did.succeeded {
+                        attachment = attached.recorded && did.span.0 > attached.since;
+                        live.takes(gave);
+                    } else {
+                        live.may_take(gave, past);
+                    }
                 }
                 attach::kind::WEBSOCKET_ADD
                 | attach::kind::DATABASE_ADD
                 | attach::kind::DATABASE_REMOVE
                 | kinds::NODE_SERVICE_ATTACH
                 | kinds::NODE_SERVICE_DETACH => {
+                    let adds = did.kind == attach::kind::WEBSOCKET_ADD;
+                    let gave = gives(attachment || adds);
+                    attachment |= adds && did.succeeded;
                     let environment = &did.environment[usize::from(side == Side::Worker)];
                     // No release served yet, so no container took it.
-                    if environment.as_deref() == Some("deferred") {
-                        continue;
+                    if !exists || environment.as_deref() == Some("deferred") {
+                        relevant = false;
+                    } else if did.succeeded {
+                        live.takes(gave);
+                    } else {
+                        live.may_take(gave, past);
                     }
-                    picks(did, consumer)
                 }
                 // Without an attachment on record it carries no access, and the container keeps what it has.
                 kinds::instances::DEPLOY
-                    if !attached.recorded && !attached.production && !did.attached =>
+                    if !attached.production && !attachment && !did.attached =>
                 {
-                    continue;
+                    relevant = false;
+                }
+                // The same container goes on.
+                kinds::instances::DEPLOY if !attached.production => {
+                    if did.succeeded {
+                        live.takes(gives(attachment));
+                    } else {
+                        live.may_take(gives(attachment), past);
+                    }
                 }
                 kinds::instances::DEPLOY => {
-                    if surely && rolled_back > 0 {
-                        rolled_back -= 1;
-                        counts_again = true;
+                    let next = live.succeeded_by(gives(attachment));
+                    let before = exists.then(|| live.clone());
+                    exists = true;
+                    if did.succeeded {
+                        (live, retained) = (next, before);
+                    } else {
+                        // It can have switched before it failed.
+                        retained = match (retained, before) {
+                            (Some(former), Some(before)) => Some(former.or(&before)),
+                            (_, before) => before,
+                        };
+                        live.may_take(next.can, past);
                     }
-                    picks(did, consumer)
                 }
-                kinds::INSTANCE_ROLLBACK if side == Side::Web => picks(did, consumer),
-                // The worker it wakes keeps the listener it had.
+                kinds::INSTANCE_ROLLBACK if side == Side::Web => {
+                    if did.succeeded {
+                        live.takes(gives(attachment));
+                    } else {
+                        live.may_take(gives(attachment), past);
+                    }
+                }
                 kinds::INSTANCE_ROLLBACK => {
-                    rolled_back += 1;
-                    news = true;
-                    continue;
+                    // The retained worker comes back with what it was given itself.
+                    let mut woken = match retained.take() {
+                        Some(retained) => retained.revived(),
+                        None => Container {
+                            last: None,
+                            unknown: true,
+                            ..live.clone()
+                        },
+                    };
+                    // This release gives it the access of today then, which can fail.
+                    if ![0, TAKEN_IN].contains(&did.kept) {
+                        woken.may_take(gives(attachment), true);
+                    }
+                    if did.succeeded {
+                        retained = Some(std::mem::replace(&mut live, woken));
+                    } else {
+                        let either = live.or(&woken);
+                        live.may_take(woken.can, past);
+                        live.unknown |= woken.unknown;
+                        retained = Some(either);
+                    }
                 }
                 kinds::INSTANCE_TRANSFER if side == Side::Web => {
-                    let gave = picks(did, consumer);
-                    if !surely {
-                        consumer = &did.node;
+                    if did.succeeded {
+                        live.takes(gives(attachment));
+                    } else {
+                        live.may_take(gives(attachment), past);
                     }
-                    gave
+                }
+                // The worker stays, and keeps no release to go back to.
+                kinds::INSTANCE_TRANSFER => {
+                    relevant = false;
+                    if did.succeeded {
+                        retained = None;
+                    }
                 }
                 // It moves only what is attached.
-                kinds::ROLE_RELOCATE if did.is_for(ROLE) && !attached.recorded => continue,
                 kinds::ROLE_RELOCATE if did.is_for(ROLE) => {
-                    let Some((listeners, all)) = self.relocated(attached, side, consumer, did)
-                    else {
-                        continue;
-                    };
-                    surely = all;
-                    listeners
+                    match self.relocated(side, (web, consumer), did) {
+                        Some((gave, true)) if attachment => live.takes(gave),
+                        Some((gave, false)) if attachment => live.may_take(gave, past),
+                        _ => relevant = false,
+                    }
                 }
                 // A node's Instances that move with their role.
                 kinds::ROLE_RELOCATE if side == Side::Web && !did.is_for("database") => {
-                    let gave = picks(did, consumer);
-                    if !surely && did.node == consumer {
-                        consumer = did.from().unwrap_or(consumer);
+                    if did.succeeded {
+                        live.takes(gives(attachment));
+                    } else {
+                        live.may_take(gives(attachment), past);
                     }
-                    gave
                 }
                 // Not every Instance they name is certain to have taken its access again.
                 kinds::ROLE_RELOCATE | kinds::databases::SERVER_TRANSFER => {
-                    surely = false;
-                    picks(did, consumer)
+                    live.may_take(gives(attachment), past);
                 }
                 kinds::WEBSOCKET_APP_ROTATE if attached.production => {
-                    surely = false;
-                    picks(did, consumer)
+                    live.may_take(gives(attachment), past);
                 }
-                _ => continue,
+                _ => relevant = false,
+            }
+            news |= relevant && did.kept < KEPT;
+        }
+        if untold && exists && first {
+            let consumer = match (side, &attached.worker) {
+                (Side::Worker, Some(worker)) => worker.as_str(),
+                _ => attached.node.as_str(),
             };
-            news = true;
-            if !settled {
-                can.extend(gave.iter().cloned());
-            }
-            if surely {
-                if last.is_none() && gave.len() == 1 {
-                    last = gave.into_iter().next();
-                }
-                settled |= !counts_again && rolled_back == 0;
-            }
-            if settled && last.is_some() {
-                break;
-            }
+            live.takes(self.picks(consumer, &self.roles(since)));
         }
-        if !news {
-            return None;
-        }
-        let mut unresolved = false;
-        if !settled {
-            if kept || !first {
-                can.insert(known.listener.clone());
-                unresolved = known.unresolved;
-            } else if attached.recorded {
-                // No Operation says when it got the one it has, only that it was attached since.
-                let since = (attached.since, DateTime::<Utc>::MAX_UTC);
-                can.extend(self.picks(consumer, &self.roles(since)));
-            } else {
-                // Before its first attachment it had none.
-                can.insert(None);
-            }
-        }
-        if last.is_none() && (kept || !first) {
-            last = Some(known.listener.clone());
-        }
-        unresolved |= can.len() > 1;
-        let certain = if unresolved {
-            last.filter(|last| can.contains(last)).flatten()
-        } else {
-            can.into_iter().next().flatten()
-        };
-        Some(Known {
-            listener: certain,
-            unresolved,
-        })
+        news.then(|| live.known())
     }
 
     /// What a relocation of the listener itself gave `side`, and whether it surely did. An earlier release moved only the web side of
@@ -510,9 +653,8 @@ impl Evidence {
     /// Instance did not use the listener that moved.
     fn relocated(
         &self,
-        attached: &Attached,
         side: Side,
-        consumer: &str,
+        (web_node, consumer): (&str, &str),
         did: &Did,
     ) -> Option<(BTreeSet<Listener>, bool)> {
         let (from, to) = (did.from()?, did.node.as_str());
@@ -530,22 +672,24 @@ impl Evidence {
             ));
         }
         let moved = self.present.get(from).cloned();
-        let web = self.picks(&attached.node, &before);
-        if !web.contains(&moved) {
+        let web = self.picks(web_node, &before);
+        let kept = self.picks(consumer, &before);
+        // This release looks at both sides, and moves both when either used it.
+        let by_both = ![0, TAKEN_IN].contains(&did.kept);
+        if !(web.contains(&moved) || by_both && kept.contains(&moved)) {
             return None;
         }
-        let kept = self.picks(consumer, &before);
-        if did.kept == RECORDED {
-            // This release moves the worker too, and an earlier one finished what it began.
+        // This release moves the worker too. Begun by one and ended by the other, it can have done either.
+        if ![0, KEPT, TAKEN_IN].contains(&did.kept) {
             let given = self.picks(consumer, &next);
             return Some((kept.into_iter().chain(given).collect(), false));
         }
         let given = match side {
-            Side::Web => self.picks(consumer, &next),
-            Side::Worker => kept.clone(),
+            Side::Worker if did.kept != KEPT => kept.clone(),
+            _ => self.picks(consumer, &next),
         };
         let (after, last) = self.listeners[to].1.after(&did.id)?;
-        if after == May::ACTIVE && web.len() == 1 {
+        if after == May::ACTIVE && web.len() == 1 && (kept.len() == 1 || !by_both) {
             return Some((given, true));
         }
         // A clean rollback gives every Instance its former listener again, and leaves no role on the target.

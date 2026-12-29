@@ -89,7 +89,7 @@ sequenceDiagram
       G->>N: Give the worker the access of today<br/>instance.connection_environment · orbit.agent.{node}.orders
       %%> What it does:
       %%> - before the readback, sends the worker's release the Instance's current access: it comes back with the Reverb listener of its own time, which can have moved since. Its `.env` stays as it is
-      %%> - a failure does not fail the rollback: the Hub records that the worker's listener is unresolved until a later deploy or attachment change reaches it
+      %%> - a failure does not fail the rollback: the Hub records that the worker's listener is unresolved until a later deploy or attachment change reaches it. The listener of the release that no longer serves does not count for it
       N-->>G: Deliver receipt
     end
     opt split Instance, and the readback succeeded

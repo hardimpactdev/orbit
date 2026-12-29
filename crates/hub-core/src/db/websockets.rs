@@ -449,6 +449,16 @@ pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<()
     .await
 }
 
+/// Records that another container serves `side` now, which came back with a listener of its own time that no record tells. The one on
+/// record was the former container's, and lets nobody in any more.
+pub async fn replaced(instance_id: i64, side: Side) -> Result<()> {
+    crate::db::transaction(async |_| {
+        bind(instance_id, side, &Binding::None).await?;
+        unresolve(instance_id, side).await
+    })
+    .await
+}
+
 /// Takes back the doubt that the current Operation raised about `side` ([`doubt`]), once it is certain that the container did not
 /// take the other listener. An earlier doubt stays.
 pub async fn keep(instance_id: i64, side: Side) -> Result<()> {

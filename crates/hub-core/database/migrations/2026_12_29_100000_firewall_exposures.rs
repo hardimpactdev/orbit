@@ -17,7 +17,8 @@ use laravel::db::Transaction;
 /// - `websocket_unattached_listeners`: the listener that a side surely has while no attachment is on record, because the first
 ///   one failed after that side took it.
 /// - `operations.listeners_kept`: whether the Hub that ran the Operation keeps all of this (`db::kept_access`). 0 for one that an
-///   earlier release recorded, 1 once this one recorded it, 2 once this one also finished it or took its outcome in.
+///   earlier release recorded, 1 once this one recorded it, 2 once this one also finished it. A start that takes in what an
+///   earlier release did notes 3, or 4 for one that this release recorded.
 ///
 /// Additive only: a Hub rolled back to the previous release ignores all of it.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {

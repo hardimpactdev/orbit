@@ -11,8 +11,12 @@ use super::{Result, listener_history, sql};
 
 /// This Hub recorded the Operation.
 pub(super) const RECORDED: i64 = 1;
-/// It also finished it, or took in what became of it.
+/// It also finished it. This and everything above it is on record.
 pub(super) const KEPT: i64 = 2;
+/// An earlier release did all of it, and a start took it in.
+pub(super) const TAKEN_IN: i64 = 3;
+/// This release recorded it, an earlier one ended it, and a start took it in.
+const ENDED_ELSEWHERE: i64 = 4;
 
 /// The roles on record that ran before and are not known to have. The last Operation that says whether a role ran decides:
 ///
@@ -85,9 +89,13 @@ pub(crate) async fn take_in() -> Result<()> {
 /// Everything that ended is taken in. What runs is this Hub's from here on, and so is what waits once it starts.
 async fn settle(tx: &mut Transaction<'_>) -> Result<()> {
     tx.query(
-        "UPDATE operations SET listeners_kept = CASE status WHEN 'running' THEN 1 ELSE 2 END
-         WHERE listeners_kept < 2 AND status <> 'queued'",
+        "UPDATE operations SET listeners_kept = CASE WHEN status = 'running' THEN ?1 WHEN listeners_kept = ?1 THEN ?2 ELSE ?3 END
+         WHERE listeners_kept < ?4 AND status <> 'queued'",
     )
+    .bind(RECORDED)
+    .bind(ENDED_ELSEWHERE)
+    .bind(TAKEN_IN)
+    .bind(KEPT)
     .statement()
     .await
     .map(drop)

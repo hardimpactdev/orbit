@@ -1527,6 +1527,9 @@ async fn roll_back_split(
 
     // Stage 4: the woken worker gets the access of today, as the web side did with its switch.
     if attached && settled.worker_activated == Some(true) {
+        wdb::replaced(i.id, wdb::Side::Worker)
+            .await
+            .map_err(db_err)?;
         let step = "worker-rollback-access";
         let refreshed = super::attach::refresh_worker(state, i, worker_node, step);
         if let Err(error) = super::cancel::settling(refreshed).await {
@@ -1618,10 +1621,11 @@ async fn settle_listeners(ctx: &ReleaseFinish<'_>, serves: Option<bool>) -> crat
                 }
             }
         }
-        // The release before it still serves on both sides, with what it had.
+        // The release before it still serves, with what it had.
         Some(false) => {
-            for side in [wdb::Side::Web, wdb::Side::Worker] {
-                wdb::keep(i.id, side).await?;
+            wdb::keep(i.id, wdb::Side::Web).await?;
+            if ctx.worker_activated != Some(true) {
+                wdb::keep(i.id, wdb::Side::Worker).await?;
             }
         }
         None => {}
