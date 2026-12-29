@@ -1,11 +1,11 @@
 // The API add-on (`apps/gpui/panels/api`): its request bar, editor and response, over the toolbar
 // Conn docks under it. Sends are answered by `apiFixture.ts`.
 import { useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { Checkbox } from "./Checkbox";
 import { Icon } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
 import { Menu, type MenuEntry } from "./Menu";
+import { NameValueRows, type NameValueRowsHandle } from "./NameValueRows";
 import {
   PanelBar,
   PanelBarButton,
@@ -68,79 +68,30 @@ const AUTH_TYPES: [ApiAuth["type"], string][] = [
 
 /* ─── Query rows ───────────────────────────────────────────────────────── */
 
+const queryOf = (url: string) => url.split("?")[1] ?? "";
 const queryRows = (url: string): ApiHeaderRow[] =>
-  (url.split("?")[1] ?? "")
+  queryOf(url)
     .split("&")
     .filter(Boolean)
     .map((pair, index) => {
       const [name = "", ...value] = pair.split("=");
-      return { id: `q${index}`, name, value: value.join("="), enabled: true };
+      return { id: `url-${index}`, name, value: value.join("="), enabled: true };
     });
 const withQuery = (url: string, rows: readonly ApiHeaderRow[]) => {
   const query = rows
-    .filter((row) => row.enabled)
+    .filter((row) => row.enabled && (row.name || row.value))
     .map((row) => (row.value ? `${row.name}=${row.value}` : row.name))
     .join("&");
   return url.split("?")[0]! + (query ? "?" + query : "");
 };
+/** The parameters as they were edited, with those that are off or still empty. After the address itself was
+ *  edited it decides, and only those that are off are kept. */
+function paramRows({ url, params = [] }: ApiRequestDraft): readonly ApiHeaderRow[] {
+  if (params.length && withQuery(url, params) === withQuery(url, queryRows(url))) return params;
+  return [...queryRows(url), ...params.filter((row) => !row.enabled).map((row, index) => ({ ...row, id: `off-${index}` }))];
+}
 
 /* ─── The request editor ───────────────────────────────────────────────── */
-
-function KeyValueRows({
-  rows,
-  noun,
-  onChange,
-}: {
-  rows: readonly ApiHeaderRow[];
-  noun: "header" | "param";
-  onChange: (rows: ApiHeaderRow[]) => void;
-}) {
-  const Noun = noun === "header" ? "Header" : "Param";
-  const update = (id: string, patch: Partial<ApiHeaderRow>) =>
-    onChange(rows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
-  return (
-    <div className="la-rows">
-      {rows.map((row) => (
-        <div key={row.id} className="la-row">
-          <Checkbox
-            checked={row.enabled}
-            onChange={(event) => update(row.id, { enabled: event.target.checked })}
-            aria-label={row.enabled ? `Disable ${noun}` : `Enable ${noun}`}
-          />
-          {(["name", "value"] as const).map((key) => (
-            <input
-              key={key}
-              className="la-field"
-              value={row[key]}
-              placeholder={key === "name" ? Noun : "Value"}
-              aria-label={`${Noun} ${key}`}
-              spellCheck={false}
-              data-disabled={!row.enabled || undefined}
-              onChange={(event) => update(row.id, { [key]: event.target.value })}
-            />
-          ))}
-          <button
-            type="button"
-            className="la-remove"
-            aria-label={`Remove ${noun}`}
-            data-tip={`Remove ${noun}`}
-            onClick={() => onChange(rows.filter((other) => other.id !== row.id))}
-          >
-            <Icon name="close" />
-          </button>
-        </div>
-      ))}
-      <button
-        type="button"
-        className="la-add"
-        onClick={() => onChange([...rows, { id: newRowId(), name: "", value: "", enabled: true }])}
-      >
-        <Icon name="add" />
-        Add {noun}
-      </button>
-    </div>
-  );
-}
 
 function AuthEditor({ auth, onChange }: { auth: ApiAuth; onChange: (auth: ApiAuth) => void }) {
   const field = (key: "token" | "username" | "password" | "apiKeyName" | "apiKeyValue", label: string, placeholder = "") => (
@@ -190,7 +141,8 @@ function RequestEditor({
   const auth = request.auth ?? noAuth();
   const mode = request.bodyMode ?? "json";
   const bodyless = request.method === "GET" || request.method === "HEAD";
-  const params = [...queryRows(request.url), ...(request.offParams ?? [])];
+  const params = paramRows(request);
+  const list = useRef<NameValueRowsHandle>(null);
   const active = (rows: readonly ApiHeaderRow[]) => rows.filter((r) => r.enabled && r.name.trim()).length;
   // Params and Auth are opened from the requests menu and show as tabs only while open.
   const tabs: { id: (typeof TAB_NAMES)[EditorTab]; count?: number | undefined }[] = [
@@ -251,15 +203,34 @@ function RequestEditor({
                 ] as MenuEntry[])
               : []),
           ])}
+        {(tab === "headers" || tab === "params") && (
+          <PanelBarGroup>
+            <PanelBarButton
+              icon="add"
+              label={tab === "headers" ? "Add header" : "Add parameter"}
+              onClick={() => list.current?.add()}
+            />
+          </PanelBarGroup>
+        )}
       </PanelBar>
       <div className="la-editor-body panel-bar-scroller">
         {tab === "headers" ? (
-          <KeyValueRows rows={request.headers} noun="header" onChange={(headers) => onChange({ headers })} />
+          <NameValueRows
+            key="headers"
+            ref={list}
+            rows={request.headers}
+            noun="header"
+            empty="The request sends no headers of its own."
+            onChange={(headers) => onChange({ headers })}
+          />
         ) : tab === "params" ? (
-          <KeyValueRows
+          <NameValueRows
+            key="params"
+            ref={list}
             rows={params}
-            noun="param"
-            onChange={(rows) => onChange({ url: withQuery(request.url, rows), offParams: rows.filter((r) => !r.enabled) })}
+            noun="parameter"
+            empty="The address has no parameters."
+            onChange={(rows) => onChange({ url: withQuery(request.url, rows), params: rows })}
           />
         ) : tab === "auth" ? (
           <AuthEditor auth={auth} onChange={(next) => onChange({ auth: next })} />

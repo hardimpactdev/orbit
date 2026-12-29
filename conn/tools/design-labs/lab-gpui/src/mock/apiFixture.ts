@@ -42,8 +42,8 @@ export interface ApiRequestDraft {
   readonly body: string;
   readonly bodyMode?: BodyMode;
   readonly auth?: ApiAuth;
-  /** Query rows switched off: the URL holds the others. */
-  readonly offParams?: readonly ApiHeaderRow[];
+  /** The query as it was edited: the URL holds only the rows that are on. */
+  readonly params?: readonly ApiHeaderRow[];
 }
 
 export interface ToolbarQuery {
