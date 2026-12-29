@@ -1,6 +1,6 @@
 // Checks that Mission Control's pages are built from their one small set of parts.
 //
-//   npm run check:mission-control                 starts the lab for the run
+//   npm run check:mission-control                 builds the lab for the run and serves that build
 //   npm run check:mission-control -- <lab url>    uses a lab that already runs
 //   npm run check:mission-control -- board 482    only the board and what has 482 in its name
 //
@@ -14,6 +14,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pageJobs } from "./check-mission-control-pages.mjs";
 
 /** What may differ from the parts, and why. A new entry needs a reason that holds for the product. */
 const EXCEPTIONS = [
@@ -771,19 +772,20 @@ let server;
 const [url, ...rest] = process.argv.slice(2);
 let base = url?.startsWith("http") ? url : undefined;
 const only = base || !url ? rest : [url, ...rest];
+const configFile = fileURLToPath(new URL("../vite.config.ts", import.meta.url));
+// A build of its own: nothing reloads under the run when a file changes, and no lab beside it is disturbed.
 if (!base) {
-  const { createServer } = await import("vite");
-  server = await createServer({
-    configFile: fileURLToPath(new URL("../vite.config.ts", import.meta.url)),
-    base: "/",
-    // Its own dependency cache, so a lab that runs beside it is not disturbed.
-    cacheDir: join(scratch, "vite"),
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, watch: null },
-  });
-  await server.listen();
+  const { build, preview, createLogger } = await import("vite");
+  const options = { configFile, base: "/", logLevel: "error", customLogger: createLogger("error"), build: { outDir: join(scratch, "dist"), chunkSizeWarningLimit: 100_000 } };
+  await build(options);
+  server = await preview({ ...options, preview: { host: "127.0.0.1", port: 0, strictPort: false } });
   base = `http://127.0.0.1:${server.httpServer.address().port}/`;
 }
+/** A fixture of the lab, loaded here rather than through the page, which a build does not allow. */
+const fixture = async (name) => {
+  const { runnerImport } = await import("vite");
+  return (await runnerImport(fileURLToPath(new URL(`../src/mock/${name}.ts`, import.meta.url)))).module;
+};
 const browser = spawn(
   chrome,
   ["--headless", "--no-sandbox", "--disable-gpu", "--no-proxy-server", "--remote-debugging-port=0", `--user-data-dir=${join(scratch, "chrome")}`, "about:blank"],
@@ -810,6 +812,8 @@ socket.onmessage = ({ data }) => {
     waiting.delete(message.id);
   } else if (message.method === "Runtime.exceptionThrown")
     crashes.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
+  else if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error")
+    crashes.push(message.params.args.map((arg) => arg.value ?? arg.description).join(" "));
 };
 const send = (method, params = {}, sessionId) =>
   new Promise((resolve, reject) => {
@@ -1273,7 +1277,7 @@ async function visitEditing(page) {
   await click(`document.querySelector("dl")`, 0.9);
   expect("a click outside saves the title", await page.evaluate(words), "Third title");
 
-  const source = await page.evaluate(`import([...document.scripts].map((s) => s.src).find((src) => src.includes("main.tsx")).replace(/main\\.tsx.*/, "pullRequestFixture.ts")).then((m) => m.findPullRequest("4867").body)`);
+  const source = (await fixture("pullRequestFixture")).findPullRequest("4867").body;
   await click(`${prose}.querySelector("[role=checkbox]:not([aria-checked=true])")`);
   expect("a checkbox does not start editing", await page.evaluate(`!!${area}`), false);
   expect("a checkbox turns", await page.evaluate(`${prose}.querySelectorAll("[role=checkbox][aria-checked=true]").length`), 3);
@@ -1340,17 +1344,15 @@ async function visitEditing(page) {
 const started = Date.now();
 try {
   const first = await openPage();
-  const source = await first.evaluate(`(async () => {
-    const at = [...document.scripts].map((script) => script.src).find((src) => src.includes("main.tsx")).replace(/main\\.tsx.*/, "");
-    const [tasks, prs] = await Promise.all(["tasksFixture", "pullRequestFixture"].map((name) => import(at + name + ".ts")));
-    // What each item needs from a person now, said here once more and not read from the page.
-    const task = (t) => (t.attention ? "Answer" : t.failed_at ? "Retry" : t.lane === "To do" || t.error ? "Start" : "");
-    const pr = (p) =>
-      p.state === "merged" || p.queue ? "" : p.state === "closed" ? "Reopen" : p.state === "draft" ? "Ready for review" : p.workflowsWait ? "Approve workflows" : "Merge";
-    return { tasks: tasks.BOARD_TASKS.map((t) => [String(t.id), task(t)]), prs: prs.PULL_REQUESTS.map((p) => [prs.pullRequestId(p), pr(p)]) };
-  })()`);
+  const [tasks, prs] = await Promise.all([fixture("tasksFixture"), fixture("pullRequestFixture")]);
+  // What each item needs from a person now, said here once more and not read from the page.
+  const task = (t) => (t.attention ? "Answer" : t.failed_at ? "Retry" : t.lane === "To do" || t.error ? "Start" : "");
+  const pr = (p) =>
+    p.state === "merged" || p.queue ? "" : p.state === "closed" ? "Reopen" : p.state === "draft" ? "Ready for review" : p.workflowsWait ? "Approve workflows" : "Merge";
+  const source = { tasks: tasks.BOARD_TASKS.map((t) => [String(t.id), task(t)]), prs: prs.PULL_REQUESTS.map((p) => [prs.pullRequestId(p), pr(p)]) };
   // The long visits first, so that none of them is left alone at the end.
   const all = {
+    ...pageJobs({ results, crashes }),
     connections: visitConnections,
     editing: visitEditing,
     queue: visitQueue,
