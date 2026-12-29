@@ -2287,6 +2287,12 @@ dt {
 }
 .desktop[data-theme="light"] .task-board {
   --board-card: var(--raised);
+  /* Darker than the page, whose cards are white: about as far from it as in dark. */
+  --board-lane: color-mix(in srgb, var(--ink) 5%, var(--bg));
+}
+/* Muted words on it are as dark as on the shell, for 4.5:1. */
+.desktop[data-theme="light"] .board-lanes :is(section > header, .board-lane-empty) {
+  --muted: color-mix(in oklab, var(--native-textMuted) 92%, #000);
 }
 /* The bar: the search, and the filters at its end. In a narrow one the filters' words go first; where the search
    would then be less than 160px wide, they stand under it. */
