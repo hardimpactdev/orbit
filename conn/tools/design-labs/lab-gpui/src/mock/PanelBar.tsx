@@ -1,12 +1,10 @@
 // The bar at the top or bottom of a panel: every group of controls, selector and search in a rounded
 // container of its own, tabs and the main action loose beside them. The same parts float over content.
 import {
-  Children,
   useLayoutEffect,
   useRef,
   type ButtonHTMLAttributes,
   type ComponentProps,
-  type CSSProperties,
   type HTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
@@ -120,9 +118,9 @@ export function PanelBarTabs<T extends string>({
 }
 
 /**
- * A container that floats over content and stays while it scrolls: what changes or takes the content at
- * its top right, or `at="bottom"`. It stands first in an element with `panelBarView`; what scrolls beside it
- * is a `panel-bar-scroller`.
+ * A container that floats over content and stays while it scrolls: at its top right, or `at="bottom"`. It
+ * stands first in an element with the class `panel-bar-view`. For what changes content, a row of tabs or a bar
+ * over it is the first place.
  */
 export const PanelBarFloat = ({
   label,
@@ -137,13 +135,6 @@ export const PanelBarFloat = ({
     <PanelBarGroup>{children}</PanelBarGroup>
   </PanelBar>
 );
-
-/** What a `PanelBarFloat` with these buttons needs on the element it floats in, beside its own props. */
-export const panelBarView = (tools: ReactNode[], className: string) => ({
-  className: classes("panel-bar-view", className),
-  "data-float": tools.length > 0 || undefined,
-  style: { "--float-tools": Children.count(tools) } as CSSProperties,
-});
 
 /** Pushes what follows to the far end. */
 export const PanelBarSpacer = () => <i className="panel-bar-spacer" />;

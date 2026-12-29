@@ -29,7 +29,6 @@ import {
   PanelBarGroup,
   PanelBarSearch,
   PanelBarText,
-  panelBarView,
 } from "./PanelBar";
 import { ZedFileIcon, ZedFolderIcon } from "./ZedIcon";
 import {
@@ -1140,7 +1139,7 @@ export function FilesPanel({
           )}
           <PanelBarGroup>{fileActions}</PanelBarGroup>
         </PanelBar>
-        <div {...panelBarView([], "lf-viewport")}>
+        <div className="panel-bar-view lf-viewport">
           <div
             ref={editor}
             className="lf-preview"

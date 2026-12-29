@@ -14,7 +14,7 @@ import { Checkbox } from "./Checkbox";
 import { Icon, Tool } from "./Icon";
 import { BreadcrumbTrail } from "./MissionControlBreadcrumb";
 import { Path } from "./MissionControlCode";
-import { PanelBar, PanelBarButton, PanelBarFloat, PanelBarGroup, PanelBarSpacer, PanelBarTabs, PanelBarText, panelBarView } from "./PanelBar";
+import { PanelBar, PanelBarButton, PanelBarFloat, PanelBarGroup, PanelBarSpacer, PanelBarTabs, PanelBarText } from "./PanelBar";
 import "./PullRequestDetailPanel.css";
 
 type Props = {
@@ -299,7 +299,7 @@ function PullRequestRecord({
       )}
       {active === "timeline" && (
         <section
-          {...panelBarView([order], "pr-detail-activity pr-activity-body pr-timeline")}
+          className="panel-bar-view pr-detail-activity pr-activity-body pr-timeline"
           aria-label="Pull request timeline"
         >
           <PanelBarFloat label="Timeline order">{order}</PanelBarFloat>
