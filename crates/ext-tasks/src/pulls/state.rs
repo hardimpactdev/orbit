@@ -68,7 +68,7 @@ pub(super) fn holds(reason: &str) -> bool {
 /// The recorded admission hold of one pull request. Its head's first red check is recorded too, as audit evidence only:
 /// admission reads live checks, so a rerun that turns them green admits the head.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct PullState {
+pub(crate) struct PullState {
     /// The head last dequeued or refused a direct merge.
     pub sha: Option<String>,
     /// The dequeue or direct merge refusal reason.
@@ -197,7 +197,7 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
 }
 
 /// Clears what was recorded for any head other than the live `head` of the open pull request, then reads what is left.
-pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResult<PullState> {
+pub(crate) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResult<PullState> {
     let db = default_connection().map_err(database_error)?;
     execute(
         db.query("UPDATE task_pull_state SET open = 1 WHERE project_id = ?1 AND pull_request = ?2")
@@ -230,13 +230,15 @@ pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
     read(project, pull).await
 }
 
-/// Records that pull request `pull` is closed, merged or not. What was recorded for its head stays.
-pub(super) async fn closed(project: i64, pull: u64) -> HostResult<()> {
+/// Records that a live read found pull request `pull` closed without a merge, also when nothing else was recorded for it.
+/// What was recorded for its head stays, and [`observe`] of a reopened one opens it again.
+pub(crate) async fn closed(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
             .map_err(database_error)?
             .query(
-                "UPDATE task_pull_state SET open = 0 WHERE project_id = ?1 AND pull_request = ?2",
+                "INSERT INTO task_pull_state (project_id, pull_request, open) VALUES (?1, ?2, 0)
+                 ON CONFLICT (project_id, pull_request) DO UPDATE SET open = 0",
             )
             .bind(project)
             .bind(number(pull)?),
@@ -476,6 +478,43 @@ mod tests {
             row.try_get(1).unwrap(),
             row.try_get::<i64>(2).unwrap() == 1,
         )
+    }
+
+    async fn open(project: i64) -> Option<i64> {
+        default_connection()
+            .unwrap()
+            .query("SELECT open FROM task_pull_state WHERE project_id = ?1 AND pull_request = 5")
+            .bind(project)
+            .scalar()
+            .await
+            .unwrap()
+    }
+
+    /// A close is remembered without an earlier record, holds no head and gives way to a live read that finds the pull
+    /// request open. An open one without a record gets none.
+    #[laravel::test(app = crate::tests::app)]
+    async fn a_close_is_remembered_without_an_earlier_record(_app: Application) {
+        let project = project().await;
+        let head = commit('a');
+        observe(project, 5, &head).await.unwrap();
+        assert_eq!(open(project).await, None);
+        for _ in 0..2 {
+            closed(project, 5).await.unwrap();
+            assert_eq!(open(project).await, Some(0));
+            assert_eq!(read(project, 5).await.unwrap(), PullState::default());
+        }
+        let state = observe(project, 5, &head).await.unwrap();
+        assert_eq!(
+            (open(project).await, state),
+            (Some(1), PullState::default())
+        );
+        // What is recorded later still finds its place, and a close keeps it.
+        record_failure(project, 5, &head, &check("lint"))
+            .await
+            .unwrap();
+        closed(project, 5).await.unwrap();
+        assert_eq!(open(project).await, Some(0));
+        assert_eq!(failure(project).await.1.as_deref(), Some("lint"));
     }
 
     #[laravel::test(app = crate::tests::app)]

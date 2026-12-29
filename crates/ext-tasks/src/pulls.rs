@@ -32,7 +32,7 @@ mod red_ci;
 mod repairs;
 mod retry;
 mod route;
-mod state;
+pub(crate) mod state;
 
 #[cfg(test)]
 pub(crate) use reactive::RECORDED;

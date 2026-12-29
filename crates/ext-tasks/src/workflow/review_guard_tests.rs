@@ -3547,23 +3547,9 @@ async fn review_tracks_only_the_live_candidate(_app: Application) {
         assert_eq!(states().await, [State::NotApplicable], "{ended}");
     }
     mark("reviewing").await;
-    tasks_store::sql(
-        "INSERT INTO task_pull_state (project_id, pull_request, open)
-         SELECT project_id, 42, 0 FROM tasks WHERE id = ?1
-         ON CONFLICT DO UPDATE SET open = 0",
-    )
-    .unwrap()
-    .bind(task)
-    .statement()
-    .await
-    .unwrap();
+    crate::pulls::state::closed(1, 42).await.unwrap();
     assert_eq!(states().await, [State::NotApplicable]);
-    change(
-        "UPDATE task_pull_state SET open = ?1 WHERE pull_request = ?2",
-        1,
-        "42".into(),
-    )
-    .await;
+    crate::pulls::state::observe(1, 42, &head).await.unwrap();
     assert_eq!(states().await, [State::Active]);
     let merged = "UPDATE tasks SET merged_at = nullif(?2, '') WHERE id = ?1";
     change(merged, task, "2026-12-20 12:00:00+00:00".into()).await;

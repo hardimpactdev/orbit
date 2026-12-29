@@ -1713,9 +1713,10 @@ async fn reconcile_standalone(
     };
     if pull.merged {
         state::remove(project, number).await?;
+        return Ok(false);
     }
     // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
-    if pull.merged || pull.state != "open" {
+    if pull.state != "open" {
         state::closed(project, number).await?;
         return Ok(false);
     }
