@@ -10,7 +10,12 @@
 //! The container's access is the whole set after the change ([`access`]): one ACL rule per attached server (its address
 //! and port), and for the websocket app the hosts line `reverb.<suffix>` and the authority that signed Reverb's listener.
 //! A server on the Instance's own node is reached at the Instance bridge's address, one on another node at that node's
-//! private address (Orbit reaches its servers over WireGuard).
+//! private address (Orbit reaches its servers over WireGuard). The stored values are those of the Instance's own node. The
+//! worker of a split Instance is on another one, where a server on the Instance's node answers at its private address
+//! ([`WorkerView`]).
+//!
+//! A server or listener on a node with strict access admits a consumer only once its firewall says so. The way opens with
+//! `firewall::paths::open_access`, for which [`endpoint_nodes`] and [`listener_node`] name the node behind each endpoint.
 //!
 //! A production Instance's change lands in its live release container; with no release yet the node defers it, and the
 //! first release takes the stored keys and the same access from its plan ([`current_access`]).
@@ -26,6 +31,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{JobResult, db_err, require_online};
+use crate::firewall::exposures::EndpointNode;
 use crate::{
     AppState,
     db::{
@@ -172,6 +178,12 @@ pub fn listener_for<'a>(
         .or_else(|| records.first())
 }
 
+/// Where a container with `env` dials the database under `prefix`.
+fn database_endpoint(env: &Map<String, Value>, prefix: &str) -> Option<(Ipv4Addr, u16)> {
+    let value = |field: &str| env.get(&format!("{prefix}_{field}"))?.as_str();
+    Some((value("HOST")?.parse().ok()?, value("PORT")?.parse().ok()?))
+}
+
 /// The container's access after a change: an ACL rule for each database attachment (its stored `<PREFIX>_HOST` and
 /// `<PREFIX>_PORT` in `env`) and, with a websocket app, for Reverb's listener, with its hosts line. The container trusts
 /// the listener's certificate through the Fleet Root CA its image carries.
@@ -185,19 +197,8 @@ pub fn access(
 ) -> Value {
     let mut endpoints: Vec<Value> = prefixes
         .iter()
-        .filter_map(|p| {
-            let host = env
-                .get(&format!("{p}_HOST"))?
-                .as_str()?
-                .parse::<Ipv4Addr>()
-                .ok()?;
-            let port = env
-                .get(&format!("{p}_PORT"))?
-                .as_str()?
-                .parse::<u16>()
-                .ok()?;
-            Some(json!({"address": host.to_string(), "port": port}))
-        })
+        .filter_map(|p| database_endpoint(env, p))
+        .map(|(host, port)| json!({"address": host.to_string(), "port": port}))
         .collect();
     let mut hosts = Vec::new();
     if let Some(l) = listener
@@ -226,6 +227,79 @@ pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Val
     current_access_with_services(i, suffix, &nsdb::list(i.id).await?).await
 }
 
+/// How the containers on an Instance's worker node reach the database servers whose hosts the Instance stores for its own
+/// node. Only a server on that node differs, stored at its bridge address, which leads nowhere from the worker. Every other one,
+/// also on the worker's node itself, keeps the private address: the live and the retained release have it in their `.env`, and
+/// they share one ACL with the next one.
+struct WorkerView {
+    /// The bridge address and port of each server on the Instance's node, and its private address.
+    hosts: Vec<(String, i64, String)>,
+}
+
+impl WorkerView {
+    async fn load(node: &str, worker_node: &str) -> crate::db::Result<Self> {
+        let mut hosts = Vec::new();
+        if node == worker_node {
+            return Ok(Self { hosts });
+        }
+        for server in ddb::list_servers_on_node(node).await? {
+            if let (Some(bridge), Some(address)) = (server.bridge_address, server.address) {
+                hosts.push((bridge, server.port, address));
+            }
+        }
+        Ok(Self { hosts })
+    }
+
+    fn host(&self, host: &str, port: i64) -> Option<&str> {
+        let mut hosts = self.hosts.iter();
+        let found = hosts.find(|(stored, at, _)| stored == host && *at == port);
+        found.map(|(_, _, there)| there.as_str())
+    }
+
+    /// `env` with the host of the database under each of `prefixes` as the worker reaches it.
+    fn environment<'a>(
+        &self,
+        env: &Map<String, Value>,
+        prefixes: impl IntoIterator<Item = &'a str>,
+    ) -> Map<String, Value> {
+        let mut out = env.clone();
+        for prefix in prefixes {
+            let value = |field: &str| env.get(&format!("{prefix}_{field}"))?.as_str();
+            let port = value("PORT").and_then(|port| port.parse().ok());
+            if let Some(there) = value("HOST").zip(port).and_then(|(h, p)| self.host(h, p)) {
+                out.insert(format!("{prefix}_HOST"), json!(there));
+            }
+        }
+        out
+    }
+
+    /// `access`, rendered for the Instance's node, with each database endpoint as the worker reaches it.
+    fn access(&self, mut access: Value) -> Value {
+        if let Some(endpoints) = access["endpoints"].as_array_mut() {
+            for endpoint in endpoints.iter_mut() {
+                let port = endpoint["port"].as_i64();
+                let at = endpoint["address"].as_str().zip(port);
+                if let Some(there) = at.and_then(|(host, port)| self.host(host, port)) {
+                    endpoint["address"] = json!(there);
+                }
+            }
+            endpoints.sort_by_key(Value::to_string);
+            endpoints.dedup();
+        }
+        access
+    }
+}
+
+/// The Instance's stored `.env` values as its containers on `node` need them: its own node, or that of its worker.
+pub async fn environment_on(i: &Instance, node: &str) -> crate::db::Result<Map<String, Value>> {
+    if node == i.node {
+        return Ok(i.environment.clone());
+    }
+    let targets = ddb::targets(i.id).await?;
+    let view = WorkerView::load(&i.node, node).await?;
+    Ok(view.environment(&i.environment, targets.iter().map(|t| t.prefix.as_str())))
+}
+
 /// The Instance's whole access computed for a specific target node (`i.node` or `worker_node`).
 pub async fn current_access_for_node(
     i: &Instance,
@@ -245,7 +319,7 @@ pub async fn current_access_for_node(
     Ok(access(
         target_node,
         &prefixes,
-        &i.environment,
+        &environment_on(i, target_node).await?,
         listener_for(target_node, &records),
         suffix,
         &services,
@@ -465,21 +539,83 @@ pub struct Change {
     pub restore_autostart: bool,
 }
 
-/// The websocket listener that `access` gives a container on `node`. The access names only an address, so one that no single
-/// listener on record has is unresolved.
-async fn listener_in(node: &str, access: &Value) -> crate::db::Result<wdb::Binding> {
-    let hosts = access["hosts"].as_array().into_iter().flatten();
+/// The nodes behind the endpoints that the Instance's databases and services on record give its containers on `consumer`
+/// ([`current_access_for_node`]).
+pub async fn endpoint_nodes(i: &Instance, consumer: &str) -> crate::db::Result<Vec<EndpointNode>> {
+    let env = environment_on(i, consumer).await?;
+    let mut nodes = Vec::new();
+    for target in ddb::targets(i.id).await? {
+        let server = ddb::get_server_by_id(target.database.server_id).await?;
+        let dialed = database_endpoint(&env, &target.prefix);
+        nodes.extend(
+            server
+                .zip(dialed)
+                .map(|(server, at)| server_nodes(&server, at)),
+        );
+    }
+    let services = nsdb::list(i.id).await?;
+    nodes.extend(services.iter().map(service_node));
+    Ok(nodes)
+}
+
+/// The node of a database server, at the host and port that a container dials for it. That host is not always an address the
+/// server has: the container keeps the one from its attachment when the server's node gets another. It still means this server,
+/// and never whoever has the address now.
+pub fn server_nodes(server: &Server, (host, port): (Ipv4Addr, u16)) -> EndpointNode {
+    EndpointNode {
+        node: server.node.clone(),
+        address: host.to_string(),
+        port,
+    }
+}
+
+pub fn service_node(service: &nsdb::Target) -> EndpointNode {
+    EndpointNode {
+        node: service.node.clone(),
+        address: service.address.to_string(),
+        port: service.port,
+    }
+}
+
+/// The node of the websocket listener that `access` gives a container on `consumer`. None without one, or when no record
+/// tells which it is.
+pub async fn listener_node(
+    consumer: &str,
+    access: &Value,
+) -> crate::db::Result<Option<EndpointNode>> {
+    let Some(address) = reverb_address(access) else {
+        return Ok(None);
+    };
+    Ok(match listener_in(consumer, access).await? {
+        wdb::Binding::To(node) => Some(EndpointNode {
+            node,
+            address: address.to_owned(),
+            port: REVERB_PORT,
+        }),
+        _ => None,
+    })
+}
+
+/// Where `access` has a container reach Reverb's listener.
+fn reverb_address(access: &Value) -> Option<&str> {
+    let mut hosts = access["hosts"].as_array()?.iter();
     let named = |host: &&Value| {
         let name = host["name"].as_str();
         name.is_some_and(|name| name.starts_with("reverb."))
     };
-    let Some(address) = hosts.into_iter().find(named).map(|host| &host["address"]) else {
+    hosts.find(named)?["address"].as_str()
+}
+
+/// The websocket listener that `access` gives a container on `node`. The access names only an address, so one that no single
+/// listener on record has is unresolved.
+async fn listener_in(node: &str, access: &Value) -> crate::db::Result<wdb::Binding> {
+    let Some(address) = reverb_address(access) else {
         return Ok(wdb::Binding::None);
     };
     let is_at = |listener: &wdb::NodeRecord| {
         let bridge = listener.bridge_address.as_deref();
         let at = server_address(node, &listener.node, Some(&listener.address), bridge);
-        at.is_some_and(|at| *address == at.to_string())
+        at.is_some_and(|at| address == at.to_string())
     };
     // The one it picks comes first: two Clusters can have a listener at the same address.
     let active = wdb::node_records().await?;
@@ -610,8 +746,37 @@ impl Change {
         access: &Value,
         role: Option<ReleaseRole>,
     ) -> Value {
-        let set: Vec<Value> = self
-            .set
+        self.params_with(&self.set, stored, access, role)
+    }
+
+    /// The params of the worker's order: the values to write, and those it has, as `view` gives them to it. `targets` are the
+    /// attachments on record, before the change.
+    fn worker_params(
+        &self,
+        view: &WorkerView,
+        targets: &[ddb::Target],
+        stored: &Map<String, Value>,
+        access: &Value,
+    ) -> Value {
+        let mut after = stored.clone();
+        after.extend(self.set.clone());
+        let written = self.set.keys().filter_map(|key| key.strip_suffix("_HOST"));
+        let after = view.environment(&after, written);
+        let set = after
+            .into_iter()
+            .filter(|(key, _)| self.set.contains_key(key));
+        let had = view.environment(stored, targets.iter().map(|t| t.prefix.as_str()));
+        self.params_with(&set.collect(), &had, access, Some(ReleaseRole::Worker))
+    }
+
+    fn params_with(
+        &self,
+        set: &Map<String, Value>,
+        stored: &Map<String, Value>,
+        access: &Value,
+        role: Option<ReleaseRole>,
+    ) -> Value {
+        let set: Vec<Value> = set
             .iter()
             .map(|(k, v)| json!({"key": k, "value": super::instances::render_value(v)}))
             .collect();
@@ -752,17 +917,18 @@ pub async fn rebind_websocket(
         .map(|target| target.prefix)
         .collect();
     let services = nsdb::list(i.id).await.map_err(db_err)?;
-    let access_on = |node: &str| {
-        access(
+    let access_on = async |node: &str| {
+        let env = environment_on(i, node).await.map_err(db_err)?;
+        Ok::<_, super::JobError>(access(
             node,
             &prefixes,
-            &i.environment,
+            &env,
             listener_for(node, listeners),
             &state.domain_suffix,
             &services,
-        )
+        ))
     };
-    let change = access_only(i, access_on(&i.node)).await?;
+    let change = access_only(i, access_on(&i.node).await?).await?;
     let (web, worker) = ((i.id, wdb::Side::Web), (i.id, wdb::Side::Worker));
     if let Some(worker_node) = i.worker_node.as_deref() {
         require_online(state, worker_node).await?;
@@ -775,7 +941,7 @@ pub async fn rebind_websocket(
             &read_step,
         )
         .await?;
-        let worker_access = access_on(worker_node);
+        let worker_access = access_on(worker_node).await?;
         let web_params = change.params_for(&i.environment, &web_access, Some(ReleaseRole::Web));
         let web_step = format!("{step}-web");
         let web_out = send_access(state, web, &i.node, &web_access, &web_step, web_params).await?;
@@ -875,8 +1041,13 @@ where
             &read_step,
         )
         .await?;
+        let view = WorkerView::load(&change.node, worker_node)
+            .await
+            .map_err(db_err)?;
+        let worker_access = view.access(change.access.clone());
         let worker_access =
-            worker_access_from(worker_node, &change.access, &state.domain_suffix).await?;
+            worker_access_from(worker_node, &worker_access, &state.domain_suffix).await?;
+        let targets = ddb::targets(id).await.map_err(db_err)?;
         let web_step = format!("{step}-web");
         let worker_step = format!("{step}-worker");
         let web_out = send_access(
@@ -894,11 +1065,7 @@ where
             worker_node,
             &worker_access,
             &worker_step,
-            change.params_for(
-                &current.environment,
-                &worker_access,
-                Some(ReleaseRole::Worker),
-            ),
+            change.worker_params(&view, &targets, &current.environment, &worker_access),
         )
         .await?;
         let worker = (worker_node.to_owned(), worker_access, worker_out);

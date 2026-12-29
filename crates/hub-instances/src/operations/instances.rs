@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use super::{
     JobResult, cancel, db_err, load_step, record_step, require_online, send_action, send_step,
 };
+use orbit_hub_core::firewall::{exposures::EndpointNode, paths};
 use std::collections::BTreeSet;
 
 use super::attach;
@@ -610,6 +611,14 @@ async fn create_phases(
                     .map(|t| t.token);
             let domain = instance_domain(&i).await?;
             let conn = conn_params(&i, &p, domain.as_deref()).await?;
+            // The create applies them and runs the setup steps before it answers, so a migration needs the way already.
+            let attachments = plan_attachments(state, &i, databases).await?;
+            let side = Side {
+                node: &i.node,
+                access: &attachments.order["access"],
+                owners: attachments.nodes.clone(),
+            };
+            open_paths(state, &[side]).await?;
             let mut seed_order = seed_archive.clone();
             if let Some(archive) = &mut seed_order {
                 let carrier = seed_archive_on_node(state, &i.node, archive).await?;
@@ -618,7 +627,6 @@ async fn create_phases(
                 }
                 seed_carrier = Some(carrier);
             }
-            let attachments = plan_attachments(state, &i, databases).await?;
             // The node serves the Instance's PHP and Bun minors before the container records them.
             let runtime = runtime_selection(&i).await?;
             let order = crate::operations::next_order_id(action::INSTANCE_CREATE);
@@ -720,6 +728,8 @@ async fn create_phases(
                     .await
                     .map_err(db_err)?;
             }
+            // The container holds them from here on, also when a later phase fails the create: a retry, the next seed and the
+            // copies go by this record. What a failed create left there opens no path (`firewall::exposures`).
             attachments.record(id).await?;
             let mut phases = made["phases"].clone();
             add_phase(&mut phases, "prep", &prep);
@@ -1014,29 +1024,33 @@ impl VmAnswer {
     }
 }
 
-/// The databases `instance.create` attaches, read and checked before its order.
+/// What `instance.create` attaches, read and checked before its order.
 struct Attachments {
     /// The order's `attachments`: every key to write in `.env` and the container's whole access; null for none.
     /// Secrets.
     order: Value,
     /// What the Hub stores once the node made the container: each attachment and the `.env` values.
-    targets: Vec<(String, i64)>,
+    targets: Vec<(String, i64, ddb::Network)>,
     values: Map<String, Value>,
+    /// The nodes behind the endpoints of the order's access.
+    nodes: Vec<EndpointNode>,
     /// One summary per attachment, key names only.
     summaries: Vec<Value>,
 }
 
 impl Attachments {
     /// Records the attachments and stores their values in one transaction, as `instance:database:add` does. A repeat
-    /// changes nothing.
+    /// changes nothing. One that is in use already is not this create's, and stays when the create fails.
     async fn record(&self, id: i64) -> Result<(), String> {
         if self.targets.is_empty() {
             return Ok(());
         }
         crate::db::transaction(async |_| {
             let now = Utc::now();
-            for (prefix, connection_id) in &self.targets {
-                ddb::set_target(id, prefix, *connection_id, now).await?;
+            let used = ddb::targets_in_use(id).await?;
+            for target in self.targets.iter().filter(|target| !used.contains(target)) {
+                let (prefix, connection_id, network) = target;
+                ddb::set_target_network(id, prefix, *connection_id, *network, now).await?;
             }
             let mut env = idb::get(id)
                 .await?
@@ -1050,7 +1064,7 @@ impl Attachments {
         let targets: Vec<_> = self
             .targets
             .iter()
-            .map(|(_, connection_id)| DatabaseCredentialTarget::Owner {
+            .map(|(_, connection_id, _)| DatabaseCredentialTarget::Owner {
                 connection_id: *connection_id,
             })
             .collect();
@@ -1060,7 +1074,10 @@ impl Attachments {
 }
 
 /// Reads each database the create attaches and its server, and works out what the node writes before the setup steps:
-/// each database's keys in `.env` and the container's access to every attached server.
+/// each database's keys in `.env` and the container's access to everything attached. That is each of `databases`, and what a
+/// container that is there already has on record, from an earlier try of the create or from before a failed removal: every
+/// database under a prefix that `databases` does not name, on the network it was attached over, and every Node Process. The
+/// node has to know of those too, to give them access and to keep them out of the seed.
 async fn plan_attachments(
     state: &AppState,
     i: &Instance,
@@ -1070,18 +1087,38 @@ async fn plan_attachments(
         order: Value::Null,
         targets: Vec::new(),
         values: Map::new(),
+        nodes: Vec::new(),
         summaries: Vec::new(),
     };
-    if databases.is_empty() {
+    // A create attaches over WireGuard.
+    let mut databases: Vec<_> = databases
+        .iter()
+        .map(|spec| (spec.clone(), ddb::Network::Wireguard))
+        .collect();
+    for target in ddb::targets(i.id).await.map_err(db_err)? {
+        match databases
+            .iter_mut()
+            .find(|(spec, _)| spec.prefix == target.prefix)
+        {
+            Some((spec, network)) if spec.slug == target.database.slug => *network = target.network,
+            // Another database takes its place.
+            Some(_) => {}
+            None => {
+                let spec = AttachDatabase {
+                    slug: target.database.slug,
+                    prefix: target.prefix,
+                };
+                databases.push((spec, target.network));
+            }
+        }
+    }
+    let services = nsdb::list(i.id).await.map_err(db_err)?;
+    if databases.is_empty() && services.is_empty() {
         return Ok(out);
     }
-    let mut prefixes: Vec<String> = ddb::targets(i.id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|t| t.prefix)
-        .collect();
-    for spec in databases {
+    out.nodes.extend(services.iter().map(attach::service_node));
+    let mut prefixes = Vec::new();
+    for (spec, network) in &databases {
         let d = ddb::get_database(&spec.slug)
             .await
             .map_err(db_err)?
@@ -1096,13 +1133,10 @@ async fn plan_attachments(
             .await
             .map_err(db_err)?
             .ok_or_else(|| format!("database {} has no server", d.slug))?;
-        let host = attach::server_address(
-            &i.node,
-            &server.node,
-            server.address.as_deref(),
-            server.bridge_address.as_deref(),
-        )
-        .ok_or_else(|| {
+        let host = attach::database_address(&i.node, &server, *network)
+            .await
+            .map_err(db_err)?;
+        let host = host.ok_or_else(|| {
             JobError::coded(
                 "database.network_unavailable",
                 format_args!(
@@ -1116,7 +1150,9 @@ async fn plan_attachments(
         if !prefixes.contains(&spec.prefix) {
             prefixes.push(spec.prefix.clone());
         }
-        out.targets.push((spec.prefix.clone(), d.id));
+        let port = u16::try_from(server.port).map_err(|e| e.to_string())?;
+        out.nodes.push(attach::server_nodes(&server, (host, port)));
+        out.targets.push((spec.prefix.clone(), d.id, *network));
         out.summaries.push(json!({
             "instance_id": i.id,
             "slug": d.slug,
@@ -1129,7 +1165,14 @@ async fn plan_attachments(
     }
     let mut env = i.environment.clone();
     env.extend(out.values.clone());
-    let access = attach::access(&i.node, &prefixes, &env, None, &state.domain_suffix, &[]);
+    let access = attach::access(
+        &i.node,
+        &prefixes,
+        &env,
+        None,
+        &state.domain_suffix,
+        &services,
+    );
     let environment: Vec<Value> = out
         .values
         .iter()
@@ -1137,6 +1180,44 @@ async fn plan_attachments(
         .collect();
     out.order = json!({"environment": environment, "access": access});
     Ok(out)
+}
+
+/// One node of an Instance and the access that its container there is about to get.
+pub(crate) struct Side<'a> {
+    pub node: &'a str,
+    pub access: &'a Value,
+    /// The nodes behind the endpoints of the databases and services in it.
+    pub owners: Vec<EndpointNode>,
+}
+
+/// Opens the way from each of `sides` to every endpoint of its access. An Operation does this before its first order, so a
+/// refusal sends none. The paths stay open until it ends. One that goes on after a Hub restart had them open before it sent
+/// anything: an order that may run already waits for nobody.
+///
+/// # Errors
+///
+/// As [`paths::open`].
+pub(crate) async fn open_paths(state: &AppState, sides: &[Side<'_>]) -> Result<(), JobError> {
+    let reaches = |access: &Value| {
+        let endpoints = access["endpoints"].as_array();
+        endpoints.is_some_and(|endpoints| !endpoints.is_empty())
+    };
+    if !sides.iter().any(|side| reaches(side.access)) {
+        return Ok(());
+    }
+    let opened: Vec<_> = sides.iter().map(|side| (side.node, side.access)).collect();
+    let opened = json!(opened);
+    if load_step(STEP_PATHS_OPEN).await?.as_ref() == Some(&opened) {
+        return Ok(());
+    }
+    for side in sides {
+        let listener = attach::listener_node(side.node, side.access);
+        let listener = listener.await.map_err(db_err)?;
+        let known: Vec<_> = side.owners.iter().cloned().chain(listener).collect();
+        paths::open_access(state, side.node, side.access, &known).await?;
+    }
+    record_step(STEP_PATHS_OPEN, &opened).await?;
+    Ok(())
 }
 
 /// The default's attachment keys and network access. The agent removes them for the seed and restores them before
@@ -1311,6 +1392,9 @@ pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: St
 pub use orbit_hub_core::operations::kinds::instances::*;
 pub use orbit_hub_core::validation::instance::*;
 
+/// The sides whose paths are open ([`open_paths`]).
+const STEP_PATHS_OPEN: &str = "paths.open";
+
 const STEP_DEPLOY_WOKE: &str = "deploy.woke";
 const STEP_DEPLOY_COMMITTED: &str = "deploy.committed";
 const STEP_DEPLOY_SLEEP: &str = "deploy.sleep";
@@ -1332,6 +1416,15 @@ async fn deploy_default(
         }
         None => {
             require_online(state, &i.node).await?;
+            // The deploy steps can use what the default attaches.
+            let attachments = deploy_attachments(state, &i).await?;
+            let access = attachments["access"].clone();
+            let side = Side {
+                node: &i.node,
+                access: &access,
+                owners: attach::endpoint_nodes(&i, &i.node).await.map_err(db_err)?,
+            };
+            open_paths(state, &[side]).await?;
             let woke_step = load_step(STEP_DEPLOY_WOKE).await?;
             let was_asleep = i.power == idb::power::ASLEEP || woke_step.is_some();
             let (wake_supports_auto_sleep, wake) = if let Some(saved) = &woke_step {
@@ -1388,8 +1481,6 @@ async fn deploy_default(
                 } else {
                     None
                 };
-                let attachments = deploy_attachments(state, &i).await?;
-                let access = attachments["access"].clone();
                 let params = json!({
                     "runtime": runtime,
                     "instance_id": i.id,

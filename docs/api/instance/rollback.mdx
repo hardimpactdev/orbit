@@ -53,4 +53,6 @@ curl -X POST https://hub.example/api/v1/instances/14/rollback
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
+A rollback opens the [firewall path](/architecture#what-the-hub-declares) to each database, service and websocket listener the Instance attaches on another node, as a deploy does. When a node with strict access does not admit it, the rollback fails with `firewall.path_not_open` before it sends an order.
+
 A rollback of an Instance with no active Route fails with `deployment.route_unavailable` before the node is asked; Routes that are `failed`, `pending`, or `removing` are left out of its checks. Its Process records follow the same one-transaction rule as a deploy's: they apply only when the rolled-back release serves. A rollback that fails on the node reports `rollback.release_not_retained`, `deployment.not_ready`, `deployment.step_failed`, `deployment.switch_failed`, `deployment.restore_unstable`, `deployment.response_wait`, `deployment.resource_busy`, `deployment.selection_invalid`, `deployment.selection_unconfirmed`, `release.container_address_changed`, or `release.container_not_stopped` in the Operation's `error`.
