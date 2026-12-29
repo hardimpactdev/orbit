@@ -43,7 +43,12 @@ const PASSED_THROUGH: [&str; 8] = [
 
 use orbit_hub_core::app::database_file;
 #[cfg(test)]
-use orbit_hub_core::app::migrations;
+fn migrations() -> laravel::db::Migrations {
+    // Ensure extensions are registered even when a test inspects migrations
+    // before `configure()` runs in an isolated test process.
+    crate::extensions::registry();
+    orbit_hub_core::app::migrations()
+}
 pub use orbit_hub_core::app::{check_key, listen_address, migrate, migrate_pending, sqlite};
 
 pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
