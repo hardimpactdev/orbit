@@ -262,7 +262,7 @@ export function Unavailable({ id, onBack }: Pick<PanelProps, "id" | "onBack">) {
   return (
     <section className="td" aria-label={`Task #${id}`} data-state="unavailable">
       <Nav onBack={onBack} />
-      <div className="td-unavailable page-content" role="status">
+      <div className="td-unavailable" role="status">
         <Glyph name="unplug" size={20} />
         <div>
           <strong>Task unavailable</strong>
@@ -346,7 +346,7 @@ function TaskDetailBody({
         <BreadcrumbTrail list="Tasks" current={key} onBack={onBack} />
         <DatabaseId id={task.id} />
       </div>
-      <div className="td-body page-content">
+      <div className="td-body">
         <h2 className="td-title">{task.title}</h2>
         {task.error && (
           <p className="td-error">

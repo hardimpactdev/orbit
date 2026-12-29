@@ -493,7 +493,7 @@ export function MissionControlTask({
           Live
         </span>
       </Nav>
-      <div className="mc-task-head page-content">
+      <div className="mc-task-head">
         <h2 className="td-title">{task.title}</h2>
         {record.problem && (
           <p className="td-error">
@@ -506,7 +506,7 @@ export function MissionControlTask({
         )}
         {record.actions.length > 0 && <Actions key={id} actions={record.actions} />}
       </div>
-      <div className="td-scroll page-content">
+      <div className="td-scroll">
         <KeyValues task={task} record={record} onOpenPr={onOpenPr} />
         {record.revisions.length > 0 && (
           <section className="mc-delivery" aria-labelledby="mc-delivery">

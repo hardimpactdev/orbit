@@ -2273,9 +2273,15 @@ dt {
   --lane-pad: 6px;
   /* The left edge of the first lane's cards. */
   --board-start: calc(var(--board-pad) + var(--lane-pad));
+  /* A card is as far from the page as a container is from the darkest surface, a lane 40% of that way. */
+  --board-card: color-mix(in oklab, var(--bg) 92%, var(--ink));
+  --board-lane: color-mix(in srgb, var(--board-card) 40%, var(--bg));
   display: flex;
   flex-direction: column;
   height: 100%;
+}
+.desktop[data-theme="light"] .task-board {
+  --board-card: var(--raised);
 }
 .board-scroll,
 .board-notice {
@@ -2314,7 +2320,7 @@ dt {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: color-mix(in srgb, var(--raised) 40%, var(--bg));
+  background: var(--board-lane);
   border-radius: 12px;
   padding: var(--lane-pad) var(--lane-pad) 0;
 }
@@ -2356,7 +2362,7 @@ dt {
   width: 100%;
   padding: 8px 10px;
   gap: 6px;
-  background: var(--raised);
+  background: var(--board-card);
   border-radius: 8px;
   font-size: 14px;
   line-height: 20px;
@@ -2369,7 +2375,7 @@ dt {
 }
 /* The card's one status badge is cut out of the card. */
 .board-card {
-  --badge-behind: var(--raised);
+  --badge-behind: var(--board-card);
 }
 .board-card small {
   min-width: 0;

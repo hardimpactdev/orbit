@@ -18,7 +18,7 @@
   position: sticky;
   top: 0;
   z-index: 3;
-  background: var(--page-bar, var(--bg));
+  background: var(--bg);
 }
 
 /* The title wraps beside its actions, which are centred on its first line and end where a bar's containers do. */

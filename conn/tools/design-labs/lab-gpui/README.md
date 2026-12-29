@@ -44,7 +44,7 @@ The thread list, the thread and the right panel are separate cards on the outer 
 | Divider in the 44px top bar | 1×16px between the headers of two panels, in the middle of the gap under it and of the bar: `#393c40` / `#d4d4d5` (`shell_divider_header`) |
 | Outer shell | `#27292b` / `#eeeeee` (light: the sidebar colour with 5% of the text colour) |
 | Cards | `#1a1e21` / `#fbfbfb` (`--side`), without a line around them: the thread list, the thread, the right panel and every bar |
-| Content of Mission Control, Tasks and Pull requests | `#161a1e` / `#fbfbfb` (`--bg`), below the page's top bar (`page-content` in `PanelBar.css`) |
+| Lanes and cards of the board | `#202327` / `#fdfdfd` and `#292c30` / `#ffffff` (`--board-lane`, `--board-card`): on the panel's surface they stand out as far as on a darker page before |
 | Muted text and icons on the shell | `#8e9092` / `#64646d` (light: 8% darker than on a card), at least 4.5:1 |
 
 - **Divider** (`ShellDivider`): between the thread list and the thread, and between the thread and the right panel. None while the list is hidden, the right panel is closed or fills the window, and below 760px of window width. It is decoration: the window is dragged and the panels are resized through it.
@@ -57,7 +57,7 @@ The thread list, the thread and the right panel are separate cards on the outer 
 
 | Role | Dark | Light |
 | --- | --- | --- |
-| Page | `#161a1e` | `#fbfbfb` |
+| Page | `#1a1e21` | `#fbfbfb` |
 | Text, muted text | `#fbfcfd`, `#8e9092` | `#27272a`, `#71717b` |
 | Border of a container, a card or a field (`--line`) | `#ffffff` 8% | `#000000` 13% |
 | Line between the parts of a panel (`--list-line`) | `#272b2e` | `#e9e9eb` |

@@ -150,7 +150,7 @@ function PullRequestRecord({
       <div className="pr-detail-nav">
         <BreadcrumbTrail list="Pull requests" current={`#${pr.number}`} onBack={onBack} />
       </div>
-      <div className="pr-detail-page page-content">
+      <div className="pr-detail-page">
       <div className="pr-detail-title">
         <h2 data-tip={pr.title}>{pr.title}</h2>
         <span className="pr-detail-state" data-state={pr.state}>

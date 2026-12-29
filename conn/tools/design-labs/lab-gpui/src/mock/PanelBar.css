@@ -30,20 +30,14 @@
 .desktop[data-panels="separate"] .panel-bar[data-edge="top"] + * {
   background: var(--side);
 }
-/* Mission Control and Tasks have two surfaces, the same on every page of theirs. The sidebar and the
-   page's own top bar are on the bars' surface. What is below that bar (`page-content`) is on the darker
-   one, which lanes, cards and rows stand out from; a bar or a tab in it is on that one too.
-   `--page-bar` is for a top bar that scrolls with its page. */
+/* Mission Control, Tasks and Pull requests are one surface too, on every page: the sidebar, the page's bar and
+   what is below it. There `--bg`, in which a sticky head or the edge of a badge is drawn, is that surface. */
 .desktop[data-panels="separate"] .panel > .panel-body:has(.mc, .task-board, .td) {
   border: var(--shell-edge);
   background: var(--side) border-box;
 }
-.desktop[data-panels="separate"] .panel-body {
-  --page-bar: var(--side);
-}
-.desktop[data-panels="separate"] .panel-body .page-content {
-  --side: var(--bg);
-  background: var(--bg);
+.desktop[data-panels="separate"] :is(.mc, .task-board, .td, .pr-list, .pr-detail) {
+  --bg: var(--side);
 }
 
 .panel-bar-box {

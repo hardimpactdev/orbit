@@ -546,11 +546,11 @@ function TaskBoard({
         </PanelBarGroup>
       </PanelBar>
       {data !== "tasks" ? (
-        <div className="board-notice page-content">
+        <div className="board-notice">
           <TaskNotice data={data} />
         </div>
       ) : (
-      <div className="board-scroll page-content">
+      <div className="board-scroll">
         <TaskInsights period={preferences.period} hidden={preferences.metrics} />
         <div className="board-lanes">
           {boardLanes

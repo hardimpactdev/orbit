@@ -35,7 +35,7 @@
     gap: 8px;
     padding: 8px;
     border-bottom: 1px solid var(--line);
-    background: var(--page-bar, var(--bg));
+    background: var(--bg);
     color: var(--muted);
     font-size: 13px;
   }

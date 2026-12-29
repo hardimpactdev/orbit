@@ -34,7 +34,7 @@ export function DetailPage({
   children: ReactNode;
 }) {
   return (
-    <article className="mc-detail page-content" aria-label={place.current}>
+    <article className="mc-detail" aria-label={place.current}>
       <MissionControlBreadcrumb {...place} />
       <div className="mc-detail-head">
         <div className="mc-detail-title">
@@ -57,7 +57,7 @@ export function DetailPage({
 /** The page of an item that is not there. */
 export function MissingPage({ children, ...place }: Place & { children: ReactNode }) {
   return (
-    <article className="mc-detail page-content" aria-label={place.current}>
+    <article className="mc-detail" aria-label={place.current}>
       <MissionControlBreadcrumb {...place} />
       <Nothing>{children}</Nothing>
     </article>

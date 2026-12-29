@@ -322,13 +322,13 @@ export function PullRequestsPanel({
         </span>
       </PanelBar>
       {rows.length ? (
-        <ul className="pr-list-rows page-content">
+        <ul className="pr-list-rows">
           {rows.map((pr) => (
             <Row key={pullRequestId(pr)} pr={pr} width={width} onOpen={() => onOpen(pullRequestId(pr))} />
           ))}
         </ul>
       ) : (
-        <div className="pr-list-empty page-content">
+        <div className="pr-list-empty">
           No matching pull requests
           {used > 0 && (
             <Button onClick={clear}>Clear filters</Button>

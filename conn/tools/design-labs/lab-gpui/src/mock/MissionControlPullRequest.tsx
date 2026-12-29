@@ -787,7 +787,7 @@ export function MissionControlPullRequest(props: {
   const pr = findPullRequest(props.id);
   if (!pr)
     return (
-      <div className="mc-pr-scroll page-content">
+      <div className="mc-pr-scroll">
         <section className="mc-pr">
           <Breadcrumb label={props.id} onBack={props.onBack} />
           <p className="mc-pr-unavailable">Pull request unavailable in this preview.</p>
@@ -867,7 +867,7 @@ function PullRequestPage({
   if (isOpen && pr.behindBy) mergeStatus.push({ text: `Behind main by ${pr.behindBy}`, tone: "warning" });
 
   return (
-    <div className="mc-pr-scroll page-content">
+    <div className="mc-pr-scroll">
       <section className="mc-pr" aria-label={`Pull request #${pr.number}`}>
         <Breadcrumb label={`#${pr.number}`} onBack={onBack}>
           <div className="mc-pr-nav-end">
