@@ -13,7 +13,7 @@ const SHORTEST_VALUE: usize = 8;
 
 /// Keys whose values are Laravel settings, not secrets. Each is named in full: a pattern such
 /// as `LOG_*` would also skip `LOG_SLACK_WEBHOOK_URL`, which holds a secret.
-pub(crate) const SETTING_KEYS: &[&str] = &[
+const SETTING_KEYS: &[&str] = &[
     "APP_ENV",
     "APP_NAME",
     "APP_DEBUG",

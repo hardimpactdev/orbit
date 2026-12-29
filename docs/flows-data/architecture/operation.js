@@ -49,7 +49,7 @@
       "  %%> - the node refuses an order that was changed, has expired, is for another node, or is not signed by the Hub it pinned",
       "  %%> - the Hub calls again with the same order after a lost answer, and the node's journal answers what already ran; the steps below show an order on NATS",
       "  %%> - the record keeps the order as unfinished until its node says that it ended, whether or not its Operation still waits; the Hub asks the node about those that nobody waits for",
-      "  %%> - what a failed action says is kept without the values of the order's parameters; when the Hub no longer has the values the order was first sent with, only the error code and the structured evidence stay",
+      "  %%> - what a failed action says is kept only for an order whose parameters do no more than name things; for every other order the error code, when it is one of the Orbit Agent's own, and the typed evidence stay, as the words may quote a secret in any form",
       "  %%> - a cancellation goes first: until the node answered it, the Hub does not send the order again",
       "  Hub->>NATS: Publish Order<br/>orbit.agent.{node}.orders",
       "  %%> What it does:",

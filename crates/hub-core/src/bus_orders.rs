@@ -11,7 +11,7 @@
 //! [`settle`] asks the nodes about those that nobody waits for any more.
 //!
 //! Orders can hold passwords. Nothing here logs one, or puts one into an error. An error repeats the code with which a node
-//! refused, and what a failed action said without the order's values ([`secrets`]).
+//! refused, and what a failed action said only for an order that held no secret ([`secrets`]).
 
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use axum::body::Bytes;
 use chrono::{DateTime, Utc};
 use orbit_bus_client::Error;
 use orbit_bus_proto::{code, fleet, order};
-use orbit_proto::{ActionError, ActionResult, rpc};
+use orbit_proto::{ActionError, ActionResult, is_action_code, rpc};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -33,7 +33,7 @@ use crate::{AppState, db};
 
 mod secrets;
 
-use secrets::{Secrets, is_code, withhold};
+use secrets::{code_of, holds_secrets, withhold};
 
 /// The first and the longest pause before the bus is asked again.
 const RETRY: Duration = Duration::from_millis(250);
@@ -56,9 +56,8 @@ pub struct Signed {
     /// Wiped when they are dropped.
     bytes: Bytes,
     expires_at: DateTime<Utc>,
-    secrets: Secrets,
-    /// [`Secrets::digest`].
-    digest: String,
+    /// Its parameters may be secret.
+    secrets: bool,
 }
 
 /// How long one call for an order may stay open.
@@ -114,8 +113,7 @@ pub async fn sign(
         ));
     }
     let key = db::hub_key::signing_key().await.map_err(db_err)?;
-    let secrets = Secrets::of(params);
-    let digest = secrets.digest(&key);
+    let secrets = holds_secrets(kind, params);
     let params = serde_json::to_vec(params)
         .map_err(|_| JobError::coded("order.invalid", "the parameters are no JSON"))?;
     let mut order = order::Order {
@@ -139,7 +137,6 @@ pub async fn sign(
         bytes: Bytes::from_owner(signed),
         expires_at,
         secrets,
-        digest,
     })
 }
 
@@ -163,7 +160,9 @@ pub fn fits(timeout: Duration) -> Result<(), JobError> {
 /// What went wrong, without anything the other end said.
 fn reason(error: &Error) -> &str {
     match error {
-        Error::Refused(refusal) => &refusal.code,
+        Error::Refused(refusal) if is_action_code(&refusal.code) => &refusal.code,
+        // The other end can say anything.
+        Error::Refused(_) => "bus.refused",
         Error::Lost(_) => AWAY,
         Error::Frame(_) => "bus.protocol",
     }
@@ -227,14 +226,12 @@ pub async fn send(
 ) -> Result<ActionResult, ActionError> {
     // From before the records say that it may run, so that nobody else asks about it meanwhile.
     let _waits = link.wait_for(&order.id, node);
-    let known = db::order_transports::begin(&order.id, node, order.expires_at, &order.digest).await;
-    let known = known.map_err(db_err)?;
+    let secrets =
+        db::order_transports::begin(&order.id, node, order.expires_at, order.secrets).await;
+    let secrets = secrets.map_err(db_err)?;
     let mut result = deliver(link, node, order, wait, resend).await?;
     ended(&order.id, node, None).await;
-    if known {
-        order.secrets.clean(&mut result);
-    } else {
-        // The journal may answer for the values the order was first sent with, and those are gone.
+    if secrets {
         withhold(node, &order.id, &mut result);
     }
     Ok(result)
@@ -332,8 +329,7 @@ pub async fn call<C: rpc::Call>(
                     .into_result()
                     .map_err(|error| {
                         // Its own words may be about the order.
-                        let code = error.split(':').next().filter(|code| is_code(code));
-                        let code = code.unwrap_or("no code");
+                        let code = code_of(&error);
                         format!("node {node} refused {} ({code})", C::KIND)
                     });
             }
@@ -373,8 +369,8 @@ pub async fn cancel(
     Ok(reply)
 }
 
-/// The result of the order `id` from the journal of `node`; none when it has none. Whoever asks does not have the order's values,
-/// so a failure keeps only its code and evidence.
+/// The result of the order `id` from the journal of `node`; none when it has none. A failure is
+/// kept as [`send`] keeps it.
 ///
 /// # Errors
 /// As [`call`].
@@ -395,7 +391,13 @@ pub async fn recall(
         return Ok(None);
     };
     ended(id, node, None).await;
-    withhold(node, id, &mut result);
+    // Records that cannot be read say nothing about it.
+    if db::order_transports::held_secrets(id, node)
+        .await
+        .unwrap_or(true)
+    {
+        withhold(node, id, &mut result);
+    }
     Ok(Some(result))
 }
 
@@ -614,6 +616,8 @@ mod tests {
     fn a_refusal_is_known_by_its_code_alone() {
         let refusal = orbit_bus_proto::Refusal::new(code::ORDER_INVALID, SECRET);
         assert_eq!(reason(&refusal.into()), code::ORDER_INVALID);
+        let refusal = orbit_bus_proto::Refusal::new("synthetic.hunter", "no");
+        assert_eq!(reason(&refusal.into()), "bus.refused");
         assert_eq!(reason(&Error::Lost(SECRET.into())), AWAY);
     }
 }

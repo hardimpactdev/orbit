@@ -12,21 +12,27 @@
 //! bus off the target again, and a source with an agent that was told to stop gets its bus back ([`restore_source`]). A new
 //! request starts from the beginning.
 //!
-//! A source that is on nothing but its own bus is the exception: it gets `role.remove` over the bus that it stops, so no answer
-//! can come back there. Once that bus is gone the role moves, the Hub and the source go to the target's bus, and the same order
-//! sent again there is answered from the source's journal ([`confirm_source`]). Only then the relocation succeeds. If the source
-//! does not confirm it, the target keeps the role, as its bus is the one that runs.
+//! A source that is on nothing but its own bus is the exception ([`stop_own_bus`]): it gets `role.remove` over the bus that it
+//! stops, so no answer can come back there. The role moves for a trial once that bus itself said that it stops and stays away. A lost
+//! network says nothing, so the Hub waits for it then. On the target's bus the source gets the same order again, and its journal
+//! answers. That answer makes the move final. Without it the role goes back to the source, as its bus may run again, and the Hub
+//! looks there: one node holds the role at any time, and the Hub follows it.
 
+use std::time::Duration;
+
+use chrono::Utc;
 use futures::future::BoxFuture;
 use orbit_hub_core::{bus_link, bus_role};
-use orbit_proto::{BUS_ROLE, action, server_binary::Server};
+use orbit_proto::{ActionResult, BUS_ROLE, action, server_binary::Server};
 use serde_json::{Map, Value, json};
+use tokio::time::{Instant, timeout};
 
 use super::{Admission, Movement, Playbook};
 use crate::api::{ApiError, ApiResult};
+use crate::db;
 use crate::operations::{
-    BusStop, JobError, JobResult, cancel, install_role_step, load_step, record_step,
-    require_online, role_remove_params, send_step, stop_bus, went_over_bus,
+    self, JobError, JobResult, cancel, install_role_step, load_step, record_step, require_online,
+    role_remove_params, send_step, step_order_id,
 };
 
 pub(super) struct Bus;
@@ -40,6 +46,11 @@ const STOPPING: &str = "bus.source_stopping";
 const RETIRE: &str = "retire-source";
 /// Recorded once the source confirmed that its bus is stopped.
 const STOPPED: &str = "bus.source_stopped";
+/// Recorded with a number each time the source's bus said that it stops, and each time it was back after that.
+const SHUT: &str = "bus.source_shut";
+const BACK: &str = "bus.source_back";
+/// How long the source has to come to the target's bus and answer there.
+const TRIAL: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 120 });
 
 impl Playbook for Bus {
     fn role(&self) -> &'static str {
@@ -78,7 +89,7 @@ impl Playbook for Bus {
         }))
     }
 
-    /// The source stopped before the cutover. This reports it, or asks the source for it when its answer had no way back.
+    /// The source stopped before the cutover. This reports it, or why it could not finish.
     fn retire<'a>(&'a self, m: &'a Movement) -> BoxFuture<'a, JobResult> {
         Box::pin(async move {
             match load_step(STOPPED).await? {
@@ -123,8 +134,7 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
     )]))
 }
 
-/// Stops the source's bus. A resumed job does it again only when the source did not confirm it before. Without an answer, as the
-/// bus went away under it, [`confirm_source`] gets it after the cutover.
+/// Stops the source's bus. A resumed job does it again only when the source did not confirm it before.
 async fn stop_source(m: &Movement) -> Result<(), JobError> {
     if load_step(STOPPED).await?.is_some() {
         return Ok(());
@@ -133,26 +143,114 @@ async fn stop_source(m: &Movement) -> Result<(), JobError> {
         stop_local(m).await?;
         return stopped(m, &json!({"role": BUS_ROLE, "stopped": true})).await;
     }
-    // A source that got the order over its own bus is gone with that until the role moved.
-    if !went_over_bus(&m.from, action::ROLE_REMOVE, RETIRE).await? {
-        require_online(&m.state, &m.from).await?;
+    if operations::stops_its_own_bus(&m.state, &m.from, RETIRE).await? {
+        record_step(STOPPING, &json!({})).await?;
+        return stop_own_bus(m).await;
     }
+    require_online(&m.state, &m.from).await?;
     record_step(STOPPING, &json!({})).await?;
     let params = role_remove_params(BUS_ROLE, false);
-    match stop_bus(&m.state, &m.from, RETIRE, params).await? {
-        BusStop::Answered(mut out) => {
-            orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
-            stopped(m, &out).await
+    let mut out = send_step(&m.state, &m.from, action::ROLE_REMOVE, RETIRE, params).await?;
+    orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
+    stopped(m, &out).await
+}
+
+/// Sends the source its one order to stop its bus, again if need be, over the bus that holds the role now. An error is no answer.
+async fn tell_source(m: &Movement) -> Result<ActionResult, JobError> {
+    let id = step_order_id(action::ROLE_REMOVE, RETIRE);
+    let params = role_remove_params(BUS_ROLE, false);
+    operations::send_order_receipt(&m.state, &m.from, action::ROLE_REMOVE, params, id).await
+}
+
+async fn note_stopped(m: &Movement, receipt: ActionResult) -> Result<(), JobError> {
+    let mut out = receipt.into_result()?;
+    orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
+    stopped(m, &out).await
+}
+
+/// Stops the bus of a source that is on nothing else. Only the source's own answer ends it well. Whatever happens before that, the
+/// role is where the Hub looks for the source, and it is the source's again when this fails.
+async fn stop_own_bus(m: &Movement) -> Result<(), JobError> {
+    let give_up = Instant::now() + operations::action_timeout(action::ROLE_REMOVE);
+    loop {
+        if holds_role(&m.from).await? {
+            if let Some(receipt) = answered_before_it_went(m).await? {
+                return note_stopped(m, receipt).await;
+            }
+            tracing::info!(node = %m.from, to = %m.to, "the source's message bus stopped; the role moves for a trial");
+            move_role(&m.from, &m.to).await?;
         }
-        BusStop::Gone => {
-            tracing::info!(node = %m.from, "the source's message bus is gone; the source confirms it on the target's");
-            Ok(())
+        match timeout(TRIAL, tell_source(m)).await {
+            Ok(Ok(receipt)) if receipt.ok => return note_stopped(m, receipt).await,
+            // It is on the target's bus now, whatever it says about its own. [`confirm_source`] reports it.
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(error)) => {
+                tracing::warn!(node = %m.from, %error, "the source does not confirm that its message bus stopped");
+            }
+            Err(_) => {
+                tracing::warn!(node = %m.from, "the source did not come to the target's message bus; looking on its own");
+            }
+        }
+        move_role(&m.to, &m.from).await?;
+        if Instant::now() >= give_up {
+            return Err(JobError::coded(
+                "bus.source_unconfirmed",
+                format_args!(
+                    "{} did not confirm that its message bus stopped, so it keeps the role",
+                    m.from
+                ),
+            ));
         }
     }
 }
 
-/// Gets the source's answer over the target's bus, which holds the role by now. The order is the one the source got before, so
-/// nothing runs twice.
+/// Waits on the source's own bus. The source's answer, or none once the bus said that it stops and stayed away. Without that word
+/// from the bus it waits on, also while nobody is reached there, as the source's bus may run all along.
+async fn answered_before_it_went(m: &Movement) -> Result<Option<ActionResult>, JobError> {
+    let mut shut = m.state.bus_link.shut();
+    let mut round = 0;
+    while load_step(&format!("{BACK}.{round}")).await?.is_some() {
+        round += 1;
+    }
+    let mut told = std::pin::pin!(tell_source(m));
+    loop {
+        let said = format!("{SHUT}.{round}");
+        if load_step(&said).await?.is_none() {
+            tokio::select! {
+                biased;
+                receipt = &mut told => return receipt.map(Some),
+                changed = shut.changed() => changed.map_err(|_| "the Hub stops")?,
+            }
+            record_step(&said, &json!({})).await?;
+        }
+        let away = tokio::select! {
+            biased;
+            receipt = &mut told => return receipt.map(Some),
+            away = bus_link::stays_away(&m.state) => away,
+        };
+        if away {
+            return Ok(None);
+        }
+        record_step(&format!("{BACK}.{round}"), &json!({})).await?;
+        round += 1;
+    }
+}
+
+async fn holds_role(node: &str) -> Result<bool, JobError> {
+    let role = db::get_role(node, BUS_ROLE).await;
+    Ok(role.map_err(operations::db_err)?.is_some())
+}
+
+/// Moves the role's one row. The Hub and the nodes follow it to the bus there.
+async fn move_role(from: &str, to: &str) -> Result<(), JobError> {
+    let moved = db::transaction(async |_| {
+        db::delete_role(from, BUS_ROLE).await?;
+        db::set_role(to, BUS_ROLE, "active", Utc::now()).await
+    });
+    Ok(moved.await.map_err(operations::db_err)?)
+}
+
+/// Gets the source's answer again, which said over the target's bus that it could not finish. The target holds the role by now.
 async fn confirm_source(m: &Movement) -> JobResult {
     let params = role_remove_params(BUS_ROLE, false);
     let mut out = send_step(&m.state, &m.from, action::ROLE_REMOVE, RETIRE, params).await?;
@@ -174,6 +272,9 @@ async fn stopped(m: &Movement, out: &Value) -> Result<(), JobError> {
 /// never answered. Its install changes nothing on a source whose bus still runs as ordered. A source that cannot take it now
 /// still holds the role, so its next converge installs it; the target is cleaned up either way.
 async fn restore_source(m: &Movement) -> Result<(), JobError> {
+    if !holds_role(&m.from).await? {
+        move_role(&m.to, &m.from).await?;
+    }
     if load_step(STOPPING).await?.is_some()
         && let Err(err) = install_role_step(&m.state, &m.from, BUS_ROLE, "restore-source").await
     {

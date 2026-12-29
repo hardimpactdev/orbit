@@ -764,67 +764,95 @@ async fn no_log_or_error_shows_an_orders_parameters(app: Application) {
     assert!(n1.orders.ran().is_empty());
     within("the order", ping(state, "n1", &id)).await.unwrap();
 
-    // The action itself fails, and says what it was given. Nothing around the value tells that it is one.
-    let said = JobError::coded(
-        "instance.step_failed",
-        format!("config: {SECRET} is refused"),
-    );
-    let mut fails = ActionResult::failure(Uuid::nil(), said.with_step("config:cache"));
-    fails.output = json!({"evidence": 7, "stderr": SECRET});
-    *n1.orders.fails.lock().unwrap() = Some(fails);
-    let shown = "instance.step_failed: config: [REDACTED] is refused";
-    let (operation, id) = job(state, "n1", Transport::Bus).await;
-    let ended = within("the job", wait_settled(state, operation, LIMIT)).await;
-    let ended = ended.unwrap();
-    assert_eq!(ended.error_code.as_deref(), Some("instance.step_failed"));
-    assert_eq!(ended.error.as_deref(), Some(shown));
-    assert!(!json!(ended).to_string().contains(SECRET));
-    // The journal says it again: to the job that sends the order again, to one that has other values by now, and to whoever
-    // only asks.
-    let again = within("the order", ping(state, "n1", &id))
-        .await
-        .unwrap_err();
-    assert_eq!(again.message(), shown);
-    assert_eq!(again.phase(), Some("config:cache"));
-    let other = json!({"password": "synthetic-other"});
-    let other = send_order_receipt(state, "n1", action::PING, other, id.clone()).await;
-    let recalled = recall_order_journal(state, "n1", action::PING, &id, LIMIT).await;
-    let waited = wait_order_receipt(state, "n1", &id, LIMIT).await;
-    for receipt in [other, recalled, waited] {
-        let receipt = receipt.unwrap();
-        assert!(!format!("{receipt:?}").contains(SECRET), "{receipt:?}");
-        assert!(!receipt.ok && receipt.output["evidence"] == 7);
-        assert_eq!(receipt.error_code.as_deref(), Some("instance.step_failed"));
-    }
-    // A value of a `.env` file, which the order holds escaped and the command prints as it reads it.
-    let value = format!("{SECRET} pa$$\\word");
-    let environment = json!({"DB_PASSWORD": value, "PIN": "4711"});
+    // The action itself fails, and says what it was given: as it was, as a program reads or prints it, or a part of it. It may even
+    // make its code of it.
+    let environment =
+        json!({"DB_PASSWORD": format!("{SECRET} pa$$\\word"), "PIN": "4711", "WORD": "hunter"});
     let environment = crate::validation::instance::render_env(environment.as_object().unwrap());
-    assert!(!environment.contains(&value));
-    let said = format!("config:cache refused {value} and 4711");
-    *n1.orders.fails.lock().unwrap() = Some(ActionResult::failure(
-        Uuid::nil(),
-        JobError::coded("instance.step_failed", said),
-    ));
-    let id = new_order("n1").await;
-    for _ in 0..2 {
-        // The second answer is the journal's.
-        let params = json!({"environment": environment});
-        let sent = send_order(state, "n1", action::PING, params, id.clone());
-        let error = within("the order", sent).await.unwrap_err();
-        assert_eq!(error.code(), "instance.step_failed");
-        assert_eq!(
-            error.message(),
-            "instance.step_failed: config:cache refused [REDACTED] and [REDACTED]"
+    let params = json!({"password": SECRET, "environment": environment});
+    let said = [
+        SECRET,
+        "c3ludGhldGljLWh1bnRlcjI=",
+        "…tic-hunter2",
+        "synthetic-\n    hunter2",
+        "pa$$\\word",
+        "pin 4711",
+        "hunter",
+    ];
+    for (n, words) in said.into_iter().enumerate() {
+        let known = n % 2 == 0;
+        let code = if known {
+            "deployment.step_failed"
+        } else {
+            "deployment.hunter"
+        };
+        let shown = if known {
+            code
+        } else {
+            orbit_proto::ACTION_FAILED
+        };
+        let error = JobError::coded(code, format!("config: {words} is refused")).with_step(words);
+        let mut fails = ActionResult::failure(Uuid::nil(), error);
+        fails.output =
+            json!({"evidence": 7, "runner_name": "run-7", "stderr": words, "note": words});
+        *n1.orders.fails.lock().unwrap() = Some(fails);
+        let hidden = |text: &str| said.iter().all(|words| !text.contains(words));
+
+        let op = record("n1", kind::ACTION, json!({})).await.unwrap();
+        let (operation, id) = (op.id, first_order_id(op.id, action::PING));
+        let given = params.clone();
+        run(state, op, move |s| async move {
+            send_action(&s, "n1", action::PING, given).await
+        });
+        let ended = within("the job", wait_settled(state, operation, LIMIT)).await;
+        let ended = ended.unwrap();
+        assert_eq!(ended.error_code.as_deref(), Some(shown));
+        assert!(
+            ended
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with(&format!("{shown}: node n1 did not"))
         );
+        assert!(hidden(&json!(ended).to_string()), "{ended:?}");
+        // The journal says it again: to the job that sends the order again, to one that has other values by now or none, and to
+        // whoever only asks.
+        for params in [
+            params.clone(),
+            json!({"password": "synthetic-other"}),
+            json!({}),
+        ] {
+            let again = send_order_receipt(state, "n1", action::PING, params, id.clone()).await;
+            let recalled = recall_order_journal(state, "n1", action::PING, &id, LIMIT).await;
+            let waited = wait_order_receipt(state, "n1", &id, LIMIT).await;
+            for receipt in [again, recalled, waited] {
+                let receipt = receipt.unwrap();
+                assert!(hidden(&format!("{receipt:?}")), "{receipt:?}");
+                assert!(!receipt.ok && receipt.failed_step.is_none());
+                assert_eq!(receipt.output["evidence"], 7);
+                assert_eq!(receipt.output["runner_name"], "run-7");
+                assert_eq!(receipt.error_code.as_deref(), Some(shown));
+            }
+        }
     }
-    let stored = db::sql("SELECT coalesce(secrets, '') FROM order_transports").unwrap();
-    for row in stored.select().await.unwrap() {
-        assert!(!row.try_get::<String>(0).unwrap().contains(SECRET));
+    // An order that holds nothing of the kind keeps its node's words.
+    let error = JobError::coded("node.busy", "an update is in progress");
+    *n1.orders.fails.lock().unwrap() = Some(ActionResult::failure(Uuid::nil(), error));
+    let id = new_order("n1").await;
+    let error = send_order(state, "n1", action::PING, json!({"name": "x"}), id.clone()).await;
+    let recalled = recall_order_journal(state, "n1", action::PING, &id, LIMIT).await;
+    for error in [
+        error.unwrap_err(),
+        recalled.unwrap().into_result().unwrap_err(),
+    ] {
+        assert_eq!(error.message(), "node.busy: an update is in progress");
     }
 
     let log = std::fs::read_to_string(&path).unwrap();
     assert!(log.contains("the order has no answer yet"), "{log}");
     assert!(!log.contains(SECRET));
-    assert!(!log.contains("and 4711") && !log.contains("pa$$"));
+    assert!(log.contains("operation finished"));
+    for words in said {
+        assert!(!log.contains(words), "{words}");
+    }
 }

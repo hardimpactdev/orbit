@@ -559,17 +559,121 @@ async fn a_source_on_nothing_but_its_own_bus_confirms_it_on_the_targets(app: App
     assert!(self::orders(&s).is_empty(), "nothing went over NATS");
 }
 
-/// The Hub restarts right after the source's bus went, before the role moved. Every order so far went over that bus, and none
-/// can be asked about there any more.
+/// [`relocate`] from `src` for a move that takes longer than most.
+async fn relocates_slowly(s: &TestState) -> Value {
+    let (status, reply) = request(s, "dst", "src").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let id = reply["data"]["id"].as_str().unwrap().parse().unwrap();
+    let done = operations::wait_settled(s, id, LIMIT * 2).await;
+    json!(done.unwrap_or_else(|error| panic!("{error:?}")))
+}
+
+/// The agent of `src` comes to the bus on `dst` as soon as the records name that.
+async fn follows(s: &TestState, bus: &LiveBus, came: &Came) -> (Client, Serving) {
+    while holders().await != active("dst") {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    serves(s, bus, "src", false, came).await
+}
+
+/// How long the Hub took a lost connection for a stopped bus before: it notices one after two seconds in tests.
+const LONG_GONE: Duration = Duration::from_millis(5500);
+
+/// The Hub loses its way to the source before the order arrives, and the source and its bus run on. That is no reason to move
+/// anything. Once the way is back, the order arrives and the move goes on as ever.
 #[laravel::test(app = app::<WORKS>)]
-async fn a_restarted_hub_finishes_the_move_from_a_bus_that_is_gone(app: Application) {
+async fn a_lost_network_moves_nothing(app: Application) {
     let s = state(&app).await;
-    holds(&s, "src").await;
-    let mut target = LiveBus::down(&s, "10.44.0.5").await;
-    let _source = LiveBus::down(&s, "10.44.0.2").await;
-    target.start().await;
+    let mut live = live(&s, true).await;
+    // The target is on NATS alone, and its answer comes once the Hub is cut off.
+    crate::presence::test_bus(&s, "dst", None).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.hold_kind(action::ROLE_ADD);
+    let source = async {
+        agent.wait_for_held_receipt().await;
+        live.source.reachable(false);
+        assert_eq!(
+            s.presence.transport("src"),
+            Some(Transport::Bus),
+            "nobody noticed yet"
+        );
+        s.bus.release_held();
+        let cut = tokio::time::Instant::now();
+        while cut.elapsed() < LONG_GONE {
+            assert_eq!(holders().await, active("src"), "the network says nothing");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(s.presence.transport("src"), None);
+        assert!(live.came.names().is_empty(), "the order did not arrive");
+        live.source.reachable(true);
+        live.came.stopping.notified().await;
+        assert_eq!(holders().await, active("src"));
+        live.source.stop().await;
+        follows(&s, &live.target, &live.came).await
+    };
+    let (done, _agent) = tokio::join!(relocates_slowly(&s), within("the source", source));
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["source"]["removed"], true, "{done}");
+    assert_eq!(holders().await, active("dst"));
+    assert_eq!(
+        orders(&s),
+        ["dst role.add"],
+        "the source got nothing over NATS"
+    );
+    let orders = live.came.orders.lock().unwrap().clone();
+    assert!(
+        orders
+            .iter()
+            .all(|(name, id)| name == "src role.remove" && *id == orders[0].1)
+    );
+}
+
+/// The bus stops, and not because of the order: its host starts again, say. The source never comes to the target's bus, so it gets
+/// the role back, and the order again on its own.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_bus_that_comes_back_late_gets_its_role_back(app: Application) {
+    let s = state(&app).await;
+    let mut live = live(&s, true).await;
+    let source = async {
+        live.came.stopping.notified().await;
+        live.source.stop().await;
+        while holders().await != active("dst") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Its agent is back on it by itself, and knows nothing of the target.
+        live.source.start().await;
+        while holders().await != active("src") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        live.came.stopping.notified().await;
+        assert_eq!(holders().await, active("src"));
+        live.source.stop().await;
+        follows(&s, &live.target, &live.came).await
+    };
+    let (done, agent) = tokio::join!(
+        relocates_slowly(&s),
+        tokio::time::timeout(LIMIT * 2, source)
+    );
+    assert!(agent.is_ok(), "the source takes too long");
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(holders().await, active("dst"));
+    let orders = live.came.orders.lock().unwrap().clone();
+    let sent: Vec<_> = orders
+        .iter()
+        .filter(|(name, _)| name == "src role.remove")
+        .collect();
+    assert!(
+        sent.len() >= 3 && sent.iter().all(|(_, id)| *id == sent[0].1),
+        "{orders:?}"
+    );
+    assert!(self::orders(&s).is_empty(), "nothing went over NATS");
+}
+
+/// The relocation as a Hub that stopped left it: the source got its order over its own bus, which nobody reaches now.
+async fn left_behind(s: &TestState) -> db::Operation {
+    holds(s, "src").await;
     for node in ["src", "dst"] {
-        crate::presence::test_go_offline(&s, node, Utc::now()).await;
+        crate::presence::test_go_offline(s, node, Utc::now()).await;
     }
     let input = json!({"role": "bus", "from": "src", "local_source": false});
     let kind = operations::kinds::ROLE_RELOCATE;
@@ -579,33 +683,63 @@ async fn a_restarted_hub_finishes_the_move_from_a_bus_that_is_gone(app: Applicat
             .await
             .unwrap();
     }
-    let retire = format!("{}.role.remove.retire-source", op.id);
-    db::order_transports::pin(&retire, "src", Some(Transport::Bus))
+    db::order_transports::pin(&retires(&op), "src", Some(Transport::Bus))
         .await
         .unwrap();
     s.locks.release(op.id);
+    op
+}
+
+fn retires(op: &db::Operation) -> String {
+    format!("{}.role.remove.retire-source", op.id)
+}
+
+/// The former Hub heard the source's bus say that it stops. The next one goes on from there.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_restarted_hub_finishes_the_move_from_a_bus_that_stopped(app: Application) {
+    let s = state(&app).await;
+    let op = left_behind(&s).await;
+    let _source = LiveBus::down(&s, "10.44.0.2").await;
+    let mut target = LiveBus::down(&s, "10.44.0.5").await;
+    target.start().await;
+    let said = format!("{}.0", super::SHUT);
+    db::put_operation_step(op.id, &said, &json!({}), Utc::now())
+        .await
+        .unwrap();
     laravel::task::spawn(bus_link::follow((*s).clone()));
     operations::resume(&s).await.unwrap();
     let came = Came::default();
-    let source = async {
-        while holders().await != active("dst") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        serves(&s, &target, "src", false, &came).await
-    };
     let id = op.id.to_string();
     let (done, _agent) = within("the relocation", async {
-        tokio::join!(finished(&s, &id), source)
+        tokio::join!(finished(&s, &id), follows(&s, &target, &came))
     })
     .await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    let orders = came.orders.lock().unwrap().clone();
-    assert!(
-        orders
-            .iter()
-            .all(|(name, id)| name == "src role.remove" && *id == retire)
-    );
-    assert!(!orders.is_empty() && self::orders(&s).is_empty());
+    let sent = came.orders.lock().unwrap().clone();
+    assert!(!sent.is_empty() && sent.iter().all(|(_, id)| *id == retires(&op)));
+    assert!(orders(&s).is_empty());
+}
+
+/// Nobody heard that. The source's bus may run, so the next Hub waits for it, and moves nothing before it answers.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_restarted_hub_waits_for_a_bus_that_did_not_say_it_stops(app: Application) {
+    let s = state(&app).await;
+    let op = left_behind(&s).await;
+    let mut source = LiveBus::down(&s, "10.44.0.2").await;
+    laravel::task::spawn(bus_link::follow((*s).clone()));
+    operations::resume(&s).await.unwrap();
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < LONG_GONE {
+        assert_eq!(holders().await, active("src"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    source.start().await;
+    usable(&s, "10.44.0.2").await;
+    let came = Came::default();
+    let _agent = serves(&s, &source, "src", false, &came).await;
+    let done = within("the relocation", finished(&s, &op.id.to_string())).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(came.orders.lock().unwrap()[0].1, retires(&op));
 }
 
 /// Without another bus the node could never answer, nor get another order. So nothing is stopped, and the request says why at

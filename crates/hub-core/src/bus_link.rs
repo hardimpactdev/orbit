@@ -50,11 +50,12 @@ const CONFIRM: Duration = Duration::from_secs(20);
 /// How long the Hub stays away from a bus on which another Hub took its place. Two that run at once must not take turns
 /// all the time, and one that ran by mistake must not end the link for good.
 const SUPERSEDED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
-/// How long the Hub finds nobody at a bus that was told to stop before it counts as gone. A restart takes less.
+/// How long the Hub finds nobody at a bus that said it stops before it counts as gone. A restart takes less, and there is time for
+/// more than one attempt to connect.
 const GONE: Duration = Duration::from_millis(if cfg!(any(test, feature = "test-fixtures")) {
     1000
 } else {
-    15_000
+    30_000
 });
 /// How long a caller that goes on either way waits for the bus to know its change.
 const TELL: Duration = Duration::from_secs(5);
@@ -123,6 +124,8 @@ pub struct Link {
     waits: std::sync::Mutex<HashMap<(String, String), usize>>,
     /// Somebody gave up waiting for an order.
     abandoned: tokio::sync::Notify,
+    /// How often a bus ended the Hub's connection because it stops.
+    shut: tokio::sync::watch::Sender<u64>,
     /// Tests: how long one call for an order may stay open.
     #[cfg(any(test, feature = "test-fixtures"))]
     calls: std::sync::Mutex<Option<Calls>>,
@@ -173,6 +176,11 @@ impl Link {
     /// Returns once somebody stopped to wait for an order since the last time.
     pub(crate) async fn abandoned(&self) {
         self.abandoned.notified().await;
+    }
+
+    /// A receiver that changes whenever the bus itself says that it stops. The network going away does not change it.
+    pub fn shut(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shut.subscribe()
     }
 
     /// How long one call for an order may stay open.
@@ -370,6 +378,7 @@ pub async fn follow(state: AppState) {
                     () = outdated(&state, &dialed) => false,
                     () = answer_nodes(&state, &dialed.client) => false,
                     () = bus_orders::settle(&state) => false,
+                    () = note_shutdowns(&state, &dialed.client) => false,
                     () = &mut online => false,
                 };
                 state.bus_link.hold(None);
@@ -553,20 +562,43 @@ pub async fn usable(state: &AppState) -> Option<Usable> {
     })
 }
 
-/// Returns once the Hub has had no connection to the bus for [`GONE`]. For whoever told the bus to stop: it proves nothing about
-/// one that nobody told.
-pub(crate) async fn gone(state: &AppState) {
-    let connected = || {
-        let client = state.bus_link.client();
-        client.is_some_and(|dialed| dialed.connection().is_some())
-    };
+/// Counts how often the bus ends the connection of `client` because it stops ([`Link::shut`]). Only the server can say that, over
+/// the connection that its certificate proved. Never ends.
+async fn note_shutdowns(state: &AppState, client: &Client) {
+    let mut status = client.status();
+    let mut connected = false;
+    loop {
+        let stops = {
+            let now = status.borrow_and_update();
+            let was = std::mem::replace(&mut connected, now.connected.is_some());
+            was && !connected
+                && now.last_error.as_ref().and_then(Error::code) == Some(code::SHUTDOWN)
+        };
+        if stops {
+            tracing::info!("the message bus says that it stops");
+            state.bus_link.shut.send_modify(|count| *count += 1);
+        }
+        if status.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Whether the bus that the records name, which said that it stops, is gone: true once the Hub dialed it for [`GONE`] and found
+/// nobody, and false when it is back, as after a restart. The time in which the Hub still goes there from another bus does not count.
+pub async fn stays_away(state: &AppState) -> bool {
     let mut since = Instant::now();
     while since.elapsed() < GONE {
         tokio::time::sleep(GONE / 20).await;
-        if connected() {
-            since = Instant::now();
+        let dialed = state.bus_link.client();
+        let named = endpoint(state).await.ok().flatten();
+        match dialed.filter(|dialed| named.as_ref() == Some(&dialed.at)) {
+            None => since = Instant::now(),
+            Some(dialed) if dialed.connection().is_some() => return false,
+            Some(_) => {}
         }
     }
+    true
 }
 
 /// Why a node got no certificate.

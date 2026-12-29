@@ -46,7 +46,7 @@ fn app() -> Application {
 }
 
 /// A foreign database gives its reservation back and keeps its code, whatever words the order and the code share.
-async fn creates(s: &TestState, instance: i64) {
+async fn creates(s: &TestState, instance: i64, says: &str) {
     for slug in ["data", "name", "conflict", "database", "broken"] {
         let body = json!({"slug": slug, "server": "pg", "instance_id": instance});
         let done = tokio::time::timeout(LIMIT, create(s, body)).await.unwrap();
@@ -59,7 +59,10 @@ async fn creates(s: &TestState, instance: i64) {
         assert_eq!(done["error_code"], "database.name_conflict", "{done}");
         assert!(left.is_none(), "{slug} is somebody else's");
         let error = done["error"].as_str().unwrap();
-        assert!(error.starts_with("database.name_conflict: the server already holds"));
+        assert!(
+            error.starts_with(&format!("database.name_conflict: {says}")),
+            "{error}"
+        );
     }
 }
 
@@ -67,7 +70,7 @@ async fn creates(s: &TestState, instance: i64) {
 async fn a_foreign_database_is_given_back_on_both_transports(app: Application) {
     let s = state(&app).await;
     let instance = pg_with_instance(&s).await;
-    creates(&s, instance).await;
+    creates(&s, instance, "the server already holds").await;
     let agent = s.bus.agent().unwrap().clone();
     let sent = agent.runs().len();
     assert!(sent >= 5);
@@ -126,7 +129,8 @@ async fn a_foreign_database_is_given_back_on_both_transports(app: Application) {
     })
     .await
     .unwrap();
-    creates(&s, instance).await;
+    // The agent put a password into its words, so none of them stays.
+    creates(&s, instance, "node db did not carry out order").await;
     assert_eq!(agent.runs().len(), sent, "all of them went over the bus");
     let passwords = passwords.lock().unwrap().clone();
     assert_eq!(passwords.len(), 5);

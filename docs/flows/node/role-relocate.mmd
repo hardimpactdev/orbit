@@ -87,7 +87,12 @@ sequenceDiagram
       Note over S: The source stops its bus before it loses the role
       alt source has an Orbit Agent
         G->>S: Stop orbit-bus.service and delete its build and config (role.remove bus), over NATS
-        Note over S: A source on nothing but its own bus gets the order over that bus and cannot answer until the cutover
+        opt the source is on nothing but its own bus
+          G->>S: role.remove bus over that very bus, which cannot carry the answer
+          Note over G: Once the source's bus itself said that it stops and stayed away for 30 seconds, the role's one row moves to the destination for a trial. A lost network moves nothing.
+          G->>S: The same order over the destination's bus
+          Note over G: The source's answer makes the move final. Without one within 2 minutes the row goes back and the Hub looks on the source's bus again (bus.source_unconfirmed after 30 minutes).
+        end
       else source is the agentless serving Hub
         G->>G: sudo systemctl disable --now orbit-bus.service (bus.source_not_stopped when it fails)
       end
@@ -190,10 +195,6 @@ sequenceDiagram
         G->>S: Retire the fenced broker, whose role row the cutover already moved
       else bus
         Note over G: The cutover moved the role's one row to the destination after the source stopped, at most one node holds bus
-        opt the source was on nothing but its own bus
-          G->>S: The same role.remove bus over the destination's bus
-          S-->>G: Its journal answers that it stopped, and only then the relocation succeeds
-        end
       else other roles
         G->>S: Remove role
         S-->>G: Removal result

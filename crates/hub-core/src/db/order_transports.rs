@@ -83,22 +83,35 @@ pub struct Unfinished {
     pub until: i64,
 }
 
-/// Notes, before the pinned order `id` goes out over the bus, that `node` may begin it until `until`. `secrets` is the digest of
-/// the values it is sent with. Answers whether they are those it was first sent with.
+/// Notes, before the pinned order `id` goes out over the bus, that `node` may begin it until `until`. `secrets`: its
+/// parameters may be secret. Answers whether they are now, or were when it was sent before: the node may answer for either.
 ///
 /// # Errors
 /// The records cannot be written, or the order is not pinned. Nothing may be sent then.
-pub async fn begin(id: &str, node: &str, until: DateTime<Utc>, secrets: &str) -> Result<bool> {
-    let same = sql("UPDATE order_transports
-         SET unfinished_until = max(coalesce(unfinished_until, 0), ?3), secrets = coalesce(secrets, ?4)
-         WHERE order_id = ?1 AND node = ?2 AND transport = 'bus' RETURNING secrets = ?4")?
+pub async fn begin(id: &str, node: &str, until: DateTime<Utc>, secrets: bool) -> Result<bool> {
+    let held = sql("UPDATE order_transports
+         SET unfinished_until = max(coalesce(unfinished_until, 0), ?3), secrets = max(secrets, ?4)
+         WHERE order_id = ?1 AND node = ?2 AND transport = 'bus' RETURNING secrets")?
     .bind(id)
     .bind(node)
     .bind(until.timestamp())
     .bind(secrets)
     .scalar::<bool>()
     .await?;
-    same.ok_or_else(|| laravel::Error::msg(format!("order {id} is not pinned to the message bus")))
+    held.ok_or_else(|| laravel::Error::msg(format!("order {id} is not pinned to the message bus")))
+}
+
+/// Whether the order `id` of `node` may ever have held a secret. So may one that the records do not know.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn held_secrets(id: &str, node: &str) -> Result<bool> {
+    let held = sql("SELECT secrets FROM order_transports WHERE order_id = ?1 AND node = ?2")?
+        .bind(id)
+        .bind(node)
+        .scalar::<bool>()
+        .await?;
+    Ok(held.unwrap_or(true))
 }
 
 /// Notes that the order `id` of `node` ended, or never begins. With `until`, only if it was not sent again since.
@@ -254,19 +267,23 @@ mod tests {
         let (id, nats) = (order().await, order().await);
         pin(&id, "n1", ON_BUS).await.unwrap();
         pin(&nats, "n1", ON_NATS).await.unwrap();
-        assert!(begin(&nats, "n1", now, "a").await.is_err(), "it is on NATS");
+        assert!(
+            begin(&nats, "n1", now, false).await.is_err(),
+            "it is on NATS"
+        );
         assert_eq!(
             unfinished_on("n1", now).await.unwrap(),
             0,
             "nothing was sent"
         );
-        assert!(begin(&id, "n1", now, "a").await.unwrap());
+        assert!(!begin(&id, "n1", now, false).await.unwrap());
+        assert!(!held_secrets(&id, "n1").await.unwrap());
         assert!(
-            !begin(&id, "n1", now + TimeDelta::hours(1), "b")
+            begin(&id, "n1", now + TimeDelta::hours(1), true)
                 .await
                 .unwrap()
         );
-        assert!(begin(&id, "n1", now, "a").await.unwrap());
+        assert!(begin(&id, "n1", now, false).await.unwrap());
         let until = (now + TimeDelta::hours(1)).timestamp();
         let open = Unfinished {
             id: id.clone(),
@@ -295,7 +312,7 @@ mod tests {
         );
         ended(&id, "n1", None).await.unwrap();
         assert_eq!(unfinished_on("n1", now).await.unwrap(), 0);
-        assert!(begin(&id, "n1", now, "a").await.unwrap());
+        assert!(begin(&id, "n1", now, false).await.unwrap());
         assert_eq!(unfinished_on("n1", now).await.unwrap(), 1);
     }
 

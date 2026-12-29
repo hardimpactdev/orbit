@@ -15,7 +15,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod action_codes;
 mod action_error;
+pub use action_codes::{ACTION_CODES, is_action_code};
 pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
