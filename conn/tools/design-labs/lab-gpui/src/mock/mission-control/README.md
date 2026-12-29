@@ -22,8 +22,9 @@ from this lab.
 
 **Do not touch** anything outside your folder: not `shared/`, `registry.tsx`, `types.ts`, this file,
 `MissionControl*`, `tasks*`, `PanelBar*`, `main.tsx`, `Panel.tsx` or `desktop.css`. The foundation
-agent owns `shared/` and the routing: ask in that agent's thread for a change, with what you need and
-why. A part only your page needs lives in your folder. Sidebar counts are in the shell too; ask if
+agent owns `shared/` and the routing: ask in its Conn thread
+(`mcp:launch:2719e800f17e7368c896b7c4b45ed1e84f37a938a8cc274d9366978292519d80`) for a change, with what
+you need and why. A part only your page needs lives in your folder. Sidebar counts are in the shell too; ask if
 your fixture does not match one. Commit your folder by path, do not push.
 
 ## Props and routes
