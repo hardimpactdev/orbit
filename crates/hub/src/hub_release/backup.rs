@@ -428,7 +428,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live.db");
         let target = dir.path().join("backup");
-        let app = app::tool(path.to_str().unwrap(), None);
+        let app = app::tool(
+            path.to_str().unwrap(),
+            orbit_hub_core::access::WireGuardNetwork::testing(),
+        );
 
         app.scope(async || {
             db::sql("CREATE TABLE sample (n INTEGER)")?
@@ -525,7 +528,10 @@ mod tests {
         let live = dir.path().join(DATABASE);
         let source = dir.path().join("backup");
         let operation = Uuid::new_v4();
-        let app = app::tool(live.to_str().unwrap(), None);
+        let app = app::tool(
+            live.to_str().unwrap(),
+            orbit_hub_core::access::WireGuardNetwork::testing(),
+        );
         app.scope(async || {
             app::migrate().await?;
             snapshot_with_keys(&source, ["test app key", "test seed"])
@@ -579,7 +585,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live.db");
         let target = dir.path().join("backup");
-        let app = app::tool(path.to_str().unwrap(), None);
+        let app = app::tool(
+            path.to_str().unwrap(),
+            orbit_hub_core::access::WireGuardNetwork::testing(),
+        );
         let operation = app
             .scope(async || {
                 app::migrate().await?;
@@ -730,7 +739,10 @@ mod tests {
         for outcome in [Outcome::Verified, Outcome::SwitchedBack, Outcome::Failed] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(DATABASE);
-            let app = app::tool(path.to_str().unwrap(), None);
+            let app = app::tool(
+                path.to_str().unwrap(),
+                orbit_hub_core::access::WireGuardNetwork::testing(),
+            );
             app.scope(async || {
                 app::migrate().await?;
                 for name in ["hub", "test"] {

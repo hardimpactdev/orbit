@@ -37,7 +37,10 @@ fn keys() -> nats_auth::Keys {
 /// A migrated Hub database with the agentless serving Hub and a managed node that never checked in.
 fn hub_database(dir: &tempfile::TempDir) -> PathBuf {
     let path = dir.path().join("orbit.db");
-    let app = crate::app::tool(path.to_str().unwrap(), None);
+    let app = crate::app::tool(
+        path.to_str().unwrap(),
+        orbit_hub_core::access::WireGuardNetwork::testing(),
+    );
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         db::access::insert_operator_node(HUB, HUB_ADDRESS, "linux", chrono::Utc::now())
